@@ -391,6 +391,61 @@ async def test_session_turn_advances_before_request_refresh(monkeypatch, backend
         await orch.session_manager.shutdown()
 
 
+@pytest.mark.parametrize("control", [False, True], ids=["draining", "controller"])
+async def test_session_turn_change_preserves_routable_output(monkeypatch, backend, control):
+    monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
+    orch, _, rpc, _ = duplex._build(stages=2)
+    try:
+        await duplex._open(orch, rpc)
+        await duplex._submit(orch, duplex._append_audio())
+        rid = duplex._stage0_request_id()
+        runner = orch.session_manager.runner_for_request_id(rid)
+        state = orch.request_states[rid]
+        state.is_control_plane = control
+        stage = 0 if control else 1
+        state.stage_fences[stage] = state.fence
+        runner.session.complete_model_turn(state.fence.turn_id)
+        assert runner.session.accepted_fence.turn_id > state.fence.turn_id
+        received: list[tuple] = []
+
+        def deliver(self, stage_id, output, *args, **kwargs):
+            received.append((stage_id, output, kwargs.get("context")))
+            return True
+
+        method = "on_turn_controller_output" if control else "on_stage_output"
+        monkeypatch.setattr(type(runner), method, deliver)
+        output = duplex._StageView(rid, "TAIL")
+        await orch._route_output(stage, 0, output, state, None)
+        assert len(received) == 1
+        assert received[0][:2] == (stage, output)
+        if not control:
+            assert received[0][2].identity.fence == state.fence
+    finally:
+        await orch.session_manager.shutdown()
+
+
+async def test_stage0_send_reaches_append_compensation_after_session_advance(monkeypatch, backend):
+    monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
+    orch, clients, rpc, _ = duplex._build()
+    try:
+        await duplex._open(orch, rpc)
+        session = orch.session_manager.get(duplex.SESSION_ID)
+        send = clients[0].add_request_async
+
+        async def advance_after_send(*args, **kwargs):
+            await send(*args, **kwargs)
+            session.complete_model_turn(session.turn_id)
+
+        monkeypatch.setattr(clients[0], "add_request_async", advance_after_send)
+        await duplex._submit(orch, duplex._append_audio())
+        rid = duplex._stage0_request_id()
+        assert len(clients[0].add_request_calls) == 1
+        assert clients[0].abort_calls == [[rid]]
+        assert rid not in orch.request_states
+    finally:
+        await orch.session_manager.shutdown()
+
+
 async def test_failed_submit_fails_its_own_turn(monkeypatch, backend):
     orch, state, session, rid, token, before, followups, fence, errors = await _held_partial_forward(
         monkeypatch, backend, advance=False, error=OmniClientError("rejected")

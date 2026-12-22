@@ -280,10 +280,12 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         reason = "left the pool" if error is None else f"is unavailable: {error}"
         await self._retire_replica(stage_id, replica_id, f"Stage-{stage_id} replica-{replica_id} {reason}")
 
-    def _registration_current(self, state: OrchestratorRequestState | None, guard: SubmissionIdentity) -> bool:
-        if not super()._registration_current(state, guard):
+    def _forward_turn_current(self, state: OrchestratorRequestState, guard: SubmissionIdentity) -> bool:
+        if not self._registration_current(state, guard):
             return False
-        if not isinstance(guard.fence, DuplexFence):
+        if not isinstance(state, DuplexOrchestratorRequestState) or state.is_control_plane:
+            return True
+        if not state.streaming.enabled or not isinstance(guard.fence, DuplexFence):
             return True
         _, runner = self._session_target(state)
         return runner is None or runner.session.accepts_fence(guard.fence)
@@ -1272,7 +1274,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             )
             if lock is not None and not self._forward_current(req_state, guard, target, lock):
                 return False
-            if self._registration_current(req_state, guard):
+            if self._forward_turn_current(req_state, guard):
                 return True
             if (
                 (chunk.queue_close_after or final)

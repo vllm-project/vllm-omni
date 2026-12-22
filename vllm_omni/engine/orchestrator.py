@@ -960,6 +960,10 @@ class OrchestratorBase:
         """Return a required replica, if any, without changing request bindings."""
         return None
 
+    def _forward_turn_current(self, state: OrchestratorRequestState, guard: SubmissionIdentity) -> bool:
+        """Whether a downstream failure or follow-up still belongs to the active turn."""
+        return self._registration_current(state, guard)
+
     def _streaming_forward_lock(self, state: OrchestratorRequestState, stage_id: int) -> asyncio.Lock | None:
         return None
 
@@ -2600,7 +2604,7 @@ class OrchestratorBase:
             await dispatch()
             return owner is None or self._registration_current(*owner)
         except (NativeKVHandoffError, StageUnavailableError, EngineDeadError, OmniClientError, OverflowError) as error:
-            if owner is not None and not self._registration_current(*owner):
+            if owner is not None and not self._forward_turn_current(*owner):
                 logger.warning(
                     "[Orchestrator] Ignoring %s failure from superseded request %s on stage-%s: %s",
                     operation,
@@ -4280,7 +4284,7 @@ class OrchestratorBase:
                         # Rendering may have cached media before validation or
                         # request conversion failed, without returning mm_features.
                         await asyncio.to_thread(self._clear_stage_input_cache, next_logical)
-                    if not self._registration_current(req_state, identity):
+                    if not self._forward_turn_current(req_state, identity):
                         return
                     # A forwarded input rejected by this stage fails only its request.
                     logger.warning(
