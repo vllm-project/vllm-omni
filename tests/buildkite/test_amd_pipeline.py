@@ -1592,8 +1592,7 @@ def test_diffusion_quantization_nightly_jobs_mirror_cuda_scopes(label: str, expe
     command = "\n".join(commands)
 
     assert step["agent_pool"] == "mi300_1"
-    expected_grade = "Blocking" if label == "Diffusion · Quantization · 1-GPU" else "NonBlocking"
-    assert step["grade"] == expected_grade
+    assert step["grade"] == "Blocking"
     # test_hf_offline_check.py owns the offline opt-in and its dependency key.
     deps = [d for d in step["source_file_dependencies"] if d != "rocm_hf_offline"]
     assert deps == ["diffusion_quantization", "rocm_diffusion_nightly_runner"]
@@ -1826,7 +1825,7 @@ def test_wan22_autoround_nightly_job_mirrors_cuda_function_test() -> None:
     step = _find_step("Diffusion X2V · Wan2.2 AutoRound · 1-GPU", AMD_NIGHTLY_PIPELINE)
 
     assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == "Blocking"
     assert step["env"]["VLLM_ROCM_USE_AITER"] == "0"
     assert step["env"]["DIFFUSION_ATTENTION_BACKEND"] == "TORCH_SDPA"
     assert (
@@ -5659,7 +5658,7 @@ def test_qwen25_omni_merge_selects_eight_marked_nodes() -> None:
     command = "\n".join(step["commands"])
 
     assert step["agent_pool"] == "mi300_2"
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == "Blocking"
     assert step["timeout_in_minutes"] == 180
     assert step["artifact_paths"] == ["artifacts/rocm-qwen25-omni-merge/**/*"]
     assert command.count("slow and rocm and MI325 and cards_2") == 2

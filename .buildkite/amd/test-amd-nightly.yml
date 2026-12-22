@@ -144,10 +144,6 @@ steps:
             tests/e2e/online_serving/test_joyai_vl_interaction.py
             tests/e2e/offline_inference/test_qwen3_omni.py
 
-  # MI300 owners for CUDA NIGHTLY "Diffusion · Quantization Test with H100 ·
-  # Single-GPU" and "with L4" (same selectors minus the NVIDIA-only FlashInfer /
-  # CuTe DSL backends; GGUF runs separately), and for "Diffusion X2V · Wan2.2
-  # Autoround Function Test". Non-blocking until burn-in.
   - group: ":racing_car: Diffusion Perf MI300 Nightly"
     steps:
       # As on CUDA: the high-concurrency sweep mixes prompt lengths, and only SDPA
@@ -402,7 +398,7 @@ steps:
         agent_pool: mi300_1
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
-        grade: NonBlocking
+        grade: Blocking
         timeout_in_minutes: 90
         source_file_dependencies: [diffusion_quantization, rocm_diffusion_nightly_runner]
         artifact_paths:
@@ -422,7 +418,7 @@ steps:
         agent_pool: mi300_1
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
-        grade: NonBlocking
+        grade: Blocking
         timeout_in_minutes: 120
         source_file_dependencies: diffusion_wan22_function
         env:

@@ -35,7 +35,7 @@ def test_gap_07_limits_relaxed_pixel_tolerance_to_rocm_img2img() -> None:
 def test_gap_07_selects_bounded_advanced_rocm_cases() -> None:
     step = _find_step(LABEL, AMD_MERGE_PIPELINE)
     assert step["agent_pool"] == "mi300_1"
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == "Blocking"
     assert step["timeout_in_minutes"] == 75
     assert step["source_file_dependencies"]
     assert step["artifact_paths"] == ["artifacts/rocm-merge-bagel-shm-connectors/**/*"]
