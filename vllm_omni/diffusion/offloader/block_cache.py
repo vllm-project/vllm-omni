@@ -124,7 +124,12 @@ class BlockCache:
                 continue
             before = torch.accelerator.memory_allocated(self.device)
             weights = torch.empty(self.sizes[i] // 2, dtype=torch.bfloat16, device=self.device)
-            self.gpu_sizes[i] = torch.accelerator.memory_allocated(self.device) - before
+            measured = torch.accelerator.memory_allocated(self.device) - before
+            # Allocator stats can report a non-positive delta when a concurrent
+            # free lands during the sample, or when the sample misses the new
+            # block. A zero size would then survive a zero GPU budget, because
+            # the planner treats every non-positive cost as free.
+            self.gpu_sizes[i] = measured if measured > 0 else self.sizes[i]
             if self.gpu_sizes[i] <= gpu_budget:
                 self.gpu[i] = weights
                 gpu_budget -= self.gpu_sizes[i]
