@@ -41,6 +41,7 @@ from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfi
 from vllm_omni.diffusion.io_support import get_diffusion_output_type
 from vllm_omni.diffusion.utils.hf_utils import _looks_like_dreamzero
 from vllm_omni.model_executor.models.qwen3_tts.prefill_grid import configure_talker_prefill_grid
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -521,6 +522,30 @@ class StageConfigFactory:
         # stage, not an engine-only setting, so it must be injected before
         # either representation is built.
         if user_deploy_config is None:
+            if (
+                pipeline_cfg.model_type == "qwen3_tts"
+                and not strategy_specs
+                and current_omni_platform.device_name == "cuda"
+                and not cli_overrides.get("enforce_eager")
+                and not cli_overrides.get("stage_0_enforce_eager")
+                and not cli_overrides.get("enable_prefix_caching")
+                and not cli_overrides.get("stage_0_enable_prefix_caching")
+                and cli_overrides.get("async_chunk") is not False
+                and cli_overrides.get("distributed_executor_backend") in (None, "uni")
+                and cli_overrides.get("stage_0_distributed_executor_backend") in (None, "uni")
+                and int(cli_overrides.get("tensor_parallel_size") or 1) == 1
+                and int(cli_overrides.get("stage_0_tensor_parallel_size") or 1) == 1
+                and int(cli_overrides.get("pipeline_parallel_size") or 1) == 1
+                and int(cli_overrides.get("stage_0_pipeline_parallel_size") or 1) == 1
+                and int(cli_overrides.get("data_parallel_size") or 1) == 1
+                and int(cli_overrides.get("stage_0_data_parallel_size") or 1) == 1
+                and not any(key.startswith("stage_1_") for key in cli_overrides)
+                and not cli_overrides.get("forced_aligner")
+                and not cli_overrides.get("forced_aligner_model")
+            ):
+                fused_cfg = resolve_pipeline_config("qwen3_tts_fused", None)
+                if fused_cfg is not None:
+                    pipeline_cfg = fused_cfg
             if pipeline_cfg.default_deploy_config_name is not None:
                 default_deploy_path = _DEPLOY_DIR / pipeline_cfg.default_deploy_config_name
                 user_deploy_config = load_deploy_config(default_deploy_path)

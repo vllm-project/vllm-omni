@@ -22,12 +22,8 @@ stages:
     # single stage has no connector edge.
     additional_config:
       talker_stream_decode: true
-      # Opt in to first-frame delivery on its own queue for lower first-audio
-      # latency; leave disabled when prioritizing peak throughput.
-      talker_stream_first_audio: false
-      # Match the standard two-stage profile's voice-clone context boundary.
-      # A shorter context (e.g. 25) can change timbre continuity.
-      ref_code_context_frames: 72
+      talker_stream_first_audio: true
+      ref_code_context_frames: 16
       code_predictor_kv_cache: true
       code_predictor_fused_sampling: true
       code_predictor_fused: true
@@ -41,7 +37,7 @@ stages:
     attention_config:
       flash_attn_max_num_splits_for_cuda_graph: 1
     async_scheduling: true
-    max_num_batched_tokens: 512
+    max_num_batched_tokens: 1024
     max_model_len: 4096
     compilation_config:
       cudagraph_mode: FULL

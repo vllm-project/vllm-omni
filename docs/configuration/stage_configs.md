@@ -764,14 +764,14 @@ Select one of these deployment profiles:
 
 | Profile | Runner | Code2Wav graph batches | Intended use |
 | --- | --- | --- | --- |
-| `qwen3_tts.yaml` | V2 | B1 | Shipped default; experimental |
+| `qwen3_tts.yaml` | V2 | B1 | Shipped two-stage default (ROCm, NPU, XPU, and CUDA fallback) |
 | `qwen3_tts_high_concurrency_b2.yaml` | V2 | B1, B2 | Opt-in throughput tuning |
 | `qwen3_tts_high_concurrency_b4.yaml` | V2 | B1, B2, B3, B4 | Experimental throughput / buffered playback |
 | `qwen3_tts_high_concurrency_single_gpu.yaml` | V2 | B1–B8 | Experimental two-stage deployment on one GPU, with MPS |
 | `qwen3_tts_high_concurrency.yaml` | V2 (default) | Existing defaults | Original high-concurrency tuning |
-| `qwen3_tts_fused_single_gpu.yaml` | V2 | N/A (in-Talker decoder) | Opt-in single-stage CUDA pipeline on one GPU |
+| `qwen3_tts_fused_single_gpu.yaml` | V2 | N/A (in-Talker decoder) | Default single-stage CUDA pipeline on one GPU |
 
-Use `qwen3_tts.yaml` for the default V2 deployment on CUDA, ROCm, NPU and XPU.
+Single-GPU CUDA defaults to `qwen3_tts_fused_single_gpu.yaml` when no `--deploy-config` or incompatible override is passed. Use `qwen3_tts.yaml` for the two-stage V2 deployment on ROCm, NPU, XPU, or when explicitly selecting two stages on CUDA.
 The B2/B4 and single-GPU profiles retain their distinct tuning; they are not required to enable V2.
 
 ```bash
@@ -808,12 +808,14 @@ its existing `talker_mtp` entry point for V1.
 
 ### Selecting one or two Qwen3-TTS stages
 
-Choose the deployment profile explicitly with `--deploy-config`. The default
-`qwen3_tts` pipeline retains two stages: the Talker publishes codec chunks to
-Code2Wav, which produces audio. Its stage devices can be placed on the same
-GPU or on separate GPUs. `qwen3_tts_fused` is a separate, opt-in pipeline for
-one CUDA GPU: the Talker owns the stateful codec decoder and emits PCM directly,
-without a Code2Wav engine or stage connector.
+On single-GPU CUDA with no `--deploy-config`, `StageConfigFactory` automatically
+selects the single-stage `qwen3_tts_fused` pipeline (`qwen3_tts_fused_single_gpu.yaml`):
+the Talker owns the stateful codec decoder and emits PCM directly, without a Code2Wav
+engine or stage connector. It falls back to the two-stage `qwen3_tts` pipeline on
+non-CUDA platforms or when `enforce_eager`, `enable_prefix_caching`, `async_chunk=False`,
+a non-`uni` `distributed_executor_backend`, `TP/PP/DP > 1`, a `stage_1_*` override, or a
+forced aligner is requested. You can also choose either profile explicitly with
+`--deploy-config`:
 
 ```bash
 # Two stages on one GPU; the two-stage pipeline remains independently selectable.
@@ -832,9 +834,10 @@ its latent output belongs to the Code2Wav input contract. Single-stage options
 live in `stages[].additional_config`; two-stage transport and first-frame
 options live in `connectors.*.extra`.
 
-The single-stage profile defaults `talker_stream_first_audio` to `false` for
-throughput. To opt into a separate first-frame delivery queue, save this
-overlay beside the bundled deployment files and pass its path to
+The single-stage profile defaults `talker_stream_first_audio` to `true`,
+`ref_code_context_frames` to `16`, and `max_num_batched_tokens` to `1024`. To
+disable the separate first-frame delivery queue or adjust reference context
+frames, save an overlay beside the bundled deployment files and pass its path to
 `--deploy-config`:
 
 ```yaml
@@ -843,7 +846,7 @@ stages:
   - stage_id: 0
     additional_config:
       talker_stream_decode: true
-      talker_stream_first_audio: true
+      talker_stream_first_audio: false
       ref_code_context_frames: 72
       code_predictor_kv_cache: true
       code_predictor_fused_sampling: true

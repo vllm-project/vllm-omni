@@ -1279,7 +1279,10 @@ class TestPipelineRegistration:
         class FakeConfig(PretrainedConfig):
             model_type = "qwen3_tts"
 
-        with patch("vllm_omni.config.config_factory.get_config", return_value=FakeConfig()):
+        with (
+            patch("vllm_omni.config.config_factory.get_config", return_value=FakeConfig()),
+            patch("vllm_omni.config.config_factory.current_omni_platform.device_name", "cpu"),
+        ):
             omni_config = StageConfigFactory.create_from_model(
                 "fake/model",
                 trust_remote_code=False,

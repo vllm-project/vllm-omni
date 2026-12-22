@@ -1196,15 +1196,21 @@ class Qwen3TTSPromptEmbedsBuilder:
                 # Keep the original per-request path responsible for surfacing
                 # invalid ref_audio errors with its existing messages.
                 continue
-            info_dict[NORMALIZED_REF_AUDIO_KEY] = (wav, sr)
             cache_key = self.make_ref_audio_cache_key(wav, sr)
             info_dict[REF_AUDIO_CACHE_KEY] = cache_key
             cached = self.get_ref_audio_artifacts(cache_key)
             if cached is not None:
                 cached_ref_code = coerce_ref_code_tensor(cached.get("ref_code"), device=device)
                 if isinstance(cached_ref_code, torch.Tensor):
+                    info_dict[NORMALIZED_REF_AUDIO_KEY] = (wav, sr)
                     info_dict.setdefault("codes", {})[PRECOMPUTED_REF_CODE_KEY] = cached_ref_code
                     continue
+            target_sr = int(self._config.speaker_encoder_config.sample_rate)
+            if int(sr) != target_sr:
+                resampler = self._get_resampler(int(sr), target_sr)
+                wav = resampler.resample(wav.astype(np.float32), orig_sr=int(sr))
+                sr = target_sr
+            info_dict[NORMALIZED_REF_AUDIO_KEY] = (wav, sr)
             groups.setdefault(int(sr), []).append((info_dict, wav, int(sr)))
 
         if pending_text or pending_ref_text:
