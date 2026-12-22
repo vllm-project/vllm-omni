@@ -1,0 +1,75 @@
+async_chunk: true
+enable_chunked_prefill: true
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      codec_streaming: true
+      codec_chunk_ramp: "2,6"
+      codec_chunk_frames: 24
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    quantization: int8_per_channel_weight_only
+    moe_backend: triton
+    max_num_seqs: 32
+    gpu_memory_utilization: 0.92
+    enforce_eager: false
+    trust_remote_code: false
+    enable_prefix_caching: false
+    async_scheduling: true
+    max_num_batched_tokens: 4096
+    mamba_ssm_cache_dtype: bfloat16
+    max_model_len: 16384
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+      max_cudagraph_capture_size: 4096
+      cudagraph_capture_sizes:
+        - 1
+        - 2
+        - 4
+        - 8
+        - 16
+        - 24
+        - 32
+        - 64
+        - 128
+        - 256
+        - 512
+        - 1024
+        - 2048
+        - 4096
+    output_connectors:
+      to_stage_1: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 1.0
+      top_k: -1
+      top_p: 1.0
+      max_tokens: 9000
+      repetition_penalty: 1.0
+
+  - stage_id: 1
+    devices: "0"
+    max_num_seqs: 32
+    gpu_memory_utilization: 0.06
+    enforce_eager: true
+    trust_remote_code: false
+    enable_prefix_caching: false
+    async_scheduling: true
+    max_num_batched_tokens: 16384
+    max_model_len: 16384
+    input_connectors:
+      from_stage_0: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 16384
+      repetition_penalty: 1.0
+
+platforms:
+  cuda:
+    cuda_mps: true

@@ -1,8 +1,8 @@
 # ZONOS3-Small
 
 Use the [ZONOS3-Small Docker image](https://hub.docker.com/r/vllm/vllm-omni/tags?name=zonos3-small)
-for the model pipeline and both H100 deployment files. The commands below
-run inside that image.
+for the BF16 and INT8 H100 deployment files, or install from this repository
+to also use the 1x H100 NVFP4 profile.
 
 ## Summary
 
@@ -15,8 +15,8 @@ run inside that image.
 
 ## When to use this recipe
 
-Use the single-GPU profile to fit the model and codec on one H100 with INT8
-expert weights. Use two H100s to keep the weights in BF16 and split the
+Use a single-GPU profile to fit the model and codec on one H100 with NVFP4
+or INT8 expert weights. Use two H100s to keep the weights in BF16 and split the
 language model across both GPUs with tensor parallelism (TP).
 
 ## Supported model contract
@@ -45,8 +45,9 @@ them into 44.1 kHz mono audio.
 
 | Profile | Stage 0 | Stage 1 | File under `vllm_omni/deploy/` |
 | --- | --- | --- | --- |
-| 1x H100 80 GB | BF16 linear layers and INT8 W8A16 MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu.yaml` |
-| 2x H100 80 GB | BF16 with TP=2 on GPUs 0 and 1 | Shares GPU 1 via CUDA MPS | `zonos3_small.yaml` |
+| 1x H100 80 GB (NVFP4) | BF16 linear layers and NVFP4 W4A16 CuTe-DSL MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu_nvfp4.yaml` |
+| 1x H100 80 GB (INT8) | BF16 linear layers and INT8 W8A16 CuTe-DSL MoE on GPU 0 | Shares GPU 0 via CUDA MPS | `zonos3_small_1gpu.yaml` |
+| 2x H100 80 GB (BF16) | BF16 with TP=2 on GPUs 0 and 1 | Shares GPU 1 via CUDA MPS | `zonos3_small.yaml` |
 
 ## Software environment
 
@@ -65,11 +66,26 @@ docker run --rm -it --gpus all --ipc=host -p 127.0.0.1:8000:8000 \
   -w /app/vllm-omni vllm/vllm-omni:zonos3-small bash
 ```
 
-Inside the container, choose one of the two profiles below. The server
+Inside the container, choose one of the profiles below. The server
 resolves `Zyphra/ZAC-1-hf` automatically. For a local copy, mount the codec
 directory into the container and set `ZONOS3_CODEC_PATH` to the mounted
-path. Raw waveform inputs require the w2v-BERT teacher
-(`teacher.safetensors`) and ZAC-1 encoder (`codec_encoder.safetensors`).
+path. Checkpoints that include `wave_encoder.safetensors` (such as the
+merged RL release on `Zyphra/ZONOS3-Small`) encode context audio (voice
+references, ASR, translation, and chat inputs) through the wave encoder at
+`refcomp_x_asr` frames per row; audio continuation (`task: "continue"`) and
+earlier checkpoints without a wave encoder use `teacher.safetensors` and
+`codec_encoder.safetensors`.
+
+### One H100 with NVFP4 expert weights
+
+```bash
+vllm serve Zyphra/ZONOS3-Small \
+  --omni \
+  --host 0.0.0.0 \
+  --deploy-config vllm_omni/deploy/zonos3_small_1gpu_nvfp4.yaml \
+  --stage-init-timeout 600 \
+  --port 8000
+```
 
 ### One H100 with INT8 expert weights
 
@@ -88,6 +104,7 @@ vllm serve Zyphra/ZONOS3-Small \
   --omni \
   --host 0.0.0.0 \
   --deploy-config vllm_omni/deploy/zonos3_small.yaml \
+  --stage-init-timeout 600 \
   --port 8000
 ```
 
@@ -204,5 +221,5 @@ audio and timing logs with the results.
 | --- | --- |
 | [Streaming speech](../../docs/serving/speech_api.md) | PCM or WAV via the two-stage [async chunk](../../docs/design/feature/async_chunk.md) pipeline and `SharedMemoryConnector` |
 | CUDA graphs | `FULL_AND_PIECEWISE` for Stage 0 and per-batch and frame-count graphs for the Stage 1 ZAC-1 decoder |
-| [Quantization](../../docs/user_guide/quantization/int8.md) | `int8_per_channel_weight_only` on one H100 with SM90 CuTe-DSL skinny GEMM and W8A16 MoE |
+| Quantization | `nvfp4_per_token` (SM90 CuTe-DSL NVFP4 W4A16 MoE) or `int8_per_channel_weight_only` ([INT8 guide](../../docs/user_guide/quantization/int8.md), W8A16 MoE) on one H100, with BF16 CuTe-DSL skinny GEMM |
 | Tensor parallelism | TP=2 for the BF16 language model on two H100s |

@@ -632,6 +632,16 @@ _OMNI_MODELS = {
         "acoustic",
         "AceMusicFlashAcousticForConditionalGeneration",
     ),
+    "Zonos3SmallForConditionalGeneration": (
+        "zonos3_small",
+        "zonos3_model",
+        "Zonos3SmallForConditionalGeneration",
+    ),
+    "Zonos3CodecDecoderStage": (
+        "zonos3_small",
+        "codec_decoder",
+        "Zonos3CodecDecoderStage",
+    ),
 }
 
 
