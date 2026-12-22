@@ -3,6 +3,7 @@
 """Live session deploy/pipeline config and how it reaches the engine args."""
 
 import dataclasses
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -47,12 +48,41 @@ def test_deploy_config_requires_every_key(key):
     ("override", "match"),
     [
         pytest.param({"session_cap": 2}, "Unknown live_session_config keys", id="unknown-key"),
-        pytest.param({"session_lifetime_s": 0}, "session_lifetime_s must be a positive number", id="lifetime-zero"),
-        pytest.param({"max_sessions": None}, "max_sessions must be a positive number", id="max-sessions-null"),
-        pytest.param({"max_sessions": 0}, "max_sessions must be a positive number", id="max-sessions-zero"),
+        pytest.param(
+            {"session_lifetime_s": 0}, "session_lifetime_s must be a finite positive number", id="lifetime-zero"
+        ),
+        pytest.param(
+            {"session_lifetime_s": math.nan},
+            "session_lifetime_s must be a finite positive number",
+            id="lifetime-nan",
+        ),
+        pytest.param(
+            {"session_lifetime_s": math.inf},
+            "session_lifetime_s must be a finite positive number",
+            id="lifetime-inf",
+        ),
+        pytest.param({"session_lifetime_s": 30.5}, "session_lifetime_s must be an integer", id="lifetime-float"),
+        pytest.param({"max_sessions": None}, "max_sessions must be a finite positive number", id="max-sessions-null"),
+        pytest.param({"max_sessions": 0}, "max_sessions must be a finite positive number", id="max-sessions-zero"),
         pytest.param({"max_sessions": 1.5}, "max_sessions must be an integer", id="max-sessions-float"),
-        pytest.param({"max_input_backlog_s": 0}, "max_input_backlog_s must be a positive number", id="backlog-zero"),
-        pytest.param({"max_input_backlog_s": -1}, "max_input_backlog_s must be a positive number", id="backlog-neg"),
+        pytest.param(
+            {"max_input_backlog_s": 0}, "max_input_backlog_s must be a finite positive number", id="backlog-zero"
+        ),
+        pytest.param(
+            {"max_input_backlog_s": -1},
+            "max_input_backlog_s must be a finite positive number",
+            id="backlog-neg",
+        ),
+        pytest.param(
+            {"max_input_backlog_s": math.nan},
+            "max_input_backlog_s must be a finite positive number",
+            id="backlog-nan",
+        ),
+        pytest.param(
+            {"max_input_backlog_s": math.inf},
+            "max_input_backlog_s must be a finite positive number",
+            id="backlog-inf",
+        ),
     ],
 )
 def test_deploy_config_rejects(override, match):
