@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Text startup probes use deployment defaults and finish without audio."""
+"""Local and WebSocket startup probes for text and video sessions."""
 
 import json
 from dataclasses import dataclass, field
@@ -81,6 +81,14 @@ class _Socket:
         return json.dumps(self.received.pop(0))
 
 
+def _mock_websocket(monkeypatch, socket):
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(websockets, "connect", lambda *args, **kwargs: socket)
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda: client_class(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
+    )
+
+
 @pytest.mark.asyncio
 async def test_websocket_text_warmup_seeds_before_open_and_closes_normally(monkeypatch):
     omni = _Omni(1, 1, 0)
@@ -106,11 +114,7 @@ async def test_websocket_text_warmup_seeds_before_open_and_closes_normally(monke
             {"type": "session.closed"},
         ]
     )
-    client_class = httpx.AsyncClient
-    monkeypatch.setattr(websockets, "connect", lambda *args, **kwargs: socket)
-    monkeypatch.setattr(
-        httpx, "AsyncClient", lambda: client_class(transport=httpx.MockTransport(lambda request: httpx.Response(200)))
-    )
+    _mock_websocket(monkeypatch, socket)
     await warmup._warmup_duplex_realtime(app, _Args(), 1)
     session = socket.sent[0]["session"]
     assert isinstance(session, dict)
@@ -120,3 +124,44 @@ async def test_websocket_text_warmup_seeds_before_open_and_closes_normally(monke
     assert socket.sent[-1]["type"] == "session.close"
     assert not socket.received
     assert app.state.duplex_warmup_done.is_set()
+
+
+@pytest.mark.asyncio
+async def test_video_warmup_uses_same_turn_and_commit_on_both_transports(monkeypatch):
+    class VideoPlugin:
+        def capabilities(self, *, max_sessions):
+            return DuplexCapabilities(
+                required_input_modalities=frozenset({"video"}), supports_core_resumable_request=False
+            )
+
+        def startup_warmup_turn(self):
+            return {
+                "audio": "AQACAA==",
+                "format": "pcm16",
+                "sample_rate_hz": 24000,
+                "instructions": "Ready",
+                "is_speech": True,
+                "video_frames": ["frame"],
+            }
+
+    omni = _Omni(2, 2, 0)
+    omni.engine.plugin = VideoPlugin()
+    socket = _Socket([{"type": "session.created"}, {"type": "response.output_audio.delta"}, {"type": "session.closed"}])
+    _mock_websocket(monkeypatch, socket)
+    await warmup._warmup_duplex_realtime(_app(omni, 1), _Args(), 4)
+    await warmup._warmup_duplex_realtime(_app(omni, 2), _Args(), 4)
+
+    opened, append, commit, closed = socket.sent
+    session = opened["session"]
+    assert isinstance(session, dict)
+    assert {k: v for k, v in session.items() if k not in {"session_id", "model"}} == omni.configs[0]
+    assert session["instructions"] == "Ready"
+    assert session["extra_body"] == {"auto_response": True}
+    (handle,) = omni.handles
+    ((audio, kwargs),) = handle.appends
+    assert audio == b"\x01\x00\x02\x00"
+    assert append == {"type": "input_audio_buffer.append", "audio": "AQACAA==", **kwargs}
+    assert kwargs["video_frames"] == ["frame"]
+    assert handle.commits == [{"final": True, "create_response": True}]
+    assert commit == {"type": "input_audio_buffer.commit", **handle.commits[0]}
+    assert closed["type"] == "session.close" and handle.closed

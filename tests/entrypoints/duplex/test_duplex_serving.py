@@ -118,20 +118,14 @@ class FakeHandle:
     def _latest_accepted_session(self) -> tuple[int, dict[str, object] | None]:
         return self._outbox.latest_accepted_session()
 
-    def _observation_seq(self) -> int:
-        return self._outbox.observation_seq()
+    def _begin_session_update(self, event_id: str) -> None:
+        self._outbox.begin_session_update(event_id)
 
-    async def _wait_for_observation(self, seen: int) -> bool:
-        return await self._outbox.wait_for_observation(seen)
+    def _cancel_session_update(self, event_id: str) -> None:
+        self._outbox.cancel_session_update(event_id)
 
-    def _arm_observation_retention(self, after_seq: int, event_id: str) -> None:
-        self._outbox.arm_observation_retention(after_seq, event_id)
-
-    def _disarm_observation_retention(self) -> None:
-        self._outbox.disarm_observation_retention()
-
-    def _retained_observations_after(self, seq: int) -> tuple[DuplexEvent, ...]:
-        return self._outbox.retained_observations_after(seq)
+    async def _wait_for_session_update(self) -> None:
+        await self._outbox.wait_for_session_update()
 
     async def submit(self, command: commands.DuplexCommand) -> None:
         if self.closed:
@@ -425,6 +419,33 @@ async def test_config_timeout_and_first_message_validation() -> None:
     await asyncio.wait_for(task, timeout=2.0)
     assert ws.sent[0]["error"]["code"] == "invalid_json"
     assert omni.opened == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("autostart", [True, False])
+async def test_event_limit_counts_utf8_bytes_before_parsing(monkeypatch, autostart: bool) -> None:
+    omni = FakeOmni()
+    handler = _handler(omni)
+    ws = FakeWebSocket({"model": "demo", "autostart": str(int(autostart))})
+    raw = json.dumps(_session_update(instructions="语言"), ensure_ascii=False)
+    monkeypatch.setattr("vllm_omni.entrypoints.duplex.serving.MAX_EVENT_BYTES", len(raw.encode()) - 1)
+    ws.feed(raw)
+    ws.disconnect()
+    await asyncio.wait_for(handler.handle_realtime_session(ws), timeout=2)
+    assert [event["error"]["code"] for event in ws.sent if event["type"] == "error"] == ["event_too_large"]
+    assert len(omni.opened) == int(autostart)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", ["[]", "{}", '{"type": 42}'])
+async def test_invalid_first_event_does_not_open_a_session(raw: str) -> None:
+    omni = FakeOmni()
+    ws = FakeWebSocket()
+    ws.feed(raw)
+    ws.disconnect()
+    await asyncio.wait_for(_handler(omni).handle_realtime_session(ws), timeout=2)
+    assert ws.sent[0]["error"]["code"] == "bad_event"
+    assert not omni.opened
 
 
 @pytest.mark.asyncio
@@ -1007,6 +1028,29 @@ async def test_unrelated_error_does_not_release_an_update_that_omitted_event_id(
 
 
 @pytest.mark.asyncio
+async def test_failed_update_submission_releases_the_next_append(monkeypatch: pytest.MonkeyPatch) -> None:
+    omni = FakeOmni()
+    ws, handle, task = await _open(_handler(omni), omni)
+    submit = handle.submit
+
+    async def reject_update(command: commands.DuplexCommand) -> None:
+        if isinstance(command, commands.UpdateSession):
+            raise DuplexSessionError("queue full", code="queue_full", session_id=handle.session_id)
+        await submit(command)
+
+    monkeypatch.setattr(handle, "submit", reject_update)
+    try:
+        ws.feed(_session_update(input_audio_format="pcm_f32le"))
+        ws.feed(_append(b"\x00" * 8))
+        error = await ws.wait_for("error")
+        assert error["error"]["code"] == "queue_full"
+        assert _decoded_audio_nbytes(await _next_append(handle)) == 16
+    finally:
+        ws.disconnect()
+        await asyncio.wait_for(task, timeout=2)
+
+
+@pytest.mark.asyncio
 async def test_internal_error_for_this_update_releases_the_following_append() -> None:
     """An uncaught update failure is an ``internal_error`` stamped with that update's id.
 
@@ -1125,11 +1169,7 @@ async def test_an_older_queued_session_updated_does_not_overwrite_a_newer_accept
 
 @pytest.mark.asyncio
 async def test_session_update_outcome_survives_a_burst_of_later_errors() -> None:
-    """Only the settling event is retained. Unrelated errors do not grow that list.
-
-    The acceptance has to outlive a burst of later errors, or the next append
-    waits for an outcome the pump may already have delivered.
-    """
+    """Acceptance survives unrelated errors even when the pump has delivered the update."""
     omni = FakeOmni()
     handler = _handler(omni)
     ws, handle, task = await _open(handler, omni)
@@ -1141,12 +1181,14 @@ async def test_session_update_outcome_survives_a_burst_of_later_errors() -> None
 
         for index in range(8):
             handle.deliver(ErrorEvent(code="unrelated", message=f"before-{index}", related_event_id="other"))
-        assert handle._outbox._retained == []
+        waiting = asyncio.create_task(handle._wait_for_session_update())
+        await asyncio.sleep(0)
+        assert not waiting.done()
 
         handle.deliver(SessionUpdated(session={"input_audio_format": "pcm_f32le"}))
         for index in range(8):
             handle.deliver(ErrorEvent(code="unrelated", message=f"after-{index}", related_event_id="other"))
-        assert len(handle._outbox._retained) == 1
+        await asyncio.wait_for(waiting, timeout=2)
 
         ws.feed(_append(b"\x00" * 8))
         accepted = await _next_append(handle)

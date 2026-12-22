@@ -1029,9 +1029,9 @@ vllm_omni/
 │   │   ├── realtime_input.py        RealtimeEnvelope (query rules, first message), parse_resume_request
 │   │   ├── session_attachment.py    DuplexSessionAttachmentRegistry (resume tokens, replay journal)
 │   │   ├── audio_encoding.py        encode_audio, injected into DuplexOmniEngine for the plugin's data plane
-│   │   ├── openai.py                dispatch_realtime_websocket (turn-based /v1/realtime, when duplex mode is not selected)
 │   │   ├── warmup.py                startup warmup probe; holds native session admission after WebSocket acceptance
 │   │   └── websocket.py             websocket send/close/receive helpers
+│   ├── openai/realtime/serving.py   OpenAIRealtimeHandler (turn-based /v1/realtime)
 │   └── openai/api_server.py         builds DuplexOmni for duplex models; session-backed app state
 ├── protocol/                        SHARED WIRE CODEC (no engine / no model / no transport)
 │   ├── realtime/                    the OpenAI Realtime API itself
@@ -2551,6 +2551,17 @@ cancels its tasks and releases its recordings.
    `omni.detach_session`, engine-owned grace); a superseded socket's
    disconnect is a no-op; a non-resumable session is closed. Takeover sends
    `session.replaced` to the old socket and closes it.
+
+The reader waits for an outstanding `session.update` before translating the
+next update or audio append. The output buffer releases readers when it
+enqueues `session.updated` or an error matching the update's event ID.
+The latest accepted audio defaults are then available even if the writer is
+still sending older events.
+
+Startup warmup uses the same session settings, input units and commit policy
+for the single-frontend WebSocket probe and each multi-frontend local probe.
+Local probes use the same replica placement and resume requirements as client
+admission.
 
 ## Validation
 

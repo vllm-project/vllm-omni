@@ -101,17 +101,13 @@ from vllm_omni.config.stage_config import load_deploy_config
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.engine.stage_runtime import OmniClientConfig
 from vllm_omni.entrypoints.async_omni import ABORT_TIMEOUT_S, AsyncOmni
-from vllm_omni.entrypoints.duplex.openai import (
-    OpenAIRealtimeHandler,
-    _reject_unavailable_realtime_websocket,
-)
 from vllm_omni.entrypoints.duplex.serving import OmniDuplexSessionHandler
 from vllm_omni.entrypoints.duplex.warmup import (
     _warmup_duplex_realtime,
     lookup_duplex_plugin,
     startup_warmup_kind,
 )
-from vllm_omni.entrypoints.duplex_omni import DuplexOmni
+from vllm_omni.entrypoints.duplex_omni import DuplexOmni, multi_frontend_duplex_error
 from vllm_omni.entrypoints.openai import app_state as openai_app_state
 from vllm_omni.entrypoints.openai.app_state import (
     ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL,
@@ -188,6 +184,10 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoListResponse,
     VideoResponse,
     VideoSegmentationResponse,
+)
+from vllm_omni.entrypoints.openai.realtime.serving import (
+    OpenAIRealtimeHandler,
+    _reject_unavailable_realtime_websocket,
 )
 from vllm_omni.entrypoints.openai.rollout_session import (
     RolloutSessionCapacityError,
@@ -2187,18 +2187,10 @@ async def _reject_multi_api_duplex(websocket: WebSocket) -> bool:
     count = getattr(websocket.app.state, "api_server_count", None)
     if count is None or (type(count) is int and count == 1):
         return False
-    error = "Duplex sessions require initialized API worker topology."
+    error: str | None = "Duplex sessions require initialized API worker topology."
     if type(count) is int and count > 1:
-        engine_client = getattr(websocket.app.state, "engine_client", None)
-        config = getattr(engine_client, "duplex_session_config", None)
-        capabilities = getattr(engine_client, "duplex_capabilities", None)
-        if getattr(config, "replica_policy", None) != "least_sessions":
-            error = "Duplex sessions with multiple API workers require replica_policy=least_sessions."
-        elif getattr(capabilities, "supports_session_resume", None) is not False:
-            # Session credentials and replay state are local to each frontend;
-            # the shared socket cannot route reconnects back to their owner.
-            error = "Duplex session resume routing across API workers is not supported."
-        else:
+        error = multi_frontend_duplex_error(getattr(websocket.app.state, "engine_client", None))
+        if error is None:
             return False
     await websocket.accept()
     await websocket.send_json(

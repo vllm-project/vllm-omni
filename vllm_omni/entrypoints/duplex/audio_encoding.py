@@ -20,7 +20,7 @@ def encode_audio(
 ) -> str | None:
     """Encode a model audio tensor/array into base64 in ``response_format``.
 
-    Fast-paths ``pcm`` at normal speed directly via ``_float32_to_pcm16_bytes`` and
+    Fast-paths ``pcm`` at normal speed directly via ``float32_to_pcm16_bytes`` and
     ``pybase64`` (or zero-copy for pre-quantized ``int16``) without instantiating
     ``AudioMixin`` / ``CreateAudio`` per duplex frame.
     """
@@ -32,7 +32,6 @@ def encode_audio(
         eff_speed = float(speed) if isinstance(speed, int | float) and speed > 0 else 1.0
         fmt_lower = response_format.lower() if isinstance(response_format, str) else ""
 
-        # Zero-overhead fast path for realtime PCM streaming (bit-exact with AudioMixin._float32_to_pcm16_bytes).
         if fmt_lower == "pcm" and eff_speed == 1.0:
             if isinstance(audio_data, torch.Tensor):
                 t = audio_data.detach().cpu()
@@ -44,9 +43,9 @@ def encode_audio(
             if arr.dtype == np.int16:
                 pcm_bytes = np.ascontiguousarray(arr, dtype="<i2").tobytes()
             else:
-                from vllm_omni.entrypoints.openai.audio_utils_mixin import _float32_to_pcm16_bytes
+                from vllm_omni.utils.audio import float32_to_pcm16_bytes
 
-                pcm_bytes = _float32_to_pcm16_bytes(arr.astype(np.float32, copy=False))
+                pcm_bytes = float32_to_pcm16_bytes(arr.astype(np.float32, copy=False))
             return base64.b64encode(pcm_bytes).decode("ascii")
 
         from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin

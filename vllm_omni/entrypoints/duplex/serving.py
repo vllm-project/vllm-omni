@@ -26,10 +26,9 @@ from functools import partial
 from fastapi import WebSocket, WebSocketDisconnect
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.commands import DuplexCommand, DuplexCommandError, UpdateSession
+from vllm_omni.engine.duplex.commands import AppendAudio, DuplexCommand, DuplexCommandError, UpdateSession
 from vllm_omni.engine.duplex.events import (
     DuplexEvent,
-    ErrorEvent,
     SessionClosed,
     SessionCreated,
     SessionReplaced,
@@ -41,6 +40,7 @@ from vllm_omni.engine.duplex.events import (
 )
 from vllm_omni.engine.duplex.json_utils import json_loads
 from vllm_omni.engine.duplex.messages import DuplexSessionError
+from vllm_omni.engine.duplex.realtime_commands import is_session_update
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope, ResumeRequest, parse_resume_request
 from vllm_omni.entrypoints.duplex.session_attachment import (
     DuplexDetachedAttachment,
@@ -98,45 +98,20 @@ class _ResumeCredentials:
     resume_token: str
 
 
-@dataclass(frozen=True)
-class _PendingSessionUpdate:
-    """A ``session.update`` submitted to the engine and not yet accepted or rejected."""
-
-    event_id: str | None
-    #: ``_observation_seq`` sampled before ``submit``, so the outcome is visible.
-    after_seq: int
-
-
-def _error_answers_session_update(event: ErrorEvent, event_id: str | None) -> bool:
-    # An update with no id must not match every error that also has none.
-    # ``_submit_command`` stamps an id when the client omits one, and the
-    # engine echoes that id on the rejection.
-    return bool(event_id) and event.related_event_id == event_id
-
-
-def _session_update_outcome(
-    events: tuple[DuplexEvent, ...], event_id: str | None
-) -> SessionUpdated | ErrorEvent | None:
-    """First acceptance, or the error that answers this update. Other errors are skipped."""
-    for event in events:
-        if isinstance(event, SessionUpdated):
-            return event
-        if isinstance(event, ErrorEvent) and _error_answers_session_update(event, event_id):
-            return event
-    return None
-
-
-def _wire_event_awaits_session_update(payload: Mapping[str, object]) -> bool:
-    """Whether this client event has to wait for an in-flight ``session.update``.
-
-    ``turn.signal`` and ``signal_turn`` with ``event`` ``session.update`` become
-    ``UpdateSession`` in translate. The wait runs first, so those aliases have
-    to be recognized here or a second update can replace the pending outcome.
-    """
-    event_type = payload.get("type")
-    if event_type in {"input_audio_buffer.append", "session.update"}:
-        return True
-    return event_type in {"turn.signal", "signal_turn"} and payload.get("event") == "session.update"
+async def _parse_wire_event(raw: str, send_json: SendJson, *, first: bool = False) -> dict[str, object] | None:
+    if len(raw) > MAX_EVENT_BYTES or (len(raw) * 4 > MAX_EVENT_BYTES and len(raw.encode("utf-8")) > MAX_EVENT_BYTES):
+        await send_json(RealtimeEnvelope.error_payload("event_too_large", "Duplex event too large"))
+        return None
+    try:
+        payload = json_loads(raw)
+    except ValueError:
+        message = "Invalid JSON in session.update" if first else "Invalid JSON event"
+        await send_json(RealtimeEnvelope.error_payload("invalid_json", message))
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):
+        await send_json(RealtimeEnvelope.error_payload("bad_event", "Duplex event must be a JSON object with a type"))
+        return None
+    return payload
 
 
 class OmniDuplexSessionHandler:
@@ -166,9 +141,6 @@ class OmniDuplexSessionHandler:
         #: the session ends.
         self._live_envelopes: dict[str, RealtimeEnvelope] = {}
         self._pumps: dict[str, asyncio.Task[None]] = {}
-        #: One submitted ``session.update`` whose ``session.updated`` or rejection
-        #: is not yet visible. The next format-dependent append waits on it.
-        self._pending_session_updates: dict[str, _PendingSessionUpdate] = {}
         #: Last accepted-session generation applied to each live envelope.
         #: Reader and pump both apply "latest if newer" from the outbox.
         self._applied_accepted_session_seq: dict[str, int] = {}
@@ -216,7 +188,7 @@ class OmniDuplexSessionHandler:
             await self._drain_terminal_pump(attachment)
         except WebSocketDisconnect:
             if attachment is not None:
-                await self._on_disconnect(attachment)
+                await self._on_disconnect(attachment.handle, attachment.generation)
         except Exception as exc:
             logger.exception("Duplex websocket session failed: %s", exc)
             if attachment is not None and await self._attachment_registry.is_current_attachment(
@@ -236,15 +208,7 @@ class OmniDuplexSessionHandler:
         if raw is None:
             await send_json(envelope.error_payload("config_timeout", "Timeout waiting for session.update"))
             return None
-        try:
-            first = json_loads(raw)
-        except ValueError:
-            await send_json(envelope.error_payload("invalid_json", "Invalid JSON in session.update"))
-            return None
-        if not isinstance(first, dict):
-            await send_json(envelope.error_payload("bad_event", "Realtime event must be a JSON object"))
-            return None
-        return first
+        return await _parse_wire_event(raw, send_json, first=True)
 
     # ------------------------------------------------------------------ #
     # Handshake                                                           #
@@ -561,7 +525,6 @@ class OmniDuplexSessionHandler:
             self._pumps.pop(session_id, None)
             self._resync_required_sessions.discard(session_id)
             self._live_envelopes.pop(session_id, None)
-            self._pending_session_updates.pop(session_id, None)
             self._applied_accepted_session_seq.pop(session_id, None)
             attachment = None
             with suppress(Exception):
@@ -646,7 +609,7 @@ class OmniDuplexSessionHandler:
             if is_handshake:
                 await self._close_undeliverable_session(session_id)
                 return
-            await self._detach_current_attachment(session_id)
+            await self._on_disconnect(self._omni.get_session(session_id), None)
             return
         if is_handshake and not transport_delivered:
             # Reader detached before the pump reached ``session.created``.
@@ -667,28 +630,6 @@ class OmniDuplexSessionHandler:
             return
         with suppress(DuplexSessionError):
             await handle.close(reason="session_created_undelivered")
-
-    async def _detach_current_attachment(self, session_id: str) -> None:
-        """Disconnect semantics for the socket currently attached to ``session_id``.
-
-        The pump is session-scoped and outlives any one connection, so it can
-        only name the session: the registry detaches whichever socket is
-        attached, which is the one whose send just failed.
-        """
-        handle = self._omni.get_session(session_id)
-        if handle is None or handle.closed:
-            return
-        if handle.capabilities.supports_session_resume:
-            # The lease generation comes with the dropped attachment, captured
-            # under the registry lock: the shared handle may already carry the
-            # generation of a resume that is waiting to activate behind this
-            # very send, and that lease is not ours to detach.
-            released = await self._attachment_registry.release_attachment(session_id, attachment_generation=None)
-            if released is not None:
-                await self._detach_lease(released)
-            return
-        with suppress(DuplexSessionError):
-            await handle.close(reason="disconnect")
 
     # ------------------------------------------------------------------ #
     # Inbound                                                             #
@@ -715,20 +656,10 @@ class OmniDuplexSessionHandler:
                 # Nothing from this socket for the idle window: same as a
                 # disconnect (engine grace for resumable sessions); the engine
                 # lease decides whether the session itself expires.
-                await self._on_disconnect(attachment)
+                await self._on_disconnect(attachment.handle, attachment.generation)
                 return
-            if len(raw) > MAX_EVENT_BYTES or (
-                len(raw) * 4 > MAX_EVENT_BYTES and len(raw.encode("utf-8")) > MAX_EVENT_BYTES
-            ):
-                await send_json(envelope.error_payload("event_too_large", "Duplex event too large"))
-                continue
-            try:
-                payload = json_loads(raw)
-            except ValueError:
-                await send_json(envelope.error_payload("invalid_json", "Invalid JSON event"))
-                continue
-            if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):
-                await send_json(envelope.error_payload("bad_event", "Duplex event must be a JSON object with a type"))
+            payload = await _parse_wire_event(raw, send_json)
+            if payload is None:
                 continue
             if envelope.is_envelope_event(payload):
                 await self._handle_envelope_event(attachment, envelope, payload, send_json)
@@ -766,15 +697,8 @@ class OmniDuplexSessionHandler:
         payload: dict[str, object],
         send_json: SendJson,
     ) -> None:
-        # An append that omits its format has to see the outcome of a
-        # session.update already submitted on this connection. Acceptance may
-        # still be inside the engine, so it is not enough that a
-        # session.updated is sitting in the outbox. A later update waits too,
-        # so only one update is in flight. ``turn.signal`` / ``signal_turn``
-        # with ``event: session.update`` are the same command, but translate
-        # is what recognizes them, and that runs after this wait.
-        if _wire_event_awaits_session_update(payload):
-            await self._wait_for_pending_session_update(attachment.handle)
+        if payload.get("type") == AppendAudio.wire_type or is_session_update(payload):
+            await attachment.handle._wait_for_session_update()
             if attachment.handle.closed:
                 return
             # The wait can outlive this socket. A resume that took over in
@@ -796,36 +720,6 @@ class OmniDuplexSessionHandler:
             return
         await self._submit_command(attachment, envelope, command, send_json)
 
-    async def _wait_for_pending_session_update(self, handle: DuplexSessionHandle) -> None:
-        """Block until the in-flight ``session.update`` is accepted or rejected.
-
-        The outcome is the ``session.updated`` or matching ``error`` the engine
-        enqueued. This does not wait for the pump to send that event.
-        """
-        session_id = handle.session_id
-        while True:
-            pending = self._pending_session_updates.get(session_id)
-            if pending is None or handle.closed:
-                return
-            seen = handle._observation_seq()
-            # The acceptance stays on the retained list, so a burst of later
-            # errors cannot drop it before this waiter runs.
-            outcome = _session_update_outcome(handle._retained_observations_after(pending.after_seq), pending.event_id)
-            if isinstance(outcome, SessionUpdated):
-                self._apply_latest_accepted_session(session_id, handle)
-                self._clear_pending_session_update(handle)
-                return
-            if isinstance(outcome, ErrorEvent):
-                self._clear_pending_session_update(handle)
-                return
-            if not await handle._wait_for_observation(seen):
-                self._clear_pending_session_update(handle)
-                return
-
-    def _clear_pending_session_update(self, handle: DuplexSessionHandle) -> None:
-        self._pending_session_updates.pop(handle.session_id, None)
-        handle._disarm_observation_retention()
-
     def _apply_latest_accepted_session(self, session_id: str, handle: DuplexSessionHandle) -> None:
         """Apply wire defaults from the newest accepted session, if not already applied."""
         seq, session_payload = handle._latest_accepted_session()
@@ -844,39 +738,34 @@ class OmniDuplexSessionHandler:
         command: DuplexCommand,
         send_json: SendJson,
     ) -> None:
-        after_seq: int | None = None
+        event_id = None
         if isinstance(command, UpdateSession):
             # The engine only echoes ``event_id``. Without one, a rejection is
             # indistinguishable from an earlier error that also has none.
             event_id = command.event_id or new_event_id()
             if command.event_id != event_id:
                 command = replace(command, event_id=event_id)
-            after_seq = attachment.handle._observation_seq()
-            attachment.handle._arm_observation_retention(after_seq, event_id)
+            attachment.handle._begin_session_update(event_id)
         try:
             await attachment.handle.submit(command)
-        except DuplexSessionError as exc:
-            if after_seq is not None:
-                attachment.handle._disarm_observation_retention()
+        except (DuplexSessionError, asyncio.CancelledError) as exc:
+            if event_id is not None:
+                attachment.handle._cancel_session_update(event_id)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             await send_json(envelope.error_payload(exc.code, str(exc), event_id=command.event_id))
-            return
-        if after_seq is not None:
-            self._pending_session_updates[attachment.handle.session_id] = _PendingSessionUpdate(
-                event_id=command.event_id,
-                after_seq=after_seq,
-            )
 
     # ------------------------------------------------------------------ #
     # Disconnect                                                          #
     # ------------------------------------------------------------------ #
 
-    async def _on_disconnect(self, attachment: _Attachment) -> None:
-        handle = attachment.handle
-        if handle.closed:
+    async def _on_disconnect(self, handle: DuplexSessionHandle | None, generation: int | None) -> None:
+        """Detach the reader's generation, or the current socket on a session pump send failure."""
+        if handle is None or handle.closed:
             return
         if handle.capabilities.supports_session_resume:
             released = await self._attachment_registry.release_attachment(
-                handle.session_id, attachment_generation=attachment.generation
+                handle.session_id, attachment_generation=generation
             )
             if released is not None:
                 # Engine-owned disconnect grace: expiry arrives as session.expired.

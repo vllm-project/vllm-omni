@@ -16,17 +16,17 @@ from starlette.datastructures import State
 from starlette.websockets import WebSocketDisconnect
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 
-import vllm_omni.entrypoints.duplex.openai as duplex_openai
+import vllm_omni.entrypoints.openai.realtime.serving as realtime_serving
 from vllm_omni.config import stage_config
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig, StagePipelineConfig
 from vllm_omni.engine.duplex.config import DuplexCapabilities
-from vllm_omni.entrypoints.duplex.openai import OpenAIRealtimeHandler
 from vllm_omni.entrypoints.duplex.serving import OmniDuplexSessionHandler
 from vllm_omni.entrypoints.duplex.warmup import wait_for_duplex_warmup
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 from vllm_omni.entrypoints.openai import api_server
 from vllm_omni.entrypoints.openai.realtime import connection as realtime_connection
+from vllm_omni.entrypoints.openai.realtime.serving import OpenAIRealtimeHandler
 from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -176,7 +176,7 @@ async def test_realtime_handler_passes_both_vad_providers(monkeypatch) -> None:
         return None
 
     monkeypatch.setattr(realtime_connection, "OpenAIFullDuplexConnection", _RecordingConnection)
-    monkeypatch.setattr(duplex_openai, "wait_for_duplex_warmup", _no_warmup)
+    monkeypatch.setattr(realtime_serving, "wait_for_duplex_warmup", _no_warmup)
     config = DuplexSessionRuntimeConfig(
         server_vad_model_path="/silero.onnx",
         semantic_vad_model_path="/smart-turn.onnx",

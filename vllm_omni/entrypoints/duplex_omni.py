@@ -63,6 +63,17 @@ _DEFAULT_CONTROL_TIMEOUT_S = 10.0
 _DEFAULT_OPEN_TIMEOUT_S = 60.0
 
 
+def multi_frontend_duplex_error(engine_client: object) -> str | None:
+    """Return why a frontend cannot independently admit and warm its duplex sessions."""
+    config = getattr(engine_client, "duplex_session_config", None)
+    capabilities = getattr(engine_client, "duplex_capabilities", None)
+    if getattr(config, "replica_policy", None) != "least_sessions":
+        return "Duplex sessions with multiple API workers require replica_policy=least_sessions."
+    if getattr(capabilities, "supports_session_resume", None) is not False:
+        return "Duplex session resume routing across API workers is not supported."
+    return None
+
+
 class _ProcessWorkerRuntime:
     """Entrypoint-owned factory adapter; no frontend object is sent over IPC."""
 
@@ -286,25 +297,14 @@ class DuplexSessionHandle:
         """
         return self._outbox.latest_accepted_session()
 
-    def _observation_seq(self) -> int:
-        """How many ``session.updated`` / ``error`` events this session has enqueued."""
-        return self._outbox.observation_seq()
+    def _begin_session_update(self, event_id: str) -> None:
+        self._outbox.begin_session_update(event_id)
 
-    async def _wait_for_observation(self, seen: int) -> bool:
-        """Wait for a control event newer than ``seen``. False if the outbox is closed."""
-        return await self._outbox.wait_for_observation(seen)
+    def _cancel_session_update(self, event_id: str) -> None:
+        self._outbox.cancel_session_update(event_id)
 
-    def _arm_observation_retention(self, after_seq: int, event_id: str) -> None:
-        """Keep one update's outcome until the serving reader consumes it."""
-        self._outbox.arm_observation_retention(after_seq, event_id)
-
-    def _disarm_observation_retention(self) -> None:
-        """Drop the retained update outcome."""
-        self._outbox.disarm_observation_retention()
-
-    def _retained_observations_after(self, seq: int) -> tuple[DuplexEvent, ...]:
-        """Control events kept for the outstanding update."""
-        return self._outbox.retained_observations_after(seq)
+    async def _wait_for_session_update(self) -> None:
+        await self._outbox.wait_for_session_update()
 
     async def __aenter__(self) -> DuplexSessionHandle:
         return self

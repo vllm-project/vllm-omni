@@ -50,6 +50,20 @@ assert os.environ["HIP_VISIBLE_DEVICES"] == ""
 """)
 
 
+def test_api_server_defers_realtime_connection_import() -> None:
+    _assert_isolated_import_succeeds("""
+import sys
+
+import vllm_omni.entrypoints.openai.api_server
+
+assert "vllm_omni.entrypoints.openai.realtime.connection" not in sys.modules
+from vllm_omni.entrypoints.openai.realtime import OpenAIFullDuplexConnection
+from vllm_omni.entrypoints.openai.realtime import connection
+
+assert OpenAIFullDuplexConnection is connection.OpenAIFullDuplexConnection
+""")
+
+
 def test_turn_based_stack_has_no_duplex_vocabulary() -> None:
     # The generic bases and the turn-based siblings (AsyncOmni / AsyncOmniEngine /
     # Orchestrator) carry no duplex code: importing them must not load the

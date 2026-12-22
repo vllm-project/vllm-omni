@@ -8,7 +8,7 @@ from dataclasses import replace
 import pytest
 
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer, DuplexOutputOverflowError
-from vllm_omni.engine.duplex.events import AudioDelta, ResponseDone, SessionClosed, TranscriptDelta
+from vllm_omni.engine.duplex.events import AudioDelta, ErrorEvent, ResponseDone, SessionClosed, TranscriptDelta
 from vllm_omni.engine.duplex.realtime_events import (
     RealtimeProjectionState,
     project_internal_event,
@@ -128,3 +128,28 @@ async def test_cancelled_waiter_can_be_replaced_and_woken_from_another_thread():
     await asyncio.sleep(0)
     await asyncio.to_thread(output.close)
     assert await asyncio.wait_for(closing, timeout=2) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["rejection", "closure", "submit_failure"])
+async def test_update_wait_survives_reader_cancellation(outcome: str) -> None:
+    output = DuplexOutputBuffer(max_bytes=4096, max_events=8)
+    output.begin_session_update("update")
+    old = asyncio.create_task(output.wait_for_session_update())
+    current = asyncio.create_task(output.wait_for_session_update())
+    await asyncio.sleep(0)
+    old.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await old
+    output.cancel_session_update("stale")
+    await asyncio.to_thread(output.put, ErrorEvent(code="other", message="unrelated", related_event_id="other"))
+    assert not current.done()
+
+    if outcome == "rejection":
+        await asyncio.to_thread(output.put, ErrorEvent(code="bad_event", message="rejected", related_event_id="update"))
+    elif outcome == "closure":
+        await asyncio.to_thread(output.close)
+    else:
+        output.cancel_session_update("update")
+    await asyncio.wait_for(current, timeout=2)
+    await asyncio.wait_for(output.wait_for_session_update(), timeout=2)

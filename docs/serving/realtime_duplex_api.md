@@ -1341,9 +1341,16 @@ before the first client event. Set `autostart=0` or `resume=1` to defer
 that step. Send `session.update` to open a new session with your settings
 or `session.resume` to resume an existing session.
 
-Every message is one JSON object per WebSocket
-text frame, discriminated by `type`. Inbound events are applied in arrival
-order through one per-session mailbox; outbound events preserve that order
+Send one JSON object with a string `type` per WebSocket text frame. The
+15 MiB limit applies to the UTF-8 bytes of each frame, including the first.
+The server returns `event_too_large` for oversized frames and `invalid_json`
+for malformed JSON. It returns `bad_event` if the value is not an object or
+if `type` is missing or is not a string. When the server waits for a first
+message to open a session, these errors end the handshake. An open session
+continues reading events after an error.
+
+Inbound events are applied in arrival order through one per-session mailbox.
+Outbound events preserve that order
 and carry a monotonically increasing `server_event_seq`, which is the replay
 cursor for `session.resume`. Client events may carry an `event_id`, echoed in
 `error.error.event_id` when the event is rejected.

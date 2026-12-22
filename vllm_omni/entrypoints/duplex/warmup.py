@@ -29,6 +29,8 @@ import httpx
 import pybase64 as base64
 from vllm.logger import init_logger
 
+from vllm_omni.entrypoints.duplex_omni import multi_frontend_duplex_error
+
 if TYPE_CHECKING:
     from vllm_omni.engine.duplex.config import DuplexCapabilities
     from vllm_omni.engine.duplex.process_engine import ProcessDuplexEngineClient
@@ -310,6 +312,57 @@ async def wait_for_duplex_warmup(websocket) -> None:
         )
 
 
+class _WarmupCommit(TypedDict, total=False):
+    final: bool
+    create_response: bool
+
+
+@dataclass(frozen=True)
+class _WarmupPlan:
+    session: dict[str, object]
+    audio: str
+    append_kwargs: _WarmupAudioAppendKwargs
+    frames: int
+    commit: _WarmupCommit | None
+    text_only: bool
+
+
+def _warmup_plan(engine_client: DuplexOmni, plugin: object | None, kind: str, frames: int) -> _WarmupPlan:
+    """Use the same session, input units and commit policy on both transports."""
+    video = kind == "video_turn"
+    unit = video_warmup_turn(plugin) if video else warmup_silence_unit(plugin)
+    capabilities = getattr(plugin, "capabilities", None)
+    native_append = (
+        bool(capabilities(max_sessions=1).supports_core_resumable_request) if callable(capabilities) else True
+    )
+    modalities = _warmup_modalities(engine_client)
+    rate = int(cast(int, unit["sample_rate_hz"]))
+    fmt = str(unit["format"])
+    session: dict[str, object] = {
+        "modalities": modalities,
+        "input_audio_format": fmt,
+        "output_audio_format": "pcm16",
+        "sample_rate_hz": rate,
+        "audio": {"input": {"sample_rate_hz": rate}},
+        "idle_timeout_s": DUPLEX_WARMUP_CLIENT_WAIT_S,
+        "turn_detection": None,
+        "extra_body": {"auto_response": video or native_append},
+    }
+    append_kwargs: _WarmupAudioAppendKwargs = {"format": fmt, "sample_rate_hz": rate}
+    commit = None if native_append else _WarmupCommit(final=True)
+    if video:
+        session["instructions"] = unit["instructions"]
+        append_kwargs["is_speech"] = bool(unit["is_speech"])
+        append_kwargs["video_frames"] = cast(list[str], unit["video_frames"])
+        if commit is not None:
+            commit["create_response"] = True
+    text_only = "audio" not in modalities
+    if text_only:
+        session["initial_user_text"] = "Reply briefly with ready."
+        frames = max(frames, engine_client.duplex_capabilities.text_turn_priming_units, 1)
+    return _WarmupPlan(session, str(unit["audio"]), append_kwargs, 1 if video else frames, commit, text_only)
+
+
 async def _warmup_local_duplex(engine_client: DuplexOmni, plugin: object | None, kind: str, warmup_frames: int) -> None:
     """Warm each owned group through this frontend's engine, without HTTP.
 
@@ -317,60 +370,17 @@ async def _warmup_local_duplex(engine_client: DuplexOmni, plugin: object | None,
     cursor over all owned groups without exposing a forced-group API.
     """
     engine = engine_client.engine
-    if (
-        engine_client.duplex_session_config.replica_policy != "least_sessions"
-        or engine_client.duplex_capabilities.supports_session_resume is not False
-    ):
-        logger.warning(
-            "Duplex local warmup skipped: multiple frontends require least_sessions and a non-resumable model."
-        )
+    error = multi_frontend_duplex_error(engine_client)
+    if error is not None:
+        logger.warning("Duplex local warmup skipped: %s", error)
         return
     if engine.duplex_frontend_max_sessions == 0:
         return
     group_count = engine.duplex_frontend_group_count
-    unit = warmup_silence_unit(plugin)
-    capabilities = getattr(plugin, "capabilities", None)
-    native_append = (
-        bool(capabilities(max_sessions=1).supports_core_resumable_request) if callable(capabilities) else True
-    )
-    session: dict[str, object] = {
-        "modalities": _warmup_modalities(engine_client),
-        "input_audio_format": unit["format"],
-        "output_audio_format": "pcm16",
-        "sample_rate_hz": unit["sample_rate_hz"],
-        "audio": {"input": {"sample_rate_hz": unit["sample_rate_hz"]}},
-        "idle_timeout_s": DUPLEX_WARMUP_CLIENT_WAIT_S,
-        "turn_detection": None,
-        "extra_body": {"auto_response": native_append},
-    }
-    audio = base64.b64decode(str(unit["audio"]))
-    append_kwargs: _WarmupAudioAppendKwargs = {
-        "format": str(unit["format"]),
-        "sample_rate_hz": int(cast(int, unit["sample_rate_hz"])),
-    }
-    if kind == "video_turn":
-        turn = video_warmup_turn(plugin)
-        sample_rate_hz = int(cast(int, turn["sample_rate_hz"]))
-        session.update(
-            input_audio_format=str(turn["format"]),
-            sample_rate_hz=sample_rate_hz,
-            audio={"input": {"sample_rate_hz": sample_rate_hz}},
-            instructions=str(turn["instructions"]),
-            extra_body={"auto_response": True},
-        )
-        audio = base64.b64decode(str(turn["audio"]))
-        append_kwargs = {
-            "format": str(turn["format"]),
-            "sample_rate_hz": sample_rate_hz,
-            "is_speech": bool(turn["is_speech"]),
-            "video_frames": cast(list[str], turn["video_frames"]),
-        }
-    text_only = "audio" not in _warmup_modalities(engine_client)
-    if text_only:
-        session["initial_user_text"] = "Reply briefly with ready."
-        warmup_frames = max(warmup_frames, engine_client.duplex_capabilities.text_turn_priming_units, 1)
+    plan = _warmup_plan(engine_client, plugin, kind, warmup_frames)
+    audio = base64.b64decode(plan.audio)
     for group_number in range(group_count):
-        handle = await engine_client.open_session(session, timeout=30)
+        handle = await engine_client.open_session(plan.session, timeout=30)
         saw_audio = asyncio.Event()
         saw_text = asyncio.Event()
         saw_listen = asyncio.Event()
@@ -380,7 +390,7 @@ async def _warmup_local_duplex(engine_client: DuplexOmni, plugin: object | None,
                 if event.type == "error":
                     raise RuntimeError(f"Duplex local warmup rejected: {event}")
                 outcome = classify_warmup_outcome(
-                    event.type, kind=kind, text_only=text_only, response=getattr(event, "response", None)
+                    event.type, kind=kind, text_only=plan.text_only, response=getattr(event, "response", None)
                 )
                 if outcome == WARMUP_OUTCOME_TEXT:
                     saw_text.set()
@@ -394,16 +404,14 @@ async def _warmup_local_duplex(engine_client: DuplexOmni, plugin: object | None,
         text_ready = asyncio.create_task(saw_text.wait())
         listen_ready = asyncio.create_task(saw_listen.wait())
         try:
-            for _ in range(1 if kind == "video_turn" else warmup_frames):
+            for _ in range(plan.frames):
                 if pump.done():
                     pump.result()
-                await asyncio.wait_for(handle.append_audio(audio, **append_kwargs), timeout=30)
+                await asyncio.wait_for(handle.append_audio(audio, **plan.append_kwargs), timeout=30)
                 if kind != "video_turn":
                     await asyncio.sleep(0.08)
-            if not native_append:
-                await asyncio.wait_for(
-                    handle.commit(final=True, create_response=True if kind == "video_turn" else None), timeout=30
-                )
+            if plan.commit is not None:
+                await asyncio.wait_for(handle.commit(**plan.commit), timeout=30)
             done, _ = await asyncio.wait(
                 (pump, audio_ready, text_ready, listen_ready),
                 timeout=DUPLEX_WARMUP_AUDIO_WAIT_S,
@@ -430,7 +438,7 @@ async def _warmup_local_duplex(engine_client: DuplexOmni, plugin: object | None,
                     "Duplex local warmup group %d/%d: %s within %.0f s; nothing warmed.",
                     group_number + 1,
                     group_count,
-                    _warmup_timeout_reason(kind, text_only),
+                    _warmup_timeout_reason(kind, plan.text_only),
                     DUPLEX_WARMUP_AUDIO_WAIT_S,
                 )
             else:
@@ -467,22 +475,18 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
     warmup_done = getattr(app.state, "duplex_warmup_done", None)
     try:
         count = int(getattr(app.state, "api_server_count", None) or getattr(args, "api_server_count", 1) or 1)
+        engine_client = app.state.engine_client
+        plugin = lookup_duplex_plugin(engine_client)
+        kind = startup_warmup_kind(plugin, warmup_frames)
+        if kind is None:
+            return
         if count > 1:
-            engine_client = app.state.engine_client
-            plugin = lookup_duplex_plugin(engine_client)
-            kind = startup_warmup_kind(plugin, warmup_frames)
-            if kind is not None:
-                await _warmup_local_duplex(engine_client, plugin, kind, warmup_frames)
+            await _warmup_local_duplex(engine_client, plugin, kind, warmup_frames)
             return
         try:
             import websockets
         except ImportError:
             logger.warning("Duplex warmup skipped: the 'websockets' package is not installed.")
-            return
-        engine_client = getattr(app.state, "engine_client", None)
-        plugin = lookup_duplex_plugin(engine_client) if engine_client is not None else None
-        kind = startup_warmup_kind(plugin, warmup_frames)
-        if kind is None:
             return
         served = getattr(args, "served_model_name", None)
         if isinstance(served, list | tuple) and served:
@@ -491,29 +495,14 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
             model_name = served
         else:
             model_name = args.model
-        # One silence unit as the engine-side plugin defines it (DuplexOmniEngine.plugin):
-        # the unit's format, rate and length are the model's, not a fixed 16 kHz.
-        unit = warmup_silence_unit(plugin)
-        frame_samples = len(base64.b64decode(str(unit["audio"]))) // 4
-        capabilities = getattr(plugin, "capabilities", None)
-        native_append = (
-            bool(capabilities(max_sessions=1).supports_core_resumable_request) if callable(capabilities) else True
-        )
         from vllm_omni.clients.duplex import build_realtime_url
 
         url = (
             build_realtime_url(f"ws://127.0.0.1:{args.port}/v1/realtime", model_name, autostart=False)
             + "&vllm_omni_warmup=1"
         )
-        if kind == "video_turn":
-            logger.info(
-                "Duplex warmup starting: one %.2f s audio chunk and one %dx%d frame.",
-                _WARMUP_AUDIO_SECONDS,
-                _WARMUP_FRAME_WIDTH,
-                _WARMUP_FRAME_HEIGHT,
-            )
-        else:
-            logger.info("Duplex warmup starting: %d silent frames of %d samples.", warmup_frames, frame_samples)
+        plan = _warmup_plan(engine_client, plugin, kind, warmup_frames)
+        logger.info("Duplex warmup starting: %s, %d frame(s).", kind, plan.frames)
         start = time.time()
         # The socket is bound before uvicorn finishes starting, so a plain
         # connect can be accepted and then reset. Wait for /health first.
@@ -528,35 +517,9 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
             else:
                 logger.warning("Duplex warmup: /health never became ready; skipping warmup.")
                 return
-        session: dict[str, object] = {
-            "session_id": f"warmup-{uuid.uuid4().hex[:8]}",
-            "model": model_name,
-            "modalities": _warmup_modalities(engine_client),
-            "input_audio_format": "pcm_f32le",
-            "output_audio_format": "pcm16",
-            "idle_timeout_s": DUPLEX_WARMUP_CLIENT_WAIT_S,
-            "turn_detection": None,
-            "extra_body": {"auto_response": native_append},
-        }
-        if kind != "video_turn":
-            session["input_audio_format"] = unit["format"]
-            session["sample_rate_hz"] = unit["sample_rate_hz"]
-            session["audio"] = {"input": {"sample_rate_hz": unit["sample_rate_hz"]}}
-        spoken_turn = video_warmup_turn(plugin) if kind == "video_turn" else None
-        if spoken_turn is not None:
-            # auto_response matches the web demo: a commit must actually start a turn.
-            session["input_audio_format"] = spoken_turn["format"]
-            session["sample_rate_hz"] = spoken_turn["sample_rate_hz"]
-            session["audio"] = {"input": {"sample_rate_hz": spoken_turn["sample_rate_hz"]}}
-            session["instructions"] = spoken_turn["instructions"]
-            session["extra_body"] = {"auto_response": True}
-        text_only = "audio" not in _warmup_modalities(engine_client)
-        if text_only:
-            session["initial_user_text"] = "Reply briefly with ready."
-            warmup_frames = max(warmup_frames, engine_client.duplex_capabilities.text_turn_priming_units, 1)
+        session = {**plan.session, "session_id": f"warmup-{uuid.uuid4().hex[:8]}", "model": model_name}
         async with websockets.connect(url, max_size=64 * 1024 * 1024, open_timeout=10) as ws:
             await ws.send(json.dumps({"type": "session.update", "session": session}))
-            sent = 0
 
             async def _recv_until(predicate, timeout_s: float) -> bool:
                 deadline = time.monotonic() + timeout_s
@@ -573,39 +536,13 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
             if not await _recv_until(lambda e: e.get("type") == "session.created", 30):
                 logger.warning("Duplex warmup: no session.created within 30 s; aborting warmup.")
                 return
-            if spoken_turn is not None:
-                await ws.send(
-                    json.dumps(
-                        {
-                            "type": "input_audio_buffer.append",
-                            "audio": spoken_turn["audio"],
-                            "format": spoken_turn["format"],
-                            "sample_rate_hz": spoken_turn["sample_rate_hz"],
-                            "is_speech": spoken_turn["is_speech"],
-                            "video_frames": spoken_turn["video_frames"],
-                        }
-                    )
-                )
-                sent = 1
-            else:
-                while sent < warmup_frames:
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "input_audio_buffer.append",
-                                "audio": unit["audio"],
-                                "format": unit["format"],
-                                "sample_rate_hz": unit["sample_rate_hz"],
-                            }
-                        )
-                    )
-                    sent += 1
+            append = json.dumps({"type": "input_audio_buffer.append", "audio": plan.audio, **plan.append_kwargs})
+            for _ in range(plan.frames):
+                await ws.send(append)
+                if kind != "video_turn":
                     await asyncio.sleep(0.08)
-            if not native_append:
-                commit: dict[str, object] = {"type": "input_audio_buffer.commit", "final": True}
-                if kind == "video_turn":
-                    commit["create_response"] = True
-                await ws.send(json.dumps(commit))
+            if plan.commit is not None:
+                await ws.send(json.dumps({"type": "input_audio_buffer.commit", **plan.commit}))
 
             # First output audio means Code2Wav ran, so the Talker compile
             # ahead of it has run too. Do not wait out the whole utterance.
@@ -616,7 +553,7 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
                 _recv_event,
                 DUPLEX_WARMUP_AUDIO_WAIT_S,
                 kind=kind,
-                text_only=text_only,
+                text_only=plan.text_only,
             )
             if outcome == WARMUP_OUTCOME_LISTEN:
                 logger.info(
@@ -626,7 +563,7 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
             elif outcome == WARMUP_OUTCOME_TIMEOUT:
                 logger.warning(
                     "Duplex warmup: %s within %.0f s; nothing warmed.",
-                    _warmup_timeout_reason(kind, text_only),
+                    _warmup_timeout_reason(kind, plan.text_only),
                     DUPLEX_WARMUP_AUDIO_WAIT_S,
                 )
             # Close the session EXPLICITLY: a bare websocket close parks the
@@ -649,13 +586,13 @@ async def _warmup_duplex_realtime(app, args, warmup_frames: int) -> None:
             logger.info(
                 "Duplex warmup finished in %.1f s (%d frames, %s).",
                 time.time() - start,
-                sent,
+                plan.frames,
                 {
                     WARMUP_OUTCOME_AUDIO: "first audio received",
                     WARMUP_OUTCOME_TEXT: "text response completed",
                     WARMUP_OUTCOME_LISTEN: "model listened; no audio warmed",
                     WARMUP_OUTCOME_TIMEOUT: (
-                        f"{_warmup_timeout_reason(kind, text_only)} within the wait; nothing warmed"
+                        f"{_warmup_timeout_reason(kind, plan.text_only)} within the wait; nothing warmed"
                     ),
                 }[outcome],
             )

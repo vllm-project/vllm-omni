@@ -3,19 +3,11 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from fastapi import WebSocket
-from vllm.logger import init_logger
 from vllm.utils import random_uuid
 
 from vllm_omni.engine.duplex.turn_detection import SileroVADBackendProvider, SmartTurnBackendProvider
 from vllm_omni.entrypoints.duplex.warmup import wait_for_duplex_warmup
-
-logger = init_logger(__name__)
-
-# Keep OpenAI connection imports in the handlers: openai/__init__.py imports
-# api_server, which imports this module.
 
 
 async def reject_realtime_websocket(websocket: WebSocket, message: str) -> None:
@@ -55,7 +47,7 @@ class OpenAIRealtimeHandler:
         self._semantic_vad_backend_provider = SmartTurnBackendProvider(model_path=semantic_model_path)
 
     @classmethod
-    def from_engine_client(cls, engine_client: Any) -> OpenAIRealtimeHandler:
+    def from_engine_client(cls, engine_client: object) -> OpenAIRealtimeHandler:
         backend_engine = getattr(engine_client, "engine", engine_client)
         duplex_session_config = getattr(backend_engine, "duplex_session_config", None)
         return cls(

@@ -143,6 +143,17 @@ def build_append_audio(
 # ---- translation ----
 
 
+_TURN_SIGNAL_TYPES = ("turn.signal", "signal_turn")
+
+
+def is_session_update(payload: Mapping[str, object]) -> bool:
+    """Recognize updates before decoding an event against the current session defaults."""
+    event_type = payload.get("type")
+    return event_type == UpdateSession.wire_type or (
+        event_type in _TURN_SIGNAL_TYPES and payload.get("event") == UpdateSession.wire_type
+    )
+
+
 def translate_realtime_command(
     payload: Mapping[str, object],
     *,
@@ -160,7 +171,10 @@ def translate_realtime_command(
     if not isinstance(event_type, str):
         raise DuplexCommandError("Duplex event missing string type", code="bad_event", event_id=event_id)
 
-    if event_type == "session.update":
+    if is_session_update(payload):
+        if event_type != UpdateSession.wire_type:
+            patch = payload.get("payload")
+            return UpdateSession(event_id=event_id, patch=dict(patch) if isinstance(patch, dict) else {})
         session = payload.get("session")
         session_payload: Mapping[str, object] = session if isinstance(session, dict) else payload
         rejection = validate_session_payload(session_payload, capabilities=DUPLEX_REALTIME_CAPABILITIES)
@@ -315,7 +329,7 @@ def translate_realtime_command(
     if event_type == "barge_in":
         return BargeIn(event_id=event_id)
 
-    if event_type in {"turn.signal", "signal_turn"}:
+    if event_type in _TURN_SIGNAL_TYPES:
         signal_event = payload.get("event")
         if not isinstance(signal_event, str) or not signal_event:
             raise DuplexCommandError("turn.signal requires event", code="bad_event", event_id=event_id)
@@ -331,8 +345,6 @@ def translate_realtime_command(
                 event_id=event_id,
                 response_id=response_id if isinstance(response_id, str) and response_id else None,
             )
-        if signal_event == "session.update":
-            return UpdateSession(event_id=event_id, patch=signal_payload)
         if signal_event == "conversation.item.create":
             item = signal_payload.get("item")
             if not isinstance(item, dict):
@@ -387,6 +399,7 @@ __all__ = [
     "input_explicitly_non_speech",
     "input_looks_like_speech",
     "input_transcript_from_item",
+    "is_session_update",
     "is_supported_realtime_input_format",
     "json_safe_realtime_payload",
     "normalize_conversation_item",

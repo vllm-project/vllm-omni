@@ -32,6 +32,7 @@ class _Handle:
         self.session_id = session_id
         self.events_queue: asyncio.Queue[SimpleNamespace | None] = asyncio.Queue()
         self.appends = []
+        self.commits = []
         self.closed = False
 
     async def append_audio(self, audio, **kwargs):
@@ -44,6 +45,9 @@ class _Handle:
             return
         event_type = "error" if self.owner.failure == "event" else "response.output_audio.delta"
         self.events_queue.put_nowait(SimpleNamespace(type=event_type))
+
+    async def commit(self, **kwargs):
+        self.commits.append(kwargs)
 
     async def events(self):
         while (event := await self.events_queue.get()) is not None:
