@@ -3551,7 +3551,8 @@ def test_forward_prepares_cfg_text_only_on_npu(
     assert decode.call_count == 2
     actual = decode.call_args.args[0]
     assert counts == rope_counts
-    assert [branch.length for branch in branches] == lengths
+    for branch, length in zip(branches, lengths, strict=True):
+        assert branch is not None and branch.length == length
     assert [call.kwargs["prepared_length"] for call in rope.call_args_list] == list(dict.fromkeys(lengths))
     assert len({id(branch) for branch in branches}) == rope.call_count
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
