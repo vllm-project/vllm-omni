@@ -30,6 +30,7 @@ from vllm.renderers.chat_utils import (
     make_tool_call_id,
 )
 
+from vllm_omni.diffusion.model_metadata import BAGEL_MAX_INPUT_IMAGES, get_diffusion_model_metadata
 from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
 from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_grid_max_tokens
 from vllm_omni.entrypoints.async_omni import AsyncOmni
@@ -3818,6 +3819,36 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             frame.load()
             return frame
 
+    @staticmethod
+    def _bagel_reference_limit(engine: Any) -> int | None:
+        config = resolve_diffusion_od_config(None, engine)
+        if getattr(config, "model_class_name", None) != "BagelPipeline" and config is not get_diffusion_model_metadata(
+            "BagelPipeline"
+        ):
+            return None
+        limit = getattr(config, "max_multimodal_image_inputs", None)
+        return limit if type(limit) is int and limit > 0 else BAGEL_MAX_INPUT_IMAGES
+
+    def _decode_diffusion_references(
+        self, references: Sequence[str | Image.Image], bagel_limit: int | None
+    ) -> list[Image.Image] | ErrorResponse:
+        if bagel_limit is not None and len(references) > bagel_limit:
+            return self._create_error_response(
+                f"Expected at most {bagel_limit} reference images, got {len(references)}.", status_code=400
+            )
+        images = []
+        for index, reference in enumerate(references, start=1):
+            if isinstance(reference, Image.Image):
+                images.append(self._snapshot_edit_reference(reference))
+                continue
+            try:
+                images.append(open_image(BytesIO(base64.b64decode(reference))))
+            except Exception as e:
+                if bagel_limit is not None:
+                    return self._create_error_response(f"Could not decode reference image {index}.", status_code=400)
+                logger.warning("Failed to decode reference image: %s", e)
+        return images
+
     def _attach_diffusion_images(
         self, prompt: OmniTextPrompt, images: list[Image.Image], config: Any
     ) -> ErrorResponse | None:
@@ -3830,11 +3861,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     "For multi-image editing, start the server with Qwen-Image-Edit-2509 "
                     "and send multiple images in the user message content.",
                     status_code=400,
-                )
-            limit = getattr(config, "max_multimodal_image_inputs", None)
-            if type(limit) is int and limit > 0 and len(images) > limit:
-                return self._create_error_response(
-                    f"Expected at most {limit} reference images, got {len(images)}.", status_code=400
                 )
         prompt["multi_modal_data"] = {"image": images[0] if len(images) == 1 else images}
         return None
@@ -3860,19 +3886,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         negative_prompt = extra_body.get("negative_prompt")
         lora_body = extra_body.get("lora")
 
-        pil_images: list[Image.Image] = []
-        reference_config = resolve_diffusion_od_config(None, engine) if len(reference_images) > 1 else None
-        for index, reference in enumerate(reference_images, start=1):
-            if isinstance(reference, Image.Image):
-                pil_images.append(self._snapshot_edit_reference(reference))
-                continue
-            try:
-                img_bytes = base64.b64decode(reference)
-                pil_images.append(open_image(BytesIO(img_bytes)))
-            except Exception as e:
-                if len(reference_images) > 1 and getattr(reference_config, "supports_multimodal_inputs", False):
-                    return self._create_error_response(f"Could not decode reference image {index}.", status_code=400)
-                logger.warning("Failed to decode reference image: %s", e)
+        bagel_limit = self._bagel_reference_limit(engine) if reference_images else None
+        pil_images = self._decode_diffusion_references(reference_images, bagel_limit)
+        if isinstance(pil_images, ErrorResponse):
+            return pil_images
 
         stage_configs = getattr(engine, "stage_configs", None) or []
         if len(stage_configs) > 1:
@@ -3914,7 +3931,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
         if negative_prompt is not None:
             gen_prompt["negative_prompt"] = negative_prompt
-        error = self._attach_diffusion_images(gen_prompt, pil_images, reference_config)
+        error = self._attach_diffusion_images(gen_prompt, pil_images, getattr(engine, "od_config", None))
         if error is not None:
             return error
 
@@ -4193,10 +4210,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     messages.append({"role": getattr(msg, "role", "user"), "content": getattr(msg, "content", "")})
 
             # Extract prompt and multimodal inputs from messages
-            reference_config = resolve_diffusion_od_config(None, self._diffusion_engine)
-            ordered = getattr(reference_config, "supports_multimodal_inputs", False) is True
+            bagel_limit = self._bagel_reference_limit(self._diffusion_engine)
             prompt, reference_images, reference_videos, reference_audios = self._extract_diffusion_prompt_and_media(
-                messages, preserve_image_positions=ordered
+                messages, preserve_image_positions=bagel_limit is not None
             )
 
             # Reference: text_to_image.py and text_to_video.py for supported parameters
@@ -4246,17 +4262,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.debug("Diffusion chat request %s: prompt=%r", request_id, text)
 
             # Decode reference images if provided
-            pil_images: list[Image.Image] = []
-            for index, img_b64 in enumerate(reference_images, start=1):
-                try:
-                    img_bytes = base64.b64decode(img_b64)
-                    pil_images.append(open_image(BytesIO(img_bytes)))
-                except Exception as e:
-                    if ordered:
-                        return self._create_error_response(
-                            f"Could not decode reference image {index}.", status_code=400
-                        )
-                    logger.warning("Failed to decode reference image: %s", e)
+            pil_images = self._decode_diffusion_references(reference_images, bagel_limit)
+            if isinstance(pil_images, ErrorResponse):
+                return pil_images
 
             # Build generation kwargs
             gen_prompt: OmniTextPrompt = OmniTextPrompt(
@@ -4328,7 +4336,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 gen_prompt["modalities"] = ["text"]
 
             # Add reference image if provided (from messages content)
-            error = self._attach_diffusion_images(gen_prompt, pil_images, reference_config)
+            error = self._attach_diffusion_images(
+                gen_prompt, pil_images, getattr(self._diffusion_engine, "od_config", None)
+            )
             if error is not None:
                 return error
 
