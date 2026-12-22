@@ -118,6 +118,8 @@ def to_sampling_params_list(
     (for example AURA has three semantic models but four engine stages),
     append cloned deploy defaults for the omitted tail stages.
     """
+    if not isinstance(sampling_params_list, list):
+        raise ValueError("sampling_params_list must be a list.")
     stage_configs = list(getattr(engine_client, "stage_configs", []) or [])
     default_params_list = list(getattr(engine_client, "default_sampling_params_list", []) or [])
     final_sampling_params_list: list[Any] = []

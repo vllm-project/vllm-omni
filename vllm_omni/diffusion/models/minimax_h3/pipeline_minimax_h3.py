@@ -1710,6 +1710,22 @@ class MiniMaxH3Pipeline(
             self.transformer.enable_vsa_gates()
 
         self._configure_enrc_partitions(od_config, transformer_quant_config)
+        tile_expand = additional_config.get("minimax_h3_npu_lora_expand", True)
+        if type(tile_expand) is not bool:
+            raise ValueError("minimax_h3_npu_lora_expand must be a boolean")
+        if (
+            tile_expand
+            and current_omni_platform.is_npu()
+            and type(self) is MiniMaxH3Pipeline
+            and self.partition == "fl2va"
+            and od_config.dtype == torch.bfloat16
+            and transformer_quant_config is None
+            and self._fasth3_checkpoint is None
+            and not self.lora_is_fused
+        ):
+            from .npu.lora_expand import configure
+
+            configure(self.transformer, self.device, automatic="minimax_h3_npu_lora_expand" not in additional_config)
 
         self._configure_adaln_sidecar(
             self.transformer,
@@ -5585,7 +5601,6 @@ class MiniMaxH3Pipeline(
                     "video_codec_options": context.get("video_codec_options"),
                     "latent_upscale": context.get("latent_upscale"),
                     "latent_continuation": context.get("latent_continuation"),
-                    "continuation_pin": context.get("continuation_pin", "none"),
                     "continue_return_overlap": context.get("continue_return_overlap", False),
                     "latent_cache_key": context.get("latent_cache_key"),
                     "num_frames": context["num_frames"],
@@ -5687,11 +5702,9 @@ class MiniMaxH3Pipeline(
         prefix = None if continuation is None else _device_prefix(continuation, self.device)
         if prefix is not None:
             # Keep the real tail in front of the new frames, as in-request continuation does.
-            kept = prefix.audio.shape[-1]
-            if shape.get("continuation_pin") == "all":
-                kept = ContinuationWindow(
-                    prefix.start_frame, prefix.start_frame + shape["num_frames"], prefix.overlap_frames
-                ).pinned_audio_t
+            kept = ContinuationWindow(
+                prefix.start_frame, prefix.start_frame + shape["num_frames"], prefix.overlap_frames
+            ).pinned_audio_t
             video_latent = torch.cat((prefix.video, video_latent[:, :, prefix.video.shape[2] :]), dim=2)
             audio_latent = torch.cat((prefix.audio[..., :kept], audio_latent[..., kept:]), dim=-1)
         if shape.get("latent_cache_key") is not None:
