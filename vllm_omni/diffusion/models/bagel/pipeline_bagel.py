@@ -30,6 +30,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 )
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
+from vllm_omni.diffusion.model_metadata import BAGEL_MAX_INPUT_IMAGES
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.offloader.config import (
     OffloadStrategy,
@@ -550,6 +551,55 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             )
         return self._forward_single(req.prompts[0], req.sampling_params)
 
+    def _append_reference_image(
+        self, image: Image.Image, gen_context: dict[str, Any], vit_transforms, understanding: bool
+    ) -> None:
+        """Append one reference to the request's visual prefix before text prefill."""
+        if not understanding:
+            gen_input_vae, newlens_vae, new_rope_vae = self.bagel.prepare_vae_images(
+                curr_kvlens=gen_context["kv_lens"],
+                curr_rope=gen_context["ropes"],
+                images=[image],
+                transforms=to_tensor,
+                new_token_ids=self.new_token_ids,
+            )
+            for k, v in gen_input_vae.items():
+                if torch.is_tensor(v):
+                    gen_input_vae[k] = v.to(self.device)
+            with torch.autocast(
+                device_type=self.device.type,
+                enabled=self.device.type != "cpu",
+                dtype=self.od_config.dtype,
+            ):
+                gen_context["past_key_values"] = self.bagel.forward_cache_update_vae(
+                    self.vae, gen_context["past_key_values"], **gen_input_vae
+                )
+            gen_context["kv_lens"] = newlens_vae
+            gen_context["ropes"] = new_rope_vae
+
+        gen_input_img, newlens_img, new_rope_img = self.bagel.prepare_vit_images(
+            curr_kvlens=gen_context["kv_lens"],
+            curr_rope=gen_context["ropes"],
+            images=[image],
+            transforms=vit_transforms,
+            new_token_ids=self.new_token_ids,
+        )
+        for k, v in gen_input_img.items():
+            if torch.is_tensor(v):
+                gen_input_img[k] = v.to(self.device)
+        for k in ("packed_indexes", "packed_key_value_indexes", "key_values_lens"):
+            gen_input_img.pop(k, None)
+        with torch.autocast(
+            device_type=self.device.type,
+            enabled=self.device.type != "cpu",
+            dtype=self.od_config.dtype,
+        ):
+            gen_context["past_key_values"] = self.bagel.forward_cache_update_vit(
+                gen_context["past_key_values"], **gen_input_img
+            )
+        gen_context["kv_lens"] = newlens_img
+        gen_context["ropes"] = new_rope_img
+
     @torch.inference_mode()
     def _forward_single(
         self,
@@ -695,6 +745,10 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             )
             if image_input and not isinstance(image_input, list):
                 image_input = [image_input]
+            if image_input and len(image_input) > BAGEL_MAX_INPUT_IMAGES:
+                raise OmniClientError(
+                    f"BAGEL supports at most {BAGEL_MAX_INPUT_IMAGES} reference images, got {len(image_input)}."
+                )
             if image_input:
                 image_input = [Image.open(image) if isinstance(image, str) else image for image in image_input]
 
@@ -723,51 +777,10 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                         image_shape[0],
                     )
 
-                    # Update gen_context with image (VAE + ViT)
-                    if not understanding:
-                        gen_input_vae, newlens_vae, new_rope_vae = self.bagel.prepare_vae_images(
-                            curr_kvlens=gen_context["kv_lens"],
-                            curr_rope=gen_context["ropes"],
-                            images=image_input,
-                            transforms=to_tensor,
-                            new_token_ids=self.new_token_ids,
-                        )
-                        for k, v in gen_input_vae.items():
-                            if torch.is_tensor(v):
-                                gen_input_vae[k] = v.to(self.device)
-                        with torch.autocast(
-                            device_type=self.device.type,
-                            enabled=self.device.type != "cpu",
-                            dtype=self.od_config.dtype,
-                        ):
-                            gen_context["past_key_values"] = self.bagel.forward_cache_update_vae(
-                                self.vae, gen_context["past_key_values"], **gen_input_vae
-                            )
-                        gen_context["kv_lens"] = newlens_vae
-                        gen_context["ropes"] = new_rope_vae
-
-                    gen_input_img, newlens_img, new_rope_img = self.bagel.prepare_vit_images(
-                        curr_kvlens=gen_context["kv_lens"],
-                        curr_rope=gen_context["ropes"],
-                        images=image_input,
-                        transforms=vit_transforms,
-                        new_token_ids=self.new_token_ids,
-                    )
-                    for k, v in gen_input_img.items():
-                        if torch.is_tensor(v):
-                            gen_input_img[k] = v.to(self.device)
-                    for k in ("packed_indexes", "packed_key_value_indexes", "key_values_lens"):
-                        gen_input_img.pop(k, None)
-                    with torch.autocast(
-                        device_type=self.device.type,
-                        enabled=self.device.type != "cpu",
-                        dtype=self.od_config.dtype,
-                    ):
-                        gen_context["past_key_values"] = self.bagel.forward_cache_update_vit(
-                            gen_context["past_key_values"], **gen_input_img
-                        )
-                    gen_context["kv_lens"] = newlens_img
-                    gen_context["ropes"] = new_rope_img
+                    # Packing helpers take one image per sequence. References share a
+                    # sequence, so carry its cache and positions across image blocks.
+                    for image in image_input:
+                        self._append_reference_image(image, gen_context, vit_transforms, understanding)
 
                     cfg_text_context = deepcopy(gen_context)
 

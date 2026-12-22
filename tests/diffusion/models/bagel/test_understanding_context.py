@@ -11,15 +11,19 @@ belong to image-generation requests (img2img).
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 from PIL import Image
 from pytest_mock import MockerFixture
 
+from vllm_omni.diffusion.models.bagel.bagel_transformer import Bagel, NaiveCache, get_flattened_position_ids_extrapolate
 from vllm_omni.diffusion.models.bagel.image_transforms import to_tensor
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import BagelPipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -89,7 +93,7 @@ def test_understanding_encodes_the_vit_only(
 
 
 def _run_until_image_context(
-    pipeline: BagelPipeline, modalities: list[str], image_key: str, image: Image.Image
+    pipeline: BagelPipeline, modalities: list[str], image_key: str, image: Image.Image | list[Image.Image]
 ) -> None:
     prompt = {"prompt": "edit", "modalities": modalities, "multi_modal_data": {image_key: image}}
     request = DiffusionRequestBatch(
@@ -129,3 +133,103 @@ def test_understanding_uses_the_reference_vit_size(mocker: MockerFixture) -> Non
 
     vit_call = pipeline.bagel.prepare_vit_images.call_args.kwargs
     assert tuple(vit_call["transforms"](vit_call["images"][0]).shape) == (3, 672, 518)
+
+
+@pytest.mark.parametrize("key", ["image", "img2img"])
+def test_ordered_references_share_one_context(mocker: MockerFixture, key: str) -> None:
+    pipeline = _pipeline(mocker)
+    bagel = pipeline.bagel
+
+    def pack(*, images, curr_kvlens, curr_rope, **kwargs):
+        (image,) = images
+        (length,) = curr_kvlens
+        (position,) = curr_rope
+        return {"color": image.getpixel((0, 0))[0]}, [length + 3], [position + 1]
+
+    def append(cache, block):
+        if not isinstance(cache, list):
+            cache = []
+        cache.append(block)
+        return cache
+
+    def text(*, prompts, curr_kvlens, curr_rope, **kwargs):
+        return {"packed_text_ids": torch.tensor([1]), "text": prompts[0]}, [curr_kvlens[0] + 1], [curr_rope[0] + 1]
+
+    bagel.prepare_vae_images.side_effect = pack
+    bagel.prepare_vit_images.side_effect = pack
+    bagel.forward_cache_update_vae.side_effect = lambda vae, cache, color: append(cache, ("vae", color))
+    bagel.forward_cache_update_vit.side_effect = lambda cache, color: append(cache, ("vit", color))
+    bagel.prepare_prompts.side_effect = text
+    bagel.forward_cache_update_text.side_effect = lambda cache, text, **kw: append(cache, text)
+    bagel.prepare_vae_latent.return_value = {
+        name: torch.tensor([0]) for name in ("packed_text_ids", "packed_position_ids", "packed_vae_position_ids")
+    }
+    bagel.prepare_vae_latent_cfg.return_value = {"cfg_packed_position_ids": torch.tensor([0])}
+
+    def prepare(colors, **kwargs):
+        images = [Image.new("RGB", size, (color, 0, 0)) for color, size in zip(colors, [(768, 512), (512, 768)])]
+        return pipeline._forward_single(
+            {"prompt": "edit", "negative_prompt": "blur", "multi_modal_data": {key: images}},
+            OmniDiffusionSamplingParams(seed=42, **kwargs),
+            prepare_only=True,
+        )
+
+    assert prepare((10, 20), height=256, width=384)["image_shape"] == (256, 384)
+    cases = [(10, 20), (10, 30), (20, 10), (30,)]
+    states = [prepare(colors) for colors in cases]
+    for state, colors in zip(states, cases):
+        blocks = [(kind, color) for color in colors for kind in ("vae", "vit")]
+        assert state["image_shape"] == (512, 768)
+        for name, prompt in (("gen_context", "edit"), ("cfg_text_context", "blur")):
+            assert state[name]["past_key_values"] == [*blocks, prompt]
+            assert state[name]["kv_lens"] == [3 * len(blocks) + 1]
+            assert state[name]["ropes"] == [len(blocks) + 1]
+        assert state["cfg_img_context"]["past_key_values"] == ["edit"]
+
+
+def test_too_many_references_fail_before_prefill(mocker: MockerFixture) -> None:
+    pipeline = _pipeline(mocker)
+    images = [Image.new("RGB", (32, 32))] * 5
+    with pytest.raises(OmniClientError, match="at most 4"):
+        _run_until_image_context(pipeline, ["image"], "image", images)
+    pipeline.bagel.prepare_vae_images.assert_not_called()
+
+
+def test_reference_packing_keeps_batch_boundaries(mocker: MockerFixture) -> None:
+    pipeline = _pipeline(mocker)
+    pipeline.new_token_ids = {"start_of_image": 0, "end_of_image": 1}
+    bagel = pipeline.bagel
+    bagel.vit_patch_size = 16
+    bagel.get_flattened_position_ids = get_flattened_position_ids_extrapolate
+    bagel.prepare_vae_images.side_effect = partial(Bagel.prepare_vae_images, bagel)
+    bagel.prepare_vit_images.side_effect = partial(Bagel.prepare_vit_images, bagel)
+
+    # Keep the real packers and cache layout, substituting one pixel for each
+    # token's model projection so the originating image remains identifiable.
+    def update(cache, pixels, packed_seqlens, **kwargs):
+        tokens = pixels.flatten()[0].expand(int(packed_seqlens.item()), 1, 1)
+        prev = cache.key_cache[0]
+        cache.key_cache[0] = cache.value_cache[0] = tokens if prev is None else torch.cat([prev, tokens])
+        return cache
+
+    bagel.forward_cache_update_vae.side_effect = lambda vae, cache, padded_images, **kw: update(
+        cache, padded_images, **kw
+    )
+    bagel.forward_cache_update_vit.side_effect = lambda cache, packed_vit_tokens, **kw: update(
+        cache, packed_vit_tokens, **kw
+    )
+
+    def encode(images):
+        ctx = {"past_key_values": NaiveCache(1), "kv_lens": [0], "ropes": [0]}
+        for image in images:
+            pipeline._append_reference_image(image, ctx, to_tensor, understanding=False)
+        assert ctx["ropes"] == [2 * len(images)]
+        assert ctx["kv_lens"] == [ctx["past_key_values"].seq_lens]
+        return ctx["past_key_values"]
+
+    black = Image.new("RGB", (32, 32), "black")
+    white = Image.new("RGB", (48, 32), "white")
+    batch = NaiveCache.merge([encode([black, white]), encode([white])])
+    # Each encoder contributes one token per patch plus two image delimiters.
+    assert batch.key_values_lens == [28, 16]
+    torch.testing.assert_close(batch.key_cache[0].flatten(), torch.tensor([-1.0] * 12 + [1.0] * 32))

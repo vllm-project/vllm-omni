@@ -69,6 +69,7 @@ class DiffusionModelMetadata:
 REQUEST_IDENTITY_EXTRA_ARGS = frozenset({"latent_cache_key"})
 
 
+BAGEL_MAX_INPUT_IMAGES = 4
 # FLUX.2 Klein supports up to four reference images.
 FLUX2_KLEIN_MAX_INPUT_IMAGES = 4
 QWEN_IMAGE_EDIT_PLUS_MAX_INPUT_IMAGES = 4
@@ -82,6 +83,10 @@ FLUX3_MAX_INPUT_IMAGES = 10
 
 
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
+    "BagelPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=BAGEL_MAX_INPUT_IMAGES,
+    ),
     "ViduS3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
         default_attention_backends=((None, "TORCH_SDPA"),),

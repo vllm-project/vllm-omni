@@ -8,16 +8,20 @@ are correctly applied to the comprehension stage while preserving YAML defaults.
 """
 
 import asyncio
+import base64
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from PIL import Image
 from pytest_mock import MockerFixture
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 
 from tests.helpers.serving_chat import build_serving_chat
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.entrypoints.openai.stage_params import to_sampling_params_list
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -1295,3 +1299,39 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
         assert stage_params.seed == default.seed
         assert stage_params.num_outputs_per_prompt == default.num_outputs_per_prompt
         assert stage_params is not default
+
+
+@pytest.mark.parametrize("count", [2, 4, 5])
+def test_bagel_chat_ordered_references(mock_engine_client, count):
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_model_name = "test"
+    received = []
+
+    async def generate(**kwargs):
+        received.extend(kwargs["prompt"]["multi_modal_data"]["image"])
+        if False:
+            yield None
+
+    server._diffusion_engine = SimpleNamespace(
+        od_config=get_diffusion_model_metadata("BagelPipeline"),
+        stage_configs=[SimpleNamespace(stage_type="diffusion")],
+        default_sampling_params_list=[OmniDiffusionSamplingParams()],
+        generate=generate,
+    )
+    content = []
+    for i in range(count):
+        buf = BytesIO()
+        Image.new("RGB", (8, 8), (i, 0, 0)).save(buf, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        content.append({"type": "image_url", "image_url": {"url": url}})
+    content.append({"type": "text", "text": "edit"})
+    request = ChatCompletionRequest(model="test", messages=[{"role": "user", "content": content}])
+    result = asyncio.run(
+        server._create_diffusion_chat_completion(request, normalized_extra_args={}, diffusion_request_args={})
+    )
+    if count > 4:
+        assert not received
+        assert result.error.code == 400
+        assert "at most 4" in result.error.message
+    else:
+        assert [image.getpixel((0, 0))[0] for image in received] == list(range(count))

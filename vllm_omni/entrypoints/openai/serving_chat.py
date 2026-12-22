@@ -3813,6 +3813,30 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             frame.load()
             return frame
 
+    def _attach_diffusion_images(
+        self, prompt: OmniTextPrompt, images: list[Image.Image], engine: Any
+    ) -> ErrorResponse | None:
+        if not images:
+            return None
+        config = getattr(engine, "od_config", None)
+        # AsyncOmni may not expose the diffusion config. In that case the
+        # pipeline validates the references.
+        if len(images) > 1 and config is not None:
+            if not getattr(config, "supports_multimodal_inputs", False):
+                return self._create_error_response(
+                    "Multiple input images are not supported by the current diffusion model. "
+                    "For multi-image editing, start the server with Qwen-Image-Edit-2509 "
+                    "and send multiple images in the user message content.",
+                    status_code=400,
+                )
+            limit = getattr(config, "max_multimodal_image_inputs", None)
+            if type(limit) is int and limit > 0 and len(images) > limit:
+                return self._create_error_response(
+                    f"Expected at most {limit} reference images, got {len(images)}.", status_code=400
+                )
+        prompt["multi_modal_data"] = {"image": images[0] if len(images) == 1 else images}
+        return None
+
     def _prepare_diffusion_image_request(
         self,
         *,
@@ -3885,23 +3909,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
         if negative_prompt is not None:
             gen_prompt["negative_prompt"] = negative_prompt
-        if pil_images:
-            if len(pil_images) == 1:
-                gen_prompt["multi_modal_data"] = {"image": pil_images[0]}
-            else:
-                od_config = getattr(engine, "od_config", None)
-                supports_multimodal_inputs = getattr(od_config, "supports_multimodal_inputs", False)
-                if od_config is None:
-                    supports_multimodal_inputs = True
-                if supports_multimodal_inputs:
-                    gen_prompt["multi_modal_data"] = {"image": pil_images}
-                else:
-                    return self._create_error_response(
-                        "Multiple input images are not supported by the current diffusion model. "
-                        "For multi-image editing, start the server with Qwen-Image-Edit-2509 "
-                        "and send multiple images in the user message content.",
-                        status_code=400,
-                    )
+        error = self._attach_diffusion_images(gen_prompt, pil_images, engine)
+        if error is not None:
+            return error
 
         return engine, gen_prompt, gen_params, pil_images
 
@@ -4307,26 +4317,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 gen_prompt["modalities"] = ["text"]
 
             # Add reference image if provided (from messages content)
-            if pil_images:
-                if len(pil_images) == 1:
-                    gen_prompt["multi_modal_data"] = {}
-                    gen_prompt["multi_modal_data"]["image"] = pil_images[0]
-                else:
-                    od_config = getattr(self._diffusion_engine, "od_config", None)
-                    supports_multimodal_inputs = getattr(od_config, "supports_multimodal_inputs", False)
-                    if od_config is None:
-                        # TODO: entry is asyncOmni. We hack the od config here.
-                        supports_multimodal_inputs = True
-                    if supports_multimodal_inputs:
-                        gen_prompt["multi_modal_data"] = {}
-                        gen_prompt["multi_modal_data"]["image"] = pil_images
-                    else:
-                        return self._create_error_response(
-                            "Multiple input images are not supported by the current diffusion model. "
-                            "For multi-image editing, start the server with Qwen-Image-Edit-2509 "
-                            "and send multiple images in the user message content.",
-                            status_code=400,
-                        )
+            error = self._attach_diffusion_images(gen_prompt, pil_images, self._diffusion_engine)
+            if error is not None:
+                return error
 
             result = None
             async for output in diffusion_engine.generate(
