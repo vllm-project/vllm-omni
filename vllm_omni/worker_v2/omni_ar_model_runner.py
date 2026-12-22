@@ -175,6 +175,8 @@ def _client_multimodal_output_keys(model: object) -> tuple[str, ...]:
 class OmniARModelRunner(OmniGPUModelRunner):
     """AR stage runner. Produces per-request hidden states + multimodal outputs."""
 
+    _pending_duplex_draft: tuple[Any, DraftInputs, torch.Tensor, torch.Tensor, Any] | None = None
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.kv_transfer_manager: OmniKVTransferManager | None = None

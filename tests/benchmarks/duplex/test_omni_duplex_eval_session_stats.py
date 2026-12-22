@@ -286,7 +286,7 @@ async def test_turn_stats_keep_last_snapshot_when_work_is_pending(finish):
     pending = {"turns": [{"response_ids": ["r1"], "status": "done", "final": False}]}
     final = {"turns": [{"response_ids": ["r1"], "status": "done", "final": True}]}
     client = SimpleNamespace(get_session_stats=AsyncMock(side_effect=[pending, final if finish else TimeoutError()]))
-    request_ids = set()
+    request_ids: set[str] = set()
     actual = await runner._collect_turn_stats(client, request_ids, wait_for_work=True)
     assert actual == (final if finish else pending)
     assert len(request_ids) == 2
