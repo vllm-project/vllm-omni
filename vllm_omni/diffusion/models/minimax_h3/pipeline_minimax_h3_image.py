@@ -81,6 +81,8 @@ from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchi
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_cpu_rank_world, _dit_rank_world
 from .reference_isolation import reference_isolation_enabled
 
+_PRE_ENCODE_MAX_CACHE = 16
+
 logger = init_logger(__name__)
 
 MINIMAX_H3_IMAGE_PIXEL_GRID = 32
@@ -486,6 +488,8 @@ class MiniMaxH3ImagePipeline(
 
         dit_group, rank, dit_world = _dit_rank_world()
         self._dit_rank = rank
+        self._dit_world = dit_world
+        self._pre_encoded_by_rid: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
         tile_parallel = (od_config.additional_config or {}).get("vae_tile_parallel", True)
         if type(tile_parallel) is not bool:
             raise ValueError(f"vae_tile_parallel must be a bool, got {tile_parallel!r}")
@@ -766,6 +770,89 @@ class MiniMaxH3ImagePipeline(
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
         return hidden.cpu(), tags
 
+    def _encode_texts_batch(
+        self,
+        prompts: Sequence[str],
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Batch-encode multiple pure-T2I prompts in one Qwen3-VL forward pass."""
+        if (
+            len(prompts) < 2
+            or getattr(self, "_model_cpu_offload_modules", None)
+            or not callable(getattr(self.text_encoder, "encode_ids_batch", None))
+        ):
+            return [self._encode_text(prompt, []) for prompt in prompts]
+
+        presentations = [
+            minimax_h3_image_presentation(self.tokenizer, prompt=prompt, image_token_counts=[]) for prompt in prompts
+        ]
+        ids_list = [ids for ids, _, _ in presentations]
+
+        hiddens: list[torch.Tensor] | None = None
+        if self._dit_rank < self.text_encoder_tp_size:
+            if self._uses_manual_component_offload(self.text_encoder):
+                with self._component_on_device(self.text_encoder):
+                    hiddens = self.text_encoder.encode_ids_batch(ids_list)
+            else:
+                self.text_encoder.load_to_device()
+                hiddens = self.text_encoder.encode_ids_batch(ids_list)
+            if len(hiddens) != len(presentations):
+                raise RuntimeError(
+                    f"MiniMax-H3-Image batched text encode returned {len(hiddens)} states "
+                    f"for {len(presentations)} prompts"
+                )
+            hiddens = [h[:text_len] for h, (_, _, text_len) in zip(hiddens, presentations, strict=True)]
+
+        if self.text_encoder_tp_size == getattr(self, "_dit_world", 1):
+            assert hiddens is not None
+            return [
+                (h.to(dtype=torch.bfloat16).cpu(), tags) for h, (_, tags, _) in zip(hiddens, presentations, strict=True)
+            ]
+
+        results: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for idx, (_, tags, _) in enumerate(presentations):
+            local_hidden = hiddens[idx] if hiddens is not None else None
+            hidden = _broadcast_tensor(local_hidden, dtype=torch.bfloat16, device=self.device)
+            results.append((hidden.cpu(), tags))
+        return results
+
+    @torch.no_grad()
+    def pre_encode_texts(self, items: Sequence[tuple[str, str]]) -> int:
+        """Batch-encode waiting pure-T2I requests keyed by unique request_id."""
+        if (
+            len(items) < 2
+            or getattr(self, "_model_cpu_offload_modules", None)
+            or not callable(getattr(self.text_encoder, "encode_ids_batch", None))
+        ):
+            return 0
+        prompts = [prompt for _, prompt in items]
+        encoded = self._encode_texts_batch(prompts)
+        if len(encoded) != len(items):
+            raise RuntimeError(
+                f"MiniMax-H3-Image pre_encode_texts returned {len(encoded)} states for {len(items)} requests"
+            )
+        pre_cache = getattr(self, "_pre_encoded_by_rid", None)
+        if pre_cache is None:
+            pre_cache = {}
+            self._pre_encoded_by_rid = pre_cache
+        max_cache = max(len(items), _PRE_ENCODE_MAX_CACHE)
+        for (rid, _), entry in zip(items, encoded, strict=True):
+            pre_cache[rid] = entry
+        while len(pre_cache) > max_cache:
+            oldest_rid = next(iter(pre_cache))
+            pre_cache.pop(oldest_rid, None)
+        return len(encoded)
+
+    def drop_pre_encoded_texts(self, request_ids: Sequence[str]) -> int:
+        """Drop unused pre-encoded text entries for aborted/cancelled requests."""
+        pre_cache = getattr(self, "_pre_encoded_by_rid", None)
+        if not pre_cache:
+            return 0
+        dropped = 0
+        for rid in request_ids:
+            if pre_cache.pop(rid, None) is not None:
+                dropped += 1
+        return dropped
+
     def _encode_references(
         self, references: list[Image.Image], grids: list[tuple[int, int]], generator: torch.Generator
     ) -> list[torch.Tensor]:
@@ -866,6 +953,9 @@ class MiniMaxH3ImagePipeline(
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
         check_request_cancellation()
+        request_id = getattr(request, "request_id", None)
+        pre_cache = getattr(self, "_pre_encoded_by_rid", None)
+        pre_encoded = pre_cache.pop(request_id, None) if pre_cache is not None and request_id is not None else None
         parsed = self._parse_request(request)
         canvas_w, canvas_h = parsed["canvas"]
         latent_h, latent_w = canvas_h // 16, canvas_w // 16
@@ -887,7 +977,10 @@ class MiniMaxH3ImagePipeline(
         )
 
         check_request_cancellation()
-        hidden, text_tags = self._encode_text(parsed["prompt"], references)
+        if pre_encoded is not None and not references:
+            hidden, text_tags = pre_encoded
+        else:
+            hidden, text_tags = self._encode_text(parsed["prompt"], references)
         # DLO keeps resident DiT layers on the host outside the denoise loop.
         with self._resident_dit_layers_on_device():
             target = self._denoise(

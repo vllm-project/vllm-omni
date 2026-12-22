@@ -1488,6 +1488,20 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             if installed_request_ids:
                 self.remove_diffusion_kv_requests(installed_request_ids)
 
+    def pre_encode_texts(self, items: Sequence[tuple[str, str]]) -> int:
+        """Delegate per-request_id pure-text batch pre-encoding to the pipeline."""
+        fn = getattr(getattr(self, "pipeline", None), "pre_encode_texts", None)
+        if not callable(fn):
+            return -1
+        return int(fn(items))
+
+    def drop_pre_encoded_texts(self, request_ids: Sequence[str]) -> int:
+        """Drop unused pre-encoded text entries for aborted/cancelled requests."""
+        fn = getattr(getattr(self, "pipeline", None), "drop_pre_encoded_texts", None)
+        if not callable(fn):
+            return 0
+        return int(fn(request_ids))
+
     # ------------------------------------------------------------------
     # Step-wise execution
     # ------------------------------------------------------------------

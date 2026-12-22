@@ -19,7 +19,7 @@ import sys
 import threading
 import traceback
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -1413,6 +1413,16 @@ class DiffusionWorker:
         if profiler:
             profiler.step()
         return output
+
+    def pre_encode_texts(self, items: Sequence[tuple[str, str]]) -> int:
+        """Batch pre-encode waiting pure-text requests keyed by request_id."""
+        assert self.model_runner is not None, "Model runner not initialized"
+        return self.model_runner.pre_encode_texts(items)
+
+    def drop_pre_encoded_texts(self, request_ids: Sequence[str]) -> int:
+        """Drop unused pre-encoded text entries for aborted/cancelled requests."""
+        assert self.model_runner is not None, "Model runner not initialized"
+        return self.model_runner.drop_pre_encoded_texts(request_ids)
 
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
         """Execute one diffusion step by delegating to the model runner."""
