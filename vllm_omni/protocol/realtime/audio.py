@@ -22,6 +22,9 @@ except ImportError:  # pragma: no cover - audioop is removed in newer Python.
 MIN_INPUT_SAMPLE_RATE_HZ = 8_000
 MAX_INPUT_SAMPLE_RATE_HZ = 192_000
 
+_ULAW_SEG_END = np.array([0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF, 0x1FFF], dtype=np.int32)
+_ALAW_SEG_END = np.array([0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF], dtype=np.int32)
+
 
 def validate_input_sample_rate_hz(sample_rate_hz: object) -> int:
     if (
@@ -86,31 +89,27 @@ def decode_g711_alaw(raw: bytes) -> bytes:
 def encode_g711_ulaw(raw: bytes) -> bytes:
     if lin2ulaw is not None:
         return lin2ulaw(raw, 2)
-    pcm = np.clip(np.frombuffer(raw, dtype="<i2").astype(np.int32), -32635, 32635)
-    sign = np.where(pcm < 0, 0x80, 0)
-    magnitude = np.abs(pcm) + 0x84
-    exponent = np.zeros_like(magnitude)
-    for exp in range(7):
-        exponent = np.where(magnitude > (0xFF << exp), exp + 1, exponent)
-    mantissa = (magnitude >> (exponent + 3)) & 0x0F
-    return (np.bitwise_not(sign | (exponent << 4) | mantissa) & 0xFF).astype(np.uint8).tobytes()
+    # Match CPython audioop's st_14linear2ulaw (14-bit signed path).
+    pcm = np.frombuffer(raw, dtype="<i2").astype(np.int32) >> 2
+    neg = pcm < 0
+    magnitude = np.minimum(np.where(neg, -pcm, pcm), 8158) + 0x21
+    mask = np.where(neg, 0x7F, 0xFF)
+    seg = np.searchsorted(_ULAW_SEG_END, magnitude, side="left")
+    mantissa = (magnitude >> (seg + 1)) & 0x0F
+    return (((seg << 4) | mantissa) ^ mask).astype(np.uint8).tobytes()
 
 
 def encode_g711_alaw(raw: bytes) -> bytes:
     if lin2alaw is not None:
         return lin2alaw(raw, 2)
-    pcm = np.frombuffer(raw, dtype="<i2").astype(np.int32)
-    sign = np.where(pcm >= 0, 0x80, 0x00)
-    magnitude = np.abs(pcm)
-    exponent = np.zeros_like(magnitude)
-    for exp in range(1, 8):
-        exponent = np.where(magnitude >= (1 << (exp + 7)), exp, exponent)
-    mantissa = np.where(
-        exponent == 0,
-        (magnitude >> 4) & 0x0F,
-        (magnitude >> (exponent + 3)) & 0x0F,
-    )
-    return ((sign | (exponent << 4) | mantissa) ^ 0x55).astype(np.uint8).tobytes()
+    # Match CPython audioop's st_13linear2alaw (13-bit signed path, handles -32768 without overflow).
+    pcm = np.frombuffer(raw, dtype="<i2").astype(np.int32) >> 3
+    nonneg = pcm >= 0
+    magnitude = np.where(nonneg, pcm, -pcm - 1)
+    mask = np.where(nonneg, 0xD5, 0x55)
+    seg = np.searchsorted(_ALAW_SEG_END, magnitude, side="left")
+    mantissa = np.where(seg < 2, magnitude >> 1, magnitude >> seg) & 0x0F
+    return (((seg << 4) | mantissa) ^ mask).astype(np.uint8).tobytes()
 
 
 def wav_payload_to_pcm16(raw: bytes) -> tuple[bytes | None, int | None]:
