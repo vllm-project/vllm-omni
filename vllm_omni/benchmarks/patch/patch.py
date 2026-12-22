@@ -2291,6 +2291,12 @@ def _is_retryable_omni_error(error: object) -> bool:
     return isinstance(error, dict) and error.get("type") == "ServiceUnavailableError" and error.get("code") == 503
 
 
+def _read_chat_wav_chunk(data: bytes) -> tuple[tuple[int, int, int], bytes]:
+    with wave.open(io.BytesIO(data), "rb") as reader:
+        params = reader.getnchannels(), reader.getsampwidth(), reader.getframerate()
+        return params, reader.readframes(reader.getnframes())
+
+
 async def async_request_openai_chat_omni_completions(
     request_func_input: RequestFuncInput,
     session: aiohttp.ClientSession,
@@ -2364,6 +2370,7 @@ async def async_request_openai_chat_omni_completions(
         output.audio_stream_details = None
         output.cached_tokens = None
         wav_audio_params: tuple[int, int, int] | None = None
+        streaming_wav = False
         wav_inconsistent_chunk_count = 0
         first_inconsistent_wav_params: tuple[int, int, int] | None = None
         # For non-wav responses, accumulate encoded bytes then decode once.
@@ -2515,30 +2522,28 @@ async def async_request_openai_chat_omni_completions(
                                             output.audio_latency = audio_arrival
                                             audio_bytes = base64.b64decode(audio_payload)
                                             if response_format == "wav":
-                                                try:
-                                                    with wave.open(io.BytesIO(audio_bytes), "rb") as wav_reader:
-                                                        params = (
-                                                            wav_reader.getnchannels(),
-                                                            wav_reader.getsampwidth(),
-                                                            wav_reader.getframerate(),
-                                                        )
-                                                        if wav_audio_params is None:
-                                                            wav_audio_params = params
-                                                        elif wav_audio_params != params:
-                                                            wav_inconsistent_chunk_count += 1
-                                                            if first_inconsistent_wav_params is None:
-                                                                first_inconsistent_wav_params = params
-                                                            continue
-                                                        chunk_pcm = wav_reader.readframes(wav_reader.getnframes())
-                                                        wav_pcm_buffer.extend(chunk_pcm)
-                                                        if capture_packets and chunk_pcm:
-                                                            packet_times.append(audio_arrival)
-                                                            packet_sizes.append(len(chunk_pcm))
-                                                except Exception as ex:
-                                                    logger.warning(
-                                                        "Failed to parse wav audio chunk: %s",
-                                                        ex,
-                                                    )
+                                                if wav_audio_params is None or (
+                                                    not streaming_wav and audio_bytes.startswith(b"RIFF")
+                                                ):
+                                                    try:
+                                                        params, chunk_pcm = _read_chat_wav_chunk(audio_bytes)
+                                                    except (wave.Error, EOFError) as ex:
+                                                        logger.warning("Failed to parse wav audio chunk: %s", ex)
+                                                        continue
+                                                    if wav_audio_params is None:
+                                                        wav_audio_params = params
+                                                        streaming_wav = audio_bytes[4:8] == b"\xff" * 4
+                                                    elif wav_audio_params != params:
+                                                        wav_inconsistent_chunk_count += 1
+                                                        if first_inconsistent_wav_params is None:
+                                                            first_inconsistent_wav_params = params
+                                                        continue
+                                                else:
+                                                    chunk_pcm = audio_bytes
+                                                wav_pcm_buffer.extend(chunk_pcm)
+                                                if capture_packets and chunk_pcm:
+                                                    packet_times.append(audio_arrival)
+                                                    packet_sizes.append(len(chunk_pcm))
                                             else:
                                                 audio_bytes_buffer.extend(audio_bytes)
                                     elif modality == "image":

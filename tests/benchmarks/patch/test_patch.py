@@ -2421,20 +2421,26 @@ class TestOmniRequestTimeout:
 
 
 @pytest.mark.asyncio
-async def test_seed_tts_chat_audio_icl_uses_only_nonempty_audio_chunks(mocker: MockerFixture) -> None:
-    buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as pcm:
-        pcm.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
-        pcm.writeframes(b"\x00\x00" * 240)
-    audio = base64.b64encode(buffer.getvalue()).decode()
+async def test_seed_tts_chat_streaming_wav_metrics_and_wer(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
+
+    monkeypatch.setenv("SEED_TTS_WER_EVAL", "1")
+    request = _seed_tts_request_func_input()
+    request.seed_tts_row = True
+    request.capture_output_audio = True
+    first = b"\x01\x00" * 240
+    second = b"RIFF" + b"\x02\x00" * 358
+    third = b"\x03\x00" * 120
     stream = [
         create_sse_chunk({"modality": modality, "choices": [{"delta": {"content": content}}]})
         for modality, content in [
-            ("audio", audio),
+            ("audio", base64.b64encode(create_wav_header(24000) + first).decode()),
             ("audio", ""),
             ("text", "hello"),
-            ("audio", audio),
-            ("audio", audio),
+            ("audio", base64.b64encode(second).decode()),
+            ("audio", base64.b64encode(third).decode()),
         ]
     ]
     stream.append(b"data: [DONE]\n\n")
@@ -2450,11 +2456,25 @@ async def test_seed_tts_chat_audio_icl_uses_only_nonempty_audio_chunks(mocker: M
     mocker.patch.object(session.post.return_value, "iter_any", timed_reads)
     mocker.patch.object(patch, "time", SimpleNamespace(perf_counter=lambda: now))
 
-    output = await async_request_openai_chat_omni_completions(_seed_tts_request_func_input(), session)
+    token = patch.CAPTURE_AUDIO_STREAM_DETAILS.set(True)
+    try:
+        output = await async_request_openai_chat_omni_completions(request, session)
+    finally:
+        patch.CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
 
-    assert output.success
+    assert output.success, output.error
     assert output.audio_ttfp == pytest.approx(0.2)
     assert output.audio_chunk_intervals_s == pytest.approx([0.06, 0.15])
+    assert output.audio_frames == 720
+    assert output.audio_duration == pytest.approx(0.03)
+    assert output.audio_rtf == pytest.approx(0.41 / 0.03)
+    assert output.audio_stream_details is not None
+    assert output.audio_stream_details["chunk_sizes_bytes"] == [480, 720, 240]
+    assert output.tts_output_pcm_bytes == first + second + third
+    assert output.output_audio_bytes is not None
+    with wave.open(io.BytesIO(output.output_audio_bytes), "rb") as wav:
+        assert wav.getnframes() == 720
+        assert wav.readframes(720) == first + second + third
 
 
 @pytest.mark.asyncio
