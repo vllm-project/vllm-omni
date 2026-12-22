@@ -851,9 +851,7 @@ async def _collect_turn_stats(client, request_ids: set[str], *, wait_for_work: b
         event_id = f"evt_{uuid4().hex}"
         request_ids.add(event_id)
         try:
-            result = await client.get_session_stats(
-                timeout_s=min(remaining, _SESSION_STATS_TIMEOUT_S), event_id=event_id
-            )
+            result = await client.get_session_stats(timeout_s=remaining, event_id=event_id)
         except (TimeoutError, ConnectionError) as exc:
             logger.warning("Omni-DuplexEval session stats unavailable: %s", exc)
             break
@@ -1380,7 +1378,7 @@ async def generate_sample(
             logger.warning("DuplexEval: playback ack not delivered for sample %s: %s", sample.id, exc)
         if _session_capabilities(client).get("supports_session_stats") is True:
             session_stats = await _collect_turn_stats(
-                client, stats_event_ids, wait_for_work=unit_receipts and response_done and not drain_timeout
+                client, stats_event_ids, wait_for_work=response_done and not drain_timeout
             )
         try:
             await _close_duplex_session(client, timeout_s=_FINAL_CLOSE_TIMEOUT_S)

@@ -293,3 +293,9 @@ async def test_no_extra_stats_query_for_unrecoverable_or_unrequested_work():
         client = SimpleNamespace(get_session_stats=AsyncMock(return_value={"turns": [turn]}))
         await runner._collect_turn_stats(client, set(), wait_for_work=wait)
         client.get_session_stats.assert_awaited_once()
+
+
+async def test_completed_turn_can_wait_for_stats_behind_queued_audio():
+    client = SimpleNamespace(get_session_stats=AsyncMock(return_value={"turns": []}))
+    await runner._collect_turn_stats(client, set(), wait_for_work=True)
+    assert runner._SESSION_STATS_TIMEOUT_S < client.get_session_stats.await_args.kwargs["timeout_s"] <= 45.0
