@@ -18,7 +18,9 @@ Key invariants tested:
 """
 
 import base64
+import io
 import time
+import wave
 from unittest.mock import MagicMock
 
 import pytest
@@ -33,6 +35,8 @@ from tests.helpers.serving_chat import (
     make_text_omni_output,
     parse_sse_chunks,
 )
+from vllm_omni.engine.orchestrator import _build_terminal_empty_output
+from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionResponse
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -502,6 +506,41 @@ async def test_audio_chunk_without_waveform_keeps_stream_alive(mocker):
     finish_reasons = [ch["finish_reason"] for c in chunks for ch in c.get("choices", [])]
     assert finish_reasons.count("stop") == 1, f"Expected 1 stop, got {finish_reasons}"
     assert finish_reasons[-1] == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("modalities", [["text", "audio"], ["audio"]], ids=["text-audio", "audio-only"])
+async def test_non_streaming_empty_audio_returns_text_and_empty_wav(modalities, mocker):
+    """A request that ends without speech gets its text and an empty WAV, not a 400."""
+    serving_chat = build_serving_chat()
+    del serving_chat._create_audio_choice
+    empty_audio = OmniRequestOutput.from_stage_output(
+        _build_terminal_empty_output("test-req", final_output_type="audio"),
+        request_id="test-req",
+        final_output_type="audio",
+        finished=True,
+    )
+
+    async def result_generator():
+        yield make_text_omni_output(text="Hello! How can I ", finish_reason="stop")
+        yield empty_audio
+
+    response = await serving_chat.chat_completion_full_generator(
+        request=make_request(modalities=modalities, stream=False),
+        result_generator=result_generator(),
+        request_id="test-req",
+        model_name="test-model",
+        conversation=[],
+        tokenizer=mocker.MagicMock(),
+        request_metadata=mocker.MagicMock(),
+    )
+
+    assert isinstance(response, OmniChatCompletionResponse), response
+    [choice] = response.choices
+    assert choice.finish_reason == "stop"
+    assert (choice.message.content or "") == ("Hello! How can I " if "text" in modalities else "")
+    with wave.open(io.BytesIO(base64.b64decode(choice.message.audio.data))) as wav:
+        assert (wav.getnframes(), wav.getframerate()) == (0, 24000)
 
 
 @pytest.mark.asyncio

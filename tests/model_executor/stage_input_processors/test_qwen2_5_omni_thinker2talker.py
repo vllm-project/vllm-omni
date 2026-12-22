@@ -14,6 +14,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.sampling_params import RepetitionDetectionParams, SamplingParams
+from vllm.v1.core.sched.utils import check_stop
+from vllm.v1.request import Request
 
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
     thinker2talker_full_payload,
@@ -173,6 +176,25 @@ def test_stop_string_reply_has_no_talker_handoff(finish_reason, stop_reason, has
     talker_inputs = thinker2talker_token_only([_thinker_output(finish_reason, stop_reason)], prompt=[{}])
 
     assert len(talker_inputs) == int(has_talker_input)
+
+
+def test_vllm_repetition_finish_is_not_a_stop_string():
+    """The installed vLLM reports a repetition finish in a shape the stop-string check lets through."""
+    request = Request(
+        request_id="r1",
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(
+            max_tokens=16,
+            repetition_detection=RepetitionDetectionParams(max_pattern_size=1, min_count=3),
+        ),
+        pooling_params=None,
+    )
+    request.append_output_token_ids([7, 7, 7])
+    assert check_stop(request, max_model_len=32)
+    finish_reason, stop_reason = str(request.get_finished_reason()), request.stop_reason
+    assert (finish_reason, stop_reason) == ("repetition", "repetition_detected")
+
+    assert len(thinker2talker_token_only([_thinker_output(finish_reason, stop_reason)], prompt=[{}])) == 1
 
 
 def test_missing_hidden_returns_none():

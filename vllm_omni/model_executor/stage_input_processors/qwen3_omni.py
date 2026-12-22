@@ -1024,11 +1024,20 @@ def thinker2talker_token_only(
     language are also copied from the original prompt so they survive when
     Stage-0 request metadata is unavailable to the connector payload.
 
+    A Thinker reply that ended on a stop string gets no Talker input, as in
+    ``qwen2_5_omni.thinker2talker_token_only``: the stop match usually aborts
+    the Thinker's engine request before its payload is sent.
+
     ``prompt`` / ``requires_multimodal_data`` are kept for call-site signature
     compatibility with other orchestrator input processors; they are unused.
     """
     talker_inputs: list[OmniTokensPrompt] = []
     for i, thinker_output in enumerate(source_outputs):
+        if any(
+            completion.finish_reason == "stop" and isinstance(completion.stop_reason, str)
+            for completion in thinker_output.outputs
+        ):
+            continue
         output = thinker_output.outputs[0]
         req_id = str(getattr(thinker_output, "request_id", f"idx-{i}"))
         prompt_token_ids = _ensure_list(thinker_output.prompt_token_ids)

@@ -152,13 +152,15 @@ def main() -> None:
     )
     stage1_request.raise_for_status()
 
-    # Stage 1 (code2wav) returns the final output.
+    # stage1_body is stage 0's response: the payload to forward to stage 1 (code2wav),
+    # or a terminal output if the request finished early.
     stage1_body = stage1_request.json()
     if stage1_body.get("output") is not None:
         raise SystemExit("the request finished at stage 0; there is no stage 1 input to forward")
 
     # Example for picking a code2wav replica by ID the same way.
     # stage1_body["replica_id"] = 0
+    # Stage 1 returns the final output.
     final = httpx.post(
         stage1_url,
         json=stage1_body,
