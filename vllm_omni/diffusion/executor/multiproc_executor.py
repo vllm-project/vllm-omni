@@ -62,15 +62,22 @@ def _worker_platform_env(od_config: Any) -> Iterator[None]:
     if getattr(od_config, "execution_device", None) != "cpu":
         yield
         return
-    previous = os.environ.get(OMNI_PLATFORM_ENV)
-    os.environ[OMNI_PLATFORM_ENV] = "cpu"
+    updates: dict[str, str] = {OMNI_PLATFORM_ENV: "cpu"}
+    device_control_env = getattr(current_omni_platform, "device_control_env_var", None)
+    if device_control_env:
+        # Intel Level Zero treats an empty ZE_AFFINITY_MASK as "all devices visible";
+        # "none" masks all root devices, whereas CUDA/ROCm/NPU use "".
+        updates[device_control_env] = "none" if device_control_env == "ZE_AFFINITY_MASK" else ""
+    previous = {key: os.environ.get(key) for key in updates}
+    os.environ.update(updates)
     try:
         yield
     finally:
-        if previous is None:
-            os.environ.pop(OMNI_PLATFORM_ENV, None)
-        else:
-            os.environ[OMNI_PLATFORM_ENV] = previous
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 _DEQUEUE_TIMEOUT_S = 5.0

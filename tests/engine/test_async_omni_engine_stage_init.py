@@ -172,6 +172,7 @@ def test_build_diffusion_config_preserves_cpu_stage_execution(monkeypatch, stage
         (None, "dit", 1, "mp", {}, "supported only for diffusion encode stages"),
         ("encode", None, 2, "mp", {}, "requires world_size=1"),
         ("encode", None, 1, "ray", {}, "does not support distributed_executor_backend='ray'"),
+        ("encode", None, 1, "uni", {}, "requires distributed_executor_backend='mp'"),
         ("encode", None, 1, "mp", {"enable_sleep_mode": True}, "does not support enable_sleep_mode=True"),
         ("encode", None, 1, "mp", {"diffusion_kv_mode": "paged_scheduler"}, "does not support paged diffusion KV cache"),
     ],

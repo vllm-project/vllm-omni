@@ -2231,6 +2231,13 @@ def build_diffusion_config(
                 f"Stage {metadata.stage_id} uses CPU execution, which does not support "
                 f"distributed_executor_backend='ray'"
             )
+        if od_config.distributed_executor_backend == "uni":
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which requires "
+                f"distributed_executor_backend='mp' for worker platform isolation"
+            )
+        if od_config.distributed_executor_backend is None:
+            od_config.distributed_executor_backend = "mp"
         if getattr(od_config, "enable_sleep_mode", False):
             raise ValueError(
                 f"Stage {metadata.stage_id} uses CPU execution, which does not support enable_sleep_mode=True"

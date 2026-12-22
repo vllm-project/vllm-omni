@@ -124,3 +124,9 @@ Notes:
 - Keep `OMP_NUM_THREADS` scoped to the CPU encode worker's core budget and pin
   it to a single NUMA socket when available to avoid contention with TP4 host
   threads.
+- Measured BF16 UMT5 encode latency (`Wan2.2-T2V-A14B`): **~2.7–3.5 s/req** on
+  32 Xeon AMX CPU cores (`OMP_NUM_THREADS=32`) vs **~1.3 s/req** on a single
+  Intel Arc Pro B60 XPU. With Stage 1 TP4 generation taking **~44.7 s/req**
+  (`384×384`, 33 frames, 16 steps), one CPU encode replica (`max_num_seqs: 1`)
+  can feed roughly **12–15 TP4 generation replicas** before becoming the
+  bottleneck.
