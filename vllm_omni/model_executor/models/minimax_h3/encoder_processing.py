@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import torch
@@ -553,6 +553,44 @@ def _reuse_prepared_reference_videos(
     return prepared
 
 
+class _WaveformEncoder(Protocol):
+    def encode_waveform(self, waveform: torch.Tensor, sample_rate: int) -> tuple[torch.Tensor, int]: ...
+
+
+class ReferenceAudioEncodings:
+    def __init__(
+        self,
+        audio_vae: _WaveformEncoder,
+        *,
+        component_scope: Callable[[Any], AbstractContextManager[Any]] = nullcontext,
+    ) -> None:
+        self._audio_vae = audio_vae
+        self._component_scope = component_scope
+        self._encoded: list[tuple[torch.Tensor, int, tuple[torch.Tensor, int]]] = []
+
+    def encode(self, inputs: Sequence[tuple[torch.Tensor, int]]) -> None:
+        if not inputs:
+            return
+        with self._component_scope(self._audio_vae):
+            for waveform, sample_rate in inputs:
+                rows, length = self._audio_vae.encode_waveform(waveform, sample_rate)
+                self._encoded.append((waveform, int(sample_rate), (rows, int(length))))
+
+    def take(self, waveform: torch.Tensor, sample_rate: int) -> tuple[torch.Tensor, int] | None:
+        for index, (encoded, rate, result) in enumerate(self._encoded):
+            if (
+                rate == int(sample_rate)
+                and encoded.dtype == waveform.dtype
+                and encoded.device == waveform.device
+                and encoded.shape == waveform.shape
+                and encoded.stride() == waveform.stride()
+                and torch.equal(encoded, waveform)
+            ):
+                del self._encoded[index]
+                return result
+        return None
+
+
 @dataclass(frozen=True)
 class PreparedEncoderInputs:
     """CPU-owned media and Qwen presentation inputs, independent of a runner."""
@@ -615,6 +653,7 @@ def prepare_encoder_inputs(
     task: str | None = None,
     prepared_reference_videos: list[dict[str, Any]] | None = None,
     refine_source_video: bool = False,
+    reference_audio: ReferenceAudioEncodings | None = None,
 ) -> PreparedEncoderInputs:
     """Decode references once and prepare the shared text/codec presentation."""
     if isinstance(prompt, str):
@@ -830,6 +869,18 @@ def prepare_encoder_inputs(
                         else None
                         for item in prepared_videos
                     ]
+                    if reference_audio is not None and any("frames" in item for item in prepared_videos):
+                        soundtracks = [
+                            future.result()
+                            for future in audio_futures
+                            if future is not None and future.exception() is None
+                        ]
+                        try:
+                            reference_audio.encode(
+                                [(waveform.float().contiguous(), int(rate)) for waveform, rate in soundtracks]
+                            )
+                        except (RuntimeError, ValueError):
+                            logger.warning("MiniMax H3 encodes the reference audio after the video VAE", exc_info=True)
                     for item, audio_future in zip(prepared_videos, audio_futures):
                         if refinement_frames is not None:
                             full_frames = refinement_frames
@@ -1069,6 +1120,7 @@ def encode_media(
     audio_vae: Any,
     emit_conditioning: bool,
     component_scope: Callable[[Any], AbstractContextManager[Any]] = nullcontext,
+    reference_audio: ReferenceAudioEncodings | None = None,
 ) -> MiniMaxH3EncoderMediaConditioning | None:
     """Run codecs on participating ranks; only the output rank runs audio.
 
@@ -1136,9 +1188,11 @@ def encode_media(
     if audio_inputs or media.audio_edit is not None:
         if audio_vae is None:
             raise RuntimeError("MiniMax H3 audio WVAE is not resident on the encoder leader")
-        with component_scope(audio_vae):
-            for waveform, sample_rate in audio_inputs:
-                rows, length = audio_vae.encode_waveform(waveform, sample_rate)
+        early = [reference_audio.take(*item) if reference_audio is not None else None for item in audio_inputs]
+        staged = media.audio_edit is not None or any(encoded is None for encoded in early)
+        with component_scope(audio_vae) if staged else nullcontext():
+            for (waveform, sample_rate), encoded in zip(audio_inputs, early, strict=True):
+                rows, length = encoded if encoded is not None else audio_vae.encode_waveform(waveform, sample_rate)
                 audio_rows.append(rows)
                 audio_lengths.append(int(length))
             if media.audio_edit is not None:

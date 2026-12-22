@@ -657,6 +657,7 @@ class _Prepared:
 def _local_pipeline(monkeypatch: pytest.MonkeyPatch):
     """Patch a bare pipeline so ``_prepare_local_conditioning`` runs without models."""
     pipeline = _validation_pipeline()
+    pipeline.audio_vae = None
     prepared = _Prepared(
         prompt="p",
         images=[object()],
@@ -682,7 +683,7 @@ def _local_pipeline(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(pipeline, "_active_native_spec", lambda sampling: None)
     monkeypatch.setattr(pipeline, "_resolve_task", lambda task, multi_modal_data=None, **kwargs: "ref2va")
     monkeypatch.setattr(pipeline, "_extract_text_conditioning", lambda raw: None)
-    monkeypatch.setattr(pipeline, "_encode_local_media", lambda media: media_conditioning)
+    monkeypatch.setattr(pipeline, "_encode_local_media", lambda media, reference_audio=None: media_conditioning)
     monkeypatch.setattr(pipeline_minimax_h3, "prepare_encoder_inputs", lambda *args, **kwargs: prepared)
     monkeypatch.setattr(pipeline_minimax_h3, "resolve_continuation", lambda extra_args, **kwargs: None)
     # The conditioning contract validates the real 5120-wide Qwen3-VL hidden
