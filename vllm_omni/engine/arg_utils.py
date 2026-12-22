@@ -47,6 +47,9 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
     "MagentaRT3ForConditionalGeneration": "magenta_realtime_3",
     "MisoTTSTalkerForConditionalGeneration": "miso_tts",
     "MisoTTSMimiDecoder": "miso_tts",
+    # Magenta RealTime 2 ships JAX safetensors checkpoints without config.json.
+    "MagentaRT2ForConditionalGeneration": "magenta_realtime",
+    "SpectroStreamCode2Wav": "magenta_realtime",
     "OmniVoiceModel": "omnivoice",
     # PersonaPlex ships an empty config.json, so create_model_config() must patch
     # model_type=personaplex from the arch name or the staged pipeline can't load
@@ -66,7 +69,9 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
 # Model types whose official Hub repo ships no config.json, so
 # ``_patch_empty_hf_config`` writes one for a Hub id as well as for a local
 # directory instead of letting transformers fail on the missing file.
-_CONFIG_LESS_MODEL_TYPES: frozenset[str] = frozenset({"chatterbox", "magenta_realtime_3", "miso_tts"})
+_CONFIG_LESS_MODEL_TYPES: frozenset[str] = frozenset(
+    {"chatterbox", "magenta_realtime", "magenta_realtime_3", "miso_tts"}
+)
 
 # Model types whose local bundles may hold only checkpoint files; a missing
 # config.json is patched for a local directory only.
@@ -123,6 +128,7 @@ def _register_omni_hf_configs() -> None:
         from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
         from vllm_omni.transformers_utils.configs.glm_tts import GLMTTSConfig
         from vllm_omni.transformers_utils.configs.magenta_realtime_3 import MagentaRealtime3Config
+        from vllm_omni.transformers_utils.configs.magenta_rt2 import MagentaRT2Config
         from vllm_omni.transformers_utils.configs.ming3_audio import (
             BailingMoeV3AudioConfig,
         )
@@ -161,6 +167,7 @@ def _register_omni_hf_configs() -> None:
         ("nemotron_voicechat", NemotronVoiceChatConfig),
         ("cosyvoice3", CosyVoice3Config),
         ("glm_tts", GLMTTSConfig),
+        ("magenta_realtime", MagentaRT2Config),
         ("omnivoice", OmniVoiceConfig),
         ("voxcpm2", VoxCPM2Config),
         ("chatterbox", ChatterboxConfig),
@@ -582,9 +589,9 @@ class OmniEngineArgs(EngineArgs):
             # contain checkpoint files and no HuggingFace config.json. Keep this
             # exception model-scoped so other loader failures retain vLLM's
             # normal error path.
-            # Chatterbox's Hub repo ships none either, so its Hub id is patched
-            # too, but only when the file is absent: a failure to load an
-            # existing one stays on that error path.
+            # Chatterbox and Magenta RealTime 2 Hub repos ship none either, so
+            # their Hub id is patched too, but only when the file is absent: a
+            # failure to load an existing one stays on that error path.
             if model_type in _CONFIG_LESS_MODEL_TYPES:
                 if file_or_path_exists(self.model, "config.json", revision=self.revision):
                     return
@@ -593,6 +600,15 @@ class OmniEngineArgs(EngineArgs):
             elif os.path.lexists(os.path.join(self.model, "config.json")):
                 return
             config_dict = {}
+            if model_type == "magenta_realtime" and os.path.isdir(self.model):
+                base_ckpt = os.path.join(self.model, "checkpoints", "mrt2_base.safetensors")
+                small_ckpt = os.path.join(self.model, "checkpoints", "mrt2_small.safetensors")
+                base_root = os.path.join(self.model, "mrt2_base.safetensors")
+                small_root = os.path.join(self.model, "mrt2_small.safetensors")
+                if (os.path.isfile(small_ckpt) or os.path.isfile(small_root)) and not (
+                    os.path.isfile(base_ckpt) or os.path.isfile(base_root)
+                ):
+                    config_dict["variant"] = "mrt2_small"
 
         # Create a temp dir with a patched config.json
         temp_dir = tempfile.mkdtemp(prefix="omni_hf_config_")
