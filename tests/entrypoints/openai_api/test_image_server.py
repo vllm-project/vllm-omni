@@ -1835,6 +1835,134 @@ def make_test_image_bytes(size=(64, 64)) -> bytes:
     return buf.getvalue()
 
 
+@pytest.fixture(params=["QwenImage21Pipeline", "Flux2KleinPipeline"])
+def diffusion_chat_client(test_client, request):
+    from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
+
+    state = test_client.app.state
+    engine = state.engine_client
+    engine.stage_configs = state.stage_configs
+    engine.od_config = get_diffusion_model_metadata(request.param)
+    state.openai_serving_chat = OmniOpenAIServingChat.for_diffusion(engine, model_name="test")
+    return test_client
+
+
+def _chat_image(url: str) -> dict:
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def _chat_png(color: str) -> dict:
+    return _chat_image("data:image/png;base64," + encode_image_base64(Image.new("RGB", (2, 2), color)))
+
+
+def _post_diffusion_chat(client, messages, *, stream=False):
+    return client.post(
+        "/v1/chat/completions", json={"model": "test", "messages": messages, "modalities": ["image"], "stream": stream}
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "unsupported://second",
+        "https://example.invalid/second.png",
+        "data:image/png;base64",
+        "data:image/png;base64,a",
+        "data:image/png;base64,YmFk",
+    ],
+)
+def test_diffusion_chat_rejects_invalid_reference_by_position(diffusion_chat_client, bad_url):
+    messages = [
+        {"role": "user", "content": [_chat_png("red")]},
+        {"role": "user", "content": [{"type": "text", "text": "edit"}, _chat_image(bad_url), _chat_png("blue")]},
+    ]
+    response = _post_diffusion_chat(diffusion_chat_client, messages)
+
+    assert response.status_code == 400
+    assert "reference image 2" in response.json()["error"]["message"]
+    assert diffusion_chat_client.app.state.engine_client.generate_calls == 0
+
+
+def test_diffusion_chat_rejects_invalid_image_without_falling_back_to_text(diffusion_chat_client):
+    content = [{"image_url": "unsupported://first"}, {"type": "text", "text": "edit"}]
+    response = _post_diffusion_chat(diffusion_chat_client, [{"role": "user", "content": content}])
+
+    assert response.status_code == 400
+    assert "reference image 1" in response.json()["error"]["message"]
+    assert diffusion_chat_client.app.state.engine_client.generate_calls == 0
+
+
+def test_diffusion_chat_checks_image_size_before_decoding(diffusion_chat_client, monkeypatch):
+    monkeypatch.setattr(media_input, "MAX_IMAGE_INPUT_BYTES", 4)
+    response = _post_diffusion_chat(diffusion_chat_client, [{"role": "user", "content": [_chat_png("red")]}])
+
+    assert response.status_code == 400
+    assert "reference image 1" in response.json()["error"]["message"]
+    assert "exceeds" in response.json()["error"]["message"]
+    assert diffusion_chat_client.app.state.engine_client.generate_calls == 0
+
+
+def test_diffusion_chat_rejects_unsupported_dds_pixel_format(diffusion_chat_client):
+    dds = io.BytesIO()
+    Image.new("RGB", (2, 2), "red").save(dds, format="DDS")
+    pixel_format_flags_offset = 80
+    dds.seek(pixel_format_flags_offset)
+    dds.write(bytes(4))
+    unsupported = _chat_image("data:image/vnd-ms.dds;base64," + base64.b64encode(dds.getvalue()).decode())
+    messages = [{"role": "user", "content": [_chat_png("red"), unsupported]}]
+    response = _post_diffusion_chat(diffusion_chat_client, messages)
+
+    assert response.status_code == 400
+    assert "reference image 2" in response.json()["error"]["message"]
+    assert diffusion_chat_client.app.state.engine_client.generate_calls == 0
+
+
+def test_diffusion_chat_batch_validates_each_conversation(diffusion_chat_client):
+    from vllm_omni.entrypoints.openai.batch_serving import OmniOpenAIServingChatBatch
+
+    state = diffusion_chat_client.app.state
+    state.openai_serving_chat_batch = OmniOpenAIServingChatBatch.for_diffusion(state.engine_client, model_name="test")
+    messages = [
+        [{"role": "user", "content": [_chat_png("blue")]}],
+        [{"role": "user", "content": [_chat_png("red"), _chat_image("unsupported://second")]}],
+    ]
+    response = diffusion_chat_client.post("/v1/chat/completions/batch", json={"model": "test", "messages": messages})
+
+    assert response.status_code == 400
+    assert "reference image 2" in response.json()["error"]["message"]
+    assert state.engine_client.generate_calls == 1
+    assert state.engine_client.captured_prompt["multi_modal_data"]["image"].getpixel((0, 0)) == (0, 0, 255)
+
+
+def test_diffusion_chat_rejects_truncated_reference_before_streaming(diffusion_chat_client):
+    png = make_test_image_bytes()
+    truncated = png[: png.index(b"IDAT") + 5]
+    image = _chat_image("data:image/png;base64," + base64.b64encode(truncated).decode())
+    messages = [{"role": "user", "content": [{"type": "text", "text": "edit"}, image]}]
+    response = _post_diffusion_chat(diffusion_chat_client, messages, stream=True)
+
+    assert response.status_code == 400
+    assert "reference image 1" in response.json()["error"]["message"]
+    assert diffusion_chat_client.app.state.engine_client.generate_calls == 0
+
+
+@pytest.mark.parametrize("colors", [[], ["red"], ["red", "blue"]])
+def test_diffusion_chat_preserves_references(diffusion_chat_client, colors):
+    content = [{"type": "text", "text": "edit"}]
+    content.extend(_chat_png(color) for color in colors)
+    response = _post_diffusion_chat(diffusion_chat_client, [{"role": "user", "content": content}])
+
+    assert response.status_code == 200, response.text
+    prompt = diffusion_chat_client.app.state.engine_client.captured_prompt
+    assert prompt["prompt"] == "edit"
+    if not colors:
+        assert "multi_modal_data" not in prompt
+    elif len(colors) == 1:
+        assert prompt["multi_modal_data"]["image"].getpixel((0, 0)) == (255, 0, 0)
+    else:
+        assert [im.getpixel((0, 0)) for im in prompt["multi_modal_data"]["image"]] == [(255, 0, 0), (0, 0, 255)]
+
+
 def test_image_edit_images_processing(async_omni_test_client, monkeypatch):
     img_bytes_1 = make_test_image_bytes((16, 16))
     img_bytes_2 = make_test_image_bytes((32, 32))

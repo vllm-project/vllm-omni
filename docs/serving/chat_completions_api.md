@@ -11,6 +11,15 @@ API](image_generation_api.md) or [Image Edit API](image_edit_api.md) for
 task-specific clients; their request fields and response contracts are more
 direct.
 
+For chat pipelines made up entirely of diffusion stages, send reference images
+as base64 data URLs in prompt order. The server counts images from 1 across
+user messages, ignoring text parts. If an image uses an unsupported URL,
+exceeds the configured media size limit, or fails to decode, the server
+returns HTTP 400 before generation or streaming begins for that conversation.
+For example, if the second image is corrupt, the error identifies `reference image 2`.
+Clients that previously relied on invalid images being skipped must correct
+or remove those inputs before retrying.
+
 Generated images are returned as PNG data URLs with Pillow's default compression
 when `output_compression` is omitted. To control PNG compression, pass an integer
 from 0 to 100, where higher values mean less compression. The mapping matches
@@ -163,6 +172,10 @@ omitted diffusion stages retain their deployment defaults.
 `POST /v1/chat/completions/batch` accepts the same shared generation fields,
 but `messages` is a list of conversations. The response contains one choice
 per conversation in input order.
+
+For pure diffusion chat, reference image numbering restarts in each
+conversation. A validation error returns HTTP 400 for the batch. Other
+conversations run concurrently and may already have started generation.
 
 ```bash
 curl http://localhost:8091/v1/chat/completions/batch \

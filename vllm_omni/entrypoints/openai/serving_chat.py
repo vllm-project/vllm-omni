@@ -33,11 +33,13 @@ from vllm.renderers.chat_utils import (
 from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
 from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_grid_max_tokens
 from vllm_omni.entrypoints.async_omni import AsyncOmni
+from vllm_omni.entrypoints.openai import media_input
 from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     apply_normalized_diffusion_request_extra_args,
     bound_diffusion_stage_args,
     normalize_diffusion_request_args,
 )
+from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
     OmniChatCompletionRequest,
     OmniChatCompletionResponse,
@@ -4150,6 +4152,34 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 flat_images.append(item)
         return flat_images
 
+    @staticmethod
+    def _decode_diffusion_chat_images(references: list[str]) -> list[Image.Image]:
+        """Decode the complete ordered input before handing a request to the engine."""
+        images = []
+        for index, reference in enumerate(references, start=1):
+            source = f"reference image {index}"
+            if not isinstance(reference, str) or not reference:
+                raise OmniClientError(f"Invalid {source}. Expected a base64 image data URL.")
+            try:
+                data = media_input.decode_base64_media(
+                    reference, max_bytes=media_input.MAX_IMAGE_INPUT_BYTES, source=source
+                )
+                image = open_image(BytesIO(data))
+                image.load()
+            except InvalidInputReferenceError as exc:
+                raise OmniClientError(str(exc)) from exc
+            except (
+                OSError,
+                ValueError,
+                SyntaxError,
+                EOFError,
+                NotImplementedError,
+                Image.DecompressionBombError,
+            ) as exc:
+                raise OmniClientError(f"Could not decode {source}.") from exc
+            images.append(image)
+        return images
+
     async def _create_diffusion_chat_completion(
         self,
         request: ChatCompletionRequest,
@@ -4184,7 +4214,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             # Extract prompt and multimodal inputs from messages
             prompt, reference_images, reference_videos, reference_audios = self._extract_diffusion_prompt_and_media(
-                messages
+                messages, preserve_image_positions=True
             )
 
             # Reference: text_to_image.py and text_to_video.py for supported parameters
@@ -4235,12 +4265,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             # Decode reference images if provided
             pil_images: list[Image.Image] = []
-            for img_b64 in reference_images:
-                try:
-                    img_bytes = base64.b64decode(img_b64)
-                    pil_images.append(open_image(BytesIO(img_bytes)))
-                except Exception as e:
-                    logger.warning("Failed to decode reference image: %s", e)
+            if reference_images:
+                pil_images = await asyncio.to_thread(self._decode_diffusion_chat_images, reference_images)
 
             # Build generation kwargs
             gen_prompt: OmniTextPrompt = OmniTextPrompt(
@@ -4616,11 +4642,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     def _extract_diffusion_prompt_and_media(
         self,
         messages: list[dict[str, Any]],
+        *,
+        preserve_image_positions: bool = False,
     ) -> tuple[str, list[str], list[str], list[str]]:
         """Extract text prompt and multimodal inputs from chat messages.
 
         Args:
             messages: List of chat messages
+            preserve_image_positions: Keep invalid slots for indexed errors in diffusion chat.
 
         Returns:
             Tuple of (prompt_text, list_of_base64_images, list_of_video_urls, list_of_audio_urls)
@@ -4655,14 +4684,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         elif "text" in item and "type" not in item:
                             prompt_parts.append(item["text"])
                         # Handle {"type": "image_url", "image_url": {"url": "..."}}
-                        elif item.get("type") == "image_url":
-                            url = item.get("image_url", {}).get("url", "")
-                            if url.startswith("data:image"):
-                                try:
-                                    _, b64_data = url.split(",", 1)
-                                    images.append(b64_data)
-                                except ValueError:
-                                    logger.warning("Invalid data URL format")
+                        elif item.get("type") == "image_url" or (preserve_image_positions and "image_url" in item):
+                            image_url = item.get("image_url")
+                            url = image_url.get("url") if isinstance(image_url, dict) else image_url
+                            if isinstance(url, str) and url.startswith("data:image") and "," in url:
+                                images.append(url.partition(",")[2])
+                            elif preserve_image_positions:
+                                images.append("")
                         elif item.get("type") == "video_url":
                             url = item.get("video_url", {}).get("url", "")
                             if isinstance(url, str) and url:
