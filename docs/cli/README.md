@@ -70,9 +70,9 @@ vLLM-Omni doctor
 
 Devices:
 - NVIDIA GeForce RTX 4090 (cuda, 24.0 GiB dedicated)
-  no variant is documented for this device at or below 24 GiB
-  19 more variants fit on capacity alone, compatibility unknown (recipe
-  declares no backend): `MiniMaxAI/MiniMax-H3-Image`,
+  no compatible variant is documented for this device at or below 24 GiB
+  19 variants fit on capacity alone, compatibility unknown (recipe declares
+  no backend): `MiniMaxAI/MiniMax-H3-Image`,
   `OpenMOSS-Team/MOSS-TTS-Nano`, `OpenMOSS-Team/MOSS-TTS-Realtime`,
   `OpenMOSS-Team/MOSS-VoiceGenerator`, `Qwen/Qwen-Image`,
   `Qwen/Qwen3-TTS-12Hz-0.6B-Base`, `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`,
