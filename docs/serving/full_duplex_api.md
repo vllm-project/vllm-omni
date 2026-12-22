@@ -277,6 +277,12 @@ The second option rotates prefill and decode batches inside the existing
 Thinker/PD worker; it creates no additional P or D service and requires no
 KV transfer. It defaults to `false`; the audio/vision encoders stay inside
 the Thinker. CPU preprocessing can be enabled independently of rotation.
-Encoder staging is not included. Validate
-correction quality as well as busyRTF, first-audio latency and throughput
-before recommending this experimental combination.
+Encoder staging is not included.
+
+Rotation applies only while the Thinker has exclusively native duplex work.
+If an ordinary `/v1/chat/completions` request is running or queued, the
+Thinker uses its normal scheduling policy for both chat and WebSocket
+requests. Rotation resumes when only native duplex requests remain.
+
+Validate correction quality as well as busyRTF, first-audio latency and
+throughput before recommending this experimental combination.

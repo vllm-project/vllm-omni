@@ -2745,8 +2745,10 @@ option. Turn mode does not register this duplex hook.
 The boolean Stage 0 additional-config option
 `minicpmo_duplex_split_prefill_decode` defaults to `false`. It applies only
 to the MiniCPM-o 4.5 native-duplex Thinker. When enabled, ready prefill and
-decode requests run in separate local scheduler steps. Model weights and
-language KV and the audio/vision encoders remain in the same Thinker worker.
+decode requests run in separate local scheduler steps while all running and
+queued requests use native duplex. An ordinary chat request in either group
+suspends rotation for the step. Model weights, language KV and the audio/vision
+encoders remain in the same Thinker worker.
 CPU frame preprocessing and local P/D rotation are independent options.
 
 The scheduler alternates runnable prefill and decode work when both exist;

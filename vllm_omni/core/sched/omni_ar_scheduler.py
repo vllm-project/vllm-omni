@@ -1247,7 +1247,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         )
         return required + cache.watermark_blocks <= cache.block_pool.get_num_free_blocks()
 
-    def _has_ready_waiting_prefill(self) -> bool:
+    def _waiting_prefill_for_rotation(self) -> bool | None:
+        """Check admission, returning None when upstream must handle a grammar error."""
         if self._pause_state == PauseState.PAUSED_ALL:
             return False
         queues = [self.kv_holding_waiting]
@@ -1257,8 +1258,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             for request in queue:
                 if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
                     structured = request.structured_output_request
-                    if structured is None or structured.grammar is None:
+                    grammar = structured.grammar if structured is not None else None
+                    if grammar is None:
                         continue
+                    if isinstance(grammar, Exception):
+                        return None
                 elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                     if request.request_id not in self.finished_recving_kv_req_ids:
                         continue
@@ -1275,11 +1279,14 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         even if only one prompt token remains. A pending output placeholder
         can make an async decode runnable before its sampled ID returns. A
         decode step closes admission so a grammar finishing during booking
-        cannot introduce a prefill into that step.
+        cannot introduce a prefill into that step. Admission is shared, so
+        any running or queued chat request bypasses rotation for this step.
         """
         prefill = []
         decode = []
         for request in self.running:
+            if not self._uses_native_duplex_sampler(request):
+                return [], True
             if request.next_decode_eligible_step > self.current_step + 1:
                 continue
             if request.num_computed_tokens >= request.num_tokens_with_spec + request.num_output_placeholders:
@@ -1294,9 +1301,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 decode.append(request)
         if not decode:
             return [], True
-        free_slot = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
-        if not prefill and not (free_slot and self._has_ready_waiting_prefill()):
-            return [], False
+        queues = (self.waiting, self.kv_holding_waiting, self.async_kv_waiting)
+        if any(not self._uses_native_duplex_sampler(request) for queue in queues for request in queue):
+            return [], True
+        if not prefill:
+            free_slot = len(self.running) + self.num_waiting_for_streaming_input < self.max_num_active_reqs
+            ready = free_slot and self._waiting_prefill_for_rotation()
+            if ready is None:
+                return [], True
+            if not ready:
+                return [], False
         prefill_throttled = throttle_prefills and not self.prefill_capacity_bound
         serve_decode = self._decode_next or prefill_throttled
         self._decode_next = not serve_decode

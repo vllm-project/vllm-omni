@@ -43,8 +43,10 @@ def _scheduler(
     sliding_window=None,
     policy="fcfs",
     async_scheduling=None,
+    model_overrides=None,
+    additional_config=None,
 ):
-    config = VllmConfig()
+    config = VllmConfig(additional_config=additional_config or {})
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
     config.model_config = SimpleNamespace(
         multimodal_config=None,
@@ -56,6 +58,7 @@ def _scheduler(
         supports_multimodal_inputs=False,
         return_sampling_mask=False,
         recompute_preemption=mode,
+        **(model_overrides or {}),
     )
     config.scheduler_config = SchedulerConfig(
         max_model_len=max_model_len,

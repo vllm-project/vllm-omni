@@ -2,16 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """AR execution coalescing uses a bounded gate, separate from admission."""
 
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
 import yaml
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import RequestStatus
+from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
+from vllm.v1.structured_output.request import StructuredOutputRequest
 
 from tests.core.sched.test_generation_scheduler_atomic_chunk import FakeAdapter, _make_request
 from tests.core.sched.test_generation_scheduler_init import _config
@@ -675,11 +679,76 @@ def test_derived_cuda_profile_preserves_explicit_thinker_scheduling(tmp_path, mo
         assert not s._should_defer_ar_generation({"0"})
 
 
+def _rotation_scheduler(enabled=True, **model_overrides):
+    model = {
+        "model_arch": "MiniCPMO45OmniForConditionalGeneration",
+        "model_stage": "llm",
+        "stage_id": 0,
+        "session_mode": "duplex",
+    }
+    return _real_scheduler(
+        mode="allow",
+        num_blocks=8,
+        model_overrides={**model, **model_overrides},
+        additional_config={} if enabled is None else {"minicpmo_duplex_split_prefill_decode": enabled},
+    )
+
+
+@pytest.mark.parametrize(
+    "enabled,model_overrides,expected",
+    [
+        pytest.param(True, {}, True, id="duplex-thinker"),
+        pytest.param(None, {}, False, id="omitted"),
+        pytest.param(False, {}, False, id="disabled"),
+        pytest.param(True, {"session_mode": "turn"}, False, id="turn"),
+        pytest.param(True, {"model_stage": "tts", "stage_id": 1}, False, id="talker"),
+        pytest.param(True, {"model_arch": "OtherModel"}, False, id="other-model"),
+    ],
+)
+def test_split_prefill_decode_additional_config(enabled, model_overrides, expected):
+    assert _rotation_scheduler(enabled, **model_overrides)._split_prefill_decode is expected
+
+
+def test_split_prefill_decode_rejects_non_boolean():
+    with pytest.raises(ValueError, match="minicpmo_duplex_split_prefill_decode must be a boolean"):
+        _rotation_scheduler("false")
+
+
+@pytest.mark.parametrize(
+    "native_decode,native_prompt",
+    [
+        pytest.param(False, False, id="chat-only"),
+        pytest.param(True, False, id="waiting-chat"),
+        pytest.param(False, True, id="running-chat"),
+        pytest.param(True, True, id="duplex-only"),
+    ],
+)
+def test_split_prefill_decode_keeps_chat_admission(native_decode, native_prompt):
+    s = _rotation_scheduler()
+    decode, prompt = _request("decode", 8, 4), _request("prompt", 8, 4)
+    decode.resumable = native_decode
+    prompt.resumable = native_prompt
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+    s.add_request(prompt)
+
+    step = s.schedule()
+    if native_decode and native_prompt:
+        assert step.num_scheduled_tokens == {"decode": 1}
+        s.update_from_output(step, _output(decode))
+        assert s.schedule().num_scheduled_tokens == {"prompt": 8}
+    else:
+        assert step.num_scheduled_tokens == {"decode": 1, "prompt": 8}
+        assert s._decode_next
+
+
 @pytest.mark.parametrize("split_prefill_decode", [False, True])
 def test_split_prefill_decode_dispatches_one_phase_at_a_time(monkeypatch, split_prefill_decode):
     s = scheduler()
     s._split_prefill_decode = split_prefill_decode
     s.num_waiting_for_streaming_input = 0
+    for request in s.requests.values():
+        request.resumable = True
     decode, chunk, new, resumed = s.requests.values()
     decode.status = chunk.status = RequestStatus.RUNNING
     decode.num_computed_tokens = decode.num_prompt_tokens
@@ -718,15 +787,9 @@ def test_split_prefill_decode_dispatches_one_phase_at_a_time(monkeypatch, split_
 
 @pytest.mark.parametrize("queue_name", ["waiting", "kv_holding_waiting", "async_kv_waiting"])
 def test_split_prefill_decode_separates_newly_ready_grammar_from_decode(monkeypatch, mocker, queue_name):
-    from concurrent.futures import Future
-
-    from vllm.sampling_params import StructuredOutputsParams
-    from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
-    from vllm.v1.structured_output.request import StructuredOutputRequest
-
-    s = _real_scheduler(mode="allow", num_blocks=8)
-    s._split_prefill_decode = True
+    s = _rotation_scheduler()
     decode, prompt = _request("decode", 8, 4), _request("prompt", 8, 4)
+    decode.resumable = prompt.resumable = True
     decode.status = RequestStatus.RUNNING
     decode.num_computed_tokens = decode.num_prompt_tokens
     decode.num_output_placeholders = 1
@@ -758,6 +821,30 @@ def test_split_prefill_decode_separates_newly_ready_grammar_from_decode(monkeypa
     assert prompt.status == RequestStatus.WAITING
 
 
+def test_split_prefill_decode_leaves_failed_grammar_to_upstream():
+    s = _rotation_scheduler()
+    decode, prompt = _request("decode", 8, 4), _request("prompt", 8, 4)
+    decode.resumable = prompt.resumable = True
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+    grammar: Future[StructuredOutputGrammar] = Future()
+    prompt.structured_output_request = StructuredOutputRequest(StructuredOutputsParams(json_object=True))
+    prompt.structured_output_request.grammar = grammar
+    prompt.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    s.add_request(prompt)
+    s._decode_next = False
+
+    step = s.schedule()
+    assert step.num_scheduled_tokens == {"decode": 1}
+    assert not s._decode_next
+    s.update_from_output(step, _output(decode))
+
+    grammar.set_exception(ValueError("invalid grammar"))
+    assert s.schedule().num_scheduled_tokens == {"decode": 1}
+    assert "prompt" in s.grammar_compile_error_reqs
+    assert not s._decode_next
+
+
 @pytest.mark.parametrize("capacity_bound", [False, True])
 def test_split_prefill_decode_respects_upstream_prefill_throttle(capacity_bound):
     s = scheduler()
@@ -766,6 +853,7 @@ def test_split_prefill_decode_respects_upstream_prefill_throttle(capacity_bound)
     s.prefill_capacity_bound = capacity_bound
     s._decode_next = False
     prompt, decode, *_ = s.requests.values()
+    prompt.resumable = decode.resumable = True
     prompt.status = decode.status = RequestStatus.RUNNING
     prompt.num_computed_tokens = prompt.num_prompt_tokens - 1
     decode.num_computed_tokens = decode.num_prompt_tokens
@@ -786,6 +874,7 @@ def test_split_prefill_decode_restores_eligibility_and_admission_after_failure(m
     s.num_waiting_for_streaming_input = 0
     s.prefill_capacity_bound = False
     prompt, decode, *_ = s.requests.values()
+    prompt.resumable = decode.resumable = True
     prompt.status = decode.status = RequestStatus.RUNNING
     prompt.num_computed_tokens = prompt.num_prompt_tokens - 1
     decode.num_computed_tokens = decode.num_prompt_tokens
@@ -811,12 +900,15 @@ def test_split_prefill_decode_skips_exhausted_async_decode(prompt_len, max_token
     s = _real_scheduler(mode="allow", num_blocks=8, max_model_len=64, async_scheduling=True)
     s._split_prefill_decode = True
     decode = _request("decode", prompt_len, max_tokens)
+    decode.resumable = True
     s.add_request(decode)
     for _ in range(in_flight):
         assert "decode" in s.schedule().num_scheduled_tokens
     assert decode.num_output_placeholder_steps == in_flight
     assert s._decode_next
-    s.add_request(_request("prompt", 8, 2))
+    prompt = _request("prompt", 8, 2)
+    prompt.resumable = True
+    s.add_request(prompt)
     assert s.schedule().num_scheduled_tokens == {"prompt": 8}
 
 
@@ -834,9 +926,12 @@ def test_split_prefill_decode_waits_for_kv_capacity(reserve_full, watermark, req
     s.scheduler_reserve_full_isl = reserve_full
     s.kv_cache_manager.watermark_blocks = watermark
     decode = _request("decode", 8, 4)
+    decode.resumable = True
     s.add_request(decode)
     s.update_from_output(s.schedule(), _output(decode))
-    s.add_request(_request("prompt", 24, 2))
+    prompt = _request("prompt", 24, 2)
+    prompt.resumable = True
+    s.add_request(prompt)
     s._decode_next = False
 
     pool = s.kv_cache_manager.block_pool

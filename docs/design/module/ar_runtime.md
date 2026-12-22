@@ -146,9 +146,14 @@ monitoring. These startup passes leave EPLB load recording disabled.
 The opt-in boolean `minicpmo_duplex_split_prefill_decode` schedules ready
 MiniCPM-o 4.5 duplex Thinker prefill and decode requests in separate local
 steps. It defaults to false and does not apply to turn mode or other stages.
+Because admission is shared, an ordinary chat request in the running list
+or any of the three waiting queues bypasses rotation for the entire step.
+The next native-only step retains the previous phase preference.
 Admission and preemption replay count as prefill, including a one-token
 append. A decode-only step closes new admission so a grammar becoming ready
-during booking cannot introduce a prefill. Pause state, upstream prefill
+during booking cannot introduce a prefill. A pending grammar cannot claim
+a prefill turn. If compilation fails, upstream can record the error while
+decode continues. Pause state, upstream prefill
 throttling, context space for the sampled token and the output limit across
 all in-flight steps still constrain scheduling. Before holding a ready decode,
 the scheduler checks local KV capacity including the watermark for the full
