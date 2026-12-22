@@ -464,10 +464,11 @@ def is_vision_follow_observation(
     *,
     video_only: bool = False,
 ) -> bool:
-    """True for an observation turn: frames with no PCM, or non-VAD silent+JPEG.
+    """True for an observation turn: frames with no PCM, or silent+JPEG.
 
-    Detector-classified VAD mic chunks may carry a sticky JPEG; those are not
-    observations even when the detector (or RMS) says the PCM is silence.
+    Detector-classified VAD mic chunks may carry a JPEG. AURA sticky-camera
+    drops those (``drops_vad_silence_with_video``). JoyAI idle camera keeps
+    them as the observation. Non-VAD silent+JPEG is still vision-follow.
     """
     frames = payload.get("video_frames") or event.get("video_frames")
     if isinstance(frames, tuple):
@@ -478,7 +479,9 @@ def is_vision_follow_observation(
     has_pcm = bool(payload.get("audio") or event.get("audio"))
     if video_only or not has_pcm:
         return True
-    return not _has_turn_detector_classification(event, payload)
+    if not _has_turn_detector_classification(event, payload):
+        return True
+    return not session.capabilities.drops_vad_silence_with_video
 
 
 def input_looks_like_speech(session: DuplexEngineSession, event: dict[str, object], payload: dict[str, object]) -> bool:

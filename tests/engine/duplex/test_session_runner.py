@@ -3710,6 +3710,7 @@ def _video_without_audio_caps(session) -> None:
         session.capabilities,
         required_input_modalities=frozenset({"video"}),
         optional_input_modalities=frozenset({"audio"}),
+        drops_vad_silence_with_video=True,
     )
 
 

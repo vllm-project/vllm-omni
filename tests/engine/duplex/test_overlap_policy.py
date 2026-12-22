@@ -115,6 +115,7 @@ def test_turn_mode_drops_sticky_frame_mic_silence_during_overlap() -> None:
     session.capabilities = type(session.capabilities)(
         required_input_modalities=frozenset({"video"}),
         optional_input_modalities=frozenset({"audio"}),
+        drops_vad_silence_with_video=True,
     )
     payload = {"format": "pcm16", "audio": _pcm16(0.0), "video_frames": ["frame"]}
     decision = overlap_policy.decide(
@@ -123,6 +124,22 @@ def test_turn_mode_drops_sticky_frame_mic_silence_during_overlap() -> None:
     assert decision["action"] == "drop"
     assert decision["reason"] == "silence_or_noise"
     assert decision["buffer_audio"] is False
+
+
+def test_turn_mode_keeps_idle_camera_vad_silence_without_sticky_drop() -> None:
+    """JoyAI idle camera: detector silence + JPEG is the observation, not echo."""
+    session = _session()
+    session.capabilities = type(session.capabilities)(
+        required_input_modalities=frozenset({"video"}),
+        optional_input_modalities=frozenset({"audio"}),
+    )
+    payload = {"format": "pcm16", "audio": _pcm16(0.0), "video_frames": ["frame"]}
+    decision = overlap_policy.decide(
+        session, {"vad": {"is_speech": False, "backend": "silero"}}, payload, auto_responds=False
+    )
+    assert decision["action"] == "listen"
+    assert decision["reason"] == "vision_follow"
+    assert decision["buffer_audio"] is True
 
 
 def test_turn_mode_drops_silent_vision_without_capability() -> None:

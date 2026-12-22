@@ -274,7 +274,12 @@ async def test_short_overlap_commit_keeps_identity_and_listen_only_speech(policy
         )
         await h.settle()
         # An in-progress VAD utterance defers barge-in until commit.
-        await h.run(replace(append_audio(samples=8000), hints={"vad": {"speech_started": False}}))
+        await h.run(
+            replace(
+                append_audio(samples=8000),
+                hints={"vad": {"speech_started": False, "speech_active": True}},
+            )
+        )
         events = await h.run(Commit(final=True, create_response=True, event_id="second-commit"))
         committed = next(e.to_realtime() for e in events if e.type == "input_audio_buffer.committed")
         assert committed["item_id"] != item_id

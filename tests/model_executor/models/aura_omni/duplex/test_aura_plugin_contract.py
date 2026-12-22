@@ -87,6 +87,7 @@ def test_load_aura_duplex_plugin_and_sampling_arity() -> None:
     assert caps.supports_concurrent_turn_requests is True
     assert caps.required_input_modalities == frozenset({"video"})
     assert caps.optional_input_modalities == frozenset({"audio"})
+    assert caps.drops_vad_silence_with_video is True
     assert caps.allows_video_without_audio() is True
     assert caps.validate_append_modalities(has_audio=True, has_video=False) == (
         "This duplex model requires video_frames on input_audio_buffer.append"
