@@ -182,7 +182,6 @@ def ar2diffusion(
         width,
         f"AR ratio_idx={ratio_idx}" if ar_predicted else "from prompt (no AR ratio token)",
     )
-
     diffusion_input: dict[str, Any] = {
         "prompt": text_prompt,
         "height": height,
