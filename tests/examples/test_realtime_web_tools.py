@@ -1041,7 +1041,8 @@ async def test_vad_ack_keeps_the_speech_frame_when_an_observation_queues_first()
 
 
 @pytest.mark.asyncio
-async def test_tagged_vision_follow_commit_binds_its_frame_and_drains_the_queue() -> None:
+@pytest.mark.parametrize("no_response", [False, True])
+async def test_tagged_vision_follow_commit_binds_only_the_admitted_frame(no_response: bool) -> None:
     seen: list[str] = []
 
     class _FrameTools(_Tools):
@@ -1072,21 +1073,25 @@ async def test_tagged_vision_follow_commit_binds_its_frame_and_drains_the_queue(
                 "is_speech": False,
             },
         )
-        backend.push(
-            {
-                "type": "input_audio_buffer.committed",
-                "event": {"realtime_event_id": "web-commit-obs", "input_event_id": "speech"},
-            }
-        )
-        backend.push({"type": "response.created", "response_id": "resp_obs"})
-        backend.push(_call_event("call_obs", "resp_obs"))
+        ack: dict[str, object] = {"realtime_event_id": "web-commit-obs"}
+        if no_response:
+            ack["no_response"] = True
+        else:
+            ack["input_event_id"] = "speech"
+        backend.push({"type": "input_audio_buffer.committed", "event": ack})
+        await _settle()
+        assert state["speech_input_frames"] == {"speech": "speech-frame"}
+        if no_response:
+            backend.push({"type": "input_audio_buffer.committed", "event": {"input_event_id": "speech"}})
+        backend.push({"type": "response.created", "response_id": "resp"})
+        backend.push(_call_event("call", "resp"))
         await _settle()
     finally:
         pump.cancel()
         await asyncio.gather(pump, return_exceptions=True)
-    assert state["speech_input_frames"] == {"speech": "speech-frame"}
-    assert seen == ["frame-obs"]
-    assert state["frames_by_response"]["resp_obs"] == "frame-obs"
+    expected = "speech-frame" if no_response else "frame-obs"
+    assert seen == [expected]
+    assert state["frames_by_response"]["resp"] == expected
     assert state["client_commit_ack_ids"] == []
 
 

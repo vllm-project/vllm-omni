@@ -103,6 +103,8 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         fmt = payload.get("format")
         sample_rate_hz = payload.get("sample_rate_hz")
         audio = payload.get("audio")
+        if not audio and payload.get("speech_active") and self._frame_queue:
+            return None
         frames_in = payload.get("video_frames")
         had_frames = False
         if isinstance(frames_in, list):

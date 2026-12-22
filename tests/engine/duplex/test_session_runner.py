@@ -4764,6 +4764,11 @@ async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
 
     from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
 
+    def frame(color: str) -> str:
+        image = io.BytesIO()
+        Image.new("RGB", (8, 8), color).save(image, format="PNG")
+        return b64(image.getvalue())
+
     h = await open_harness(
         auto_response=False, plugin=AuraDuplexPlugin(_fake_encode_audio), model="aura", stage_count=4
     )
@@ -4771,11 +4776,8 @@ async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
         h.session.config.overlap_policy = "barge_in_on_speech"
         detector = _speech_then_stop(continuation=bool(tail_ms))
         h.runner.control._detector = detector
-        image = io.BytesIO()
-        Image.new("RGB", (8, 8)).save(image, format="PNG")
-        frame = b64(image.getvalue())
-        mic = replace(append_audio(samples=3200, event_id="first"), video_frames=(frame,))
-        observation = commands.AppendAudio(video_frames=(frame, frame), is_speech=False)
+        mic = replace(append_audio(samples=3200, event_id="first"), video_frames=(frame("red"),))
+        observation = commands.AppendAudio(video_frames=(frame("blue"),) * 2, is_speech=False)
         if frames_before_speech:
             await h.run(observation)
         started = find(await h.run(mic), "input_audio_buffer.speech_started")
@@ -4787,21 +4789,25 @@ async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
         assert ack.details.get("no_response") is True
         assert "response.created" not in types(events)
         assert not h.port.submissions
-        frame_count = 1 if frames_before_speech else 2
-        assert h.session.pending_input_bytes == len(mic.audio) + frame_count * len(frame)
+        assert h.session.pending_input_bytes == len(mic.audio) + len(mic.video_frames[0])
         assert detector.resets == 0
 
         tail = pcm_f32(tail_ms * 16)
         if tail_ms:
-            await h.run(replace(mic, audio=tail, event_id="last"))
-        events = await h.run(replace(mic, audio=pcm_f32(8000, value=0.0), event_id="pause"))
+            await h.run(replace(mic, audio=tail, video_frames=(frame("lime"),), event_id="last"))
+        pause = replace(mic, audio=pcm_f32(8000, value=0.0), video_frames=(frame("blue"),), event_id="pause")
+        events = await h.run(pause)
         spoken = find(events, "input_audio_buffer.committed")
         assert spoken.item_id == started.item_id
         assert spoken.details["input_event_id"] == ("last" if tail_ms else "first")
         assert types(events).count("response.created") == 1
         assert len(h.port.submissions) == 1
-        audio, _ = h.port.submissions[0].prompt["multi_modal_data"]["audio"]
+        prompt = h.port.submissions[0].prompt
+        audio, _ = prompt["multi_modal_data"]["audio"]
         assert audio.tobytes() == mic.audio + tail
+        video = prompt["additional_information"]["deferred_multi_modal_data"]["video"][0][0]
+        expected = (0, 255, 0) if tail_ms else (255, 0, 0)
+        assert [tuple(image[0, 0]) for image in video] == [expected, expected]
         assert not h.runner.model_state.audio_buffer.has_pending()
     finally:
         await close_harness(h)
