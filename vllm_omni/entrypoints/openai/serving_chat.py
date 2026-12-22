@@ -2525,7 +2525,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     if req_state is not None and req_state_audio_ref is None:
                         req_state_audio_ref = req_state
                     now_ts = time.time()
-                    if req_state is not None and req_state.first_audio_ts is None and audio_chunk_pcm_bytes(omni_res):
+                    chunk_bytes = audio_chunk_pcm_bytes(omni_res)
+                    if req_state is not None and req_state.first_audio_ts is None and chunk_bytes > 0:
                         req_state.first_audio_ts = now_ts
                         replica_id = getattr(omni_res, "replica_id", None)
                         if replica_id is None:
@@ -2587,7 +2588,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     # Record per-chunk PCM byte count + arrival timestamp for
                     # audio_underrun_s / audio_continuity_ok_total at finalize.
                     if req_state is not None and req_state.request_arrival_ts > 0:
-                        chunk_bytes = audio_chunk_pcm_bytes(omni_res)
                         if chunk_bytes > 0:
                             req_state.audio_chunk_arrivals_s.append(max(now_ts - req_state.request_arrival_ts, 0.0))
                             req_state.audio_chunk_bytes.append(chunk_bytes)

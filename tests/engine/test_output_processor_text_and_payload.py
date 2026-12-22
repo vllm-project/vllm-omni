@@ -207,8 +207,7 @@ def test_generation_stage_mm_delivered_only_with_terminal(streaming):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("engine_finish_reason", [None, FinishReason.LENGTH], ids=["still-running", "max-tokens"])
-async def test_stop_string_marks_output_only_when_it_aborts_the_engine(engine_finish_reason):
+async def test_stop_string_marks_only_the_output_it_aborts():
     """A stop string found by the detokenizer aborts the engine request unless the engine already finished it."""
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "hello": 1, "assist": 2}, unk_token="<unk>")),
@@ -216,25 +215,30 @@ async def test_stop_string_marks_output_only_when_it_aborts_the_engine(engine_fi
     )
     client = MagicMock(stage_type="llm", abort_requests_async=AsyncMock())
     pool = StagePool(0, [client], output_processor=MultimodalOutputProcessor(tokenizer, log_stats=False))
-    pool.output_processor.add_request(
-        EngineCoreRequest(
-            request_id="r",
-            external_req_id="r",
-            prompt_token_ids=[1],
-            mm_features=None,
-            sampling_params=SamplingParams(max_tokens=2, stop="assist", output_kind=RequestOutputKind.FINAL_ONLY),
-            pooling_params=None,
-            arrival_time=0.0,
-            lora_request=None,
-            cache_salt=None,
-            data_parallel_rank=None,
-        ),
-        prompt="hello",
-    )
+    finish_reasons = {"running": None, "at-max-tokens": FinishReason.LENGTH}
+    for request_id in finish_reasons:
+        pool.output_processor.add_request(
+            EngineCoreRequest(
+                request_id=request_id,
+                external_req_id=request_id,
+                prompt_token_ids=[1],
+                mm_features=None,
+                sampling_params=SamplingParams(max_tokens=2, stop="assist", output_kind=RequestOutputKind.FINAL_ONLY),
+                pooling_params=None,
+                arrival_time=0.0,
+                lora_request=None,
+                cache_salt=None,
+                data_parallel_rank=None,
+            ),
+            prompt="hello",
+        )
 
-    raw = OmniEngineCoreOutput(request_id="r", new_token_ids=[1, 2], finish_reason=engine_finish_reason)
-    [output] = await pool.process_llm_raw_outputs(0, OmniEngineCoreOutputs(outputs=[raw]))
+    raw = [
+        OmniEngineCoreOutput(request_id=request_id, new_token_ids=[1, 2], finish_reason=reason)
+        for request_id, reason in finish_reasons.items()
+    ]
+    outputs = await pool.process_llm_raw_outputs(0, OmniEngineCoreOutputs(outputs=raw))
 
-    assert (output.finished, output.outputs[0].stop_reason) == (True, "assist")
-    assert getattr(output, "engine_aborted", False) is (engine_finish_reason is None)
-    assert client.abort_requests_async.await_count == int(engine_finish_reason is None)
+    assert [(o.finished, o.outputs[0].stop_reason) for o in outputs] == [(True, "assist")] * 2
+    assert [getattr(o, "engine_aborted", False) for o in outputs] == [True, False]
+    client.abort_requests_async.assert_awaited_once_with(["running"])

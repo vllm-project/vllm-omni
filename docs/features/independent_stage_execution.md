@@ -91,7 +91,7 @@ In the preliminary implementation, there is no preprocessing or postprocessing d
 
 After the first inference call, we can pipe the output directly back into `/v1/run` to run the second stage. Currently, the output is encoded since it is the raw yielded payload, so we provide a helper to unpack the raw message. Sampling params currently must be set on the stage 0 call and are rejected on direct calls to downstream stages. You can see the full flow below.
 
-A call can also end the request early and return `output` instead of `stage_id` and `stage_input`. For example, when a `stop` string ends a Qwen2.5-Omni Thinker reply before its payload is sent, `output` has the reply text and zero audio frames.
+A call can also end the request early and return `output` instead of `stage_id` and `stage_input`. For example, when a `stop` string ends a Qwen2.5-Omni reply while the Thinker is still generating, `output` has the reply text and zero audio frames.
 
 ```python
 import argparse

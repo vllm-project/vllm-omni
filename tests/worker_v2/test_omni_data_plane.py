@@ -16,6 +16,8 @@ from vllm import SamplingParams
 
 from vllm_omni.core.sched.output import OmniChunkRecvHandle
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+from vllm_omni.model_executor.models.covo_audio.config_covo_audio import COVO_AUDIO_TOKEN_INDEX
+from vllm_omni.model_executor.stage_input_processors import covo_audio, qwen2_5_omni, qwen3_omni
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker_v2.delivery import DeliveryCancelledError, DeliveryState, OmniDeliveryManager
 from vllm_omni.worker_v2.native_output_worker import NativeOutputWorker
@@ -166,6 +168,40 @@ def test_full_payload_abort_discards_partial_and_late_outputs(plane):
     assert _complete(plane, [{"codes.audio": torch.tensor([[3, 4]])}]) == 0
     assert len(plane.record.batches) == 1
     assert not plane._pending_full_payload_send
+
+
+@pytest.mark.parametrize(
+    ("builder", "codes"),
+    [
+        (covo_audio.llm2code2wav_full_payload, [1, 2]),
+        (qwen2_5_omni.thinker2talker_full_payload, None),
+        (qwen3_omni.thinker2talker_full_payload, None),
+    ],
+    ids=["covo", "qwen2.5", "qwen3"],
+)
+def test_aborted_full_payload_keeps_only_what_token_history_rebuilds(raw_plane, monkeypatch, builder, codes):
+    raw_plane._async_chunk = False
+    raw_plane._full_payload_replace_keys_cached = frozenset()
+    raw_plane._omni_connector = object()
+    raw_plane._request_ids_mapping = {}
+    raw_plane._custom_process_func = builder
+    sent = []
+
+    def enqueue(_request, payload, **_kwargs):
+        sent.append(payload)
+        return True, None
+
+    monkeypatch.setattr(raw_plane, "is_data_transfer_rank", lambda: True)
+    monkeypatch.setattr(raw_plane, "_enqueue_chunk_payload", enqueue)
+    request = _new_request()
+    request.resumable = False
+    raw_plane.register_request(request)
+    for token in (COVO_AUDIO_TOKEN_INDEX + 1, COVO_AUDIO_TOKEN_INDEX + 2):
+        _complete(raw_plane, [{"hidden": torch.ones(1, 4)}], token=token)
+    assert raw_plane.abort_requests({"internal"}) == 1
+    [payload] = sent
+    assert payload.get("codes", {}).get("audio") == codes
+    assert "embed" not in payload and "hidden_states" not in payload
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])

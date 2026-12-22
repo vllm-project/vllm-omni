@@ -3680,11 +3680,13 @@ class OrchestratorBase:
         if callable(decode):
             req_state.streaming.source_token_decoder = decode
 
-        payload_dropped = next_pool.takes_full_payload_input and getattr(output, "engine_aborted", False)
+        speech_skipped = getattr(output, "engine_aborted", False) and getattr(
+            next_metadata.custom_process_input_func, "_skip_when_source_aborted", False
+        )
         try:
             next_inputs = (
                 []
-                if payload_dropped
+                if speech_skipped
                 else StageEngineCoreClientBase.process_engine_inputs(
                     next_metadata,
                     next_pool.stage_vllm_config,
@@ -3736,12 +3738,11 @@ class OrchestratorBase:
                 final_output_type=final_output_type,
                 audio_sample_rate=final_pool._infer_audio_sample_rate(),
             )
-            if payload_dropped and self.stage_pools[src_stage_id].final_output:
+            if speech_skipped:
                 completion = terminal_output.outputs[0]
+                completion.multimodal_output["speech_skipped"] = True
                 if req_state.yield_stage_output is output:
                     completion.text = output.outputs[0].text
-                if final_output_type == "audio":
-                    completion.multimodal_output["speech_skipped"] = True
             submit_ts = stamp_stage_submit(req_state, final_stage_id, refresh=True)
             logger.info(
                 "[Orchestrator] req=%s stage-%s produced no terminal inputs for stage-%s; "
