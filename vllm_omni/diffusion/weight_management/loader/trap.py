@@ -1,0 +1,353 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""ReadTrap rejects checkpoint payloads outside thread-local trusted readers.
+
+It patches public readers, imported aliases, and late imports. A reversible
+ledger restores exact descriptors and retains violations after caught errors.
+"""
+
+from __future__ import annotations
+
+import inspect
+import sys
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import wraps
+from threading import local
+from types import MethodType, ModuleType
+from typing import Any
+
+import safetensors
+import safetensors.torch
+import torch
+from torch import nn
+
+from ..errors import ConstructionError, FinalizeError, WeightManagementError, WriteError
+
+_ABSENT = object()
+_CLASSES = (
+    ("transformers.modeling_utils", "PreTrainedModel", "from_pretrained"),
+    ("transformers.models.auto.auto_factory", "_BaseAutoModelClass", "from_pretrained"),
+    ("diffusers.models.modeling_utils", "ModelMixin", "from_pretrained"),
+    ("diffusers.pipelines.pipeline_utils", "DiffusionPipeline", "from_pretrained"),
+    ("diffusers.loaders.single_file_model", "FromOriginalModelMixin", "from_single_file"),
+)
+
+
+def call_location() -> str:
+    """Return the first caller outside framework and weight management code."""
+    frame = inspect.currentframe()
+    try:
+        while frame is not None:
+            name = frame.f_globals.get("__name__", "")
+            if name.partition(".")[0] not in (
+                "torch",
+                "safetensors",
+                "transformers",
+                "diffusers",
+            ) and not name.startswith(("vllm_omni.diffusion.weight_management", "vllm_omni.diffusion.model_loader")):
+                return f"{frame.f_code.co_filename}:{frame.f_lineno}/{frame.f_code.co_name}"
+            frame = frame.f_back
+    finally:
+        del frame
+    return "<unknown>"
+
+
+@dataclass(frozen=True)
+class Violation:
+    """Rejected operation kind, public call name, and external caller location."""
+
+    kind: str
+    call: str
+    where: str
+
+
+def _has_real_tensor(value: object) -> bool:
+    """Recognize real tensors in state-dictionary values and extra-state containers."""
+    if isinstance(value, torch.Tensor):
+        return not value.is_meta
+    if isinstance(value, Mapping):
+        return any(_has_real_tensor(item) for item in value.values())
+    if isinstance(value, (tuple, list)):
+        return any(_has_real_tensor(item) for item in value)
+    return False
+
+
+class ReadTrap:
+    """Own reversible reader patches; operation selects phase-specific errors."""
+
+    def __init__(self, operation: Callable[[], str], constructing: Callable[[], bool]) -> None:
+        """Create an inactive trap; callbacks report current operation and construction phase."""
+        self._operation = operation
+        self._constructing = constructing
+        self._local = local()
+        self._active = False
+        self._patches: dict[tuple[int, str], tuple[object, object]] = {}
+        self._functions: dict[int, tuple[Callable[..., Any], Callable[..., Any]]] = {}
+        self.violations: list[Violation] = []
+        self._finder = _ImportFinder(self)
+
+    def _patch(self, owner: object, name: str, replacement: object, *, restore: object = _ABSENT) -> None:
+        """Replace an owner attribute once; restore overrides a late proxy alias's original binding."""
+        key = (id(owner), name)
+        if key not in self._patches:
+            original = vars(owner).get(name, _ABSENT) if restore is _ABSENT else restore
+            self._patches[key] = owner, original
+            setattr(owner, name, replacement)
+
+    def _guard(self, original: Callable[..., Any], name: str) -> Callable[..., Any]:
+        """Share one wrapper across the reader, its aliases and inherited methods."""
+        if pair := self._functions.get(id(original)):
+            return pair[1]
+
+        @wraps(original)
+        def guarded(*args: Any, **kwargs: Any) -> Any:
+            if name.endswith(".safe_open"):
+                return _SafeHandle(self, original(*args, **kwargs))
+            if name == "Module.load_state_dict":
+                if self._constructing() and _has_real_tensor(args[1] if len(args) > 1 else kwargs.get("state_dict")):
+                    self.check("state_dict", name)
+            else:
+                self.check("payload", name)
+            return original(*args, **kwargs)
+
+        self._functions[id(original)] = self._functions[id(guarded)] = original, guarded
+        return guarded
+
+    def install(self) -> None:
+        """Patch readers and aliases once; restore all owned changes if installation fails."""
+        if self._active:
+            return
+        self._active = True
+        try:
+            for owner, name in (
+                (safetensors, "safe_open"),
+                (safetensors.torch, "safe_open"),
+                (safetensors.torch, "load_file"),
+                (safetensors.torch, "load"),
+                (torch, "load"),
+                (torch.serialization, "load"),
+                (nn.Module, "load_state_dict"),
+            ):
+                self._patch(owner, name, self._guard(getattr(owner, name), f"{owner.__name__}.{name}"))
+            self._patch_classes()
+            for module in tuple(sys.modules.values()):
+                if isinstance(module, ModuleType):
+                    self._scan_aliases(module)
+            sys.meta_path.insert(0, self._finder)
+        except BaseException:
+            self.close()
+            raise
+
+    def _patch_classes(self, imported: ModuleType | None = None) -> None:
+        """Patch loaded factories without imports, restricting late scans to the new module's classes."""
+        for module_name, class_name, method_name in _CLASSES:
+            module = sys.modules.get(module_name)
+            root = vars(module).get(class_name) if module is not None else None
+            if root is None or not issubclass(type(root), type):
+                continue
+            candidates = [root]
+            if imported is not None:
+                candidates.extend(
+                    value
+                    for value in tuple(vars(imported).values())
+                    if issubclass(type(value), type) and issubclass(value, root)
+                )
+            seen: set[type] = set()
+            while candidates:
+                cls = candidates.pop()
+                if cls in seen:
+                    continue
+                seen.add(cls)
+                if imported is None:
+                    candidates.extend(type.__subclasses__(cls))
+                if (id(cls), method_name) in self._patches or (cls is not root and method_name not in vars(cls)):
+                    continue
+                descriptor = inspect.getattr_static(cls, method_name, None)
+                if isinstance(descriptor, classmethod):
+                    guarded = self._guard(descriptor.__func__, f"{cls.__name__}.{method_name}")
+                    self._patch(cls, method_name, classmethod(guarded))
+
+    def _scan_aliases(self, module: ModuleType) -> None:
+        """Guard concrete reader aliases and record original bindings without resolving lazy globals."""
+        if module.__name__.partition(".")[0] in ("torch", "safetensors"):
+            return
+        for name, value in tuple(vars(module).items()):
+            match = self._functions.get(id(value))
+            if match is not None and (value is match[0] or value is match[1]):
+                self._patch(module, name, match[1], restore=match[0])
+            elif type(value) is MethodType and id(value.__func__) in self._functions:
+                original, guarded = self._functions[id(value.__func__)]
+                restore = value if value.__func__ is original else MethodType(original, value.__self__)
+                self._patch(module, name, MethodType(guarded, value.__self__), restore=restore)
+
+    def imported(self, module: ModuleType) -> None:
+        """Patch framework definitions and aliases after successful module execution."""
+        if self._active:
+            self._patch_classes(module)
+            self._scan_aliases(module)
+
+    def check(self, kind: str, call: str) -> None:
+        """Record and reject an untrusted call before it can consume tensor bytes."""
+        if self._active and not getattr(self._local, "depth", 0):
+            violation = Violation(kind, call, call_location())
+            self.violations.append(violation)
+            raise self._error_type()(
+                f"checkpoint read rejected: {call}",
+                where=violation.where,
+                fix="use --weight-backend legacy or declare a structure-only component",
+            )
+
+    def _error_type(self) -> type[WeightManagementError]:
+        """Choose diagnostics by operation independently of CONSTRUCT/SEALED state."""
+        return {"construct": ConstructionError, "write": WriteError, "finalize": FinalizeError}[self._operation()]
+
+    def check_violations(self) -> None:
+        """Raise with every retained violation, including exceptions caught by models."""
+        if self.violations:
+            details = "\n".join(f"{item.call} at {item.where}" for item in self.violations)
+            raise self._error_type()(f"checkpoint read violations:\n{details}", fix="use --weight-backend legacy")
+
+    @contextmanager
+    def trusted(self) -> Iterator[None]:
+        """Allow nested reader calls on this thread only; unwind trust on exceptions."""
+        self._local.depth = getattr(self._local, "depth", 0) + 1
+        try:
+            yield
+        finally:
+            self._local.depth -= 1
+
+    def close(self) -> None:
+        """Restore every patch; retain failed restores for retry without masking active errors."""
+        self._active = False
+        if self._finder in sys.meta_path:
+            sys.meta_path.remove(self._finder)
+        active_error = sys.exc_info()[0] is not None
+        error: BaseException | None = None
+        for key in reversed(tuple(self._patches)):
+            owner, original = self._patches[key]
+            name = key[1]
+            try:
+                if original is _ABSENT:
+                    delattr(owner, name)
+                else:
+                    setattr(owner, name, original)
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+            else:
+                del self._patches[key]
+        self._functions.clear()
+        if error is not None and not active_error:
+            raise error
+
+
+class _SafeHandle:
+    """Proxy safetensors headers without exposing unchecked payload operations."""
+
+    def __init__(self, trap: ReadTrap, handle: Any) -> None:
+        """Retain the opaque upstream safe_open handle and its operation guard."""
+        self._trap, self._handle = trap, handle
+
+    def __enter__(self) -> _SafeHandle:
+        """Enter the original handle but return the guarded proxy."""
+        self._handle.__enter__()
+        return self
+
+    def __exit__(self, *args: Any) -> Any:
+        """Close the underlying file with the upstream context-manager arguments."""
+        return self._handle.__exit__(*args)
+
+    def __getattr__(self, name: str) -> Any:
+        """Expose active header methods, or delegate all attributes after close."""
+        if not self._trap._active or name in ("keys", "metadata", "offset_keys"):
+            return getattr(self._handle, name)
+        raise AttributeError(name)
+
+    def get_tensor(self, name: str) -> torch.Tensor:
+        """Read one tensor only under current-thread trust."""
+        self._trap.check("payload", "safe_open.get_tensor")
+        return self._handle.get_tensor(name)
+
+    def get_tensors(self) -> dict[str, torch.Tensor]:
+        """Guard the upstream bulk tensor API as well as individual reads."""
+        self._trap.check("payload", "safe_open.get_tensors")
+        return self._handle.get_tensors()
+
+    def get_slice(self, name: str) -> _SafeSlice:
+        """Return guarded slice metadata without materializing tensor bytes."""
+        return _SafeSlice(self._trap, self._handle.get_slice(name))
+
+
+class _SafeSlice:
+    """Allow slice shape/dtype metadata and guard every materializing subscript."""
+
+    def __init__(self, trap: ReadTrap, value: Any) -> None:
+        """Keep the opaque safetensors slice and its owning trap."""
+        self._trap, self._value = trap, value
+
+    def get_shape(self) -> list[int]:
+        """Return dimensions from the safetensors header."""
+        return self._value.get_shape()
+
+    def get_dtype(self) -> str:
+        """Return dtype from the safetensors header."""
+        return self._value.get_dtype()
+
+    def __getitem__(self, index: Any) -> torch.Tensor:
+        """Materialize the upstream tensor slice only within trusted scope."""
+        self._trap.check("payload", "safe_open.get_slice.__getitem__")
+        return self._value[index]
+
+
+class _ImportLoader:
+    """Delegate import execution then let ReadTrap patch the completed namespace."""
+
+    def __init__(self, loader: Any, trap: ReadTrap) -> None:
+        """Retain the upstream import loader without changing its other protocols."""
+        self._loader, self._trap = loader, trap
+
+    def __getattr__(self, name: str) -> Any:
+        """Preserve optional loader operations such as package resource access."""
+        return getattr(self._loader, name)
+
+    def create_module(self, spec: Any) -> ModuleType | None:
+        """Delegate custom module creation, or request ordinary Python creation."""
+        method = getattr(self._loader, "create_module", None)
+        return method(spec) if method is not None else None
+
+    def exec_module(self, module: ModuleType) -> None:
+        """Track loader restoration, execute upstream code, and guard completed globals."""
+        if self._trap._active and module.__loader__ is self:
+            self._trap._patch(module, "__loader__", self, restore=self._loader)
+        self._loader.exec_module(module)
+        self._trap.imported(module)
+
+
+class _ImportFinder:
+    """Wrap existing finders without recursively invoking the active meta path."""
+
+    def __init__(self, trap: ReadTrap) -> None:
+        """Create a finder owned and removed by one trap."""
+        self._trap = trap
+        self._local = local()
+
+    def find_spec(self, fullname: str, path: Any = None, target: ModuleType | None = None) -> Any:
+        """Delegate once per finder/thread, allowing nested imports without recursion."""
+        finding = getattr(self._local, "finding", None)
+        if finding is None:
+            finding = self._local.finding = set()
+        for finder in tuple(sys.meta_path):
+            if finder is self or id(finder) in finding:
+                continue
+            finding.add(id(finder))
+            try:
+                spec = finder.find_spec(fullname, path, target)
+            finally:
+                finding.remove(id(finder))
+            if spec is not None:
+                if spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                    self._trap._patch(spec, "loader", _ImportLoader(spec.loader, self._trap))
+                return spec
+        return None

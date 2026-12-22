@@ -29,6 +29,24 @@ transaction, replica-wide coordination, implementation selector, error hierarchy
 and shared interfaces for the unified Loader, Host Weight Manager, and Offloader
 (RFC #9536 / RFC #9874).
 
+## Structure construction and checkpoint reads
+
+`StructureContext` is a process-wide, single-use context. Entering it installs
+parameter registration and module transfer hooks. Registered parameters retain
+their identity, ties and attributes on the meta device. Buffers remain real.
+Constructors can still allocate temporary tensors before registration.
+
+`seal()` restores module hooks while keeping the checkpoint read guard active.
+Readers may inspect safetensors headers. Only a thread inside `trap.trusted()`
+may read checkpoint payloads through the guarded APIs. Call `check_violations()`
+at phase boundaries to catch reads even when a constructor swallowed the
+original exception. Closing restores the patched readers and releases the
+context on success or failure. The guard covers known reader APIs and aliases,
+and cannot prevent arbitrary file I/O.
+
+See `tests/diffusion/weight_management/loader/test_context.py`,
+`test_context_gpu.py` and `test_trap.py` for lifecycle and read enforcement.
+
 ## Backend selection and runtime ownership
 
 The `weight_backend` configuration field selects a `WeightBackend` and
