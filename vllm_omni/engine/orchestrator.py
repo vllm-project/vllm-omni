@@ -106,6 +106,7 @@ from vllm_omni.metrics.prometheus import OmniRequestCounter
 from vllm_omni.metrics.stat_logger import OmniPrometheusStatLogger
 from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
+from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 from vllm_omni.tracing import RequestTrace
 
 if TYPE_CHECKING:
@@ -3740,7 +3741,7 @@ class OrchestratorBase:
             )
             if speech_skipped:
                 completion = terminal_output.outputs[0]
-                completion.multimodal_output["speech_skipped"] = True
+                completion.multimodal_output[SPEECH_SKIPPED_KEY] = True
                 if req_state.yield_stage_output is output:
                     completion.text = output.outputs[0].text
             submit_ts = stamp_stage_submit(req_state, final_stage_id, refresh=True)

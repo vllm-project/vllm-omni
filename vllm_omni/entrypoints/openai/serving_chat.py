@@ -166,6 +166,7 @@ from vllm_omni.entrypoints.openai.utils import (
 from vllm_omni.errors import OmniClientError
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.outputs import OmniRequestOutput
+from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 from vllm_omni.outputs.output_metadata import DiffusionMetadataMapping, DiffusionMetadataValue
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
@@ -2525,8 +2526,27 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     if req_state is not None and req_state_audio_ref is None:
                         req_state_audio_ref = req_state
                     now_ts = time.time()
-                    chunk_bytes = audio_chunk_pcm_bytes(omni_res)
-                    if req_state is not None and req_state.first_audio_ts is None and chunk_bytes > 0:
+                    role = self.get_chat_request_role(request)
+                    choices_data, header_emitted_indices = self._create_audio_choice(
+                        omni_res,
+                        role,
+                        request,
+                        stream=True,
+                        wav_header_sent=wav_header_sent,
+                    )
+                    if isinstance(choices_data, ErrorResponse):
+                        logger.error(
+                            "Skipping audio chunk for request %s: %s",
+                            request_id,
+                            choices_data.error.message,
+                        )
+                        continue
+                    wav_header_sent.update(header_emitted_indices)
+                    if (
+                        req_state is not None
+                        and req_state.first_audio_ts is None
+                        and any(choice.delta.content for choice in choices_data)
+                    ):
                         req_state.first_audio_ts = now_ts
                         replica_id = getattr(omni_res, "replica_id", None)
                         if replica_id is None:
@@ -2550,23 +2570,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             arrival_ts=req_state.request_arrival_ts,
                             now_ts=now_ts,
                         )
-
-                    role = self.get_chat_request_role(request)
-                    choices_data, header_emitted_indices = self._create_audio_choice(
-                        omni_res,
-                        role,
-                        request,
-                        stream=True,
-                        wav_header_sent=wav_header_sent,
-                    )
-                    if isinstance(choices_data, ErrorResponse):
-                        logger.error(
-                            "Skipping audio chunk for request %s: %s",
-                            request_id,
-                            choices_data.error.message,
-                        )
-                        continue
-                    wav_header_sent.update(header_emitted_indices)
                     # Only emit finish_reason on the last modality to
                     # comply with OpenAI streaming spec.
                     for choice in choices_data:
@@ -2588,6 +2591,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     # Record per-chunk PCM byte count + arrival timestamp for
                     # audio_underrun_s / audio_continuity_ok_total at finalize.
                     if req_state is not None and req_state.request_arrival_ts > 0:
+                        chunk_bytes = audio_chunk_pcm_bytes(omni_res)
                         if chunk_bytes > 0:
                             req_state.audio_chunk_arrivals_s.append(max(now_ts - req_state.request_arrival_ts, 0.0))
                             req_state.audio_chunk_bytes.append(chunk_bytes)
@@ -3280,8 +3284,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     audio_tensor = torch.cat(audio_data, dim=time_axis)
             else:
                 audio_tensor = audio_data
-            speech_skipped = mm_output.get("speech_skipped", False)
-            if audio_tensor is None or (audio_tensor.numel() == 0 and (stream or not speech_skipped)):
+            if audio_tensor is None or audio_tensor.numel() == 0:
+                if not stream and mm_output.get(SPEECH_SKIPPED_KEY) is True:
+                    choices.append(
+                        OmniChatCompletionResponseChoice(
+                            index=output.index,
+                            message=ChatMessage(role=role),
+                            finish_reason="stop",
+                            stop_reason=output.stop_reason,
+                        )
+                    )
+                    continue
                 if not stream:
                     return self._create_error_response("Audio generation completed but no audio was produced."), set()
                 # Metadata-only and zero-size waveforms must not consume this

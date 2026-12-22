@@ -76,6 +76,7 @@ from vllm_omni.metrics.stats import StageRequestStats, StageStats
 from vllm_omni.model_executor.models.covo_audio.config_covo_audio import COVO_AUDIO_TOKEN_INDEX
 from vllm_omni.model_executor.stage_input_processors import covo_audio, qwen2_5_omni, qwen3_omni, step_audio2
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
+from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase
 
@@ -951,7 +952,7 @@ async def test_stop_string_skips_qwen_talker(orchestrator_factory, model, run, l
     completion = terminal.engine_outputs.outputs[0]
     assert completion.text == ("hello " if run else "")
     assert completion.multimodal_output["audio"].numel() == 0
-    assert completion.multimodal_output["speech_skipped"] is True
+    assert completion.multimodal_output[SPEECH_SKIPPED_KEY] is True
     batches = 1 if late_finish is None else 2
     assert await _drain_after_terminal(orchestrator_fixture, clients, batches=batches) == []
     assert clients[0].abort_calls == [[_CALL1_REQUEST_ID]]
@@ -999,7 +1000,7 @@ async def test_aborted_source_without_speech_codes_is_not_skipped_speech(orchest
     assert (await _get_output_message(orchestrator_fixture)).stage_id == 0
     terminal = await _get_output_message(orchestrator_fixture)
     assert (terminal.stage_id, terminal.finished) == (2, True)
-    assert "speech_skipped" not in terminal.engine_outputs.outputs[0].multimodal_output
+    assert SPEECH_SKIPPED_KEY not in terminal.engine_outputs.outputs[0].multimodal_output
     assert clients[1].add_request_calls == []
 
 

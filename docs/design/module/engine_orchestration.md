@@ -180,7 +180,8 @@ A next-stage input function whose stage can't run on that entry declares
 `thinker2talker_token_only` functions do, because their Talkers need the
 Thinker's hidden states. For a marked output, the orchestrator doesn't call
 such a function. It submits no next-stage request and ends the request with an
-empty output marked `speech_skipped`.
+empty output marked with `SPEECH_SKIPPED_KEY`. Non-streaming chat returns that
+reply with a null `audio`. Empty audio without the mark is an error.
 
 The stop string completes the reply, as it does for a text-only request. If the
 source engine reports a normal finish or an error in a later batch, that output
