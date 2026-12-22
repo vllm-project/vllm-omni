@@ -116,7 +116,7 @@ def test_online_on_supported_tasks(
         if check_determinism:
             for task_type in supported_tasks:
                 with subtests.test(msg=f"determinism[{task_type}]"):
-                    run_online_determinism(server, client, task_type)
+                    run_online_determinism(server, client, task_type, settings.model_type_marker)
         if check_multioutput:
             for task_type in supported_tasks:
                 with subtests.test(msg=f"multi_output[{task_type}]"):

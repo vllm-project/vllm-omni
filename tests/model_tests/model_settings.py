@@ -219,7 +219,6 @@ OMNI_MODEL_SETTINGS: dict[str, ModelTestOpts] = {
         builder=model_builders.tiny_bagel_builder,
         sampling_params={ModelTasks.TEXT_TO_IMAGE: BAGEL_IMAGE_PARAMS},
         supported_tasks=[ModelTasks.TEXT_TO_IMAGE],
-        check_determinism=False,
         check_multi_output=False,
         model_type_marker=ModelTypeMarker.DIFFUSION,
     ),
@@ -228,8 +227,6 @@ OMNI_MODEL_SETTINGS: dict[str, ModelTestOpts] = {
         builder=model_builders.tiny_qwen3_omni_thinker_builder,
         prompt_formatter=format_qwen_omni_prompt,
         supported_tasks=[ModelTasks.TEXT_TO_TEXT],
-        check_determinism=False,
-        check_multi_output=False,
         model_type_marker=ModelTypeMarker.OMNI,
     ),
     "qwen3_omni_moe": ModelTestOpts(
@@ -238,8 +235,6 @@ OMNI_MODEL_SETTINGS: dict[str, ModelTestOpts] = {
         prompt_formatter=format_qwen_omni_prompt,
         sampling_params={ModelTasks.TEXT_TO_TEXT: QWEN_OMNI_PARAMS, ModelTasks.TEXT_TO_AUDIO: QWEN_OMNI_PARAMS},
         supported_tasks=[ModelTasks.TEXT_TO_TEXT, ModelTasks.TEXT_TO_AUDIO],
-        check_determinism=False,
-        check_multi_output=False,
         model_type_marker=ModelTypeMarker.OMNI,
     ),
     "qwen3_tts": ModelTestOpts(
@@ -248,8 +243,6 @@ OMNI_MODEL_SETTINGS: dict[str, ModelTestOpts] = {
         prompt_formatter=format_qwen_tts_prompt,
         sampling_params={ModelTasks.TEXT_TO_AUDIO: QWEN_TTS_PARAMS},
         supported_tasks=[ModelTasks.TEXT_TO_AUDIO],
-        check_determinism=False,
-        check_multi_output=False,
         model_type_marker=ModelTypeMarker.TTS,
     ),
 }
