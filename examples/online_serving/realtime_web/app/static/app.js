@@ -875,6 +875,7 @@
         // A late cancellation belongs to its own response, not the newer one
         // currently playing. Speech-start events interrupt the local playback.
         if (responseId && responseId !== currentResponseId) break;
+        if (!responseComplete && (currentResponseId || assistantActive)) releaseVisionTurn(currentResponseId);
         if (currentResponseId) interruptedResponses.add(currentResponseId);
         sessionGeneration += 1;
         audioChain = Promise.resolve();

@@ -14,7 +14,7 @@ import pytest
 from vllm_omni.clients.duplex import AudioFormat, SessionConfig
 from vllm_omni.engine.duplex import events as events_module
 from vllm_omni.engine.duplex.commands import CancelResponse, ClearOutputAudio, Commit, DeleteItem, TruncateItem
-from vllm_omni.engine.duplex.config import DuplexConfigError, DuplexSessionConfig
+from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexConfigError, DuplexSessionConfig
 from vllm_omni.engine.duplex.events import (
     REALTIME_ERROR_TYPES_BY_CODE,
     AudioDelta,
@@ -1266,20 +1266,26 @@ def test_audio_only_is_speech_false_commit_closes_the_speech_item() -> None:
     assert state.input_audio_buffer_has_audio is False
 
 
+_STICKY_CAMERA_CAPS = DuplexCapabilities(
+    required_input_modalities=frozenset({"video"}),
+    optional_input_modalities=frozenset({"audio"}),
+    drops_vad_silence_with_video=True,
+)
+
+
 def test_detector_tagged_silence_with_sticky_jpeg_is_not_an_independent_observation() -> None:
     state = RealtimeProjectionState(session_id="aura", model="aura")
     note_input_append(
         state,
         {"audio": "pcm-speech", "video_frames": ["jpeg-speech"]},
-        allows_video_without_audio=True,
+        capabilities=_STICKY_CAMERA_CAPS,
     )
     speech_item_id = state.active_input_item_id
     payload = {"audio": "pcm-silence", "video_frames": ["jpeg-sticky"], "is_speech": True}
     vad_result = TurnDetectionResult(is_speech=False, speech_active=False)
     apply_turn_detection_result(payload, vad_result)
-    note_input_append(state, payload, vad_result=vad_result, allows_video_without_audio=True)
+    note_input_append(state, payload, vad_result=vad_result, capabilities=_STICKY_CAMERA_CAPS)
     assert payload["is_speech"] is False
-    assert state.input_audio_buffer_has_video is True
     assert state.input_audio_buffer_has_independent_video is False
     resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
     assert resolved.reset_vad is True
@@ -1294,10 +1300,9 @@ def test_mixed_av_is_speech_false_commit_closes_the_speech_item() -> None:
     note_input_append(
         state,
         {"audio": "pcm", "video_frames": ["jpeg"]},
-        allows_video_without_audio=True,
+        capabilities=_STICKY_CAMERA_CAPS,
     )
     assert state.input_speech_started is True
-    assert state.input_audio_buffer_has_video is True
     assert state.input_audio_buffer_has_independent_video is False
     speech_item_id = state.active_input_item_id
     resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
@@ -1317,7 +1322,7 @@ def test_video_observation_during_speech_does_not_stop_or_reset_vad() -> None:
     note_input_append(
         state,
         {"audio": "", "video_frames": ["jpeg"], "is_speech": False},
-        allows_video_without_audio=True,
+        capabilities=_STICKY_CAMERA_CAPS,
     )
     assert state.input_audio_buffer_has_independent_video is True
     resolved = resolve_commit(state, Commit(is_speech=False, create_response=True))
@@ -1329,7 +1334,6 @@ def test_video_observation_during_speech_does_not_stop_or_reset_vad() -> None:
     assert state.input_speech_started is True
     assert state.active_input_item_id == "item_speech"
     assert state.input_audio_buffer_has_audio is True
-    assert state.input_audio_buffer_has_video is False
     assert state.input_audio_buffer_has_independent_video is False
 
 
@@ -1338,7 +1342,7 @@ def test_detector_tagged_silence_with_jpeg_does_not_make_empty_buffer_committabl
     payload = {"audio": "pcm-silence", "video_frames": ["jpeg-sticky"], "is_speech": True}
     vad_result = TurnDetectionResult(is_speech=False, speech_active=False)
     apply_turn_detection_result(payload, vad_result)
-    note_input_append(state, payload, vad_result=vad_result, allows_video_without_audio=True)
+    note_input_append(state, payload, vad_result=vad_result, capabilities=_STICKY_CAMERA_CAPS)
     assert state.input_audio_buffer_has_audio is False
     assert state.input_audio_buffer_has_independent_video is False
     empty = resolve_commit(state, Commit(create_response=True))
@@ -1351,12 +1355,12 @@ def test_detector_tagged_silence_does_not_clear_buffered_speech() -> None:
     note_input_append(
         state,
         {"audio": "pcm-speech", "video_frames": ["jpeg-speech"]},
-        allows_video_without_audio=True,
+        capabilities=_STICKY_CAMERA_CAPS,
     )
     payload = {"audio": "pcm-silence", "video_frames": ["jpeg-sticky"], "is_speech": True}
     vad_result = TurnDetectionResult(is_speech=False, speech_active=False)
     apply_turn_detection_result(payload, vad_result)
-    note_input_append(state, payload, vad_result=vad_result, allows_video_without_audio=True)
+    note_input_append(state, payload, vad_result=vad_result, capabilities=_STICKY_CAMERA_CAPS)
     speech_item_id = state.active_input_item_id
     assert state.input_audio_buffer_has_audio is True
     resolved = resolve_commit(state, Commit(create_response=True))
@@ -1369,7 +1373,7 @@ def test_frames_only_commit_then_empty_commit_is_buffer_empty() -> None:
     note_input_append(
         state,
         {"audio": "", "video_frames": ["jpeg"], "is_speech": False},
-        allows_video_without_audio=True,
+        capabilities=_STICKY_CAMERA_CAPS,
     )
     assert state.input_audio_buffer_has_audio is True
     observed = resolve_commit(state, Commit(is_speech=False, create_response=True))

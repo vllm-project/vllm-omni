@@ -39,7 +39,7 @@ from vllm_omni.engine.duplex.commands import (
     DeleteItem,
     TruncateItem,
 )
-from vllm_omni.engine.duplex.config import DuplexConfigError
+from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexConfigError
 from vllm_omni.engine.duplex.events import (
     AudioDelta,
     AudioDone,
@@ -170,9 +170,6 @@ class RealtimeProjectionState:
     active_input_item_id: str | None = None
     input_audio_buffer_has_audio: bool = False
     input_audio_buffer_had_non_speech: bool = False
-    input_audio_buffer_has_video: bool = False
-    #: True only for frames from an ``is_speech: false`` append (vision-follow).
-    #: Sticky JPEGs on a speech mic chunk set ``has_video`` but not this.
     input_audio_buffer_has_independent_video: bool = False
     input_audio_buffer_transcript_parts: list[str] = field(default_factory=list)
 
@@ -1370,30 +1367,12 @@ def _consume_input_transcript_hint(state: RealtimeProjectionState) -> str:
     return transcript
 
 
-def _independent_video_observation(
-    payload: dict[str, object],
-    *,
-    vad_result: TurnDetectionResult | None,
-    has_audio: bool,
-) -> bool:
-    """True for vision-follow frames, not detector-tagged mic silence with a sticky JPEG.
-
-    Matches ``overlap_policy.is_vision_follow_observation``: frames-only, or
-    silent+JPEG that never went through the turn detector. ``apply_turn_detection_result``
-    overwrites ``is_speech`` before this runs, so a VAD silence chunk cannot be
-    classified from that flag alone.
-    """
-    if not has_audio:
-        return True
-    return vad_result is None and payload.get("is_speech") is False
-
-
 def note_input_append(
     state: RealtimeProjectionState,
     payload: dict[str, object],
     *,
     vad_result: TurnDetectionResult | None = None,
-    allows_video_without_audio: bool = False,
+    capabilities: DuplexCapabilities,
 ) -> list[DuplexEvent]:
     """Update the input-buffer projection for one appended chunk; returns typed events.
 
@@ -1408,19 +1387,19 @@ def note_input_append(
     has_audio = isinstance(audio, str) and bool(audio)
     video_frames = payload.get("video_frames")
     has_video = isinstance(video_frames, list) and any(isinstance(frame, str) and frame for frame in video_frames)
-    independent_video = has_video and _independent_video_observation(
-        payload, vad_result=vad_result, has_audio=has_audio
+    independent_video = (
+        has_video
+        and (not has_audio or not looks_like_speech)
+        and capabilities.allows_video_observation(
+            has_audio=has_audio, vad_classified=vad_result is not None or isinstance(payload.get("vad"), dict)
+        )
     )
-    # Vision-carrying silent appends are real turn content only for an
-    # independent observation. A VAD-classified silent mic chunk with a sticky
-    # JPEG is discarded later and must not make an empty buffer committable.
     state.input_audio_buffer_has_audio = (
         state.input_audio_buffer_has_audio or (looks_like_speech and has_audio) or independent_video
     )
     state.input_audio_buffer_had_non_speech = state.input_audio_buffer_had_non_speech or (
-        not looks_like_speech and has_audio and not (has_video and allows_video_without_audio)
+        not looks_like_speech and has_audio and not (has_video and capabilities.allows_video_without_audio())
     )
-    state.input_audio_buffer_has_video = state.input_audio_buffer_has_video or has_video
     if independent_video:
         state.input_audio_buffer_has_independent_video = True
     events: list[DuplexEvent] = []
@@ -1465,7 +1444,6 @@ def discard_pending_input_audio(state: RealtimeProjectionState, audio_end_ms: in
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
-    state.input_audio_buffer_has_video = False
     state.input_audio_buffer_has_independent_video = False
     state.input_audio_buffer_transcript_parts.clear()
     return events
@@ -1477,7 +1455,6 @@ def clear_input_buffer(state: RealtimeProjectionState) -> None:
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
-    state.input_audio_buffer_has_video = False
     state.input_audio_buffer_has_independent_video = False
     state.input_audio_buffer_transcript_parts.clear()
 
@@ -1499,7 +1476,6 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
     if command.realtime_item_id is None and not state.input_audio_buffer_has_audio:
         if state.input_audio_buffer_had_non_speech:
             state.input_audio_buffer_had_non_speech = False
-            state.input_audio_buffer_has_video = False
             state.input_audio_buffer_has_independent_video = False
             state.active_input_item_id = None
             payload: dict[str, object] = {
@@ -1537,7 +1513,6 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
         }
         if command.event_id is not None:
             payload["realtime_event_id"] = command.event_id
-        state.input_audio_buffer_has_video = False
         state.input_audio_buffer_has_independent_video = False
         if not state.input_speech_started and state.active_input_item_id is None:
             state.input_audio_buffer_has_audio = False
@@ -1550,7 +1525,6 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
-    state.input_audio_buffer_has_video = False
     state.input_audio_buffer_has_independent_video = False
     payload = {
         "type": "input_audio_buffer.commit",

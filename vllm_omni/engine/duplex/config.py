@@ -308,6 +308,12 @@ class DuplexCapabilities:
         """Whether video without speech/audio is legal turn content (AURA video-compulsory)."""
         return self.accepts_input_modality("video") and "audio" not in self.required_input_modalities
 
+    def allows_video_observation(self, *, has_audio: bool, vad_classified: bool) -> bool:
+        """Whether frames on a non-speech append count as an observation."""
+        return self.allows_video_without_audio() and not (
+            has_audio and vad_classified and self.drops_vad_silence_with_video
+        )
+
     def validate_append_modalities(self, *, has_audio: bool, has_video: bool) -> str | None:
         """Return an error message when the append modalities violate this contract."""
         if not has_audio and not has_video:

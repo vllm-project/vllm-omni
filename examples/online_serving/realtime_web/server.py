@@ -78,7 +78,6 @@ def _with_session_tools(text: str, tools: ToolExecutor) -> str:
 
 def _rotate_committed_frame(state: dict[str, Any], *, frame: str) -> None:
     """Bind ``frame`` to the next admitted response and start a new tool turn."""
-    state["pending_frame"] = frame
     state["turn_frame"] = frame
     state["last_frame"] = ""
     state["gen"] += 1
@@ -121,14 +120,16 @@ def _set_client_commit_acks(state: dict[str, Any], pending: list[tuple[str, str,
     state["client_commit_ack_ids"] = pending
 
 
-def _consume_client_commit_ack(state: dict[str, Any], event_id: str | None = None) -> str | None:
+def _consume_client_commit_ack(
+    state: dict[str, Any], event_id: str | None = None, *, input_id: str | None = None
+) -> str | None:
     """The snapshot stored with a retired client commit, or ``None``.
 
     A matching ``event_id`` retires that commit only. An error without an id
     (AURA VAD vision-follow) falls back to FIFO so a rejected snapshot cannot
-    occupy the next server-VAD turn. The frame is the one captured at commit
-    time: a later commit must not replace it. A speech cut recorded at commit
-    time retires that turn's JPEGs without touching later in-flight appends.
+    occupy the next server-VAD turn. For speech, prefer the last accepted
+    append reported by the runner. Older backends and observations use the
+    snapshot taken at commit time.
     """
     pending = _pending_client_commits(state)
     if event_id is not None:
@@ -136,6 +137,11 @@ def _consume_client_commit_ack(state: dict[str, Any], event_id: str | None = Non
             if commit_id == event_id:
                 pending.pop(index)
                 _set_client_commit_acks(state, pending)
+                if cut and input_id and input_id in _speech_input_frames(state):
+                    accepted_frame = _retire_speech_cut(state, input_id)
+                    if index == len(pending) and state.get("turn_frame") == frame:
+                        state["turn_frame"] = accepted_frame
+                    return accepted_frame
                 _retire_speech_cut(state, cut)
                 return frame
         return None
@@ -167,13 +173,6 @@ def _sync_speech_turn_frame(state: dict[str, Any]) -> None:
         state["speech_turn_frame"] = ""
 
 
-def _retire_speech_cut(state: dict[str, Any], cut: str) -> None:
-    if not cut:
-        return
-    _retire_speech_input_through(state, cut)
-    _sync_speech_turn_frame(state)
-
-
 def _drop_discarded_speech_append(state: dict[str, Any], input_id: str) -> None:
     """Remove one runner-dropped silence append. Not a turn prefix.
 
@@ -187,7 +186,7 @@ def _drop_discarded_speech_append(state: dict[str, Any], input_id: str) -> None:
     _sync_speech_turn_frame(state)
 
 
-def _retire_speech_input_through(state: dict[str, Any], input_id: str) -> str:
+def _retire_speech_cut(state: dict[str, Any], input_id: str) -> str:
     """Drop this committed speech append and every earlier one.
 
     Insertion order is turn order. Keys after ``input_id`` belong to a later
@@ -195,12 +194,13 @@ def _retire_speech_input_through(state: dict[str, Any], input_id: str) -> str:
     """
     stored = _speech_input_frames(state)
     frame = str(stored.get(input_id) or "")
-    if input_id not in stored:
+    if not input_id or input_id not in stored:
         return frame
     for key in list(stored):
         stored.pop(key, None)
         if key == input_id:
             break
+    _sync_speech_turn_frame(state)
     return frame
 
 
@@ -247,7 +247,7 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> bool:
     """Reset a follow-up on a user commit, and keep the newest camera frame.
 
     Frames seen since the previous commit belong to the turn this commit closes:
-    they move to ``pending_frame`` and ``last_frame`` starts empty, so a later
+    they move to ``turn_frame`` and ``last_frame`` starts empty, so a later
     audio-only turn never reuses a frame from before the camera was turned off.
     A commit the backend does not admit must not replace the frame of a
     response that is already running, so the pending frame is copied onto a
@@ -368,18 +368,17 @@ def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = N
     queued client snapshot either.
     """
     related = _commit_client_event_id(event) if event else None
+    input_id = _commit_input_event_id(event) if event else None
     if related is not None:
-        frame = _consume_client_commit_ack(state, related)
+        frame = _consume_client_commit_ack(state, related, input_id=input_id)
         if frame is not None:
             _queue_admitted_frame(state, frame)
         return
-    input_id = _commit_input_event_id(event) if event else None
     if input_id is not None:
-        frame = _retire_speech_input_through(state, input_id)
+        frame = _retire_speech_cut(state, input_id)
         if frame:
             _rotate_committed_frame(state, frame=frame)
         _queue_admitted_frame(state, frame)
-        _sync_speech_turn_frame(state)
         return
     last = str(state.get("speech_turn_frame") or state.get("last_frame") or "")
     if last:
@@ -505,7 +504,6 @@ def _tool_followup_state(tools: ToolExecutor | None) -> dict[str, Any] | None:
         "speech_clear_cuts": [],
         "append_counter": 0,
         "turn_frame": "",
-        "pending_frame": "",
         "frames_by_response": {},
         "admitted_frames": [],
         "client_commit_ack_ids": [],
@@ -526,12 +524,12 @@ def _event_response_id(event: dict[str, Any]) -> str | None:
 def _bind_admitted_frame(state: dict[str, Any], response_id: str | None) -> None:
     """Copy the frame of the latest commit onto a response the backend admitted.
 
-    Client commits rotate ``pending_frame`` before the backend decides whether
+    Client commits rotate ``turn_frame`` before the backend decides whether
     to submit them. A video-only commit that stays unsubmitted therefore leaves
     the previous response's frame alone. Each pending commit stores its own
     snapshot, so a later commit cannot replace the item the model already saw.
     ``response.created`` before ``committed`` still reads that snapshot, or
-    ``pending_frame`` when no client commit is outstanding.
+    ``turn_frame`` when no client commit is outstanding.
     """
     if response_id is None:
         return
@@ -543,7 +541,7 @@ def _bind_admitted_frame(state: dict[str, Any], response_id: str | None) -> None
         frames[response_id] = queued
         return
     frame = _consume_client_commit_ack(state)
-    frames[response_id] = frame if frame is not None else str(state.get("pending_frame") or "")
+    frames[response_id] = frame if frame is not None else str(state.get("turn_frame") or "")
 
 
 def _frame_for_response(state: dict[str, Any], response_id: str | None) -> str:

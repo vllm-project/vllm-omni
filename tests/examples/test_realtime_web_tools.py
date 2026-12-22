@@ -373,7 +373,6 @@ def _proxy_state() -> dict:
         "speech_clear_cuts": [],
         "append_counter": 0,
         "turn_frame": "",
-        "pending_frame": "",
         "frames_by_response": {},
         "admitted_frames": [],
         "client_commit_ack_ids": [],
@@ -1056,6 +1055,7 @@ async def test_tagged_vision_follow_commit_binds_its_frame_and_drains_the_queue(
     state = _proxy_state()
     pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
     try:
+        _note_speech_appends(state, [("speech", "speech-frame")])
         server._note_client_event(
             state,
             {
@@ -1075,7 +1075,7 @@ async def test_tagged_vision_follow_commit_binds_its_frame_and_drains_the_queue(
         backend.push(
             {
                 "type": "input_audio_buffer.committed",
-                "event": {"realtime_event_id": "web-commit-obs"},
+                "event": {"realtime_event_id": "web-commit-obs", "input_event_id": "speech"},
             }
         )
         backend.push({"type": "response.created", "response_id": "resp_obs"})
@@ -1084,6 +1084,7 @@ async def test_tagged_vision_follow_commit_binds_its_frame_and_drains_the_queue(
     finally:
         pump.cancel()
         await asyncio.gather(pump, return_exceptions=True)
+    assert state["speech_input_frames"] == {"speech": "speech-frame"}
     assert seen == ["frame-obs"]
     assert state["frames_by_response"]["resp_obs"] == "frame-obs"
     assert state["client_commit_ack_ids"] == []
@@ -1223,8 +1224,20 @@ async def test_no_response_vad_commit_drains_completed_speech_jpegs() -> None:
     assert state["speech_turn_frame"] == "frame-e3"
 
 
+def test_tagged_ptt_commit_ending_with_audio_only_keeps_the_last_jpeg() -> None:
+    state = _proxy_state()
+    _note_speech_appends(state, [("a1", "frame-a1")])
+    server._note_client_event(state, {"type": "input_audio_buffer.append", "event_id": "a2", "audio": "pcm"})
+    server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "commit-a"})
+    _note_speech_appends(state, [("b1", "frame-b1")])
+    server._admit_server_commit(state, {"event": {"realtime_event_id": "commit-a", "input_event_id": "a2"}})
+    assert state["admitted_frames"] == ["frame-a1"]
+    assert state["speech_input_frames"] == {"b1": "frame-b1"}
+
+
 @pytest.mark.asyncio
-async def test_tagged_ptt_commit_drains_speech_jpegs_and_keeps_the_next_turn() -> None:
+@pytest.mark.parametrize("reject_last", [False, True])
+async def test_tagged_ptt_commit_drains_speech_jpegs_and_keeps_the_next_turn(reject_last: bool) -> None:
     seen: list[str] = []
 
     class _FrameTools(_Tools):
@@ -1241,14 +1254,23 @@ async def test_tagged_ptt_commit_drains_speech_jpegs_and_keeps_the_next_turn() -
         _note_speech_appends(state, [("a1", "frame-a1"), ("a2", "frame-a2")])
         server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-a"})
         _note_speech_appends(state, [("b1", "frame-b1"), ("b2", "frame-b2")])
+        if reject_last:
+            backend.push({"type": "error", "error": {"code": "input_backpressure", "event_id": "a2"}})
+        accepted = "a1" if reject_last else "a2"
         backend.push(
             {
                 "type": "input_audio_buffer.committed",
-                "event": {"realtime_event_id": "web-commit-a"},
+                "event": {"realtime_event_id": "web-commit-a", "input_event_id": accepted},
             }
         )
         backend.push({"type": "response.created", "response_id": "resp_a"})
         backend.push(_call_event("call_a", "resp_a"))
+        await _settle()
+        backend.push({"type": "response.done", "response_id": "resp_a"})
+        await _settle()
+        assert backend.types().count("response.create") == 1
+        backend.push({"type": "response.created", "response_id": "resp_followup"})
+        backend.push(_call_event("call_followup", "resp_followup"))
         await _settle()
         assert state["speech_input_frames"] == {"b1": "frame-b1", "b2": "frame-b2"}
         server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "web-commit-b"})
@@ -1264,7 +1286,8 @@ async def test_tagged_ptt_commit_drains_speech_jpegs_and_keeps_the_next_turn() -
     finally:
         pump.cancel()
         await asyncio.gather(pump, return_exceptions=True)
-    assert seen == ["frame-a2", "frame-b2"]
+    assert seen == [f"frame-{accepted}", f"frame-{accepted}", "frame-b2"]
+    assert not state["client_commit_ack_ids"]
     assert state["speech_input_frames"] == {}
 
 

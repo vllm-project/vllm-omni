@@ -142,10 +142,6 @@ def decide(
 
     policy = session.config.overlap_policy
     if not is_speech:
-        # Video-only observations still follow while TTS plays. Silent PCM +
-        # JPEG is the legacy non-VAD vision-follow. A VAD detector chunk that
-        # happens to carry a sticky JPEG is not: buffering that PCM commits
-        # speaker echo as the next user turn.
         if is_vision_follow_observation(session, event, payload):
             return {
                 "action": "listen",
@@ -448,15 +444,6 @@ def should_force_listen_for_auto_response_overlap(
     return event.get("force_listen") is True or payload.get("force_listen") is True
 
 
-def _has_turn_detector_classification(event: dict[str, object], payload: dict[str, object]) -> bool:
-    """True after ``apply_turn_detection_result`` stamped a ``vad`` block on the chunk."""
-    for source in (event, payload):
-        vad = source.get("vad")
-        if isinstance(vad, dict):
-            return True
-    return False
-
-
 def is_vision_follow_observation(
     session: DuplexEngineSession,
     event: dict[str, object],
@@ -464,24 +451,15 @@ def is_vision_follow_observation(
     *,
     video_only: bool = False,
 ) -> bool:
-    """True for an observation turn: frames with no PCM, or silent+JPEG.
-
-    Detector-classified VAD mic chunks may carry a JPEG. AURA sticky-camera
-    drops those (``drops_vad_silence_with_video``). JoyAI idle camera keeps
-    them as the observation. Non-VAD silent+JPEG is still vision-follow.
-    """
+    """Apply the session's observation policy to a non-speech append."""
     frames = payload.get("video_frames") or event.get("video_frames")
     if isinstance(frames, tuple):
         frames = list(frames)
     has_vision = isinstance(frames, list) and any(isinstance(frame, str) and frame for frame in frames)
-    if not (has_vision and session.capabilities.allows_video_without_audio()):
-        return False
-    has_pcm = bool(payload.get("audio") or event.get("audio"))
-    if video_only or not has_pcm:
-        return True
-    if not _has_turn_detector_classification(event, payload):
-        return True
-    return not session.capabilities.drops_vad_silence_with_video
+    return has_vision and session.capabilities.allows_video_observation(
+        has_audio=not video_only and bool(payload.get("audio") or event.get("audio")),
+        vad_classified=isinstance(event.get("vad"), dict) or isinstance(payload.get("vad"), dict),
+    )
 
 
 def input_looks_like_speech(session: DuplexEngineSession, event: dict[str, object], payload: dict[str, object]) -> bool:

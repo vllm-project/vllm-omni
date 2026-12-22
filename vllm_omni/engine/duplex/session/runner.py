@@ -2259,7 +2259,7 @@ class DuplexSessionRunner:
                 projector,
                 event,
                 vad_result=vad_result,
-                allows_video_without_audio=session.capabilities.allows_video_without_audio(),
+                capabilities=session.capabilities,
             )
         )
         if self.run.closing or session.state != DuplexSessionState.OPEN:

@@ -1803,6 +1803,37 @@ test('AURA VAD camera-off mid-utterance clears the turn so reopen starts fresh',
   await app.ui.stopSession({ terminal: false });
 });
 
+for (const begin of [{ type: 'input_audio_buffer.committed' }, { type: 'response.created', response_id: 'old' }]) {
+  test(`AURA VAD resumes idle observations after interrupting ${begin.type} and clearing`, async () => {
+    const app = shell('aura-ptt', 'vad');
+    app.elements.get('cameraPreview').videoWidth = 64;
+    app.elements.get('cameraPreview').videoHeight = 64;
+    await app.until(app.ui.startSession());
+    await app.ui.handleEvent(begin);
+    assert.equal(app.ui.state().visionTurnLocked, true);
+    await app.ui.handleEvent({ type: 'input_audio_buffer.speech_started' });
+    await app.ui.handleEvent({ type: 'response.done', response: { id: 'old', status: 'cancelled' } });
+    app.ui.stopCamera();
+    assert.equal(app.sockets[0].sent.at(-1).type, 'input_audio_buffer.clear');
+    await app.ui.handleEvent({ type: 'input_audio_buffer.cleared' });
+    await app.ui.startCamera();
+    await app.ui.handleEvent({ type: 'response.listen', response: { metadata: { reason: 'silence_or_noise' } } });
+    const before = app.sockets[0].sent.length;
+    for (const frame of ['B', 'C']) {
+      app.ui.setPendingFrame(frame);
+      app.ui.flushCapture();
+    }
+    const sent = app.sockets[0].sent.slice(before);
+    assert.equal(sent.length, 2);
+    assert.deepEqual(plain(sent[0].video_frames), ['B', 'C']);
+    assert.equal(sent[1].type, 'input_audio_buffer.commit');
+    await app.ui.handleEvent({ type: 'response.created', response_id: 'new' });
+    await app.ui.handleEvent({ type: 'output_audio_buffer.cleared', response_id: 'old' });
+    assert.equal(app.ui.state().visionTurnLocked, true);
+    await app.ui.stopSession({ terminal: false });
+  });
+}
+
 test('AURA VAD camera-off before speech_started still clears and ignores the late start', async () => {
   const app = shell('aura-ptt', 'vad');
   app.elements.get('cameraPreview').videoWidth = 64;
