@@ -129,7 +129,7 @@ class BlockCache:
             # free lands during the sample, or when the sample misses the new
             # block. A zero size would then survive a zero GPU budget, because
             # the planner treats every non-positive cost as free.
-            self.gpu_sizes[i] = measured if measured > 0 else self.sizes[i]
+            self.gpu_sizes[i] = max(measured, self.sizes[i])
             if self.gpu_sizes[i] <= gpu_budget:
                 self.gpu[i] = weights
                 gpu_budget -= self.gpu_sizes[i]
