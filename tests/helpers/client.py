@@ -117,6 +117,7 @@ class OmniResponse:
     e2e_latency: float | None = None
     success: bool = False
     prompt_tokens: int | None = None
+    completion_tokens: int | None = None
     cached_tokens: int | None = None
     multimodal_tokens: dict[str, int] | None = None
     logprobs: list | None = None
@@ -464,6 +465,7 @@ class OnlineOmniClient:
                 # Usage is yielded after the last token
                 if chunk.usage:
                     result.prompt_tokens = chunk.usage.prompt_tokens
+                    result.completion_tokens = chunk.usage.completion_tokens
                     if details := getattr(chunk.usage, "prompt_tokens_details", None):
                         result.cached_tokens = details.cached_tokens
                         result.multimodal_tokens = getattr(details, "multimodal_tokens", None)
@@ -498,6 +500,7 @@ class OnlineOmniClient:
             usage = getattr(chat_completion, "usage", None)
             if usage:
                 result.prompt_tokens = usage.prompt_tokens
+                result.completion_tokens = usage.completion_tokens
                 if details := getattr(usage, "prompt_tokens_details", None):
                     result.cached_tokens = details.cached_tokens
                     result.multimodal_tokens = getattr(details, "multimodal_tokens", None)

@@ -71,7 +71,7 @@ def build_bagel_ema_state_dict(model_dir: str) -> dict[str, torch.Tensor]:
     return ckpt
 
 
-def build_tiny_bagel() -> str:
+def tiny_bagel_builder() -> str:
     """Build a tiny Bagel model."""
     model_name = "bagel"
     ref_model = "ByteDance-Seed/BAGEL-7B-MoT"

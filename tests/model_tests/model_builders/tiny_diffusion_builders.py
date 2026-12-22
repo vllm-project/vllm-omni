@@ -14,9 +14,7 @@ from diffusers import (
 )
 from transformers import Gemma2Config, Gemma2Model, GemmaTokenizerFast
 
-from .utils import build_tiny_from_configs, get_tiny_model_path
-
-TINY_CONFIGS_DIR = Path(__file__).parent.parent / "tiny_configs"
+from .utils import TINY_CONFIGS_DIR, build_tiny_from_configs, get_tiny_model_path
 
 
 def _shrink_dit_rope_config(

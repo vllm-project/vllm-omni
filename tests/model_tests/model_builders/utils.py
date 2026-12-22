@@ -28,7 +28,7 @@ from vllm_omni.diffusion.data import DiffusionParallelConfig, resolve_model_clas
 from vllm_omni.entrypoints.omni import Omni
 
 TINY_MODEL_DIR = os.path.join(tempfile.gettempdir(), "vllm-omni-tiny-models")
-TINY_CONFIGS_DIR = Path(__file__).parent / "tiny_configs"
+TINY_CONFIGS_DIR = Path(__file__).parent.parent / "tiny_configs"
 
 
 logger = logging.getLogger(__name__)
@@ -41,7 +41,7 @@ def resolve_tiny_model_path(model: str) -> str:
     model). Returns the original model path if no tiny builder exists yet."""
     # NOTE: For now, this is to avoid a circular dependency, since this is
     # the only place we actually depend on the test settings.
-    from tests.model_tests.model_settings import MODEL_SETTINGS
+    from tests.model_tests.model_settings import MODEL_TEST_SETTINGS
 
     pipeline_class = resolve_model_class_name(model)
     if pipeline_class is None:
@@ -49,7 +49,7 @@ def resolve_tiny_model_path(model: str) -> str:
             f"Cannot resolve pipeline class for model: {model}. The model path may be invalid or its config unreadable."
         )
 
-    test_opts = MODEL_SETTINGS.get(pipeline_class)
+    test_opts = MODEL_TEST_SETTINGS.get(pipeline_class)
     if test_opts is None:
         logger.warning(
             "No tiny model builder for pipeline %s (model: %s). Using original model.",
