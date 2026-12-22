@@ -1,14 +1,20 @@
 # SandAI MAGI-2 Preview
 
-Choose the serving command for the four GPUs on your host.
+MAGI-2 Preview generates video with stereo audio from text or an image
+and text. This quick start uses a text prompt and the 540p preset.
 
-| GPUs on one host | Four-GPU deployment guide |
-| --- | --- |
-| 4× NVIDIA B200 (SM100) | [Deploy on B200](B200.md) |
-| 4× NVIDIA H200 (SM90) | [Deploy on H200](H200.md) |
-| 4× NVIDIA RTX PRO 6000 Blackwell Server Edition (SM120) | [Deploy on RTX PRO 6000](RTX-PRO-6000.md) |
+## Quick start
 
-For Ascend hardware, see the [four-NPU serving guide](NPU.md).
+Choose your platform before installing the routed expert backend.
+
+| Hardware | Routed experts | Start here |
+| --- | --- | --- |
+| 4× NVIDIA H200, B200 or RTX PRO 6000 Blackwell Server Edition | FlashInfer BF16 | [Prepare the NVIDIA runtime](#prepare-the-nvidia-runtime) |
+| Moore Threads S5000 | Native routing and Triton | [Check MUSA components](#check-musa-components) |
+| 4× Ascend NPUs | Ascend runtime | [Serve at 272p](NPU.md) |
+
+On NVIDIA, prepare the runtime, download the checkpoint and launch the
+server in the same shell. Send a request from a second terminal.
 
 ## Prepare the NVIDIA runtime
 
@@ -17,9 +23,15 @@ Start in a CUDA vLLM-Omni installation with this integration, CuTe DSL,
 in [FlashInfer 0.7.8](https://github.com/flashinfer-ai/flashinfer/releases/tag/v0.7.8).
 It requires SM90, SM100 or SM120/121. L20X (SM89) cannot run this operator.
 
-If both imports below already work, keep your installed packages. For a
-runtime pinned to an older FlashInfer, use a temporary directory in the
-serving shell so other vLLM processes keep their installed version.
+Check the installed runtime first.
+
+```bash
+python -c 'import cutlass.cute; from flashinfer.fused_moe import multi_head_latent_moe, prepare_multi_head_latent_moe_weights'
+```
+
+If the imports succeed, [download the checkpoint](#prepare-the-checkpoint).
+If CuTe DSL is installed but your pinned FlashInfer lacks the operator,
+load 0.7.8 in this shell only.
 
 ```bash
 fi_dir=$(mktemp -d)
@@ -42,32 +54,15 @@ hf download sand-ai/MAGI-2-preview \
   --local-dir "$MAGI2_CKPT"
 ```
 
-Follow the guide for your hardware in the same shell. The four-GPU
-configuration keeps prepared expert weights across denoising steps.
-The output rank releases them to make room for prompt encoding and
-rebuilds them directly from the host checkpoint tensors when the
-transformer returns to the GPU. HSDP excludes
-rank-local experts from sharding, so those weights can also be reused.
-Layerwise offload prepares each incoming weight bank on demand because
-the same device buffer may hold different layers across calls.
+## Serve MAGI-2 Preview
 
-FlashInfer uses a fixed reduction order for routed experts in both
-`MAGI2_DETERMINISTIC` modes. This guarantees repeatability of the local
-operation with identical inputs. Changing the implementation can still
-change the generated video at the same seed.
+Use one host with four visible NVIDIA GPUs. The server uses tensor
+parallel size 1 and Ulysses sequence parallel size 4 (TP1/SP4).
+Choose the launch command for your GPUs.
 
-## Check the local expert operator
-
-The adapter test compares its output bit for bit with a direct FlashInfer
-call. It also checks relative L2 error below 1% against PyTorch. The
-PyTorch reference rounds the BF16 projections before SwiGLU7, while
-FlashInfer fuses the activation and combines expert outputs in FP32.
-Run the test in a vLLM-Omni checkout with test dependencies installed
-and one supported GPU visible.
-
-```bash
-python -m pytest -sv tests/diffusion/models/magi2/test_flashinfer_moe.py
-```
+- [H200 (SM90)](H200.md)
+- [B200 (SM100)](B200.md)
+- [RTX PRO 6000 Blackwell Server Edition (SM120)](RTX-PRO-6000.md)
 
 ## Verify serving
 
@@ -88,3 +83,47 @@ ffprobe -v error -count_frames -of json \
 
 Expect 125 video frames at 896 × 512 and 12.5 fps, plus 44.1 kHz stereo
 audio. Both tracks should last 10 seconds.
+
+## Check MUSA components
+
+Follow the MThreads MUSA instructions in the [GPU installation guide](../../../docs/getting_started/installation/gpu.md).
+MAGI-2 uses native routing and Triton on MUSA. Skip the NVIDIA FlashInfer
+setup. With one S5000 visible and the test dependencies installed, run
+these checks from the repository root.
+
+```bash
+python -m pytest -sv tests/diffusion/models/magi2/test_musa_pipeline.py \
+  -m 'core_model and musa and S5000 and cards_1' --run-level=core_model
+```
+
+Check that all four tests pass without skips. They cover device selection,
+request seeding, a small transformer against a CPU reference and memory
+monitoring. Full checkpoint serving needs separate validation.
+
+## NVIDIA configuration notes
+
+The four-GPU configuration keeps prepared expert weights across denoising steps.
+The output rank releases them to make room for prompt encoding and
+rebuilds them directly from the host checkpoint tensors when the
+transformer returns to the GPU. HSDP excludes
+rank-local experts from sharding, so those weights can also be reused.
+Layerwise offload prepares each incoming weight bank on demand because
+the same device buffer may hold different layers across calls.
+
+FlashInfer uses a fixed reduction order for routed experts in both
+`MAGI2_DETERMINISTIC` modes. This guarantees repeatability of the local
+operation with identical inputs. Changing the implementation can still
+change the generated video at the same seed.
+
+### Check the local expert operator
+
+The adapter test compares its output bit for bit with a direct FlashInfer
+call. It also checks relative L2 error below 1% against PyTorch. The
+PyTorch reference rounds the BF16 projections before SwiGLU7, while
+FlashInfer fuses the activation and combines expert outputs in FP32.
+Run the test in a vLLM-Omni checkout with test dependencies installed
+and one supported GPU visible.
+
+```bash
+python -m pytest -sv tests/diffusion/models/magi2/test_flashinfer_moe.py
+```

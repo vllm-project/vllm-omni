@@ -138,7 +138,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`mistralai/Voxtral-TTS.md`](./mistralai/Voxtral-TTS.md) | Online serving for TTS | 1x RTX 4090 24GB |
 | [`Robbyant/LingBot-Video.md`](./Robbyant/LingBot-Video.md) | Native dense and MoE text-to-video serving | Dense: 1x L20X; MoE: 1x L20X (~67.7 GiB peak) or 1x RTX 5090 32GB with layerwise offload |
 | [`Runway/Praxis-1.md`](./Runway/Praxis-1.md) | Closed-loop video/action robot policy (DROID single arm, YAM two arms): offline, OpenPI and Positronic serving | 1x NVIDIA H100 80GB |
-| [SandAI/MAGI-2-preview](./SandAI/MAGI-2-preview/README.md) | Hardware-specific deployment guides for MAGI-2 Preview | 4x H200, B200 or RTX PRO 6000, TP1/SP4 |
+| [SandAI/MAGI-2-preview](./SandAI/MAGI-2-preview/README.md) | MAGI-2 Preview serving and [MUSA component checks](./SandAI/MAGI-2-preview/README.md#check-musa-components) | 4x NVIDIA GPUs or Ascend NPUs for serving, 1x S5000 for checks |
 | [`SandAI/MAGI-2-preview/H200.md`](./SandAI/MAGI-2-preview/H200.md) | Preview 540p text-to-video with stereo audio | 4x H200 (SM90), TP1/SP4 |
 | [`SandAI/MAGI-2-preview/B200.md`](./SandAI/MAGI-2-preview/B200.md) | Preview 540p text-to-video with stereo audio | 4x B200 (SM100), TP1/SP4 |
 | [`SandAI/MAGI-2-preview/RTX-PRO-6000.md`](./SandAI/MAGI-2-preview/RTX-PRO-6000.md) | Preview 540p text-to-video with stereo audio | 4x RTX PRO 6000 Blackwell Server Edition (SM120), TP1/SP4 |
