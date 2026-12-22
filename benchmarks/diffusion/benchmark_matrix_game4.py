@@ -122,13 +122,12 @@ async def render_omni(args: argparse.Namespace, video: np.ndarray) -> tuple[np.n
         diffusion_attention_config={"default": {"backend": args.attention_backend}},
         video_output_transport=VideoOutputTransportConfig(enable_device_postprocess=True),
     )
-    engine = DiffusionEngine(config)
+    engine = DiffusionEngine.make_engine(config)
     memory = peak_memory()
     outputs, timings = [], []
     try:
         for start in [0, *range(1, args.frames, 4)]:
             size = 1 if start == 0 else 4
-            # The input owns writable host storage, independent of the mmap.
             pixels = torch.from_numpy(np.array(video[start : start + size]))
             request = OmniDiffusionRequest(
                 prompt={"prompt": captions.get(start, ""), "multi_modal_data": {"video": pixels}},
@@ -153,7 +152,6 @@ async def render_omni(args: argparse.Namespace, video: np.ndarray) -> tuple[np.n
                         chunk = result.images[0]
             current_omni_platform.synchronize()
             timings.append(time.perf_counter() - begin)
-            # The runner resets peaks per request; retain both startup and all chunks.
             memory = {name: max(memory[name], value) for name, value in peak_memory().items()}
             if chunk is None or chunk.shape != (1, size, args.height, args.width, 3) or chunk.dtype != np.uint8:
                 raise RuntimeError(
@@ -180,7 +178,6 @@ async def render_omni(args: argparse.Namespace, video: np.ndarray) -> tuple[np.n
 
 
 def render_reference(args: argparse.Namespace, video: np.ndarray) -> tuple[np.ndarray, list[float]]:
-    # Reference-only imports: install the pinned oracle separately for this mode.
     from matrix_game.inference.loader import ModelComponents
     from matrix_game.scenes import add_model_arguments, resolve_model_arguments
 
@@ -212,7 +209,6 @@ def render_reference(args: argparse.Namespace, video: np.ndarray) -> tuple[np.nd
     try:
         for start in [0, *range(1, args.frames, 4)]:
             size = 1 if start == 0 else 4
-            # Match Omni's timed boundary: owned uint8 input through RGB output.
             raw = torch.from_numpy(np.array(video[start : start + size]))
             current_omni_platform.synchronize()
             begin = time.perf_counter()
@@ -291,8 +287,6 @@ def main() -> None:
         reference = np.load(args.compare, mmap_mode="r")
         if reference.shape != frames.shape or reference.dtype != frames.dtype:
             raise ValueError("Reference output geometry/dtype differs")
-        # Accumulate per frame so long comparisons do not materialize several
-        # full FP32 copies of an already large RGB video on the host.
         error_sum, error_max, exact = 0.0, 0.0, True
         for actual, expected in zip(frames, reference):
             absolute = np.abs(actual.astype(np.float32) - expected.astype(np.float32))

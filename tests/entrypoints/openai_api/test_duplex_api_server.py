@@ -16,14 +16,17 @@ from starlette.datastructures import State
 from starlette.websockets import WebSocketDisconnect
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 
+import vllm_omni.entrypoints.duplex.openai as duplex_openai
 from vllm_omni.config import stage_config
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig, StagePipelineConfig
 from vllm_omni.engine.duplex.config import DuplexCapabilities
+from vllm_omni.entrypoints.duplex.openai import OpenAIRealtimeHandler
 from vllm_omni.entrypoints.duplex.serving import OmniDuplexSessionHandler
 from vllm_omni.entrypoints.duplex.warmup import wait_for_duplex_warmup
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 from vllm_omni.entrypoints.openai import api_server
+from vllm_omni.entrypoints.openai.realtime import connection as realtime_connection
 from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -61,6 +64,7 @@ _DUPLEX_APP_STATE_KEYS = {
     "openai_serving_realtime_robot",
     "anthropic_serving_messages",
     "openai_serving_duplex",
+    "run_serving",
     "enable_server_load_tracking",
     "server_load_metrics",
 }
@@ -97,6 +101,7 @@ class _FakeDuplexOmni(DuplexOmni):
 
     def __init__(self) -> None:
         self.model = "demo-duplex-model"
+        self.engine = SimpleNamespace(duplex_frontend_group_count=1)
         self._stage_configs = [object(), object(), object()]
         self._vllm_config = SimpleNamespace(
             lora_config=None,
@@ -140,6 +145,58 @@ class _FakeDuplexOmni(DuplexOmni):
 class _FakeModels:
     def __init__(self, *args, **kwargs) -> None:
         self.base_model_paths = kwargs.get("base_model_paths") or []
+
+
+def test_realtime_handler_reads_both_vad_model_paths() -> None:
+    config = DuplexSessionRuntimeConfig(
+        server_vad_model_path="/silero.onnx",
+        semantic_vad_model_path="/smart-turn.onnx",
+    )
+    engine = SimpleNamespace(engine=SimpleNamespace(duplex_session_config=config))
+
+    handler = OpenAIRealtimeHandler.from_engine_client(engine)
+
+    assert handler._vad_backend_provider.model_path == "/silero.onnx"
+    assert handler._semantic_vad_backend_provider.model_path == "/smart-turn.onnx"
+
+
+@pytest.mark.asyncio
+async def test_realtime_handler_passes_both_vad_providers(monkeypatch) -> None:
+    created = []
+
+    class _RecordingConnection:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+            created.append(self)
+
+        async def handle_connection(self) -> None:
+            return None
+
+    async def _no_warmup(_websocket) -> None:
+        return None
+
+    monkeypatch.setattr(realtime_connection, "OpenAIFullDuplexConnection", _RecordingConnection)
+    monkeypatch.setattr(duplex_openai, "wait_for_duplex_warmup", _no_warmup)
+    config = DuplexSessionRuntimeConfig(
+        server_vad_model_path="/silero.onnx",
+        semantic_vad_model_path="/smart-turn.onnx",
+    )
+    handler = OpenAIRealtimeHandler.from_engine_client(
+        SimpleNamespace(engine=SimpleNamespace(duplex_session_config=config))
+    )
+    state = SimpleNamespace(
+        diffusion_engine=None,
+        engine_client=object(),
+        openai_serving_chat=object(),
+        openai_serving_models=_FakeModels(base_model_paths=[BaseModelPath(name="demo-model", model_path="demo-model")]),
+        args=Namespace(tool_call_parser=None, enable_auto_tool_choice=False),
+    )
+    websocket = SimpleNamespace(app=SimpleNamespace(state=state), query_params={})
+
+    await handler.handle_websocket(websocket)
+
+    assert created[0].kwargs["vad_backend_provider"] is handler._vad_backend_provider
+    assert created[0].kwargs["semantic_vad_backend_provider"] is handler._semantic_vad_backend_provider
 
 
 def _minimal_args(**overrides) -> SimpleNamespace:
@@ -312,14 +369,53 @@ def test_minicpmo_serving_profiles(monkeypatch, deploy_name, expected):
     assert api_server._should_serve_duplex("openbmb/MiniCPM-o-4_5", {}) is True
 
 
+@pytest.mark.parametrize(
+    "deploy_name,expected",
+    [
+        (None, True),
+        ("realtime_venus_omni.yaml", True),
+        ("realtime_venus_omni_turn.yaml", False),
+    ],
+)
+def test_realtime_venus_serving_profiles(monkeypatch, deploy_name, expected):
+    from vllm_omni.model_executor.models.realtime_venus.pipeline import REALTIME_VENUS_OMNI_PIPELINE
+
+    monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **_: REALTIME_VENUS_OMNI_PIPELINE)
+    kwargs = {} if deploy_name is None else {"deploy_config": deploy_name}
+    assert api_server._should_serve_duplex("Realtime-Venus-Omni", kwargs) is expected
+
+
+@pytest.mark.parametrize("asr", [False, True])
+@pytest.mark.parametrize("duplex", [False, True])
+def test_joyai_serving_profiles(monkeypatch, asr, duplex):
+    from vllm_omni.model_executor.models.joyai_vl_interaction.pipeline import (
+        JOYAI_VL_INTERACTION_ASR_PIPELINE,
+        JOYAI_VL_INTERACTION_PIPELINE,
+    )
+
+    pipeline = JOYAI_VL_INTERACTION_ASR_PIPELINE if asr else JOYAI_VL_INTERACTION_PIPELINE
+    monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **_: pipeline)
+    name = "joyai_vl_interaction" + ("_asr" if asr else "") + ("_duplex" if duplex else "") + ".yaml"
+    assert (
+        api_server._should_serve_duplex("jdopensource/JoyAI-VL-Interaction-Preview", {"deploy_config": name}) is duplex
+    )
+    assert not api_server._should_serve_duplex("jdopensource/JoyAI-VL-Interaction-Preview", {})
+
+
 # --------------------------------------------------------------------------- #
 # app.state of a duplex-only server                                           #
 # --------------------------------------------------------------------------- #
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("log_error_stack", [False, True])
-async def test_duplex_app_state_wires_only_the_session_surfaces(monkeypatch, mocker, log_error_stack) -> None:
+@pytest.mark.parametrize(
+    ("log_error_stack", "group_count"),
+    [(False, 1), (True, 1), (False, 0)],
+    ids=["healthy", "log-error-stack", "no-live-group"],
+)
+async def test_duplex_app_state_wires_only_the_session_surfaces(
+    monkeypatch, mocker, log_error_stack, group_count
+) -> None:
     """Lock the duplex ``app.state``: the two session-backed surfaces are live, every turn-based service is None.
 
     Fails if a turn-based service is wired into a duplex server (its route
@@ -330,8 +426,11 @@ async def test_duplex_app_state_wires_only_the_session_surfaces(monkeypatch, moc
     """
     monkeypatch.setattr(api_server, "OpenAIServingModels", _FakeModels)
     renderer_ctor = mocker.patch.object(api_server, "OnlineRenderer")
+    derenderer_ctor = mocker.patch.object(api_server, "OnlineDerenderer")
     monkeypatch.setattr(api_server, "OmniOpenAIServingChat", lambda **kwargs: SimpleNamespace(**kwargs))
     engine = _FakeDuplexOmni()
+    engine.engine.duplex_frontend_group_count = group_count
+    warning = mocker.spy(api_server.logger, "warning")
     state = State()
 
     await api_server.omni_init_app_state(engine, state, _minimal_args(log_error_stack=log_error_stack))
@@ -345,11 +444,14 @@ async def test_duplex_app_state_wires_only_the_session_surfaces(monkeypatch, moc
     assert isinstance(state.openai_serving_duplex, OmniDuplexSessionHandler)
     assert state.openai_serving_chat is not None
     renderer_ctor.assert_called_once()
+    derenderer_ctor.assert_called_once()
     assert renderer_ctor.call_args.kwargs["log_error_stack"] is log_error_stack
+    assert derenderer_ctor.call_args.kwargs["log_error_stack"] is log_error_stack
     assert state.openai_serving_chat.online_renderer is state.online_renderer is renderer_ctor.return_value
     state.online_renderer.warmup.assert_called_once_with()
     assert state.engine_client is engine
     assert state.vllm_config is engine._vllm_config
+    assert any("no complete replica group" in call.args[0] for call in warning.call_args_list) == (group_count == 0)
 
 
 # --------------------------------------------------------------------------- #
@@ -385,6 +487,7 @@ def _turn_based_realtime_app(handler: object | None, mocker) -> FastAPI:
     )
     app.state.engine_client = mocker.Mock()
     app.state.openai_serving_chat = mocker.Mock()
+    app.state.openai_realtime_handler = OpenAIRealtimeHandler()
     return app
 
 
@@ -398,18 +501,12 @@ def _assert_openai_realtime_connection(client: TestClient, path: str) -> None:
         assert error["error"]["code"] == "invalid_event"
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime?duplex=1"])
-def test_both_duplex_routes_reach_the_session_handler(path: str) -> None:
-    """``/v1/duplex`` is an alias of ``/v1/realtime?duplex=1``: same handler, same protocol."""
+def test_removed_duplex_route_rejects_handshake() -> None:
     handler = _RecordingHandler()
-
     with TestClient(_duplex_app(handler)) as client:
-        with client.websocket_connect(path) as websocket:
-            assert websocket.receive_json()["type"] == "session.created"
-            with pytest.raises(WebSocketDisconnect):
-                websocket.receive_text()
-
-    assert len(handler.queries) == 1
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/v1/duplex"):
+            pytest.fail("The removed duplex route accepted a WebSocket connection")
+    assert not handler.queries
 
 
 @pytest.mark.parametrize("flag", ["1", "true", "on"])
@@ -452,6 +549,23 @@ def test_realtime_opted_out_of_duplex_falls_through_to_the_turn_based_route(quer
 
     with TestClient(app) as client:
         _assert_openai_realtime_connection(client, f"/v1/realtime{query}")
+
+    assert handler.queries == []
+
+
+def test_realtime_opt_out_requires_chat_on_a_duplex_deployment(mocker) -> None:
+    handler = _RecordingHandler()
+    app = _turn_based_realtime_app(handler, mocker)
+    app.state.openai_serving_chat = None
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime?duplex=0") as websocket:
+        assert websocket.receive_json() == {
+            "type": "error",
+            "code": "unsupported",
+            "error": "Realtime API is not available",
+        }
+        with pytest.raises(WebSocketDisconnect):
+            websocket.receive_text()
 
     assert handler.queries == []
 
@@ -526,6 +640,7 @@ async def test_duplex_chat_initialization_respects_model_gates(
     """Neither gate may construct or warm up a chat renderer."""
     monkeypatch.setattr(api_server, "OpenAIServingModels", _FakeModels)
     renderer_ctor = mocker.patch.object(api_server, "OnlineRenderer")
+    derenderer_ctor = mocker.patch.object(api_server, "OnlineDerenderer")
     chat_ctor = mocker.patch.object(api_server, "OmniOpenAIServingChat")
     engine = _FakeDuplexOmni()
     engine._capabilities = DuplexCapabilities(supports_chat_completions=supports_chat)
@@ -537,6 +652,7 @@ async def test_duplex_chat_initialization_respects_model_gates(
     assert state.openai_serving_chat is None
     assert state.openai_serving_chat_batch is None
     renderer_ctor.assert_not_called()
+    derenderer_ctor.assert_not_called()
     chat_ctor.assert_not_called()
     assert isinstance(state.openai_serving_duplex, OmniDuplexSessionHandler)
 
@@ -569,18 +685,20 @@ def test_turn_deployment_rejects_explicit_duplex_without_falling_back_to_stt(fla
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "explicit_template, tokenizer_template, tokenizer_error, expected",
+    "explicit_template, pipeline_template, tokenizer_template, tokenizer_error, expected",
     [
-        ("explicit", None, False, "explicit"),
-        (None, "tokenizer", False, None),
-        (None, None, False, "model-json"),
-        (None, None, True, "model-json"),
+        ("explicit", "pipeline", None, False, "explicit"),
+        (None, "pipeline", "tokenizer", False, "pipeline"),
+        (None, None, "tokenizer", False, None),
+        (None, None, None, False, "model-json"),
+        (None, None, None, True, "model-json"),
     ],
 )
 async def test_shared_chat_template_resolution(
-    mocker, explicit_template, tokenizer_template, tokenizer_error, expected
+    mocker, explicit_template, pipeline_template, tokenizer_template, tokenizer_error, expected
 ):
     engine = _FakeDuplexOmni()
+    engine.engine = SimpleNamespace(pipeline_config=SimpleNamespace(chat_template=pipeline_template))
     tokenizer = mocker.patch.object(
         engine,
         "get_tokenizer",
@@ -591,5 +709,5 @@ async def test_shared_chat_template_resolution(
     model_template = mocker.patch.object(api_server, "_load_model_chat_template_json", return_value="model-json")
 
     assert await api_server._resolve_chat_template(engine, _minimal_args()) == expected
-    assert tokenizer.call_count == (0 if explicit_template is not None else 1)
+    assert tokenizer.call_count == (0 if explicit_template is not None or pipeline_template is not None else 1)
     assert model_template.call_count == (1 if expected == "model-json" else 0)

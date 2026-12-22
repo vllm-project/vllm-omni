@@ -7,6 +7,10 @@ description: Add a new diffusion model (text-to-image, text-to-video, image-to-v
 
 ## Overview
 
+Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
+Identify the owner of each optimization and verify its selection and fallback
+against the implemented diff before submission.
+
 This skill guides you through adding a new diffusion model to vLLM-Omni. The model may come from HuggingFace Diffusers (structured pipeline) or from a private/custom repo. The workflow differs significantly depending on the source.
 
 ## Prerequisites
@@ -350,6 +354,20 @@ Required updates:
 6. `examples/online_serving/<name>/README.md` — online serving docs
 
 ### Step 8: Add E2E Tests
+
+When the requested coverage includes numerical accuracy, use
+[diffusion-accuracy-test](../diffusion-accuracy-test/SKILL.md) after the model
+works. It guides representative task selection, independent references,
+threshold evidence, and the Accuracy CI lane. A functional-only request does
+not automatically require an accuracy workload.
+
+When the requested coverage includes a performance watch, use
+[diffusion-perf-test](../diffusion-perf-test/SKILL.md). It guides workload and
+deployment-row selection, the `run_benchmark.py` config schema and measurement
+contract, and the nightly/weekly Perf CI lane. A functional-only request does
+not automatically require a perf workload. For diagnosing or implementing an
+optimization (rather than adding coverage), use
+[diffusion-perf-opt](../diffusion-perf-opt/SKILL.md).
 
 **Follow the [vllm-omni-test skill](../vllm-omni-test/SKILL.md)** for markers, file naming, Buildkite wiring, and run commands. Also read [l4_functionality_tests.inc.md](https://github.com/vllm-project/vllm-omni/blob/main/docs/contributing/ci/test_examples/l4_functionality_tests.inc.md), [test_system_overview.md](https://github.com/vllm-project/vllm-omni/blob/main/docs/contributing/ci/test_system_overview.md), and [test_writing_guide.md](https://github.com/vllm-project/vllm-omni/blob/main/docs/contributing/ci/test_writing_guide.md).
 

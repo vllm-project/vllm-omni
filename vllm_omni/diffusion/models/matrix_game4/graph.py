@@ -46,9 +46,6 @@ class MatrixGraph:
             with self.stream:
                 return self._call(*inputs)
         finally:
-            # The in-process engine presents outputs from a different thread.
-            # Keep the runner's original producer stream and join replay work
-            # before its postprocess/D2H operations; no host synchronization.
             caller.wait_stream(self.stream)
 
     def _call(self, *inputs: torch.Tensor | None) -> torch.Tensor:
@@ -74,12 +71,8 @@ class MatrixGraph:
             batch_descriptor=BatchDescriptor(num_tokens=self.num_tokens),
         ):
             if first:
-                # Capture records operations but does not execute them. Retain
-                # ownership of the output before the wrapper returns weak refs.
                 self.output = self.wrapper(*self.inputs)
             output = self.wrapper(*self.inputs)
-        # The next replay overwrites the static output. Give the codec or
-        # sampler ownership until its consumer has finished using this chunk.
         return output.clone()
 
     def close(self) -> None:

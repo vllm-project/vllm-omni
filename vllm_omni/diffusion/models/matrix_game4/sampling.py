@@ -26,7 +26,6 @@ class FlowMatchScheduler:
         self.shift = shift
 
     def set_timesteps(self, num_inference_steps: int = 1000, training: bool = False) -> None:
-        # Preserve the reference's FP32 linspace and operation order.
         self.sigmas = torch.linspace(1.0, 0.0, num_inference_steps + 1, device="cpu", dtype=torch.float32)[:-1]
         self.sigmas = self.shift * self.sigmas / (1 + (self.shift - 1) * self.sigmas)
         self.timesteps = self.sigmas * 1000

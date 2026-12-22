@@ -48,6 +48,24 @@ The remaining model-specific normalization, RoPE and session code preserves the
 released checkpoint's rounding and causal state. Existing per-head fused RoPE
 and generic diffusion caching have different semantics and are not substitutes.
 
+## Startup and session state
+
+Use `DiffusionEngine.make_engine(config)`. The generic startup request has
+no geometry, so the first real frame initializes the session. Keep its ID
+until the close request completes. Omitting the seed lets the request
+constructor pick one at random. Pass zero explicitly to reproduce seed 0.
+
+The decoder retains one history buffer per active layer in
+`TAEW2DecodeState.memory`. Graph capture preserves those buffers across
+warmup. Each replay updates them in place, waits for the caller stream
+and returns an owned output before another chunk can overwrite it.
+The clean KV pass replaces the noisy entry at the same position. It
+must not advance the 21-latent window a second time.
+
+BF16 inference preserves the checkpoint's convolution reduction order,
+FP32 timestep grid and FP64 rotary frequencies. The 128 rotary channels
+split into 44 temporal, 42 vertical and 42 horizontal channels.
+
 ## Quality contract
 
 Reference quality is a gate, not a best-effort target. Compare the same checkpoint,

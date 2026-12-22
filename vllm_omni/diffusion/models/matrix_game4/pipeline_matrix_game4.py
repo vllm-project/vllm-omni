@@ -18,7 +18,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
-import ftfy
 import numpy as np
 import torch
 from PIL import Image, ImageOps
@@ -78,8 +77,6 @@ def prepare_request(request: OmniDiffusionRequest, *, height: int = 480, width: 
     steps = 1 if params.num_inference_steps is None else params.num_inference_steps
     if type(steps) is not int or steps not in (1, 2):
         raise ValueError("Matrix-Game 4.0 supports one or two denoising steps")
-    if params.seed is None:
-        params.seed = 0
     if params.output_type not in (None, "np"):
         raise ValueError("Matrix-Game 4.0 supports decoded RGB output (output_type='np')")
     unknown = params.extra_args.keys() - _REQUEST_KEYS
@@ -188,11 +185,27 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         raise ValueError("prompt must be a nonempty string")
 
 
+def _scene_profile(path: Path, scene: str) -> dict:
+    profile = json.loads(path.read_text())
+    contract = {
+        "scene": scene,
+        "frame_size": [480, 864],
+        "kv_window_latents": 21,
+        "num_frame_per_block": 1,
+        "scheduler_shift": 5,
+        "cfg_scale": 1,
+    }
+    if any(profile.get(key) != value for key, value in contract.items()):
+        raise ValueError("Scene inference.json does not match the released Matrix-Game contract")
+    return profile
+
+
 class MatrixGame4Pipeline(nn.Module):
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
     _encoder_modules: ClassVar[list[str]] = []
     supports_request_batch = True
+    dummy_run_num_frames: ClassVar[int] = 0
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         super().__init__()
@@ -220,22 +233,11 @@ class MatrixGame4Pipeline(nn.Module):
             missing.append(str(root / "base/google/umt5-xxl"))
         if missing:
             raise FileNotFoundError(f"Incomplete local Matrix-Game resources: {missing}")
-        profile = json.loads(required[4].read_text())
-        contract = {
-            "frame_size": [480, 864],
-            "kv_window_latents": 21,
-            "num_frame_per_block": 1,
-            "scheduler_shift": 5,
-            "cfg_scale": 1,
-        }
-        if any(profile.get(key) != value for key, value in contract.items()):
-            raise ValueError("Scene inference.json does not match the released Matrix-Game contract")
+        profile = _scene_profile(required[4], self.scene)
         self.prompt_text = od_config.model_config.get("prompt", profile["prompt"])
         self.prompt_mode = od_config.model_config.get("prompt_mode", "fixed")
         self.sink_mode = "first_frame" if self.scene == "racing" else "kv_only"
         self.sink_rope_mode = "absolute" if self.scene == "racing" else "fixed"
-        # vLLM online quantization materializes and processes each loaded linear
-        # on its construction device. Keep unquantized construction on the CPU.
         with torch.device(self.device if od_config.quantization_config is not None else "cpu"):
             self.runtime = load_transformer(required[0], device=self.device, quant_config=od_config.quantization_config)
         self.runtime.use_graph = od_config.model_config.get("cuda_graph", False)
@@ -274,6 +276,13 @@ class MatrixGame4Pipeline(nn.Module):
     @torch.no_grad()
     def encode_prompt(self, prompt: str) -> torch.Tensor:
         """Use the runner's shared prompt cache when enabled; cached outputs stay read-only."""
+        try:
+            import ftfy
+        except ImportError as exc:
+            raise ImportError(
+                "Matrix-Game prompt normalization requires ftfy. Install with pip install ftfy==6.3.1"
+            ) from exc
+
         text = " ".join(html.unescape(html.unescape(ftfy.fix_text(prompt))).split())
         tokens = self.tokenizer(
             [text], padding="max_length", truncation=True, max_length=512, return_tensors="pt", add_special_tokens=True
@@ -312,8 +321,6 @@ class MatrixGame4Pipeline(nn.Module):
         return latent
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # The three native checkpoint formats are loaded strictly during construction.
-        # No ComponentSource is exposed, so generic loading must supply no tensors.
         if next(iter(weights), None) is not None:
             raise ValueError("Matrix-Game loads its native checkpoints during construction")
         return set(dict(self.named_parameters()))
@@ -339,7 +346,9 @@ class MatrixGame4Pipeline(nn.Module):
         if self.prompt_mode == "fixed" and text and text != self.prompt_text:
             raise ValueError("The scene caption is fixed at startup; set model_config.prompt to override it")
         if self._stream is not None and prepared.session_id != self._session_id:
-            raise ValueError("Another Matrix-Game session owns this worker; close it before starting a new one")
+            raise ValueError(
+                "Close the active session using its original matrix_session_id and matrix_end_session=True"
+            )
         if prepared.frames is None:
             self.close_session()
             return [DiffusionOutput(custom_output={"session_closed": True})]
@@ -385,7 +394,6 @@ class MatrixGame4Pipeline(nn.Module):
                 pixels = prepared.frames[offset : offset + size]
                 outputs.append(stream.push(pixels, frame_start=stream.frame).pixels)
                 offset += size
-            # Emit normalized device pixels; the runner owns dtype conversion and D2H.
             frames = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
             media = DiffusionMediaOutput(VideoMediaOutput(frames.permute(1, 0, 2, 3).unsqueeze(0), _VIDEO_SPEC))
             result = DiffusionOutput(

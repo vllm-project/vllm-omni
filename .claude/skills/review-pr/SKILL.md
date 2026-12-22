@@ -22,7 +22,7 @@ Make every finding:
 
 Do not report unrelated backlog, style already enforced by pre-commit, or a
 missing test that would not protect changed behavior. Do report new allowlist
-or budget entries in `check_forbidden_imports.py` / `check_torch_cuda.py` /
+or budget entries in `check_forbidden_imports.py` / `check_forbidden_api.py` /
 `check_tts_adapter.py` / `check_buildkite.py` unless the PR justifies them:
 those are policy changes, not lint noise.
 
@@ -102,6 +102,7 @@ If docs and live code disagree, verify the code/tests and report the drift.
 | --- | --- |
 | [model-addition-checklist.md](references/checks/model-addition-checklist.md) | A model, architecture, loader, processor, registry, pipeline config, or deploy config is added. |
 | [perf-verification.md](references/checks/perf-verification.md) | The PR makes a latency, throughput, memory, or quality claim. |
+| [review-score.md](references/checks/review-score.md) | The user requests a numerical score for the reviewed revision. |
 | [test-quality-evaluation.md](references/checks/test-quality-evaluation.md) | Tests change, are absent for risky code, or may not exercise production behavior. |
 | [tests-docs-checklist.md](references/checks/tests-docs-checklist.md) | Coverage, CI markers, examples, user docs, or PR evidence need review. |
 | [verification.md](references/checks/verification.md) | Hardware, a server, or a runnable affected path is available for active verification. |
@@ -162,6 +163,11 @@ contract they protect or use only the applicable evidence checks.
 
 Apply every category in [general-checks.md](references/process/general-checks.md) before
 lower-priority comments.
+
+Check [implementation boundaries](references/checks/implementation-boundaries.md)
+on every production diff, including model-only changes, deployment config
+edits and small fixes. Trace ownership, device gates and config bundles
+regardless of the primary module or whether the PR makes a performance claim.
 
 If the diff census contains an added, copied, or renamed Python path under
 `examples/`, read and apply the canonical
@@ -234,7 +240,8 @@ direct and brief. For consolidated replies with multiple actions, use its short
 contributor-owned checklist; omit routine process and maintainer CI narration.
 Each finding must include an exact `path:line`, trigger or call path, current
 behavior, impact, and smallest fix direction. If there are no findings, say so
-briefly and name material validation gaps.
+briefly and name material validation gaps. When a score is requested, add the
+[advisory score](references/checks/review-score.md) after the findings.
 
 Keep the review read-only unless the user explicitly authorizes posting. Do not
 submit `APPROVE`, `COMMENT`, or `REQUEST_CHANGES`, add labels, edit code, or push

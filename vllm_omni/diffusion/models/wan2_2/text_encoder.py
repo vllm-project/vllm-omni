@@ -44,7 +44,6 @@ def convert_wan_umt5_encoder_state_dict(source: dict[str, torch.Tensor], *, num_
 
 def load_wan_umt5_encoder(encoder_pth: str, dtype: torch.dtype) -> UMT5EncoderModel:
     """Load local original-format weights into the existing Transformers encoder."""
-    # Match the original Wan UMT5-XXL encoder checkpoint exactly.
     config = UMT5Config(
         d_model=4096,
         d_kv=64,

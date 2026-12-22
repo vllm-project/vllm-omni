@@ -62,8 +62,6 @@ class MatrixOps(NamedTuple):
 
 @lru_cache(maxsize=1)
 def compiled_ops() -> MatrixOps:
-    # Preserve materialized BF16 rounding points and disable FP contraction.
-    # PyTorch owns kernel generation and its compilation cache.
     return MatrixOps(
         *(
             torch.compile(fn, fullgraph=True, options={"emulate_precision_casts": True})

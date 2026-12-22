@@ -52,10 +52,11 @@ From a vLLM-Omni checkout containing this integration:
 ```bash
 uv venv --python 3.12
 source .venv/bin/activate
-uv pip install vllm==0.31.0 --torch-backend=auto \
-  --extra-index-url https://wheels.vllm.ai/db9527a46873454610df6dbedf79a36d6bf1a7f6
-uv pip install -e .
+uv pip install -e . ftfy==6.3.1
 ```
+
+Matrix-Game uses ftfy for prompt normalization. Set an explicit seed for
+reproducible requests. When omitted, the engine selects a random seed.
 
 The driver must support the selected CUDA build. See the
 [GPU installation guide](../../docs/getting_started/installation/gpu.md) for the

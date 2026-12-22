@@ -82,7 +82,7 @@ class _Pipeline(nn.Module):
 @pytest.fixture(
     params=[
         pytest.param("cpu", marks=pytest.mark.cpu),
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
     ]
 )
 def execution_device(request, monkeypatch):
@@ -167,3 +167,17 @@ def test_backends_execute_the_resolved_plan_alone(execution_device, strategy, mo
     finally:
         backend.disable()
     _assert_no_offload_hooks(pipeline)
+
+
+def test_text_encoder_only_offload_keeps_early_dit_projections_resident(execution_device):
+    pipeline = _Pipeline()
+    backend = ModelLevelOffloadBackend(_config(OffloadStrategy.MODEL_LEVEL, {"text_encoder"}), execution_device)
+    backend.enable(pipeline)
+    try:
+        # LingBot projects its cross-attention cache before the top-level DiT
+        # forward. Calling the child must not depend on that forward's hook.
+        projected = pipeline.transformer.proj(torch.ones(1, 4, device=execution_device))
+        assert projected.device == execution_device
+        assert next(pipeline.transformer.parameters()).device == execution_device
+    finally:
+        backend.disable()

@@ -21,13 +21,13 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res
 
 @torch.inference_mode()
 @pytest.mark.parametrize("ignored", [False, True])
-def test_qkv_loads_separate_checkpoint_shards_with_standard_fp8(monkeypatch, ignored):
+def test_qkv_loads_separate_checkpoint_shards_with_standard_fp8(tmp_path, monkeypatch, ignored):
     for module in ("vllm.model_executor.parameter", "vllm.model_executor.layers.linear"):
         monkeypatch.setattr(f"{module}.get_tensor_model_parallel_rank", lambda: 0)
         monkeypatch.setattr(f"{module}.get_tensor_model_parallel_world_size", lambda: 1)
     prefix = "blocks.0.attn1.to_qkv"
     config = OmniDiffusionConfig(
-        model="matrix-resources",
+        model=str(tmp_path),
         quantization_config={"method": "fp8", "ignored_layers": [prefix] if ignored else []},
     )
     device = torch.device("cuda")

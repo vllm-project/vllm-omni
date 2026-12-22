@@ -42,6 +42,7 @@ from vllm_omni.model_executor.models.moss_tts.moss_codec_cudagraph import (
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.output_snapshot import PackedOutputSnapshot, pack_output_snapshot
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -146,6 +147,10 @@ def load_codec(
     # The v1 quantizer emits FP32 tensors, so its decoder must remain FP32.
     if device.type != "cpu" and isinstance(codec, MossAudioTokenizerV2Model):
         codec.decoder.to(dtype=torch.bfloat16)
+    if device.type == "cuda" and isinstance(codec, MossAudioTokenizerV2Model):
+        from .audio_tokenizer_v2 import enable_gelu_epilogue
+
+        logger.info("MOSS codec GELU GEMM epilogue: %d decoder layers", enable_gelu_epilogue(codec.decoder))
     if attention_backend != "sdpa":
         if attention_backend not in {"triton", "triton_slot"} or device.type != "cuda":
             raise ValueError(f"Unsupported codec attention backend/device: {attention_backend}/{device.type}")
@@ -154,13 +159,15 @@ def load_codec(
 
         if attention_backend == "triton_slot":
             from vllm_omni.model_executor.models.moss_tts.slot_attention import (
-                slot_ring_attention,
-                slot_ring_attention_rows,
+                slot_ring_flash_attention as slot_ring_attention,
+            )
+            from vllm_omni.model_executor.models.moss_tts.slot_attention import (
+                slot_ring_flash_attention_rows as slot_ring_attention_rows,
             )
 
             slot_ring_attention = partial(slot_ring_attention, skip_empty_tiles=True)
             slot_ring_attention_rows = partial(slot_ring_attention_rows, skip_empty_tiles=True)
-            logger.info("MOSS codec slot attention: skipping empty tiles for T <= 32")
+            logger.info("MOSS codec slot attention: single-pass flash ring kernel")
 
         for module in codec.decoder.modules():
             if isinstance(module, MossAudioTokenizerMultiheadAttention):
@@ -214,6 +221,7 @@ class _MossCodecStreamSession:
         gpu_output: bool = False,
         chunk_frames: int = 0,
         ring_headroom: bool = False,
+        packed: bool = False,
     ) -> None:
         self._codec = codec
         self._state_capacity = int(state_capacity)
@@ -242,6 +250,18 @@ class _MossCodecStreamSession:
         scratch_capacity = max(batch_sizes, default=0) if self._device.type in ("cuda", "npu") else 0
         if isinstance(codec, MossAudioTokenizerV2Model):
             scratch_capacity = 1
+        packed_frame_sizes = (
+            sorted({frames for b in batch_sizes for frames in (b, b * self._chunk_frames) if frames > 1})
+            if packed
+            else []
+        )
+        if packed_frame_sizes:
+            # Packed graphs decode every streaming step; no batched graphs.
+            batch_sizes = []
+        # A packed call's segments past its streams own distinct scratch slots.
+        packed_segments = self._state_capacity + 1
+        if packed_frame_sizes:
+            scratch_capacity = max(scratch_capacity, packed_segments)
         self._total_state_capacity = self._state_capacity + scratch_capacity
         self._state_slot_ids = torch.arange(
             self._total_state_capacity,
@@ -258,7 +278,14 @@ class _MossCodecStreamSession:
                     raise ValueError("codec_ring_headroom requires a positive codec chunk frame count.")
                 # Size every attention ring for context + one full chunk so a
                 # chunk write never evicts keys inside its own causal window.
-                initialize_state_pool(self._state_capacity, scratch_capacity, chunk_frames=self._chunk_frames)
+                initialize_state_pool(
+                    self._state_capacity,
+                    scratch_capacity,
+                    chunk_frames=self._chunk_frames,
+                    packed=bool(packed_frame_sizes),
+                )
+            elif isinstance(codec, MossAudioTokenizerV2Model):
+                initialize_state_pool(self._state_capacity, scratch_capacity, packed=bool(packed_frame_sizes))
             else:
                 initialize_state_pool(self._state_capacity, scratch_capacity)
         logger.info(
@@ -292,6 +319,25 @@ class _MossCodecStreamSession:
                 )
             self._cudagraph_wrapper.warmup(self._device)
             self.reset_slots(list(range(self._state_capacity + scratch_capacity)))
+        self._packed_wrapper: CUDAGraphPackedDecoderWrapper | None = None
+        if packed_frame_sizes:
+            from vllm_omni.model_executor.models.moss_tts.packed_codec import (
+                CUDAGraphPackedDecoderWrapper,
+                enable_packed_decode,
+            )
+
+            stages = enable_packed_decode(codec, self._chunk_frames)
+            self._packed_wrapper = CUDAGraphPackedDecoderWrapper(
+                codec,
+                frame_sizes=packed_frame_sizes,
+                max_segments=packed_segments,
+                scratch_base=self._state_capacity,
+                num_quantizers=self._n_vq,
+                vllm_config=vllm_config,
+            )
+            self._packed_wrapper.warmup(self._device)
+            self.reset_slots(list(range(self._state_capacity + scratch_capacity)))
+            logger.info("MOSS-TTS packed codec decode: %d decoder transformers", stages)
 
     def acquire(self) -> int | None:
         if not self._free_stream_slots:
@@ -495,6 +541,49 @@ class _MossCodecStreamSession:
             out[slot] = audio[row, ..., :audio_length].contiguous()
         return out
 
+    @torch.no_grad()
+    def step_packed(self, items: list[tuple[int, torch.Tensor, bool]]) -> dict[int, torch.Tensor]:
+        """Decode ``(slot, codes [n_vq, frames], terminal)`` chunks of distinct slots, packed.
+
+        Returns each slot's (channels, samples) fp32 waveform, owned by the
+        caller (a view of one fresh tensor per packed call).
+        """
+        wrapper = self._packed_wrapper
+        assert wrapper is not None
+        if any(slot not in self._leased_slots for slot, _, _ in items):
+            raise RuntimeError("Packed streaming decode references an unleased state slot")
+        out: dict[int, torch.Tensor] = {}
+        batch: list[tuple[int, torch.Tensor, bool]] = []
+        frames = 0
+
+        def flush() -> None:
+            audio, starts, lengths = wrapper.decode([s for s, _, _ in batch], [c for _, c, _ in batch])
+            # Graph replay reuses its output; queued delivery must own this waveform.
+            audio = audio.clone()
+            spf, channels = wrapper.samples_per_frame, wrapper.channels
+            for (slot, _, _), start, length in zip(batch, starts, lengths, strict=True):
+                out[slot] = audio[start * spf * channels : (start + length) * spf * channels].view(channels, -1)
+            terminal = {slot for slot, _, last in batch if last}
+            if terminal:
+                if self._metadata_ring:
+                    _, terminal_ids = self._stage_slot_ids([slot for slot, _, _ in batch], terminal)
+                else:
+                    terminal_ids = torch.tensor(sorted(terminal), dtype=torch.long, device=self._device)
+                self._reset_slot_ids(terminal_ids)
+
+        for slot, codes, terminal in items:
+            n = int(codes.shape[1])
+            if n > wrapper.max_frames:
+                raise ValueError(f"Packed codec chunk of {n} frames exceeds the largest graph ({wrapper.max_frames})")
+            if batch and (len(batch) + 1 >= wrapper.max_segments or frames + n > wrapper.max_frames):
+                flush()
+                batch, frames = [], 0
+            batch.append((slot, codes.to(device=self._device, dtype=torch.long), terminal))
+            frames += n
+        if batch:
+            flush()
+        return out
+
 
 def _resolve_streaming_graph_frame_sizes(
     initial_frames: int,
@@ -568,15 +657,19 @@ class MossTTSCodecDecoder(nn.Module):
         self._initial_stream_chunk_frames: int = self._connector_int("initial_codec_chunk_frames", default=0)
         self._stream_chunk_frames: int = self._connector_int("codec_chunk_frames", default=0)
         self._stream_max_step_frames: int = self._stream_chunk_frames or 100
-        # Opt-in: size codec attention rings as context + one chunk so chunked
-        # streaming reproduces whole-sequence decoding (costs ring memory).
-        self._stream_ring_headroom: bool = bool(self._connector_int("codec_ring_headroom", default=0))
+        # Local continuation must retain the whole causal window while a
+        # reference chunk is written. The existing headroom path reserves
+        # context + one decode step, without increasing the step size.
+        self._stream_ring_headroom: bool = bool(
+            self._connector_int(
+                "codec_ring_headroom", default=int(getattr(cfg, "model_type", None) == "moss_tts_local")
+            )
+        )
         self._stream_req_slots: dict[str, int] = {}
         self._stream_first_audio_requests: set[str] = set()
         self._async_chunk = bool(getattr(self.vllm_config.model_config, "async_chunk", False))
         self._gpu_stream_output = (
             self._async_chunk
-            and bool(getattr(vllm_config.model_config, "use_v2_model_runner", False))
             and getattr(cfg, "model_type", None) == "moss_tts_local"
             # Diagnostic switch: 0 copies each decode group's batch to the host synchronously.
             and bool(self._connector_int("codec_gpu_stream_output", default=1))
@@ -691,7 +784,9 @@ class MossTTSCodecDecoder(nn.Module):
                 },
             )
 
-        if self._async_chunk and runtime_additional_information is None:
+        # MRv2 OmniModelState.prepare_dummy_inputs and empty dummy slots pass {}
+        # without _is_dummy; real scheduled requests always carry req_id / meta.
+        if self._async_chunk and all(not info or info.get("_is_dummy") for info in info_list):
             return OmniOutput(
                 text_hidden_states=None,
                 multimodal_outputs={
@@ -749,7 +844,7 @@ class MossTTSCodecDecoder(nn.Module):
 
         offsets = [0]
         first_audio_flags = self._first_audio_flags(info_list)
-        trim_first: set[int] = set()
+        trim_frames: dict[int, int] = {}
         for n in token_counts:
             offsets.append(offsets[-1] + int(n))
 
@@ -788,8 +883,9 @@ class MossTTSCodecDecoder(nn.Module):
             req_key = self._runtime_request_key(info, meta, i)
 
             if streaming_enabled:
+                trim_frames[i] = left_ctx
                 if first_audio_flags[i] and req_key not in self._stream_req_slots:
-                    trim_first.add(i)
+                    trim_frames[i] += 1
                 streaming_work.append((i, req_key, codes_nq_t, finished))
                 continue
 
@@ -825,7 +921,7 @@ class MossTTSCodecDecoder(nn.Module):
         if streaming_work:
             stream_output_slab = None
             stream_output_buffers: dict[int, torch.Tensor] = {}
-            if self._gpu_stream_output and device.type == "cuda":
+            if self._gpu_stream_output and device.type == "cuda" and not self._packed_decode_ready:
                 total_elements = 0
                 for output_index, _, codes_nq_t, _ in streaming_work:
                     samples = int(codes_nq_t.shape[1]) * self._codec.downsample_rate
@@ -843,8 +939,9 @@ class MossTTSCodecDecoder(nn.Module):
                 streaming_work,
                 output_buffers=stream_output_buffers or None,
             ).items():
-                if i in trim_first:
-                    wav = wav[..., int(self._codec.downsample_rate) :]
+                # Decode the reference to advance causal state, then remove
+                # only its PCM (and any already delivered first frame).
+                wav = wav[..., trim_frames[i] * int(self._codec.downsample_rate) :]
                 audios[i] = wav.reshape(-1) if wav.ndim == 1 or int(wav.shape[0]) == 1 else wav
 
         payload = {"model_outputs": audios, "sr": srs, **self._first_audio_metadata(first_audio_flags)}
@@ -926,6 +1023,12 @@ class MossTTSCodecDecoder(nn.Module):
             gpu_output=self._gpu_stream_output,
             chunk_frames=self._stream_max_step_frames,
             ring_headroom=self._stream_ring_headroom,
+            packed=(
+                isinstance(self._codec, MossAudioTokenizerV2Model)
+                and self.vllm_config.device_config.device.type == "cuda"
+                and bool(self._streaming_graph_batch_sizes)
+                and getattr(self.vllm_config.model_config.hf_config, "codec_attention_backend", "sdpa") == "triton_slot"
+            ),
         )
         if self._stream_ring_headroom:
             logger.info(
@@ -944,9 +1047,24 @@ class MossTTSCodecDecoder(nn.Module):
         if session is None:
             return {}
 
+        if session._packed_wrapper is not None:
+            return self._decode_streaming_packed(session, items)
+
+        if any(int(codes.shape[1]) > max(1, self._stream_max_step_frames) for _, _, codes, _ in items):
+            return self._decode_streaming_rounds(session, items, output_buffers=output_buffers)
+        return self._decode_streaming_step(session, items, output_buffers=output_buffers)
+
+    def _decode_streaming_step(
+        self,
+        session: _MossCodecStreamSession,
+        items: list[tuple[int, str, torch.Tensor, bool]],
+        *,
+        output_buffers: dict[int, torch.Tensor] | None = None,
+    ) -> dict[int, torch.Tensor]:
+        """Decode one bounded piece per stream with the existing frame buckets."""
+
         outputs: dict[int, torch.Tensor] = {}
         grouped: dict[int, list[tuple[int, str, int, torch.Tensor, bool]]] = {}
-        max_step_frames = max(1, int(self._stream_max_step_frames))
         graph = session._cudagraph_wrapper
         # Terminal tails join the regular padded frame bucket when every
         # execution batch width has a graph, so a step stays one replay
@@ -963,25 +1081,6 @@ class MossTTSCodecDecoder(nn.Module):
                         f"against max_num_seqs={self._stream_state_capacity}; refusing to drop audio codes."
                     )
                 self._stream_req_slots[request_id] = slot
-
-            if int(codes_nq_t.shape[1]) > max_step_frames:
-                wav = self._decode_stream_slot_sequence(
-                    session,
-                    slot,
-                    codes_nq_t,
-                    terminal=finished,
-                    output_buffer=output_buffers.get(output_index) if output_buffers is not None else None,
-                )
-                if wav is not None:
-                    outputs[output_index] = wav
-                if finished:
-                    self._finish_stream_request(
-                        request_id,
-                        session,
-                        slot,
-                        state_already_reset=True,
-                    )
-                continue
 
             frame_count = int(codes_nq_t.shape[1])
             group_frames = frame_count
@@ -1018,43 +1117,100 @@ class MossTTSCodecDecoder(nn.Module):
 
         return outputs
 
-    def _decode_stream_slot_sequence(
+    def _decode_streaming_rounds(
         self,
         session: _MossCodecStreamSession,
-        slot: int,
-        codes_nq_t: torch.Tensor,
+        items: list[tuple[int, str, torch.Tensor, bool]],
         *,
-        terminal: bool = False,
-        output_buffer: torch.Tensor | None = None,
-    ) -> torch.Tensor | None:
-        if codes_nq_t.numel() == 0:
-            return None
-        max_step_frames = max(1, int(self._stream_max_step_frames))
-        parts: list[torch.Tensor] = []
-        for start in range(0, int(codes_nq_t.shape[1]), max_step_frames):
-            chunk = codes_nq_t[:, start : start + max_step_frames]
-            is_terminal_chunk = terminal and start + max_step_frames >= int(codes_nq_t.shape[1])
-            chunk_samples = int(chunk.shape[1]) * self._codec.downsample_rate
-            chunk_buffer = (
-                output_buffer[
-                    ..., start * self._codec.downsample_rate : start * self._codec.downsample_rate + chunk_samples
-                ]
-                if output_buffer is not None
-                else None
-            )
-            decoded = session.step(
-                {slot: chunk},
-                terminal_slots={slot} if is_terminal_chunk else None,
-                output_buffers={slot: chunk_buffer} if chunk_buffer is not None else None,
-            )
-            wav = decoded.get(slot)
-            if wav is not None:
-                parts.append(wav)
-        if output_buffer is not None:
-            return output_buffer
-        if not parts:
-            return None
-        return torch.cat(parts, dim=-1) if len(parts) > 1 else parts[0]
+        output_buffers: dict[int, torch.Tensor] | None = None,
+    ) -> dict[int, torch.Tensor]:
+        """Decode long inputs in frame rounds, batching equal-length pieces."""
+        step_frames = max(1, int(self._stream_max_step_frames))
+        collected = {index: [] for index, _, _, _ in items}
+        max_frames = max(int(codes.shape[1]) for _, _, codes, _ in items)
+        for start in range(0, max_frames, step_frames):
+            pieces = []
+            buffers = {} if output_buffers is not None else None
+            for index, request_id, codes, finished in items:
+                frames = int(codes.shape[1])
+                if start >= frames and not (start == 0 and frames == 0):
+                    continue
+                stop = min(start + step_frames, frames)
+                pieces.append((index, request_id, codes[:, start:stop], finished and stop == frames))
+                if output_buffers is not None and index in output_buffers:
+                    rate = self._codec.downsample_rate
+                    buffers[index] = output_buffers[index][..., start * rate : stop * rate]
+            decoded = self._decode_streaming_step(session, pieces, output_buffers=buffers)
+            for index, wav in decoded.items():
+                collected[index].append(wav)
+        outputs = {}
+        for index, wavs in collected.items():
+            if not wavs:
+                continue
+            if session._gpu_output and output_buffers is not None and index in output_buffers:
+                outputs[index] = output_buffers[index]
+            else:
+                outputs[index] = torch.cat(wavs, dim=-1) if len(wavs) > 1 else wavs[0]
+        return outputs
+
+    @property
+    def _packed_decode_ready(self) -> bool:
+        session = self._stream_session
+        return session is not None and session._packed_wrapper is not None
+
+    def _decode_streaming_packed(
+        self, session: _MossCodecStreamSession, items: list[tuple[int, str, torch.Tensor, bool]]
+    ) -> dict[int, torch.Tensor]:
+        """``_decode_streaming_batch`` through packed calls, for any mix of chunk lengths.
+
+        Items are ``(output_index, request_id, codes [n_vq, frames], finished)``
+        with distinct requests. A chunk longer than one steady chunk is split
+        into steady pieces; round ``r`` packs the ``r``-th piece of every
+        chunk, so each stream's pieces decode in order.
+        """
+        step_frames = max(1, int(self._stream_max_step_frames))
+        pieces: dict[int, list[torch.Tensor]] = {}
+        index_of: dict[int, int] = {}
+        finished_slots: set[int] = set()
+        for output_index, request_id, codes_nq_t, finished in items:
+            slot = self._stream_req_slots.get(request_id)
+            if slot is None:
+                slot = session.acquire()
+                if slot is None:
+                    raise RuntimeError(
+                        "MOSS codec state capacity exhausted; refusing to drop audio codes "
+                        f"(max_num_seqs={self._stream_state_capacity})."
+                    )
+                self._stream_req_slots[request_id] = slot
+            frames = int(codes_nq_t.shape[1])
+            pieces[slot] = [codes_nq_t[:, start : start + step_frames] for start in range(0, frames, step_frames)]
+            index_of[slot] = output_index
+            if finished:
+                finished_slots.add(slot)
+        decoded: dict[int, list[torch.Tensor]] = {slot: [] for slot in pieces}
+        for r in range(max(map(len, pieces.values()), default=0)):
+            plan = [
+                (slot, chunks[r], slot in finished_slots and r == len(chunks) - 1)
+                for slot, chunks in pieces.items()
+                if r < len(chunks)
+            ]
+            for slot, wav in session.step_packed(plan).items():
+                decoded[slot].append(wav)
+        outputs = {
+            index_of[slot]: torch.cat(wavs, dim=-1) if len(wavs) > 1 else wavs[0]
+            for slot, wavs in decoded.items()
+            if wavs
+        }
+        for _, request_id, codes_nq_t, finished in items:
+            if finished:
+                # A terminal piece reset its slot's state; an empty chunk left it to the release.
+                self._finish_stream_request(
+                    request_id,
+                    session,
+                    self._stream_req_slots.get(request_id),
+                    state_already_reset=int(codes_nq_t.shape[1]) > 0,
+                )
+        return outputs
 
     def _finish_stream_request(
         self,
@@ -1131,7 +1287,10 @@ class MossTTSCodecDecoder(nn.Module):
             num_quantizers=self._n_vq,
             attention_backend=getattr(self.vllm_config.model_config.hf_config, "codec_attention_backend", "sdpa"),
         )
+        # Reference encoding belongs to the API process.
+        codec.encoder = None
         if device.type in ("cuda", "npu"):
+            current_omni_platform.empty_cache()
             from vllm_omni.model_executor.models.moss_tts.audio_tokenizer_v2 import MossAudioTokenizerTransformer
 
             shared = 0
@@ -1187,6 +1346,13 @@ class MossTTSCodecDecoder(nn.Module):
                 self._streaming_graph_batch_sizes,
                 self._streaming_graph_frame_sizes,
             )
+            return
+
+        if isinstance(self._codec, MossAudioTokenizerV2Model):
+            # The legacy offline graph wrapper calls the v1-only _decode API.
+            # V2 whole-sequence decode uses batch_decode; streaming retains
+            # its existing stateful graph path above.
+            logger.info("MOSS Audio Tokenizer v2 uses eager whole-sequence decode.")
             return
 
         self._enable_non_streaming_decoder_cudagraph(device)

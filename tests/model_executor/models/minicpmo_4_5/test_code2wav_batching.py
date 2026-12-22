@@ -13,9 +13,20 @@ import pytest
 import torch
 import torch.nn as nn
 
-import vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav as batched_token2wav_module
-from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import (
+import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav as token2wav_module
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
+    AttSlotPool,
+    PromptBackedAttCache,
+    SegmentedAttCache,
+    StreamingAttCache,
+    WholeEulerCFMGraphWrapper,
+    WholeEulerExecutionArena,
+    _materialize_att_rows,
+    _pack_att_cache,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
     BatchedToken2Wav,
+    PromptFeatures,
     _token2wav_sdpa_context,
     plan_token2wav_encode_slices,
     relpos_encode_token_budget,
@@ -27,10 +38,81 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def _upstream_att(att: object) -> object:
+    """Hand the split K/V cache to upstream ``blocks_forward_chunk``.
+
+    The fused body keeps ``att_cache`` as ``(depth, 2, N, H, T, D)`` so a layer
+    slice is a contiguous K/V pair; upstream still reads ``[K | V]`` packed per
+    layer. Production converts at the same boundary, so the eager stand-ins do
+    too instead of asserting on the fused layout.
+    """
+    if isinstance(att, torch.Tensor) and att.ndim == 6:
+        return _pack_att_cache(att)
+    return att
+
+
+def _eager_blocks_forward_chunk(
+    estimator: nn.Module,
+    inputs: torch.Tensor,
+    time_embedding: torch.Tensor,
+    mask: object,
+    cnn_cache: object,
+    att_cache: object,
+    cnn_out: object,
+    att_out: object,
+) -> torch.Tensor:
+    """Run upstream ``blocks_forward_chunk`` across the split K/V boundary.
+
+    Upstream reads and writes ``[K | V]`` packed per layer, while the fused
+    buffers keep ``(depth, 2, N, H, T, D)``. Pack the incoming cache, give
+    upstream a packed shadow of the output buffer, then fold the result back
+    into the K/V halves -- the same exchange the real wrapper performs.
+    """
+    packed_in = _upstream_att(att_cache)
+    if isinstance(att_out, torch.Tensor) and att_out.ndim == 6:
+        # ``(depth, 2, N, H, T, D)`` -> upstream's ``(depth, N, H, T, 2D)``.
+        packed_out = att_out.new_zeros((att_out.shape[0],) + att_out.shape[2:5] + (att_out.shape[-1] * 2,))
+        output = estimator.blocks_forward_chunk(inputs, time_embedding, mask, cnn_cache, packed_in, cnn_out, packed_out)
+        key, value = packed_out.chunk(2, dim=-1)
+        att_out[:, 0] = key
+        att_out[:, 1] = value
+        return output
+    return estimator.blocks_forward_chunk(inputs, time_embedding, mask, cnn_cache, packed_in, cnn_out, att_out)
+
+
+def test_npu_clone_oom_allows_lazy_whole_euler_capture():
+    graph = SimpleNamespace(device=SimpleNamespace(type="npu"), enabled=True)
+    x = Mock()
+    x.clone.side_effect = torch.OutOfMemoryError("clone")
+
+    def capture(features, *, setup_batch_limit):
+        assert setup_batch_limit == 4
+        return WholeEulerCFMGraphWrapper._record(
+            graph, (), SimpleNamespace(x=x), None, None, graph_batch=1, where="prompt"
+        )
+
+    backend = SimpleNamespace(
+        _whole_euler_graph_wrapper=graph,
+        precapture_hift=lambda: 0,
+        prepare_prompt=lambda *args: object(),
+        precapture_whole_euler=capture,
+        precapture_flow_encoder=Mock(return_value=0),
+        precapture_chunk_encoder=lambda features, *, setup_batch_limit: 0,
+    )
+    model = SimpleNamespace(
+        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+    )
+    MiniCPMO45Code2Wav._precapture_default_prompt(model)
+    x.clone.assert_called_once()
+    backend.precapture_flow_encoder.assert_called_once()
+    assert graph.enabled and not getattr(graph, "_failed", False)
+
+
 def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
     graph = SimpleNamespace(_failed=False)
 
-    def fail(features):
+    def fail(features, *, setup_batch_limit):
+        assert setup_batch_limit == 4
         graph._failed = True
         raise RuntimeError("encoder capture failed")
 
@@ -38,16 +120,20 @@ def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
         _chunk_encoder_graph=graph,
         precapture_hift=lambda: 0,
         prepare_prompt=lambda *args: object(),
-        precapture_whole_euler=lambda features: 0,
+        precapture_whole_euler=lambda features, *, setup_batch_limit: 0,
         precapture_flow_encoder=lambda features: 0,
         precapture_chunk_encoder=fail,
     )
-    model = SimpleNamespace(backend=backend, _normalized_default_prompt=lambda: (None, "prompt"))
+    model = SimpleNamespace(
+        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+    )
     with pytest.raises(RuntimeError, match="encoder capture failed"):
         MiniCPMO45Code2Wav._precapture_default_prompt(model)
 
 
 class _FakeEncoder(nn.Module):
+    encoders = ()
+
     def __init__(self):
         super().__init__()
         self.calls: list[int] = []
@@ -147,6 +233,8 @@ class _FakeHiFT(nn.Module):
 
 
 class _FakeToken2Wav:
+    cold_setups: list[tuple[str, str]]
+
     def __init__(self):
         self.flow = _FakeFlow()
         self.hift = _FakeHiFT()
@@ -194,6 +282,52 @@ def _config(minimum: int = 1, initial: int = 0, *, runtime_prompt_cache_size: in
 
 
 @pytest.mark.parametrize(
+    ("replica_id", "enabled", "expected"),
+    [("0", True, False), ("1", False, False), ("1", None, False), ("1", True, True)],
+)
+def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, replica_id, enabled, expected):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", replica_id)
+    deploy = load_deploy_config(get_deploy_config_path("minicpmo_4_5_2device.yaml"))
+    resolved = _apply_platform_overrides(deploy, platform="npu")
+    extra = dict(resolved.connectors["connector_of_shared_memory"]["extra"])
+    if enabled is None:
+        extra.pop("secondary_vocoder_tight_memory", None)
+        monkeypatch.setenv("MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY", "1")
+    elif not enabled:
+        extra["secondary_vocoder_tight_memory"] = False
+    config = _config()
+    config.model_config.stage_connector_config["extra"].update(extra)
+    model = MiniCPMO45Code2Wav(vllm_config=config)
+    extra = model._extra_config()
+    assert extra["token2wav_setup_cache_size"] == (2 if expected else 64)
+    assert extra["token2wav_setup_host_cache_size"] == (64 if expected else 512)
+    assert extra["micro_batch_size"] == (4 if expected else 8)
+    assert model._chunk_encoder_graph_config["padded_flow_history"] > 0
+    assert model._chunk_encoder_graph_config["padded_flow_continuations"] is (replica_id == "0")
+    assert model._cfm_graph_config["att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
+    assert model._cfm_graph_config["segmented_att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
+
+
+@pytest.mark.parametrize(("npu", "limit", "expected"), [(True, 0, 0), (True, 2**24, 2**24), (False, 2**24, 0)])
+def test_code2wav_attention_copy_limit(monkeypatch, npu, limit, expected):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: npu)
+    monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", "1")
+    config = _config()
+    config.model_config.stage_connector_config["extra"].update(
+        secondary_vocoder_tight_memory=True, cfm_attention_copy_max_bytes=limit
+    )
+    graph = MiniCPMO45Code2Wav(vllm_config=config)._cfm_graph_config
+    assert graph["att_copy_max_bytes"] == graph["segmented_att_copy_max_bytes"] == expected
+
+
+@pytest.mark.parametrize(
     ("cuda", "extra", "env", "expected"),
     [
         (True, {}, None, True),
@@ -210,6 +344,8 @@ def test_cfm_fused_body_default_respects_platform_and_precision(monkeypatch, cud
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     monkeypatch.delenv("MINICPMO_CODE2WAV_TF32", raising=False)
     if env is not None:
         monkeypatch.setenv("MINICPMO_CODE2WAV_TF32", env)
@@ -221,6 +357,49 @@ def test_cfm_fused_body_default_respects_platform_and_precision(monkeypatch, cud
     assert model._cfm_graph_config["fused_body"] is expected
     assert model._cfm_graph_config["slot_pool"] is False
     assert model._cfm_graph_config["row_offset_merge"] is False
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({}, False),
+        ({"token2wav_float16": True}, True),
+        ({"cfm_float16": True}, True),
+        ({"cfm_fused_body": True}, True),
+        ({"cfm_fused_body": False, "token2wav_float16": True}, False),
+    ],
+)
+def test_cfm_fused_body_defaults_on_for_rocm_fp16(monkeypatch, extra, expected):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setenv("MINICPMO_CODE2WAV_TF32", "off")
+    config = _config()
+    config.model_config.stage_connector_config["extra"].update(extra)
+
+    model = MiniCPMO45Code2Wav(vllm_config=config)
+
+    assert model._cfm_graph_config["fused_body"] is expected
+
+
+@pytest.mark.parametrize("extra,expected", [({}, True), ({"cfm_fused_body": False}, False)])
+def test_cfm_fused_body_defaults_on_for_npu(monkeypatch, extra, expected):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.delenv("MINICPMO_CODE2WAV_TF32", raising=False)
+    # NPU fusion does not use TF32, so the TF32 opt-out must not disable it.
+    monkeypatch.setenv("MINICPMO_CODE2WAV_TF32", "off")
+    config = _config()
+    config.model_config.stage_connector_config["extra"].update(extra)
+
+    model = MiniCPMO45Code2Wav(vllm_config=config)
+
+    assert model._cfm_graph_config["fused_body"] is expected
 
 
 @pytest.mark.parametrize(
@@ -431,7 +610,7 @@ def _enable_fake_ragged_kernel(adapter: BatchedToken2Wav) -> None:
             time_embedding,
             attn_mask,
             cnn_cache,
-            att_cache,
+            _upstream_att(att_cache),
             cnn_cache_buffer,
             att_cache_buffer,
         )
@@ -668,6 +847,144 @@ def test_adapter_runs_true_batch_cfg_and_splits_request_caches():
     assert cache1[0, 0, 0, 0, 0].item() == 20
 
 
+@pytest.mark.parametrize("different_lengths", [False, True])
+@pytest.mark.parametrize("ragged_device", [None, "cuda", "npu"])
+def test_cross_reference_batch_matches_independent_streams(different_lengths, ragged_device):
+    """Different voices share a solve without sharing conditioning or history."""
+    batch = 8
+
+    def prepare_prompt(path):
+        voice = int(Path(path).stem.split("-")[-1])
+        length = 2 + voice % 3 if different_lengths else 2
+        return (
+            torch.arange(5, 5 + length).unsqueeze(0),
+            torch.tensor([length], dtype=torch.int32),
+            torch.tensor([[1.0 if voice % 2 == 0 else -1.0]]),
+            torch.full((1, length + 2, 1), float(voice + 1)),
+            torch.tensor([length + 2], dtype=torch.int32),
+        )
+
+    def make_model():
+        model, token2wav = _model()
+        token2wav._prepare_prompt = prepare_prompt
+        token2wav.flow.decoder.rand_noise = torch.zeros(1, 1, 1024)
+        return model, token2wav
+
+    model, token2wav = make_model()
+    independent = [make_model()[0] for _ in range(batch)]
+    replays = []
+    if ragged_device is not None:
+        # Exercise dispatch on CPU; real CUDA replay/parity is tested separately.
+        def replay(**kwargs):
+            replays.append(kwargs["prompt_lengths"])
+            return None
+
+        model.backend._whole_euler_graph_wrapper = SimpleNamespace(
+            enabled=True, device=SimpleNamespace(type=ragged_device), ragged_body=object(), replay=replay
+        )
+    merged = ragged_device == "cuda"
+    for chunk in range(8):
+        infos = []
+        for row in range(batch):
+            info = _info(f"voice-{row}", chunk, list(range(10 + row, 30 + row)), last_chunk=chunk == 7)
+            info["meta"].update(prompt_cache_id=f"voice-{row}", prompt_wav=f"/fake/voice-{row}.wav")
+            infos.append(info)
+        result = _forward(model, infos)
+        # Only CUDA ragged Whole-Euler opts into cross-reference batching.
+        expected_batch = batch if merged else 1
+        assert token2wav.flow.decoder.estimator.cfg_batches[-2:] == [2 * expected_batch] * 2
+        expected_speakers = (
+            [1.0 if row % 2 == 0 else -1.0 for row in range(batch)] + [0.0] * batch if merged else [-1.0, 0.0]
+        )
+        assert token2wav.flow.decoder.estimator.speaker_order[-1] == expected_speakers
+        assert token2wav.hift.calls[-1] == expected_batch
+        if merged:
+            assert replays[-1] == [4 + row % 3 if different_lengths else 4 for row in range(batch)]
+        for row, (single, info) in enumerate(zip(independent, infos, strict=True)):
+            expected = _forward(single, [info])
+            torch.testing.assert_close(
+                result.multimodal_outputs["model_outputs"][row], expected.multimodal_outputs["model_outputs"][0]
+            )
+            if chunk == 7:
+                continue
+            state = model._states[f"voice-{row}"].token2wav
+            reference = single._states[f"voice-{row}"].token2wav
+            for name, cache in reference.flow_cache.items():
+                torch.testing.assert_close(state.flow_cache[name], cache)
+            for name, cache in reference.hift_cache.items():
+                torch.testing.assert_close(state.hift_cache[name], cache)
+        if chunk:
+            caches = [state.token2wav.flow_cache["estimator_att_cache"] for state in model._states.values()]
+            assert len({cache.data_ptr() for cache in caches}) == len(caches)
+    assert not model._states
+
+
+@pytest.mark.parametrize("backend_kind", ["step_graph", "trt"])
+@pytest.mark.parametrize("different_references", [False, True])
+@pytest.mark.parametrize("mixed_histories", [False, True])
+def test_mixed_requests_preserve_configured_cfm_backend(backend_kind, different_references, mixed_histories):
+    model, _ = _model()
+    independent = [_model()[0] for _ in range(2)]
+
+    def info(row, chunk):
+        result = _info(f"request-{row}", chunk, [10 + row, 20 + row, 30 + row])
+        voice = row if different_references else 0
+        result["meta"].update(prompt_cache_id=f"voice-{voice}", prompt_wav=f"/fake/voice-{voice}.wav")
+        return result
+
+    # Mixed references and mixed cache ages must preserve the configured backend.
+    initial_chunks = [2, 1] if mixed_histories else [1, 1]
+    for row, count in enumerate(initial_chunks):
+        for chunk in range(count):
+            _forward(model, [info(row, chunk)])
+            _forward(independent[row], [info(row, chunk)])
+    adapter = model.backend
+    calls = []
+
+    if backend_kind == "step_graph":
+
+        def replay(inputs, time, cnn, att, cnn_out, att_out, mask=None):
+            calls.append("step_graph")
+            out = adapter.flow.decoder.estimator.blocks_forward_chunk(
+                inputs, time, mask, cnn, _upstream_att(att), cnn_out, att_out
+            )
+            return out, cnn_out, att_out
+
+        adapter._cfm_graph_wrapper = SimpleNamespace(enabled=True, replay=replay)
+    else:
+
+        def step(*, x, mu, t, spks, cond, cnn_cache, att_cache):
+            calls.append("trt")
+            stepper, adapter._trt_stepper = adapter._trt_stepper, None
+            try:
+                return adapter._estimator_step(
+                    adapter.flow.decoder.estimator,
+                    x=x,
+                    mu=mu,
+                    time=t,
+                    speakers=spks,
+                    cond=cond,
+                    cnn_cache=cnn_cache,
+                    att_cache=att_cache,
+                )
+            finally:
+                adapter._trt_stepper = stepper
+
+        adapter._trt_stepper = SimpleNamespace(step=step)
+
+    for chunk in range(3):
+        calls.clear()
+        infos = [info(row, chunk + count) for row, count in enumerate(initial_chunks)]
+        result = _forward(model, infos)
+        groups = 2 if different_references or mixed_histories else 1
+        assert calls == [backend_kind] * (groups * adapter.n_timesteps)
+        for row in range(2):
+            expected = _forward(independent[row], [infos[row]])
+            torch.testing.assert_close(
+                result.multimodal_outputs["model_outputs"][row], expected.multimodal_outputs["model_outputs"][0]
+            )
+
+
 def test_relpos_encode_token_budget_leaves_room_for_upsample_and_cache():
     # The NPU crash was 6968 vs 985: 3333 tokens * 2 + cache overflowed max_pos=5000.
     assert relpos_encode_token_budget(max_pos=5000, stride=2, cache_offset=150, lookahead=3) <= 1024
@@ -811,13 +1128,19 @@ def test_ragged_diffusion_batches_eight_rows_and_preserves_exact_results():
 
 def test_npu_patch_preserves_ragged_estimator_contract():
     script = r"""
+import sys
+
 import torch
+
+# Model import and NPU patching must work without loading vocoder assets.
+core_module = "vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav"
+sys.modules[core_module] = None
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 
 from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import (
     _FakeToken2Wav,
     _enable_fake_ragged_kernel,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav
 import vllm_omni.platforms.npu.models.minicpmo_4_5_code2wav as npu_patch
 
 
@@ -827,6 +1150,7 @@ class _FailGraphRunner:
 
 
 npu_patch.apply_minicpmo_4_5_code2wav_patch()
+del sys.modules[core_module]
 adapter = BatchedToken2Wav(_FakeToken2Wav())
 _enable_fake_ragged_kernel(adapter)
 prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
@@ -863,7 +1187,7 @@ def test_decode_cfm_enters_platform_sdpa_context(monkeypatch):
         entered.append("exit")
 
     monkeypatch.setattr(
-        batched_token2wav_module,
+        token2wav_module,
         "_token2wav_sdpa_context",
         lambda _device: recording_context(),
     )
@@ -975,10 +1299,131 @@ def test_cfm_graph_receives_bfloat16_cache_in_compute_dtype():
         speakers=torch.ones((2, 1)),
         cond=torch.zeros((2, 1, 2)),
         cnn_cache=torch.zeros((1, 2, 2, 1)),
-        att_cache=torch.zeros((1, 2, 1, 1, 2), dtype=torch.bfloat16),
+        att_cache=torch.zeros((1, 2, 2, 1, 2, 1), dtype=torch.bfloat16),
     )
 
     assert seen_dtypes == [torch.float32]
+
+
+def test_estimator_step_bridges_the_split_cache_into_the_single_step_graph():
+    """The single-step graph wrapper must see upstream packed ``[K | V]`` caches, both entry modes.
+
+    The wrapper's graph_fn is upstream ``blocks_forward_chunk``, which walks the
+    layers on packed caches: the split input cache must be packed on the way in
+    and the packed output folded back into the split buffer on the way out --
+    the same exchange the eager branch and the Whole-Euler bridge perform.
+    """
+    adapter = BatchedToken2Wav(_FakeToken2Wav())
+    estimator = adapter.flow.decoder.estimator
+    seen: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    class RecordingGraph:
+        def replay(self, estimator_input, time_embedding, cnn_cache, att_cache, cnn_out, att_out, attn_mask=None):
+            del time_embedding, cnn_cache, attn_mask
+            seen.append((att_cache, att_out))
+            # Mark the packed output halves apart, so the fold-back into the
+            # split buffer is proven direction by direction.
+            width = att_out.shape[-1] // 2
+            att_out[..., :width] = 1.0
+            att_out[..., width:] = -1.0
+            cnn_out.fill_(0.0)
+            return estimator_input[:, :1], cnn_out, att_out
+
+    adapter._cfm_graph_wrapper = RecordingGraph()
+    kwargs = dict(
+        x=torch.ones((2, 1, 2)),
+        mu=torch.ones((2, 1, 2)),
+        time=torch.zeros(2),
+        speakers=torch.ones((2, 1)),
+        cond=torch.zeros((2, 1, 2)),
+    )
+
+    # Cold start: no history, so the wrapper gets a packed 0-frame cache and
+    # the split buffer comes back filled from the packed output.
+    _, _, cold_att = adapter._estimator_step(estimator, cnn_cache=None, att_cache=None, **kwargs)
+    cold_in, cold_out = seen[-1]
+    assert cold_in.ndim == 5 and int(cold_in.shape[-2]) == 0
+    assert cold_out.ndim == 5 and int(cold_out.shape[-1]) == 2 * int(cold_att.shape[-1])
+    assert cold_att.ndim == 6 and int(cold_att.shape[1]) == 2
+    assert torch.equal(cold_att[:, 0], torch.ones_like(cold_att[:, 0]))
+    assert torch.equal(cold_att[:, 1], -torch.ones_like(cold_att[:, 1]))
+
+    # Continuation: the split 6-D cache is handed over packed, and the split
+    # buffer returns refilled.
+    att_cache = torch.arange(12, dtype=torch.float32).reshape(1, 2, 2, 1, 3, 1)
+    _, _, cont_att = adapter._estimator_step(estimator, cnn_cache=None, att_cache=att_cache, **kwargs)
+    cont_in, cont_out = seen[-1]
+    assert cont_in.ndim == 5
+    assert torch.equal(cont_in, torch.cat((att_cache[:, 0], att_cache[:, 1]), dim=-1))
+    assert cont_out.shape[-1] == 2 * int(cont_att.shape[-1])
+    assert cont_att.shape == (1, 2, 2, 1, 5, 1)
+    assert torch.equal(cont_att[:, 0], torch.ones_like(cont_att[:, 0]))
+    assert torch.equal(cont_att[:, 1], -torch.ones_like(cont_att[:, 1]))
+
+
+def test_att_slot_pool_round_trips_the_split_kv_layout():
+    """Adoption and materialization must agree on the split K/V slot layout.
+
+    The pool mirrors the arena layout -- ``(n_t, depth, 2, 2 * slots, heads,
+    frames, head_dim)`` with one request's CFG pair on rows ``2 * slot`` and
+    ``2 * slot + 1``, the rows ``_replay_slots``' host index table selects for
+    the graph -- and this walks the bookkeeping exchange that table drives:
+    adopt a request's split cache into the slot's rows and materialize the
+    logical cache back out. The graph-driven half of ``_replay_slots`` (mask
+    scatter, in-place write, trim) runs only on a captured graph and has no
+    CPU-side test; what the host side must agree on -- the row pair and its
+    CFG order, the free-frame scatter order, the adoption round-trip, and
+    materialization of a reordered layout -- is asserted here.
+    """
+    adapter = BatchedToken2Wav(_FakeToken2Wav())
+    arena = WholeEulerExecutionArena(adapter.flow.decoder.estimator, device=torch.device("cpu"), dtype=torch.float32)
+    n_t, depth, heads, head_dim, suffix = (
+        arena.n_timesteps,
+        arena.depth,
+        arena.heads,
+        arena.head_dim,
+        2,
+    )
+    pool = AttSlotPool(arena, slots=2, frames=8, suffix=suffix)
+    assert pool.rows().shape == (n_t, depth, 2, 4, heads, 8, head_dim)
+
+    # A request's cache after a chunk: streaming frames, then the suffix.
+    streaming = 3
+    frames = suffix + streaming
+    cache = torch.arange(n_t * depth * 2 * 2 * heads * frames * head_dim, dtype=torch.float32).reshape(
+        n_t, depth, 2, 2, heads, frames, head_dim
+    )
+    handle = pool.adopt(cache)
+    assert handle is not None
+    assert handle.shape == (n_t, depth, 2, 2, heads, frames, head_dim)
+    assert 0 <= 2 * handle.slot and 2 * handle.slot + 1 < 2 * pool.slots
+
+    # Adoption round-trips: materializing the handle returns the input.
+    assert torch.equal(handle.materialize(), cache)
+
+    # The physical slot holds the suffix frames first, then the streaming
+    # frames, in the order adopt() scatters them, and each CFG half of the
+    # request lands on its own row of the pair the replay table selects.
+    slot = pool.storage[:, :, :, 2 * handle.slot : 2 * handle.slot + 2]
+    for half, row in enumerate((2 * handle.slot, 2 * handle.slot + 1)):
+        pool_row = pool.storage[:, :, :, row]
+        cache_half = cache[:, :, :, half]
+        assert torch.equal(pool_row[..., :suffix, :], cache_half[..., streaming:, :])
+        assert torch.equal(pool_row[..., suffix : suffix + streaming, :], cache_half[..., :streaming, :])
+
+    # Materialization follows a reordered layout: ``layout`` lists the
+    # streaming frames' physical order and the suffix frames follow it. The
+    # expected physical order is spelled out here rather than read back from
+    # ``physical_frames()``, which is the same view ``materialize()``
+    # consumes -- an ordering regression there must fail this assert, not
+    # agree with itself.
+    handle.layout = [4, 2, 3]
+    expected = torch.stack([slot[..., index, :] for index in [4, 2, 3, *range(suffix)]], dim=5)
+    assert torch.equal(handle.materialize(), expected)
+
+    # A cache on any other layout fails loudly instead of aliasing wrong axes.
+    with pytest.raises(ValueError):
+        pool.adopt(torch.zeros(n_t, depth, 2, 2, heads, frames + 2 * head_dim))
 
 
 def test_npu_sdpa_context_uses_platform_patch(monkeypatch):
@@ -1085,7 +1530,7 @@ def test_ragged_dit_two_step_decode_matches_per_row_exact_decode(
         if step == 1:
             assert first_step_history_width is not None
             assert all(
-                int(state.flow_cache["estimator_att_cache"].shape[4]) == first_step_history_width
+                int(state.flow_cache["estimator_att_cache"].shape[-2]) == first_step_history_width
                 for state in ragged_states
             )
         ragged_audios, ragged_states = ragged_adapter.decode_ragged_batch(
@@ -1125,12 +1570,12 @@ def test_ragged_dit_two_step_decode_matches_per_row_exact_decode(
                 )
 
         estimator_att = ragged_states[0].flow_cache["estimator_att_cache"]
-        assert estimator_att.shape[4] > 0
+        assert estimator_att.shape[-2] > 0
         if step == 0:
-            first_step_history_width = int(estimator_att.shape[4])
+            first_step_history_width = int(estimator_att.shape[-2])
         else:
             assert first_step_history_width is not None
-            assert int(estimator_att.shape[4]) > first_step_history_width
+            assert int(estimator_att.shape[-2]) > first_step_history_width
 
 
 def test_fade_in_out_limits_overlap_to_available_previous_audio():
@@ -1140,9 +1585,21 @@ def test_fade_in_out_limits_overlap_to_available_previous_audio():
 
     actual = BatchedToken2Wav._fade_in_out(speech, previous, window)
 
-    expected = speech.clone()
-    expected[..., :3] = speech[..., :3] * window[:3] + previous * window[-3:]
+    expected = torch.arange(6, dtype=torch.float32).reshape(1, -1)
+    expected[..., :3] = expected[..., :3] * window[:3] + previous * window[-3:]
     torch.testing.assert_close(actual, expected)
+    assert actual.data_ptr() == speech.data_ptr()
+
+
+def test_fade_in_out_without_previous_audio_preserves_input_storage():
+    speech = torch.arange(6, dtype=torch.float32).reshape(1, -1)
+    previous = torch.empty((1, 0), dtype=torch.float32)
+    window = torch.hamming_window(8, periodic=False)
+
+    actual = BatchedToken2Wav._fade_in_out(speech, previous, window)
+
+    torch.testing.assert_close(actual, speech)
+    assert actual.data_ptr() == speech.data_ptr()
 
 
 def test_estimator_cache_stack_split_round_trip_preserves_cfg_rows():
@@ -1158,8 +1615,14 @@ def test_estimator_cache_stack_split_round_trip_preserves_cfg_rows():
     )
 
     stacked = adapter._stack_flow_cache(states)
+    stacked["estimator_att_cache"] = adapter._stack_estimator_att(
+        [state.flow_cache["estimator_att_cache"] for state in states]
+    )
     assert stacked["estimator_cnn_cache"].shape[2] == 4
-    assert stacked["estimator_att_cache"].shape[2] == 4
+    # ``(n_t, depth, 2, rows, heads, frames, head_dim)``: the K/V halves keep
+    # their own axis and the two CFG rows of each request land on the row axis.
+    assert stacked["estimator_att_cache"].shape[2] == 2
+    assert stacked["estimator_att_cache"].shape[3] == 4
     restored = adapter._split_flow_cache(stacked, 2)
     for original, round_tripped in zip(states, restored, strict=True):
         torch.testing.assert_close(
@@ -1182,17 +1645,17 @@ def test_split_flow_cache_trims_each_request_like_the_batch_trim(attention_dtype
         "conformer_cnn_cache": torch.randn(batch_size, 2, 3),
         "conformer_att_cache": torch.randn(2, batch_size, 2, 4, 6),
         "estimator_cnn_cache": torch.randn(4, 2, 2 * batch_size, 3, 2),
-        "estimator_att_cache": torch.randn(4, 2, 2 * batch_size, 2, frames, 6),
+        "estimator_att_cache": torch.randn(4, 2, 2, 2 * batch_size, 2, frames, 6),
     }
 
     restored = adapter._split_flow_cache(stacked, batch_size, estimator_att_keep=(prompt_len, 4))
 
     att = stacked["estimator_att_cache"]
-    trimmed = torch.cat((att[..., :prompt_len, :], att[..., -4:, :]), dim=4)
+    trimmed = torch.cat((att[..., :prompt_len, :], att[..., -4:, :]), dim=-2)
     for row, request in enumerate(restored):
         expected = torch.cat(
-            (trimmed[:, :, row : row + 1], trimmed[:, :, batch_size + row : batch_size + row + 1]),
-            dim=2,
+            (trimmed[:, :, :, row : row + 1], trimmed[:, :, :, batch_size + row : batch_size + row + 1]),
+            dim=3,
         ).to(attention_dtype)
         assert request["estimator_att_cache"].dtype == attention_dtype
         torch.testing.assert_close(request["estimator_att_cache"], expected)
@@ -1207,7 +1670,7 @@ def test_split_flow_cache_trims_each_request_like_the_batch_trim(attention_dtype
             ),
         )
     untrimmed = adapter._split_flow_cache(stacked, batch_size, estimator_att_keep=(frames, 4))
-    assert untrimmed[0]["estimator_att_cache"].shape[4] == frames
+    assert untrimmed[0]["estimator_att_cache"].shape[-2] == frames
 
 
 def test_bfloat16_estimator_attention_cache_materializes_only_current_timestep():
@@ -1221,6 +1684,9 @@ def test_bfloat16_estimator_attention_cache_materializes_only_current_timestep()
     assert states[0] is states[1]
 
     stacked = adapter._stack_flow_cache(states)
+    stacked["estimator_att_cache"] = adapter._stack_estimator_att(
+        [state.flow_cache["estimator_att_cache"] for state in states]
+    )
     assert stacked["estimator_att_cache"].dtype == torch.bfloat16
     restored = adapter._split_flow_cache(stacked, 2)
     for original, round_tripped in zip(states, restored, strict=True):
@@ -1244,8 +1710,9 @@ def test_bfloat16_estimator_attention_cache_materializes_only_current_timestep()
     assert token2wav.flow.decoder.estimator.attention_cache_dtypes[-2:] == [torch.float32, torch.float32]
 
 
-def test_bfloat16_estimator_attention_cache_materializes_each_timestep():
-    adapter = BatchedToken2Wav(_FakeToken2Wav(), bfloat16_attention_cache=True)
+@pytest.mark.parametrize("options,dtype", [({}, torch.float32), ({"bfloat16_attention_cache": True}, torch.bfloat16)])
+def test_estimator_attention_cache_materializes_each_timestep(options, dtype):
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), **options)
 
     _, estimator_cnn, estimator_att = adapter._decode_cfm(
         torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]]),
@@ -1256,24 +1723,9 @@ def test_bfloat16_estimator_attention_cache_materializes_each_timestep():
     )
 
     assert estimator_cnn.dtype == torch.float32
-    assert estimator_att.dtype == torch.bfloat16
-    assert estimator_att.shape[:3] == (2, 1, 4)
-
-
-def test_float32_estimator_attention_cache_materializes_each_timestep():
-    adapter = BatchedToken2Wav(_FakeToken2Wav())
-
-    _, estimator_cnn, estimator_att = adapter._decode_cfm(
-        torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]]),
-        torch.ones((2, 1)),
-        torch.zeros((2, 1, 2)),
-        cnn_cache=None,
-        att_cache=None,
-    )
-
-    assert estimator_cnn.dtype == torch.float32
-    assert estimator_att.dtype == torch.float32
-    assert estimator_att.shape[:3] == (2, 1, 4)
+    assert estimator_att.dtype == dtype
+    # ``(n_t, depth, 2, rows, heads, frames, head_dim)`` on the split layout.
+    assert estimator_att.shape[:4] == (2, 1, 2, 4)
 
 
 def test_model_preserves_output_slots_and_prefers_runtime_codes():
@@ -1296,7 +1748,8 @@ def test_model_preserves_output_slots_and_prefers_runtime_codes():
     assert token2wav.flow.encoder.calls[-1] == 2
 
 
-def test_code2wav_projects_duplex_metadata_to_final_audio_output():
+@pytest.mark.parametrize("text_without_audio", [False, True])
+def test_code2wav_projects_duplex_metadata_to_final_audio_output(text_without_audio):
     model, token2wav = _model()
     segment = _info("duplex", 0, [10, 11])
     segment_text_utf8 = torch.tensor(list(b"hello"), dtype=torch.uint8)
@@ -1307,12 +1760,14 @@ def test_code2wav_projects_duplex_metadata_to_final_audio_output():
             "llm_output_text_utf8": segment_text_utf8,
             "tts_is_last_chunk": True,
             "turn_end": False,
+            "text_without_audio": text_without_audio,
         }
     )
 
     segment_output = _forward(model, [segment])
 
     assert segment_output.multimodal_outputs["meta.turn_end"][0].item() is False
+    assert segment_output.multimodal_outputs["meta.text_without_audio"][0].item() is text_without_audio
     # A Talker unit boundary only drains pending codec tokens. The official
     # streaming path keeps Token2wav open until the assistant turn ends.
     assert token2wav.flow.encoder.last_chunk_calls[-1] is False
@@ -1334,7 +1789,10 @@ def test_code2wav_projects_duplex_metadata_to_final_audio_output():
         segment_text_utf8,
     )
     assert payload["meta.tts_is_last_chunk"][0].item() is True
+    assert payload["meta.duplex_audio_cache_epoch"][0].item() == final["meta"]["cache_epoch"]
+    assert payload["meta.duplex_audio_chunk_seq"][0].item() == 1
     assert payload["meta.turn_end"][0].item() is True
+    assert payload["meta.text_without_audio"][0].item() is text_without_audio
     assert token2wav.flow.encoder.last_chunk_calls[-1] is True
     assert "duplex" not in model._states
 
@@ -1462,15 +1920,8 @@ def test_runtime_prompt_files_are_isolated_between_model_instances(tmp_path, mon
     second_model, _ = _model(runtime_prompt_cache_size=0)
     reference = torch.tensor([0.0, 0.25, -0.25, 0.0])
 
-    def runtime_ref_info(request_id: str):
-        info = _info(request_id, 0, [10, 11])
-        info["codes"]["ref"] = reference
-        info["meta"]["ref_audio_sr"] = 16000
-        info["meta"].pop("prompt_cache_id")
-        return info
-
-    _forward(first_model, [runtime_ref_info("voice-a")], request_ids=["internal-a"])
-    _forward(second_model, [runtime_ref_info("voice-b")], request_ids=["internal-b"])
+    _forward(first_model, [_runtime_ref_info("voice-a", reference)], request_ids=["internal-a"])
+    _forward(second_model, [_runtime_ref_info("voice-b", reference)], request_ids=["internal-b"])
 
     first_key = first_model._request_prompt_keys["internal-a"]
     second_key = second_model._request_prompt_keys["internal-b"]
@@ -1814,7 +2265,8 @@ def _eager_cfm_wrapper(estimator: nn.Module) -> SimpleNamespace:
     """
 
     def replay(estimator_input, time_emb, cnn_cache, att_cache, cnn_out, att_out, attn_mask=None):
-        output = estimator.blocks_forward_chunk(
+        output = _eager_blocks_forward_chunk(
+            estimator,
             estimator_input,
             time_emb,
             attn_mask,
@@ -1867,10 +2319,11 @@ def _padded_decode_adapter(bucket_frames: int) -> tuple[BatchedToken2Wav, int, i
 
 
 @pytest.mark.parametrize("disable_during_setup", [False, True], ids=["after-setup", "during-setup"])
-def test_setup_cache_misses_when_cfm_graph_padding_is_disabled(monkeypatch, disable_during_setup):
+@pytest.mark.parametrize("grouped", [False, True], ids=["single-prompt", "grouped-prompts"])
+def test_setup_cache_misses_when_cfm_graph_padding_is_disabled(monkeypatch, disable_during_setup, grouped):
     adapter, _, _ = _padded_decode_adapter(bucket_frames=16)
     adapter.flow.decoder.rand_noise = torch.randn(1, 1, 400)
-    prompt = batched_token2wav_module.PromptFeatures(
+    prompt = token2wav_module.PromptFeatures(
         cache_key=("voice", "voice.wav"),
         # The fake encoder consumes one of the three appended lookahead tokens.
         speech_tokens=torch.full((1, 298), 5, dtype=torch.long),
@@ -1888,25 +2341,96 @@ def test_setup_cache_misses_when_cfm_graph_padding_is_disabled(monkeypatch, disa
 
         monkeypatch.setattr(wrapper, "replay", replay_then_disable)
 
+    def setup():
+        return adapter.setup_prompts([prompt], 4) if grouped else adapter.setup_batch(prompt, 1)
+
     with torch.no_grad():
-        padded = adapter.setup_batch(prompt, 1)
-        assert padded[0].flow_cache["estimator_att_cache"].shape[4] == 304
+        padded = setup()
+        assert padded[0].flow_cache["estimator_att_cache"].shape[-2] == 304
         padded_keys = list(adapter._setup_cache)
         # has_cached_setup agrees with setup_batch's key, padding included.
         assert adapter.has_cached_setup(prompt) is not disable_during_setup
 
         wrapper.enabled = False
         assert not adapter.has_cached_setup(prompt)
-        unpadded = adapter.setup_batch(prompt, 1)
+        unpadded = setup()
         assert adapter.has_cached_setup(prompt)
-        reused = adapter.setup_batch(prompt, 1)
+        reused = setup()
 
-    assert unpadded[0].flow_cache["estimator_att_cache"].shape[4] == 300
+    assert unpadded[0].flow_cache["estimator_att_cache"].shape[-2] == 300
     assert unpadded[0] is not padded[0]
     assert reused[0] is unpadded[0]
     assert adapter.flow.encoder.calls == [1, 1]
     assert padded_keys == [(prompt.cache_key, 16)]
     assert list(adapter._setup_cache) == [(prompt.cache_key, 0)]
+
+
+def test_grouped_setup_snapshots_padding_policy_per_microbatch(monkeypatch):
+    adapter, _, _ = _padded_decode_adapter(bucket_frames=16)
+    adapter.flow.decoder.rand_noise = torch.randn(1, 1, 400)
+    adapter._setup_cache_size = 3
+    prompts = [
+        PromptFeatures(
+            cache_key=(str(row), f"voice-{row}.wav"),
+            speech_tokens=torch.full((1, 298), 5, dtype=torch.long),
+            speaker_embedding=torch.ones(1, 1),
+            mels=torch.ones(1, 300, 1),
+        )
+        for row in range(3)
+    ]
+    wrapper = adapter._cfm_graph_wrapper
+    replay = wrapper.replay
+
+    def replay_then_disable(*args, **kwargs):
+        result = replay(*args, **kwargs)
+        wrapper.enabled = False
+        return result
+
+    monkeypatch.setattr(wrapper, "replay", replay_then_disable)
+    with torch.no_grad():
+        states = adapter.setup_prompts(prompts, 2)
+
+    assert adapter.flow.encoder.calls == [2, 1]
+    assert [state.flow_cache["estimator_att_cache"].shape[-2] for state in states] == [304, 304, 300]
+    assert list(adapter._setup_cache) == [
+        (prompt.cache_key, policy) for prompt, policy in zip(prompts, (16, 16, 0), strict=True)
+    ]
+    assert [adapter.has_cached_setup(prompt) for prompt in prompts] == [False, False, True]
+
+
+@pytest.mark.parametrize("with_graph_wrapper", [False, True], ids=["eager", "graph-contract"])
+def test_cfm_stream_does_not_use_upstream_attention_buffers(with_graph_wrapper):
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import drop_upstream_chunk_att_buffers
+
+    adapter, mel_frames, _ = _padded_decode_adapter(bucket_frames=0)
+    if not with_graph_wrapper:
+        adapter._cfm_graph_wrapper = None
+    decoder = adapter.flow.decoder
+    # The real DiT owns one buffer; stand in for the upstream CFM's other one.
+    decoder.register_buffer("att_cache_buffer", torch.ones(8), persistent=False)
+    mu = torch.randn(1, 1, mel_frames)
+    cond = torch.zeros_like(mu)
+    speakers = torch.randn(1, 1)
+
+    def decode_stream():
+        cnn = att = None
+        outputs = []
+        for _ in range(3):
+            result = adapter._decode_cfm(mu, speakers, cond, cnn_cache=cnn, att_cache=att)
+            _, cnn, att = result
+            # Retain snapshots across subsequent cache writes.
+            outputs.append(tuple(value.clone() for value in result))
+        return outputs
+
+    with torch.no_grad():
+        expected = decode_stream()
+        assert drop_upstream_chunk_att_buffers(adapter.flow) > 0
+        assert not hasattr(decoder, "att_cache_buffer")
+        assert not hasattr(decoder.estimator, "att_cache_buffer")
+        actual = decode_stream()
+    for actual_chunk, expected_chunk in zip(actual, expected, strict=True):
+        for actual_tensor, expected_tensor in zip(actual_chunk, expected_chunk, strict=True):
+            torch.testing.assert_close(actual_tensor, expected_tensor, rtol=0, atol=0)
 
 
 def test_padded_chunk_keeps_the_cross_chunk_caches_on_the_valid_boundary():
@@ -1928,11 +2452,17 @@ def test_padded_chunk_keeps_the_cross_chunk_caches_on_the_valid_boundary():
         x, cnn, att = adapter._decode_cfm(mu, speakers, cond, cnn_cache=None, att_cache=None)
 
     assert int(x.shape[2]) == mel_frames
-    assert int(att.shape[4]) == mel_frames + pad_frames
+    # ``att`` is the stacked ``(n_t, depth, K/V, 2B, heads, frames, head_dim)``
+    # cache, so the padded frames live on the second-to-last axis.
+    assert int(att.shape[5]) == mel_frames + pad_frames
     # These columns become the next chunk's keys.
     assert torch.count_nonzero(att[..., mel_frames : mel_frames + pad_frames, :]) == 0
     # This tail becomes the next chunk's CNN left context.
     assert torch.count_nonzero(cnn[..., -pad_frames:]) == 0
+    # Per-request history must preserve the same masked padding for later chunks.
+    with torch.no_grad():
+        _, _, rows = adapter._decode_cfm(mu, speakers, cond, cnn_cache=None, att_cache=[att[..., :0, :]])
+    assert torch.equal(rows[0], att)
 
 
 def test_padding_does_not_change_the_valid_frames():
@@ -1993,14 +2523,105 @@ def test_decode_ragged_batch_mixed_onset_and_continuation():
     assert len(next_states) == 2
 
 
+@pytest.mark.parametrize(
+    "widths,finals,padded_rows",
+    [
+        ([2], [True], [0]),  # A lone tail keeps the original padded route.
+        ([3, 2], [False, True], [0, 1]),
+        ([1, 3], [True, False], []),  # A one-token tail cannot use the padded CNN cache.
+        ([2, 3, 3], [True, False, False], [0, 1, 2]),
+        ([2, 3, 3, 3], [True, False, False, False], [0, 1, 2, 3]),
+        ([3, 2, 3, 3], [False, True, True, False], [0, 1, 2, 3]),
+        ([3, 3], [False, False], []),
+        ([2, 3], [True, True], [0, 1]),
+        ([2, 2], [True, False], [0]),  # Short continuation.
+        ([2, 3, 3, 3, 3], [True, False, False, False, False], [0]),
+    ],
+)
+def test_ragged_padded_flow_routes(monkeypatch, widths, finals, padded_rows):
+    _check_padded_flow_route(monkeypatch, widths, finals, padded_rows)
+
+
+@pytest.mark.parametrize(
+    "history,lookahead",
+    [
+        (0, 1),  # No history.
+        (3, 1),  # The two encoder rates require an even history.
+        (6, 1),  # History exceeds the captured capacity.
+        (4, 2),  # Only one valid frame remains for the continuation CNN cache.
+    ],
+)
+def test_ragged_padded_flow_ineligible_continuation(monkeypatch, history, lookahead):
+    # A rejected continuation must not prevent the other row from using the padded tail graph.
+    _check_padded_flow_route(monkeypatch, [3, 2], [False, True], [1], history=history, lookahead=lookahead)
+
+
+@pytest.mark.parametrize(
+    "widths,finals,lookahead,padded_rows",
+    [
+        pytest.param([3, 3, 2], [False, False, True], 2, [2], id="one-valid-frame-tail-only"),
+        pytest.param([3, 3], [False, False], 2, [], id="one-valid-frame-no-padding"),
+        pytest.param([3, 3], [False, False], 1, [0, 1], id="two-valid-frames-allow-padding"),
+    ],
+)
+def test_ragged_padded_flow_continuation_fallback(monkeypatch, widths, finals, lookahead, padded_rows):
+    _check_padded_flow_route(monkeypatch, widths, finals, padded_rows, lookahead=lookahead, padded_continuations=True)
+
+
+@torch.inference_mode()
+def _check_padded_flow_route(
+    monkeypatch, widths, finals, padded_rows, *, history=None, lookahead=1, padded_continuations=False
+):
+    adapter = BatchedToken2Wav(_FakeToken2Wav()).eval()
+    _enable_fake_ragged_kernel(adapter)
+    prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
+    states = adapter.setup_batch(prompt, len(widths))
+    if history is not None:
+        # setup_batch shares a read-only prompt state. Change only the first row.
+        flow = states[0].flow_cache.copy()
+        att = flow["conformer_att_cache"]
+        flow["conformer_att_cache"] = att.new_zeros((*att.shape[:3], history, att.shape[4]))
+        states[0] = token2wav_module.BatchedToken2WavState(flow, states[0].hift_cache)
+    tokens = [torch.arange(width) + 10 * (row + 1) for row, width in enumerate(widths)]
+    monkeypatch.setattr(adapter, "_pre_lookahead_len", lambda: lookahead)
+    adapter._chunk_encoder_steady_width = 3
+    adapter._padded_flow_history = 4
+    adapter._padded_flow_encoder = Mock()
+    adapter._padded_flow_continuations = padded_continuations
+    adapter._tail_encoder_graph = Mock()
+    calls = []
+
+    def padded(ids, group_states, flags):
+        calls.append([int(code[0]) for code in ids])
+        assert flags == [finals[i] for i in padded_rows]
+        return [
+            adapter._encode_chunk_eager(
+                code.unsqueeze(0),
+                last_chunk=last,
+                cnn_cache=state.flow_cache["conformer_cnn_cache"],
+                att_cache=state.flow_cache["conformer_att_cache"],
+            )
+            for code, state, last in zip(ids, group_states, flags, strict=True)
+        ]
+
+    monkeypatch.setattr(adapter, "_encode_padded_flow_chunks", padded)
+    _, outputs = adapter.decode_ragged_batch(tokens, prompt, states, last_chunks=finals)
+    adapter._tail_encoder_graph.run.assert_not_called()
+    assert calls == ([[int(tokens[i][0]) for i in padded_rows]] if padded_rows else [])
+    for code, state in zip(tokens, outputs, strict=True):
+        assert state.flow_cache["conformer_cnn_cache"].item() == code[0].item()
+
+
 def test_row_offset_fallback_reaches_eager_when_replay_declines():
     """Declined Whole-Euler replay must eager-solve, not recurse through per-offset grouping."""
     adapter = BatchedToken2Wav(_FakeToken2Wav(), cfm_graph_config={"row_offset_merge": True})
     _enable_fake_ragged_kernel(adapter)
     mu, speakers, cond = torch.ones((2, 1, 2)), torch.ones((2, 1)), torch.zeros((2, 1, 2))
     _, _, stacked = adapter._decode_cfm(mu, speakers, cond, cnn_cache=None, att_cache=None)
+    # Per-request rows carry ``(n_t, depth, K/V, 2 CFG, ...)``; the stacked
+    # cache holds ``[cond x B | uncond x B]`` on axis 3.
     equal_rows = [
-        torch.cat((stacked[:, :, row : row + 1], stacked[:, :, 2 + row : 3 + row]), dim=2) for row in range(2)
+        torch.cat((stacked[:, :, :, row : row + 1], stacked[:, :, :, 2 + row : 3 + row]), dim=3) for row in range(2)
     ]
     mixed_rows = [equal_rows[0], torch.nn.functional.pad(equal_rows[1], (0, 0, 0, 3))]
     adapter._whole_euler_graph_wrapper = SimpleNamespace(enabled=True, ragged_body=object(), replay=lambda **_: None)
@@ -2045,6 +2666,24 @@ def test_tf32_mode_reads_shipped_yaml_key(monkeypatch):
     assert _tf32_mode({}) == "tf32"
     monkeypatch.setenv("MINICPMO_CODE2WAV_TF32", "tf32x3")
     assert _tf32_mode({}) == "tf32"
+
+
+def test_tf32_mode_null_means_unset_and_typos_raise(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import _tf32_mode
+
+    monkeypatch.delenv("MINICPMO_CODE2WAV_TF32", raising=False)
+    # An explicit null means "unset": fall through to the alias, then the default.
+    assert _tf32_mode({"token2wav_allow_tf32": None}) == "tf32"
+    assert _tf32_mode({"token2wav_allow_tf32": None, "code2wav_allow_tf32": False}) == "off"
+    assert _tf32_mode({"token2wav_allow_tf32": "off"}) == "off"
+    assert _tf32_mode({"token2wav_allow_tf32": "  TF32  "}) == "tf32"
+    with pytest.raises(ValueError, match="allow_tf32"):
+        _tf32_mode({"token2wav_allow_tf32": "maybe"})
+    with pytest.raises(ValueError, match="allow_tf32"):
+        _tf32_mode({"token2wav_allow_tf32": 2})
+    monkeypatch.setenv("MINICPMO_CODE2WAV_TF32", "maybe")
+    with pytest.raises(ValueError, match="allow_tf32"):
+        _tf32_mode({})
 
 
 def _encoder_dispatch_backend(eager, precaptured, dynamic):
@@ -2158,7 +2797,7 @@ def test_decode_replays_encoder_graph_in_capture_autocast(monkeypatch, ragged, a
 
 @pytest.mark.parametrize("graph_hit", [True, False])
 def test_cfm_padding_mask_is_deferred_until_graph_fallback(monkeypatch, graph_hit):
-    from vllm_omni.model_executor.models.minicpmo_4_5.cuda_graph_wrapper import _build_capture_mask
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _build_capture_mask
 
     adapter = BatchedToken2Wav(_FakeToken2Wav())
     adapter._cfm_graph_bucket_frames = 4
@@ -2208,13 +2847,20 @@ def test_cfm_padding_mask_is_deferred_until_graph_fallback(monkeypatch, graph_hi
 @pytest.mark.parametrize("offsets", [None, (2, 2), (1, 3)])
 def test_ragged_cfm_mask_preserves_query_and_cache_validity(offsets):
     adapter = BatchedToken2Wav(_FakeToken2Wav())
+    adapter.flow.decoder.rand_noise = torch.arange(100, dtype=torch.float32).reshape(1, 1, 100)
     lengths = [3, 1]
-    cache = None if offsets is None else [torch.zeros(1, 1, 2, 1, n, 2) for n in offsets]
+    # Per-request rows: ``(n_t, depth, K/V, 2 CFG, heads, frames, head_dim)``.
+    cache = None if offsets is None else [torch.zeros(1, 1, 2, 2, 1, n, 1) for n in offsets]
     seen = []
 
     def replay(**kwargs):
         mask = kwargs["attn_mask"]
         cache_lengths = offsets or (0, 0)
+        # Whole-Euler replay receives B noise rows but a 2B CFG mask.
+        # The Euler loop duplicates each request's noise for both CFG branches.
+        assert kwargs["x"].shape[0] == len(cache_lengths)
+        for row, start in enumerate(cache_lengths):
+            torch.testing.assert_close(kwargs["x"][row, 0], torch.arange(start, start + 3, dtype=torch.float32))
         expected = torch.zeros(4, 3, 3 + max(cache_lengths), dtype=torch.bool)
         for row in range(4):
             length, cached = lengths[row % 2], cache_lengths[row % 2]
@@ -2258,3 +2904,228 @@ def test_eager_ragged_euler_reuses_uploaded_lengths():
     assert len(seen) == adapter.n_timesteps
     assert all(lengths is seen[0] for lengths in seen)
     torch.testing.assert_close(seen[0], torch.tensor([3, 1, 3, 1]))
+
+
+def test_estimator_step_preserves_precomputed_time_embedding(monkeypatch):
+    adapter = BatchedToken2Wav(_FakeToken2Wav())
+    supplied = torch.full((2, 1, 1), 19.0)
+    seen = []
+
+    class RecordingGraph:
+        def replay(self, estimator_input, time_embedding, cnn_cache, att_cache, cnn_out, att_out, attn_mask=None):
+            seen.append(time_embedding)
+            return estimator_input[:, :1], cnn_out, att_out
+
+    def unexpected_embedding(*args):
+        raise AssertionError("precomputed embedding must not be recomputed")
+
+    monkeypatch.setattr(adapter, "_time_embedding", unexpected_embedding)
+    adapter._cfm_graph_wrapper = RecordingGraph()
+    adapter._estimator_step(
+        adapter.flow.decoder.estimator,
+        x=torch.ones((2, 1, 2)),
+        mu=torch.ones((2, 1, 2)),
+        time=torch.zeros(2),
+        speakers=torch.ones((2, 1)),
+        cond=torch.zeros((2, 1, 2)),
+        cnn_cache=None,
+        att_cache=None,
+        time_embedding=supplied,
+    )
+    assert seen[0] is supplied
+
+
+@pytest.mark.parametrize(("keep_streaming", "keep_segmented"), [(False, False), (False, True), (True, True)])
+def test_attention_history_materialization(keep_streaming, keep_segmented):
+    dense = torch.arange(8).reshape(4, 2)
+    rows = [
+        PromptBackedAttCache(dense, (), 4),
+        StreamingAttCache(dense, (2, 2)),
+        SegmentedAttCache((dense[:1], dense[1:])),
+        dense,
+    ]
+    result = _materialize_att_rows(rows, keep_streaming=keep_streaming, keep_segmented=keep_segmented)
+    for source, actual, keep in zip(rows, result, (keep_streaming, keep_streaming, keep_segmented, True), strict=True):
+        if keep:
+            assert actual is source
+        else:
+            torch.testing.assert_close(actual, dense)
+
+
+def test_eager_per_request_history_matches_stacked_history():
+    adapter = BatchedToken2Wav(_FakeToken2Wav())
+    mu = torch.arange(8, dtype=torch.float32).reshape(2, 1, 4)
+    speakers, cond = torch.ones(2, 1), torch.zeros_like(mu)
+    _, cnn, previous = adapter._decode_cfm(mu, speakers, cond, cnn_cache=None, att_cache=None)
+    # ``previous`` is the split K/V stack ``(n_t, depth, 2, 2B, H, L, d)``:
+    # the CFG-stacked batch is dim 3, so a request row pairs the row-th and
+    # (2 + row)-th CFG entries along that axis.
+    rows = [
+        torch.cat((previous[:, :, :, row : row + 1], previous[:, :, :, 2 + row : 3 + row]), dim=3) for row in range(2)
+    ]
+    expected, expected_cnn, expected_att = adapter._decode_cfm(mu, speakers, cond, cnn_cache=cnn, att_cache=previous)
+    actual, actual_cnn, actual_rows = adapter._decode_cfm(
+        mu, speakers, cond, cnn_cache=cnn, att_cache=rows, att_keep=(2, 2)
+    )
+    assert torch.equal(actual, expected)
+    assert torch.equal(actual_cnn, expected_cnn)
+    trimmed = torch.cat((expected_att[..., :2, :], expected_att[..., -2:, :]), dim=-2)
+    assert torch.equal(adapter._stack_estimator_att(actual_rows), trimmed)
+    wrapped = [PromptBackedAttCache(rows[0], (), 4), StreamingAttCache(rows[1], (2, 2))]
+    replay = adapter._decode_cfm(mu, speakers, cond, cnn_cache=cnn, att_cache=wrapped, att_keep=(2, 2))
+    torch.testing.assert_close(replay, (actual, actual_cnn, actual_rows))
+    # New row caches are independently owned; updating one cannot corrupt a peer.
+    peer = actual_rows[1].clone()
+    actual_rows[0].zero_()
+    assert torch.equal(actual_rows[1], peer)
+
+
+@pytest.mark.parametrize("capacity", [0, 1, 8])
+def test_grouped_reference_setup_preserves_order_and_ownership(capacity):
+    actual = BatchedToken2Wav(_FakeToken2Wav(), setup_cache_size=capacity)
+    expected = BatchedToken2Wav(_FakeToken2Wav(), setup_cache_size=capacity)
+    features = []
+    for i, length in enumerate((2, 3, 2, 2, 3)):
+        features.append(
+            PromptFeatures(
+                (str(i), str(i)),
+                torch.full((1, length), 5 + i, dtype=torch.long),
+                torch.ones(1, 1),
+                torch.ones(1, length + 2, 1) * (i + 1),
+            )
+        )
+    reference = [expected.setup_batch(f, 1)[0] for f in features]
+    result = actual.setup_prompts(features, 2)
+    for a, b in zip(result, reference, strict=True):
+        for field in ("flow_cache", "hift_cache"):
+            for key, x in getattr(a, field).items():
+                torch.testing.assert_close(x, getattr(b, field)[key], rtol=0, atol=0)
+    assert actual.flow.encoder.calls == [2, 1, 2], actual.flow.encoder.calls
+    calls = len(actual.flow.encoder.calls)
+    if capacity == 8:
+        retained = actual.setup_prompts(features, 2)
+        assert len(actual.flow.encoder.calls) == calls
+        assert all(a is b for a, b in zip(retained, result, strict=True))
+    before = result[2].flow_cache["estimator_att_cache"].clone()
+    result[0].flow_cache["estimator_att_cache"].fill_(123)
+    torch.testing.assert_close(result[2].flow_cache["estimator_att_cache"], before, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA prompt history")
+def test_active_prompt_setup_expires_with_the_last_request_prefix():
+    import gc
+    import weakref
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2WavState
+
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), setup_cache_size=1)
+    prompt = torch.ones(1, 1, 1, 1, 1, 4, 1, device="cuda")
+    base = BatchedToken2WavState({"estimator_att_cache": prompt}, {})
+    key = (("voice-a", "/a.wav"), 0)
+    adapter._remember_setup(key, base, prompt.device)
+    history = PromptBackedAttCache.prepend(prompt, prompt[..., :1, :])
+    request = BatchedToken2WavState({"estimator_att_cache": history}, {}, base.origin_for_history(history))
+    other = BatchedToken2WavState({"estimator_att_cache": prompt.clone()}, {})
+    adapter._remember_setup((("voice-b", "/b.wav"), 0), other, prompt.device)
+    assert len(adapter._setup_cache) == 1 and key not in adapter._setup_cache
+    assert adapter._ready_setup(key) is base
+    assert request.origin_for_history(history) is base
+    assert request.origin_for_history(other.flow_cache["estimator_att_cache"]) is None
+    assert adapter._ready_setup((key[0], 16)) is None
+    held = weakref.ref(base)
+    del base, request
+    gc.collect()
+    assert held() is None and adapter._ready_setup(key) is None
+    assert len(adapter._setup_cache) == 1
+
+
+@pytest.mark.parametrize("lengths", [(5, 5, 5), (5, 2, 4)])
+def test_pad_hidden_rows_preserves_request_order_and_owns_output(lengths):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _pad_hidden_rows
+
+    rows = [torch.full((1, length, 8), float(index + 1)) for index, length in enumerate(lengths)]
+    out = _pad_hidden_rows(rows, list(lengths))
+    expected = torch.nn.utils.rnn.pad_sequence([row[0] for row in rows], batch_first=True)
+    for row in rows:
+        row.zero_()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("suffix", [0, -2, 25, True])
+def test_flow_cache_suffix_rejects_invalid_upsampled_lengths(suffix):
+    with pytest.raises(ValueError, match="positive even"):
+        BatchedToken2Wav(_FakeToken2Wav(), connector_config={"flow_cache_suffix_frames": suffix})
+
+
+def test_flow_cache_suffix_retains_both_sides_of_each_row():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _trim_streaming_cache
+
+    cache = torch.arange(2 * 20).reshape(2, 20, 1)
+    output = _trim_streaming_cache(cache, prompt_len=6, suffix=4)
+    torch.testing.assert_close(output, torch.cat((cache[:, :6], cache[:, -4:]), dim=1))
+    assert _trim_streaming_cache(cache, prompt_len=18, suffix=4) is cache
+
+
+@pytest.mark.parametrize("ragged", [False, True])
+def test_conformer_continuation_retains_prompt_and_latest_history_at_both_rates(ragged):
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), connector_config={"flow_cache_suffix_frames": 4})
+    _enable_fake_ragged_kernel(adapter)
+    encoder = adapter.flow.encoder
+    encoder.encoders = (object(),)
+    encoder.pre_lookahead_layer = SimpleNamespace(pre_lookahead_len=3)
+
+    def forward_chunk(xs, last_chunk=False, cnn_cache=None, att_cache=None):
+        current = xs if last_chunk else xs[:, :-3]
+        low = current[None, :, None]
+        high = low.repeat_interleave(2, dim=-2)
+        if att_cache is not None:
+            low = torch.cat((att_cache[:1, ..., : att_cache.size(-2) // 2, :], low), dim=-2)
+            high = torch.cat((att_cache[1:], high), dim=-2)
+        packed = torch.cat((low.repeat(1, 1, 1, 2, 1), high))
+        return current.repeat_interleave(2, dim=1), xs[:, :1].transpose(1, 2).contiguous(), packed
+
+    encoder.forward_chunk = forward_chunk
+    prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
+    states = adapter.setup_batch(prompt, 2)
+    for step in range(3):
+        starts = (10 + 10 * step, 50 + 10 * step)
+        tokens = [torch.arange(starts[0], starts[0] + 5), torch.arange(starts[1], starts[1] + (6 if ragged else 5))]
+        if ragged:
+            _, states = adapter.decode_ragged_batch(tokens, prompt, states, last_chunks=[False, False])
+        else:
+            _, states = adapter.decode_batch(torch.stack(tokens), prompt, states, last_chunk=False)
+        for row, state in zip(tokens, states, strict=True):
+            expected = torch.cat((prompt.speech_tokens.flatten(), row[-5:-3])).float()
+            packed = state.flow_cache["conformer_att_cache"][:, 0, 0, :, 0]
+            torch.testing.assert_close(packed[0], expected.repeat(2))
+            torch.testing.assert_close(packed[1], expected.repeat_interleave(2))
+
+
+def test_trim_conformer_cache_handles_odd_prompt_and_wrapped_cache():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _trim_streaming_cache
+
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), connector_config={"flow_cache_suffix_frames": 4})
+    adapter.flow.encoder.encoders = (object(),)
+
+    low = torch.arange(7, dtype=torch.float32).reshape(1, 1, 1, 7, 1)
+    high = torch.arange(14, dtype=torch.float32).reshape(1, 1, 1, 14, 1)
+    packed = torch.cat((low.repeat(1, 1, 1, 2, 1), high), dim=0)
+
+    trimmed = adapter._trim_conformer_cache(packed, prompt_len=5)
+    assert trimmed.shape[-2] == 10
+    expected_low = torch.tensor([0.0, 1.0, 2.0, 5.0, 6.0])
+    expected_high = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 11.0, 12.0, 13.0])
+    torch.testing.assert_close(trimmed[0, 0, 0, :, 0], expected_low.repeat(2))
+    torch.testing.assert_close(trimmed[1, 0, 0, :, 0], expected_high)
+
+    odd_frames = torch.arange(2 * 13, dtype=torch.float32).reshape(2, 1, 1, 13, 1)
+    trimmed_odd = adapter._trim_conformer_cache(odd_frames, prompt_len=5)
+    torch.testing.assert_close(trimmed_odd, torch.cat((odd_frames[..., :6, :], odd_frames[..., -4:, :]), dim=-2))
+
+    prompt = torch.arange(6, dtype=torch.float32).reshape(1, 1, 1, 1, 1, 6, 1)
+    tail = torch.arange(6, 14, dtype=torch.float32).reshape(1, 1, 1, 1, 1, 8, 1)
+    wrapped = PromptBackedAttCache.prepend(prompt, tail)
+    trimmed_wrapped = adapter._trim_conformer_cache(wrapped, prompt_len=6)
+    torch.testing.assert_close(trimmed_wrapped, _trim_streaming_cache(wrapped, prompt_len=6, suffix=4))

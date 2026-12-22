@@ -17,9 +17,9 @@ from vllm_omni.utils.device_copy import to_device_nonblocking
 
 from .sampling import Chunk, FlowMatchScheduler, warp_steps
 
-CONTROL_PAD_CHANNELS = 52  # zero channels after the 48 control channels
+CONTROL_PAD_CHANNELS = 52
 TIMESTEP_SHIFT = 5.0
-WINDOW = 21  # attention window in latent frames, sink included
+WINDOW = 21
 
 
 class MatrixStream:
@@ -79,7 +79,6 @@ class MatrixStream:
         self.index = self.frame = 0
         self.failed = self.closed = False
         if self.sink_offset:
-            # Position zero holds the sink as clean history only; it is neither rendered nor controlled.
             with torch.no_grad():
                 self._forward(sink_latent.to(self.device, self.dtype), torch.zeros((), device=self.device), None, 0)
         vae.clear_cache()
@@ -152,9 +151,6 @@ class MatrixStream:
 
             mark()
             param = next(self.vae.parameters())
-            # uint8 proves range/finiteness without scanning a float video on
-            # the CPU. Reuse pinned staging and preserve the FP32 normalization
-            # before the BF16 cast used by the reference.
             x = to_device_nonblocking(pixels, param.device).permute(3, 0, 1, 2).unsqueeze(0)
             x = (x.float() * (2.0 / 255.0) - 1.0).to(param.dtype)
             control = self._encode(x, param)
@@ -194,7 +190,6 @@ class MatrixStream:
             if tuple(decoded.shape) != (count, 3, self.height, self.width):
                 raise RuntimeError("VAE decoder output cadence changed")
             mark()
-            # The caller owns its output independently of the next codec invocation.
             decoded = decoded.to(dtype=torch.float32, copy=True)
             mark()
             self._forward(pred, torch.zeros((), device=self.device), None, position, kv_only=True)

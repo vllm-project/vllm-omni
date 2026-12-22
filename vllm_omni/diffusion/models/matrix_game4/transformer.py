@@ -75,7 +75,6 @@ class TemporalCache:
                         target = (1 + (position - capacity) % (capacity - 2)) * tokens
                         buffer[:, target : target + tokens].copy_(buffer[:, -tokens:])
                     else:
-                        # The exact BF16 path preserves chronological reduction.
                         buffer[:, tokens:-tokens].copy_(buffer[:, 2 * tokens :].clone())
             self.slot = min(position, capacity - 1)
             self.position = position
@@ -102,7 +101,7 @@ def checkpoint_name(name: str) -> str | None:
     for prefix in ("pipe.dit.", "model."):
         name = name.removeprefix(prefix)
     if name.startswith("ref_conv."):
-        return None  # Training-only reference branch, absent from causal inference.
+        return None
     roots = {
         "text_embedding.0.": "condition_embedder.text_embedder.linear_1.",
         "text_embedding.2.": "condition_embedder.text_embedder.linear_2.",
@@ -141,8 +140,6 @@ def load_transformer(
         rope_max_seq_len=8193,
         quant_config=quant_config,
     ).to(dtype=torch.bfloat16)
-    # The shared Conv3d GEMM fast path changes the reduction order. Use its
-    # existing convolution path for reference qualification.
     model.patch_embedding.enable_linear = False
     for index, block in enumerate(model.blocks):
         block.attn1.to_qkv = MatrixQKV(
@@ -197,7 +194,6 @@ class MatrixRuntime:
     def ensure_rope_positions(self, positions: int) -> None:
         if self.rotations is not None and self.rotations.shape[0] >= positions:
             return
-        # Preserve the checkpoint's FP64 44/42/42 temporal/height/width split.
         device = self.model.patch_embedding.weight.device
         axes = []
         for channels in (44, 42, 42):
@@ -326,8 +322,6 @@ class MatrixRuntime:
             raise ValueError("Matrix causal execution accepts one latent frame per call")
         hidden = hidden.flatten(2).transpose(1, 2)
         if self.fast_ops is not None:
-            # The reference fast block stack consumes contiguous token rows.
-            # Preserve that layout through fused residuals and normalization.
             hidden = hidden.contiguous()
         embedder = model.condition_embedder
         frequencies = 10000 ** (-torch.arange(128, dtype=torch.float64, device=x.device) / 128)

@@ -65,7 +65,6 @@ class RecordingStream:
             raise RuntimeError("inference failed")
         assert frame_start == self.frame
         self.offsets.append(frame_start)
-        # Different chunks carry distinct values, exposing accidental storage reuse.
         output = torch.full((pixels.shape[0], 3, self.height, self.width), self.index - 1, dtype=torch.float32)
         self.frame += pixels.shape[0]
         self.index += 1
@@ -230,12 +229,12 @@ def test_text_refresh_retains_graph_storage_and_visual_state():
     "scene,mode,valid",
     [("racing", "dynamic", True), ("castle", "dynamic", False), ("racing", "typo", False), ("castle", "fixed", True)],
 )
-def test_dynamic_caption_configuration(scene, mode, valid):
+def test_dynamic_caption_configuration(tmp_path, scene, mode, valid):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.matrix_game4.pipeline_matrix_game4 import validate_config
 
     config = OmniDiffusionConfig(
-        model="resources",
+        model=str(tmp_path),
         enforce_eager=True,
         max_num_seqs=1,
         diffusion_attention_config={"default": {"backend": "TORCH_SDPA"}},
@@ -326,15 +325,40 @@ def test_runner_prepares_float_media_for_transport(pipeline):
 
 def test_engine_generator_does_not_revalidate_prepared_request(pipeline):
     req = prepare_request(request())
-    # The engine attaches its own generator after model-specific preprocessing.
     req.sampling_params.generator = torch.Generator().manual_seed(42)
     assert run(pipeline, req).custom_output["frame_count"] == 1
 
 
-def test_omitted_seed_uses_native_default():
-    req = request()
-    req.sampling_params.seed = None
-    assert prepare_request(req).sampling_params.seed == 0
+@pytest.mark.parametrize("kwargs,expected", [({}, 173), ({"seed": 0}, 0)])
+def test_request_seed(monkeypatch, kwargs, expected):
+    monkeypatch.setattr("vllm_omni.diffusion.request.random.randint", lambda *_: 173)
+    req = OmniDiffusionRequest(
+        prompt=request().prompt,
+        request_id="seed",
+        sampling_params=OmniDiffusionSamplingParams(num_inference_steps=1, **kwargs),
+    )
+    assert prepare_request(req).sampling_params.seed == expected
+
+
+def test_factory_startup_and_session(tmp_path, monkeypatch, pipeline):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+
+    class LocalEngine(DiffusionEngine):
+        def __init__(self, config, scheduler=None):
+            self.od_config = config
+
+        def add_req_and_wait_for_response(self, request):
+            return run(pipeline, request)
+
+    monkeypatch.setattr(DiffusionEngine, "resolve_engine_class", staticmethod(lambda config: LocalEngine))
+    config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="MatrixGame4Pipeline")
+    engine = DiffusionEngine.make_engine(config)
+    assert pipeline._stream is None
+    assert engine.add_req_and_wait_for_response(request()).custom_output["frame_count"] == 1
+    assert engine.add_req_and_wait_for_response(request(4, start=1)).custom_output["frame_count"] == 4
+    assert engine.add_req_and_wait_for_response(request(None, start=5, end=True)).custom_output["session_closed"]
+    assert pipeline._stream is None
 
 
 def test_temporal_cache_rewrite_and_eviction_preserve_sink():
@@ -348,7 +372,7 @@ def test_temporal_cache_rewrite_and_eviction_preserve_sink():
 
     for position in range(3):
         write(position, position)
-    write(2, 22)  # Clean KV replaces noisy KV without consuming another slot.
+    write(2, 22)
     assert cache.key.flatten().tolist() == [0, 1, 22]
     write(3, 3)
     assert cache.key.flatten().tolist() == [0, 22, 3]
@@ -369,17 +393,17 @@ def test_ring_cache_moves_previous_current_once_and_preserves_sink():
     assert cache.key.flatten().tolist() == [0, 4, 2, 3, 5]
     cache.write(torch.full((1, 1, 1, 1), 55.0), torch.full((1, 1, 1, 1), -55.0), 5)
     cache.prepare(6, 1)
-    cache.prepare(6, 1)  # Denoise and clean passes must not advance the ring again.
+    cache.prepare(6, 1)
     assert cache.key.flatten().tolist() == [0, 4, 55, 3, 55]
     assert cache.value.flatten().tolist() == [0, -4, -55, -3, -55]
 
 
-def test_graph_option_requires_boolean():
+def test_graph_option_requires_boolean(tmp_path):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.matrix_game4.pipeline_matrix_game4 import validate_config
 
     config = OmniDiffusionConfig(
-        model="matrix-resources",
+        model=str(tmp_path),
         model_class_name="MatrixGame4Pipeline",
         enforce_eager=True,
         max_num_seqs=1,
@@ -391,12 +415,12 @@ def test_graph_option_requires_boolean():
 
 
 @pytest.mark.parametrize("quantization", [None, "fp8", {"method": "fp8", "ignored_layers": ["blocks.0.attn1.to_qkv"]}])
-def test_standard_online_fp8_config(quantization):
+def test_standard_online_fp8_config(tmp_path, quantization):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.matrix_game4.pipeline_matrix_game4 import validate_config
 
     config = OmniDiffusionConfig(
-        model="matrix-resources",
+        model=str(tmp_path),
         model_class_name="MatrixGame4Pipeline",
         enforce_eager=True,
         max_num_seqs=1,
@@ -413,12 +437,12 @@ def test_standard_online_fp8_config(quantization):
     "quantization",
     [{"method": "fp8", "is_checkpoint_fp8_serialized": True}, {"transformer": {"method": "fp8"}}],
 )
-def test_unsupported_quantization_rejected(quantization):
+def test_unsupported_quantization_rejected(tmp_path, quantization):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.matrix_game4.pipeline_matrix_game4 import validate_config
 
     config = OmniDiffusionConfig(
-        model="matrix-resources",
+        model=str(tmp_path),
         model_class_name="MatrixGame4Pipeline",
         enforce_eager=True,
         max_num_seqs=1,
@@ -430,13 +454,13 @@ def test_unsupported_quantization_rejected(quantization):
 
 
 @pytest.mark.parametrize("backend", [None, "TORCH_SDPA", "CUDNN_ATTN", "FLASH_ATTN", "SAGE_ATTN"])
-def test_explicit_attention_backends(backend):
+def test_explicit_attention_backends(tmp_path, backend):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.matrix_game4.pipeline_matrix_game4 import validate_config
 
     attention = {} if backend is None else {"default": {"backend": backend}}
     config = OmniDiffusionConfig(
-        model="matrix-resources",
+        model=str(tmp_path),
         model_class_name="MatrixGame4Pipeline",
         enforce_eager=True,
         max_num_seqs=1,
@@ -451,12 +475,12 @@ def test_explicit_attention_backends(backend):
 
 @pytest.mark.parametrize("role", ["self", "cross"])
 @pytest.mark.parametrize("backend", ["CUDNN_ATTN", "FLASH_ATTN", "SAGE_ATTN"])
-def test_attention_role_override_validation(role, backend):
+def test_attention_role_override_validation(tmp_path, role, backend):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.matrix_game4.pipeline_matrix_game4 import validate_config
 
     config = OmniDiffusionConfig(
-        model="matrix-resources",
+        model=str(tmp_path),
         model_class_name="MatrixGame4Pipeline",
         enforce_eager=True,
         max_num_seqs=1,
@@ -486,7 +510,7 @@ def test_high_resolution_session_rejects_size_change_without_losing_owner(pipeli
 
 
 @pytest.mark.parametrize("height,width", [(480, 864), (736, 1280), (720, 1280), (736, 864), (True, 1280)])
-def test_worker_resolution_configuration_and_preprocessing(height, width):
+def test_worker_resolution_configuration_and_preprocessing(tmp_path, height, width):
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.matrix_game4.pipeline_matrix_game4 import (
         get_matrix_game4_pre_process_func,
@@ -494,7 +518,7 @@ def test_worker_resolution_configuration_and_preprocessing(height, width):
     )
 
     config = OmniDiffusionConfig(
-        model="matrix-resources",
+        model=str(tmp_path),
         model_class_name="MatrixGame4Pipeline",
         enforce_eager=True,
         max_num_seqs=1,
@@ -512,3 +536,82 @@ def test_worker_resolution_configuration_and_preprocessing(height, width):
     prepared.sampling_params.height = 720
     with pytest.raises(ValueError, match="worker requires"):
         preprocess(prepared)
+
+
+def test_wrong_scene_profile(tmp_path):
+    import json
+
+    from vllm_omni.diffusion.models.matrix_game4.pipeline_matrix_game4 import _scene_profile
+
+    path = tmp_path / "inference.json"
+    profile = dict(
+        scene="castle",
+        frame_size=[480, 864],
+        kv_window_latents=21,
+        num_frame_per_block=1,
+        scheduler_shift=5,
+        cfg_scale=1,
+    )
+    path.write_text(json.dumps(profile))
+    assert _scene_profile(path, "castle") == profile
+    with pytest.raises(ValueError, match="inference.json"):
+        _scene_profile(path, "racing")
+
+
+def test_released_step_grid():
+    from vllm_omni.diffusion.models.matrix_game4.sampling import FlowMatchScheduler, warp_steps
+
+    scheduler = FlowMatchScheduler()
+    scheduler.set_timesteps()
+    torch.testing.assert_close(warp_steps(scheduler, [1000, 500, 0]), torch.tensor([1000.0, 2500.0 / 3, 0.0]))
+
+
+def test_rotary_axes_and_growth():
+    from vllm_omni.diffusion.models.matrix_game4.transformer import MatrixRuntime
+
+    runtime = MatrixRuntime(SimpleNamespace(patch_embedding=nn.Linear(1, 1)))
+    runtime.ensure_rope_positions(3)
+    previous = runtime.rotations
+    runtime.ensure_rope_positions(2)
+    assert runtime.rotations is previous
+    runtime.ensure_rope_positions(6)
+    torch.testing.assert_close(runtime.rotations[:3], previous)
+    rotation = runtime._rotation(4, 2, 3)
+    assert rotation.shape == (1, 6, 1, 64)
+    expected = torch.tensor([4.0, 1.0, 2.0], dtype=torch.float64)
+    torch.testing.assert_close(rotation[0, 5, 0, [0, 22, 43]], torch.exp(1j * expected))
+
+
+@pytest.mark.parametrize(
+    "source,target",
+    [
+        ("pipe.dit.model.ref_conv.weight", None),
+        ("model.text_embedding.0.weight", "condition_embedder.text_embedder.linear_1.weight"),
+        ("time_projection.1.bias", "condition_embedder.time_proj.bias"),
+        ("head.modulation", "output_scale_shift_prepare.scale_shift_table"),
+        ("blocks.1.self_attn.k.weight", "blocks.1.attn1.to_k.weight"),
+        ("blocks.2.cross_attn.o.bias", "blocks.2.attn2.to_out.bias"),
+        ("blocks.3.norm3.weight", "blocks.3.norm2.weight"),
+        ("blocks.4.ffn.0.weight", "blocks.4.ffn.net_0.proj.weight"),
+    ],
+)
+def test_checkpoint_translation(source, target):
+    from vllm_omni.diffusion.models.matrix_game4.transformer import checkpoint_name
+
+    assert checkpoint_name(source) == target
+
+
+def test_missing_checkpoint_weight(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.matrix_game4 import transformer
+
+    path = tmp_path / "partial.safetensors"
+    save_file({"ref_conv.weight": torch.ones(1)}, str(path))
+    model = nn.Module()
+    model.patch_embedding = nn.Linear(1, 1)
+    model.blocks = nn.ModuleList()
+    model.load_weights = lambda weights: set(dict(weights))
+    monkeypatch.setattr(transformer, "WanTransformer3DModel", lambda **kwargs: model)
+    with pytest.raises(ValueError, match="Incomplete Matrix checkpoint.*patch_embedding.weight"):
+        transformer.load_transformer(path, device=torch.device("cpu"))

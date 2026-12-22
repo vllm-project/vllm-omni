@@ -47,6 +47,23 @@
     cameraPreview.style.height = 'auto';
     cameraPreview.style.maxHeight = '480px';
     cameraPreview.style.flex = '0 0 100%';
+    const cameraStage = document.getElementById('cameraStage');
+    if (cameraStage) {
+      cameraStage.style.display = 'block';
+      cameraStage.style.position = 'relative';
+      cameraStage.style.order = '-1';
+      cameraStage.style.flex = '0 0 100%';
+      cameraStage.style.width = '100%';
+    }
+    const highlightLayer = document.getElementById('highlightLayer');
+    if (highlightLayer) {
+      highlightLayer.style.display = 'block';
+      highlightLayer.style.position = 'absolute';
+      highlightLayer.style.inset = '0';
+      highlightLayer.style.pointerEvents = 'none';
+      highlightLayer.style.overflow = 'hidden';
+      highlightLayer.style.zIndex = '2';
+    }
     const cameraActions = cameraPreview.closest('.call-actions');
     if (cameraActions) {
       cameraActions.style.flexWrap = 'wrap';
@@ -54,7 +71,7 @@
     }
   }
   sendTurnButton.hidden = !profile.clientCommit;
-  if (profile.videoOnly) sendTurnButton.textContent = 'Send observation';
+  if (profile.cameraObservations) sendTurnButton.textContent = 'Send observation';
   pttButton.hidden = !profile.pushToTalk;
   promptPreset.replaceChildren();
   for (const name of [...Object.keys(PROMPT_PRESETS), 'custom']) {
@@ -78,6 +95,8 @@
   let startedAt = 0;
   let running = false;
   let muted = false;
+  // Input samples sent this session; locates the server's open model unit.
+  let inputSamplesSent = 0;
   let assistantActive = false;
   let captureRate = INPUT_RATE;
   let cameraStream = null;
@@ -87,8 +106,12 @@
   // AURA vision clock only. Other profiles leave this empty and never read it.
   let visionFollowQueue = [];
   let visionTurnLocked = false;
+  let userVadActive = false;
+  let pendingVadInput = false;
+  let ignoreVadStartUntilCleared = false;
   let suppressedPlaybackId = null;
   let pttHeld = false;
+  let pttUploadedInput = false;
   const cameraCanvas = document.createElement('canvas');
   let playbackRate = OUTPUT_RATE;
   let pendingCapture = [];
@@ -101,6 +124,9 @@
   let responseComplete = false;
   let playbackComplete = true;
   let turnSubmitted = false;
+  const pendingCommits = new Set();
+  let pendingCommitsOwnBusy = false;
+  let commitCounter = 0;
   let echoTimer = null;
   let sessionGeneration = 0;
   let audioChain = Promise.resolve();
@@ -114,6 +140,11 @@
   let assistantTextChannel = null;
   const assistantRowByResponse = new Map();
   let lastClosedAssistantText = '';
+  let lastClosedUserText = '';
+  let lastClosedUserItemId = '';
+  let lastClosedUserAt = 0;
+  let lastClosedRole = null;
+  const transcriptDoneResponses = new Set();
   let connectionReady = false;
   let turnCounter = 0;
   let stopping = null;
@@ -122,6 +153,25 @@
   function markBusy() {
     assistantActive = true;
     if (profile.halfDuplex) pendingCapture = [];
+  }
+
+  function settleCommitWithoutResponse(eventId) {
+    if (!pendingCommits.delete(eventId) || pendingCommits.size !== 0) return;
+    // Release this group's idle-to-busy state only once every commit has
+    // settled without a response. Another pending commit may still succeed.
+    if (pendingCommitsOwnBusy && !currentResponseId) {
+      clearTimeout(turnTimeout);
+      turnSubmitted = false;
+      assistantActive = false;
+      responseComplete = false;
+      sendTurnButton.disabled = !profile.clientCommit;
+      if (!pttHeld) setModel(profile.waiting);
+    }
+    pendingCommitsOwnBusy = false;
+    if (responseComplete) {
+      clearTimeout(turnTimeout);
+      finishResponseIfReady();
+    }
   }
 
   function armTurnTimeout() {
@@ -139,11 +189,11 @@
   }
 
   function finishResponseIfReady() {
-    if (!responseComplete || !playbackComplete || echoTimer !== null) return;
+    if (!responseComplete || !playbackComplete || pendingCommits.size || echoTimer !== null) return;
     const generation = sessionGeneration;
     echoTimer = window.setTimeout(async () => {
       echoTimer = null;
-      if (!running || generation !== sessionGeneration) return;
+      if (!running || generation !== sessionGeneration || pendingCommits.size) return;
       if (profile.reconnectEachTurn) {
         connectionReady = false;
         const previous = socket;
@@ -156,6 +206,8 @@
       assistantActive = false;
       responseComplete = false;
       turnSubmitted = false;
+      pendingCommits.clear();
+      pendingCommitsOwnBusy = false;
       currentResponseId = null;
       responseHasAudio = false;
       assistantTextChannel = null;
@@ -187,6 +239,30 @@
   function setConnection(label, kind) {
     connectionState.textContent = label;
     connectionState.className = `status status-${kind}`;
+  }
+
+  function toolWaitLabel(name) {
+    return {
+      calculator: '計算機',
+      get_current_datetime: '時間',
+      get_city_weather: '天氣',
+      convert_currency: '匯率',
+      DeepSeek: 'DeepSeek',
+      get_current_location: '位置',
+      WebSearch: '搜尋',
+      BraveSearch: '搜尋',
+      duckduckgo_search: '搜尋',
+      WebFetch: '網頁',
+    }[name] || '工具';
+  }
+
+  function announceToolWait(name) {
+    const sentence = `正在調用${toolWaitLabel(name)}，請稍等。`;
+    const turn = ensureTurn('assistant');
+    turn.value = sentence;
+    turn.text.textContent = sentence;
+    finishTranscript('assistant');
+    setModel(sentence);
   }
 
   function setModel(label) {
@@ -223,12 +299,84 @@
   }
 
   function appendEventLog(event) {
+    if (event.type === 'overlap.decision' && event.action === 'drop' && event.reason === 'silence_or_noise') return;
     const detail = compactEvent(event);
     appendLog(`${event.type || 'unknown'}${detail ? `  ${detail}` : ''}`, event.type === 'error');
   }
 
   function responseIdOf(event) {
     return event.response_id || (event.response && event.response.id) || null;
+  }
+
+  function isSilenceOrNoiseListen(event) {
+    if (!event) return false;
+    if (event.reason === 'silence_or_noise') return true;
+    const metadata = event.response && event.response.metadata;
+    if (metadata && metadata.reason === 'silence_or_noise') return true;
+    const details = event.details;
+    return Boolean(details && details.reason === 'silence_or_noise');
+  }
+
+  let videoHighlightBoxes = [];
+
+  function drawVideoHighlights(boxes) {
+    videoHighlightBoxes = Array.isArray(boxes) ? boxes : [];
+    const layer = document.getElementById('highlightLayer');
+    if (!layer) return;
+    layer.replaceChildren();
+    if (!videoHighlightBoxes.length || cameraPreview.style.display === 'none') return;
+    if (typeof cameraPreview.getBoundingClientRect !== 'function') return;
+    const display = cameraPreview.getBoundingClientRect();
+    if (display.width < 1 || display.height < 1) return;
+    const frameW = cameraPreview.videoWidth || display.width;
+    const frameH = cameraPreview.videoHeight || display.height;
+    // The preview is the whole frame (object-fit: contain), same pixels the model sees.
+    const scale = Math.min(display.width / frameW, display.height / frameH);
+    const drawnW = frameW * scale;
+    const drawnH = frameH * scale;
+    const drawnLeft = (display.width - drawnW) / 2;
+    const drawnTop = (display.height - drawnH) / 2;
+    const layerRect = typeof layer.getBoundingClientRect === 'function' ? layer.getBoundingClientRect() : display;
+    const originX = display.left - layerRect.left;
+    const originY = display.top - layerRect.top;
+    const clipL = originX;
+    const clipT = originY;
+    const clipR = originX + display.width;
+    const clipB = originY + display.height;
+    for (const box of videoHighlightBoxes) {
+      let left = originX + drawnLeft + drawnW * box[0] / 1000;
+      let top = originY + drawnTop + drawnH * box[1] / 1000;
+      let width = drawnW * (box[2] - box[0]) / 1000;
+      let height = drawnH * (box[3] - box[1]) / 1000;
+      if (left < clipL) { width -= clipL - left; left = clipL; }
+      if (top < clipT) { height -= clipT - top; top = clipT; }
+      if (left + width > clipR) width = clipR - left;
+      if (top + height > clipB) height = clipB - top;
+      if (width < 1 || height < 1) continue;
+      const el = document.createElement('div');
+      el.className = 'highlight-box';
+      el.style.left = `${left}px`;
+      el.style.top = `${top}px`;
+      el.style.width = `${width}px`;
+      el.style.height = `${height}px`;
+      layer.appendChild(el);
+    }
+  }
+
+  function showTurnText(turn, role) {
+    if (role === 'assistant' && typeof profile.presentAssistantText === 'function') {
+      const presented = profile.presentAssistantText(turn.value);
+      turn.text.textContent = presented.displayText;
+      turn.row.hidden = presented.displayText.length === 0;
+      drawVideoHighlights(presented.boxes);
+      return;
+    }
+    turn.text.textContent = turn.value;
+    turn.row.hidden = false;
+  }
+
+  if (typeof profile.presentAssistantText === 'function') {
+    window.addEventListener('resize', () => drawVideoHighlights(videoHighlightBoxes));
   }
 
   function ensureTurn(role) {
@@ -254,36 +402,41 @@
   function addTranscript(role, delta) {
     if (!delta) return;
     const turn = ensureTurn(role);
+    // Deltas are incremental, including a longer one that starts with the
+    // previous delta ("哈" then "哈哈"). Cumulative text arrives as text-final.
     turn.value += delta;
-    turn.text.textContent = turn.value;
+    showTurnText(turn, role);
     conversation.scrollTop = conversation.scrollHeight;
   }
 
-  function finishTranscript(role, finalText = '') {
+  function rememberClosedTranscript(role, value, itemId = '') {
+    const text = String(value || '').trim();
+    if (!text) return;
+    if (role === 'assistant') lastClosedAssistantText = text;
+    if (role === 'user') {
+      lastClosedUserText = text;
+      lastClosedUserItemId = itemId || '';
+      lastClosedUserAt = Date.now();
+    }
+    lastClosedRole = role;
+  }
+
+  function finishTranscript(role, finalText = '', itemId = '') {
     const turn = role === 'user' ? liveUserTurn : liveAssistantTurn;
     if (!turn && !finalText) return;
     const current = turn || ensureTurn(role);
     if (finalText) {
       current.value = finalText;
-      current.text.textContent = finalText;
     }
-    if (role === 'assistant' && current.value) lastClosedAssistantText = current.value;
+    showTurnText(current, role);
+    rememberClosedTranscript(role, current.value, itemId);
     current.row.classList.remove('turn-live');
     if (role === 'user') liveUserTurn = null;
     else liveAssistantTurn = null;
   }
 
-  function bytesToBase64(bytes) {
-    let binary = '';
-    const chunkSize = 0x8000;
-    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
-    }
-    return btoa(binary);
-  }
-
   function int16ToBase64(pcm) {
-    return bytesToBase64(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+    return window.OmniRealtimeProfiles.bytesToBase64(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
   }
 
   function base64ToBytes(encoded) {
@@ -360,10 +513,12 @@
     // the server packs them as a single <|video_pad|>, same as Native.
     const frames = visionFollowQueue.slice();
     visionFollowQueue = [];
-    const silent = new Int16Array(SILENT_PCM_SAMPLES);
-    const event = profile.append(int16ToBase64(silent), frames, { isSpeech: false });
+    if (!frames.length || !socket || socket.readyState !== WebSocket.OPEN) return;
+    const event = profile.visionFollowAppend
+      ? profile.visionFollowAppend(frames)
+      : profile.append(int16ToBase64(new Int16Array(SILENT_PCM_SAMPLES)), frames, { isSpeech: false });
     socket.send(JSON.stringify(event));
-    for (const message of profile.commitMessages()) socket.send(JSON.stringify(message));
+    sendCommitMessages({ visionFollow: true });
   }
 
   function releaseVisionTurn(responseId) {
@@ -407,14 +562,49 @@
 
     if (profile.pushToTalk && !pttHeld) {
       pendingCapture = [];
+      if (profile.cameraObservations && cameraPendingFrame) submitObservation(cameraPendingFrame);
+      return;
+    }
+
+    // VAD idle watch: video-only commits, never mic silence + JPEG (that was
+    // dropped as echo). Locked while the user is speaking, a reply is in
+    // flight, or that reply still has audio in the worklet.
+    if (!profile.pushToTalk && profile.visionFollowWhileSpeaking) {
+      const idleWatch = !userVadActive && !visionTurnLocked && playbackComplete;
+      if (idleWatch && cameraPendingFrame) {
+        queueVisionFrame(cameraPendingFrame);
+        cameraPendingFrame = null;
+      }
+      if (idleWatch && visionFollowQueue.length >= 2) commitVisionFollow();
+    }
+
+    // MiniCPM VISION units advance on fresh camera frames even with a muted mic.
+    // Never reuse a sticky frame at the faster audio flush cadence.
+    if (profile.videoOnlyMessages && muted) {
+      pendingCapture = [];
+      if (running && connectionReady && cameraPendingFrame) {
+        for (const event of profile.videoOnlyMessages(cameraPendingFrame)) {
+          socket.send(JSON.stringify(event));
+        }
+        cameraPendingFrame = null;
+      }
       return;
     }
 
     if (pendingCapture.length === 0) return;
-    if (!microphoneUploadEnabled()) {
+    const mutedTurn = running && muted && (profile.silenceWhenMuted || userVadActive);
+    if (!microphoneUploadEnabled() && !mutedTurn) {
       pendingCapture = [];
       return;
     }
+    if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
+      pendingCapture = [];
+      return;
+    }
+    sendCapturedAudio();
+  }
+
+  function sendCapturedAudio({ padToUnit = false } = {}) {
     const length = pendingCapture.reduce((total, chunk) => total + chunk.length, 0);
     const merged = new Int16Array(length);
     let offset = 0;
@@ -423,13 +613,27 @@
       offset += chunk.length;
     }
     pendingCapture = [];
-    const pcm = resampleInt16(merged, captureRate, profile.inputSampleRate || INPUT_RATE);
+    let pcm = length ? resampleInt16(merged, captureRate, profile.inputSampleRate || INPUT_RATE) : merged;
+    if (padToUnit && profile.inputUnitSamples) {
+      const unit = profile.inputUnitSamples;
+      const padded = new Int16Array(pcm.length + ((unit - ((inputSamplesSent + pcm.length) % unit)) % unit));
+      padded.set(pcm);
+      pcm = padded;
+    }
+    if (!pcm.length) return;
+    inputSamplesSent += pcm.length;
+    if (profile.appendMessages) {
+      for (const event of profile.appendMessages(pcm)) socket.send(JSON.stringify(event));
+      return;
+    }
     const frame = cameraPendingFrame || (profile.stickyCamera ? cameraLastFrame : null);
     cameraPendingFrame = null;
     const appendEvent = profile.pushToTalk
       ? profile.append(int16ToBase64(pcm), frame, { isSpeech: true })
       : profile.append(int16ToBase64(pcm), frame);
     socket.send(JSON.stringify(appendEvent));
+    if (profile.pushToTalk) pttUploadedInput = true;
+    else if (appendEvent.is_speech !== false && appendEvent.audio) pendingVadInput = true;
   }
 
   function submitObservation(frame) {
@@ -439,10 +643,35 @@
     submitTurn();
   }
 
+  function assignCommitEventId(event) {
+    if (!event || event.type !== 'input_audio_buffer.commit') return event;
+    if (typeof event.event_id !== 'string' || !event.event_id) {
+      event.event_id = `web-commit-${++commitCounter}`;
+    }
+    return event;
+  }
+
+  function sendCommitMessages(opts) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    for (const event of profile.commitMessages(opts)) {
+      assignCommitEventId(event);
+      socket.send(JSON.stringify(event));
+    }
+  }
+
   function submitTurn() {
-    for (const event of profile.commitMessages()) socket.send(JSON.stringify(event));
+    for (const event of profile.commitMessages()) {
+      assignCommitEventId(event);
+      if (event.type === 'input_audio_buffer.commit') {
+        pendingCommits.add(event.event_id);
+        if (!assistantActive && !turnSubmitted) pendingCommitsOwnBusy = true;
+      }
+      socket.send(JSON.stringify(event));
+    }
     turnSubmitted = true;
-    responseComplete = false;
+    // A new hold can be rejected while the previous reply is still playing.
+    // Its terminal state belongs to that reply until a new response begins.
+    if (!currentResponseId) responseComplete = false;
     markBusy();
     armTurnTimeout();
     sendTurnButton.disabled = true;
@@ -454,7 +683,8 @@
     if (!profile.pushToTalk || !running || pttHeld === held) return;
     if (held) {
       pttHeld = true;
-      suppressLocalPlayback();
+      pttUploadedInput = false;
+      if (!profile.cameraObservations) suppressLocalPlayback();
       pttButton.classList.toggle('is-active', true);
       pttButton.textContent = 'Release to send';
       setModel('Talking');
@@ -463,13 +693,15 @@
     }
     // Flush remaining speech while still held, then commit.
     flushCapture();
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      for (const event of profile.commitMessages()) socket.send(JSON.stringify(event));
+    const committed = pttUploadedInput && socket && socket.readyState === WebSocket.OPEN;
+    if (committed) {
+      if (profile.cameraObservations) submitTurn();
+      else sendCommitMessages();
     }
     // Lock vision before clearing pttHeld. Stage0/1 are max_num_seqs=1: a
     // vision-follow commit in the gap before response.begin aborts the speech
     // turn (server sees a new ephemeral and kills the prior ASR request).
-    if (profile.visionFollowWhileSpeaking) {
+    if (committed && profile.visionFollowWhileSpeaking) {
       visionTurnLocked = true;
       visionFollowQueue = [];
     }
@@ -477,10 +709,12 @@
     pttButton.classList.toggle('is-active', false);
     pttButton.textContent = 'Hold to talk';
     setModel(profile.waiting);
-    appendLog('PTT up · commit');
+    appendLog(committed ? 'PTT up · commit' : 'PTT up · no input');
   }
 
   function beginAssistant(responseId) {
+    pendingCommits.clear();
+    pendingCommitsOwnBusy = false;
     currentResponseId = responseId || currentResponseId;
     responseHasAudio = false;
     assistantActive = true;
@@ -503,6 +737,8 @@
       pcm,
       responseId: responseId || currentResponseId,
       initialBufferMs: INITIAL_PLAYBACK_BUFFER_MS,
+      playbackSpeed: profile.playbackSpeed || 1,
+      holdUntilSecondChunk: profile.holdPlaybackUntilSecondChunk === true,
     }, [pcm.buffer]);
   }
 
@@ -523,8 +759,10 @@
 
   function playbackDrained(message) {
     const responseId = message.responseId || currentResponseId;
-    if (currentResponseId && responseId !== currentResponseId) return;
     if (profile.playbackAck) sendPlaybackAck(responseId, Number(message.playedMs) || 0);
+    // Generation may advance before the previous response finishes playing.
+    // ACK that response's own cursor without completing the newer UI turn.
+    if (currentResponseId && responseId !== currentResponseId) return;
     setPlayback('Idle');
     playbackComplete = true;
     if (message.underrunMs > 0) appendLog(`playback underrun ${message.underrunMs} ms`);
@@ -548,14 +786,36 @@
   }
 
   function handleTranscriptEvent(action) {
+    const text = typeof action.text === 'string' ? action.text.trim() : '';
+    if (
+      action.role === 'user'
+      && text
+      && !liveUserTurn
+      && lastClosedRole === 'user'
+      && text === lastClosedUserText
+      && action.itemId
+      && action.itemId === lastClosedUserItemId
+      && Date.now() - lastClosedUserAt < 3000
+    ) {
+      // Commit and ASR complete the same item twice. A new item with the same
+      // words is a second utterance and keeps its own bubble.
+      return;
+    }
     if (action.role === 'assistant') {
       // Qwen may emit both text and audio-transcript representations.
       // Display one channel per response instead of duplicating the answer.
-      if (profile.deduplicateTranscript && assistantTextChannel && action.channel !== assistantTextChannel) return;
-      if (action.text) assistantTextChannel = action.channel || assistantTextChannel;
+      // A channel chosen before any visible text must not hide the real reply.
+      const visible = liveAssistantTurn && liveAssistantTurn.value;
+      if (profile.deduplicateTranscript && assistantTextChannel && action.channel !== assistantTextChannel && visible) return;
+      if (text) assistantTextChannel = action.channel || assistantTextChannel;
     }
     const responseId = action.responseId || null;
-    const existing = responseId && action.role === 'assistant' ? assistantRowByResponse.get(responseId) : null;
+    if (action.kind === 'text-final' && action.role === 'assistant' && responseId) {
+      transcriptDoneResponses.add(responseId);
+    }
+    if (action.role === 'assistant' && action.newTranscript) finishTranscript('assistant');
+    const transcriptId = action.transcriptId || responseId;
+    const existing = transcriptId && action.role === 'assistant' ? assistantRowByResponse.get(transcriptId) : null;
     if (existing) {
       if (action.kind === 'text') {
         if (!action.text) return;
@@ -563,12 +823,13 @@
       } else if (action.text) {
         existing.value = action.text;
       }
-      existing.text.textContent = existing.value;
+      showTurnText(existing, 'assistant');
       liveAssistantTurn = existing;
       return;
     }
     if (
       action.role === 'assistant'
+      && !action.newTranscript
       && !liveAssistantTurn
       && action.text
       && action.text === lastClosedAssistantText
@@ -580,8 +841,8 @@
     }
     if (action.kind === 'text') {
       addTranscript(action.role, action.text);
-      if (action.role === 'assistant' && responseId && liveAssistantTurn) {
-        assistantRowByResponse.set(responseId, liveAssistantTurn);
+      if (action.role === 'assistant' && transcriptId && liveAssistantTurn) {
+        assistantRowByResponse.set(transcriptId, liveAssistantTurn);
       }
       return;
     }
@@ -589,10 +850,10 @@
       if (action.text) {
         const turn = ensureTurn('assistant');
         turn.value = action.text;
-        turn.text.textContent = action.text;
-        if (responseId) assistantRowByResponse.set(responseId, turn);
+        showTurnText(turn, 'assistant');
+        if (transcriptId) assistantRowByResponse.set(transcriptId, turn);
       }
-    } else finishTranscript(action.role, action.text);
+    } else finishTranscript(action.role, action.text, action.itemId);
   }
 
   async function handleEvent(event, action = profile.mapEvent(event)) {
@@ -605,10 +866,16 @@
         if (!assistantActive) setModel(profile.waiting);
         break;
       case 'interrupt': {
+        if (action.userSpeech) {
+          if (ignoreVadStartUntilCleared || (profile.requireVideoFrames && !cameraStream)) break;
+          userVadActive = true;
+          visionFollowQueue = [];
+        }
         if (responseId) interruptedResponses.add(responseId);
         // A late cancellation belongs to its own response, not the newer one
         // currently playing. Speech-start events interrupt the local playback.
         if (responseId && responseId !== currentResponseId) break;
+        if (!responseComplete && (currentResponseId || assistantActive)) releaseVisionTurn(currentResponseId);
         if (currentResponseId) interruptedResponses.add(currentResponseId);
         sessionGeneration += 1;
         audioChain = Promise.resolve();
@@ -634,19 +901,47 @@
         setModel(profile.waiting);
         break;
       }
+      case 'vadIdle':
+        userVadActive = false;
+        pendingVadInput = false;
+        if (event.type === 'input_audio_buffer.cleared') ignoreVadStartUntilCleared = false;
+        break;
       case 'listen':
+        // Mic-silence listen is not the end of the tool wait. Unlocking here
+        // lets idle camera frames commit and cancel the follow-up.
+        if (isSilenceOrNoiseListen(event) && visionTurnLocked) break;
         assistantActive = false;
         releaseVisionTurn(responseId);
         setModel(profile.waiting);
         break;
       case 'begin':
+        // Speech-start owns userVadActive. A vision-follow commit also maps
+        // committed→begin; clearing the flag here reopened idle camera commits
+        // in the middle of an utterance and flushed VAD PCM as 1s turns.
         if (profile.halfDuplex) armTurnTimeout();
         if (echoTimer !== null) { clearTimeout(echoTimer); echoTimer = null; }
         beginAssistant(responseId);
         if (profile.visionFollowWhileSpeaking) visionTurnLocked = true;
         break;
       case 'audio':
-        await handleAudioEvent(action);
+        if (action.event && action.event.text) {
+          const shown = responseId && assistantRowByResponse.get(responseId);
+          const completedEcho = shown
+            && transcriptDoneResponses.has(responseId)
+            && action.event.text === shown.value;
+          // Audio deltas can carry the transcript already closed by
+          // output_audio_transcript.done. That copy is not a new delta.
+          if (!completedEcho) {
+            handleTranscriptEvent({
+              kind: 'text',
+              role: 'assistant',
+              channel: 'audio',
+              text: action.event.text,
+              responseId,
+            });
+          }
+        }
+        if (action.event && (action.event.delta || action.event.audio)) await handleAudioEvent(action);
         break;
       case 'drain':
         requestPlaybackDrain(responseId);
@@ -656,10 +951,17 @@
         if (action.kind === 'text-final' && action.role === 'assistant') releaseVisionTurn(responseId);
         break;
       case 'done':
-        clearTimeout(turnTimeout);
+        if (!currentResponseId) {
+          pendingCommits.clear();
+          pendingCommitsOwnBusy = false;
+        }
+        if (!pendingCommits.size) clearTimeout(turnTimeout);
         responseComplete = true;
         finishTranscript('assistant');
-        releaseVisionTurn(responseId);
+        // Hold vision-follow until the tool follow-up answers, or a camera
+        // commit can preempt it. Say so out loud: this turn has no speech of its own.
+        if (action.toolCall) announceToolWait(action.toolCall);
+        else releaseVisionTurn(responseId);
         requestPlaybackDrain(responseId);
         finishResponseIfReady();
         break;
@@ -676,8 +978,12 @@
         if (sessionCloseResolver) sessionCloseResolver();
         sessionCloseResolver = null;
         break;
+      case 'commit-settled':
+        settleCommitWithoutResponse(action.eventId);
+        break;
       case 'error':
         if (action.fatal) { await failSession(action.message); break; }
+        settleCommitWithoutResponse(event.error?.event_id);
         // A rejected frame or a refused update costs one operation, not the
         // call: report it and keep listening.
         appendLog(action.message, true);
@@ -717,11 +1023,11 @@
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
-        sampleRate: { ideal: INPUT_RATE },
+        sampleRate: { ideal: profile.inputSampleRate || INPUT_RATE },
       },
     });
     try {
-      captureContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: INPUT_RATE });
+      captureContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: profile.inputSampleRate || INPUT_RATE });
     } catch (_error) {
       captureContext = new (window.AudioContext || window.webkitAudioContext)();
     }
@@ -732,7 +1038,13 @@
     captureNode.port.onmessage = (message) => {
       const pcm = new Int16Array(message.data);
       updateMeter(pcm);
+      if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
+        return;
+      }
       if (microphoneUploadEnabled()) pendingCapture.push(pcm);
+      else if (running && muted && (profile.silenceWhenMuted || userVadActive)) {
+        pendingCapture.push(new Int16Array(pcm.length));
+      }
     };
     const silentSink = captureContext.createGain();
     silentSink.gain.value = 0;
@@ -848,14 +1160,25 @@
       interruptedResponses.clear();
       pendingEvents.clear();
       await openPlayback();
+      if (profile.autoCamera) {
+        runtimeDetail.textContent = 'Requesting camera access';
+        await startCamera();
+        if (profile.requireVideoFrames && !cameraLastFrame && !cameraPendingFrame) {
+          throw new Error('This profile needs a camera frame before audio can be sent.');
+        }
+      }
       if (!profile.videoOnly) await openCapture();
       await openSocket();
       running = true;
       muted = false;
+      inputSamplesSent = 0;
       pttHeld = false;
       assistantActive = false;
       visionFollowQueue = [];
       visionTurnLocked = false;
+      userVadActive = false;
+      pendingVadInput = false;
+      ignoreVadStartUntilCleared = false;
       suppressedPlaybackId = null;
       sendTimer = window.setInterval(flushCapture, profile.sendIntervalMs || SEND_INTERVAL_MS);
       startClock();
@@ -884,9 +1207,10 @@
     cameraPreview.srcObject = cameraStream;
     cameraPreview.style.display = '';
     await cameraPreview.play().catch(() => {});
-    // JPEG quality 0.7; no client-side resize (server scale_resolution=448).
+    // JPEG quality defaults to 0.7; no client-side resize (server scale_resolution=448).
     // Interval is per-profile: AURA 2 fps, MiniCPM/Qwen stay at 1 s.
     const cameraIntervalMs = profile.cameraIntervalMs || 1000;
+    const cameraJpegQuality = profile.cameraJpegQuality || 0.7;
     const captureCameraFrame = () => {
       if (!cameraStream || cameraPreview.videoWidth === 0) return;
       const scale = profile.cameraMaxDimension
@@ -894,7 +1218,7 @@
       cameraCanvas.width = Math.max(1, Math.round(cameraPreview.videoWidth * scale));
       cameraCanvas.height = Math.max(1, Math.round(cameraPreview.videoHeight * scale));
       cameraCanvas.getContext('2d').drawImage(cameraPreview, 0, 0, cameraCanvas.width, cameraCanvas.height);
-      const frame = cameraCanvas.toDataURL('image/jpeg', 0.7).split(',')[1];
+      const frame = cameraCanvas.toDataURL('image/jpeg', cameraJpegQuality).split(',')[1];
       if (profile.imageMessages) {
         if (connectionReady && socket?.readyState === WebSocket.OPEN) {
           for (const event of profile.imageMessages(frame)) socket.send(JSON.stringify(event));
@@ -906,6 +1230,17 @@
     };
     // Do not make the first spoken turn race a one-second timer.
     captureCameraFrame();
+    const stream = cameraStream;
+    if (!stream) return;
+    if (profile.requireVideoFrames) {
+      for (let i = 0; i < 30 && !cameraLastFrame && !cameraPendingFrame; i++) {
+        if (cameraStream !== stream) return;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (cameraStream !== stream) return;
+        captureCameraFrame();
+      }
+    }
+    if (!cameraStream || cameraStream !== stream) return;
     cameraTimer = window.setInterval(captureCameraFrame, cameraIntervalMs);
     cameraButton.textContent = 'Camera off';
     cameraButton.classList.add('is-active');
@@ -919,6 +1254,19 @@
       for (const track of cameraStream.getTracks()) track.stop();
     }
     cameraStream = null;
+    visionFollowQueue = [];
+    if (profile.requireVideoFrames) {
+      // AURA rejects audio-only silence. Drop the open VAD utterance instead
+      // of padding zeros after the last JPEG is gone. Appends can leave before
+      // speech_started, so userVadActive alone misses that race.
+      if ((userVadActive || pendingVadInput) && socket && socket.readyState === WebSocket.OPEN) {
+        ignoreVadStartUntilCleared = true;
+        socket.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
+      }
+      pendingCapture = [];
+      userVadActive = false;
+      pendingVadInput = false;
+    }
     cameraPendingFrame = null;
     cameraLastFrame = null;
     cameraPreview.srcObject = null;
@@ -968,11 +1316,20 @@
     responseComplete = false;
     playbackComplete = true;
     turnSubmitted = false;
+    pendingCommits.clear();
+    pendingCommitsOwnBusy = false;
     assistantTextChannel = null;
     assistantRowByResponse.clear();
+    transcriptDoneResponses.clear();
     lastClosedAssistantText = '';
+    lastClosedUserText = '';
+    lastClosedUserItemId = '';
+    lastClosedUserAt = 0;
+    lastClosedRole = null;
+    drawVideoHighlights([]);
     sendTurnButton.disabled = true;
     pttHeld = false;
+    pttUploadedInput = false;
     pttButton.disabled = true;
     pttButton.classList.remove('is-active');
     pttButton.textContent = 'Hold to talk';
@@ -1031,7 +1388,13 @@
 
   function toggleMute() {
     if (!running) return;
+    // Frame-only units bypass a partial audio unit on the server, so close it
+    // with silence (as a commit would) before unmuted audio splices onto it.
+    if (!muted && profile.inputUnitSamples && socket?.readyState === WebSocket.OPEN && microphoneUploadEnabled()) {
+      sendCapturedAudio({ padToUnit: true });
+    }
     muted = !muted;
+    if (muted) profile.onMute?.();
     pendingCapture = [];
     muteButton.textContent = muted ? 'Unmute' : 'Mute';
     muteButton.classList.toggle('is-active', muted);
@@ -1044,7 +1407,7 @@
   });
   sendTurnButton.addEventListener('click', () => {
     if (!running || !connectionReady || !profile.clientCommit || turnSubmitted) return;
-    if (profile.videoOnly) {
+    if (profile.videoOnly || (profile.cameraObservations && !pttHeld)) {
       submitObservation(cameraPendingFrame || cameraLastFrame);
       return;
     }

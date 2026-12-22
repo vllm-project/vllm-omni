@@ -53,16 +53,16 @@ class MatrixCodec(nn.Module):
     def decode_stream(self, latents: torch.Tensor) -> torch.Tensor:
         if self.use_graph and self.decoder_state.started:
             if "decode" not in self.graphs:
-                memory = self.decoder_state.feat_map
+                memory = self.decoder_state.memory
 
                 def decode(value: torch.Tensor) -> torch.Tensor:
                     state = self.decoder.new_decode_state("matrix-graph")
-                    state.feat_map = memory.copy()
+                    state.memory = memory.copy()
                     state.frames_decoded = 1
                     output = self.decoder.decode_chunk(value, state)
                     for index, previous in enumerate(memory):
                         if previous is not None:
-                            previous.copy_(state.feat_map[index])
+                            previous.copy_(state.memory[index])
                     return output
 
                 self.graphs["decode"] = MatrixGraph(decode, tuple(value for value in memory if value is not None))

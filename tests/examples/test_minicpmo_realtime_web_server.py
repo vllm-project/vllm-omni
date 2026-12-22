@@ -38,6 +38,18 @@ def test_join_ws_url_preserves_realtime_query():
     )
 
 
+def test_personaplex_profile_serves_its_assets_and_default_model():
+    client = TestClient(build_app(profile="personaplex-native"))
+    index = client.get("/")
+    assert index.status_code == 200
+    assert '"model": "nvidia/personaplex-7b-v1"' in index.text
+    assert '"profile": "personaplex-native"' in index.text
+    assert "static/profiles/personaplex_native.js?v=" in index.text
+    assert client.get("/static/profiles/personaplex_native.js").status_code == 200
+    with pytest.raises(ValueError, match="bundled voice"):
+        build_app(profile="personaplex-native", ref_audio="voice.wav")
+
+
 def test_build_app_serves_health_and_injected_client_config():
     app = build_app(
         ws_backend="ws://127.0.0.1:9001",
@@ -54,6 +66,16 @@ def test_build_app_serves_health_and_injected_client_config():
     assert '"model": "local/MiniCPM-o-4_5"' in index.text
     assert '"realtimePath": "v1/realtime"' in index.text
     assert "__FULL_DUPLEX_CONFIG__" not in index.text
+
+
+def test_semantic_vad_mode_is_injected_for_qwen_and_aura():
+    for profile in ("qwen3-turn", "aura-ptt"):
+        client = TestClient(build_app(profile=profile, turn_mode="semantic_vad"))
+        assert '"turnMode": "semantic_vad"' in client.get("/").text
+    with pytest.raises(ValueError, match="requires --profile qwen3-turn or aura-ptt"):
+        build_app(profile="minicpm-native", turn_mode="semantic_vad")
+    with pytest.raises(ValueError, match="requires --profile qwen3-turn or aura-ptt"):
+        build_app(profile="joyai-turn", turn_mode="semantic_vad")
 
 
 def test_build_app_injects_public_realtime_url():
@@ -113,6 +135,7 @@ def test_qwen_config_does_not_inject_reference_voice():
     assert '"profile": "qwen3-turn"' in page
     assert '"turnMode": "vad"' in page
     assert '"refAudio": null' in page
+    assert '"speechInput": false' in page
     for name in ("common", "minicpm_native", "qwen3_turn", "aura_ptt"):
         assert client.get(f"/static/profiles/{name}.js").status_code == 200
     with pytest.raises(ValueError, match="ref-audio"):
@@ -146,6 +169,9 @@ def test_joyai_profile_defaults_and_static_asset():
     assert client.get("/static/profiles/joyai_turn.js").status_code == 200
     with pytest.raises(ValueError, match="ref-audio"):
         build_app(profile="joyai-turn", ref_audio="unused.wav")
+    speech = TestClient(build_app(profile="joyai-turn", speech_input=True, turn_mode="vad"))
+    assert '"speechInput": true' in speech.get("/").text
+    assert '"turnMode": "vad"' in speech.get("/").text
 
 
 def test_proxy_reports_unreachable_backend(monkeypatch):

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Declarative model capabilities for component layerwise offload.
+"""Declarative model capabilities for diffusion CPU offload.
 
 Models declare an ``_offload_plan`` class attribute on the pipeline. Both the
 ordinary and distributed layerwise backends consume the same plan instead of
@@ -10,13 +10,29 @@ embedding model-specific block paths in backend code.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 
 from torch import nn
 
 
+class BackingKind(str, Enum):
+    """Component-agnostic host-backing dimension for streamed weights.
+
+    A component's ``backing`` decides where its offloaded blocks live between
+    GPU residency windows. The value is the *resolved* result of the model
+    declaration intersected with the user configuration and the parallel /
+    quantization constraints; anything a resolver cannot serve fails closed to
+    ``PINNED`` before a backend touches the mmap path.
+    """
+
+    PINNED = "pinned"  # fully pinned host RAM (the historical default)
+    CHECKPOINT_MMAP = "checkpoint_mmap"  # rank-local file-backed mmap
+    DISK = "disk"  # reserved: durable runtime-layout artifact (future #9536)
+
+
 @dataclass(frozen=True)
 class OffloadPlan:
-    """Optional declarative metadata for component layerwise offload.
+    """Optional declarative metadata for component offload.
 
     Models declare this as a class attribute ``_offload_plan`` on the
     pipeline class. When present, both layerwise backends use it instead of
@@ -48,6 +64,23 @@ class OffloadPlan:
             block tensors are identical across the DiT DLO group. Only these
             encoders may use multi-rank AllGather transfer; this must not be
             declared for encoder-TP shards.
+        independently_managed_submodules: Pipeline-relative CPU module roots
+            whose model-owned staging must remain outside rank-local DLO.
+        retain_resident_storage: Explicit local policy to retain resident-core
+            device backing between denoise scopes. Defaults to stage-local.
+        pack_rank_local_bf16: Use lossless packing for eligible pinned DiT BF16
+            weight shards in the rank-local distributed transport.
+        immutable_component_paths: Whole modules whose parameters and buffers
+            stay constant across forwards. Model-level offload may restore
+            their CPU storage without copying device changes back.
+        one_shot_component_paths: Component paths that run a single forward per
+            prompt, so their weights only need to be read sequentially once.
+            One-shot components qualify for sequential-read streaming; a
+            ``DISK`` backing declaration additionally requires a backend that
+            can serve it, and remains reserved in this release.
+        component_backing: Maps component paths to the requested
+            :class:`BackingKind`. Missing entries resolve to the backend
+            default (DiT→``CHECKPOINT_MMAP``, everything else→``PINNED``).
     """
 
     on_demand_component_paths: frozenset[str] = field(default_factory=frozenset)
@@ -58,6 +91,13 @@ class OffloadPlan:
     encoder_component_types: dict[str, str] = field(default_factory=dict)
     encoder_block_attrs: dict[str, tuple[str, ...]] = field(default_factory=dict)
     encoder_dlo_weight_replication: frozenset[str] = field(default_factory=frozenset)
+    independently_managed_submodules: frozenset[str] = field(default_factory=frozenset)
+    retain_resident_storage: bool = False
+    pack_rank_local_bf16: bool = False
+
+    one_shot_component_paths: frozenset[str] = field(default_factory=frozenset)
+    component_backing: dict[str, BackingKind] = field(default_factory=dict)
+    immutable_component_paths: frozenset[str] = field(default_factory=frozenset)
 
 
 def get_offload_plan(pipeline: nn.Module) -> OffloadPlan | None:

@@ -3,7 +3,6 @@
 # reset_prefix_cache(reset_running_requests=True) returns False while requests
 # are running; wait for completion or abort them before resetting the cache.
 pipeline: qwen3_tts_fused
-model_runner: v2
 async_chunk: true
 
 stages:
@@ -13,6 +12,8 @@ stages:
     # Exact conditioned Talker inputs for preemption replay are allocated
     # after KV profiling: 16 MiB per active request at 1.7B/max_model_len=4096
     # (~2 GiB at 128 requests), in addition to codec state and output buffers.
+    # Fused CUDA decoding also builds a ~0.6 GB projected text table before KV
+    # profiling. Two-stage deployments do not allocate that table.
     # Keep headroom when increasing gpu_memory_utilization or capacity.
     gpu_memory_utilization: 0.5
     trust_remote_code: true
@@ -37,8 +38,6 @@ stages:
       # disables the ceiling. Defaults:
       # codec_budget_frames_per_text_token: {Base: 12, CustomVoice: 40, VoiceDesign: 40}
       # codec_budget_min_frames: {Base: 192, CustomVoice: 400, VoiceDesign: 400}
-    # Talker decode contexts are short (~100-700 tokens): FA3 split-KV plus
-    # its combine kernel costs more than one pass per head.
     attention_config:
       flash_attn_max_num_splits_for_cuda_graph: 1
     async_scheduling: true

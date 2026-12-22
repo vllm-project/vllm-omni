@@ -19,7 +19,7 @@ For each stage, vLLM-Omni calculates the requested memory as:
 requested_memory = total_gpu_memory × gpu_memory_utilization
 ```
 
-When other stages already occupy the same GPU, Omni caps this requested budget:
+On discrete GPUs, when other stages already occupy the same GPU, Omni caps this requested budget:
 
 ```text
 requested_memory = min(requested_memory, free_memory)
@@ -29,6 +29,13 @@ The worker logs a warning when it caps the budget. Model and runtime allocations
 are subtracted from that budget when sizing the KV cache. Initialization can
 still fail if the remaining budget cannot hold the required cache. Raising
 `gpu_memory_utilization` does not increase a budget already capped to free memory.
+
+On integrated GPUs, GPU allocations share memory with the host OS and other
+processes. Omni preserves upstream startup validation: if the requested budget
+exceeds free memory, initialization raises `ValueError` instead of capping the
+budget. Reduce `gpu_memory_utilization` for each stage and leave headroom for the
+host, other stages, and runtime allocations. A budget equal to free memory passes
+this check, but the check itself does not reserve any headroom.
 
 ### Memory Components
 
@@ -48,11 +55,14 @@ before this reserve existed keeps its previous KV cache size by raising
 `gpu_memory_utilization` by the graph pool's share of the device. The startup log
 prints the value to use when the raised budget still fits in the memory free at
 startup, and otherwise says that no value restores the previous size, for example
-when co-located stages already hold part of the device. Graphs a model captures for
-itself after startup profiling — the talker MTP graphs in
-`GPUARModelRunner.capture_model` and model `capture_auxiliary_graphs` hooks — are
-not part of that estimate. Stages using these graphs need those pools free on top
-of their utilization.
+when co-located stages already hold part of the device. On CUDA and ROCm, the reserve also covers the
+talker MTP graphs, which are profiled with the rest, and, on stages that size a KV
+cache, the graphs of models that implement both `capture_auxiliary_graphs` and
+`release_auxiliary_graphs`, which are captured once while profiling, released, and
+captured again at warmup.
+Graphs a model captures on its own outside these paths, or on a stage without a KV
+cache, are not part of it, and stages using them need those pools free on top of
+their utilization.
 
 ### Example Calculation
 
@@ -112,10 +122,54 @@ stages:
   - stage_id: 1
     devices: "0"
     gpu_memory_utilization: 0.3  # Uses 30% of GPU 0
-    # Total: 90% of GPU 0 (safe, leaves 10% buffer)
+    # Total: 90% of GPU 0; check whether the remaining 10% is enough headroom
 ```
 
-**Important:** If stages run on different GPUs, each can use up to 1.0 independently.
+**Important:** Stages on discrete GPUs with separate memory pools can budget
+independently, while leaving headroom on each GPU. Devices that share a host memory
+pool must also account for their combined allocations and host memory use; separate
+device IDs do not make those budgets independent.
+
+#### Initializing stages that share a GPU in parallel
+
+Stages on the same GPU initialize one after another by default. On a GPU dedicated
+to the deployment, `vllm serve --omni --parallel-stage-init` (or
+`parallel_stage_init=True` in the Python API) overlaps them:
+
+- Before any stage starts, each GPU must fit the sum of `gpu_memory_utilization`
+  times its capacity, plus 2 GiB per stage that captures CUDA graphs, plus 1 GiB
+  external reserve and 1 GiB safety margin. Otherwise startup fails with
+  `StageAdmissionError`. The reserve and margin are per GPU, but each stage
+  process also holds memory outside its share (about 0.75 GiB for Qwen3-Omni:
+  CUDA context, kernel modules, stream pool), so leave more headroom as more
+  stages share a GPU.
+- Each stage measures its KV cache budget under an exclusive device lock, over
+  that profiling window only, so memory its peers allocate before or after the
+  window is not charged to it. If a peer's concurrent warmup temporarily capped
+  this stage's `requested_memory` at `init_device`, the exclusive window
+  restores it up to the stage's admitted share (bounded by quiescent free
+  memory). Non-torch memory the stage itself allocated before the window, such
+  as kernel modules loaded by its first kernel launches (about 0.2 GiB per
+  stage for Qwen3-Omni), is not charged either; like the CUDA context, it sits
+  outside the stage's `gpu_memory_utilization` share, so a stage gets slightly
+  more KV cache than when stages start one after another.
+- LLM stages that share a GPU with other LLM stages do not use vLLM's extensible
+  KV cache, which is sized after warmup from the device's free memory and would
+  count the peers' memory. Their KV cache is sized from the profiling above.
+  Diffusion stages finish initializing first and don't count. A stage that requests
+  `enable_extensible_kv_cache`, or whose KV connector needs it, fails at startup.
+- Startup log lines that read the device's free memory can include the peers'
+  memory: "Free memory on device ... on startup", the CUDA graph capture size
+  and the `--kv-cache-memory` suggestion. Start the stages one after another to
+  read them.
+- A process started with `--stage-id` (including `--headless` or standalone
+  `--stage-id <N>`) launches one stage, so `vllm serve` accepts
+  `--parallel-stage-init`, logs a warning, and degrades to serial init;
+  overlapping initialization across separate `vllm serve` processes on the same
+  GPU is not supported, so those stages still initialize one after another.
+- It is not supported with Ray executors or across nodes, and it disables
+  NVIDIA MPS. Platforms whose workers size the KV cache their own way log a
+  warning; put their stages on separate GPUs.
 
 ### Step 4: Account for Tensor Parallelism
 
@@ -163,6 +217,8 @@ each device.
 ### Error: "Free memory is less than desired GPU memory utilization"
 
 This means the GPU doesn't have enough free memory when the stage starts.
+Integrated GPUs raise this error when the requested budget exceeds free memory;
+discrete GPUs use the capped budget described above.
 
 **Solutions:**
 
