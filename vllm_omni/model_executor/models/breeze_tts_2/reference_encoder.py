@@ -34,6 +34,9 @@ def _cudnn_disabled() -> Iterator[None]:
     ``torch.backends.cudnn.flags()`` also reads the legacy ``allow_tf32`` value,
     which raises once vLLM's batch-invariant mode has set convolution and RNN
     precisions that disagree with it.
+
+    The switch is process-wide and not thread-safe. Warmup and encoding both run
+    inside the stage worker's batch preprocessing, one call at a time.
     """
     enabled = torch.backends.cudnn.enabled
     torch.backends.cudnn.enabled = False
