@@ -25,6 +25,12 @@ the product's own phase 4, head or gather. Both stages keep all four cards
 visible: only the deploy profile narrows the engine to one rank, so the hardware
 contract, the allocation and the cleanup gate are unchanged.
 
+Temporary #12358 exception: the SP1 copy alone also gets `op_probe.install_ops`,
+whose `fp32_residual` mode changes that copy's numerics -- the block residual
+stays FP32 instead of being rounded to BF16 -- so the `sp1/` video and
+`trace_sp1/` are an isolation experiment, not the product's SP1 output. The SP4
+stage remains the fetched source unchanged.
+
 Captures one video of the selected case per stage plus both traces: no score
 gate is applied here. The run fails unless every generation is complete and
 clean, the expected trace file sets are exact, every rank wrote one head record
@@ -569,9 +575,15 @@ def run_stage(plan: dict, checkout: Path, args: argparse.Namespace) -> dict:
 
         install_head(source)
         if stage == "sp1":
+            # NOT read-only: besides its block-0 taps, op_probe's `fp32_residual`
+            # mode keeps the running residual FP32 through all 40 blocks and the
+            # head norm on the eager Ascend path of this SP1 copy (see op_probe).
+            # The SP4 copy is untouched; no check or threshold here changes.
+            from .op_probe import MODE as OP_PROBE_MODE
             from .op_probe import install_ops
 
             install_ops(source)
+            record["op_probe_mode"] = OP_PROBE_MODE
         trace = plan["trace"]
         record["trace"] = trace.as_posix()
         profile_path = source / PROFILE

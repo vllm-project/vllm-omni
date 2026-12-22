@@ -7,21 +7,45 @@ checkout only* and copies this file to the checkout root. Call it after
 ``install_trace.install`` and ``head_probe.install_head``, with or without
 ``sp1_stage.install_staging``: no anchor touches the block loop those rewrite.
 
-Every edit is an exactly-once replacement that assigns ``x = op_probe.boundary(tag, x)``.
-``boundary`` returns its argument untouched and saves it only inside the window
-``begin()`` opens at ``_forward`` entry -- the first forward with
-``lingbot_trace._TRACE.active`` at chunk 0 / step 0 on the writer rank -- and
-``end()`` closes when the first block returns. Later sessions capture nothing.
+Every edit is an exactly-once replacement. The taps assign
+``x = op_probe.boundary(tag, x)``: ``boundary`` returns its argument untouched and
+saves it only inside the window ``begin()`` opens at ``_forward`` entry -- the first
+forward with ``lingbot_trace._TRACE.active`` at chunk 0 / step 0 on the writer rank --
+and ``end()`` closes when the first block returns. Later sessions capture nothing.
+
+THIS COPY ALSO CHANGES NUMERICS (mode ``fp32_residual``, the only mode). The five
+``isolation`` edits make the eager Ascend path (``device.type == "npu"``, no leased
+post-attention) of *every* block, in *every* forward, carry its running residual in
+FP32 instead of rounding it to BF16 after each of the four branch additions:
+
+* after self-attention: the BF16/FP32 residual plus the FP32 gated branch is kept FP32;
+* camera: ``(1 + scale)`` is still formed (rounded) in BF16, then promoted; the
+  product and the shift addition are FP32;
+* ``norm3`` (affine, BF16 weights) receives a BF16 *copy* of the residual and its
+  output, the whole cross-attention branch, stays BF16; the branch is added in FP32;
+* FFN internals are unchanged; ``ffn * gate`` and the addition were already FP32, and
+  the result is no longer rounded.
+
+So block 0 receives the BF16 patch embedding, blocks 1..39 and the affine-free head
+norm receive FP32. ``norm1``/``norm2`` already ran on an FP32 copy
+(``preserve_residual_dtype`` stays true on Ascend) and now read the FP32 residual
+itself. The leased path and every non-Ascend device execute their original statements.
+``isolate``/``fp32``/``bf16`` fail the run if a residual is not FP32 or the ``norm3``
+input is not a BF16 cast of an FP32 residual; ``end()`` additionally requires the
+block-0 residual tags to be FP32 and ``norm3`` BF16 on Ascend. An SP1 capture made
+with this copy is therefore *not* the product's SP1 numerics.
 
 Output: ``<LB_TRACE>/ops/<tag>.<dtype>.npy`` (BF16 as raw ``uint16`` bits, every
-other dtype as-is, no pickle) plus ``manifest.json`` in capture order. A repeated
-tag, a stale ``ops`` directory, or a missing required tag fails the run.
+other dtype as-is, no pickle) plus ``manifest.json`` (``mode`` and the tensors in
+capture order). A repeated tag, a stale ``ops`` directory, or a missing required tag
+fails the run.
 
 Notes for a local playback that monkeypatches ``boundary``: ``rope_cos``/``rope_sin``
 are backend-specific tables (BF16 on Ascend, FP64 on CUDA) and belong to the
 RoPE operator, so compare but do not force them; the residual tags
-(``attn_res``, ``cam_res``, ``cross_res``, ``block0``) are BF16 on Ascend and FP32 on
-CUDA; ``norm1``/``norm2`` are FP32 ``[B, frames, tokens, D]``; ``text_proj`` and the
+(``attn_res``, ``cam_res``, ``cross_res``, ``block0``) are FP32 on Ascend in this mode
+(they were BF16 there before it) and FP32 on CUDA; ``norm3`` is BF16 on Ascend;
+``norm1``/``norm2`` are FP32 ``[B, frames, tokens, D]``; ``text_proj`` and the
 cross K/V come from the cache when the text was projected outside this forward.
 """
 
@@ -40,6 +64,20 @@ MARKER = "# --- temporary #12358 operator probe (op_probe), do not commit ---"
 TRACE_MARKER = "# --- temporary #12225 diagnostic (lingbot_trace), do not commit ---"
 TRANSFORMER = ("vllm_omni", "diffusion", "models", "lingbot_world", "transformer.py")
 OPTIONAL = frozenset({"text_proj"})  # absent when the request's text K/V is already cached
+MODE = "fp32_residual"  # the only mode: FP32 running residual on the eager Ascend path
+# Block-0 dtypes this mode must produce on Ascend; checked by end().
+ISOLATED = {**dict.fromkeys(("attn_res", "cam_res", "cross_res", "block0"), "float32"), "norm3": "bfloat16"}
+
+
+def _keep(anchor: str) -> tuple[str, str]:
+    """After ``anchor``, keep the residual FP32 in isolation instead of rounding it to ``residual_dtype``."""
+    indent = anchor[: len(anchor) - len(anchor.lstrip())]
+    return (
+        f"{anchor}{indent}if preserve_residual_dtype:\n",
+        f"{anchor}{indent}if op_fp32:\n"
+        f"{indent}    hidden_states = op_probe.fp32(hidden_states)\n"
+        f"{indent}elif preserve_residual_dtype:\n",
+    )
 
 
 def _tap(anchor: str, *taps: str, before: bool = False) -> tuple[str, str]:
@@ -62,9 +100,37 @@ _CROSS_O = "        return self.o(output.flatten(2, 3)), cache"
 _CAM = "        return self.cam_scale_layer(camera_features), self.cam_shift_layer(camera_features)"
 _NORM3 = "                cross_normalized = self.norm3(hidden_states)"
 _RETURN = "        return hidden_states, cast(LingBotAttentionCache, cross_cache)"
+_RESIDUAL = "        residual_dtype = hidden_states.dtype"
+_ATTN_SUM = "                hidden_states = hidden_grid.flatten(1, 2)\n"
+_FFN_SUM = "        hidden_states = (hidden_grid + ffn_output * gate_ffn).flatten(1, 2)\n"
+_CAM_SUM = (
+    "                hidden_states = (1 + camera_scale) * hidden_states + camera_shift\n"
+    "                if preserve_residual_dtype:\n"
+    "                    hidden_states = hidden_states.to(residual_dtype)\n"
+)
 
 # (old, new) replacements for transformer.py; each ``old`` must occur exactly once when applied.
 EDITS: tuple[tuple[str, str], ...] = (
+    # --- isolation (changes numerics): FP32 running residual on the eager Ascend path, see the module docstring.
+    # op_fp32 is false on the leased path and off Ascend, where every branch below runs the original statements.
+    (_RESIDUAL, f"{_RESIDUAL}\n        op_fp32 = op_probe.isolate(hidden_states, leased=use_leased_attention)"),
+    # Self-attention sum: residual + FP32 gated branch is already FP32; do not round it.
+    _keep(_ATTN_SUM),
+    # Camera: (1 + scale) rounded in BF16 as before, then promoted; product and shift addition in FP32.
+    (
+        _CAM_SUM,
+        "                if op_fp32:\n"
+        "                    hidden_states = (1 + camera_scale).float() * hidden_states + camera_shift.float()\n"
+        "                    hidden_states = op_probe.fp32(hidden_states)\n"
+        "                else:\n"
+        "                    hidden_states = (1 + camera_scale) * hidden_states + camera_shift\n"
+        "                    if preserve_residual_dtype:\n"
+        "                        hidden_states = hidden_states.to(residual_dtype)\n",
+    ),
+    # FFN sum: internals untouched, ffn * gate and the addition are FP32; do not round the block output.
+    _keep(_FFN_SUM),
+    # (The norm3 input cast is the last _NORM3 edit below; the BF16 cross branch then adds into FP32 by promotion.)
+    # --- taps (read-only).
     # _forward: open the window, then the raw inputs a playback injects.
     (_ENTRY, f"        op_probe.begin()\n{_ENTRY}"),
     _tap(
@@ -126,6 +192,12 @@ EDITS: tuple[tuple[str, str], ...] = (
     _tap("                if camera_scale is None:", "attn_res=hidden_states", before=True),
     _tap(_NORM3, "cam_res=hidden_states", before=True),
     _tap(_NORM3, "norm3=cross_normalized"),
+    # Isolation: affine norm3 gets a BF16 copy matching its weights; its output and the cross branch stay BF16.
+    (
+        _NORM3,
+        "                norm3_input = op_probe.bf16(hidden_states, self.norm3.weight) if op_fp32 else hidden_states\n"
+        "                cross_normalized = self.norm3(norm3_input)",
+    ),
     _tap("            hidden_states = hidden_states + attention_output", "cross_res=hidden_states"),
     _tap(_NORM.format(2), "norm2=normalized"),
     _tap(_MOD.format("ffn"), "mod2=normalized"),
@@ -176,7 +248,11 @@ def install_ops(source: Path) -> None:
         text = text.replace(old, new)
     shutil.copyfile(Path(__file__).resolve(), source / MODULE)
     path.write_text(text + _alias(len(path.parent.relative_to(source).parts)))
-    print(f"operator probe installed in {path} ({len(TAGS)} boundaries) and copied {MODULE} to {source}", flush=True)
+    print(
+        f"operator probe installed in {path} ({len(TAGS)} boundaries, {len(REQUIRED)} required; residual mode "
+        f"{MODE}: NUMERICS CHANGED on the eager npu path) and copied {MODULE} to {source}",
+        flush=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -189,10 +265,40 @@ class _State:
     done = False  # the window has closed once in this process
     out: Path | None = None
     seen: ClassVar[dict[str, dict[str, Any]]] = {}
+    blocks = 0  # isolated blocks entered since the current forward began
+
+
+def isolate(x: torch.Tensor, *, leased: bool) -> bool:
+    """Whether this block keeps its residual FP32: the eager Ascend path only.
+
+    Only the first block of a forward may receive a non-FP32 residual (the patch
+    embedding); anything else means the residual was rounded between blocks.
+    """
+    if leased or x.device.type != "npu":
+        return False
+    if _State.blocks and str(x.dtype) != "torch.float32":
+        raise RuntimeError(f"op_probe: block {_State.blocks} of this forward received a {x.dtype} residual")
+    _State.blocks += 1
+    return True
+
+
+def fp32(x: torch.Tensor) -> torch.Tensor:
+    """Return the isolated residual itself; fail unless it is FP32."""
+    if str(x.dtype) != "torch.float32":
+        raise RuntimeError(f"op_probe: isolated residual is {x.dtype}, not FP32")
+    return x
+
+
+def bf16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """BF16 copy of the FP32 residual for affine ``norm3``; the residual itself stays FP32."""
+    if str(x.dtype) != "torch.float32" or str(weight.dtype) != "torch.bfloat16":
+        raise RuntimeError(f"op_probe: norm3 needs an FP32 residual and BF16 weights, got {x.dtype}/{weight.dtype}")
+    return x.to(weight.dtype)
 
 
 def begin() -> None:
     """Open the window on the first traced chunk-0 / step-0 forward of this process."""
+    _State.blocks = 0  # every forward: the next isolated block is this forward's first
     import lingbot_trace
 
     trace = lingbot_trace._TRACE
@@ -229,7 +335,14 @@ def end() -> None:
     _State.on, _State.done = False, True
     missing = sorted(REQUIRED.difference(_State.seen))
     assert _State.out is not None
-    manifest = {"missing": missing, "tensors": _State.seen}
+    wrong = sorted(
+        tag
+        for tag, dtype in ISOLATED.items()
+        if tag in _State.seen and _State.seen[tag]["device"] == "npu" and _State.seen[tag]["dtype"] != dtype
+    )
+    manifest = {"mode": MODE, "missing": missing, "wrong_dtype": wrong, "tensors": _State.seen}
     (_State.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if missing:
         raise RuntimeError(f"op_probe: block 0 finished without boundaries {missing}")
+    if wrong:
+        raise RuntimeError(f"op_probe: {MODE} did not take effect in block 0; wrong dtypes for {wrong}")
