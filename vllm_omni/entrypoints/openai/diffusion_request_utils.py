@@ -24,7 +24,7 @@ class _DiffusionRequestBounds(BaseModel):
     height: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     width: int | None = Field(default=None, ge=1, le=_INT64_MAX)
     num_frames: int | None = Field(default=None, ge=1, le=_INT64_MAX)
-    num_outputs_per_prompt: int | None = Field(default=None, ge=1, le=10)
+    num_outputs_per_prompt: int = Field(default=1, ge=1, le=10)
     num_inference_steps: int | None = Field(default=None, ge=1, le=200)
     guidance_scale: float | None = Field(default=None, ge=0.0, le=20.0)
     guidance_scale_2: float | None = Field(default=None, ge=0.0, le=20.0)

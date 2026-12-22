@@ -152,7 +152,9 @@ COMMON_FIELDS = {name for name, _, _ in COMMON_FIELD_BOUNDS}
 
 def test_common_field_bounds_match_video_generation_request() -> None:
     for name, field in _DiffusionRequestBounds.model_fields.items():
-        assert field.metadata == VideoGenerationRequest.model_fields[name].metadata, name
+        video_field = VideoGenerationRequest.model_fields[name]
+        for attr in ("annotation", "default", "metadata"):
+            assert getattr(field, attr) == getattr(video_field, attr), (name, attr)
 
 
 @pytest.mark.parametrize(("name", "low", "high"), COMMON_FIELD_BOUNDS)
@@ -174,6 +176,7 @@ def test_common_fields_are_bounded(scope: str, name: str, low: int | float, high
         ({"guidance_scale": float("nan")}, "guidance_scale"),
         ({"guidance_scale": float("inf")}, "guidance_scale"),
         ({"cfg_scale": 21.0}, "true_cfg_scale"),
+        ({"num_outputs_per_prompt": None}, "num_outputs_per_prompt"),
         ({"extra_args": {"seed": 2**63}}, "seed"),
     ],
 )
@@ -216,8 +219,12 @@ def test_non_list_diffusion_stage_args_are_ignored(stage_args_list: object) -> N
 
 @pytest.mark.parametrize(
     ("stage_args", "name"),
-    [({"num_inference_steps": 201}, "num_inference_steps"), ({"extra_args": {"seed": 2**63}}, "seed")],
+    [
+        ({"num_inference_steps": 201}, "num_inference_steps"),
+        ({"num_outputs_per_prompt": None}, "num_outputs_per_prompt"),
+        ({"extra_args": {"seed": 2**63}}, "seed"),
+    ],
 )
-def test_diffusion_stage_args_reject_out_of_range_values(stage_args: dict[str, object], name: str) -> None:
+def test_diffusion_stage_args_reject_invalid_values(stage_args: dict[str, object], name: str) -> None:
     with pytest.raises(ValueError, match=name):
         bound_diffusion_stage_args([SimpleNamespace(stage_type="diffusion")], [stage_args])

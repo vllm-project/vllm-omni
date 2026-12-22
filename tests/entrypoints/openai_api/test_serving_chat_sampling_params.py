@@ -214,19 +214,25 @@ def test_duplicate_extras_return_the_same_bad_request_before_dispatch(
 
 
 @pytest.mark.parametrize(
-    ("diffusion_mode", "request_kwargs"),
+    ("diffusion_mode", "request_kwargs", "fields"),
     [
-        (True, {"num_inference_steps": 100000, "extra_body": {"seed": 2**70}}),
-        (False, {"num_inference_steps": 100000, "extra_body": {"seed": 2**70}}),
-        (False, {"sampling_params_list": [{}, {"num_inference_steps": 100000, "seed": 2**70}]}),
+        (True, {"num_inference_steps": 100000, "extra_body": {"seed": 2**70}}, ("num_inference_steps", "seed")),
+        (False, {"num_inference_steps": 100000, "extra_body": {"seed": 2**70}}, ("num_inference_steps", "seed")),
+        (
+            False,
+            {"sampling_params_list": [{}, {"num_inference_steps": 100000, "seed": 2**70}]},
+            ("num_inference_steps", "seed"),
+        ),
+        (False, {"sampling_params_list": [{}, {"num_outputs_per_prompt": None}]}, ("num_outputs_per_prompt",)),
     ],
-    ids=["pure", "mixed", "mixed-stage-params"],
+    ids=["pure", "mixed", "mixed-stage-params", "mixed-stage-null"],
 )
 def test_out_of_range_common_args_return_bad_request_before_dispatch(
     mock_engine_client,
     mocker: MockerFixture,
     diffusion_mode: bool,
     request_kwargs: dict[str, Any],
+    fields: tuple[str, ...],
 ):
     serving_chat = build_serving_chat(engine_client=mock_engine_client)
     serving_chat._diffusion_mode = diffusion_mode
@@ -250,10 +256,49 @@ def test_out_of_range_common_args_return_bad_request_before_dispatch(
     response = asyncio.run(serving_chat._create_chat_completion(request))
 
     assert response.error.code == 400
-    assert "num_inference_steps" in response.error.message
-    assert "seed" in response.error.message
+    for name in fields:
+        assert name in response.error.message
     check_model.assert_not_awaited()
     pure_dispatch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("sampling_params_list", [1, True, None])
+def test_mixed_chat_rejects_non_list_sampling_params_list(
+    mock_engine_client, mocker: MockerFixture, sampling_params_list: object
+):
+    mock_engine_client.stage_configs = [
+        SimpleNamespace(stage_type="llm", is_comprehension=True),
+        SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+    ]
+    mock_engine_client.errored = False
+    mock_engine_client.renderer = SimpleNamespace(get_tokenizer=lambda: object(), tokenizer=None)
+    serving_chat = build_serving_chat(
+        engine_client=mock_engine_client,
+        models=SimpleNamespace(model_name=lambda _: "test"),
+        online_renderer=SimpleNamespace(validate_chat_template=lambda **_: None),
+        trust_request_chat_template=True,
+    )
+    serving_chat._diffusion_extra_body_params = frozenset()
+    mocker.patch.multiple(
+        serving_chat,
+        _check_model=mocker.AsyncMock(return_value=None),
+        _maybe_get_adapters=mocker.Mock(return_value=None),
+        _effective_chat_template_kwargs=mocker.Mock(return_value={}),
+        _preprocess_chat=mocker.AsyncMock(return_value=([], [{"prompt": "raw"}])),
+        _base_request_id=mocker.Mock(return_value="test"),
+        _log_inputs=mocker.Mock(),
+    )
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "prompt"}],
+        sampling_params_list=sampling_params_list,
+    )
+
+    response = asyncio.run(serving_chat._create_chat_completion(request))
+
+    assert response.error.code == 400
+    assert response.error.message == "sampling_params_list must be a list."
+    mock_engine_client.generate.assert_not_called()
 
 
 def test_pure_consumer_preserves_defaults_and_separate_cfg_owners(mock_engine_client, mocker: MockerFixture):
