@@ -866,7 +866,9 @@ class DuplexSessionConfig:
             input_audio_transcription_config,
             json_safe_realtime_payload,
             parse_realtime_audio_format,
+            realtime_audio_format_object,
             realtime_max_output_tokens,
+            resolve_g711_switch,
         )
 
         # Any: the patch is read with ``isinstance(payload.get(...))`` guards and consumed
@@ -938,8 +940,20 @@ class DuplexSessionConfig:
         response_format = payload.get("output_audio_format") or payload.get("response_format")
         if response_format is None and isinstance(audio_output, dict):
             response_format = audio_output.get("format")
-        response_format, _ = parse_realtime_audio_format(response_format)
+        response_format, rate = parse_realtime_audio_format(response_format)
         if isinstance(response_format, str) and response_format.lower() in REALTIME_OUTPUT_AUDIO_FORMATS:
+            previous = self.extra_body.get("realtime_output_audio_format")
+            switched, rate = resolve_g711_switch(previous, response_format, rate)
+            audio = self.extra_body.get("realtime_audio") if "audio" not in payload else None
+            if switched and isinstance(audio, dict) and isinstance(audio.get("output"), dict):
+                output = dict(audio["output"])
+                output.pop("sample_rate_hz", None)
+                output.pop("sample_rate", None)
+                if "format" in output:
+                    output["format"] = realtime_audio_format_object(response_format, sample_rate_hz=rate)
+                elif rate is not None:
+                    output["sample_rate_hz"] = rate
+                self.extra_body["realtime_audio"] = {**audio, "output": output}
             self.response_format = duplex_response_format(response_format)
             self.extra_body["realtime_output_audio_format"] = response_format.lower()
         if isinstance(payload.get("temperature"), int | float):
