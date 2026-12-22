@@ -24,6 +24,7 @@ from vllm_omni.diffusion.attention.backends.utils.piecewise_attn import (
     piecewise_attn,
     run_paged_piecewise_plan,
 )
+from vllm_omni.diffusion.attention.backends.utils.rocm_fp8 import dense_fp8_attention
 from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
 from vllm_omni.diffusion.attention.capabilities import (
     AttentionComputation,
@@ -53,6 +54,21 @@ def _packed_query_ranges(attn_metadata: AttentionMetadata | None) -> tuple[Query
     if attn_metadata is None or attn_metadata.query_ranges is None:
         return None
     return tuple(attn_metadata.query_ranges)
+
+
+def _use_npu_prefix_kv_slice(metadata: AttentionMetadata | None, key: torch.Tensor) -> bool:
+    op = os.environ.get("MINDIE_SD_FA_TYPE")
+    if op == "ascend_laser_attention":
+        return True
+    if op not in (None, "fused_attn_score") or metadata is None or metadata.attn_mask is not None:
+        return False
+
+    padding = metadata.packed_padding
+    return (
+        padding is not None
+        and padding.kv_length == metadata.extra.get("max_seqlen_k")
+        and padding.kv_length < key.shape[1]
+    )
 
 
 @cache
@@ -562,6 +578,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
     # ``Attention(disable_kv_quant=True)``.
     _supported_kv_cache_dtypes = {
         "cuda": {"fp8"},
+        "rocm": {"fp8"},
         "npu": {"fp8", "mxfp8", "mxfp4"},
     }
 
@@ -718,11 +735,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         path = "npu_masked" if attn_metadata is not None and attn_metadata.attn_mask is not None else "npu_dense"
         if extra.get("npu_attn_varlen", False):
             if self._resolve_packed_seq_npu(query, key, extra, _packed_query_ranges(attn_metadata)) is not None:
-                path = (
-                    "npu_prefix_kv_slice"
-                    if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
-                    else "npu_packed_varlen"
-                )
+                path = "npu_prefix_kv_slice" if _use_npu_prefix_kv_slice(attn_metadata, key) else "npu_packed_varlen"
             else:
                 # This route may reject the request if neither an explicit mask
                 # nor usable valid_kv_length is supplied; it is not support.
@@ -964,6 +977,40 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 None,
             )
         return paged_kv_context.restore_output(output)
+
+    def forward_hip(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        if attn_metadata is None or attn_metadata.extra.get("kv_cache_dtype") in (None, "float", "auto"):
+            return self.forward_cuda(query, key, value, attn_metadata)
+
+        method = attn_metadata.extra["kv_cache_dtype"]
+        if method != "fp8":
+            raise ValueError(f"ROCm FLASH_ATTN supports only 'fp8' attention precision, got {method!r}")
+        if self._kernel_variant != "aiter":
+            raise RuntimeError("ROCm FP8 attention requires AITER FlashAttention")
+        if self.causal and query.ndim == key.ndim == 4 and query.shape[1] > key.shape[1]:
+            raise NotImplementedError("ROCm causal FP8 attention requires query length <= key length")
+        if self.fa_deterministic:
+            raise NotImplementedError("ROCm FP8 attention does not support fa_deterministic")
+        if self.qkv_layout is not None and self.qkv_layout.upper() not in ("BSHD", "BSND"):
+            raise ValueError("ROCm FP8 attention requires BSHD inputs")
+        if (
+            attn_metadata.attn_mask is not None
+            or attn_metadata.joint_attn_mask is not None
+            or attn_metadata.cross_query_mask is not None
+            or attn_metadata.full_attn_spans is not None
+            or attn_metadata.packed_padding is not None
+            or attn_metadata.query_ranges is not None
+            or attn_metadata.extra.get("valid_kv_length") is not None
+            or any(name in attn_metadata.extra for name in _PACKED_KEYS)
+        ):
+            raise NotImplementedError("ROCm FP8 attention requires dense, unmasked Q/K/V")
+        return dense_fp8_attention(query, key, value, self.softmax_scale, self.causal)
 
     def forward_cuda(
         self,
@@ -1543,18 +1590,10 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         from mindiesd import attention_forward
 
-        # Opt-in mask-free paths (mirror the CUDA cu_seqlens behavior): the
-        # model marks extra["npu_attn_varlen"] and carries packed metadata, so
-        # the padding document is excluded without reading or materializing
-        # the quadratic full_qk mask.
-        #   - default: packed varlen via mindiesd attention_forward_varlen;
-        #   - when MINDIE_SD_FA_TYPE=ascend_laser_attention: prefix K/V
-        #     slicing via mindiesd attention_forward (so the env-selected op
-        #     type is honored; the TND varlen op cannot be).
         extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
             query_ranges = _packed_query_ranges(attn_metadata)
-            if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
+            if _use_npu_prefix_kv_slice(attn_metadata, key):
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra, query_ranges=query_ranges)
             else:
                 out = self._forward_varlen_packed_npu(query, key, value, extra, query_ranges=query_ranges)
@@ -1790,9 +1829,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         Query keeps full length; outputs on padding rows are never consumed
         downstream. Returns None when the packed contract does not hold.
 
-        Used when MINDIE_SD_FA_TYPE=ascend_laser_attention: the TND varlen op
-        cannot honor the env-selected op type, while attention_forward can.
-
         The laser kernel stores unscaled S=QK^T in an fp16 GM workspace, so
         bf16 activations with large outliers overflow 65504 into ±inf and the
         affected rows turn NaN. Models may opt into exact power-of-two input
@@ -1816,7 +1852,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         key = key[:, :used_k]
         value = value[:, :used_k]
 
-        input_scale_raw = extra.get("laser_input_scale")
+        use_laser = os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
+        input_scale_raw = extra.get("laser_input_scale") if use_laser else None
         if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
             input_scale = float(input_scale_raw)
         else:

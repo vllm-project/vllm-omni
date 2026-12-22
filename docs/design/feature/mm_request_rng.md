@@ -1,4 +1,4 @@
-# Hunyuan AR VAE request RNG
+# AR VAE request RNG (HunyuanImage3, BAGEL)
 
 [Issue #9362](https://github.com/vllm-project/vllm-omni/issues/9362) exposed that
 an encoder batch used its first request's VAE seed. This fix preserves
@@ -61,6 +61,40 @@ sampling and image-based cache reuse. Multiple requests may share the encoder
 output from one VAE posterior sample. Re-encoding after eviction may produce a
 new sample; it does not replace KV already materialized from an earlier sample.
 Seeded requests retain the sequential sampling and cache identity contract above.
+
+## BAGEL img2img
+
+[Issue #12068](https://github.com/vllm-project/vllm-omni/issues/12068): the BAGEL AR
+stage sampled the img2img source image's Flux VAE posterior from the worker's
+global RNG, so a fixed-seed request was not reproducible. BAGEL AR now declares
+`SupportsMMRequestRNG` with the same `vae_generator_seed` field. Its processor emits
+the seed and the VAE input `(height, width)` per `img2img` item as CPU int64
+`keep_on_cpu` fields, and strips the seed from HF processor calls and construction.
+The draw plan is `(1, z_channels, H / 8, W / 8)` in the VAE weight dtype; the encoder
+checks the actual posterior mean against it. BAGEL accepts one `img2img` image
+per request, so it needs no prefix chaining of image hashes.
+
+BAGEL is not an M-RoPE model, so `strip_covered_mm_data` drops the whole item,
+seed and size included, when a prefix-cache hit covers the image on admission or
+on resumption after preemption. No encoder run is then scheduled for that image.
+Admission therefore keeps the request's existing plan when the seed field was
+stripped with the inputs, and takes the seeded plan when a later admission
+carries the data again. In both cases the ordered image identifiers must match
+the original request. A different seed or plan with data present is still rejected.
+
+For repeatable edits, pass a request-level `seed` to `/v1/chat/completions` or
+`/v1/images/edits`. Both endpoints forward it as `vae_generator_seed` for img2img.
+In Chat, a seed set only on the diffusion stage controls DiT noise and leaves
+source-image sampling unseeded.
+Hunyuan's AR stage drops `img2img` items before they become runner features, so the
+chat seed is validated there but does not draw anything.
+The `__cfg_text` and think-mode `__cfg_img` companions that carry the source image
+inherit it. Each companion is a separate request whose stream starts at the
+same seed, so all CFG branches are built from the same latent.
+
+This covers the two-stage deployments (`bagel.yaml`, `bagel_think.yaml`). The single-stage pipeline
+(`bagel_single_stage.yaml`) encodes the source image in the DiT worker and does not
+use this runner path.
 
 ## Separate DiT questions
 
