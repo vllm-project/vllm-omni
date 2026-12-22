@@ -53,7 +53,7 @@ class MatrixStream:
         if max_latents < 1:
             raise ValueError("max_latents must be positive")
         self.transformer, self.vae, self.profile, self.vae_backend = transformer, vae, profile, vae_backend
-        self.device, self.dtype = torch.device("cuda"), torch.bfloat16
+        self.device, self.dtype = current_omni_platform.get_torch_device(), torch.bfloat16
         self.max_latents = max_latents
         self.height, self.width = frame_size
         if any(type(size) is not int or size <= 0 or size % 32 for size in frame_size):
@@ -111,7 +111,7 @@ class MatrixStream:
             y[:, :48] = control.permute(0, 2, 1, 3, 4)
         t = timestep.reshape(1, 1).to(self.device, torch.float32)
         fixed = self.sink_rope_mode == "fixed" and position > WINDOW
-        with torch.autocast("cuda", dtype=self.dtype):
+        with torch.autocast(x.device.type, dtype=self.dtype):
             flow = self.transformer(
                 x,
                 t,
