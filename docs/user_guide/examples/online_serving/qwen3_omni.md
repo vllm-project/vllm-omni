@@ -304,7 +304,7 @@ You can control output modalities to specify which types of output the model sho
 
 With `--no-async-chunk`, if a `stop` string ends the reply while the Thinker is still generating, the Talker has no input, so the request skips speech:
 
-- Non-streaming: the text up to the stop string and an audio file with zero frames (a WAV file is just its header). With `["audio"]`, only that file.
+- Non-streaming: the text up to the stop string and audio whose `audio_metadata.frame_count` is 0. With `["audio"]`, no text. The default WAV is a valid file with zero frames. Other formats depend on the encoder: the data can be zero bytes, or a file that decoders reject.
 - Streaming: the text up to the stop string, then an empty audio chunk and `[DONE]`. With `["audio"]`, no text.
 
 A `stop` string that completes on the last token allowed by `max_tokens` doesn't interrupt the Thinker, so the Talker gets its input as usual.

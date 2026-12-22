@@ -182,10 +182,19 @@ Thinker's hidden states. For a marked output, the orchestrator doesn't call
 such a function. It submits no next-stage request and ends the request with an
 empty output marked `speech_skipped`.
 
+The stop string completes the reply, as it does for a text-only request. If the
+source engine reports a normal finish or an error in a later batch, that output
+is ignored because the request has already ended. An error in the same batch
+still fails the request.
+
+Nothing reads the worker's terminal entry, or the full payload if the engine
+finished before the abort reached it. With `SharedMemoryConnector`, both are
+unlinked when the request is released. A connector that uses leases, such as
+NIXL, reclaims them when the lease expires.
+
 Functions without the declaration run as usual. For example, Covo-Audio
-rebuilds its speech codes from the token history. The
-[`test_aborted_qwen_thinker_skips_talker` and `test_source_with_a_payload_reaches_next_stage`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py)
-cases cover both.
+rebuilds its speech codes from the token history. See
+[`test_stop_string_skips_qwen_talker`, `test_text_reply_is_complete_at_the_stop_string` and `test_source_with_a_payload_reaches_next_stage`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py).
 
 ## Stage-0 multimodal preprocessing caches
 
