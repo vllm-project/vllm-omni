@@ -424,7 +424,7 @@ FLUX transformer, checks the actual linear callable and SDPA implementation,
 and executes a forward pass (no weights download or image-quality claim):
 
 ```bash
-pytest -s -v tests/diffusion/models/flux/test_backend_selection.py -m 'local_model and cuda'
+pytest -s -v tests/diffusion/models/flux/test_backend_selection.py -m 'core_model and cuda and L4' --run-level core_model
 ```
 
 The CPU config regression suite is collected by the existing L1 job:
@@ -433,8 +433,9 @@ The CPU config regression suite is collected by the existing L1 job:
 pytest -s -v tests/config/test_backend_selection.py -m 'core_model and cpu'
 ```
 
-Both commands require matching vLLM/vLLM-Omni dependencies. The component smoke
-test additionally needs one CUDA GPU; it is opt-in and not a performance claim.
+Both commands require matching vLLM/vLLM-Omni dependencies. The FLUX smoke
+test requires one CUDA GPU. The Ready pipeline selects it in the L4 diffusion
+model job.
 
 #### Field reference
 

@@ -31,7 +31,7 @@ from vllm_omni.diffusion.models.flux.flux_transformer import FluxTransformer2DMo
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config
 from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
 
-pytestmark = [pytest.mark.local_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
