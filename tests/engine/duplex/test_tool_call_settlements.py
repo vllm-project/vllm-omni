@@ -377,6 +377,72 @@ async def test_settlement_queued_before_cancel_cannot_reconfigure_the_new_epoch(
 
 
 @pytest.mark.asyncio
+async def test_keep_policy_removes_a_timed_out_call_and_keeps_a_pending_call(monkeypatch):
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_timed_harness(
+        monkeypatch,
+        extra_body={"function_call_interrupt_policy": "keep", "realtime_tools": tools},
+    ) as h:
+        call_a = await prepare(h)
+        h.clock.advance(TIMEOUT_S - 0.1)
+        decode_a_different_call(h)
+        call_b = await prepare(h)
+        h.clock.advance(0.1)
+        h.scheduler.fire_all()
+        h.submit(commands.CancelInput())
+        await h.settle()
+
+        assert h.runner.tool_calls.record(call_a).state is ToolCallState.TIMED_OUT
+        assert h.runner.tool_calls.record(call_b).state is ToolCallState.PENDING
+        runtime = h.session.runtime_config
+        outstanding = runtime["nvc_outstanding_tool_calls"]
+        assert call_a not in outstanding
+        assert call_b in outstanding
+        assert "nvc_tool_ack_batches" not in runtime
+        assert "nvc_tool_ack_batch" not in runtime
+
+        events = await answer(h, call_b)
+        assert error_codes(events) == []
+        assert h.runner.tool_calls.record(call_b).state is ToolCallState.ACCEPTED
+        assert h.session.runtime_config["nvc_outstanding_tool_calls"] == []
+        assert len(batches(h)) == 1
+
+
+@pytest.mark.asyncio
+async def test_keep_policy_removes_an_explicitly_cancelled_call_and_keeps_a_pending_call(monkeypatch):
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_timed_harness(
+        monkeypatch,
+        extra_body={"function_call_interrupt_policy": "keep", "realtime_tools": tools},
+    ) as h:
+        call_a = await prepare(h)
+        decode_a_different_call(h)
+        call_b = await prepare(h)
+        observed = install_recorder(monkeypatch, h)
+
+        h.submit(commands.CancelFunctionCall(call_id=call_a, reason="failed"))
+        h.submit(commands.CancelInput())
+        events = await h.settle()
+        assert error_codes(events) == []
+
+        assert h.runner.tool_calls.record(call_a).state is ToolCallState.CANCELLED
+        assert observed == []
+        assert h.runner.tool_calls.record(call_b).state is ToolCallState.PENDING
+        runtime = h.session.runtime_config
+        outstanding = runtime["nvc_outstanding_tool_calls"]
+        assert call_a not in outstanding
+        assert call_b in outstanding
+        assert "nvc_tool_ack_batches" not in runtime
+        assert "nvc_tool_ack_batch" not in runtime
+
+        events = await answer(h, call_b)
+        assert error_codes(events) == []
+        assert h.runner.tool_calls.record(call_b).state is ToolCallState.ACCEPTED
+        assert h.session.runtime_config["nvc_outstanding_tool_calls"] == []
+        assert len(batches(h)) == 1
+
+
+@pytest.mark.asyncio
 async def test_settlement_hook_failure_closes_without_leaking_candidate_mutation(monkeypatch):
     async with open_timed_harness(monkeypatch) as h:
         call_id = await prepare(h)

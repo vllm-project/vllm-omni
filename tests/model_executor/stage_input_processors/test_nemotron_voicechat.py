@@ -757,3 +757,16 @@ def test_talker_sync_mode_drains_whole_timeline_in_one_wake() -> None:
     assert session["step"] == 5  # t advanced 1 -> T in one wake
     assert update["codes"]["audio"].shape == (4, 31)
     assert float(embeds[0, 0]) == 1.0  # stop flag on the same wake
+
+
+def test_duplex_native_speaker_prefill_precedes_single_frame_updates() -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import thinker2talker_async_chunk
+
+    tm = _fake_transfer_manager()
+    tm.connector.config["extra"].update(native_talker=True, talker_init_len=37)
+    req = _streaming_request(3, [], {"duplex": {"data_plane": True}})
+    for token, positions in [(7, 37), (8, 1), (9, 1)]:
+        req.output_token_ids.append(token)
+        payload = thinker2talker_async_chunk(tm, {}, req, new_token_ids=[token])
+        assert payload.meta.next_stage_prompt_len == positions
+        assert payload.ids.all == [_PAD, *req.output_token_ids]

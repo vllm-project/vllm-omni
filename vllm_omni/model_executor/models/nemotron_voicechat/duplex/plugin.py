@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
+import random
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
@@ -27,13 +29,19 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import init_logger
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
-from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
+from vllm_omni.engine.duplex.config import (
+    FUNCTION_CALL_INTERRUPT_POLICY_KEY,
+    DuplexCapabilities,
+    DuplexSessionConfig,
+    resolve_function_call_policy,
+)
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
     DuplexFence,
     DuplexOutputAction,
     DuplexOutputDecision,
     ToolCallAbandonReason,
+    abandoned_tool_call_notice,
 )
 from vllm_omni.engine.duplex.intermediate import build_duplex_append_prompt
 from vllm_omni.engine.duplex.plugin import (
@@ -62,6 +70,8 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
     from vllm.config import ModelConfig
 
+    from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment
+
 
 _DEFAULT_SYSTEM_PROMPT = (
     "You are an AI voice assistant developed by NVIDIA. "
@@ -89,6 +99,12 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "nvc_function_response_token_count",
         "nvc_function_response_floor_generation",
         "nvc_tool_input_policy",
+        "nvc_tool_ack_tokens",
+        "nvc_tool_ack_generation",
+        "nvc_tool_ack_batch",
+        "nvc_tool_ack_batches",
+        "nvc_function_publication_generation",
+        "nvc_outstanding_tool_calls",
     }
 )
 
@@ -117,6 +133,8 @@ _MAX_PENDING_FUNCTION_RESPONSE_BATCHES = 8
 #: Back-to-back silence frames one tool call may decode, like NVIDIA's
 #: ``MAX_TOOL_TOKENS``. Past it the call finishes at the client frame rate again.
 _FAST_PATH_MAX_STEPS = 512
+
+_ACK_PATH_MAX_STEPS = 128
 
 
 def _stt_config(model_config: Any) -> dict[str, Any]:
@@ -173,6 +191,72 @@ def _render_tool_prompt(instructions: str, tools: list[dict[str, object]]) -> st
         "Based on the tool responses, you can call additional tools if needed, correct tool calls if any "
         "errors are found, or just respond to the user."
     )
+
+
+def _tool_on_hold_messages(definition: Mapping[str, object]) -> tuple[str, ...]:
+    """Read the on-hold phrases a client attached to one tool definition.
+
+    Clients attach ``ack_messages`` to a tool (the Realtime shape) to say what
+    the agent should say out loud while the call runs.
+    """
+    raw = definition.get("ack_messages")
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        text = raw.strip()
+        return (text,) if text else ()
+    if not isinstance(raw, list | tuple):
+        raise NemotronVoiceChatClientRuntimeConfigError(
+            "Nemotron VoiceChat ack_messages must be a string or a list of strings"
+        )
+    phrases: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise NemotronVoiceChatClientRuntimeConfigError("Nemotron VoiceChat ack_messages entries must be strings")
+        text = item.strip()
+        if text:
+            phrases.append(text)
+    return tuple(phrases)
+
+
+_MIN_ACK_PAD_TOKENS = 64
+_ACK_PAD_RATIO = 0.5
+
+
+def _model_visible_tools(tools: list[dict[str, object]]) -> list[dict[str, object]]:
+    """Return the tool schema rendered into Stage 0's prompt.
+
+    ``ack_messages`` is session-owned waiting speech, not model context. It is
+    retained in the normalized tools and session signature, but excluded from
+    the prompt copy exactly as NeMo's realtime server does.
+    """
+    return [{key: value for key, value in tool.items() if key != "ack_messages"} for tool in tools]
+
+
+def _tool_ack_phrases(tools: list[dict[str, object]]) -> dict[str, list[str]]:
+    """Map each tool to the on-hold phrases its client declared."""
+    phrases: dict[str, list[str]] = {}
+    for tool in tools:
+        name = tool.get("name")
+        messages = _tool_on_hold_messages(tool)
+        if isinstance(name, str) and name and messages:
+            phrases[name] = list(messages)
+    return phrases
+
+
+def _ack_token_sequence(
+    tokenizer: Any,
+    phrase: str,
+    *,
+    bos_id: int,
+    pad_id: int,
+) -> list[int]:
+    """Tokenise one on-hold phrase into the text timeline the talker speaks."""
+    ids = [int(token_id) for token_id in tokenizer.encode(phrase, add_special_tokens=False)]
+    if not ids:
+        return []
+    pads = max(_MIN_ACK_PAD_TOKENS, int(math.ceil(_ACK_PAD_RATIO * len(phrase))))
+    return [bos_id, *ids, *([pad_id] * pads)]
 
 
 def _render_tool_response(output: str) -> str:
@@ -426,6 +510,26 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         self._fast_path_steps[request_id] = steps + 1
         return True
 
+    def ack_path_active(self, request_id: str, output_metadata: Mapping[str, object]) -> bool:
+        """Whether the current ACK clip needs another paced model frame.
+
+        Unlike the tool-call fast path, this path is paced and yields to real
+        microphone input. The flag is separate from
+        ``nvc_function_fast_path`` so the data plane does not suppress the ACK
+        audio it is supposed to play.
+        """
+        flag = output_metadata.get("nvc_ack_continuation")
+        if isinstance(flag, list | tuple):
+            flag = flag[-1] if flag else 0
+        item = getattr(flag, "item", None)
+        if callable(item):
+            flag = item()
+        try:
+            active = int(flag) == 1
+        except (TypeError, ValueError):
+            active = False
+        return self.data_plane.advance_ack_path(request_id, active=active, max_steps=_ACK_PATH_MAX_STEPS)
+
     # ---- session policy ----
 
     def create_session_state(self) -> DefaultDuplexModelSessionState:
@@ -466,7 +570,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         _require_native_full_duplex(config)
         instructions = str(config.instructions or _DEFAULT_SYSTEM_PROMPT)
         tools, tools_signature = _normalized_tools(config)
-        rendered_prompt = _render_tool_prompt(instructions, tools)
+        rendered_prompt = _render_tool_prompt(instructions, _model_visible_tools(tools))
         special, tokenizer = await self._tokenizer_runtime(model_config)
         prompt_ids = await asyncio.to_thread(
             _render_prompt_ids,
@@ -488,6 +592,25 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         runtime["instructions"] = instructions
         runtime["nvc_tools_signature"] = tools_signature
         runtime["nvc_tool_input_policy"] = _tool_input_policy(config)
+        ack_phrases = _tool_ack_phrases(tools)
+        if ack_phrases:
+            bos_id = int(special["nvc_text_bos_id"])
+            pad_id = int(special["nvc_text_pad_id"])
+            tokenized = await asyncio.to_thread(
+                lambda: {
+                    name: [
+                        tokens
+                        for tokens in (
+                            _ack_token_sequence(tokenizer, phrase, bos_id=bos_id, pad_id=pad_id) for phrase in phrases
+                        )
+                        if tokens
+                    ]
+                    for name, phrases in ack_phrases.items()
+                }
+            )
+            tokenized = {name: sequences for name, sequences in tokenized.items() if sequences}
+            if tokenized:
+                runtime["nvc_tool_ack_tokens"] = tokenized
         self.data_plane.configure_runtime(runtime, tokenizer=tokenizer)
         return runtime
 
@@ -556,6 +679,85 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
         return {"call_id": call_id, "name": name, "arguments": arguments}
 
+    def has_pending_tool_ack(self, runtime_config: Mapping[str, object]) -> bool:
+        """Whether publication should bootstrap paced ACK playback."""
+        batches = runtime_config.get("nvc_tool_ack_batches")
+        batch = runtime_config.get("nvc_tool_ack_batch")
+        return (isinstance(batches, list) and any(isinstance(item, dict) for item in batches)) or isinstance(
+            batch, dict
+        )
+
+    def note_function_call_decision(self, runtime_config: Mapping[str, object]) -> dict[str, object]:
+        """Record that the session decided one projected function-call span.
+
+        The decision may accept, suppress, reject, or fail to register the
+        call. Every outcome advances the publication fence so a worker holding
+        a pre-EOTC runtime snapshot can stop waiting once a newer snapshot
+        reaches it; accepted-call bookkeeping is layered on top of this result.
+        """
+        updated = dict(runtime_config)
+        updated["nvc_function_publication_generation"] = int(updated.get("nvc_function_publication_generation", 0)) + 1
+        return updated
+
+    def note_published_function_call(
+        self,
+        runtime_config: Mapping[str, object],
+        *,
+        call_id: str,
+        history_len: int,
+        source_id: int | None = None,
+        name: str | None = None,
+    ) -> dict[str, object] | None:
+        """Queue the called tool's on-hold message and mark the call outstanding.
+
+        The checkpoint can emit a call and then keep talking; it cannot be
+        told (by prompt or by sampling) to stay quiet while the client runs
+        the tool -- the on-hold block NeMo-Speech.cpp writes into the prompt is
+        stripped before the model sees it. So the wait is filled here instead:
+        the phrase the client declared for this tool is tokenised at session
+        start and, from this frame on, replaces the model's own text token in
+        the talker timeline until it has been spoken.
+
+        The call is recorded as outstanding even when no ack phrase is
+        configured. Once an ack clip drains, the sampler must continue emitting
+        PAD until the result, cancellation, or timeout clears that call; without
+        this bookkeeping a slow tool can make the model answer before its result
+        arrives.
+        """
+        del history_len, source_id
+        updated = dict(runtime_config)
+        outstanding = updated.get("nvc_outstanding_tool_calls")
+        calls = [call for call in outstanding if isinstance(call, str)] if isinstance(outstanding, list) else []
+        if call_id not in calls:
+            calls.append(call_id)
+        updated["nvc_outstanding_tool_calls"] = calls
+
+        if not name:
+            return updated
+        table = runtime_config.get("nvc_tool_ack_tokens")
+        if not isinstance(table, Mapping):
+            return updated
+        candidates = table.get(name)
+        if not isinstance(candidates, list) or not candidates:
+            return updated
+        selected = candidates[random.randrange(len(candidates))]
+        if not isinstance(selected, list | tuple) or not selected:
+            return updated
+
+        generation = int(updated.get("nvc_tool_ack_generation", 0)) + 1
+        prior = updated.get("nvc_tool_ack_batches")
+        batches = [batch for batch in prior if isinstance(batch, dict)] if isinstance(prior, list) else []
+        batch = {
+            "generation": generation,
+            "call_id": call_id,
+            "name": name,
+            "tokens": [int(token_id) for token_id in selected],
+        }
+        updated["nvc_tool_ack_generation"] = generation
+        updated["nvc_tool_ack_batches"] = [*batches, batch]
+        updated["nvc_tool_ack_batch"] = batch
+        return updated
+
     def runtime_config_for_function_output(
         self,
         config: DuplexSessionConfig,
@@ -578,9 +780,57 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 "function_call_output requires a string output",
                 code="invalid_function_call_output",
             )
-        return self._queue_function_response(current, output)
+        return self._queue_function_response(current, output, call_id)
 
-    def _queue_function_response(self, current: Mapping[str, object], output: str) -> dict[str, object]:
+    def runtime_config_for_abandoned_tool_call(
+        self,
+        config: DuplexSessionConfig,
+        current: Mapping[str, object],
+        abandonment: ToolCallAbandonment,
+        *,
+        history_len: int,
+    ) -> dict[str, object] | None:
+        """Queue a terminal notice, but always retire the settled call.
+
+        A full function-response queue must not strand a call that the ledger
+        has already settled. If the notice cannot be queued, remove that call's
+        outstanding marker and on-hold speech while leaving other pending calls
+        and the existing response queue untouched.
+        """
+        if abandonment.reason not in self.abandoned_tool_call_reasons:
+            return None
+        origin = abandonment.origin
+        item: dict[str, object] = {
+            "type": "function_call_output",
+            "call_id": origin.call_id,
+            "output": abandoned_tool_call_notice(abandonment.reason),
+        }
+        if origin.name is not None:
+            item["name"] = origin.name
+        if origin.arguments is not None:
+            item["arguments"] = origin.arguments
+        try:
+            return self.runtime_config_for_function_output(config, current, item, history_len=history_len)
+        except DuplexRuntimeConfigError:
+            return self._retire_outstanding_call(current, origin.call_id)
+
+    def _retire_outstanding_call(self, current: Mapping[str, object], call_id: str) -> dict[str, object]:
+        """Remove one settled call's wait state without touching response batches."""
+        runtime = deepcopy(dict(current))
+        outstanding = runtime.get("nvc_outstanding_tool_calls")
+        calls = [call for call in outstanding if isinstance(call, str)] if isinstance(outstanding, list) else []
+        runtime["nvc_outstanding_tool_calls"] = [call for call in calls if call != call_id]
+        batches = runtime.get("nvc_tool_ack_batches")
+        if isinstance(batches, list):
+            runtime["nvc_tool_ack_batches"] = [
+                batch for batch in batches if not (isinstance(batch, dict) and batch.get("call_id") == call_id)
+            ]
+        prior_batch = runtime.get("nvc_tool_ack_batch")
+        if isinstance(prior_batch, dict) and prior_batch.get("call_id") == call_id:
+            runtime.pop("nvc_tool_ack_batch", None)
+        return runtime
+
+    def _queue_function_response(self, current: Mapping[str, object], output: str, call_id: str) -> dict[str, object]:
         """Tokenize one function-channel response and queue it for a later frame."""
         tokenizer_ref = current.get("nvc_tokenizer_ref")
         cached = self._tokenizers.get(str(tokenizer_ref)) if tokenizer_ref else None
@@ -601,7 +851,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
                 "function_call_output tokenized to an empty response",
                 code="invalid_function_call_output",
             )
-        runtime = deepcopy(dict(current))
+        runtime = self._retire_outstanding_call(current, call_id)
         generation = int(runtime.get("nvc_function_response_generation", 0)) + 1
         token_ids = [int(token_id) for token_id in response_token_ids]
         batches = runtime.get("nvc_function_response_batches")
@@ -684,6 +934,8 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         self,
         config: DuplexSessionConfig,
         current: Mapping[str, object],
+        *,
+        pending_call_ids: frozenset[str] | None = None,
     ) -> dict[str, object] | None:
         """Drop function batches the cancelled epoch never let the thinker consume.
 
@@ -697,9 +949,13 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         watermark over that generation with nothing queued, and still refuse a
         generation that neither a batch nor the floor accounts for (a lost
         batch). The next result is therefore contiguous, and the cancelled
-        epoch's tokens are not speakable in the next one.
+        epoch's tokens are not speakable in the next one. Under the keep policy,
+        only IDs still pending in the reconciled ledger survive; a settlement
+        that raced the epoch bump cannot leave the sampler muted forever.
         """
-        del config
+        keep_pending_calls = (
+            resolve_function_call_policy(config.extra_body, FUNCTION_CALL_INTERRUPT_POLICY_KEY) == "keep"
+        )
         try:
             generation = int(current.get("nvc_function_response_generation", 0))
         except (TypeError, ValueError) as exc:
@@ -713,10 +969,29 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         if not has_batches and generation <= floor:
             # Nothing is queued and the floor already names the newest
             # generation: the runtime already holds what this would write.
+            if (
+                "nvc_tool_ack_batch" in current
+                or "nvc_tool_ack_batches" in current
+                or "nvc_outstanding_tool_calls" in current
+            ):
+                runtime = deepcopy(dict(current))
+                runtime.pop("nvc_tool_ack_batch", None)
+                runtime.pop("nvc_tool_ack_batches", None)
+                calls = [call for call in current.get("nvc_outstanding_tool_calls", []) if isinstance(call, str)]
+                if keep_pending_calls and pending_call_ids is not None:
+                    calls = [call for call in calls if call in pending_call_ids]
+                runtime["nvc_outstanding_tool_calls"] = calls if keep_pending_calls else []
+                return runtime
             return None
         runtime = deepcopy(dict(current))
         runtime["nvc_function_response_batches"] = []
         runtime["nvc_function_response_floor_generation"] = max(floor, generation)
+        calls = [call for call in current.get("nvc_outstanding_tool_calls", []) if isinstance(call, str)]
+        if keep_pending_calls and pending_call_ids is not None:
+            calls = [call for call in calls if call in pending_call_ids]
+        runtime["nvc_outstanding_tool_calls"] = calls if keep_pending_calls else []
+        runtime.pop("nvc_tool_ack_batch", None)
+        runtime.pop("nvc_tool_ack_batches", None)
         return runtime
 
     def data_plane_context(

@@ -2317,6 +2317,22 @@ Every hook that the session installs returns the complete runtime, not just its
 own keys: the session replaces the whole config, so a partial return would drop
 the model's TTS and prompt settings.
 
+Nemotron tool definitions may carry client-declared `ack_messages`. The plugin
+tokenizes the selected phrase once at session open and queues it per published
+call. A paused microphone still allows one paced continuation per frame.
+The thinker emits one token per frame and pads after the phrase while the tool
+is pending. A result cancels unstarted speech for that call. If the phrase
+has started, the thinker finishes its words and keeps up to 16 trailing
+80 ms frames for speech before injecting up to 24 result tokens at acoustic cadence. Longer results
+resume fast decoding after those tokens.
+This lets the talker finish speaking while the function channel advances.
+An unrelated call retains its own queue.
+
+The native duplex connector uses the configured speaker prompt length for
+the first MRv2 update. This replaces the uncomputed prewarm positions in one
+prefill. Each subsequent update schedules one acoustic step. Scheduling the
+speaker prompt one position per frame would delay audio throughout the call.
+
 Nemotron's function-channel wire output is request-aligned. In runtime batches,the worker-provided spans select each request's last scheduled hidden row rather
 than CUDA-graph padding; the worker's payload split preserves that mapping for
 the session data plane. Intermediate prefill chunks expose no function token

@@ -271,6 +271,8 @@ def thinker2talker_async_chunk(
         # of logical_prompt_len for the first chunk. Under the duplex drip
         # above this is exactly 1 per chunk.
         new_positions = max(len(timeline) - max(last_len, logical_prompt_len), 1)
+        if is_duplex and last_len < 0:
+            new_positions = int(cfg.get("talker_init_len", 1))
 
     return OmniPayloadStruct(
         ids=IdsStruct(all=timeline, prompt=[0]),

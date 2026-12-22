@@ -1725,6 +1725,8 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         self,
         config: DuplexSessionConfig,
         current: Mapping[str, object],
+        *,
+        pending_call_ids: frozenset[str] | None = None,
     ) -> dict[str, object] | None:
         """The conversation a pending result belonged to was cancelled.
 
@@ -1733,7 +1735,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         cancelled turn never answered: its question is gone with the turn, and
         it must not surface in a later observation as if it had been asked.
         """
-        del config
+        del config, pending_call_ids
         return expire_unanswered(current)
 
 

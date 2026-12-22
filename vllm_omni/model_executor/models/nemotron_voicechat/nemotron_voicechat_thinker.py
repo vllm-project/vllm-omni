@@ -287,6 +287,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         "nvc_function_token",
         "nvc_function_response_consumed_generation",
         "nvc_function_fast_path",
+        "nvc_ack_continuation",
     )
 
     @classmethod
@@ -555,7 +556,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 if token is None:
                     flag = 0
                 elif isinstance(session.get("forced_function_token"), int):
-                    flag = FAST_PATH_RESPONSE
+                    flag = 0 if session.get("nvc_paced_result") else FAST_PATH_RESPONSE
                 else:
                     decision = int(token.item())
                     if decision == session.get("nvc_function_sotc_id"):
@@ -566,6 +567,25 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 fast_path.append(torch.tensor([flag], dtype=torch.int64))
             if any(bool(flag.item()) for flag in fast_path):
                 multimodal_outputs["nvc_function_fast_path"] = fast_path
+            ack_continuations = []
+            for info, fast_flag in zip(info_dicts, fast_path):
+                session = self._sessions.get(info.get("request_id"), {}) if isinstance(info, dict) else {}
+                queues = session.get("nvc_tool_ack_queues")
+                order = session.get("nvc_tool_ack_order")
+                remaining = 0
+                if isinstance(queues, dict) and isinstance(order, list):
+                    remaining = sum(
+                        len(queue)
+                        for call_id in order
+                        if isinstance(call_id, str) and isinstance(queue := queues.get(call_id), list)
+                    )
+                if session.get("nvc_paced_result") or session.get("nvc_finishing_ack"):
+                    remaining += len(session.get("forced_function_tokens", ()))
+                remaining += len(session.get("nvc_finishing_ack", ()))
+                owns_frame = bool(fast_flag.item())
+                ack_continuations.append(torch.tensor([int(remaining > 1 and not owns_frame)], dtype=torch.int64))
+            if any(bool(flag.item()) for flag in ack_continuations):
+                multimodal_outputs["nvc_ack_continuation"] = ack_continuations
             if len(info_dicts) == 1:
                 if function_tokens[0] is not None:
                     multimodal_outputs["nvc_function_token"] = function_tokens[0]
@@ -631,6 +651,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 continue
             pad_id = int(session["nvc_text_pad_id"])
             active = self._use_function_head and bool(session.get("function_call_active", False))
+            span_was_active = active
             forced = self._use_function_head and isinstance(session.get("forced_function_token"), int)
             if function_tokens is not None and not forced:
                 function_token = function_tokens[row_idx]
@@ -642,12 +663,69 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 queue = session["forced_function_tokens"]
                 if not queue or queue[0] != session["forced_function_token"]:
                     raise RuntimeError("Nemotron VoiceChat forced function-token queue lost alignment")
-            decisions.append((row_idx, request_id, session, active, forced, pad_id))
+            awaiting_publication = bool(session.get("nvc_awaiting_publication", False))
+            ends_function_call = (
+                function_tokens is not None
+                and not forced
+                and span_was_active
+                and function_tokens[row_idx] == int(session["nvc_function_eotc_id"])
+            )
+            decisions.append(
+                (row_idx, request_id, session, active, forced, awaiting_publication, ends_function_call, pad_id)
+            )
         # All rows are validated before committing any request's policy state.
         sampled = logits.argmax(dim=-1).to(dtype=torch.int32)
-        for row_idx, request_id, session, active, forced, pad_id in decisions:
-            if active or forced:
+        for (
+            row_idx,
+            request_id,
+            session,
+            active,
+            forced,
+            awaiting_publication,
+            ends_function_call,
+            pad_id,
+        ) in decisions:
+            queues = session.get("nvc_tool_ack_queues")
+            order = session.get("nvc_tool_ack_order")
+            outstanding = session.get("nvc_outstanding_tool_calls")
+            queue_valid = isinstance(queues, dict) and isinstance(order, list)
+            outstanding_valid = isinstance(outstanding, list)
+            spoken_ack = False
+            finishing = session.get("nvc_finishing_ack")
+            if finishing and not active:
+                sampled[row_idx] = finishing.pop(0)
+                if not finishing:
+                    session.pop("nvc_finishing_ack")
+            elif forced:
                 sampled[row_idx] = pad_id
+            elif awaiting_publication:
+                sampled[row_idx] = pad_id
+            elif active:
+                sampled[row_idx] = pad_id
+            else:
+                if queue_valid:
+                    for call_id in order:
+                        queue = queues.get(call_id)
+                        if isinstance(queue, list) and any(token != pad_id for token in queue):
+                            session["nvc_speaking_call"] = call_id
+                            session["nvc_speaking_pad"] = pad_id
+                            sampled[row_idx] = queue.pop(0)
+                            spoken_ack = True
+                            break
+                    if not spoken_ack:
+                        for call_id in order:
+                            queue = queues.get(call_id)
+                            if isinstance(queue, list) and queue:
+                                sampled[row_idx] = queue.pop(0)
+                                spoken_ack = True
+                                break
+                if not spoken_ack and outstanding_valid and outstanding:
+                    sampled[row_idx] = pad_id
+                if ends_function_call and not spoken_ack and "nvc_function_publication_generation" in session:
+                    sampled[row_idx] = pad_id
+            if ends_function_call:
+                session["nvc_publication_fence"] = int(session.get("nvc_function_publication_generation", 0))
+                session["nvc_awaiting_publication"] = True
             session["function_call_active"] = active
             # PAD must also reach the next frame's text fusion, not just the wire.
             self._duplex_previous_text_tokens[request_id] = int(sampled[row_idx].item())
@@ -716,6 +794,9 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             "nvc_function_sotc_id": sotc_id,
             "nvc_function_eotc_id": eotc_id,
             "function_call_active": False,
+            "nvc_function_publication_generation": 0,
+            "nvc_publication_fence": 0,
+            "nvc_awaiting_publication": False,
             "function_response_generation": 0,
             "forced_function_tokens": [],
         }
@@ -1000,6 +1081,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             session["prefill_embeds"] = self._fuse(pad_ids, timeline, pad_ids)
             del session["prompt_ids"]
         self._sessions[request_id] = session
+        self._sync_tool_ack(session, runtime_config)
         if self._use_function_head:
             self._sync_forced_function_response(session, runtime_config)
 
@@ -1046,6 +1128,100 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 "nvc_text_pad_id": pad_id,
             },
         )
+
+    @staticmethod
+    def _sync_tool_ack(session: dict[str, Any], runtime_config: dict[str, Any]) -> None:
+        """Reconcile per-call on-hold speech with the outstanding-call ledger.
+
+        The session publishes client-declared phrases as ordered runtime batches
+        keyed by ``call_id``. The thinker adopts every generation above its
+        watermark into a per-call queue, preserving publish order. Calls removed
+        from ``nvc_outstanding_tool_calls`` by a result, cancellation, or timeout
+        also lose their queued ack here; another still-pending call keeps its
+        speech.
+        """
+        try:
+            publication_generation = int(runtime_config.get("nvc_function_publication_generation", 0))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Nemotron VoiceChat function publication generation must be an integer") from exc
+        session["nvc_function_publication_generation"] = publication_generation
+        if session.get("nvc_awaiting_publication", False):
+            try:
+                publication_fence = int(session.get("nvc_publication_fence", publication_generation))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Nemotron VoiceChat function publication fence must be an integer") from exc
+            if publication_generation > publication_fence:
+                session["nvc_awaiting_publication"] = False
+                session["nvc_publication_fence"] = publication_generation
+
+        raw_outstanding = runtime_config.get("nvc_outstanding_tool_calls")
+        outstanding = (
+            [call for call in raw_outstanding if isinstance(call, str)] if isinstance(raw_outstanding, list) else []
+        )
+        session["nvc_outstanding_tool_calls"] = outstanding
+
+        raw_queues = session.get("nvc_tool_ack_queues")
+        queues = dict(raw_queues) if isinstance(raw_queues, dict) else {}
+        raw_order = session.get("nvc_tool_ack_order")
+        order = [call for call in raw_order if isinstance(call, str)] if isinstance(raw_order, list) else []
+        for call_id in list(queues):
+            if call_id not in outstanding:
+                remainder = queues.pop(call_id, None)
+                if session.get("nvc_speaking_call") == call_id:
+                    session.pop("nvc_speaking_call")
+                    if remainder and runtime_config.get("nvc_function_response_generation", 0) > session.get(
+                        "function_response_generation", 0
+                    ):
+                        session["nvc_result_pacing_budget"] = 24
+                        if any(token != session.get("nvc_speaking_pad") for token in remainder):
+                            words = len(remainder)
+                            while words and remainder[words - 1] == session.get("nvc_speaking_pad"):
+                                words -= 1
+                            del remainder[words + 16 :]
+                        else:
+                            remainder.clear()
+                        if remainder:
+                            session["nvc_finishing_ack"] = remainder
+        order = [call_id for call_id in order if call_id in outstanding and call_id in queues]
+
+        raw_batches = runtime_config.get("nvc_tool_ack_batches")
+        if isinstance(raw_batches, list):
+            batches = raw_batches
+        else:
+            batch = runtime_config.get("nvc_tool_ack_batch")
+            batches = [batch] if isinstance(batch, dict) else []
+        try:
+            watermark = int(session.get("nvc_tool_ack_generation", 0))
+        except (TypeError, ValueError):
+            return
+        new_watermark = watermark
+        for batch in batches:
+            if not isinstance(batch, dict):
+                continue
+            try:
+                generation = int(batch.get("generation", 0))
+            except (TypeError, ValueError):
+                continue
+            if generation <= watermark:
+                continue
+            call_id = batch.get("call_id")
+            if not isinstance(call_id, str) or call_id not in outstanding:
+                continue
+            tokens = batch.get("tokens")
+            if not isinstance(tokens, list) or not tokens:
+                continue
+            queue = queues.setdefault(call_id, [])
+            if not isinstance(queue, list):
+                queue = []
+                queues[call_id] = queue
+            queue.extend(int(token) for token in tokens)
+            if call_id not in order:
+                order.append(call_id)
+            new_watermark = max(new_watermark, generation)
+
+        session["nvc_tool_ack_generation"] = new_watermark
+        session["nvc_tool_ack_queues"] = queues
+        session["nvc_tool_ack_order"] = order
 
     @staticmethod
     def _sync_forced_function_response(
@@ -1105,7 +1281,18 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 queue.extend(token_ids)
             session["function_response_generation"] = generation
         queue = session.get("forced_function_tokens")
+        if session.get("nvc_finishing_ack"):
+            return
+        if not queue:
+            session.pop("nvc_paced_result", None)
+            session.pop("nvc_result_pacing_budget", None)
         if session.get("forced_function_token") is None and isinstance(queue, list) and queue:
+            budget = session.get("nvc_result_pacing_budget", 0)
+            if budget:
+                session["nvc_paced_result"] = True
+                session["nvc_result_pacing_budget"] = budget - 1
+            else:
+                session.pop("nvc_paced_result", None)
             session["forced_function_token"] = int(queue[0])
 
     # ------------------------------------------------------------------

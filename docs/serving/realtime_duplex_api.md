@@ -2824,6 +2824,32 @@ raw fallback when a model tool call is malformed (`call_id`/`name` missing)
 {"type": "duplex.function_call.done", "event": {"type": "function_call.done", "session_id": "duplex-5f2a…", "epoch": 0, "call_id": null, "name": null, "arguments": "{"}}
 ```
 
+#### Waiting speech for Nemotron VoiceChat tools
+
+Nemotron VoiceChat accepts an optional `ack_messages` field on a tool
+definition. Supply a string or a list of non-empty strings at session start:
+
+```json
+{
+  "type": "function",
+  "name": "get_weather",
+  "description": "Get the current temperature for a city",
+  "parameters": {
+    "type": "object",
+    "properties": {"city": {"type": "string"}},
+    "required": ["city"]
+  },
+  "ack_messages": ["One moment while I check the weather."]
+}
+```
+
+The selected phrase is spoken through the normal text and audio path while the
+call is pending. If the phrase finishes before the result arrives, the model
+keeps the text channel silent until the call settles. If the result arrives
+before playback starts, the queued phrase is dropped. A phrase already in
+progress can finish before the answer. For a fast tool, the first audible
+words may arrive after the result. Omitting `ack_messages` leaves the wait silent.
+
 #### Playback
 
 `C→S playback.ack` / `S→C playback.acknowledged`

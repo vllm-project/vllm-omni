@@ -63,6 +63,7 @@ class _RequestState:
     tool_calls_pending: bool = False
     tool_response_frame: int | None = None
     tool_reply_content_frame: int | None = None
+    ack_path_steps: int = 0
 
 
 def _coerce_ints(value: object) -> list[int]:
@@ -269,6 +270,18 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
         for request_id in tuple(self._requests):
             if duplex_resource_request_belongs_to_session(request_id, session_id):
                 self._requests.pop(request_id, None)
+
+    def advance_ack_path(self, request_id: str, *, active: bool, max_steps: int) -> bool:
+        state = self._requests.get(request_id)
+        if state is None:
+            return False
+        if not active:
+            state.ack_path_steps = 0
+            return False
+        if state.ack_path_steps >= max_steps:
+            return False
+        state.ack_path_steps += 1
+        return True
 
     def _ids(self) -> dict[str, int]:
         if self._special_ids is None:
@@ -496,6 +509,7 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                     "data_plane_request_id": request_id,
                     "error_code": "nemotron_function_call_parse_error",
                     "error": str(exc),
+                    "function_call_rejected": True,
                 }
                 return
             if calls:
