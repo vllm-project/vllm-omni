@@ -61,9 +61,7 @@ def configure_process_startup_timing(report_dir: str | os.PathLike[str] | None) 
             "setting VLLM_STARTUP_TIMING_DIR."
         ) from exc
 
-    missing = [
-        name for name in ("start", "phase", "dump") if not callable(getattr(startup_timing, name, None))
-    ]
+    missing = [name for name in ("start", "phase", "dump") if not callable(getattr(startup_timing, name, None))]
     if missing:
         raise RuntimeError(
             "Omni startup timing requires vLLM #74339; the loaded vLLM "
