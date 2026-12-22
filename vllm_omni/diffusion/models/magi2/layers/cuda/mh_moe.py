@@ -124,3 +124,14 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             top_k=self.top_k,
             route_scale=self.config.route_scale,
         )
+
+
+def restore_resident_transformer(transformer: torch.nn.Module, device: str) -> None:
+    """Repack from the original host tensors without copying them back from CUDA."""
+    host_weights = {
+        id(weight)
+        for layer in transformer.modules()
+        if isinstance(layer, Magi2MultiHeadMoE) and layer._checkpoint_loaded and not layer._streamed_weights
+        for weight in (layer.W_gate, layer.W_up, layer.W_down)
+    }
+    transformer._apply(lambda tensor: tensor if id(tensor) in host_weights else tensor.to(device))

@@ -783,7 +783,11 @@ class Magi2Pipeline(
         try:
             yield
         finally:
-            if stage_transformer:
+            if stage_transformer and current_omni_platform.is_cuda():
+                from .layers.cuda.mh_moe import restore_resident_transformer
+
+                restore_resident_transformer(self.transformer, self.device_str)
+            elif stage_transformer:
                 self.transformer.to(self.device_str)
 
     def _broadcast_tensor(self, tensor: torch.Tensor | None) -> torch.Tensor:

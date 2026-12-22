@@ -119,10 +119,24 @@ def test_flashinfer_forward_reload_and_bias(dim, resident, device, monkeypatch):
             assert layer._prepared is None
         assert layer._local_forward(x[:0]).shape == x[:0].shape
     if resident:
-        layer.cpu()
-        assert layer._prepared is None
-        layer.to(device)
+        from vllm_omni.diffusion.models.magi2.pipeline_magi2 import Magi2Pipeline
+
+        pipe = Magi2Pipeline.__new__(Magi2Pipeline)
+        torch.nn.Module.__init__(pipe)
+        pipe._is_output_rank = True
+        pipe._transformer_is_layerwise_offloaded = False
+        pipe._text_encoder_tp = 1
+        pipe.device_str = device
+        dense = torch.nn.Linear(2, 2, device=device)
+        pipe.transformer = torch.nn.ModuleList([layer, dense])
+        host_weights = [w.detach() for w in (layer.W_gate, layer.W_up, layer.W_down)]
+        with pipe._conditioning_memory_window():
+            assert layer._prepared is None
+            assert dense.weight.device.type == "cpu"
+        assert dense.weight.is_cuda
         assert layer._prepared is not None
+        for before, after in zip(host_weights, (layer.W_gate, layer.W_up, layer.W_down), strict=True):
+            assert before.data_ptr() == after.data_ptr()
         assert torch.equal(layer(x.flatten(1)).reshape_as(x), actual)
     for name, value in layer.cpu().state_dict().items():
         assert torch.equal(value, state[name])

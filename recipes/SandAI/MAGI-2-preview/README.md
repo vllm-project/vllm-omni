@@ -45,7 +45,8 @@ hf download sand-ai/MAGI-2-preview \
 Follow the guide for your hardware in the same shell. The four-GPU
 configuration keeps prepared expert weights across denoising steps.
 The output rank releases them to make room for prompt encoding and
-rebuilds them when the transformer returns to the GPU. HSDP excludes
+rebuilds them directly from the host checkpoint tensors when the
+transformer returns to the GPU. HSDP excludes
 rank-local experts from sharding, so those weights can also be reused.
 Layerwise offload prepares each incoming weight bank on demand because
 the same device buffer may hold different layers across calls.
