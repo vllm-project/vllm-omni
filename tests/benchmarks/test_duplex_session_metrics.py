@@ -523,6 +523,28 @@ def test_wall_clock_unit_deadlines(clip_us, arrivals, expected_lags, missed):
         assert summary["unit_lag_s"]["p90"] == pytest.approx(0.984)
 
 
+def test_delegate_units_count_as_completed_on_both_clocks():
+    from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics
+
+    receipts, acks = EventCollector(), EventCollector()
+    for collector in (receipts, acks):
+        collector.note_client_append({"event_id": "a0", "sent_at_s": 1.0})
+    receipts.add(
+        {"type": "input_audio_buffer.unit_done", "audio_end_us": 1_000_000, "decision": "delegate"}, received_at_s=1.2
+    )
+    acks.add(
+        {"type": "input_audio_buffer.processed", "units": [{"end_ms": 1000, "decision": "delegate"}]},
+        received_at_s=1.2,
+    )
+    wall = collect_unit_metrics(
+        receipts, expected=1, period_ms=1000, packet_ms=1000, clip_end_us=1_000_000, success=True
+    )
+    clocked = collect_unit_metrics(acks, expected=1, period_ms=1000, success=True)
+    for row in (wall, clocked):
+        assert row["unit_lags_s"] == pytest.approx([0.2])
+        assert row["units_missed"] == 0
+
+
 @pytest.mark.parametrize("packet_ms", [1000, 80])
 def test_wall_clock_drain_cannot_complete_discarded_clip_tail(packet_ms):
     from vllm_omni.benchmarks.duplex_session_metrics import collect_unit_metrics, duplex_stream_metrics

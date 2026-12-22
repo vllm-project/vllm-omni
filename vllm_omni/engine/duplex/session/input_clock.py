@@ -975,7 +975,7 @@ class InputClock:
             self._units_completed += 1
             self._unit_end += head.input_us
             if self._receipts_only:
-                if (head.input_us or head.modality == "vision") and head.decision in ("listen", "speak"):
+                if (head.input_us or head.modality == "vision") and head.decision in ("listen", "speak", "delegate"):
                     self._emit(
                         [
                             InputUnitDone(

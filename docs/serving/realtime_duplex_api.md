@@ -1456,14 +1456,16 @@ requires a model that supports it (see below).
 
 With `extra_body.unit_receipts=true`, the server sends
 `input_audio_buffer.unit_done` after a client audio unit completes. Its
-`decision` is `listen` or `speak`. The cumulative `audio_end_us` excludes
+`decision` is `listen`, `speak` or, for a Sage-Interaction unit that called
+`delegate`, `delegate`. A repeated `delegate` that the server suppresses
+still gets its receipt, but no function call. The cumulative `audio_end_us` excludes
 server-generated silence and padding added when flushing a partial unit.
 Continue sending audio at the usual pace. The session keeps its existing
 commit, silence continuation and cancellation behavior. A receipt covers
 output available for that unit, including any audio emitted by the vocoder.
 
 A standalone vision append (`video_frames` with no audio) also gets a receipt
-when its unit completes with `listen` or `speak`. The receipt carries
+when its unit completes with one of these decisions. The receipt carries
 `modality: "vision"`, leaves `audio_end_us` unchanged and echoes the append's
 `event_id` as `request_event_id` when one was sent. A unit that is cancelled
 or times out sends no receipt, and a vision-only commit merged into retained

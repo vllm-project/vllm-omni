@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from vllm_omni.clients.duplex import EventCollector
 
 DUPLEX_METRICS_FILENAME = "duplex_metrics.json"
+_COMPLETED_DECISIONS = frozenset({"listen", "speak", "delegate"})
 
 _REQUEST_MEASUREMENT_ORIGIN = {
     "tpot": "Stage-0 engine mean time per output token",
@@ -484,7 +485,7 @@ def _wall_clock_lags(
         if (
             event.get("type") != "input_audio_buffer.unit_done"
             or event.get("modality") is not None
-            or event.get("decision") not in {"listen", "speak"}
+            or event.get("decision") not in _COMPLETED_DECISIONS
         ):
             continue
         end_us = event.get("audio_end_us")
@@ -525,7 +526,7 @@ def _input_clock_lags(collector: EventCollector, expected: int, period_ms: int) 
         if not isinstance(units, list):
             continue
         for unit in units:
-            if unit.get("decision") not in {"listen", "speak"}:
+            if unit.get("decision") not in _COMPLETED_DECISIONS:
                 continue
             number, remainder = divmod(unit["end_ms"], period_ms)
             if remainder or not 1 <= number <= expected or number in lags:

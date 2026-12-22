@@ -459,7 +459,7 @@ commit and silence continuation. Both MiniCPM-o Omni-DuplexEval nightly runs
 request these receipts. Use a fresh output directory.
 
 `unit_lag_s` measures the time from the last required packet's send completion
-to receipt of `input_audio_buffer.unit_done` for each LISTEN or SPEAK unit
+to receipt of `input_audio_buffer.unit_done` for each LISTEN, SPEAK or DELEGATE unit
 (linear p50, p90, p99). A short final unit also requires the commit. Only
 clip units count. An unmatched send or negative lag counts as a miss and
 is reported in `unit_timing_errors` when present. A SPEAK receipt covers audio available at that boundary, subject to
