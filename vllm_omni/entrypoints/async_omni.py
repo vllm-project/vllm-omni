@@ -171,9 +171,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._stage_sleeping_tags: dict[int, set[str]] = {}
         self._level2_sleeping: bool = False
         self._pending_level2_sleeps: set[asyncio.Task[list[OmniACK]]] = set()
-        # Incremented whenever sleep or pause closes admission. A wake that
-        # started earlier may finish after a newer pause and must not reopen
-        # generate() while that later transition still owns the gate.
         self._admission_epoch: int = 0
         # Paced interaction ingress is stamped before ordered worker delivery.
         self._interaction_reservations: dict[tuple[str, str], float | None] = {}
@@ -1333,7 +1330,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             per_stage.setdefault(sid, set()).update(tag_set)
         self._refresh_union_sleeping_tags()
 
-    def _clear_stage_sleep(self, stage_ids: list[int], tags: Iterable[str]) -> None:
+    def _wake_is_current(self, admission_epoch: int) -> bool:
+        return (
+            getattr(self, "_admission_epoch", 0) == admission_epoch
+            and not self._pending_level2_sleeps
+            and not self._level2_sleeping
+        )
+
+    def _clear_stage_sleep(self, stage_ids: list[int], tags: Iterable[str], admission_epoch: int) -> None:
+        if not self._wake_is_current(admission_epoch):
+            raise RuntimeError("wake_up() was superseded by a newer sleep or pause")
         per_stage = getattr(self, "_stage_sleeping_tags", None)
         if per_stage is None:
             self._sleeping_tags = set()
@@ -1834,39 +1840,23 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 )
                 for sid in ar_stage_ids
             )
-            self._clear_stage_sleep(ar_stage_ids, requested_tags)
+            self._clear_stage_sleep(ar_stage_ids, requested_tags, admission_epoch)
 
         for sid in diffusion_stage_ids:
             final_acks.extend(await self._wake_diffusion([sid], requested_tags))
-            self._clear_stage_sleep([sid], requested_tags)
+            self._clear_stage_sleep([sid], requested_tags, admission_epoch)
         if diffusion_stage_ids:
             await asyncio.sleep(0.1)
 
-        # Only clear the level-2 flag once all tags are warm, in case partial
-        # wake support (e.g. tags=["kv_cache"] only) is added in the future.
-        if not getattr(self, "_sleeping_tags", None):
-            self._level2_sleeping = False
         logger.info(
             "[%s] Wake-up complete for stage(s) %s.",
             self._name,
             ar_stage_ids + diffusion_stage_ids,
         )
-        # generate() coroutines parked on the full wake (sleeping tags in the
-        # admission-gate predicate) may now pass the gate (#8678).
         async with self._pause_cond:
+            if self._wake_is_current(admission_epoch) and not getattr(self, "_hold_admission_until_resume", False):
+                self._paused = False
             self._pause_cond.notify_all()
-        # Diffusion-only sleep uses `_paused` as a race guard. Restore
-        # generate() admission after memory is back. AR/mixed sleep and
-        # pause_generation keep the trainer hold until resume_generation.
-        if not getattr(self, "_hold_admission_until_resume", False):
-            async with self._pause_cond:
-                # A later sleep or pause owns the gate. Clearing it here would
-                # admit generate() while that transition is still in flight.
-                if getattr(self, "_admission_epoch", 0) == admission_epoch and not getattr(
-                    self, "_pending_level2_sleeps", None
-                ):
-                    self._paused = False
-                    self._pause_cond.notify_all()
         return final_acks
 
     async def _wake_diffusion(self, stage_ids: list[int], requested_tags: list[str]) -> list[OmniACK]:

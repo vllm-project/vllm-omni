@@ -1229,8 +1229,6 @@ def test_stale_wake_does_not_reopen_admission_during_level2_sleep(monkeypatch):
         await asyncio.wait_for(sleep_started.wait(), timeout=5)
         await asyncio.wait_for(wake_task, timeout=5)
 
-        # The earlier wake cleared the level-1 tags, and the level-2 sleep has
-        # not recorded new tags yet. Admission must stay closed anyway.
         assert omni._paused
         assert not omni._sleeping_tags
         assert not omni._generation_admission_ready()
@@ -1246,6 +1244,42 @@ def test_stale_wake_does_not_reopen_admission_during_level2_sleep(monkeypatch):
         waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiter
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("first_stage", "discard_stage"), [("diffusion", 1), ("llm", 1), ("diffusion", 0)])
+def test_stale_wake_cannot_clear_new_sleep_or_reach_next_stage(first_stage, discard_stage):
+    async def run() -> None:
+        omni = _make_omni(stage_types=[first_stage, "diffusion"])
+        omni.collective_rpc = AsyncMock(return_value=[OmniACK(task_id="s", status="SUCCESS", stage_id=0, rank=0)])
+        await omni.sleep(stage_ids=[0], level=1)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold_reply(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return [OmniACK(task_id="w", status="SUCCESS", stage_id=0, rank=0)]
+
+        omni._engine_core_rpc = AsyncMock(side_effect=hold_reply)
+        omni._wake_diffusion = AsyncMock(side_effect=hold_reply)
+        wake = asyncio.create_task(omni.wake_up(stage_ids=[0, 1]))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        omni.collective_rpc.return_value = [OmniACK(task_id="s", status="SUCCESS", stage_id=discard_stage, rank=0)]
+        await omni.sleep(stage_ids=[discard_stage], level=2)
+        release.set()
+        with pytest.raises(RuntimeError, match="superseded"):
+            await asyncio.wait_for(wake, timeout=5)
+
+        assert omni._wake_diffusion.await_count == (1 if first_stage == "diffusion" else 0)
+        assert "weights" in omni._stage_sleeping_tags[discard_stage]
+        assert omni._level2_sleeping
+        await omni.resume_generation()
+        assert not omni._generation_admission_ready()
+        with pytest.raises(NotImplementedError):
+            await omni.wake_up()
 
     asyncio.run(run())
 

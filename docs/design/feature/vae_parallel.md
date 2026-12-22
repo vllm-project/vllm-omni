@@ -531,9 +531,10 @@ acknowledgement omits the discard flag and the frontend treats the
 outcome as unknown. Cancelling the caller leaves the level-two
 sleep RPC running. The frontend rejects ordinary wake-up until every
 stage confirms it retained its weights. Missing replies and transport
-errors keep wake-up blocked. A wake that started before a later
-level-two sleep does not reopen admission while that sleep still owns
-the pause.
+errors keep wake-up blocked. Each sleep or pause advances the admission
+epoch. If a newer transition starts while a wake RPC is pending, the old
+wake raises before clearing tags or waking another stage. A wake that
+has already finished its RPCs cannot reopen admission during a later pause.
 
 When a worker wakes in stages, tile preparation waits for both the weights
 and any sleeping paged KV cache. A weight commit between wakes also waits

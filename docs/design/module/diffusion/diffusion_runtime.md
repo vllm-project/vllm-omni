@@ -497,7 +497,9 @@ streams with an error, closes scheduler state, and shuts down the executor.
   the worker so a later shutdown can retry cleanup. It propagates the error
   to the caller. The inline stage client finishes thread-pool cleanup once,
   propagates an engine close error, and marks shutdown complete only after
-  engine cleanup succeeds so a later shutdown can retry the retained worker.
+  the engine reports `shutdown_complete`. If a worker outlives the join
+  timeout, the next client shutdown retries engine cleanup even though
+  the previous `close()` returned without raising.
 
 !!! warning
 

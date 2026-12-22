@@ -27,7 +27,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.fixture
 def mock_engine():
     with patch("vllm_omni.diffusion.inline_stage_diffusion_client.DiffusionEngine") as mock:
-        engine_instance = MagicMock()
+        engine_instance = MagicMock(shutdown_complete=True)
         engine_instance.executor = SimpleNamespace(
             register_failure_callback=MagicMock(),
             check_health=MagicMock(),

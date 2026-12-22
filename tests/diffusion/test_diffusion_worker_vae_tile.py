@@ -218,8 +218,6 @@ def _check_partial_discard(worker, _free):
 
 
 def _check_gather_failure_omits_discard_flag(worker, _free):
-    # Rank 0 fails before discard; rank 1 completes the patched level-2 sleep.
-    # A gather exception must not let rank 0 report weights_discarded=False.
     if worker.rank == 0:
         worker.sleep = Mock(side_effect=RuntimeError("preflight failed"))
     with patch.object(worker_module, "_all_gather_rank_values", side_effect=RuntimeError("gather failed")):
@@ -613,7 +611,7 @@ def test_inline_client_retries_shutdown_after_graph_retirement_failure(mocker):
     client._executor_stopped = False
     client._shutdown_lock = threading.Lock()
     client._executor = ThreadPoolExecutor(max_workers=1)
-    client._engine = mocker.Mock(close=executor.shutdown)
+    client._engine = mocker.Mock(close=executor.shutdown, shutdown_complete=True)
 
     with pytest.raises(RuntimeError, match="graph retirement"):
         client.shutdown()
