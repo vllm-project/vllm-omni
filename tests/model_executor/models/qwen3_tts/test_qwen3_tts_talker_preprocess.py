@@ -756,14 +756,14 @@ def test_base_voice_clone_normalizes_ref_audio_once_for_ref_code_and_speaker():
 
     normalize_calls = []
     ref_audio = np.arange(1024, dtype=np.float32)
-    builder.normalize_ref_audio = lambda raw: normalize_calls.append(raw) or (ref_audio, 16000)
+    builder.normalize_ref_audio = lambda raw: normalize_calls.append(raw) or (ref_audio, 16000)  # type: ignore[func-returns-value]
 
     ref_audio_ids = []
     builder._encode_ref_audio_batch_fn = lambda wavs, sr, *, device: (
-        [ref_audio_ids.append(id(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs]
+        [ref_audio_ids.append(id(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs]  # type: ignore[func-returns-value]
     )
     builder.extract_speaker_embedding = lambda wav, _sr: (
-        ref_audio_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
+        ref_audio_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)  # type: ignore[func-returns-value]
     )
 
     _prompt, _trailing, ref_code_len, ref_code = builder.build_prompt_embeds(
@@ -816,7 +816,7 @@ def test_base_voice_clone_batch_preprocess_encodes_ref_code_by_sample_rate():
     wav2 = np.arange(3072, dtype=np.float32)
     normalize_calls = []
     builder.normalize_ref_audio = lambda raw: (
-        normalize_calls.append(raw)
+        normalize_calls.append(raw)  # type: ignore[func-returns-value]
         or (
             wav1 if raw == "a.wav" else wav2,
             16000,
@@ -1019,7 +1019,7 @@ def test_base_voice_clone_uses_batched_ref_code_without_serial_encode():
     )
     speaker_wav_ids = []
     builder.extract_speaker_embedding = lambda wav, _sr: (
-        speaker_wav_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)
+        speaker_wav_ids.append(id(wav)) or torch.ones(4, dtype=torch.bfloat16)  # type: ignore[func-returns-value]
     )
 
     _prompt, _trailing, ref_code_len, out_ref_code = builder.build_prompt_embeds(
@@ -1170,7 +1170,8 @@ def test_evicted_ref_audio_cache_key_with_payload_recomputes_artifacts():
     builder.normalize_ref_audio = lambda _raw: (ref_audio, 16000)
     encoded = []
     builder._encode_ref_audio_batch_fn = lambda wavs, _sr, *, device: [
-        encoded.append(len(w)) or torch.ones((2, 2), dtype=torch.long) for w in wavs
+        encoded.append(len(w)) or torch.ones((2, 2), dtype=torch.long)  # type: ignore[func-returns-value]
+        for w in wavs
     ]
     builder.extract_speaker_embedding = lambda _wav, _sr: torch.ones(4, dtype=torch.bfloat16)
 
