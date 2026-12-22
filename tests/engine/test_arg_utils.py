@@ -160,11 +160,13 @@ def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch):
     OmniEngineArgs(
         stage_id=1,
         requires_full_payload_input=True,
+        supports_resumable_speech=True,
         scheduling_metadata_adapter="pipeline.Adapter",
         worker_cls="test_connector_worker.ConnectorWorker",
     ).create_model_config()
 
     assert captured["requires_full_payload_input"] is True
+    assert captured["supports_resumable_speech"] is True
     assert captured["scheduling_metadata_adapter"] == "pipeline.Adapter"
 
 
