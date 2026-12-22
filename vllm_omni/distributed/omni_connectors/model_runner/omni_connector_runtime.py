@@ -154,10 +154,6 @@ class _OmniConnectorRuntimeMixin:
     _pending_full_payload_send: dict[str, tuple[Any, ...]]
     _full_payload_token_ends: dict[str, dict[str, int]]
     _kv_sent_req_ids: list[str]
-    _kv_pending_transfers: dict[str, dict[str, Any]]
-    _kv_active_transfers: set[str]
-    _kv_completed_transfers: set[str]
-    _kv_triggered_requests: set[str]
     _lock: Any
     _stop_event: Any
     _work_available: Any
@@ -166,7 +162,6 @@ class _OmniConnectorRuntimeMixin:
     _save_thread: Any
     _omni_connector_initialized: bool
     _full_payload_replace_keys_cached: frozenset[Any]
-    _should_accumulate_full_payload_output_cached: bool
 
     vllm_config: Any
     requests: dict[str, Any]
@@ -323,16 +318,6 @@ class _OmniConnectorRuntimeMixin:
         # -- KV sent accumulator --
         self._kv_sent_req_ids: list[str] = []
 
-        # -- KV transfer lifecycle (absorbed from scheduler) --
-        # Requests marked for KV transfer: {req_id: {seq_len, block_ids}}
-        self._kv_pending_transfers: dict[str, dict[str, Any]] = {}
-        # Requests whose KV transfer has been submitted but not yet acked
-        self._kv_active_transfers: set[str] = set()
-        # Requests whose KV transfer is complete (acked by kv_extracted_req_ids)
-        self._kv_completed_transfers: set[str] = set()
-        # Dedup guard: requests that have already triggered KV transfer
-        self._kv_triggered_requests: set[str] = set()
-
         self._lock = threading.Lock()
         self._omni_connector_output_drain_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -435,32 +420,7 @@ class _OmniConnectorRuntimeMixin:
                 self._cached_ic.pop(k, None)
                 self._ramp_chunk_count.pop(k, None)
                 self._adaptive_states.pop(k, None)
-            self._kv_pending_transfers.pop(req_id, None)
-            self._kv_active_transfers.discard(req_id)
-            self._kv_completed_transfers.discard(req_id)
-            self._kv_triggered_requests.discard(req_id)
         self._cleanup_recv_delivery_state(req_id)
-
-    def drop_inactive_request_delivery_state(self, req_id: str) -> None:
-        """Clear recv-side state for inactive requests."""
-        ext_id = self._request_ids_mapping.pop(req_id, None)
-        if hasattr(self, "_lock"):
-            with self._lock:
-                self._drop_send_side_payload_state(req_id, ext_id)
-        else:
-            self._drop_send_side_payload_state(req_id, ext_id)
-        self._cleanup_recv_delivery_state(req_id)
-
-    def _drop_send_side_payload_state(self, req_id: str, ext_id: str | None) -> None:
-        watermark = getattr(self, "_qwen3_tts_emitted_frames", {})
-        watermark.pop(req_id, None)
-        if ext_id is not None:
-            watermark.pop(ext_id, None)
-        if ext_id is not None:
-            self._send_side_request_payload.pop(ext_id, None)
-            self._cached_ic.pop(ext_id, None)
-        self._send_side_request_payload.pop(req_id, None)
-        self._cached_ic.pop(req_id, None)
 
     def _cleanup_recv_delivery_state(self, req_id: str) -> None:
         """Clear recv-side delivery-cycle state."""
@@ -493,86 +453,6 @@ class _OmniConnectorRuntimeMixin:
         self._async_chunk_updated_req_ids.discard(req_id)
         self._local_stage_payload_cache.pop(req_id, None)
         self._local_request_metadata.pop(req_id, None)
-
-    def prune_inactive_requests(self, active_req_ids: Any) -> set[str]:
-        """Drop connector state for requests that no longer exist locally.
-
-        Preempted / unscheduled requests are expected to stay in
-        ``self.requests`` and therefore remain untouched. This only prunes
-        stale request IDs that have already fallen out of the active request
-        map, preventing background recv/send bookkeeping from outliving the
-        request lifecycle.
-        """
-        if active_req_ids is None:
-            return set()
-
-        active_req_ids = set(active_req_ids)
-        pending_req_ids = set(getattr(self, "_pending_load_reqs", {}).keys())
-        received_req_ids = set(getattr(self, "_stage_recv_req_ids", set()))
-        received_req_ids.update(getattr(self, "_full_payload_pending_broadcast_req_ids", set()))
-        received_req_ids.update(getattr(self, "_local_request_metadata", {}).keys())
-        # Pending recv requests may not yet be in the caller's active set
-        # (e.g. WAITING_FOR_CHUNK requests live in the coordinator's internal
-        # queues, not in model runner self.requests). Protect them so that
-        # legitimate waiting requests are not pruned.
-        #
-        # Likewise, a full payload can arrive on the background recv thread
-        # after the scheduler_output snapshot for the current execute_model()
-        # cycle was already materialized. Those requests may briefly live only
-        # in recv-side buffers/local cache until the next scheduler cycle wakes
-        # them up; pruning them here drops the payload before stage_recv can be
-        # published.
-        active_req_ids.update(pending_req_ids)
-        active_req_ids.update(received_req_ids)
-        stale_req_ids: set[str] = set()
-
-        # NOTE: _pending_load_reqs is excluded from the scan list because
-        # all its entries are unconditionally protected above.  The mixin
-        # cannot distinguish a legitimately-waiting pending recv from an
-        # orphaned one (only the coordinator/scheduler knows).
-        #
-        # Requests with freshly received full payloads / local stage payloads
-        # are also protected above. Their scheduler wake-up may lag the recv
-        # thread by one execute_model() cycle, especially when the request was
-        # added after the current scheduler_output snapshot.
-        for attr_name in (
-            "_request_ids_mapping",
-            "_get_req_chunk",
-            "_finished_load_reqs",
-            "_chunk_ready_req_ids",
-            "_chunk_finished_req_ids",
-            "_chunk_stream_completed",
-            "_stage_recv_req_ids",
-            "_full_payload_pending_broadcast_req_ids",
-            "_async_chunk_updated_req_ids",
-            "_local_stage_payload_cache",
-            "_local_request_metadata",
-            "_kv_pending_transfers",
-            "_kv_active_transfers",
-            "_kv_completed_transfers",
-            "_kv_triggered_requests",
-        ):
-            state = getattr(self, attr_name, None)
-            if isinstance(state, dict):
-                stale_req_ids.update(req_id for req_id in state if req_id not in active_req_ids)
-            elif isinstance(state, set):
-                stale_req_ids.update(req_id for req_id in state if req_id not in active_req_ids)
-
-        for req_id in stale_req_ids:
-            self.cleanup_finished_request(req_id)
-
-        return stale_req_ids
-
-    def drop_inactive_request_runtime_state(self, req_id: str) -> None:
-        """Clear inactive request state used by both the runner and mixin.
-
-        This centralizes the model-runner-side cleanup pattern so
-        ``OmniGPUModelRunner`` can reuse it instead of open-coding the same
-        inactive-request state mutations.
-        """
-        if hasattr(self, "model_intermediate_buffer"):
-            self.model_intermediate_buffer.pop(req_id, None)
-        self.drop_inactive_request_delivery_state(req_id)
 
     # ------------------------------------------------------------------ #
     #  Helpers
@@ -983,96 +863,6 @@ class _OmniConnectorRuntimeMixin:
         metadata["sliced_for_local_rank"] = self._local_rank
         payload["metadata"] = metadata
         return payload
-
-    def should_replicate_payload(self) -> bool:
-        """Whether non-KV payloads should be replicated across ranks.
-
-        Data payloads (stage inputs, chunks) are identical after all-gather,
-        so only rank 0 transfers them.  KV payloads are rank-specific and
-        all ranks participate.
-        """
-        return self._local_rank != 0
-
-    def get_kv_rank_mapping(self) -> dict[str, Any]:
-        """Return the current rank mapping configuration.
-
-        Useful for debugging and for downstream code that needs to know
-        the TP topology without re-parsing model config.
-        """
-        return {
-            "from_tp": self._from_tp,
-            "to_tp": self._to_tp,
-            "local_rank": self._local_rank,
-            "remote_ranks": self.get_kv_remote_ranks(),
-            "is_data_transfer_rank": self.is_data_transfer_rank(),
-        }
-
-    # ------------------------------------------------------------------ #
-    #  KV transfer lifecycle (RFC – mixin-owned)
-    # ------------------------------------------------------------------ #
-
-    def mark_kv_transfer(
-        self,
-        req_id: str,
-        seq_len: int,
-        block_ids: list[int],
-        custom_metadata: dict[str, Any] | None = None,
-    ) -> None:
-        """Mark a request as needing KV cache transfer.
-
-        Called by the scheduler when a transfer trigger fires.  The mixin
-        owns the lifecycle from this point: pending → active → completed.
-        """
-        if req_id in self._kv_pending_transfers:
-            return
-        self._kv_triggered_requests.add(req_id)
-        transfer = {
-            "seq_len": seq_len,
-            "block_ids": block_ids,
-        }
-        if custom_metadata is not None:
-            transfer["custom_metadata"] = custom_metadata
-        self._kv_pending_transfers[req_id] = transfer
-
-    def drain_pending_kv_transfers(self) -> dict[str, dict[str, Any]]:
-        """Drain pending KV transfers and move them to active.
-
-        Returns ``{req_id: {seq_len, block_ids}}`` for the model runner
-        to submit to ``send_kv_cache``.
-        """
-        if not self._kv_pending_transfers:
-            return {}
-        pending = dict(self._kv_pending_transfers)
-        self._kv_active_transfers.update(pending.keys())
-        self._kv_pending_transfers.clear()
-        return pending
-
-    def ack_kv_transfers(self, req_ids: list[str] | set[str]) -> None:
-        """Acknowledge completed KV transfers (from kv_extracted_req_ids).
-
-        Moves requests from active to completed so the scheduler can
-        safely free their blocks.
-        """
-        for req_id in req_ids:
-            self._kv_active_transfers.discard(req_id)
-            self._kv_completed_transfers.add(req_id)
-
-    def drain_completed_kv_transfers(self) -> set[str]:
-        """Drain and return completed KV transfer request IDs.
-
-        The scheduler calls this to know which requests' blocks can be freed.
-        """
-        completed = set(self._kv_completed_transfers)
-        self._kv_completed_transfers.clear()
-        return completed
-
-    def is_kv_transfer_triggered(self, req_id: str) -> bool:
-        """Check if a request has already triggered KV transfer."""
-        return req_id in self._kv_triggered_requests
-
-    def has_pending_kv_work(self) -> bool:
-        """True if any KV transfers are pending, active, or awaiting ack."""
-        return bool(self._kv_pending_transfers or self._kv_active_transfers or self._kv_completed_transfers)
 
     # ------------------------------------------------------------------ #
     #  Heterogeneous TP rank support

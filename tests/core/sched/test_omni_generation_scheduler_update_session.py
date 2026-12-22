@@ -526,14 +526,10 @@ class _RealignSchedulerStub(OmniSchedulerMixin):
 
 
 class TestRealignRequestStatusToQueues:
-    """Regression for the residual hang described in
-    https://github.com/vllm-project/vllm-omni/pull/3774 -- chunk-transfer
-    adapter's ``requests_origin_status`` table goes stale on the
-    ``waiting → running`` admit transition, and an abort that lands
-    before the next deque round-trip stomps stale ``WAITING`` onto a
-    request that actually lives in ``self.running``. After
-    ``max_num_seqs`` such aborts every ``input_batch`` slot is leaked and
-    new requests hang at ``chunks=0``.
+    """Regression for queue/status drift on ``waiting → running`` transitions:
+    an abort landing while a request in ``self.running`` still carries stale
+    ``WAITING`` status must realign before ``Scheduler.finish_requests`` so
+    ``input_batch`` slots are not leaked.
     """
 
     def test_running_with_stale_waiting_status_is_realigned_to_running(
@@ -605,10 +601,10 @@ class TestRealignRequestStatusToQueues:
         sched._realign_request_status_to_queues(["never-existed"])  # no raise
 
     def test_request_in_neither_queue_is_left_unchanged(self) -> None:
-        """If a tracked request is in neither queue (e.g. parked in a
-        chunk-transfer deque), realign must not invent a status. The
-        adapter / deque purge owns that surface; the realign helper is
-        only for the admit-transition staleness.
+        """If a tracked request is in neither queue (e.g. parked in the
+        input coordinator), realign must not invent a status. Coordinator
+        cleanup owns that surface; the realign helper is only for
+        queue/status drift.
         """
         req = _make_request(request_id="req-parked")
         req.status = RequestStatus.WAITING_FOR_CHUNK

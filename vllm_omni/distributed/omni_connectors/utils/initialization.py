@@ -526,7 +526,7 @@ def build_stage_connectors(
     # Convert dictionary-formatted config to ConnectorSpec objects.
     # Only instantiate INPUT connectors ("from_stage_X") — the stage worker
     # only receives via connectors.  Output connectors are handled at the
-    # orchestrator level (try_send_via_connector uses orchestrator connectors).
+    # orchestrator level.
     stage_connector_specs = {}
     for key, config in connectors_config.items():
         if not key.startswith("from_stage_"):

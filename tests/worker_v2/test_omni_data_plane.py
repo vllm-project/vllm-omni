@@ -1116,7 +1116,6 @@ def test_abort_before_first_chunk_cleans_receiver_state():
         "_code_prompt_token_ids",
         "_cached_ic",
         "_adaptive_states",
-        "_kv_pending_transfers",
         "_get_req_chunk",
         "_pending_load_reqs",
         "_local_stage_payload_cache",
@@ -1125,9 +1124,6 @@ def test_abort_before_first_chunk_cleans_receiver_state():
         setattr(plane, name, {})
     for name in (
         "_deferred_send_cleanup",
-        "_kv_active_transfers",
-        "_kv_completed_transfers",
-        "_kv_triggered_requests",
         "_finished_load_reqs",
         "_chunk_ready_req_ids",
         "_chunk_finished_req_ids",

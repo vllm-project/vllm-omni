@@ -271,21 +271,7 @@ def test_idle_seeded_session_does_not_block_unrelated_work(monkeypatch) -> None:
     assert seen["limit"] == 8
 
 
-def test_seeded_request_parked_in_the_adapter_keeps_isolation(monkeypatch) -> None:
-    """A seeded running request parked for chunk processing still owns the step."""
-    seeded = _StubRequest("seeded", seed=42, status=RequestStatus.RUNNING)
-    plain = _StubRequest("plain")
-    scheduler = _make_scheduler(parked=0, waiting=[plain], parked_running=[seeded])
-
-    seen = _run_schedule(scheduler, monkeypatch)
-
-    # Admission is deferred: the seeded request is restored at the end of the
-    # step, and admitting the plain request now would co-batch them.
-    assert seen["admitted"] is None
-    assert scheduler.running == []
-
-
-def test_unseeded_adapter_park_still_counts_as_busy(monkeypatch) -> None:
+def test_unseeded_coordinator_park_still_counts_as_busy(monkeypatch) -> None:
     """An unseeded runner parked for the step must block the seeded solo admission."""
     parked_plain = _StubRequest("parked-plain", status=RequestStatus.RUNNING)
     seeded = _StubRequest("seeded", seed=42)
@@ -300,17 +286,17 @@ def test_unseeded_adapter_park_still_counts_as_busy(monkeypatch) -> None:
 
 
 def test_seeded_request_parked_in_the_coordinator_keeps_isolation(monkeypatch) -> None:
-    """The native-coordinator park has the same contract as the adapter park."""
-    from types import SimpleNamespace
-
+    """A seeded running request parked in the coordinator still owns the step."""
     seeded = _StubRequest("seeded", seed=42, status=RequestStatus.RUNNING)
     plain = _StubRequest("plain")
-    scheduler = _make_scheduler(parked=0, waiting=[plain])
-    scheduler.input_coordinator = SimpleNamespace(parked_running_requests=[seeded])
+    scheduler = _make_scheduler(parked=0, waiting=[plain], parked_running=[seeded])
 
     seen = _run_schedule(scheduler, monkeypatch)
 
+    # Admission is deferred: the seeded request is restored at the end of the
+    # step, and admitting the plain request now would co-batch them.
     assert seen["admitted"] is None
+    assert scheduler.running == []
 
 
 def test_resumed_seeded_session_waits_for_running_work(monkeypatch) -> None:

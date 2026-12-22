@@ -787,9 +787,6 @@ request-owned snapshots preserve buffers through asynchronous completion and
 CUDA graph reuse. Terminal completion waits for upstream stage metrics before
 releasing request state. Final-release XPU hardware qualification
 remains pending.
-Selecting V2 for a stage without `supports_native_mrv2_data_plane` emits a warning
-when pipeline and deployment settings are merged. That stage retains the legacy
-transport path; the warning does not establish support for that combination.
 
 MRV2 model hooks use capability declarations rather than architecture or stage
 names. Omni lifecycle flags select the model state, and `_returns_tuple` declares

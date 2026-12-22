@@ -191,7 +191,7 @@ def test_terminal_arrival_keeps_original_deadline(monkeypatch):
     assert clock[0] == pytest.approx(10.012)
 
 
-def test_pending_ready_and_legacy_notification_preserved(monkeypatch):
+def test_pending_ready_and_latest_notification_preserved(monkeypatch):
     s, _ = scheduler(monkeypatch)
     s.input_coordinator.requests_with_ready_chunks.update(["0", "1", "2"])
     last = notification("3")

@@ -5307,21 +5307,18 @@ def test_diffusion_params_carry_the_sample_count(n: int, per_sample_kv: bool, co
 @pytest.mark.parametrize(
     ("resumable", "capable", "method", "final_stage_id", "async_chunk", "runner", "prefix_cache", "accepted"),
     [
-        (True, True, "dflash", 1, False, "scheduler", False, False),
-        (True, True, "dflash", 1, True, "scheduler", False, True),
-        (True, True, "dflash", 1, True, "scheduler", True, False),
+        (True, True, "dflash", 1, False, "orchestrator", False, False),
         (True, True, "dflash", 1, True, "native", False, True),
         (True, True, "dflash", 1, True, "native", True, False),
-        (True, True, "dflash", 1, True, "mixed", False, True),
         (True, True, "dflash", 1, True, "duplex", False, False),
         (True, True, "dflash", 1, True, "async-scheduling", False, False),
         (True, True, "dflash", 1, True, "no-receiver", False, False),
         (True, True, "dflash", 1, True, "undeclared-receiver", False, False),
-        (True, True, "dflash", 0, False, "scheduler", True, True),
-        (False, True, "dflash", 1, False, "scheduler", False, True),
-        (True, True, None, 1, False, "scheduler", False, True),
-        (True, True, "mtp", 1, False, "scheduler", False, True),
-        (True, False, "dflash", 1, False, "scheduler", False, True),
+        (True, True, "dflash", 0, False, "orchestrator", True, True),
+        (False, True, "dflash", 1, False, "orchestrator", False, True),
+        (True, True, None, 1, False, "orchestrator", False, True),
+        (True, True, "mtp", 1, False, "orchestrator", False, True),
+        (True, False, "dflash", 1, False, "orchestrator", False, True),
     ],
 )
 async def test_dflash_resumable_speech_admission(
@@ -5345,7 +5342,7 @@ async def test_dflash_resumable_speech_admission(
             model_config=SimpleNamespace(
                 supports_resumable_speech=capable,
                 session_mode="duplex" if runner == "duplex" else "turn",
-                supports_native_mrv2_data_plane=runner != "scheduler",
+                supports_native_mrv2_data_plane=runner != "orchestrator",
                 async_chunk=async_chunk,
             ),
             scheduler_config=SimpleNamespace(async_scheduling=runner == "async-scheduling"),
@@ -5356,7 +5353,7 @@ async def test_dflash_resumable_speech_admission(
     downstream_config = SimpleNamespace(
         model_config=SimpleNamespace(
             supports_resumable_speech=capable and runner != "undeclared-receiver",
-            supports_native_mrv2_data_plane=runner not in {"scheduler", "mixed"},
+            supports_native_mrv2_data_plane=runner != "orchestrator",
             async_chunk=async_chunk,
         )
     )
