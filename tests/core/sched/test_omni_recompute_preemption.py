@@ -55,6 +55,7 @@ def _scheduler(
         supports_multimodal_inputs=False,
         return_sampling_mask=False,
         recompute_preemption=mode,
+        enforce_eager=False,
     )
     config.scheduler_config = SchedulerConfig(
         max_model_len=max_model_len,

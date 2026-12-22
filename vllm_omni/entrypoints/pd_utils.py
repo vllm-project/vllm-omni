@@ -572,7 +572,7 @@ class PDDisaggregationMixin:
         )
         if "remote_request_id" not in decode_kv_params:
             logger.warning(
-                "[PD] remote_request_id NOT SET for req %s. Apply mooncake_connector.py patch to fix.",
+                "[PD] remote_request_id is not set for req %s; forwarding connector metadata without field validation",
                 req_id,
             )
 
