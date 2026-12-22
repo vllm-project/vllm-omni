@@ -126,7 +126,10 @@ copied hardware/dtype/head-size allowlist.
 `FA4SparseAdapter.prepare()` loads the dependency but intentionally defers tile
 compatibility to `execute()` with actual Q/K/V. An incompatible block size
 therefore raises during the first request preparation, before support is recorded.
-The shipped 64×64 recipes target Hopper; use explicit 256×128 blocks for the
+It does reject the known-silent combination up front: SM 8.x / SM 12.x with
+flash-attn-4 before 4.0.0b42 raises in both `prepare()` and `execute()`, since
+those releases accept `block_sparse_tensors` and silently compute dense
+attention instead. The shipped 64×64 recipes target Hopper; use explicit 256×128 blocks for the
 validated Blackwell path. Construction alone does not establish tile support.
 FA4 execution `ValueError`s include the requested block size and ask the user to
 check the attention configuration. The original error message and cause are
