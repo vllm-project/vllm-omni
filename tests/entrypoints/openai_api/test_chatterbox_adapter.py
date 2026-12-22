@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -39,7 +40,7 @@ from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy, resolve_deploy_yaml
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
-from vllm_omni.entrypoints.openai.tts_adapters import detect_tts_model_type
+from vllm_omni.entrypoints.openai.tts_adapters import chatterbox, detect_tts_model_type
 from vllm_omni.entrypoints.openai.tts_adapters.chatterbox import ChatterboxAdapter, ChatterboxOriginalAdapter
 from vllm_omni.model_executor.models.chatterbox.conditioning import VoiceConditioning
 from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_TURBO_PIPELINE
@@ -289,13 +290,11 @@ def test_real_encoder_conditions_a_batch_and_repeats_short_references(adapter):
     assert not torch.equal(short.speaker_emb, long.speaker_emb)
 
 
-def test_real_encoder_lengths_grow_with_the_clip(adapter):
-    """Each clip 40 ms (one prompt token) longer than the last encodes one token longer."""
-    conditioner = adapter.conditioner
-    clips = [decoded_reference(reference(5.04 + 0.04 * index, seed=index)) for index in range(3)]
-    voices = conditioner.prepare_batch(clips)
-    lengths = [voice.prompt_token.shape[1] for voice in voices]
-    assert lengths == list(range(lengths[0], lengths[0] + 3))
+def test_original_encoder_lengths_grow_with_the_clip(original):
+    """Original encodes one additional prompt token per 40 ms of reference audio."""
+    clips = [decoded_reference(reference(seconds, seed=i)) for i, seconds in enumerate((1.00, 1.04, 1.08))]
+    voices = original.prepare_voices(clips)
+    assert [voice.prompt_token.shape[1] for voice in voices] == [25, 26, 27]
 
 
 def test_entry_stage_selects_chatterbox():
@@ -423,6 +422,17 @@ async def test_a_whole_admission_of_references_is_encoded_together_and_cached(
     assert all(left.prompt_token is right.prompt_token for left, right in zip(voices, cached, strict=True))
     assert gate.counts() == [ADMISSION]
     assert not concurrent.conditioning_pending
+
+
+def test_prompt_and_encoder_use_separate_executors(request):
+    """Check executor wiring before the queue tests replace condition_batch_async."""
+    with patch.object(chatterbox, "make_async", wraps=chatterbox.make_async) as make_async:
+        server = request.getfixturevalue("server")
+
+    adapter = server._adapter
+    assert adapter.encoder_executor is not server._tts_executor
+    make_async.assert_any_call(adapter.prepare_prompt, executor=server._tts_executor)
+    make_async.assert_any_call(adapter.prepare_voices, executor=adapter.encoder_executor)
 
 
 @pytest.mark.asyncio
