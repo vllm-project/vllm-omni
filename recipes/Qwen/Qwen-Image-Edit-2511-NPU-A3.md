@@ -67,13 +67,13 @@ profiles and the 2048x2048 tier complete within 64 GB per die.
 | Item | Value |
 | --- | --- |
 | Hardware | Atlas 800I A3 |
-| Image | quay.io/ascend/vllm-omni:v0.34.0-a3 (sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b) |
+| Image | `quay.io/ascend/vllm-omni:v0.34.0-a3` (sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b) |
 | OS | Ubuntu 22.04.5 LTS |
 | Python | 3.12.13 |
 | vLLM / vLLM-Ascend | vLLM 0.34.0; vLLM-Ascend 0.19.1rc2.dev3635+g19c063b54 |
-| vLLM-Omni | 0.34.0+npu; tag v0.34.0; commit 06a28821a7f72bdb436c3df656b10f67fded0846 |
+| vLLM-Omni | 0.34.0+npu; tag v0.34.0; commit 06a28821a7f7 |
 | Runtime | CANN 9.3.0; torch_npu 2.10.0.post7; PyTorch 2.10.0+cpu; triton_ascend 3.6.0.post2 |
-| Driver | 25.5.0 |
+| Driver | Ascend HDK 25.5.0 |
 | Environment | PYTORCH_NPU_ALLOC_CONF=expandable_segments:True; VLLM_WORKER_MULTIPROC_METHOD=spawn |
 
 ## Command
@@ -145,14 +145,14 @@ All profiles add `--vae-use-tiling`. Use `npu-smi` to pick free dies; set `ASCEN
 
 ## Verification
 
-With the TP1 server running, smoke-test multi-image edit and decode `b64_json` to `verify.png`:
+From the repository root with the TP1 server running, smoke-test multi-image edit using the bundled test image and decode `b64_json` to `verify.png`:
 
 ```bash
 curl -sS http://127.0.0.1:8091/v1/images/edits \
   -F 'model=Qwen/Qwen-Image-Edit-2511' -F 'prompt=A ceramic teapot on a wooden table' \
   -F 'negative_prompt= ' -F 'size=1024x1024' -F 'num_inference_steps=40' \
   -F 'true_cfg_scale=4.0' -F 'guidance_scale=1.0' -F 'seed=42' \
-  -F 'response_format=b64_json' -F 'image=@ref1.png' \
+  -F 'response_format=b64_json' -F 'image=@tests/assets/qwen_image_edit/qwen_image_edit_2511_test1.png' \
   | python -c 'import base64, json, sys; open("verify.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
 
@@ -240,7 +240,7 @@ above reproduces the method with any manifest in this format.
 
 ### Peak HBM per die (npu-smi)
 
-| Model | Task | Parallelism | Resolution | NPU dies | Peak HBM/die |
+| Model | Task | Parallelism | Workload | NPU dies | Peak HBM/die |
 | --- | --- | --- | --- | ---: | ---: |
 | Qwen-Image-Edit-2511 | Multi-image edit | TP1 | 1024x1024, 3 img | 1 | 59.5 GB |
 | Qwen-Image-Edit-2511 | Multi-image edit | TP2 | 1024x1024, 3 img | 2 | 40.3 GB |
