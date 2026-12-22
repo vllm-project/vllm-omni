@@ -56,15 +56,12 @@ def _packed_query_ranges(attn_metadata: AttentionMetadata | None) -> tuple[Query
 
 
 def _use_npu_prefix_kv_slice(metadata: AttentionMetadata | None, key: torch.Tensor) -> bool:
-    """Select the dense API. Both packed paths still validate sequence boundaries."""
     op = os.environ.get("MINDIE_SD_FA_TYPE")
     if op == "ascend_laser_attention":
         return True
     if op not in (None, "fused_attn_score") or metadata is None or metadata.attn_mask is not None:
         return False
 
-    # Only the producer can certify a single real document with a padding
-    # suffix. Two cumulative lengths alone could also describe two requests.
     padding = metadata.packed_padding
     return (
         padding is not None
@@ -1557,8 +1554,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         from mindiesd import attention_forward
 
-        # For a single padded document, slicing K/V avoids both the quadratic
-        # mask and the TND varlen kernel. Laser also requires the dense API.
         extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
             query_ranges = _packed_query_ranges(attn_metadata)

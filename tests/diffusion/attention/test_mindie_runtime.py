@@ -13,6 +13,7 @@ from vllm_omni.diffusion.attention import layer as layer_mod
 from vllm_omni.diffusion.attention.backends import flash_attn, rainfusion_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata, VideoTokenLayout
 from vllm_omni.diffusion.attention.capabilities import ExecutionContext
+from vllm_omni.diffusion.attention.parallel.allgather_kv import AllGatherKVParallelAttention
 from vllm_omni.diffusion.data import AttentionSpec, BlockSparseAttentionSpec
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -263,6 +264,31 @@ def test_dense_packed_padding_slices_kv_without_laser_scaling(runtime, monkeypat
         "layout": "BNSD",
         "scale": impl.softmax_scale,
     }
+
+
+def test_dense_packed_allgather_kv_keeps_local_query_and_global_prefix(runtime, monkeypatch):
+    monkeypatch.delenv("MINDIE_SD_FA_TYPE", raising=False)
+    query = torch.randn(1, 4, 2, 64)
+    key, value = torch.randn(2, 1, 8, 2, 64)
+    group = Mock(allgather_rank=1, allgather_world_size=2)
+    group.all_gather.side_effect = [key, value]
+    q, k, v, metadata, _ = AllGatherKVParallelAttention(group).pre_attention(
+        query, key[:, 4:], value[:, 4:], packed_metadata(5, 5, 8, 8, method=None)
+    )
+    assert metadata.packed_padding.q_length == 1
+    assert metadata.packed_padding.kv_length == 5
+
+    impl = flash()
+    runtime.attention_forward = Mock(side_effect=lambda q, k, v, **kwargs: q)
+    path = impl.resolve_execution_path(ExecutionContext(platform="npu"), q, k, v, metadata)
+    assert path.path == "npu_prefix_kv_slice"
+    output = impl.forward_npu(q, k, v, metadata)
+    runtime.attention_forward.assert_called_once()
+    sent_q, sent_k, sent_v = runtime.attention_forward.call_args.args
+    assert sent_q is query
+    torch.testing.assert_close(sent_k, key[:, :5])
+    torch.testing.assert_close(sent_v, value[:, :5])
+    assert output.shape == query.shape
 
 
 @pytest.mark.parametrize("case", ["unpadded", "mask", "other_op"])
