@@ -88,27 +88,38 @@ def test_thinker_ngram_limits_drafts_before_accounting(
     assert booked_tokens == output.num_scheduled_tokens
 
 
-@pytest.mark.parametrize(
-    "stage,arch,method,expected",
-    [
-        ("llm", "MiniCPMO45OmniForConditionalGeneration", "dspark", "dspark"),
-        ("thinker", "Qwen3OmniMoeForConditionalGeneration", "dflash", "dflash"),
-        ("llm", "MiniCPMO45OmniForConditionalGeneration", "dflash", None),
-        ("thinker", "Other", "dflash", None),
-        ("tts", "MiniCPMO45OmniForConditionalGeneration", "dspark", None),
-    ],
-)
-def test_native_duplex_draft_policy_is_scoped(stage, arch, method, expected):
+@pytest.mark.parametrize("native_first", [True, False])
+@pytest.mark.parametrize("draft_owner", ["native", "chat"])
+@pytest.mark.parametrize("mixed", [True, False])
+def test_dspark_mixed_step_drops_drafts_before_booking(monkeypatch, native_first, draft_owner, mixed):
     scheduler = object.__new__(OmniARScheduler)
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(session_mode="duplex", model_stage=stage, architectures=[arch]),
+    scheduler.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            session_mode="duplex", model_stage="llm", architectures=["MiniCPMO45OmniForConditionalGeneration"]
+        ),
         scheduler_config=SimpleNamespace(async_scheduling=False),
-        speculative_config=SimpleNamespace(method=method),
+        speculative_config=SimpleNamespace(method="dspark"),
     )
-    scheduler.vllm_config = config
-    assert scheduler._duplex_draft_verifier() == expected
-    config.scheduler_config.async_scheduling = True
-    assert scheduler._duplex_draft_verifier() is None
-    config.scheduler_config.async_scheduling = False
-    config.model_config.session_mode = "turn"
-    assert scheduler._duplex_draft_verifier() is None
+    order = ["native", "chat"] if native_first else ["chat", "native"]
+    scheduler.requests = {
+        rid: SimpleNamespace(
+            resumable=False,
+            additional_information=serialize_additional_information(
+                {"duplex": {"data_plane": (rid if mixed else draft_owner) == "native"}}
+            ),
+        )
+        for rid in order
+    }
+    output = SimpleNamespace(
+        num_scheduled_tokens={rid: 4 if rid == draft_owner else 12 for rid in order},
+        total_num_scheduled_tokens=16,
+        scheduled_spec_decode_tokens={draft_owner: [1, 2, 3]},
+    )
+    booked = {}
+    monkeypatch.setattr(Scheduler, "_update_after_schedule", lambda self, out: booked.update(out.num_scheduled_tokens))
+    monkeypatch.setattr(OmniARScheduler, "_enforce_kstep_span_uniformity", lambda self, out: None)
+    monkeypatch.setattr(OmniARScheduler, "_trim_minicpmo45_terminal_drafts", lambda self, out: None)
+    scheduler._update_after_schedule(output)
+    assert booked == {rid: (1 if mixed else 4) if rid == draft_owner else 12 for rid in order}
+    assert output.total_num_scheduled_tokens == sum(booked.values())
+    assert output.scheduled_spec_decode_tokens == ({} if mixed else {draft_owner: [1, 2, 3]})

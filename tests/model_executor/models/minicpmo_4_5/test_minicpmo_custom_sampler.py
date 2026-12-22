@@ -144,8 +144,6 @@ def test_duplex_dspark_commits_only_matching_prefix_and_target_draw(monkeypatch)
 
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import sampling
 
-    # Four rows: accepted prefix plus bonus, first-token mismatch, stop
-    # inside an accepted prefix, and a request without drafts.
     NS = SimpleNamespace
     monkeypatch.setattr(sampling, "_sampling_context", lambda *_: None)
     monkeypatch.setattr(sampling, "get_num_sampled_and_rejected", lambda n, lens, cu, *_: (n, cu.diff() - n))

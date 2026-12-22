@@ -244,7 +244,6 @@ class DuplexDSparkVerifier:
             raise RuntimeError("Use a dedicated duplex endpoint for DSpark")
         offsets = b.cu_num_logits_np
         widths = offsets[1:] - offsets[:-1] - 1
-        # _metadata reads the committed prefix, not the proposed suffix.
         base = copy(b)
         base.num_scheduled_tokens = b.num_scheduled_tokens - widths
         active = [

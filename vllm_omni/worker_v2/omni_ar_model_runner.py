@@ -734,9 +734,6 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 and self.vllm_config.parallel_config.data_parallel_size == 1
                 and input_batch.is_prefilling_np.any()
             ):
-                # Synchronous MRv2 asks for drafts in post_step after the
-                # target result is dispatched, before scheduling another
-                # forward. Let the native sender build the prompt meanwhile.
                 self._pending_duplex_draft = (input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
             else:
                 self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
@@ -765,8 +762,6 @@ class OmniARModelRunner(OmniGPUModelRunner):
         ) and (
             self._omni_data_plane is None
             or uses_native_resumable_speech(self.model_config)
-            # A duplex VAD commit starts a fresh Thinker request. Pack every
-            # accepted embedding without enabling resumable segment replay.
             or (
                 spec.method == "dflash"
                 and getattr(self.model_config, "session_mode", "turn") == "duplex"

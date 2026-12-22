@@ -890,9 +890,6 @@ async def _pad_silence_until_stopped(
     padded = 0
     while not stop.is_set():
         try:
-            # A slow engine may still be processing the clip at EOF. Once
-            # unit receipts are negotiated, keep at most two silence units
-            # ahead of the completed input. Never throttle the source clip.
             if clip_units is not None:
                 completed = next(
                     (

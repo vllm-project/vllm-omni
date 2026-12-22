@@ -236,9 +236,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
         self._colocated_npu_duplex = False
         if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
-            # The isolated Thinker can use the same audio batching and
-            # frame preparation. Keep its own graph profile and leave the
-            # placement checks for automatic single-card setup intact.
             dedicated = additional_config.get("duplex_dedicated_preparation") is True
             if has_colocated_npu_duplex_placement(additional_config) or (
                 dedicated and getattr(vllm_config.model_config, "use_v2_model_runner", False)

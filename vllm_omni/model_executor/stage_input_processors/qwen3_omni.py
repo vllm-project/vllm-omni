@@ -693,9 +693,6 @@ def thinker2talker_async_chunk(
             committed_ids = expected
             thinker_emb = thinker_emb[: len(expected)]
         else:
-            # A fresh duplex prompt may already contain the seed at the
-            # head of the first verifier span. Consume it exactly once,
-            # before truncating the span to the scheduler's accepted delta.
             stream = transfer_manager.request_payload.get(request_id)
             if chunk_id == 1 and isinstance(stream, dict) and stream.pop(_SAMPLED_TEXT_STREAM, False):
                 committed_ids = committed_ids[1:]

@@ -70,9 +70,6 @@ def prepare_speculative_payload(
             seed = (input_positions[start] == prompt_lens[idx]) & valid.any()
             first = torch.where(seed, input_token_ids[start], -1).reshape(1)
             if early_sample:
-                # The first slot otherwise carries the previous decode tail.
-                # A finishing prefill has one committed sample. Partial
-                # prefills already have all their samples masked out.
                 first = torch.where(is_decode, first, samples[:1])
             ids = torch.cat((first, torch.where(valid, samples, -1)))
         indices.append(idx)

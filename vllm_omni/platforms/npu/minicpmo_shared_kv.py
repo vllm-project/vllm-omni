@@ -36,7 +36,6 @@ def can_share_minicpmo_kv(config: VllmConfig, specs: Iterable[KVCacheSpec]) -> b
     specs = tuple(specs)
     types = {type(spec) for spec in specs}
     if types != {AttentionSpec, MiniCPMO45DuplexWindowSpec}:
-        # Ascend 0.35 bridges full attention to its own compatibility spec.
         try:
             from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
         except ImportError:
