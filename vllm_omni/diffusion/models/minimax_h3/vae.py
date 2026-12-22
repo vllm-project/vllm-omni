@@ -242,7 +242,7 @@ def _load_audio_vae_encoder(
         )
     _remove_modules(model, _AUDIO_VAE_DECODER_MODULES)
     weights_path = component_dir / str(config["source_safetensors_path"])
-    encoder_prefixes = tuple(f"{name}." for name, _ in model.named_children())
+    encoder_prefixes = tuple(f"{name}." for name, child in model._modules.items() if child is not None)
     _load_selected_state_dict(model, weights_path, encoder_prefixes)
     model.eval()
     return component_cls(model)
@@ -1477,9 +1477,6 @@ class MiniMaxH3AudioVAE(nn.Module):
         if not {"encoder", "mean_proj", "decoder"}.issubset(children):
             reason = "missing encoder, mean_proj, or decoder child"
         elif len(children) != len(registered):
-            # ``named_children`` deduplicates, so a module registered under two
-            # names disappears from one side of the partition while the
-            # remaining stager still drives the same parameters.
             reason = "module registered under multiple names"
         elif {name for name, _ in self.remote.named_children()} != {"model"}:
             reason = "unexpected remote child layout"
