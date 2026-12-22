@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from typing import Any
 
 import torch
@@ -26,6 +26,49 @@ def _matches_repeated_block(
 
     parts = name.split(".")
     return len(parts) >= 2 and parts[-2] in repeated_block_attrs and parts[-1].isdigit()
+
+
+_ABSENT = object()
+
+
+def capture_regional_forward_state(model: nn.Module):
+    repeated_blocks = getattr(model, "_repeated_blocks", None)
+    if not repeated_blocks:
+        return None
+    repeated_block_attrs = getattr(model, "_layerwise_offload_blocks_attrs", [])
+    state = []
+    for name, submod in model.named_modules():
+        if _matches_repeated_block(name, submod, repeated_blocks, repeated_block_attrs):
+            entry = [
+                submod,
+                vars(submod).get("forward", _ABSENT),
+                vars(submod).get("_omni_original_forward", _ABSENT),
+                [],
+            ]
+            registry = getattr(submod, "_hook_registry", None)
+            for hook in getattr(registry, "_hooks", {}).values():
+                fn_ref = getattr(hook, "fn_ref", None)
+                if fn_ref is not None:
+                    entry[3].append((fn_ref, getattr(fn_ref, "original_forward", _ABSENT)))
+            state.append(entry)
+    return state
+
+
+def restore_regional_forward_state(state) -> None:
+    if state is None:
+        return
+    for submod, forward, original, hooks in state:
+        for key, value in (("forward", forward), ("_omni_original_forward", original)):
+            if value is _ABSENT:
+                vars(submod).pop(key, None)
+            else:
+                vars(submod)[key] = value
+        for fn_ref, value in hooks:
+            if value is _ABSENT:
+                if hasattr(fn_ref, "original_forward"):
+                    del fn_ref.original_forward
+            else:
+                fn_ref.original_forward = value
 
 
 def regionally_compile(

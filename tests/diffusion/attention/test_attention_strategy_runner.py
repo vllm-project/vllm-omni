@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Compilation budgets and warmup for scheduled attention layouts."""
 
+import inspect
+import types
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -172,3 +174,89 @@ def test_worker_reports_unexercised_component():
     assert status["second"]["layouts_pending"] == ("dense", "sparse")
     worker.attention_strategy_warmup(False)
     assert not first.warming and not second.warming
+
+
+def test_rebind_recompiles_every_layout_from_updated_forward(reset_compiler):
+    runner, backend, graphs, executions, eager_calls = make_runner(3)
+    runner.compile(backend=backend, dynamic=True)
+
+    def updated(self, x, *, attention_layout, tag="0"):
+        return x + 100 * attention_layout
+
+    runner._model.forward_with_attention_layout = types.MethodType(updated, runner._model)
+    runner.rebind_and_recompile(backend=backend, dynamic=True)
+    before = len(graphs)
+    for index in range(3):
+        x = torch.ones(4)
+        with layout(index, 3):
+            torch.testing.assert_close(runner(x), x + 100 * index)
+    assert len(graphs) > before
+    assert runner.warmup_status()["layouts_pending"] == ("0", "1", "2")
+
+
+def test_rebind_failure_restores_previous_layouts(monkeypatch):
+    runner, backend, graphs, executions, eager_calls = make_runner(3)
+    runner.compile(backend=backend, dynamic=True)
+    previous = runner._forwards
+    status = runner.warmup_status()
+    calls = 0
+
+    def fail_on_last_compile(forward, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise RuntimeError("last layout failed")
+        return forward
+
+    monkeypatch.setattr(torch, "compile", fail_on_last_compile)
+    with pytest.raises(RuntimeError, match="last layout failed"):
+        runner.rebind_and_recompile(backend=backend)
+    assert runner._forwards is previous
+    assert runner.compile_granularity == "full"
+    assert runner.warmup_status() == status
+
+
+def test_rebind_requires_compiled_runner():
+    runner = AttentionStrategyRunner(
+        SimpleNamespace(forward_with_attention_layout=lambda x, *, attention_layout: x + attention_layout),
+        ForwardStrategyPlan(("dense",), None, ()),
+    )
+    previous = runner._forwards
+    with pytest.raises(ValueError, match="not compiled"):
+        runner.rebind_and_recompile()
+    assert runner._forwards is previous
+
+
+def test_regional_rebind_restores_base_blocks_before_recompiling(monkeypatch):
+    seen = []
+
+    class Block(torch.nn.Module):
+        def forward(self, x):
+            return x + 1
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([Block(), Block()])
+            self._repeated_blocks = ["Block"]
+            self._layerwise_offload_blocks_attrs = []
+
+        def forward_with_attention_layout(self, x, *, attention_layout=None):
+            return self.blocks[0](x)
+
+    def fake_compile(forward, *args, **kwargs):
+        seen.append(forward)
+
+        def wrapped(*call_args, **call_kwargs):
+            return forward(*call_args, **call_kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(torch, "compile", fake_compile)
+    model = Model()
+    runner = AttentionStrategyRunner(model, ForwardStrategyPlan(("dense",), None, ()))
+    runner.compile(backend="fake", granularity="regional")
+    assert len(seen) == 2
+    runner.rebind_and_recompile(backend="fake", granularity="regional")
+    assert len(seen) == 4
+    assert all(inspect.ismethod(forward) for forward in seen[2:])

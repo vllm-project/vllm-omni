@@ -379,6 +379,7 @@ class AttentionStrategyRunner:
         self.compile_granularity: str | None = None
         self.warming = False
         self._warmed_layouts: set[int] = set()
+        self._regional_state = None
 
     @property
     def compiled(self) -> bool:
@@ -414,11 +415,13 @@ class AttentionStrategyRunner:
         options = getattr(self._model, "_attention_strategy_inductor_options", None) if backend == "inductor" else None
         compile_kwargs = {"options": options} if options is not None else {}
         if granularity == "regional":
-            from vllm_omni.diffusion.compile import regionally_compile
+            from vllm_omni.diffusion.compile import capture_regional_forward_state, regionally_compile
 
             repeated_blocks = getattr(self._model, "_repeated_blocks", ())
             if not any(type(module).__name__ in repeated_blocks for module in self._model.modules()):
                 raise ValueError("Regional attention strategies require declared repeated decoder blocks")
+            if self._regional_state is None:
+                self._regional_state = capture_regional_forward_state(self._model)
             regionally_compile(
                 self._model,
                 backend=backend,
@@ -445,6 +448,42 @@ class AttentionStrategyRunner:
             )
         self.compile_granularity = granularity
         self._warmed_layouts.clear()
+
+    def rebind_and_recompile(self, *, dynamic=True, backend="inductor", recompile_limit=8, granularity="full"):
+        if not self.compiled:
+            raise ValueError("Attention strategy forwards are not compiled")
+        forward = getattr(self._model, "forward_with_attention_layout", None)
+        if not callable(forward):
+            raise ValueError("Strategy models must implement forward_with_attention_layout and dispatch from forward")
+        previous = self._forwards, self.compile_granularity, self._warmed_layouts, self.warming
+        previous_state = self._regional_state
+        current_model = None
+        if self.compile_granularity == "regional":
+            from vllm_omni.diffusion.compile import capture_regional_forward_state, restore_regional_forward_state
+
+            current_model = capture_regional_forward_state(self._model)
+            restore_regional_forward_state(previous_state)
+        self._forwards = tuple(
+            partial(forward, attention_layout=layout) for layout in range(len(self.plan.layout_names))
+        )
+        self.compile_granularity = None
+        self._warmed_layouts = set()
+        try:
+            if granularity == "regional":
+                from vllm_omni.diffusion.compile import capture_regional_forward_state
+
+                self._regional_state = capture_regional_forward_state(self._model)
+            else:
+                self._regional_state = previous_state
+            self.compile(dynamic=dynamic, backend=backend, recompile_limit=recompile_limit, granularity=granularity)
+        except BaseException:
+            from vllm_omni.diffusion.compile import restore_regional_forward_state
+
+            if current_model is not None:
+                restore_regional_forward_state(current_model)
+            self._regional_state = previous_state
+            self._forwards, self.compile_granularity, self._warmed_layouts, self.warming = previous
+            raise
 
     def warmup_status(self):
         return {
