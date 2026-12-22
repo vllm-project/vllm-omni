@@ -1831,18 +1831,12 @@ def test_serve_parser_accepts_vae_tile_runner_flags() -> None:
     OmniServeCommand().subparser_init(subparsers)
     args = parser.parse_args(["serve", "fake-model", "--omni"])
     assert not hasattr(args, "vae_tile_batch_size")
-    assert args.vae_tile_graph is False
-    args = parser.parse_args(
-        [
-            "serve",
-            "fake-model",
-            "--omni",
-            "--vae-use-tiling",
-            "--vae-tile-graph",
-        ]
-    )
-    explicit = args.get_explicit_kwargs_dict()
-    assert explicit["vae_tile_graph"] is True
+    assert args.vae_tile_auto_batch is args.vae_tile_graph is False
+    for flag in ("vae_tile_auto_batch", "vae_tile_graph"):
+        option = flag.replace("_", "-")
+        for prefix, enabled in (("--", True), ("--no-", False)):
+            args = parser.parse_args(["serve", "fake-model", "--omni", "--vae-use-tiling", prefix + option])
+            assert args.get_explicit_kwargs_dict()[flag] is enabled
 
 
 def test_serve_parser_rejects_removed_shm_threshold_bytes() -> None:

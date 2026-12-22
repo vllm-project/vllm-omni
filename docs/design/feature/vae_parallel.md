@@ -443,11 +443,17 @@ def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
 
 ## Automatic image tile batching
 
-With `--vae-use-tiling`, compatible VAEs automatically batch independent image tiles
-on a single stream. The Worker selects a batch size for each compatible group.
-Graph replay is off by default. Use `--vae-tile-graph` to request it. If the
-platform lacks graph support, batching continues in eager mode. VAEs that
-have not declared support keep their native tiling path.
+Tiling alone keeps native execution and skips runner preparation. This also
+applies when tile parallelism enables tiling implicitly. To batch independent
+image tiles on a single stream, set `--vae-use-tiling` and choose one option.
+
+- `--vae-tile-auto-batch` enables eager batching.
+- `--vae-tile-graph` enables batching and requests graph replay. It works
+  without the auto-batch flag. If graphs are unavailable, batches run eagerly.
+
+The Worker selects a batch size per compatible group within its memory budget.
+Batching can increase peak memory and latency. Measure both on your workload
+before enabling it. VAEs without batching support keep native tiling.
 
 For a VAE using `DistributedVaeMixin`, enable `supports_tile_batch_decode` or
 `supports_tile_batch_encode` only for independent, stateless image tiles with

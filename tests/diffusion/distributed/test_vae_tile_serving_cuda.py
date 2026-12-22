@@ -61,6 +61,7 @@ def test_setup_vae_tile_runners_cuda(graph: bool, mocker: MockerFixture):
     worker.od_config = OmniDiffusionConfig(
         model="x",
         vae_use_tiling=True,
+        vae_tile_auto_batch=not graph,
         vae_tile_graph=graph,
         additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
     )

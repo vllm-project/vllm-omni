@@ -333,10 +333,11 @@ def test_vae_stack_tiles_roundtrip():
     assert _roundtrip_diffusion_config(model="x", vae_stack_tiles=False).vae_stack_tiles is False
 
 
-def test_vae_tile_runner_flags_roundtrip():
-    assert _roundtrip_diffusion_config(model="x").vae_tile_graph is False
-    od = _roundtrip_diffusion_config(model="x", vae_use_tiling=True, vae_tile_graph=True)
-    assert od.vae_tile_graph is True
+@pytest.mark.parametrize("flag", ["vae_tile_auto_batch", "vae_tile_graph"])
+def test_vae_tile_runner_flags_roundtrip(flag):
+    assert getattr(_roundtrip_diffusion_config(model="x"), flag) is False
+    od = _roundtrip_diffusion_config(model="x", vae_use_tiling=True, **{flag: True})
+    assert getattr(od, flag) is True
 
 
 def test_vae_encode_fast_path_roundtrip():

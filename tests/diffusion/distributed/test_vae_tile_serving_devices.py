@@ -73,6 +73,7 @@ def test_image_tile_serving(graph: bool, mixed: bool, step_execution: bool):
     worker.device = device
     worker.od_config = SimpleNamespace(
         vae_use_tiling=True,
+        vae_tile_auto_batch=not graph,
         vae_tile_graph=graph,
         step_execution=step_execution,
         additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},

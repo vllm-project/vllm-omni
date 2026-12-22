@@ -463,6 +463,7 @@ class OmniEngineArgs(EngineArgs):
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
     vae_stack_tiles: bool | None = None
+    vae_tile_auto_batch: bool | None = None
     vae_tile_graph: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
@@ -919,6 +920,7 @@ class OrchestratorArgs:
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_tile_auto_batch: bool = False
     vae_tile_graph: bool = False
     vae_fast_path: str = "lossless"
     vae_encode_fast_path: str = "lossless"
@@ -1010,6 +1012,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "vae_use_slicing",
         "vae_use_tiling",
         "vae_stack_tiles",
+        "vae_tile_auto_batch",
         "vae_tile_graph",
         "vae_fast_path",
         "vae_encode_fast_path",

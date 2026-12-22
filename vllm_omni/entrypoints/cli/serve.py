@@ -1137,12 +1137,21 @@ class OmniServeCommand(CLISubcommand):
             help="Enable VAE tiling for memory optimization (useful for mitigating OOM issues).",
         )
         omni_config_group.add_argument(
+            "--vae-tile-auto-batch",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help=(
+                "Automatically batch compatible VAE image tiles within the memory budget. "
+                "Requires --vae-use-tiling. Tiling alone keeps native execution."
+            ),
+        )
+        omni_config_group.add_argument(
             "--vae-tile-graph",
             action=argparse.BooleanOptionalAction,
             default=False,
             help=(
-                "Replay graphs for automatically batched image tiles on supported backends. "
-                "Requires --vae-use-tiling. Off by default. --no-vae-tile-graph forces eager."
+                "Enable automatic tile batching and request graph replay on supported backends. "
+                "Requires --vae-use-tiling. Without graph support, batches run eagerly."
             ),
         )
         omni_config_group.add_argument(

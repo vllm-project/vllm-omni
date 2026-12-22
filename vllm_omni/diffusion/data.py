@@ -1216,6 +1216,7 @@ class OmniDiffusionConfig:
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_tile_auto_batch: bool = False
     vae_tile_graph: bool = False
     # Wan VAE decoder fast path. ``"lossless"`` installs the bit-exact fused
     # kernels on every diffusers Wan VAE, ``"channels_last"`` additionally
@@ -1544,10 +1545,12 @@ class OmniDiffusionConfig:
         self.stage_input_payload_keys = tuple(self.stage_input_payload_keys)
         self.stage_input_optional_payload_keys = tuple(self.stage_input_optional_payload_keys)
         self.stage_output_payload_keys = tuple(self.stage_output_payload_keys)
-        if not isinstance(self.vae_tile_graph, bool):
-            raise TypeError(f"vae_tile_graph must be a bool, got {type(self.vae_tile_graph)!r}")
-        if self.vae_tile_graph and not self.vae_use_tiling:
-            raise ValueError("vae_tile_graph=True requires vae_use_tiling=True")
+        for name in ("vae_tile_auto_batch", "vae_tile_graph"):
+            enabled = getattr(self, name)
+            if not isinstance(enabled, bool):
+                raise TypeError(f"{name} must be a bool, got {type(enabled)!r}")
+            if enabled and not self.vae_use_tiling:
+                raise ValueError(f"{name}=True requires vae_use_tiling=True")
         if self.vae_spatial_temporal_chunk_size is not None and (
             isinstance(self.vae_spatial_temporal_chunk_size, bool)
             or not isinstance(self.vae_spatial_temporal_chunk_size, int)

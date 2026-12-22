@@ -1146,6 +1146,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_tile_auto_batch: bool = False
     vae_tile_graph: bool = False
     vae_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_encode_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"

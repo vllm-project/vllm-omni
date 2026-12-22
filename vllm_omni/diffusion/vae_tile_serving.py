@@ -103,6 +103,8 @@ def setup_vae_tile_runners(worker: DiffusionWorker) -> dict[str, Any] | None:
     config = getattr(worker, "od_config", None)
     if config is None or not getattr(config, "vae_use_tiling", False):
         return None
+    if not (config.vae_tile_auto_batch or config.vae_tile_graph):
+        return None
 
     pipeline = getattr(getattr(worker, "model_runner", None), "pipeline", None)
     vae = getattr(pipeline, "vae", None)
