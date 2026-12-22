@@ -21,6 +21,15 @@ For profile selection, start with TP1 on a single 64 GB die for the simplest dep
 
 ## Quick start
 
+### Download weights (optional)
+
+Pre-download the checkpoint to the host Hugging Face cache before starting the container, or skip this step to let `vllm serve` download it automatically online (for Turbo, use `Qwen/Qwen-Image-2.1-Turbo`):
+
+```bash
+pip install -U huggingface_hub
+hf download Qwen/Qwen-Image-2.1
+```
+
 ### Start the container
 
 Mount four free dies (check with `npu-smi`) so TP1, TP2, SP2, and SP4 can all run in the same container via `ASCEND_RT_VISIBLE_DEVICES`; for TP1 only, a single `--device /dev/davinci0` is enough.
