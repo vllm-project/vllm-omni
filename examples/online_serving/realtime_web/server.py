@@ -76,10 +76,9 @@ def _with_session_tools(text: str, tools: ToolExecutor) -> str:
     return text if updated is None else updated
 
 
-def _rotate_committed_frame(state: dict[str, Any], *, frame: str) -> None:
+def _reset_tool_turn(state: dict[str, Any], *, frame: str) -> None:
     """Bind ``frame`` to the next admitted response and start a new tool turn."""
     state["turn_frame"] = frame
-    state["last_frame"] = ""
     state["gen"] += 1
     state["count"] = 0
     state["awaiting_done"] = False
@@ -88,36 +87,11 @@ def _rotate_committed_frame(state: dict[str, Any], *, frame: str) -> None:
 
 
 def _admitted_frame_queue(state: dict[str, Any]) -> list[str]:
-    queued = state.get("admitted_frames")
-    if isinstance(queued, list):
-        return queued
-    queued = []
-    state["admitted_frames"] = queued
-    return queued
-
-
-def _queue_admitted_frame(state: dict[str, Any], frame: str) -> None:
-    _admitted_frame_queue(state).append(frame)
-
-
-def _take_admitted_frame(state: dict[str, Any]) -> str | None:
-    queued = _admitted_frame_queue(state)
-    if not queued:
-        return None
-    return str(queued.pop(0) or "")
+    return state.setdefault("admitted_frames", [])
 
 
 def _pending_client_commits(state: dict[str, Any]) -> list[tuple[str, str, str]]:
-    queued = state.get("client_commit_ack_ids")
-    if isinstance(queued, list):
-        return queued
-    queued: list[tuple[str, str, str]] = []
-    state["client_commit_ack_ids"] = queued
-    return queued
-
-
-def _set_client_commit_acks(state: dict[str, Any], pending: list[tuple[str, str, str]]) -> None:
-    state["client_commit_ack_ids"] = pending
+    return state.setdefault("client_commit_ack_ids", [])
 
 
 def _consume_client_commit_ack(
@@ -132,34 +106,27 @@ def _consume_client_commit_ack(
     snapshot taken at commit time.
     """
     pending = _pending_client_commits(state)
-    if event_id is not None:
-        for index, (commit_id, frame, cut) in enumerate(pending):
-            if commit_id == event_id:
-                pending.pop(index)
-                _set_client_commit_acks(state, pending)
-                if cut and input_id and input_id in _speech_input_frames(state):
-                    accepted_frame = _retire_speech_cut(state, input_id)
-                    if index == len(pending) and state.get("turn_frame") == frame:
-                        state["turn_frame"] = accepted_frame
-                    return accepted_frame
-                _retire_speech_cut(state, cut)
-                return frame
-        return None
     if not pending:
         return None
-    _, frame, cut = pending.pop(0)
-    _set_client_commit_acks(state, pending)
+    index = 0
+    if event_id is not None:
+        for index, (commit_id, _, _) in enumerate(pending):
+            if commit_id == event_id:
+                break
+        else:
+            return None
+    _, frame, cut = pending.pop(index)
+    if cut and input_id and input_id in _speech_input_frames(state):
+        accepted_frame = _retire_speech_cut(state, input_id)
+        if index == len(pending) and state.get("turn_frame") == frame:
+            state["turn_frame"] = accepted_frame
+        return accepted_frame
     _retire_speech_cut(state, cut)
     return frame
 
 
 def _speech_input_frames(state: dict[str, Any]) -> dict[str, str]:
-    stored = state.get("speech_input_frames")
-    if isinstance(stored, dict):
-        return stored
-    stored: dict[str, str] = {}
-    state["speech_input_frames"] = stored
-    return stored
+    return state.setdefault("speech_input_frames", {})
 
 
 def _last_speech_input_id(state: dict[str, Any]) -> str:
@@ -168,8 +135,12 @@ def _last_speech_input_id(state: dict[str, Any]) -> str:
 
 
 def _sync_speech_turn_frame(state: dict[str, Any]) -> None:
-    sticky = str(state.get("speech_turn_frame") or "")
-    if sticky and sticky not in _speech_input_frames(state).values():
+    stored = _speech_input_frames(state)
+    last_id, _ = state.get("last_append", (None, ""))
+    if last_id and last_id not in stored:
+        state.pop("last_append")
+    sticky = state.get("speech_turn_frame")
+    if sticky and sticky not in stored.values():
         state["speech_turn_frame"] = ""
 
 
@@ -204,32 +175,18 @@ def _retire_speech_cut(state: dict[str, Any], input_id: str) -> str:
     return frame
 
 
-def _speech_clear_cuts(state: dict[str, Any]) -> list[str]:
-    stored = state.get("speech_clear_cuts")
-    if isinstance(stored, list):
-        return stored
-    stored = []
-    state["speech_clear_cuts"] = stored
-    return stored
-
-
-def _mark_speech_clear_boundary(state: dict[str, Any]) -> None:
-    """Remember which speech JPEGs this forwarded clear should retire."""
-    _speech_clear_cuts(state).append(_last_speech_input_id(state))
-
-
 def _clear_speech_input_frames(state: dict[str, Any]) -> None:
     """Drop JPEGs up to the forwarded clear; keep appends sent after it.
 
     A ``cleared`` with no matching forwarded clear still drains the map, which
     is the backend-only path used by tests and by a reconnecting client.
     """
-    cuts = _speech_clear_cuts(state)
+    cuts = state.get("speech_clear_cuts")
     if cuts:
         _retire_speech_cut(state, cuts.pop(0))
         return
     _speech_input_frames(state).clear()
-    state["speech_turn_frame"] = ""
+    _sync_speech_turn_frame(state)
 
 
 def _assign_speech_append_event_id(state: dict[str, Any], event: dict[str, Any]) -> bool:
@@ -247,7 +204,7 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> bool:
     """Reset a follow-up on a user commit, and keep the newest camera frame.
 
     Frames seen since the previous commit belong to the turn this commit closes:
-    they move to ``turn_frame`` and ``last_frame`` starts empty, so a later
+    they move to ``turn_frame`` and ``last_append`` starts empty, so a later
     audio-only turn never reuses a frame from before the camera was turned off.
     A commit the backend does not admit must not replace the frame of a
     response that is already running, so the pending frame is copied onto a
@@ -256,8 +213,8 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> bool:
     Returns True when ``event`` gained an ``event_id`` the caller must forward.
     """
     if event.get("type") == "input_audio_buffer.commit":
-        frame = str(state.get("last_frame") or "")
-        _rotate_committed_frame(state, frame=frame)
+        _, frame = state.pop("last_append", (None, ""))
+        _reset_tool_turn(state, frame=frame)
         # Queue only after the backend admits this commit. An empty or aborted
         # commit is rejected with no ``committed`` event; pushing here would
         # leave that snapshot at the head for the next real turn.
@@ -266,10 +223,9 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> bool:
         cut = _last_speech_input_id(state) if event.get("is_speech") is not False else ""
         pending = _pending_client_commits(state)
         pending.append((event_id if isinstance(event_id, str) and event_id else "", frame, cut))
-        _set_client_commit_acks(state, pending)
         return False
     if event.get("type") == "input_audio_buffer.clear":
-        _mark_speech_clear_boundary(state)
+        state.setdefault("speech_clear_cuts", []).append(_last_speech_input_id(state))
         return False
     if event.get("type") != "input_audio_buffer.append":
         return False
@@ -279,15 +235,15 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> bool:
     mutated = False
     for frame in reversed(frames):
         if isinstance(frame, str) and frame:
-            state["last_frame"] = frame
+            speech_id = None
             # Vision-follow appends must not replace the JPEG of an in-flight
             # server-VAD turn that has no client commit of its own.
             if event.get("is_speech") is not False:
                 mutated = _assign_speech_append_event_id(state, event)
-                event_id = event.get("event_id")
-                if isinstance(event_id, str) and event_id:
-                    _speech_input_frames(state)[event_id] = frame
+                speech_id = event["event_id"]
+                _speech_input_frames(state)[speech_id] = frame
                 state["speech_turn_frame"] = frame
+            state["last_append"] = (speech_id, frame)
             return mutated
     return False
 
@@ -372,18 +328,18 @@ def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = N
     if related is not None:
         frame = _consume_client_commit_ack(state, related, input_id=input_id)
         if frame is not None:
-            _queue_admitted_frame(state, frame)
+            _admitted_frame_queue(state).append(frame)
         return
     if input_id is not None:
         frame = _retire_speech_cut(state, input_id)
-        if frame:
-            _rotate_committed_frame(state, frame=frame)
-        _queue_admitted_frame(state, frame)
-        return
-    last = str(state.get("speech_turn_frame") or state.get("last_frame") or "")
-    if last:
-        _rotate_committed_frame(state, frame=last)
-    _queue_admitted_frame(state, last)
+    else:
+        last_id, last_frame = state.get("last_append", (None, ""))
+        speech_frame = state.get("speech_turn_frame")
+        frame = speech_frame or last_frame
+        if last_id or not speech_frame:
+            state.pop("last_append", None)
+    _reset_tool_turn(state, frame=frame)
+    _admitted_frame_queue(state).append(frame)
 
 
 def _retire_commit_without_response(state: dict[str, Any], event: dict[str, Any]) -> None:
@@ -451,7 +407,6 @@ def _refuse_admitted_input(state: dict[str, Any], event_id: str | None) -> None:
     for index, (commit_id, _frame, _cut) in enumerate(pending):
         if commit_id == event_id:
             pending.pop(index)
-            _set_client_commit_acks(state, pending)
             return
     _drop_discarded_speech_append(state, event_id)
 
@@ -498,7 +453,6 @@ def _tool_followup_state(tools: ToolExecutor | None) -> dict[str, Any] | None:
         "final_answer": False,
         "inflight": 0,
         "inflight_gen": None,
-        "last_frame": "",
         "speech_turn_frame": "",
         "speech_input_frames": {},
         "speech_clear_cuts": [],
@@ -536,9 +490,9 @@ def _bind_admitted_frame(state: dict[str, Any], response_id: str | None) -> None
     frames = state.setdefault("frames_by_response", {})
     if response_id in frames:
         return
-    queued = _take_admitted_frame(state)
-    if queued is not None:
-        frames[response_id] = queued
+    queued = _admitted_frame_queue(state)
+    if queued:
+        frames[response_id] = queued.pop(0)
         return
     frame = _consume_client_commit_ack(state)
     frames[response_id] = frame if frame is not None else str(state.get("turn_frame") or "")

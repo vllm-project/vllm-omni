@@ -175,7 +175,7 @@ def test_aura_v2_thinker_admits_video_history_through_pruning(deploy_name):
     from vllm.config.multimodal import MultiModalConfig
 
     from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
-    from vllm_omni.model_executor.models.aura_omni.duplex.history import SessionHistory, apply_stage1_video_limit
+    from vllm_omni.model_executor.models.aura_omni.duplex.history import SessionHistory
     from vllm_omni.model_executor.models.aura_omni.qwen3_5 import AuraQwen3_5ProcessingInfo
 
     plan = _from_pipeline_key("aura_omni", deploy_config_path=get_deploy_config_path(deploy_name))
@@ -183,7 +183,6 @@ def test_aura_v2_thinker_admits_video_history_through_pruning(deploy_name):
     mm_config = MultiModalConfig(limit_per_prompt=args.get("limit_mm_per_prompt") or {})
     info = AuraQwen3_5ProcessingInfo(SimpleNamespace(get_mm_config=lambda: mm_config))
     history = SessionHistory(session_id="aura-video")
-    apply_stage1_video_limit(history, (args.get("limit_mm_per_prompt") or {}).get("video"))
     sizes = []
     for _ in range(history.max_video_rounds + 1):
         history.begin_user_turn("", video=object())

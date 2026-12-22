@@ -151,11 +151,21 @@ call is the whole turn, so the follow-up `response.create` is not rejected as
 process. Each finished turn commits the assistant text (silent turns commit
 `<|silent|>`); a user turn that carried frames keeps them and renders one video
 placeholder. Tool results are appended as `<tool_response>` user turns before
-the follow-up. Unset Stage1 ``limit_mm_per_prompt.video`` keeps the Qwen3-VL
-default 32/16 (17 clips remain, including the pending one). An explicit
-count is the processor's real cap: 8 becomes 8/4, and deploy yaml 45 becomes
-45/22. ``asr2aura`` reads that limit from the Stage1 ``target_model_config``
-the dispatcher injects.
+the follow-up.
+
+Idle camera turns can fill the video history even without speech. Before
+rendering a prompt, `asr2aura` counts the current clip alongside the stored
+clips and uses the Stage 1 model config supplied by the dispatcher. AURA
+keeps up to 45 clips and removes the oldest 30 on overflow, matching the
+native gateway and both shipped AURA v2 profiles. A larger processor limit
+does not increase this budget.
+
+When the processor allows fewer clips, AURA uses that lower limit and
+removes half the clips on overflow (rounded down, at least one). With no
+explicit `limit_mm_per_prompt.video`, Qwen3-VL defaults to 32 clips, so
+the 33rd turn retains 17 including the current clip. A limit of 8 retains
+5 on the ninth turn. A zero limit disables video and is incompatible with
+AURA's required camera input.
 
 ## Startup warmup
 
