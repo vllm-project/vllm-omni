@@ -68,7 +68,7 @@ vllm serve Qwen/Qwen-Image-Edit-2511 \
   --num-gpus 1 --enforce-eager --trust-remote-code --vae-use-tiling
 ```
 
-`--vae-use-tiling` keeps the VAE decode peak within 64 GB per die for every profile and the 2048x2048 tier. Measured requests use 40 steps, `true_cfg_scale=4.0`, and `guidance_scale=1.0`; the single-space `negative_prompt=" "` enables full two-branch true CFG (`do_true_cfg=True`) in `QwenImageEditPlusPipeline`, matching the official model card. For exact revision pinning or offline serving (`HF_HUB_OFFLINE=1`), see [Reproducibility](#reproducibility).
+`--vae-use-tiling` keeps the VAE decode peak within 64 GB per die for every profile and the 2048x2048 tier. Measured requests use 40 steps, `true_cfg_scale=4.0`, and `guidance_scale=1.0`; the single-space `negative_prompt=" "` enables full two-branch true CFG (`do_true_cfg=True`) in `QwenImageEditPlusPipeline`, matching the official model card.
 
 ### Verification
 
@@ -99,7 +99,7 @@ Repeat `-F 'image=@...'` to pass up to 4 condition images.
 
 All profiles add `--vae-use-tiling`.
 
-Reuse the container started above (it already mounts `davinci0`–`davinci3`); inside it, launch the SP4 server:
+Stop the TP1 server with `Ctrl+C` first (both examples bind port 8091), then reuse the same container (it already mounts `davinci0`–`davinci3`) to launch the SP4 server:
 
 ```bash
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -252,12 +252,6 @@ PYTHONPATH=/tmp/aiohttp_timeout python3 benchmarks/diffusion/diffusion_benchmark
   ```
 
   `RepoDigests` is the immutable registry digest, not Docker's local `.Id`.
-- **Pinned revision / offline**: with `HF_HUB_OFFLINE=1` or for exact reproduction, pin `Qwen/Qwen-Image-Edit-2511@6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9`. Pre-cache on the host before starting the container (visible through the HF-cache mount), then add `--revision 6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9` to `vllm serve`:
-
-  ```bash
-  hf download Qwen/Qwen-Image-Edit-2511 --revision 6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9
-  ```
-
 - **Scope**: only A3 on `quay.io/ascend/vllm-omni:v0.34.0-a3` is in scope; other hardware and images are out of scope.
 
 ## Notes
