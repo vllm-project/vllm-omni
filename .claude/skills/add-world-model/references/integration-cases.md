@@ -8,7 +8,7 @@ revisions; they were not rerun while writing this skill.
 
 ## Source index
 
-| Case | PR | Inspected head SHA | Relevant decisions |
+| Case | PR | Inspected revision | Relevant decisions |
 | --- | --- | --- | --- |
 | Hy-Nomas | [#9338](https://github.com/vllm-project/vllm-omni/pull/9338) | `257856d3afce694803f83fd60674f292b7a34583` | Modular loading, adapter isolation, parity, continuation, SP/offload. |
 | Initial LingBot-World 2.0 draft | [#5022](https://github.com/vllm-project/vllm-omni/pull/5022) | `be7770f011b05ccd400335870c8ca7f9e8bd35ef` | Checkpoint, camera, condition, CPU versus device qualification. |
@@ -19,11 +19,13 @@ revisions; they were not rerun while writing this skill.
 | TaoMate-H3 streaming | [#8268](https://github.com/vllm-project/vllm-omni/pull/8268) | `609479c6d589350b49a6209cae73b6323bc0c554` | Segmented KV, LoRA reuse, teacher/student, hold/abort. |
 | TaoMate-H3 full request and audio | [#8676](https://github.com/vllm-project/vllm-omni/pull/8676) | `79e3896a81a2dfbe1aeb415cdef87d1f35f9ca92` | Complete A/V, codec buffering, content and timestamp contracts. |
 | TaoMate-H3 performance | [#8919](https://github.com/vllm-project/vllm-omni/pull/8919) | `9c8bd6e2648cb2e544ea57bd454adbc001d3cb53` | Clean timing, replay proof, async cleanup, revision-scoped evidence. |
-| Vidu S3 baseline and realtime | [#11808](https://github.com/vllm-project/vllm-omni/pull/11808), [#11813](https://github.com/vllm-project/vllm-omni/pull/11813) | `52b317d9e92fb5aa4ff092d5188d88f36ace5c16` | Causal Avatar/Editing pipelines, AR-Diffusion streaming, shared entry-point guards. |
-| Vidu S3 multi-hardware drift | [#11831](https://github.com/vllm-project/vllm-omni/pull/11831), [#11950](https://github.com/vllm-project/vllm-omni/pull/11950), [#11976](https://github.com/vllm-project/vllm-omni/pull/11976), [#11862](https://github.com/vllm-project/vllm-omni/pull/11862), [#12362](https://github.com/vllm-project/vllm-omni/pull/12362) | `defbb89510780fa2c3ea0641b8271730d44ac136` | Cross-layer hardware switch, submodule dispatch drift, config/platform discipline. |
+| Vidu S3 baseline and realtime | [#11808](https://github.com/vllm-project/vllm-omni/pull/11808), [#11813](https://github.com/vllm-project/vllm-omni/pull/11813) | `52b317d9e92fb5aa4ff092d5188d88f36ace5c16` (merge of #11813) | Causal Avatar/Editing pipelines, AR-Diffusion streaming, shared entry-point guards. |
+| Vidu S3 Pro backbone | [#12113](https://github.com/vllm-project/vllm-omni/pull/12113) | `244b5fb75ecf2c75db1dc6ae05de8c4b7589a89c` (merge of #12113) | INT8 weight expansion and expert residency. |
+| Vidu S3 multi-hardware drift | [#11831](https://github.com/vllm-project/vllm-omni/pull/11831), [#11950](https://github.com/vllm-project/vllm-omni/pull/11950), [#11976](https://github.com/vllm-project/vllm-omni/pull/11976), [#11862](https://github.com/vllm-project/vllm-omni/pull/11862), [#12172](https://github.com/vllm-project/vllm-omni/pull/12172), [#12362](https://github.com/vllm-project/vllm-omni/pull/12362) | `defbb89510780fa2c3ea0641b8271730d44ac136` (merge of #12362) | Cross-layer hardware switch, submodule dispatch drift, config/platform discipline. |
 
-Use the SHAs to recover historical behavior. Check current source before
-treating any case as the implementation pattern for a new integration.
+The SHAs identify point-in-time snapshots. PRs #9338, #8676, and #8919 received
+further commits after inspection. The Vidu S3 rows identify commits on `main`
+that include the listed changes. Check current source before reusing a pattern.
 
 ## Hy-Nomas: component ownership and execution modes
 
@@ -129,10 +131,8 @@ earlier measured parent/candidate, not the inspected review-fix head; see
 
 ## Vidu S3: multi-hardware boundaries and configuration discipline
 
-Rapid parallel ports across CUDA, ROCm, MUSA, Ascend 910B4, and Ascend 950DT
-([#11808](https://github.com/vllm-project/vllm-omni/pull/11808) through
-[#12362](https://github.com/vllm-project/vllm-omni/pull/12362)) exposed four
-recurring failure modes when hardware optimizations accumulate across many PRs:
+The Vidu S3 ports across CUDA, ROCm, MUSA, Ascend 910B4, and Ascend 950DT
+illustrate why each optimization needs a check at the point of use.
 
 - **Cross-layer hardware switches and chip-specific flags.** PR #11831 tied
   Avatar DAC placement, Ascend operator dispatch, process-global TorchNPU
@@ -148,15 +148,27 @@ recurring failure modes when hardware optimizations accumulate across many PRs:
   realtime probing already used `current_omni_platform.get_device_memory`;
   and mixed `device.type == "cuda"`, `is_cuda`, and `current_omni_platform.is_cuda()`
   checks blurred NVIDIA CUDA and ROCm boundaries.
-- **Silent numerical and state-machine divergence.** PR #11831 selected CPU RNG
-  on NPU versus device RNG on GPU in the refiner (while backbones used CPU RNG
-  everywhere), switched 910B `Int8Linear` to W8A16 while keeping W8A8 on
-  A5/GPU, and used mutated `weight.dtype` (`uint8`/`int8`/`int32`) to route
-  `W4A8Linear` backends. Separate PRs also introduced truncation versus
-  round-to-nearest uint8 frame conversion between offline and streaming paths.
-- **Configuration validation and entry-point coupling.** Across #11813–#12362,
-  private `model_config` keys grew to 15 options with uneven validation:
-  `stage_residency` was validated only when `step_execution=True` yet read in
-  offline `load_backbone`, `sm90_int8_kernel` silently fell back on unsupported
-  hardware whereas `fp8_linear` failed fast, and the shared video HTTP helper
-  rejected `"ViduS3Pipeline"` by class name instead of a capability attribute.
+- **Numerical differences.** In #11831 the refiner used CPU RNG on NPU and
+  device RNG on GPU, while both backbones used CPU RNG. The accelerated
+  910B4 Avatar path used W8A16 for eligible `Int8Linear` calls. Check activation
+  precision alongside the weight format and compare truncation versus rounding
+  when offline and streaming paths convert frames to uint8.
+- **Weight layout and dispatch.** In #11831,
+  [`W4A8Linear`](https://github.com/vllm-project/vllm-omni/blob/8e9ac1370959aebd2a6511cec4e91f7387affcba/vllm_omni/diffusion/models/vidu_s3/layers.py#L252-L274)
+  selected the native G16 kernel for `int32` weights and otherwise used packed
+  `uint8` weights. PR #12113 added
+  [`use_int8_weight()` and the `int8` branch](https://github.com/vllm-project/vllm-omni/blob/244b5fb75ecf2c75db1dc6ae05de8c4b7589a89c/vllm_omni/diffusion/models/vidu_s3/layers.py#L326-L347).
+  Check the selected kernel after weight conversion.
+- **Residency at load time.** Vidu S3 validated `stage_residency` only in
+  stepwise mode. Realtime resolved `"auto"` before `load_backbone`, while
+  offline passed it through. With `expert_int8_weights=True` on CUDA, Pro
+  W4A8 experts expanded to INT8 only for `"resident"`. Offline `"auto"` kept
+  them packed. Check the effective policy and expert dtype in both modes.
+- **VAE acceleration.** In #12172, `enable_vae_fast_path=False` skipped
+  `apply_vae_fast_paths` when loading the Wan codec. The pipeline warned only
+  when `vae_fast_path` or `vae_encode_fast_path` requested `"channels_last"`.
+  Verify which encode and decode hooks were installed before timing the codec.
+- **Configuration and entry points.** On unsupported hardware,
+  `sm90_int8_kernel` silently fell back while `fp8_linear` failed fast. The
+  shared video HTTP helper rejected `"ViduS3Pipeline"` by class name instead
+  of checking a capability attribute.

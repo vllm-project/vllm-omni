@@ -89,6 +89,15 @@ reject unexpected, duplicate, missing, or incompatible required weights.
 Audit camera/action/adapter parameters separately when a training loader
 permits them to remain randomly initialized.
 
+For lazy loading, inspect the parameters registered before `load_weights`.
+With `weights_sources = []`, `DiffusersPipelineLoader` still expects every
+registered parameter except those marked `is_checkpoint_optional=True`.
+If all parameters are optional or created later, the missing-weight check
+can pass with an empty expected set. For components that
+[load their own weights](https://github.com/vllm-project/vllm-omni/blob/defbb89510780fa2c3ea0641b8271730d44ac136/vllm_omni/diffusion/models/vidu_s3/pipeline_vidu_s3.py#L688-L727),
+omit a required tensor from a test shard and verify that the component
+loader rejects it on first use.
+
 Test remapping with small real weight files, inspect the released index, and
 check every constructed parameter's device and dtype. Constructor arguments
 alone do not prove that nested modules received them.
@@ -135,15 +144,21 @@ checks that cross the actual state boundaries in the next step.
 
 Reuse shared category examples, typed request protocols, deploy schemas, and
 existing output transport. Keep checkpoint names, model class names, and model
-algorithms out of shared runners and HTTP entry points; declare endpoint or
-pipeline capability via metadata or interface attributes instead of checking a
-specific class name. For every requested mode, verify the effective engine and
-resolved `diffusion_model_runner_cls` separately, along with `step_execution`,
-`streaming_output`, and the returned payload. Current shipped AR deploys use
-the default `DiffusionEngine` with an explicit `ARDiffusionModelRunner` where
-session KV binding is needed ([#11230](https://github.com/vllm-project/vllm-omni/pull/11230)). Neither execution flag proves that KV is bound;
-test that a continuation reuses the intended session state and that the
-runner releases it on completion or abort.
+algorithms out of shared runners and HTTP entry points. Declare endpoint or
+pipeline capabilities through metadata or interface attributes.
+
+Shipped AR deployments select `ARDiffusionModelRunner` in two ways. For new
+models that need session KV binding, prefer setting `diffusion_model_runner_cls`
+explicitly on the default `DiffusionEngine`, as in
+[#11230](https://github.com/vllm-project/vllm-omni/pull/11230). Other deployments
+select `ARDiffusionEngine` via `engine_backend` and inherit its default runner.
+Before reusing a deployment, check the pipeline's engine requirements and
+resolve the runner using the [precedence rules](references/repository-map.md#runner-selection).
+
+For each mode, verify the effective engine, runner, `step_execution`,
+`streaming_output`, and returned payload. Neither flag proves KV binding.
+Test that a continuation reuses the intended session KV and that completion
+or abort releases it.
 
 Keep per-session VAE temporal state and honor stable-frame/lookahead rules.
 Check normal final flush and cancellation separately. If audio is requested,

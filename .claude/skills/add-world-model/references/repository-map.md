@@ -9,11 +9,11 @@ dispatch, or cross-call decoder interface.
 | Concern | Starting point |
 | --- | --- |
 | Contribution and model rules | `docs/contributing/README.md`, `docs/contributing/model/README.md`. |
-| Discovery and aliases | `vllm_omni/diffusion/utils/hf_utils.py`, `model_metadata.py`, `registry.py`. |
+| Discovery and aliases | `vllm_omni/diffusion/utils/hf_utils.py`, `vllm_omni/diffusion/model_metadata.py`, `vllm_omni/diffusion/registry.py`. |
 | Components and weights | `vllm_omni/diffusion/model_loader/`, adjacent `load_weights` and `WeightsMapper` implementations. |
 | Component, step, and interaction protocols | `vllm_omni/diffusion/models/interface.py`. |
 | AR capabilities and KV geometry | `vllm_omni/experimental/ar_diffusion/capability.py`. |
-| Typed ticks and AR KV binding | `vllm_omni/experimental/ar_diffusion/`: `tick_protocol.py`, `session.py`, `consumer.py`, and `runner.py`. See `engine.py` for legacy engine selection. |
+| Typed ticks and AR KV binding | `vllm_omni/experimental/ar_diffusion/`: `tick_protocol.py`, `session.py`, `consumer.py`, and `runner.py`. See `engine.py` for the default runner of `ARDiffusionEngine`. |
 | Physical KV storage | The same directory's `kv_cache/{manager,state,segmented,paged_attention}.py`. |
 | Step scheduling and execution | `vllm_omni/diffusion/sched/step_scheduler.py` owns waits and deadlines. In `vllm_omni/diffusion/worker/`, `diffusion_model_runner.py` dispatches wait/resume hooks and `chunk_executor.py` advances grouped steps. |
 | Public model parameters | `vllm_omni/model_extras/` and `vllm_omni/diffusion/interaction/`. |
@@ -26,10 +26,20 @@ dispatch, or cross-call decoder interface.
 Read the branch-local
 [AR capability design](../../../../docs/design/ar_diffusion_pipeline_capability.md)
 and [realtime design](../../../../docs/design/feature/realtime_ar_diffusion.md)
-alongside the source when changing state ownership or serving behavior. See
-[diffusion runtime](../../../../docs/design/module/diffusion/diffusion_runtime.md)
-for runner precedence: explicit `diffusion_model_runner_cls`, then the selected
-engine's runner default, then the platform default.
+alongside the source when changing state ownership or serving behavior.
+
+## Runner selection
+
+Start in `vllm_omni/diffusion/worker/diffusion_worker.py`. On `main` the worker
+calls `DiffusionEngine.resolve_model_runner_class` in
+`vllm_omni/diffusion/diffusion_engine.py`. Older workers resolve the runner
+inline. The [diffusion runtime](../../../../docs/design/module/diffusion/diffusion_runtime.md)
+checks the explicit `diffusion_model_runner_cls` first, then the selected
+engine's `default_diffusion_model_runner_cls`, and finally the platform default.
+
+Check the pipeline's validation separately. For example, Vidu S3
+[requires the AR engine](https://github.com/vllm-project/vllm-omni/blob/defbb89510780fa2c3ea0641b8271730d44ac136/vllm_omni/diffusion/models/vidu_s3/pipeline_vidu_s3.py#L1291-L1296)
+for step execution even if another engine would select the same runner.
 
 ## Search commands
 
