@@ -2689,8 +2689,8 @@ class DuplexSessionRunner:
             on_append_accepted=on_append_accepted,
             on_append_prepared=self.memory.preempt_for_submission if interactive else None,
             before_append=before_append,
-            on_item_weight_refusal=(
-                self.tool_input.item_weight_refusal_handler()
+            on_item_refusal=(
+                self.tool_input.item_refusal_handler()
                 if self.tool_input.replaying_item
                 and (pcm_reservation is not None or retained_committed_payload is not None)
                 else None

@@ -81,11 +81,12 @@ class AppendAttempt:
     unanswered_source_ids: tuple[int, ...] = ()
     capacity_refused: bool = False
     weight_sync_refused: bool = False
-    on_item_weight_refusal: Callable[[AppendAttempt], None] | None = None
+    item_capacity_refusals: int = 0
+    on_item_refusal: Callable[[AppendAttempt], None] | None = None
 
     @property
-    def waiting_for_weights(self) -> bool:
-        return self.on_item_weight_refusal is not None and self.weight_sync_refused
+    def item_retry_pending(self) -> bool:
+        return self.on_item_refusal is not None and self.capacity_refused
 
     def still_owns_audio(self) -> bool:
         if self.pcm_reservation is not None:
@@ -159,7 +160,7 @@ class AppendAttempt:
             append_ok = done.result()
         except Exception:
             append_ok = False
-        if not append_ok and not self.waiting_for_weights:
+        if not append_ok and not self.item_retry_pending:
             self.discard_retained_audio()
 
     def clear_pending_silence(self, done: asyncio.Task[bool]) -> None:
@@ -229,8 +230,9 @@ class AppendAttempt:
         # The retain's first submission is the model's first look at that audio;
         # only a later one resubmits audio it already consumed.
         replays_retained = (
-            consumes_retained and model_state.committed_audio_consume_started and not self.waiting_for_weights
+            consumes_retained and model_state.committed_audio_consume_started and not self.item_retry_pending
         )
+        self.capacity_refused = False
         self.weight_sync_refused = False
         if consumes_retained:
             # Mark before await so a concurrent commit cannot merge this PCM into
@@ -284,9 +286,12 @@ class AppendAttempt:
         except asyncio.CancelledError:
             raise
         except DuplexInputCapacityError as exc:
+            self.capacity_refused = True
             self.weight_sync_refused = isinstance(exc, DuplexWeightSyncInProgressError)
-            if self.weight_sync_refused and self.on_item_weight_refusal is not None:
-                self.on_item_weight_refusal(self)
+            if self.on_item_refusal is not None:
+                if not self.weight_sync_refused:
+                    self.item_capacity_refusals += 1
+                self.on_item_refusal(self)
             else:
                 self.abandon(reason=exc.code, discard_pcm=self.weight_sync_refused)
                 if (
@@ -295,7 +300,6 @@ class AppendAttempt:
                     and session.epoch == self.epoch
                 ):
                     session.restore_unanswered_user_sources(self.unanswered_source_ids)
-                self.capacity_refused = True
                 self.out.emit_error(exc.code, str(exc), retryable=True)
             # Already queued successors keep their failed predecessor. A new
             # client commit may retry admission without a poisoned append tail.

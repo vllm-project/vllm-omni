@@ -955,6 +955,60 @@ async def test_weight_sync_during_item_commit_preserves_partial_frame(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fence", ["none", "before", "between"])
+@pytest.mark.parametrize("exhaust", [False, True])
+async def test_item_commit_capacity_retry_preserves_audio_and_budget(monkeypatch, fence, exhaust):
+    from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+
+    clock = FakeClock(10.0)
+    timers = FakeTimerScheduler()
+    async with buffered(monkeypatch, clock=clock, timers=timers) as h:
+        first = append_audio(samples=1280, value=0.25)
+        tail = append_audio(samples=640, value=0.5)
+        later = append_audio(samples=1280, value=0.75)
+        await h.run(audio_item(first, tail))
+        await deliver(h, nvc_function_token=[12])
+        if fence == "before":
+            with block_weights(h, monkeypatch, at_submit=True):
+                await tick(h)
+                assert h.manager.weight_sync_fence.refusal() is not None
+        h.port.fail_submit = DuplexInputCapacityError("full")
+        await tick(h)
+        assert h.session.pending_input_bytes == len(tail.audio)
+        assert h.session.pending_input_turns == 0
+        assert timers.pending_delays() == pytest.approx([0.08])
+        await h.run(later)
+        if fence == "between":
+            with block_weights(h, monkeypatch, at_submit=True):
+                clock.advance(0.08)
+                timers.fire_all()
+                await h.settle()
+                assert h.manager.weight_sync_fence.refusal() is not None
+        if not exhaust:
+            h.port.fail_submit = None
+        clock.advance(0.08)
+        timers.fire_all()
+        await h.settle()
+        assert sum(e.type == "input_audio_buffer.committed" and e.item_id == "spoken" for e in h.events) == 1
+        assert not any(getattr(e, "code", None) == "input_capacity_exceeded" for e in h.events)
+        if exhaust:
+            assert h.runner.closing
+            assert any(getattr(e, "code", None) == "tool_reply_stalled" for e in h.events)
+            assert any(e.type in {"session.closed", "session.expired"} for e in h.events)
+            assert len(h.port.submissions) == 1
+        else:
+            assert h.session.pending_input_bytes == len(later.audio)
+            await deliver(h, nvc_function_token=[12])
+            await tick(h)
+            assert [decode_pcm_f32le(p) for p in submitted_payloads(h)] == [
+                first.audio,
+                tail.audio + bytes(640 * 4),
+                later.audio,
+            ]
+        assert h.session.pending_input_bytes == h.session.pending_input_turns == 0
+
+
+@pytest.mark.asyncio
 async def test_clear_retires_weight_blocked_item_before_reopening(monkeypatch):
     async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
         part = append_audio(samples=1280, value=0.25)
@@ -974,7 +1028,9 @@ async def test_clear_retires_weight_blocked_item_before_reopening(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_first", [False, True])
 @pytest.mark.parametrize("split", [False, True])
-async def test_cancel_retires_weight_refusal_before_failure_tick(monkeypatch, cancel_first, split):
+@pytest.mark.parametrize("weight_sync", [False, True])
+async def test_cancel_retires_item_refusal_before_failure_tick(monkeypatch, cancel_first, split, weight_sync):
+    from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
     from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncInProgressError
 
     async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
@@ -997,7 +1053,9 @@ async def test_cancel_retires_weight_refusal_before_failure_tick(monkeypatch, ca
             h.submit(commands.CancelResponse())
             if cancel_first:
                 await asyncio.wait_for(cleared.wait(), timeout=1)
-            raise DuplexWeightSyncInProgressError("sync")
+            if weight_sync:
+                raise DuplexWeightSyncInProgressError("sync")
+            raise DuplexInputCapacityError("full")
 
         monkeypatch.setattr(h.runner.tool_input, "clear", on_clear)
         monkeypatch.setattr(h.runner.model, "append_runtime_input", refuse)

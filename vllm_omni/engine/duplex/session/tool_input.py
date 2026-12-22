@@ -205,7 +205,7 @@ class NativeToolInput:
                 break
         return True
 
-    def item_weight_refusal_handler(self) -> Callable[[AppendAttempt], None]:
+    def item_refusal_handler(self) -> Callable[[AppendAttempt], None]:
         """Transfer ownership before a cancel or clear can overtake the failure tick."""
         generation = self.generation
 
@@ -370,12 +370,14 @@ class NativeToolInput:
                     self.wake()
                 return
             self.inflight = False
-            if failed.waiting_for_weights:
-                if self._paused_item is failed:
+            if failed.item_retry_pending:
+                if self._paused_item is not failed:
+                    self.wake()
+                elif failed.item_capacity_refusals > 1:
+                    self._close_stalled("The acknowledged audio frame exceeded input capacity on retry")
+                else:
                     self.deadline = session._clock() + period_s
                     self.timer = self._timer(period_s)
-                else:
-                    self.wake()
                 return
             if (
                 failed.capacity_refused

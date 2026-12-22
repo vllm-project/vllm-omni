@@ -2413,12 +2413,15 @@ resubmit the rolled-back PCM. A complete rolled-back frame goes first when
 another microphone packet is queued.
 
 A weight-sync refusal discards a raw microphone frame for the client to resend.
-Once the server acknowledges a user audio item, it owns the replay. If weight
-sync starts during submission, the server retains that frame and its byte
-reservation until the gate reopens. The same rule covers a partial frame
-flushed by the implicit commit. Resuming the frame neither repeats the commit
-nor asks the client to resend the item. Generated frames also wait for the
-gate to reopen without spending the capacity retry.
+Once the server acknowledges a user audio item, it owns the replay. It keeps
+each refused frame and its byte reservation ahead of later input, including
+a partial final frame flushed by the implicit commit. An ordinary capacity
+refusal gets one retry after a frame period. A second refusal closes the
+session with `tool_reply_stalled` and releases the queued input. Weight sync
+pauses submission until the gate reopens and neither spends nor resets that
+retry. Resuming a frame does not repeat the commit or require a client resend.
+Generated frames also wait for the gate to reopen without spending the capacity
+retry.
 Accepted forced result tokens receive their own
 exact frame allowance, retained after
 worker queue retirement. Returning to the tool wait ends that allowance.
