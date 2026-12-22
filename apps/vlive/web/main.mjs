@@ -8,6 +8,12 @@ const SAMPLE_RATE = 16_000;
 const MAX_UNSENT_BYTES = 256 * 1024;
 const OPEN_TIMEOUT_MS = 30_000;
 const CLOSE_TIMEOUT_MS = 1000;
+const CHUNK_MS = 32;
+const TRIM_CHUNKS = 12;
+const RECENT_CHUNKS = 32;
+const KEPT_CHUNKS = 100;
+const SAME_REQUEST_GAP = 62;
+const PAUSE = Array(22).fill(new ArrayBuffer(1024));
 const SERVER_BUSY = 'The server is busy with another session. Close that one, or press Start again in a minute.';
 const OUTCOMES = {
   hit: (row) => `clicked the ${row.colour} square`,
@@ -100,13 +106,25 @@ class Session {
   #audio = null;
   #socket = null;
   #ended = false;
+  #url = null;
+  #chunks = [];
+  #said = [];
+  #from = null;
+  #until = -Infinity;
+  #waiting = null;
+  #replayedMs = 0;
+  #burst = 0;
 
   constructor(model) {
     this.model = model;
     this.ready = false;
     this.agent = new Agent({
       screen,
-      note,
+      note: (kind, fields) => {
+        this.#remember(kind, fields?.ms);
+        note(kind, fields);
+      },
+      restart: () => this.#restart(),
       send: (event) => this.#send(event),
       screenshot: () => canvas.toDataURL('image/jpeg', 0.9),
       end: (reason) => this.end(reason),
@@ -136,6 +154,39 @@ class Session {
     }
   }
 
+  #remember(kind, ms) {
+    if (kind === 'speech_started') this.#from = ms < this.#replayedMs ? null : Math.floor(ms / CHUNK_MS);
+    else if (kind === 'speech_stopped' && this.#from !== null) {
+      const until = Math.ceil(ms / CHUNK_MS);
+      const continued = this.#from - this.#until < SAME_REQUEST_GAP;
+      this.#said = [...(continued ? this.#said : []), ...this.#chunks.slice(this.#from, until - TRIM_CHUNKS)];
+      this.#until = until;
+      this.#from = null;
+    }
+  }
+
+  #restart() {
+    const old = this.#socket;
+    this.#socket = null;
+    this.ready = false;
+    this.#waiting = this.#chunks.slice(-RECENT_CHUNKS);
+    old.onmessage = ({ data }) => JSON.parse(data).type === 'session.closed' && old.close();
+    old.onclose = () => this.#ended || this.#connect(this.#url);
+    old.send(JSON.stringify({ type: 'session.close' }));
+    setTimeout(() => old.close(), CLOSE_TIMEOUT_MS);
+  }
+
+  #replay() {
+    const live = this.#waiting;
+    this.#waiting = null;
+    this.#chunks = [];
+    this.#from = null;
+    this.#until = -Infinity;
+    this.#replayedMs = this.#said.length * CHUNK_MS;
+    for (const pcm of [...this.#said, ...PAUSE, ...live]) this.#sendPcm(pcm);
+    this.#burst = this.#socket.bufferedAmount;
+  }
+
   end(reason) {
     if (this.#ended) return;
     this.#ended = true;
@@ -153,14 +204,16 @@ class Session {
   }
 
   #connect(url) {
+    this.#url = url;
     const socket = new WebSocket(url);
     this.#socket = socket;
     socket.onopen = () => socket.send(JSON.stringify(sessionUpdate(this.model, SAMPLE_RATE)));
     const refused = `${url.host} did not open a session.`;
-    setTimeout(() => !this.ready && this.end(refused), OPEN_TIMEOUT_MS);
-    socket.onclose = () => this.end(this.ready ? 'The server closed the connection.' : refused);
+    setTimeout(() => socket === this.#socket && !this.ready && this.end(refused), OPEN_TIMEOUT_MS);
+    socket.onclose = () => socket === this.#socket && this.end(this.ready ? 'The server closed the connection.' : refused);
     socket.onmessage = ({ data }) => {
       if (session && session !== this) return;
+      if (socket !== this.#socket) return;
       const event = JSON.parse(data);
       if (event.type === 'session.closed' || event.type === 'session.expired') {
         socket.close();
@@ -182,7 +235,8 @@ class Session {
     }
     this.ready = true;
     note('session_ready', { model: this.model });
-    this.agent.start();
+    if (this.#waiting) this.agent.restarted(() => this.#replay());
+    else this.agent.start();
     status('Listening');
   }
 
@@ -191,11 +245,20 @@ class Session {
   }
 
   #sendAudio(pcm) {
-    if (!this.ready || this.#ended) return;
-    if (this.#socket.bufferedAmount > MAX_UNSENT_BYTES) {
+    if (this.#ended) return;
+    if (this.#waiting) this.#waiting.push(pcm);
+    if (!this.ready || this.#waiting) return;
+    if (this.#socket.bufferedAmount <= MAX_UNSENT_BYTES) this.#burst = 0;
+    if (this.#socket.bufferedAmount > MAX_UNSENT_BYTES + this.#burst) {
       this.end('The connection is too slow for live audio.');
       return;
     }
+    this.#sendPcm(pcm);
+    if (this.#from === null) delete this.#chunks[this.#chunks.length - KEPT_CHUNKS];
+  }
+
+  #sendPcm(pcm) {
+    this.#chunks.push(pcm);
     this.#send({ type: 'input_audio_buffer.append', audio: btoa(String.fromCharCode(...new Uint8Array(pcm))) });
   }
 

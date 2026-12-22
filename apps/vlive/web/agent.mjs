@@ -98,16 +98,36 @@ export class Agent {
   #waited = false;
   #fruitless = 0;
   #shownLayout = null;
+  #last = null;
+  #hits = 0;
+  #restart = false;
+  #replay = null;
   #admittedLayout = null;
   #responseLayout = null;
 
-  constructor({ screen, send, screenshot, note, end }) {
-    Object.assign(this, { screen, send, screenshot, note, end });
+  constructor({ screen, send, screenshot, note, end, restart }) {
+    Object.assign(this, { screen, send, screenshot, note, end, restart });
     this.active = true;
   }
 
   start() {
     this.#refresh();
+  }
+
+  restarted(replay) {
+    this.#replay = replay;
+    if (!this.screen.moving) this.#resume();
+  }
+
+  #resume() {
+    const replay = this.#replay;
+    this.#replay = null;
+    this.#busy = false;
+    this.#calls.clear();
+    this.#show();
+    replay();
+    this.note('restarted');
+    this.#askIn(2 * AFTER_SPEECH_MS);
   }
 
   stop() {
@@ -117,6 +137,7 @@ export class Agent {
 
   screenMoved() {
     if (!this.active) return;
+    if (this.#replay) return this.#resume();
     if (this.#askWhenMoved) this.#ask();
     else this.#refresh();
   }
@@ -138,13 +159,15 @@ export class Agent {
         this.#speaking = true;
         this.#askWhenMoved = false;
         clearTimeout(this.#timer);
-        this.note('speech_started');
+        this.note('speech_started', { ms: event.audio_start_ms });
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#speaking = false;
         this.#waited = false;
         this.#fruitless = 0;
-        this.note('speech_stopped');
+        this.#restart = false;
+        this.#last = null;
+        this.note('speech_stopped', { ms: event.audio_end_ms });
         this.#askIn(AFTER_SPEECH_MS);
         break;
       case 'response.created':
@@ -196,6 +219,9 @@ export class Agent {
     this.note('click', { by: 'model', outcome, colour, ...point, layout: this.#responseLayout });
     if (outcome === 'hit') this.#fruitless = 0;
     else if (outcome !== 'stale') this.#fruitless += 1;
+    if (outcome === 'hit') this.#hits += 1;
+    if (outcome === 'empty' && item.arguments === this.#last && this.#hits > 0) this.#restart = true;
+    this.#last = item.arguments;
     this.#answer(item, RESULTS[outcome]);
   }
 
@@ -218,7 +244,16 @@ export class Agent {
     this.#busy = false;
     if (!this.#called) this.#fruitless += 1;
     if (this.#speaking) this.#refresh();
-    else if (this.#waited || this.#fruitless >= MAX_FRUITLESS) {
+    else if (this.#restart && !this.#waited && this.#fruitless < MAX_FRUITLESS) {
+      this.#restart = false;
+      this.#hits = 0;
+      this.#last = null;
+      this.note('restart');
+      clearTimeout(this.#timer);
+      this.#askWhenMoved = false;
+      this.#busy = true;
+      this.restart();
+    } else if (this.#waited || this.#fruitless >= MAX_FRUITLESS) {
       this.#refresh();
       this.note('waiting');
     } else if (this.#called) this.#askIn(0);

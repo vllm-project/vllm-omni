@@ -57,10 +57,13 @@ counts from the moment the squares moved, or from the moment the server reported
 
 ## Limits
 
-- Every screenshot stays in the conversation. The server accepts 200 images per session by default, and a small
-  `max_model_len` can run out sooner. The page then ends the session and says so.
-- The model can get stuck sending its last click again, sometimes after 10 right clicks and sometimes after 100. The
-  page then pauses. Asking again often does not help. Press **Stop** and then **Start** for a fresh conversation.
+- Every screenshot stays in the conversation until the page opens a new one. The server accepts 200 images per session
+  by default, and a small `max_model_len` can run out sooner. The page then ends the session and says so.
+- The model can get stuck sending its last click again, sometimes after 10 right clicks and sometimes after 100. When
+  it repeats a click and hits nothing, the page opens a new conversation and sends your last request again, as audio.
+  For this it keeps the last speech it heard in memory until you press **Stop**, and never saves it. If that speech
+  names no square, such as "good, keep going", the new conversation doesn't know your colour, and the model clicks
+  squares of any colour. Say the colour again then.
 - The server closes a session after five minutes without speech or a response. The page then says so.
 - The squares differ only by colour, which is hard to see with some kinds of colour blindness. The list next to the
   canvas names the colour of every square that was clicked.

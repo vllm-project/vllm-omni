@@ -46,16 +46,17 @@ async function findBlue(page, url) {
   }, url);
 }
 
-async function open(t, { speech = true, answers = 100, refusal = null, silent = false, clock = silent, capabilities = { tool_mode: 'declared', supports_image_input: true } } = {}) {
+async function open(t, { speech = true, answers = 100, refusal = null, silent = false, misses = [], missesAfter = Infinity, spoken = [[20, 40]], closes = false, clock = silent, capabilities = { tool_mode: 'declared', supports_image_input: true } } = {}) {
   const page = await browser.newPage();
   t.after(() => page.close());
-  const fake = { page, audio: 0, results: [], types: [], url: null, call: null, socket: null };
+  const fake = { page, audio: 0, results: [], types: [], url: null, call: null, socket: null, sockets: [] };
   let screenshot = null;
   let responses = 0;
 
   fake.call = async () => {
     const id = `call_${++responses}`;
-    const item = { type: 'function_call', name: 'click', call_id: id, arguments: JSON.stringify(await findBlue(page, screenshot)) };
+    const missed = misses.includes(responses) || (fake.sockets.length === 1 && fake.audio > missesAfter);
+    const item = { type: 'function_call', name: 'click', call_id: id, arguments: JSON.stringify(missed ? { x: 0, y: 0 } : await findBlue(page, screenshot)) };
     fake.socket.send(JSON.stringify({ type: 'response.output_item.done', item }));
   };
   const respond = async () => {
@@ -68,6 +69,8 @@ async function open(t, { speech = true, answers = 100, refusal = null, silent = 
 
   await page.routeWebSocket(/\/v1\/realtime/, (socket) => {
     fake.socket = socket;
+    const heard = { socket, audio: [], closed: false };
+    fake.sockets.push(heard);
     fake.url = new URL(socket.url());
     socket.onMessage(async (data) => {
       const event = JSON.parse(data);
@@ -80,9 +83,13 @@ async function open(t, { speech = true, answers = 100, refusal = null, silent = 
         assert.equal(Buffer.from(event.audio, 'base64').length, 1024);
         fake.loudest = Math.max(fake.loudest ?? 0, ...new Int16Array(new Uint8Array(Buffer.from(event.audio, 'base64')).buffer));
         fake.audio += 1;
-        if (speech && fake.audio === 20) send({ type: 'input_audio_buffer.speech_started' });
-        if (speech && fake.audio === 40) {
-          send({ type: 'input_audio_buffer.speech_stopped' });
+        heard.audio.push(event.audio);
+        const turns = heard === fake.sockets[0] ? spoken : [[20, 40]];
+        const at = heard.audio.length;
+        const start = heard === fake.sockets[0] ? 32 * (at - 10) : 0;
+        if (speech && turns.some(([from]) => from === at)) send({ type: 'input_audio_buffer.speech_started', audio_start_ms: start });
+        if (speech && turns.some(([, to]) => to === at)) {
+          send({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 32 * at });
           await respond();
         }
       } else if (event.type === 'conversation.item.create') {
@@ -90,7 +97,10 @@ async function open(t, { speech = true, answers = 100, refusal = null, silent = 
         else fake.results.push(event.item.output);
         send({ type: 'conversation.item.created', item: event.item });
       } else if (event.type === 'response.create') await respond();
-      else if (event.type === 'session.close') fake.closed = true;
+      else if (event.type === 'session.close') {
+        fake.closed = heard.closed = true;
+        if (closes) send({ type: 'session.closed' });
+      }
     });
   });
   await page.addInitScript(() => {
@@ -179,6 +189,71 @@ test('a new session starts clean and ignores the one before', { timeout: 30_000 
   await page.waitForTimeout(100);
   assert.equal(await page.locator('#marker').isVisible(), false);
   assert.equal(await page.locator('#log li').count(), 0);
+});
+
+test('two equal misses open a new conversation that hears the last request and the latest sound', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { misses: [2, 3], closes: true });
+  const { page } = fake;
+  await log(page, 'blue square').nth(1).waitFor();
+  assert.equal(fake.sockets.length, 2);
+  const [first, second] = fake.sockets;
+  assert.equal(first.closed, true);
+  assert.deepEqual(second.audio.slice(0, 18), first.audio.slice(10, 28));
+  assert.deepEqual(second.audio.slice(40, 72), first.audio.slice(-32));
+  const late = { type: 'function_call', name: 'click', call_id: 'late', arguments: '{"x": 0, "y": 0}' };
+  const misses = await log(page, 'no square was there').count();
+  first.socket.send(JSON.stringify({ type: 'response.output_item.done', item: late }));
+  await page.waitForTimeout(100);
+  assert.equal(await log(page, 'no square was there').count(), misses);
+  await page.getByRole('button', { name: 'Stop' }).click();
+  const restarts = (await savedTrace(page)).filter((row) => row.kind === 'restart');
+  assert.equal(restarts.length, 1);
+});
+
+for (const [name, spoken, expected] of [
+  ['only the last request', [[20, 40], [130, 150]], [[120, 138]]],
+  ['a request with a short pause in it as one', [[20, 40], [80, 100]], [[10, 28], [70, 88]]],
+]) {
+  test(`the new conversation hears ${name}`, { timeout: 30_000 }, async (t) => {
+    const fake = await open(t, { spoken, missesAfter: spoken[1][1] });
+    const { page } = fake;
+    while (fake.sockets.length < 2 || fake.sockets[1].audio.length < 100) await page.waitForTimeout(20);
+    const [first, second] = fake.sockets;
+    const said = expected.flatMap(([from, to]) => first.audio.slice(from, to));
+    assert.deepEqual(second.audio.slice(0, said.length), said);
+    assert.deepEqual(second.audio.slice(said.length + 22, said.length + 54), first.audio.slice(-32));
+    await page.getByRole('button', { name: 'Stop' }).click();
+    await page.waitForTimeout(100);
+  });
+}
+
+test('a second new conversation hears the same request, not the replay of it', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { misses: [2, 3, 5, 6] });
+  while (fake.sockets.length < 3 || fake.sockets[2].audio.length < 80) await fake.page.waitForTimeout(20);
+  const [first, second, third] = fake.sockets;
+  assert.deepEqual(third.audio.slice(0, 18), first.audio.slice(10, 28));
+  assert.deepEqual(third.audio.slice(40, 72), second.audio.slice(-32));
+  await fake.page.getByRole('button', { name: 'Stop' }).click();
+  await fake.page.waitForTimeout(100);
+});
+
+test('the new conversation opens although the old one never confirms its end', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { misses: [2, 3] });
+  await log(fake.page, 'blue square').nth(1).waitFor();
+  assert.equal(fake.sockets.length, 2);
+  await fake.page.getByRole('button', { name: 'Stop' }).click();
+  await fake.page.waitForTimeout(100);
+});
+
+test('Stop between two conversations opens no new one', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { misses: [2, 3] });
+  const { page } = fake;
+  await log(page, 'no square was there').nth(1).waitFor();
+  while (!fake.closed) await page.waitForTimeout(10);
+  await page.getByRole('button', { name: 'Stop' }).click();
+  await page.waitForTimeout(1500);
+  assert.equal(fake.sockets.length, 1);
+  assert.equal(await page.getByRole('status').textContent(), 'Stopped');
 });
 
 for (const [name, press] of [

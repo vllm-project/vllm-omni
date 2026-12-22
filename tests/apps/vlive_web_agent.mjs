@@ -6,12 +6,12 @@ import { beforeEach, mock, test } from 'node:test';
 import { Agent, errorOf, parsePoint } from '../../apps/vlive/web/agent.mjs';
 import { HEIGHT, HOLD_MS, Screen, WIDTH } from '../../apps/vlive/web/screen.mjs';
 
-let screen, agent, sent, notes, ended, calls;
+let screen, agent, sent, notes, ended, calls, restarts;
 
 beforeEach(() => {
   mock.timers.reset();
   mock.timers.enable({ apis: ['setTimeout'] });
-  [sent, notes, ended, calls] = [[], [], [], 0];
+  [sent, notes, ended, calls, restarts] = [[], [], [], 0, 0];
   screen = new Screen({ onMoved: () => agent.screenMoved() });
   agent = new Agent({
     screen,
@@ -19,6 +19,7 @@ beforeEach(() => {
     screenshot: () => 'data:image/jpeg;base64,',
     note: (kind, fields) => notes.push({ kind, ...fields }),
     end: (reason) => ended.push(reason),
+    restart: () => (restarts += 1),
   });
   agent.start();
   admit();
@@ -362,4 +363,38 @@ test('every square moves to a free place on the screen', () => {
       assert.ok(x >= 44 && x <= WIDTH - 44 && y >= 44 && y <= HEIGHT - 44);
     }
   }
+});
+
+function clickRight(times) {
+  for (let i = 0; i < times; i += 1) { created(); call(screen.squares.blue); done(); mock.timers.tick(HOLD_MS); admit(); }
+}
+
+const CORNER = { x: 0, y: 0 };
+function miss(square = CORNER) {
+  created(); call(square); done(); mock.timers.tick(0); admit();
+}
+const heardAgain = () => { agent.restarted(() => sent.push({ type: 'replayed' })); admit(); };
+
+test('the same miss twice after a right click starts a new conversation', () => {
+  speak(); clickRight(1); miss(); assert.equal(restarts, 0); miss(); assert.equal(restarts, 1);
+  const before = requests(); sent.length = 0; heardAgain();
+  assert.deepEqual(kinds(), ['message', 'replayed']);
+  mock.timers.tick(4000); assert.equal(requests(), 1); assert.ok(before > 0);
+});
+test('a new conversation may number its calls from the start again', () => {
+  speak(); created(); call(screen.squares.blue, 'c1'); done(); mock.timers.tick(HOLD_MS); admit();
+  miss(); miss(); heardAgain(); speak();
+  created(); call(screen.squares.blue, 'c1'); done(); assert.equal(clicks().at(-1), 'hit');
+});
+test('two different misses, or misses before any right click, start nothing new', () => {
+  speak(); miss(); miss(); assert.equal(restarts, 0);
+  speak(); clickRight(1); miss(); miss({ x: 0, y: 5 }); assert.equal(restarts, 0);
+});
+test('a repeated miss while the user speaks starts nothing new, then or later', () => {
+  speak(); clickRight(1); miss(); created(); call(CORNER);
+  agent.handle({ type: 'input_audio_buffer.speech_started' }); done(); assert.equal(restarts, 0);
+  agent.handle({ type: 'input_audio_buffer.speech_stopped' }); mock.timers.tick(2000); clickRight(3); assert.equal(restarts, 0);
+});
+test('Stop before the new conversation is ready sends nothing more', () => {
+  speak(); clickRight(1); miss(); miss(); agent.stop(); sent.length = 0; mock.timers.tick(10000); assert.deepEqual(sent, []);
 });
