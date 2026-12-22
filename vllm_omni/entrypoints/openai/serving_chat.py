@@ -4,7 +4,6 @@
 import asyncio
 import base64
 import copy
-import dataclasses
 import json
 import time
 import uuid
@@ -3851,16 +3850,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         stage_configs = getattr(engine, "stage_configs", None) or []
         if len(stage_configs) > 1:
             # Multi-stage requests merge explicit fields into each stage's own defaults.
-            gen_params = OmniDiffusionSamplingParams()
+            # Passing quality to the constructor runs __post_init__, so an unsupported
+            # value is rejected here, before any stage runs.
+            gen_params = OmniDiffusionSamplingParams(quality=extra_body.get("quality"))
         else:
             gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine))
-        quality = extra_body.get("quality")
-        if quality is not None:
-            # Re-run the dataclass constructor through dataclasses.replace so
-            # __post_init__ rejects an unsupported quality value here, before any
-            # stage runs; setting the attribute directly, or routing it through
-            # _set_if_supported below, would skip that check.
-            gen_params = dataclasses.replace(gen_params, quality=quality)
         self._set_if_supported(
             gen_params,
             height=height,
@@ -3868,6 +3862,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             seed=seed,
             num_outputs_per_prompt=extra_body.get("num_outputs_per_prompt"),
             generator_device=generator_device,
+            quality=extra_body.get("quality"),
             num_inference_steps=extra_body.get("num_inference_steps"),
             guidance_scale=extra_body.get("guidance_scale"),
             true_cfg_scale=extra_body.get("true_cfg_scale", extra_body.get("cfg_scale")),
