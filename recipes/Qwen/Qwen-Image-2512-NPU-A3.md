@@ -224,6 +224,7 @@ This runs `--num-prompts 1` at `1328x1328` for a quick client check. The measure
   ```
 
   `RepoDigests` is the immutable registry digest, not Docker's local `.Id`.
+- **Measured checkpoint**: `Qwen/Qwen-Image-2512@25468b98e3276ca6700de15c6628e51b7de54a26`.
 - **Scope**: only A3 on `quay.io/ascend/vllm-omni:v0.34.0-a3` is in scope; other hardware and images are out of scope.
 
 ## Notes
