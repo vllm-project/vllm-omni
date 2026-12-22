@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1558
+R2_01_EXPECTED_COUNT = 1559
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -856,7 +856,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        252,
+        264,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -2584,6 +2584,8 @@ def test_bagel_online_weekly_has_exact_rocm_owners() -> None:
     assert expansion.count("init_timeout=BAGEL_COLD_INIT_TIMEOUT_S") == 9
     multi_replica = Path("tests/e2e/online_serving/test_bagel_multi_replicas.py").read_text(encoding="utf-8")
     assert '@hardware_test(res={"cuda": "H100", "rocm": "MI300"}, num_cards=4)' in multi_replica
+    assert "stage_init_timeout=1800" in multi_replica
+    assert "init_timeout=2400" in multi_replica
 
 
 _BAGEL_OFFLINE_WEEKLY_NODES = (
@@ -6249,6 +6251,7 @@ _WORKER_ONE_CARD_NODES = (
     "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[False]",
     "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[True]",
     "tests/worker/test_talker_cuda_graph.py::test_narrow_metadata_group_refresh_and_cache_reuse_cuda",
+    "tests/worker_v2/test_eager_frame_kernels.py::test_settled_decode_reuses_startup_kernel",
     "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]",
     "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]",
     "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]",
@@ -6287,7 +6290,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     ]
     assert command.count('--run-level "core_model"') == 2
     assert quoted == _WORKER_ONE_CARD_NODES
-    assert len(_WORKER_ONE_CARD_NODES) == 16
+    assert len(_WORKER_ONE_CARD_NODES) == 17
     for path in _WORKER_ONE_CARD_FILES:
         assert sum(node.startswith(path + "::") for node in quoted) >= 1
         assert command.count(f"\n  {path} \\\n") == 2
@@ -6296,7 +6299,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
         assert "MI325" not in Path(path).read_text(encoding="utf-8")
     assert "diff -u /tmp/worker-ready-expected.txt" in command
     assert "--junitxml=" in command
-    assert "Expected exactly 16 executed one-card worker GPU tests" in command
+    assert "Expected exactly 17 executed one-card worker GPU tests" in command
     assert "pytest.log" not in command
     assert "pytest-summary.txt" not in command
     assert "PIPESTATUS" not in command
@@ -6312,7 +6315,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     assert talker.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 2
     eager = Path("tests/worker_v2/test_eager_frame_kernels.py").read_text(encoding="utf-8")
     assert eager.count('res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1') == 3
-    assert eager.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 4
+    assert eager.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 5
 
     r2_01 = _find_step(
         "ROCm · Model Executor GPU Coverage (R2-01) · Shard %N/%t",
@@ -6504,6 +6507,7 @@ def test_pause_keep_two_ranks_ready_pins_the_mi325_node() -> None:
     assert "timeout --signal=TERM --kill-after=1m 30m" in command
     assert "export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=1200" in command
     assert "VLLM_ROCM_USE_AITER=0" not in command
+    _assert_build_scoped_aiter_mha_cache(step, "test_pause_keep_two_ranks.py", publishes=False)
     assert _marker_expressions(step) == [
         _PAUSE_KEEP_READY_MARKER,
         _PAUSE_KEEP_READY_MARKER,
@@ -6938,7 +6942,7 @@ def test_device_reduction_ready_renders_blocking() -> None:
     [
         (
             "ROCm · One-Card Worker GPU Test",
-            "Expected exactly 16 executed one-card worker GPU tests",
+            "Expected exactly 17 executed one-card worker GPU tests",
         ),
         (
             "ROCm · One-Card Worker Copy Test",
@@ -7201,9 +7205,9 @@ class _JunitGuardJob:
             command_fragment="pytest -s -v",
         ),
         _JunitGuardJob(
-            expected_tests=16,
+            expected_tests=17,
             step_label="ROCm · One-Card Worker GPU Test",
-            expected_message="Expected exactly 16 executed one-card worker GPU tests",
+            expected_message="Expected exactly 17 executed one-card worker GPU tests",
             artifact_env="WORKER_READY_ARTIFACT_DIR",
             job_id_prefix="worker-ready-guard",
             pipeline_path=AMD_READY_PIPELINE,
