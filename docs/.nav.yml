@@ -16,11 +16,13 @@ nav:
         - Image Segmentation: serving/image_segmentation_api.md
         - Video Segmentation: serving/video_segmentation_api.md
         - Video Depth: serving/video_depth_api.md
+        - Video Bodies: serving/video_bodies_api.md
         - Videos: serving/videos_api.md
       - Streaming and Realtime:
         - Full Duplex OpenAI: serving/realtime_openai_duplex_api.md
         - Full Duplex: serving/full_duplex_api.md
         - Realtime Duplex Reference: serving/realtime_duplex_api.md
+        - OpenAI Live Sessions: serving/live_sessions_api.md
         - Streaming Video Input: serving/video_stream_api.md
         - Streaming Video Output: serving/streaming_video_output_api.md
         - OpenPI Robot Policy: serving/openpi_api.md
@@ -50,7 +52,9 @@ nav:
     - configuration/*
   - Models:
     - models/supported_models.md
+    - Motubrain 2.0: models/motubrain2/deployment.md
     - SeedVR2: models/seedvr2.md
+    - Praxis-1: models/praxis1.md
   - Features:
     - Overview: features/README.md
     - Runtime and Stage Execution:
@@ -59,6 +63,7 @@ nav:
       - Independent Stage Execution (experimental): features/independent_stage_execution.md
       - Sleep Mode: features/sleep_mode.md
       - HF Numerics for RL Rollouts: features/hf_numerics.md
+      - Response Judge Stage: features/response_judge.md
     - Watermarking: features/watermarking.md
     - Quantization:
       - Overview: user_guide/quantization/overview.md
@@ -96,6 +101,7 @@ nav:
         - CFG Parallel: user_guide/diffusion/parallelism/cfg_parallel.md
         - Expert Parallel: user_guide/diffusion/parallelism/expert_parallel.md
         - Hybrid Sharded Data Parallel: user_guide/diffusion/parallelism/hsdp.md
+        - SAIL PPU Ring Attention: user_guide/diffusion/parallelism/sail.md
         - Sequence Parallel: user_guide/diffusion/parallelism/sequence_parallel.md
         - Tensor Parallel: user_guide/diffusion/parallelism/tensor_parallel.md
         - VAE Parallelism: user_guide/diffusion/parallelism/vae_parallelism.md
@@ -111,6 +117,7 @@ nav:
         - Attention Schedules: user_guide/diffusion/attention_backends/schedules.md
       - Regional Compilation: user_guide/diffusion/regional_compilation.md
       - MiniMax-H3 LiteVAE Decoder: user_guide/diffusion/light_vae.md
+      - MiniMax-H3 VAE Encoder Fast Path: user_guide/diffusion/minimax_h3_vae_encoder_fast_path.md
       - Denoise Step Graphs: user_guide/diffusion/denoise_graph.md
       - Wan VAE Decoder Fast Path: user_guide/diffusion/vae_fast_path.md
       - Frame Interpolation: user_guide/diffusion/frame_interpolation.md
@@ -133,6 +140,7 @@ nav:
     - contributing/model/adding_omni_model.md
     - contributing/model/adding_tts_model.md
     - contributing/model/adding_diffusion_model.md
+    - contributing/model/adding_rl_rollout_model.md
   - CI: contributing/ci
   - Design Documents:
     - design/index.md
@@ -147,6 +155,7 @@ nav:
         - Async Omni Output Materialization: design/feature/omni_async_output_materialization.md
         - Prefill/Decode Phase Contract: design/feature/preprocess_phase_contract.md
         - Automatic Prefix Caching: design/feature/prefix_caching.md
+        - Mooncake KV/HS Cache: design/feature/mooncake_kv_hs_cache.md
         - Realtime AR-Diffusion: design/feature/realtime_ar_diffusion.md
       - Communication:
         - OmniConnector Implementations:

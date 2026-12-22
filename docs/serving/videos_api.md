@@ -46,7 +46,7 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `/v1/videos/sync` | `POST` | Generate a video synchronously and return raw video bytes |
 | `/v1/videos/{video_id}` | `GET` | Retrieve job status and metadata |
 | `/v1/videos` | `GET` | List stored video jobs |
-| `/v1/videos/{video_id}/content` | `GET` | Download generated video content |
+| `/v1/videos/{video_id}/content` | `GET` | Download generated content; `variant=video` (default) returns the MP4, `variant=lidar` returns a job's numeric LiDAR file when its record carries a `lidar` descriptor |
 | `/v1/videos/{video_id}` | `DELETE` | Delete a video job and stored output |
 
 ### Request Parameters
@@ -68,6 +68,7 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
 | `input_reference` | file | null | Uploaded reference image or video for image-to-video/video-to-video requests |
+| `input_references` | repeated file | null | Ordered reference uploads; supported media types and mapping to model inputs depend on the active model |
 | `timeline_guides` | string | null | MiniMax H3 JSON manifest of ordered timeline guides; see [MiniMax H3 Timeline Guides](#minimax-h3-timeline-guides) |
 | `guide_files` | repeated file | null | Guide uploads addressed by zero-based `upload_index` in `timeline_guides` |
 | `control_reference` | file | null | Optional uploaded image/video control, up to 512 MiB, for models that declare control-upload support |
@@ -77,7 +78,8 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `image_reference` | string | null | JSON-encoded reference image payload; do not combine with `input_reference` or `video_reference` |
 | `video_reference` | string | null | JSON-encoded reference video payload; do not combine with `input_reference` or `image_reference` |
 | `audio_reference` | string | null | JSON-encoded audio reference for speech-to-video: `{"audio_url": "..."}` — supports HTTP(s) URLs or base64 data URLs |
-| `source_video` | file | null | MiniMax H3 latent-edit source video (`.mp4` or `.mov`, up to 512 MiB) |
+| `source_video` | file | null | MiniMax H3 latent-edit or IC refinement source video (`.mp4` or `.mov`, up to 512 MiB) |
+| `output_size` | string | 2560x1440 | [Regenerate IC](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) delivery dimensions. Use `size` for the input canvas. |
 | `source_audio` | file | null | Optional MiniMax H3 latent-edit source audio (`.wav` or `.mp3`, up to 512 MiB) |
 | `video_noise_mask` | file | null | UTF-8 JSON MiniMax H3 video mask; `0` preserves and `1` regenerates a token |
 | `audio_noise_mask` | file | null | UTF-8 JSON MiniMax H3 audio mask; `0` preserves and `1` regenerates a token |
@@ -144,6 +146,18 @@ The job is then re-read so a completed save is not orphaned.
 bytes. It is useful for benchmarks and simple scripts that do not need job
 storage or polling.
 
+### Storage Expiration
+
+Set `VLLM_OMNI_SERVER_STORAGE__FILE_TTL` to enable expiration of locally stored
+videos. `VLLM_OMNI_SERVER_STORAGE__TTL_SWEEP_INTERVAL` controls how often expired
+files are swept (default: 300 seconds).
+
+When a sweep successfully deletes a video file, it also removes the matching
+job record. The job then disappears from `GET /v1/videos`, and both its metadata
+and content endpoints return 404. A record may remain visible between its
+`expires_at` timestamp and the next sweep. If file deletion fails, its metadata
+is retained and deletion is retried on a later sweep.
+
 ## Examples
 
 ### Image-to-Video
@@ -208,6 +222,16 @@ corresponding addition. `negative_metadata_mode` accepts `same`, `inverse`, or
 `none` and defaults to `same` for transfer. See the Cosmos3 recipe for complete
 examples.
 
+Set `extra_params.video_encoder_backend` to `"ffmpeg"` to encode non-streaming
+VAE output with the `ffmpeg` executable instead of PyAV. The default is
+`"pyav"`; streaming responses continue to use PyAV fragmented MP4. The ffmpeg
+backend uses MPEG-4 Part 2 (`mpeg4`) by default rather than PyAV's H.264, so
+clients must support that codec. The server rejects combining this backend
+with `preencode_mp4=true`, including when that flag comes from deployment
+sampling defaults, with HTTP 400 before generation. Set
+`extra_params.preencode_mp4` to `false` to override that default when selecting
+ffmpeg.
+
 A client that cannot place the control on the server filesystem can upload one
 control with `control_reference` and identify it with `control_type`. The API
 streams the upload to request-scoped storage, supplies its path to the model,
@@ -227,23 +251,45 @@ curl -s http://localhost:8091/v1/videos/sync \
 
 HTTP redirects for `image_reference.image_url` follow vLLM's
 `VLLM_MEDIA_URL_ALLOW_REDIRECTS` setting. Before starting the server, set it to
-`1` (the default) to allow redirects or `0` to reject them. A redirect target
-can differ from the original host, and vLLM-Omni does not yet fully implement
-upstream vLLM's media URL allowlist protection. Deployments should therefore
-treat remote media URLs as untrusted and choose this setting as part of their
-URL access policy.
+`1` (the default) to allow redirects or `0` to reject them. Each remote media
+URL must resolve to a public IP address, including every redirect target.
+Downloads connect directly to a checked address. Redirect cookies stay within
+the origin that set them. For private media, use an upload where supported or a
+data URL.
+
+Remote and base64 data-URL references are bounded before decoding. Images and
+videos use vLLM's `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB` limit (256 MiB by default),
+while audio uses `VLLM_MAX_AUDIO_CLIP_FILESIZE_MB` (25 MiB by default). Set
+these environment variables before starting the server to change the limits. A
+non-positive general media limit disables that ceiling. When enabled, the
+general ceiling can further lower the audio limit. An audio limit of zero or
+less rejects non-empty HTTP and data URL audio references.
+HTTP responses are read incrementally and rejected when they exceed the
+applicable limit, including responses without `Content-Length`. The same
+limits apply to the URL fields in `image_reference`, `video_reference`, and
+`audio_reference`. Each remote download also has a 60-second total time limit.
+Responses with non-identity `Content-Encoding` are rejected before decoding.
 
 ### MiniMax H3 Samplers
 
 Set `"sampler"` in `extra_params` to select the sampler. Supported values are
-`euler` (default) and `res_multistep`. Both request and step execution support
-them, and compatible requests share packed model evaluations. Fixed distilled
-schedules remain Euler-only.
+`euler` (default), `res_multistep`, `heun`, and `dpmpp_2m`. Both request and
+step execution support them, and compatible requests share packed model
+evaluations, including Heun's correction stage. An N-step schedule ending at zero
+uses `2N - 1` model evaluations with Heun. Fixed distilled schedules remain
+Euler-only. Disable cache acceleration, including `quality=high`, when using Heun.
 
 ### MiniMax H3 control and inpainting
 
-MiniMax H3 FL2VA accepts preprocessed control videos when the server is
-started with `--controlnet-model-path /absolute/path/to/control.safetensors`.
+MiniMax H3 accepts preprocessed control videos when the server is started with
+`--controlnet-model-path /absolute/path/to/control.safetensors`. The control
+branch binds to the server's one DiT: an FL2VA server (`--task-type fl2va`)
+takes control on T2VA requests, and a Ref2VA server (`--task-type ref2va`, or
+the FastH3 Omni checkpoint) takes it on Ref2VA requests with references. A
+combined server serves no control.
+A control request may include `input_reference`/`input_references` or other
+reference inputs only when `extra_params.task` is `ref2va`; keyframes,
+latent-mask editing and continuation are rejected with control.
 Use the original MiniMax H3 Fun ControlNet Union checkpoint. The checkpoint
 is loaded at startup; requests cannot select or download weights.
 
@@ -438,10 +484,12 @@ curl -s http://localhost:8091/v1/videos/sync \
   output canvas and shortened to `5 + 17k` frames (1-4 frames keep the first
   frame); the result must fit in `[start, N)`. Audio starts at the same frame
   and is cropped to the remaining timeline.
-- Guided requests need base H3 weights, `quality=lossless`, and the media
-  encoder in the diffusion stage. Cache acceleration, FastH3, LoRA/Turbo,
-  distilled schedules, continuation, latent refine/upscale, latent-mask editing,
-  and `audio_mode=lock_source` are rejected. With first/last frames, the FL2VA
+- Guided requests need `quality=lossless` and the media encoder in the
+  diffusion stage. They run on base H3 weights, on the FastH3 Omni checkpoint
+  (Ref2VA, on its pinned eight-step schedule), and with LoRA adapters active,
+  including Turbo and other few-step adapters on their own schedule. Cache
+  acceleration, FastH3 Preview/V2, continuation, latent refine/upscale, latent-mask
+  editing, and `audio_mode=lock_source` are rejected. With first/last frames, the FL2VA
   keyframes are packed as image guides; with references, references are scaled
   down to the output area.
 
@@ -497,6 +545,32 @@ curl -s http://localhost:8091/v1/videos \
   loosely, so a Ref2VA continuation can start with a visible cut. Prefer T2VA
   or FL2VA continuations, which need the FL2VA partition (or a combined
   service).
+- `continuation_pin` (default `none`) also holds the hidden overlap rows of the
+  sampled window to the cached tail: at every denoising step their x0
+  prediction is replaced by the cached latents. `video` holds the video rows and
+  leaves the overlap audio to the guide; `all` holds the audio rows too, except
+  a last overlap audio latent that runs past the overlap's final frame, which
+  the window regenerates. It requires `continue_from` or
+  `long_video_mode=continuation`, cannot be combined with latent-mask editing
+  or `--kv-isolate`, and `all` cannot be combined with `audio_mode=lock_source`.
+- `continue_return_overlap: true` returns the hidden overlap instead of
+  trimming it: the clip starts with the `continue_overlap_frames` frames that
+  repeat the end of the previous clip, with their audio (`124` requests return
+  141 frames), so a client can cut from one clip to the next inside the
+  overlap. Those frames are decoded from the cached tail latents as part of
+  this clip, not copied from the previous clip. The cached latents do not
+  change, and frame-addressed inputs still count from the first new frame. It
+  requires `continue_from`; with long-video windows it returns the overlap in
+  front of the first window. The second request above, with the video overlap
+  held and returned (141 frames):
+
+  ```bash
+  curl -s http://localhost:8091/v1/videos \
+    -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
+    -F 'num_frames=124' \
+    -F "extra_params={\"continue_from\":\"$first\",\"continuation_pin\":\"video\",\"continue_return_overlap\":true}"
+  ```
+
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.
@@ -511,6 +585,75 @@ curl -s http://localhost:8091/v1/videos \
   `--additional-config '{"latent_cache_clips": N}'` to change it (`0` disables
   it). They are lost on restart and not shared across data-parallel replicas.
   A missing or evicted source returns 400; regenerate it or start a new chain.
+
+### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
+
+MiniMax H3 Ref2VA requests can drop the video reference after the leading
+denoise steps and finish from the image + text presentation. This follows the
+[CodeVideoModel](https://github.com/code-video-model/CodeVideoModel)
+[tech report](https://code-video-model.github.io/tech_report.pdf), whose
+text → proxy video → high-fidelity video pipeline introduced the mechanism and
+the `keep_steps` parameter; this port applies it to H3's packed layouts inside
+vLLM-Omni. The reference video's rows dominate the packed sequence, but its
+structural influence — layout and motion timing — is absorbed early in the
+schedule, so later steps only need the remaining conditions to finish
+appearance and detail. Requests opt in per call with `keep_steps` in
+`extra_params`:
+
+```bash
+curl -s http://localhost:8091/v1/videos/sync \
+  -F "prompt=A photorealistic scene of the tabby cat from Picture 1 walking the sunlit forest path of Picture 1. Follow Video 1 for structure: ..." \
+  -F "short_edge=768" \
+  -F "aspect_ratio=16:9" \
+  -F "fps=24" \
+  -F "num_inference_steps=20" \
+  -F 'extra_params={"task":"ref2va","duration":5.17,"keep_steps":5}' \
+  -F "input_references=@appearance.png;type=image/png" \
+  -F "input_references=@structure.mp4;type=video/mp4" \
+  -o keep_steps.mp4
+```
+
+- `keep_steps` is the number of leading steps that keep the video reference;
+  it must be an integer in `[1, num_inference_steps]`. The remaining steps run
+  on an image-only packed layout (the running rows transfer by index copy, so
+  both layouts share the target geometry). Requests without `keep_steps` keep
+  the video reference for every step — the historical behaviour, unchanged —
+  and `keep_steps == num_inference_steps` also degrades to full-video
+  conditioning. `keep_steps=0` is rejected: the video would never condition a
+  step while the request still pays for its VAE encode and the
+  full-presentation encoder pass (an interface choice for serving;
+  CodeVideoModel's reference implementation permits 0). Checkpoints with a
+  pinned distilled sigma schedule (including FastH3) are rejected as well.
+- References are packed in their upload order: the encoder keeps the order of
+  the `input_references` list across images and videos, and within one kind
+  that order is what `Picture 1`/`Video 1` in the prompt refer to. The switch
+  locates the image rows by kind, so the layout after the switch is the same
+  image-only layout for either order.
+- Measured on Atlas 800I A2 (910B3, TP4) with the image packed ahead of the
+  video, a 20-step Ref2VA request with one image and one proxy video finished
+  in 981.9 s instead of 1176.4 s (-16.5%)
+  with an identical per-card memory profile; per-step time drops ≈24% after
+  the switch.
+- `keep_steps=5` is the value validated for 20-step Ref2VA with the image
+  packed ahead of the video; a video-first order has not been re-validated.
+  Smaller values still follow the macro timeline but can lose fine contact
+  details: at `keep_steps=3` the same benchmark kept the walk → stop → sit → groom
+  structure yet misplaced the tongue during the paw-lick close-up. The two
+  measured points (keep_steps=3 and keep_steps=5) differ by only 4.3% in
+  engine time, so there is little reason to go below 5.
+- Requires task `ref2va` with image reference(s) plus exactly one silent video
+  reference. Rejected with explicit client errors when combined with audio
+  references (`audio_mode=lock_source` included), latent-mask editing, control
+  media, `continue_from`/continuation, timeline guides, latent
+  refine/upscale, `pad_seq_len`, reference-KV offload, pinned distilled sigma
+  schedules, attention schedules, Cache-DiT quality profiles, the AdaLN sidecar cache, turbo/native
+  LoRA, FastH3, or step execution. Deployments that split the encoder into
+  its own stage reject `keep_steps` requests that would switch at intake
+  (HTTP 400) until the second encoder pass is wired there; the
+  `keep_steps == num_inference_steps` no-op passes through unchanged. Intake
+  judges by the requested (or default) step count, so on checkpoints with a
+  pinned distilled schedule a value the diffusion stage would treat as a
+  no-op can be conservatively rejected at intake.
 
 ### Speech-to-Video
 

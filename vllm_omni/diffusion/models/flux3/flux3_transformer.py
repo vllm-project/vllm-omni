@@ -24,6 +24,7 @@ from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -61,6 +62,8 @@ def _block_range(name: str):
 def _join_prefix(prefix: str, name: str) -> str:
     return f"{prefix}.{name}" if prefix else name
 
+
+_SUPPORTED_ONLINE_QUANT_METHODS = frozenset({"mxfp8"})
 
 _QKV_PACKED_MODULES_MAPPING = {"qkv": ["q_proj", "k_proj", "v_proj"]}
 
@@ -488,10 +491,10 @@ class _ModeBlock(nn.Module):
             prefix=_join_prefix(prefix, "attn_out"),
         )
 
-        # SwiGLU FFN: mlp_hidden*2 out from mlp_in (gate + up), then mlp_hidden in to mlp_out
-        self.mlp_in = ColumnParallelLinear(
+        # Keep matching gate and up shards together for the rank-local SwiGLU.
+        self.mlp_in = MergedColumnParallelLinear(
             hidden_size,
-            mlp_hidden * 2,
+            [mlp_hidden, mlp_hidden],
             bias=False,
             gather_output=False,
             return_bias=False,
@@ -583,9 +586,9 @@ class _SingleStreamBlock(nn.Module):
             quant_config=quant_config,
             prefix=_join_prefix(prefix, "attn_out"),
         )
-        self.mlp_in = ColumnParallelLinear(
+        self.mlp_in = MergedColumnParallelLinear(
             hidden_size,
-            mlp_hidden * 2,
+            [mlp_hidden, mlp_hidden],
             bias=False,
             gather_output=False,
             return_bias=False,
@@ -811,7 +814,11 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
     ):
         super().__init__()
         if quant_config is not None:
-            raise ValueError("Flux3 BF16 base pipeline does not support quantized checkpoints")
+            quant_method = getattr(quant_config, "get_name", lambda: None)()
+            if quant_method not in _SUPPORTED_ONLINE_QUANT_METHODS or getattr(
+                quant_config, f"is_checkpoint_{quant_method}_serialized", False
+            ):
+                raise ValueError("Flux3 BF16 base pipeline only supports online MXFP8 quantization")
         self.kernel_adapter = build_flux3_kernel_adapter(qk_norm_rope=_qk_norm_rope)
         self.hidden_size = hidden_size
         self.head_dim = hidden_size // num_heads
@@ -1284,10 +1291,11 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
             # One modulation row per stream: blocks gather the rows per token, which
             # fuses into their consumers instead of materializing [B, T, C] tables.
             segments = [T_by_mod[k] for k in active_kwargs] + [T_ctx]
-            mod_index = torch.repeat_interleave(
-                torch.arange(len(segments), device=ctx_emb.device),
-                torch.tensor(segments, device=ctx_emb.device),
-                output_size=sum(segments),
+            mod_index = torch.cat(
+                [
+                    torch.full((length,), index, dtype=torch.long, device=ctx_emb.device)
+                    for index, length in enumerate(segments)
+                ]
             )
             mod_table = tuple(
                 torch.cat([single_mods[k][i] for k in active_kwargs] + [mod_ctx[i]], dim=1) for i in range(3)

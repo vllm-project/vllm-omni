@@ -3,7 +3,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import torch
 import torch.distributed as dist
@@ -12,6 +12,7 @@ from diffusers.models.autoencoders.autoencoder_kl_wan import unpatchify
 from diffusers.models.autoencoders.vae import DecoderOutput
 from diffusers.utils.accelerate_utils import apply_forward_hook
 from torch.nn.attention import SDPBackend, sdpa_kernel
+from typing_extensions import Self
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.autoencoders import wan_encode_split, wan_spatial_shard
@@ -62,13 +63,183 @@ def _requires_gfx11_math_sdpa(
         return False
 
     capability = current_omni_platform.get_device_capability(device.index or 0)
-    if capability is None or capability[0] != 11:
+    # gfx11 and gfx1250 AOTriton builds lack head_dim > 256 kernels.
+    if capability is None or (capability[0] != 11 and tuple(capability) != (12, 5)):
         return False
 
     return any(head_dim > _GFX11_AOTRITON_MAX_HEAD_DIM for head_dim in _wan_attention_head_dims(model))
 
 
+def _fix_wan22_residual_vae_keys(
+    source: dict[str, torch.Tensor], converted: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    """Restore Wan2.2 residual block nesting lost by Diffusers' converter."""
+    converted = {
+        key: value
+        for key, value in converted.items()
+        if not key.startswith(("encoder.down_blocks.", "decoder.up_blocks.", "decoder.upsamples."))
+    }
+    tail_replacements = {
+        "residual.0.": "norm1.",
+        "residual.2.": "conv1.",
+        "residual.3.": "norm2.",
+        "residual.6.": "conv2.",
+        "shortcut.": "conv_shortcut.",
+    }
+
+    for key, value in source.items():
+        parts = key.split(".")
+        if len(parts) < 6:
+            continue
+        if parts[:2] == ["encoder", "downsamples"] and parts[3] == "downsamples":
+            block, layer, tail = parts[2], int(parts[4]), ".".join(parts[5:])
+            component = f"resnets.{layer}" if layer < 2 else "downsampler"
+            prefix = f"encoder.down_blocks.{block}.{component}."
+        elif parts[:2] == ["decoder", "upsamples"] and parts[3] == "upsamples":
+            block, layer, tail = parts[2], int(parts[4]), ".".join(parts[5:])
+            component = f"resnets.{layer}" if layer < 3 else "upsampler"
+            prefix = f"decoder.up_blocks.{block}.{component}."
+        else:
+            continue
+        for old, new in tail_replacements.items():
+            tail = tail.replace(old, new)
+        converted[prefix + tail] = value
+
+    return converted
+
+
 class OmniAutoencoderKLWan(AutoencoderKLWan):
+    @classmethod
+    def from_wan22_state_dict(cls, state_dict: dict[str, torch.Tensor]) -> Self:
+        """Load an original Wan2.2 TI2V VAE using the shared architecture."""
+        from diffusers.loaders.single_file_utils import convert_wan_vae_to_diffusers
+
+        # Wan2.2 TI2V patchifies RGB into 12 pixel-space channels (3 * 2 * 2),
+        # while its actual latent width is z_dim=48. Do not substitute the
+        # 16-channel Wan2.1 VAE here.
+        vae_config = {
+            "_class_name": "AutoencoderKLWan",
+            "base_dim": 160,
+            "decoder_base_dim": 256,
+            "z_dim": 48,
+            "dim_mult": [1, 2, 4, 4],
+            "num_res_blocks": 2,
+            "attn_scales": [],
+            "temperal_downsample": [False, True, True],
+            "dropout": 0.0,
+            "in_channels": 12,
+            "out_channels": 12,
+            "patch_size": 2,
+            "scale_factor_temporal": 4,
+            "scale_factor_spatial": 16,
+            "is_residual": True,
+            "latents_mean": [
+                -0.2289,
+                -0.0052,
+                -0.1323,
+                -0.2339,
+                -0.2799,
+                0.0174,
+                0.1838,
+                0.1557,
+                -0.1382,
+                0.0542,
+                0.2813,
+                0.0891,
+                0.1570,
+                -0.0098,
+                0.0375,
+                -0.1825,
+                -0.2246,
+                -0.1207,
+                -0.0698,
+                0.5109,
+                0.2665,
+                -0.2108,
+                -0.2158,
+                0.2502,
+                -0.2055,
+                -0.0322,
+                0.1109,
+                0.1567,
+                -0.0729,
+                0.0899,
+                -0.2799,
+                -0.1230,
+                -0.0313,
+                -0.1649,
+                0.0117,
+                0.0723,
+                -0.2839,
+                -0.2083,
+                -0.0520,
+                0.3748,
+                0.0152,
+                0.1957,
+                0.1433,
+                -0.2944,
+                0.3573,
+                -0.0548,
+                -0.1681,
+                -0.0667,
+            ],
+            "latents_std": [
+                0.4765,
+                1.0364,
+                0.4514,
+                1.1677,
+                0.5313,
+                0.4990,
+                0.4818,
+                0.5013,
+                0.8158,
+                1.0344,
+                0.5894,
+                1.0901,
+                0.6885,
+                0.6165,
+                0.8454,
+                0.4978,
+                0.5759,
+                0.3523,
+                0.7135,
+                0.6804,
+                0.5833,
+                1.4146,
+                0.8986,
+                0.5659,
+                0.7069,
+                0.5338,
+                0.4889,
+                0.4917,
+                0.4069,
+                0.4999,
+                0.6866,
+                0.4093,
+                0.5709,
+                0.6065,
+                0.6415,
+                0.4944,
+                0.5726,
+                1.2042,
+                0.5458,
+                1.6887,
+                0.3971,
+                1.0600,
+                0.3943,
+                0.5537,
+                0.5444,
+                0.4089,
+                0.7468,
+                0.7744,
+            ],
+        }
+        converted = _fix_wan22_residual_vae_keys(state_dict, convert_wan_vae_to_diffusers(state_dict))
+        with torch.device("meta"):
+            vae = cast(Self, cls.from_config(vae_config))
+        vae.load_state_dict(converted, strict=True, assign=True)
+        return vae
+
     @contextmanager
     def _execution_context(self) -> Iterator[None]:
         try:
@@ -100,7 +271,7 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
             # Remove this guard only after the supported ROCm image contains
             # pytorch/pytorch#194100 and #194280 and W7900 validates issue #7484.
             logger.warning_once(
-                "Wan VAE is forcing math SDPA because gfx11 AOTriton does not "
+                "Wan VAE is forcing math SDPA because gfx11/gfx1250 AOTriton does not "
                 "support attention head dimensions above %d.",
                 _GFX11_AOTRITON_MAX_HEAD_DIM,
             )
@@ -186,9 +357,37 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
         *,
         on_chunk: DecodedChunkConsumer | None = None,
         return_dict: bool = True,
+        keep_cache: bool = False,
+        first_chunk: bool = True,
     ):
-        """Decode the non-tiled temporal path, optionally streaming chunks."""
-        if on_chunk is None and is_installed(self) and not torch.is_grad_enabled():
+        """Decode the non-tiled temporal path, optionally streaming chunks.
+
+        ``keep_cache=True`` lets one video be decoded across several calls:
+        the decoder's causal ``_feat_map`` is neither cleared before nor after
+        the call, so each call continues from the previous one. The caller
+        owns the cache: call ``clear_cache()`` before the first call and after
+        the last, and pass ``first_chunk=False`` on every call but the first so
+        the temporal upsampler trims the leading frame only once.
+
+        Use this module-cache path for one clip at a time, including Vidu S3's
+        sequential windows. Session callers sharing a VAE use
+        ``WanStreamingDecoder`` with a separate caller-owned cache per stream.
+        """
+        spatial = getattr(self, "_vllm_omni_wan_spatial_shard_installed", False)
+        produce_output = True
+        if spatial:
+            dst = self._vllm_omni_wan_spatial_shard_dst
+            group = self._vllm_omni_wan_spatial_shard_group
+            produce_output = dst is None or dist.get_rank(group=group) == dst
+        # Fast path is incompatible with keep_cache: decode_frames always calls
+        # clear_cache() internally and uses first_chunk=index==0 unconditionally.
+        if (
+            not keep_cache
+            and on_chunk is None
+            and produce_output
+            and is_installed(self)
+            and not torch.is_grad_enabled()
+        ):
             try:
                 out = decode_frames(self, z)
             finally:
@@ -197,27 +396,26 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
                 return (out,)
             return DecoderOutput(sample=out)
 
-        self.clear_cache()
+        if not keep_cache:
+            self.clear_cache()
         callback_error: BaseException | None = None
         try:
             x = self.post_quant_conv(z)
             decoded_chunks: list[torch.Tensor] = []
             for i in range(z.shape[2]):
                 self._conv_idx = [0]
-                if i == 0:
-                    chunk = self.decoder(
-                        x[:, :, i : i + 1, :, :],
-                        feat_cache=self._feat_map,
-                        feat_idx=self._conv_idx,
-                        first_chunk=True,
-                    )
-                else:
-                    chunk = self.decoder(
-                        x[:, :, i : i + 1, :, :],
-                        feat_cache=self._feat_map,
-                        feat_idx=self._conv_idx,
-                    )
+                chunk = self.decoder(
+                    x[:, :, i : i + 1, :, :],
+                    feat_cache=self._feat_map,
+                    feat_idx=self._conv_idx,
+                    first_chunk=(first_chunk and i == 0),
+                )
 
+                # The permanent spatial wrapper returns a 1D placeholder on
+                # non-owner ranks, including below the tiling threshold. Keep
+                # participating in every chunk's collectives without assembling it.
+                if not produce_output:
+                    continue
                 if on_chunk is None:
                     decoded_chunks.append(chunk)
                     continue
@@ -238,6 +436,9 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
                 raise callback_error
             if on_chunk is not None:
                 return None
+            if not produce_output:
+                out = z.new_zeros(0)
+                return DecoderOutput(sample=out) if return_dict else (out,)
 
             out = torch.cat(decoded_chunks, dim=2)
             if self.config.patch_size is not None:
@@ -247,7 +448,8 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
                 return (out,)
             return DecoderOutput(sample=out)
         finally:
-            self.clear_cache()
+            if not keep_cache:
+                self.clear_cache()
 
     @staticmethod
     def _discard_decoded_chunk(_chunk: torch.Tensor) -> None:
@@ -277,6 +479,10 @@ class OmniAutoencoderKLWan(AutoencoderKLWan):
 
 
 class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
+    # Runtime-only spatial decode setting; checkpoint configuration is unchanged.
+    # Values above one trade memory and convolution rounding for fewer launches.
+    spatial_temporal_chunk_size: int | None = None
+
     @classmethod
     def from_pretrained(cls, *args: Any, **kwargs: Any):
         model = super().from_pretrained(*args, **kwargs)
@@ -598,6 +804,7 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
                     group=self.distributed_executor.group,
                     return_dict=return_dict,
                     split_dim=split_dim,
+                    temporal_chunk_size=self.spatial_temporal_chunk_size,
                 )
             # A partial VAE group cannot shard; keep the tile-parallel fallback even without native tiling.
             if self.is_distributed_enabled() and self._exceeds_tile(z):
@@ -619,6 +826,7 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
                 group=self.distributed_executor.group,
                 return_dict=return_dict,
                 split_dim=split_dim,
+                temporal_chunk_size=self.spatial_temporal_chunk_size,
             )
         return self._tile_parallel_decode(z, return_dict=return_dict)
 
@@ -662,6 +870,7 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
             return_dict=True,
             split_dim=split_dim,
             on_chunk=on_chunk,
+            temporal_chunk_size=self.spatial_temporal_chunk_size,
         )
 
     def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:

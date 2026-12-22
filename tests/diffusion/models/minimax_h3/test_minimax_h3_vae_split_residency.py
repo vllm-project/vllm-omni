@@ -140,7 +140,7 @@ def test_local_media_stages_only_the_encoder(monkeypatch, mocker, mode, encode_f
         enable_distributed_layerwise_offload=False,
     )
     pipeline._model_cpu_offload_modules = [vae] if mode == "sequential" else []
-    monkeypatch.setattr(module, "_dit_rank_world", lambda: (None, 0, 1))
+    monkeypatch.setattr(module, "_dit_cpu_rank_world", lambda: (None, 0, 1))
     monkeypatch.setattr(vae, "is_distributed_enabled", lambda: False)
     monkeypatch.setattr(pipeline, "_broadcast_media_conditioning", lambda value: value)
     sequential = []

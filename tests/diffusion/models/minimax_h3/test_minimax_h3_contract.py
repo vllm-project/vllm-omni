@@ -4,6 +4,7 @@
 import json
 import sys
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
 from typing import Any, TypeVar
@@ -14,14 +15,17 @@ import pytest
 import torch
 import torch.nn as nn
 
-from vllm_omni.diffusion.attention.schedule import AttentionScheduleRange, InvalidAttentionScheduleError
+from vllm_omni.diffusion.attention.schedule import (
+    AttentionScheduleRange,
+    InvalidAttentionScheduleError,
+    parse_attention_sigma_schedule,
+)
 from vllm_omni.diffusion.cache.cachedit import CacheDiTRequestSpec, RequestScopedCacheDiTRuntime
 from vllm_omni.diffusion.data import (
     AttentionConfig,
     AttentionScheduleConfig,
     OmniDiffusionConfig,
 )
-from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 from vllm_omni.diffusion.models.minimax_h3.lora import TurboSpec, parse_turbo_filename
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3Attention
 from vllm_omni.diffusion.models.minimax_h3.quality_policy import MINIMAX_H3_HIGH_CACHE_KEY, MiniMaxH3QualityPolicy
@@ -33,6 +37,19 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 _ItemT = TypeVar("_ItemT")
 _ResultT = TypeVar("_ResultT")
+
+
+def _pipeline_config(**overrides):
+    """Config defaults read by partially constructed H3 pipelines in this module."""
+    fields = dict(
+        additional_config={},
+        step_execution=False,
+        cache_backend="none",
+        controlnet_model_path=None,
+        diffusion_offload_config=None,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
 
 
 def _append_and_return(items: list[_ItemT], item: _ItemT, result: _ResultT) -> _ResultT:
@@ -407,7 +424,7 @@ def test_preencode_request_preserves_serving_codec_defaults(codec_extra, expecte
     pipeline.default_video_shift = 12.0
     pipeline.default_audio_shift = 3.0
     pipeline.device = torch.device("cpu")
-    pipeline.od_config = SimpleNamespace()
+    pipeline.od_config = _pipeline_config(diffusion_attention_schedule=None)
     pipeline.load_text_encoder = False
     pipeline.load_vae_encoder = False
     pipeline.text_encoder = object()
@@ -461,7 +478,7 @@ def test_h3_prepares_resolved_cache_state_immediately_before_denoise():
     pipeline.default_video_shift = 12.0
     pipeline.default_audio_shift = 3.0
     pipeline.device = torch.device("cpu")
-    pipeline.od_config = SimpleNamespace()
+    pipeline.od_config = _pipeline_config(diffusion_attention_schedule=None)
     pipeline.load_text_encoder = False
     pipeline.load_vae_encoder = False
     cache_spec = object()
@@ -592,7 +609,6 @@ def _write_partition_index(path, *, partition, tasks):
     )
 
 
-@pytest.mark.skip(reason="upstream utility was removed from this branch")
 def test_modular_diffusers_index_is_resolved_generically(tmp_path):
     from vllm_omni.config.resolver import resolve_omni_config
     from vllm_omni.diffusion.data import OmniDiffusionConfig, resolve_model_class_name
@@ -619,7 +635,7 @@ def test_modular_diffusers_index_is_resolved_generically(tmp_path):
         strategy_config_path=None,
     )
     assert resolved.config_path is None
-    assert resolved.stage_by_id(0).engine_args.model_class_name == "MiniMaxH3ModularPipeline"
+    assert resolved.stage_by_id(0).diffusion_config.model_class_name == "MiniMaxH3ModularPipeline"
 
     config = OmniDiffusionConfig(model=str(tmp_path))
     config.enrich_config()
@@ -703,6 +719,9 @@ def test_encoder_task_validation_and_transformer_routing():
     with pytest.raises(OmniClientError, match="serves"):
         pipeline._resolve_task("ref2va", {}, turbo_spec=fl2v_spec)
     assert pipeline._resolve_task("ref2va", {"image": object()}, turbo_spec=ref2v_spec) == "ref2va"
+    v1_2_spec = _turbo_spec("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors")
+    with pytest.raises(OmniClientError, match="serves"):
+        pipeline._resolve_task("ref2va", {"image": object()}, turbo_spec=v1_2_spec)
     assert pipeline._resolve_task("t2va") == "t2va"
     assert pipeline._resolve_task("fl2va") == "fl2va"
     assert pipeline._resolve_task("ref2va") == "ref2va"
@@ -721,6 +740,10 @@ def test_encoder_task_validation_and_transformer_routing():
     pipeline.supported_tasks = frozenset({"ref2va"})
     assert pipeline._resolve_task("ref2va") == "ref2va"
     assert pipeline._resolve_task(None, {"audio": object()}, audio_mode="lock_source") == "ref2va"
+    assert (
+        pipeline._resolve_task("ref2va", {"image": object()}, turbo_spec=replace(v1_2_spec, ref2va_base=True))
+        == "ref2va"
+    )
 
     pipeline.partition = "combined"
     pipeline.supported_tasks = frozenset({"t2va", "fl2va", "ref2va"})
@@ -736,16 +759,19 @@ def test_encoder_task_validation_and_transformer_routing():
         "component_partition",
         "source_partitions",
         "expected_tasks",
+        "merged_transformer",
     ),
     [
-        (None, "combined", 2, "FL2VA", ["FL2VA", "Ref2VA"], {"t2va", "fl2va", "ref2va"}),
-        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}),
-        ("ref2va", "ref2va", 1, "Ref2VA", ["Ref2VA"], {"ref2va"}),
+        (None, "combined", 2, "FL2VA", ["FL2VA", "Ref2VA"], {"t2va", "fl2va", "ref2va"}, False),
+        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}, False),
+        ("ref2va", "ref2va", 1, "Ref2VA", ["Ref2VA"], {"ref2va"}, False),
+        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va"}, True),
     ],
 )
 @pytest.mark.parametrize("load_text_encoder", [None, True, False])
 @pytest.mark.parametrize("trust_remote_code", [False, True])
 @pytest.mark.parametrize("custom_transformer", [False, True])
+@pytest.mark.parametrize("quantization_request", [None, {"transformer": None, "default": None}, {"default": None}])
 def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     monkeypatch,
     tmp_path,
@@ -755,9 +781,11 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     component_partition,
     source_partitions,
     expected_tasks,
+    merged_transformer,
     load_text_encoder,
     trust_remote_code,
     custom_transformer,
+    quantization_request,
 ):
     from vllm_omni.diffusion.data import (
         DiffusionParallelConfig,
@@ -848,12 +876,31 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     # independently resolve the gated repository through the local HF cache.
     monkeypatch.setattr("vllm_omni.diffusion.data.get_model_path", lambda model, revision: model)
 
+    merged_path = tmp_path / "qat" / "transformer"
+    if merged_transformer:
+        merged_path.mkdir(parents=True)
+        (merged_path / "config.json").write_text("{}")
+        (merged_path / "model.safetensors").touch()
+        (merged_path.parent / "model_index.json").write_text(
+            json.dumps(
+                {
+                    "_minimax_h3": {
+                        "partition": "fl2va",
+                        "tasks": ["t2va"],
+                        "base_schedule": [1, 0.7, 0.4, 0.15, 0],
+                        "sigma_shift_scales": {"video": 10, "audio": 2},
+                    }
+                }
+            )
+        )
+
     od_config = OmniDiffusionConfig(
         model="MiniMaxAI/MiniMax-H3",
         trust_remote_code=trust_remote_code,
         revision=None,
         task_type=task_type,
-        quantization_config=None,
+        quantization_config=quantization_request,
+        additional_config={"transformer_checkpoint": str(merged_path)} if merged_transformer else {},
         parallel_config=DiffusionParallelConfig(
             cfg_parallel_size=1,
             text_encoder_tp_size=1,
@@ -863,6 +910,17 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         od_config.model_loaded["text_encoder"] = load_text_encoder
         od_config.model_loaded["vae_encoder"] = load_text_encoder
     pipeline_cls = CustomPipeline if custom_transformer else pipeline_module.MiniMaxH3Pipeline
+    if expected_dits == 2 and load_text_encoder is False:
+        serialized_partition = "FL2VA" if trust_remote_code else "Ref2VA"
+        metadata = {"quantization_config": {"quant_method": "mxfp4", "is_checkpoint_mxfp4_serialized": True}}
+        (tmp_path / serialized_partition / "transformer" / "config.json").write_text(json.dumps(metadata))
+    else:
+        serialized_partition = None
+    if quantization_request is not None and serialized_partition is not None:
+        with pytest.raises(ValueError, match="Quantization is disabled"):
+            pipeline_cls(od_config=od_config)
+        assert not created["dit"]
+        return
     pipeline = pipeline_cls(od_config=od_config)
     expect_encoder = load_text_encoder is not False
 
@@ -872,8 +930,21 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         assert type(pipeline.transformers_ref) is FakeDiT
     assert pipeline.partition == expected_partition
     assert pipeline.supported_tasks == expected_tasks
+    if merged_transformer:
+        assert pipeline._base_schedule_by_partition["fl2va"].base_schedule == (1, 0.7, 0.4, 0.15, 0)
+        assert pipeline.default_video_shift == 10 and pipeline.default_audio_shift == 2
     assert len(created["dit"]) == expected_dits
     assert all(kwargs["diffusers_weights"] is False for _, kwargs in created["dit"])
+    for partition_name, (_, kwargs) in zip(source_partitions, created["dit"], strict=True):
+        quant_config = kwargs["quant_config"]
+        from vllm_omni.diffusion.models.minimax_h3.qat import h3_quantization_lora_error
+
+        dit = pipeline.transformers_ref if partition_name == "Ref2VA" and expected_dits == 2 else pipeline.transformer
+        assert dit._quantization_lora_error == h3_quantization_lora_error(quant_config)
+        if partition_name == serialized_partition:
+            assert quant_config.is_checkpoint_mxfp4_serialized
+        else:
+            assert quant_config is None
     component_path = tmp_path / component_partition
     assert created["video_vae"] == [str(component_path / "video_vae")]
     assert created["audio_vae"] == [str(component_path / "audio_vae")]
@@ -883,6 +954,8 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     assert pipeline._encoder_modules == (["text_encoder"] if expect_encoder else [])
     assert ("text_encoder" in pipeline._offload_plan.encoder_block_attrs) is expect_encoder
     assert ("text_encoder" in pipeline._offload_plan.on_demand_component_paths) is expect_encoder
+    assert ("text_encoder" in pipeline._offload_plan.one_shot_component_paths) is expect_encoder
+    assert ("text_encoder" in pipeline._offload_plan.component_backing) is expect_encoder
     assert ("encode_prompt" in pipeline._PROFILER_TARGETS) is expect_encoder
     assert ("_encode_local_media" in pipeline._PROFILER_TARGETS) is expect_encoder
     assert component_options["video_vae"]["decode_only"] is not expect_encoder
@@ -917,11 +990,14 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     if expected_partition == "ref2va":
         assert pipeline._transformer_for_task("ref2va") is pipeline.transformer
     assert [source.model_or_path for source in pipeline.weights_sources] == [
-        *(str(tmp_path / partition_name) for partition_name in source_partitions),
+        *([str(merged_path)] if merged_transformer else [str(tmp_path / part) for part in source_partitions]),
         *([str(component_path)] if expect_encoder else []),
     ]
+    transformer_subfolders: list[str | None] = (
+        [None] if merged_transformer else ["transformer"] * len(source_partitions)
+    )
     assert [source.subfolder for source in pipeline.weights_sources] == [
-        *("transformer" for _ in source_partitions),
+        *transformer_subfolders,
         *(["text_encoder"] if expect_encoder else []),
     ]
     expected_prefixes = ["transformer."]
@@ -1089,7 +1165,7 @@ def test_decoder_stage_preserves_preencoded_frame_counts(monkeypatch, num_output
     decoder = object.__new__(MiniMaxH3DecoderPipeline)
     nn.Module.__init__(decoder)
     decoder.device = torch.device("cpu")
-    decoder.od_config = SimpleNamespace()
+    decoder.od_config = _pipeline_config()
     payload = {
         "video_latents": [torch.tensor([index]) for index in range(num_outputs)],
         "audio_latents": [torch.zeros(1) for _ in range(num_outputs)],
@@ -1256,7 +1332,7 @@ def _distilled_pipeline(diffuse_calls, base_schedule_by_partition):
     pipeline.default_video_shift = 12.0
     pipeline.default_audio_shift = 3.0
     pipeline.device = torch.device("cpu")
-    pipeline.od_config = SimpleNamespace()
+    pipeline.od_config = _pipeline_config(diffusion_attention_schedule=None)
     pipeline._base_schedule_by_partition = schedules
     pipeline.load_text_encoder = False
     pipeline.load_vae_encoder = False
@@ -1273,7 +1349,13 @@ def _distilled_pipeline(diffuse_calls, base_schedule_by_partition):
     return pipeline
 
 
-def _t2va_batch(num_inference_steps=None, attention_schedule=None, extra_args=None, quality="lossless"):
+def _t2va_batch(
+    num_inference_steps=None,
+    attention_schedule=None,
+    extra_args=None,
+    quality="lossless",
+    attention_sigma_schedule=None,
+):
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -1287,6 +1369,7 @@ def _t2va_batch(num_inference_steps=None, attention_schedule=None, extra_args=No
         num_inference_steps=num_inference_steps,
         extra_args={"task": "t2va", "aspect_ratio": "16:9", **(extra_args or {})},
         attention_schedule=attention_schedule,
+        attention_sigma_schedule=attention_sigma_schedule,
     )
     return DiffusionRequestBatch(
         [
@@ -1362,14 +1445,17 @@ def _scheduled_od_config(default=None, **fields):
     )
 
 
-def _allow_cpu_empty_cache(monkeypatch) -> None:
-    """CPU platform objects may leave empty_cache unset; the forward still calls it at stage boundaries."""
-    monkeypatch.setattr(pipeline_minimax_h3.current_omni_platform, "empty_cache", lambda: None, raising=False)
+def test_stage_cache_release_uses_accelerator_allocator(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
+
+    empty_cache = Mock()
+    monkeypatch.setattr(mod.current_omni_platform, "empty_cache", empty_cache, raising=False)
+    mod.MiniMaxH3Pipeline._release_stage_cache(SimpleNamespace(device=torch.device("cuda")))
+    empty_cache.assert_called_once_with()
 
 
-def test_forward_checks_the_attention_schedule_against_the_actual_step_count(monkeypatch):
+def test_forward_checks_the_attention_schedule_against_the_actual_step_count():
     """The distilled table's four steps bound the schedule; num_inference_steps is omitted."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": [1.0, 0.7, 0.4, 0.15, 0.0], "ref2va": None})
     pipeline.od_config = _scheduled_od_config()
@@ -1393,10 +1479,9 @@ def test_prepare_encode_checks_the_attention_schedule_before_any_step():
         pipeline.prepare_encode(state)
 
 
-def test_inherited_default_range_past_the_sequence_end_is_not_rejected(monkeypatch):
+def test_inherited_default_range_past_the_sequence_end_is_not_rejected():
     """A service default serves requests of any length, so a default range that ends after this
     request's four distilled steps applies up to the last step instead of failing the request."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": [1.0, 0.7, 0.4, 0.15, 0.0], "ref2va": None})
     pipeline.od_config = _scheduled_od_config(default=[{"start": 2, "end": 6, "profile": "sparse"}])
@@ -1417,9 +1502,9 @@ class _RecordingCacheDiTRuntime(RequestScopedCacheDiTRuntime):
         self.prepared.append(spec)
 
 
-def test_forward_rejects_an_attention_schedule_with_request_scoped_cache_dit(monkeypatch):
+@pytest.mark.parametrize("schedule_kind", ["step", "sigma-request", "sigma-default"])
+def test_forward_rejects_an_attention_schedule_with_request_scoped_cache_dit(schedule_kind):
     """A schedule is rejected before Cache-DiT is prepared when the quality plan installs it."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": None, "ref2va": None})
     pipeline.od_config = _scheduled_od_config()
@@ -1427,19 +1512,61 @@ def test_forward_rejects_an_attention_schedule_with_request_scoped_cache_dit(mon
     pipeline._quality_policy = MiniMaxH3QualityPolicy(pipeline.od_config)
     runtime = _RecordingCacheDiTRuntime(pipeline)
     pipeline._cache_dit_runtime = runtime
-    schedule = [{"start": 0, "end": 2, "profile": "sparse"}]
-
+    if schedule_kind == "step":
+        field = "attention_schedule"
+        schedule = [{"start": 0, "end": 2, "profile": "sparse"}]
+    else:
+        field = "attention_sigma_schedule"
+        schedule = [{"low": 0.0, "high": 0.3, "profile": "sparse"}]
+        if schedule_kind == "sigma-default":
+            pipeline.od_config.diffusion_attention_schedule.sigma = parse_attention_sigma_schedule(schedule)
+    request_override = {} if schedule_kind == "sigma-default" else {field: schedule}
     with pytest.raises(InvalidAttentionScheduleError, match="Cache-DiT"):
-        pipeline.forward(_t2va_batch(num_inference_steps=4, attention_schedule=schedule, quality="high"))
+        pipeline.forward(_t2va_batch(num_inference_steps=4, quality="high", **request_override))
     assert runtime.prepared == []
     assert diffuse_calls == []
 
-    # Without a schedule, or with the request disabling it, Cache-DiT is prepared.
-    pipeline.forward(_t2va_batch(num_inference_steps=4, quality="high"))
-    pipeline.forward(_t2va_batch(num_inference_steps=4, attention_schedule=[], quality="high"))
+    # Both explicit and inherited windows must be disabled before installing
+    # request-scoped Cache-DiT. Unbound explicit configurations remain accepted.
+    if schedule_kind != "sigma-default":
+        pipeline.forward(_t2va_batch(num_inference_steps=4, quality="high"))
+    pipeline.forward(_t2va_batch(num_inference_steps=4, quality="high", **{field: []}))
+    count = 1 if schedule_kind == "sigma-default" else 2
     prepared_keys = [None if spec is None else spec.installation_key for spec in runtime.prepared]
-    assert prepared_keys == [MINIMAX_H3_HIGH_CACHE_KEY] * 2
-    assert len(diffuse_calls) == 2
+    assert prepared_keys == [MINIMAX_H3_HIGH_CACHE_KEY] * count
+    assert len(diffuse_calls) == count
+
+
+def test_cache_dit_rejection_names_both_schedule_fields():
+    """An empty list of one kind keeps the service default of the other, so the Cache-DiT rejection
+    asks for both fields to be emptied, and a request that follows it runs with Cache-DiT."""
+    diffuse_calls: list[dict[str, Any]] = []
+    pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": None, "ref2va": None})
+    pipeline.od_config = _scheduled_od_config()
+    pipeline.od_config.diffusion_attention_schedule.sigma = parse_attention_sigma_schedule(
+        [{"low": 0.0, "high": 0.3, "profile": "sparse"}]
+    )
+    # quality=high resolves to the request-scoped Cache-DiT profile.
+    pipeline._quality_policy = MiniMaxH3QualityPolicy(pipeline.od_config)
+    runtime = _RecordingCacheDiTRuntime(pipeline)
+    pipeline._cache_dit_runtime = runtime
+
+    with pytest.raises(InvalidAttentionScheduleError) as exc_info:
+        pipeline.forward(
+            _t2va_batch(
+                num_inference_steps=4, attention_schedule=[{"start": 0, "end": 2, "profile": "sparse"}], quality="high"
+            )
+        )
+    assert "attention_schedule=[] and attention_sigma_schedule=[]" in str(exc_info.value)
+    with pytest.raises(InvalidAttentionScheduleError, match="Cache-DiT"):
+        pipeline.forward(_t2va_batch(num_inference_steps=4, attention_schedule=[], quality="high"))
+
+    pipeline.forward(
+        _t2va_batch(num_inference_steps=4, attention_schedule=[], attention_sigma_schedule=[], quality="high")
+    )
+    prepared_keys = [None if spec is None else spec.installation_key for spec in runtime.prepared]
+    assert prepared_keys == [MINIMAX_H3_HIGH_CACHE_KEY]
+    assert len(diffuse_calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -1850,6 +1977,53 @@ def test_rainfusion_packed_padding_stays_mask_free_on_unaligned_lengths():
     assert metadata.extra["valid_kv_length"] == 5
 
 
+def test_sage_packed_padding_publishes_valid_kv_length_instead_of_a_mask():
+    """SAGE_ATTN rejects attn_mask, so an unaligned H3 request must reach it as a K/V prefix.
+
+    Drives the real backend class through the packed path: before SAGE_ATTN
+    advertised supports_prefix_kv_slicing, every request whose packed length
+    was not 64-aligned failed with "does not support attn_mask".
+    """
+    from vllm_omni.diffusion.attention.backends.sage_attn import SageAttentionBackend
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
+        MiniMaxH3Attention,
+    )
+
+    class FakeAttention(torch.nn.Module):
+        attn_backend = SageAttentionBackend
+
+        def __init__(self):
+            super().__init__()
+            self.metadata = None
+
+        def effective_attention(self):
+            return self, self.attn_backend, None
+
+        def forward(self, query, key, value, metadata):
+            self.metadata = metadata
+            return query
+
+    attention = object.__new__(MiniMaxH3Attention)
+    torch.nn.Module.__init__(attention)
+    attention.attention = FakeAttention()
+    q = torch.randn(8, 2, 4)
+
+    attention._run_packed_attention(
+        q,
+        q,
+        q,
+        # One request: 5 valid rows padded to the 8-row alignment boundary.
+        cu_seqlens=torch.tensor([0, 5, 8], dtype=torch.int32),
+        max_seqlen=5,
+        packed_total=8,
+    )
+
+    metadata = attention.attention.metadata
+    assert metadata is not None
+    assert metadata.attn_mask is None
+    assert metadata.extra["valid_kv_length"] == 5
+
+
 def _packed_backend(name: str, *, mask_free=False, prefix_kv_slicing=False, multi_doc=False):
     class FakeBackend:
         supports_prefix_kv_slicing = prefix_kv_slicing
@@ -1966,6 +2140,58 @@ def test_reference_image_resize_contract(size, expected):
     assert resolve_minimax_h3_reference_image_shape(Image.new("RGB", size)) == expected
 
 
+@pytest.mark.parametrize(
+    ("mode", "size", "expected"),
+    [
+        ("max", (1280, 720), (1280, 704)),
+        ("max", (2048, 3072), (2048, 3072)),
+        ("max", (3072, 2304), (2720, 2048)),
+        ("diffusers", (720, 1280), (2048, 3648)),
+        ("diffusers", (2304, 3072), (2048, 2720)),
+    ],
+)
+def test_reference_image_resize_modes(mode, size, expected):
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minimax_h3.preprocessing import resolve_minimax_h3_reference_image_shape
+
+    image = Image.new("L", size)
+    assert resolve_minimax_h3_reference_image_shape(image, reference_resize_mode=mode) == expected
+
+
+@pytest.mark.parametrize("mode", ["max", "diffusers"])
+def test_reference_image_resize_respects_guide_area(mode):
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minimax_h3.preprocessing import resolve_minimax_h3_reference_image_shape
+
+    image = Image.new("L", (3072, 3072))
+    assert resolve_minimax_h3_reference_image_shape(image, reference_resize_mode=mode, max_area=768**2) == (768, 768)
+
+
+@pytest.mark.parametrize(
+    ("options", "size", "expected"),
+    [
+        ({}, (2112, 2112), (2112, 2112)),
+        ({"reference_resize_mode": "max"}, (2112, 2112), (2048, 2048)),
+        ({"reference_resize_mode": "diffusers"}, (640, 512), (2560, 2048)),
+    ],
+)
+def test_ref2va_reference_resize_reaches_both_encoders(options, size, expected):
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepare_encoder_inputs
+
+    prompt = {"prompt": "A cat", "multi_modal_data": {"image": Image.new("RGB", size)}}
+    sampling = SimpleNamespace(extra_args={"task": "ref2va", **options}, width=1344, height=768)
+    prepared = prepare_encoder_inputs(prompt, sampling)
+
+    width, height = expected
+    assert prepared.images[0].size == (width, height)
+    assert prepared.media.images[0].shape == (height, width, 3)
+    assert (prepared.media.width, prepared.media.height) == (1344, 768)
+
+
 def test_reference_image_resize_rejects_invalid_input():
     from PIL import Image
 
@@ -1973,6 +2199,8 @@ def test_reference_image_resize_rejects_invalid_input():
         resolve_minimax_h3_reference_image_shape,
     )
 
+    with pytest.raises(ValueError, match="reference_resize_mode"):
+        resolve_minimax_h3_reference_image_shape(Image.new("RGB", (512, 512)), reference_resize_mode="invalid")
     with pytest.raises(ValueError, match="aspect ratio"):
         resolve_minimax_h3_reference_image_shape(Image.new("RGB", (100, 501)))
     with pytest.raises(ValueError, match="dimensions"):
@@ -2291,7 +2519,7 @@ def test_no_offload_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
     )
@@ -2312,7 +2540,7 @@ def test_model_offload_uses_hooked_text_encoder_call():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=True,
         enable_layerwise_offload=False,
     )
@@ -2338,7 +2566,7 @@ def test_legacy_layer_offload_preserves_minimax_stage_lifecycle(enable_layerwise
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         diffusion_offload_config=None,
         enable_cpu_offload=False,
         enable_layerwise_offload=enable_layerwise,
@@ -2366,7 +2594,7 @@ def test_layerwise_encoder_selection_releases_text_encoder():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
         enable_distributed_layerwise_offload=False,
@@ -2391,7 +2619,7 @@ def test_layerwise_dit_only_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
         enable_distributed_layerwise_offload=False,
@@ -2413,7 +2641,7 @@ def test_dit_encoder_selection_keeps_vae_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
         enable_distributed_layerwise_offload=False,
@@ -2477,11 +2705,12 @@ def test_distributed_layerwise_resident_blocks_can_be_skipped():
     controller.offload_resident_layers.assert_not_called()
 
 
-@pytest.mark.skip(reason="encoder layerwise API is not part of this branch")
 def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.encoder import (
         MiniMaxH3Qwen3VLEncoder,
     )
+    from vllm_omni.diffusion.offloader.layerwise_backend import enable_plan_encoder_layerwise_offload
+    from vllm_omni.diffusion.offloader.plan_resolver import BlockStack, ResolvedComponent
 
     class Stack(torch.nn.Module):
         def __init__(self, count):
@@ -2495,7 +2724,7 @@ def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
 
     hooks = []
 
-    def fake_apply(block, next_block, device, stream, pin_memory):
+    def fake_apply(block, next_block, device, stream, pin_memory, *, materialization_probe_tensor):
         hook = SimpleNamespace(
             block=block,
             next_block=next_block,
@@ -2512,17 +2741,21 @@ def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
         "vllm_omni.diffusion.offloader.layerwise_backend.apply_block_hook",
         fake_apply,
     )
-    monkeypatch.setattr(
-        "vllm_omni.platforms.current_omni_platform.Stream",
-        Mock(return_value="copy-stream"),
-    )
     encoder = object.__new__(MiniMaxH3Qwen3VLEncoder)
     torch.nn.Module.__init__(encoder)
     encoder.device_target = torch.device("cpu")
     encoder.vision = Stack(2)
     encoder.text_model = TextStack(3)
 
-    encoder.enable_omni_layerwise_offload(pin_memory=False)
+    stacks = (BlockStack(tuple(encoder.vision.blocks)), BlockStack(tuple(encoder.text_model.layers)))
+    component = ResolvedComponent("text_encoder", encoder, selected=True, stacks=stacks, on_demand=True)
+    assert enable_plan_encoder_layerwise_offload(
+        component, device=encoder.device_target, stream=Mock(), pin_memory=False
+    )
+    for stack in stacks:
+        ring = [hook for hook in hooks if hook.block in stack.blocks]
+        assert {hook.next_block for hook in ring} == set(stack.blocks)
+        assert all(hook._prev_hook.next_block is hook.block for hook in ring)
 
     assert len(hooks) == 5
     assert all(hook._prev_hook is not None for hook in hooks)
@@ -4120,7 +4353,7 @@ def _peer_rank_preencode_pipeline(monkeypatch):
     pipeline.audio_vae = FakeAudioVAE()
     pipeline.video_vae = PeerRankVideoVAE()
     pipeline.device = torch.device("cpu")
-    pipeline.od_config = SimpleNamespace()
+    pipeline.od_config = _pipeline_config()
     monkeypatch.setattr(mod.MiniMaxH3Pipeline, "_uses_manual_component_offload", lambda self, component: False)
     return pipeline
 
@@ -4224,3 +4457,97 @@ def test_request_cancellation_at_prepare_and_decode_boundaries(preencode, cancel
         pipeline.decode_to_mp4.assert_not_called()
     finally:
         registry.close()
+
+
+@torch.inference_mode()
+def test_unpadded_sage_token_refiner_preserves_legacy_dispatch(monkeypatch):
+    from vllm_omni.diffusion.attention import layer as layer_mod
+    from vllm_omni.diffusion.attention import selector as selector_mod
+    from vllm_omni.diffusion.attention.backends import sage_attn
+    from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as transformer
+
+    config = AttentionConfig(
+        default={"backend": "TORCH_SDPA"},
+        per_role={"minimax_h3.token_refiner": {"backend": "SAGE_ATTN"}},
+    )
+    arch = transformer.MiniMaxH3DiTArchConfig(
+        num_layers=1, token_refiner_num_layers=1, hidden_size=64, num_attention_heads=2, attention_head_dim=32
+    )
+    # No distributed process group or optional Sage kernel is needed to check
+    # model-owned metadata and dispatch through the real Sage implementation.
+    monkeypatch.setattr(transformer, "QKVParallelLinear", lambda **kwargs: SimpleNamespace(num_heads=2, num_kv_heads=2))
+    monkeypatch.setattr(transformer, "RowParallelLinear", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kwargs: NoParallelAttention())
+
+    # The kernel is mocked, so backend lookup must not depend on the host GPU
+    # or optional package availability. Keep role resolution and Sage dispatch real.
+    def resolve_backend(backend_name, head_size):
+        assert backend_name == "SAGE_ATTN" and head_size == 32
+        return sage_attn.SageAttentionBackend
+
+    monkeypatch.setattr(selector_mod, "_cached_get_backend_cls", resolve_backend)
+    calls = []
+
+    def sage_kernel(q, k, v, **kwargs):
+        calls.append(k.shape[1])
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=kwargs["sm_scale"]
+        ).transpose(1, 2)
+
+    monkeypatch.setattr(sage_attn, "sageattn", sage_kernel)
+    # The custom-op boundary imports the optional package at execution time.
+    # Replace that package too, so this CPU dispatch test needs no Sage install.
+    monkeypatch.setitem(sys.modules, "sageattention", SimpleNamespace(sageattn=sage_kernel))
+    cfg = SimpleNamespace(
+        diffusion_attention_config=config,
+        parallel_config=SimpleNamespace(ring_degree=1),
+        diffusion_kv_cache_dtype=None,
+        diffusion_kv_cache_skip_step_indices=None,
+        diffusion_kv_cache_skip_layer_indices=None,
+    )
+    with set_current_diffusion_config(cfg):
+        attn = transformer.MiniMaxH3Attention(
+            arch,
+            None,
+            prefix="token_refiner.blocks.0.attn",
+            role="minimax_h3.token_refiner",
+            role_category="self",
+            skip_sequence_parallel=True,
+        )
+    assert attn.attention.attn_backend is sage_attn.SageAttentionBackend
+    # Call CUDA dispatch on CPU tensors with only the external kernel replaced.
+    monkeypatch.setattr(attn.attention.attention, "forward", attn.attention.attention.forward_cuda)
+    q, k, v = (torch.randn(7, 2, 32) for _ in range(3))
+    cu = torch.tensor([0, 7], dtype=torch.int32)
+    output = attn._run_packed_attention(q, k, v, cu_seqlens=cu, max_seqlen=7, packed_total=7)
+    assert output.shape == q.shape and calls == [7]
+    padded_cu = torch.tensor([0, 6, 7], dtype=torch.int32)
+    attn._run_packed_attention(q, k, v, cu_seqlens=padded_cu, max_seqlen=6, packed_total=7)
+    with pytest.raises(ValueError, match="does not isolate multi-document"):
+        attn._run_packed_attention(q, k, v, cu_seqlens=cu, max_seqlen=7, packed_total=7, num_requests=2)
+    assert calls == [7, 6]
+
+
+@pytest.mark.parametrize("ordinary_quality", [None, "lossless"])
+def test_strategy_rejects_resolved_quality_cache_before_hooks_and_next_request_works(ordinary_quality):
+    from vllm_omni.errors import OmniClientError
+
+    diffuse_calls: list[dict[str, Any]] = []
+    pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": None, "ref2va": None})
+    pipeline.od_config.diffusion_attention_config = AttentionConfig(
+        presets={"dense": "FLASH_ATTN"}, layout={"default": "dense"}
+    )
+    pipeline._quality_policy = MiniMaxH3QualityPolicy(pipeline.od_config)
+    runtime = _RecordingCacheDiTRuntime(pipeline)
+    pipeline._cache_dit_runtime = runtime
+
+    with pytest.raises(OmniClientError, match="attention strategies.*request cache acceleration"):
+        pipeline.forward(_t2va_batch(num_inference_steps=4, quality="high"))
+    assert runtime.prepared == []
+    assert diffuse_calls == []
+    pipeline.forward(_t2va_batch(num_inference_steps=4, quality=ordinary_quality))
+    assert runtime.prepared == [None]
+    assert len(diffuse_calls) == 1
