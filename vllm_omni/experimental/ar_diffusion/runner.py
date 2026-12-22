@@ -100,15 +100,19 @@ def paging_block_size(tokens_per_frame: int, supported: Sequence[int | MultipleO
 def resolve_ar_diffusion_kv_config(od_config: OmniDiffusionConfig) -> ARDiffusionKVConfig:
     """Resolve optional deployment overrides and enable AR-Diffusion KV."""
     raw = getattr(od_config, "ar_diffusion_kv_config", None)
-    if raw is None:
-        model_config = getattr(od_config, "model_config", None)
-        if isinstance(model_config, dict):
-            raw = model_config.get("ar_diffusion_kv_config")
+    model_config = getattr(od_config, "model_config", None)
+    if raw is None and isinstance(model_config, dict):
+        raw = model_config.get("ar_diffusion_kv_config")
     if isinstance(raw, ARDiffusionKVConfig):
-        return dataclasses.replace(raw, enable=True)
-    if isinstance(raw, dict):
-        return ARDiffusionKVConfig(**{**raw, "enable": True})
-    return ARDiffusionKVConfig(enable=True)
+        config = dataclasses.replace(raw, enable=True)
+    elif isinstance(raw, dict):
+        config = ARDiffusionKVConfig(**{**raw, "enable": True})
+    else:
+        config = ARDiffusionKVConfig(enable=True)
+    if config.npu_c8 and isinstance(model_config, dict):
+        if model_config.get("lingbot_share_first_block_kv") or model_config.get("worldkv") is not None:
+            raise ValueError("C8 pages cannot be used with lingbot_share_first_block_kv or worldkv")
+    return config
 
 
 _SP_FAST_PATH_PAGE = 160
@@ -338,6 +342,17 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         if spec.segmented is not None:
             memory_bytes = self._segmented_all_rank_min(memory_bytes)
         block_size = paging_block_size(spec.segmented.block_size if spec.segmented else spec.tokens_per_frame)
+        if config.npu_c8:
+            if (
+                not self.od_config.enforce_eager
+                or spec.segmented
+                or config.superpage_tokens
+                or config.reuse_history_staging
+            ):
+                raise ValueError("C8 requires eager unsegmented paged attention without staging")
+            from .kv_cache.c8 import PAGE_SIZE
+
+            block_size = PAGE_SIZE
         visibility_block_size = block_size
         if config.superpage_tokens:
             from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import _resolve_fa_version

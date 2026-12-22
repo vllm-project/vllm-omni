@@ -56,6 +56,7 @@ class ARDiffusionKVConfig:
     superpage_tokens: int = 0
     # Also capture the post-window-boundary (reset-cycle) forward during warm-up.
     warmup_capture_reset: bool = False
+    npu_c8: bool = False
 
     @property
     def sliding_window(self) -> int | None:

@@ -310,6 +310,35 @@ from the CPU-owned forward context into paged attention after preparation.
 Direct replay uses the visible tensor shapes. The NPU custom op declares
 the KV pools as mutable inputs.
 
+With BF16 pages, when a layer resolves a quantized self-attention policy from the
+diffusion attention configuration, LingBot copies that policy into the
+per-layer paged inputs and the NPU op runs MindIE-SD quantized attention over
+the gathered visible KV window. Denoising forwards use the configured FP8
+operator; the Commit forward stays BF16 so persistent history is written by
+the native operator. Action K/V tokens, non-NPU devices, unsupported precision
+or input shapes, and missing runtime dependencies raise instead of falling
+back silently; request-local direct replay also rejects an active quantized
+policy. The default path without an explicit quantized policy is unchanged.
+
+The optional `quant.fp8_kv_prepare` selector is propagated with the same
+per-layer paged inputs and custom-op signature (`head_major` or `fused_quant`).
+`head_major` gathers the exact valid KV window into contiguous BNSD K/V before
+MindIE-SD attention; `fused_quant` is an explicitly isolated C8V16 prototype
+that reproduces rotations, block sizes, tail/all-zero handling, and block
+scales, and requires `fp8_fa_mode: C8V16_TILING512` plus MindIE-SD's
+pre-quantized FIA adapter. Both preserve the formal rotation and error checks;
+dense paths reject `fp8_kv_prepare`, and the default path is unchanged.
+
+The opt-in persistent path described in [RFC #10254](https://github.com/vllm-project/vllm-omni/issues/10254)
+stores E4M3 K/V and E8M0 scales together. K groups span 32 head elements,
+V groups span 32 tokens. CANN packs scale pairs on the innermost axis. Both denoising and commit use non-causal paged
+FIA. Sealed pages stay untouched. Each request adapter retains its own
+partial BF16 tail for each layer. A single in-flight forward can append
+to that tail on a temporary page without modifying committed history.
+After FIA succeeds, commit publishes the updated page and its scales.
+Releasing history drops the adapter's tails. For bounded windows, the
+pool is sized for the admitted sessions plus in-flight and scratch space.
+
 LingBot preserves the input residual dtype after self-attention, camera
 modulation and the FFN on Ascend. This keeps BF16 residuals compatible with
 the cross-attention LayerNorm in both eager and leased execution.

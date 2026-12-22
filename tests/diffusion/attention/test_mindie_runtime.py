@@ -451,6 +451,70 @@ def test_spec_precision_rejects_unsupported_platform(runtime, monkeypatch):
         make_layer(runtime, monkeypatch, method=None, quant={"precision": "mxfp4"})
 
 
+@pytest.mark.parametrize(
+    "method,quant,expected",
+    [
+        (None, None, (None, {})),
+        ("fp8", None, ("fp8", {})),
+        ("fp8", {"fp8_fa_mode": "C8V16_TILING512"}, ("fp8", {"fp8_fa_mode": "C8V16_TILING512"})),
+        (
+            None,
+            {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"},
+            ("fp8", {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}),
+        ),
+    ],
+)
+def test_effective_attention_quant_matches_active_policy(runtime, monkeypatch, method, quant, expected):
+    layer = make_layer(runtime, monkeypatch, method=method, skip_steps=None, head_size=128, quant=quant)
+    precision, options = layer.effective_attention_quant()
+    assert (precision, options) == expected
+    options["mutated"] = True
+    assert "mutated" not in (getattr(layer.attention, "quant_options", None) or {})
+
+
+def test_effective_attention_quant_is_isolated_per_layer_instance(runtime, monkeypatch):
+    low = make_layer(
+        runtime,
+        monkeypatch,
+        method=None,
+        skip_steps=None,
+        head_size=128,
+        quant={"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"},
+    )
+    high = make_layer(
+        runtime,
+        monkeypatch,
+        method=None,
+        skip_steps=None,
+        head_size=128,
+        quant={"precision": "fp8", "fp8_fa_mode": "HIGH_PRECISION"},
+    )
+    assert low.effective_attention_quant() == ("fp8", {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"})
+    assert high.effective_attention_quant() == ("fp8", {"precision": "fp8", "fp8_fa_mode": "HIGH_PRECISION"})
+
+
+def test_effective_attention_quant_honors_skip_and_optout(runtime, monkeypatch):
+    layer = make_layer(
+        runtime,
+        monkeypatch,
+        method="fp8",
+        skip_steps={0},
+        head_size=128,
+        quant={"fp8_fa_mode": "C8V16_TILING512"},
+    )
+    ctx = SimpleNamespace(denoise_step_idx=0)
+    monkeypatch.setattr(layer_mod, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(layer_mod, "get_forward_context", lambda: ctx)
+    assert layer.effective_attention_quant() == (None, {})
+    ctx.denoise_step_idx = 1
+    assert layer.effective_attention_quant() == ("fp8", {"fp8_fa_mode": "C8V16_TILING512"})
+    layer._kv_cache_skip_layers = {layer.layer_idx}
+    assert layer.effective_attention_quant() == (None, {})
+    layer._kv_cache_skip_layers = None
+    layer._disable_kv_quant = True
+    assert layer.effective_attention_quant() == (None, {})
+
+
 @pytest.mark.parametrize("source", ["baseline", "schedule"])
 @pytest.mark.parametrize("precision", [None, "fp8"])
 @pytest.mark.parametrize(

@@ -222,6 +222,10 @@ class _MockNPUQuery:
     def shape(self):
         return self.tensor.shape
 
+    @property
+    def dtype(self):
+        return self.tensor.dtype
+
     def dim(self):
         return self.tensor.dim()
 
@@ -230,6 +234,12 @@ class _MockNPUQuery:
 
     def contiguous(self):
         return self.tensor.contiguous()
+
+    def permute(self, *dims):
+        return _MockNPUQuery(self.tensor.permute(*dims))
+
+    def unsqueeze(self, dim):
+        return _MockNPUQuery(self.tensor.unsqueeze(dim))
 
 
 @pytest.mark.cpu
@@ -295,6 +305,320 @@ def test_npu_host_lengths_reject_invalid_singleton_metadata(monkeypatch, lengths
             softmax_scale=HEAD_DIM**-0.5,
             npu_lengths=lengths,
         )
+
+
+@pytest.mark.cpu
+def test_layer_inputs_copy_commit_current_and_explicit_quant_config():
+    pool = torch.empty((16, N_HEADS, HEAD_DIM), dtype=torch.bfloat16)
+    cache = SimpleNamespace(block_size=16, history_staging=[], _k_pools=[pool], _v_pools=[pool])
+    ctx = paged_attention_module.ARDiffusionPagedForwardContext(
+        cache,
+        None,
+        POS,
+        [],
+        32,
+        True,
+        64,
+        query_len=32,
+        max_query_len=32,
+        max_seq_len=64,
+        block_table=torch.empty((1, 4), dtype=torch.int32),
+        _prepared=True,
+    )
+    ctx._prepare_history_staging(0)
+    layer = ARDiffusionPagedLayerContext(0, ctx)
+
+    default_inputs = layer.to_layer_inputs()
+    assert default_inputs.commit_current is True
+    assert default_inputs.quant_method is None
+    assert default_inputs.fp8_fa_mode is None
+
+    ctx.commit_current = False
+    inputs = layer.to_layer_inputs(quant_method="fp8", fp8_fa_mode="C8V16_TILING512")
+    assert inputs.commit_current is False
+    assert inputs.quant_method == "fp8"
+    assert inputs.fp8_fa_mode == "C8V16_TILING512"
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        (None, {}),
+        ("HIGH_PRECISION", {"fp8_fa_mode": "HIGH_PRECISION"}),
+        ("C8V16_TILING512", {"fp8_fa_mode": "C8V16_TILING512"}),
+    ],
+)
+def test_npu_online_fp8_uses_shared_runtime_on_valid_prefix(monkeypatch, mode, expected):
+    torch.manual_seed(1)
+    query = torch.randn(3, N_HEADS, 128, dtype=torch.bfloat16)
+    keys = torch.randn(3, 4, N_HEADS, 128, dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    table = torch.tensor([[2, 0, 1]], dtype=torch.int32)
+    expected_k = keys[[2, 0, 1]].flatten(0, 1)[:5]
+    expected_v = values[[2, 0, 1]].flatten(0, 1)[:5]
+    seen = []
+    provider = ModuleType("torch_npu")
+    monkeypatch.setitem(sys.modules, "torch_npu", provider)
+    runtime = ModuleType("mindiesd")
+
+    def quant_attention(q, k, v, **kwargs):
+        seen.append((q, k, v, kwargs))
+        torch.testing.assert_close(k, expected_k.unsqueeze(0))
+        torch.testing.assert_close(v, expected_v.unsqueeze(0))
+        assert q.shape == (1, 3, N_HEADS, 128)
+        return torch.zeros_like(q)
+
+    runtime.quant_attention = quant_attention
+    monkeypatch.setitem(sys.modules, "mindiesd", runtime)
+    kwargs = dict(
+        block_table=table,
+        query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([12], dtype=torch.int32),
+        max_query_len=3,
+        max_seq_len=12,
+        softmax_scale=0.125,
+        npu_lengths=(3, 5),
+        online_fp8=True,
+        fp8_fa_mode=mode,
+    )
+    output = ar_diffusion_paged_attention(_MockNPUQuery(query), keys, values, **kwargs)
+    assert output.shape == query.shape and output.dtype == query.dtype
+    assert len(seen) == 1
+    _, _, _, options = seen[0]
+    assert options["precision"] == "fp8"
+    assert options["layout"] == "BSND"
+    assert options["scale"] == 0.125
+    assert {name: options[name] for name in ("fp8_fa_mode",) if name in options} == expected
+    assert options["q_rot"] is options["k_rot"]
+
+
+@pytest.mark.cpu
+def test_npu_online_fp8_head_major_gather_uses_bnsd_runtime(monkeypatch):
+    torch.manual_seed(3)
+    query = torch.randn(3, N_HEADS, 128, dtype=torch.bfloat16)
+    keys = torch.randn(3, 4, N_HEADS, 128, dtype=torch.bfloat16)
+    values = torch.randn_like(keys)
+    table = torch.tensor([[2, 0, 1]], dtype=torch.int32)
+    expected_k = keys[[2, 0, 1]].flatten(0, 1)[:5].transpose(0, 1).unsqueeze(0).contiguous()
+    expected_v = values[[2, 0, 1]].flatten(0, 1)[:5].transpose(0, 1).unsqueeze(0).contiguous()
+    gather_calls = []
+    seen = []
+    provider = ModuleType("torch_npu")
+    monkeypatch.setitem(sys.modules, "torch_npu", provider)
+    runtime = ModuleType("mindiesd")
+
+    def gather(key_cache, value_cache, block_ids, length):
+        gather_calls.append((key_cache, value_cache, block_ids.clone(), length))
+        return expected_k, expected_v
+
+    from vllm_omni.platforms.npu.attention import head_major_kv_gather
+
+    monkeypatch.setattr(head_major_kv_gather, "gather_kv_bnsd", gather)
+
+    def quant_attention(q, k, v, **kwargs):
+        seen.append((q, k, v, kwargs))
+        assert q.shape == (1, N_HEADS, 3, 128)
+        assert torch.equal(q, query.permute(1, 0, 2).unsqueeze(0).contiguous())
+        assert torch.equal(k, expected_k)
+        assert torch.equal(v, expected_v)
+        assert k.is_contiguous() and v.is_contiguous()
+        return torch.arange(3 * N_HEADS * 128, dtype=torch.bfloat16).reshape(1, N_HEADS, 3, 128)
+
+    runtime.quant_attention = quant_attention
+    monkeypatch.setitem(sys.modules, "mindiesd", runtime)
+    kwargs = dict(
+        block_table=table,
+        query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([12], dtype=torch.int32),
+        max_query_len=3,
+        max_seq_len=12,
+        softmax_scale=0.125,
+        npu_lengths=(3, 5),
+        online_fp8=True,
+        fp8_fa_mode="C8V16_TILING512",
+        fp8_kv_prepare="head_major",
+    )
+    output = ar_diffusion_paged_attention(_MockNPUQuery(query), keys, values, **kwargs)
+    assert len(gather_calls) == 1
+    assert gather_calls[0][2].tolist() == [2, 0, 1]
+    assert gather_calls[0][3] == 5
+    assert len(seen) == 1
+    q, _, _, options = seen[0]
+    assert options["precision"] == "fp8"
+    assert options["layout"] == "BNSD"
+    assert options["scale"] == 0.125
+    assert options["fp8_fa_mode"] == "C8V16_TILING512"
+    assert options["q_rot"] is options["k_rot"]
+    expected_out = torch.arange(3 * N_HEADS * 128, dtype=torch.bfloat16).reshape(1, N_HEADS, 3, 128)
+    expected_out = expected_out[0].permute(1, 0, 2).contiguous()
+    assert output.shape == query.shape and output.dtype == query.dtype
+    assert torch.equal(output, expected_out)
+
+
+@pytest.mark.cpu
+def test_npu_online_fp8_rejects_unsupported_requests(monkeypatch):
+    provider = ModuleType("torch_npu")
+    monkeypatch.setitem(sys.modules, "torch_npu", provider)
+    keys = torch.zeros(3, 4, N_HEADS, 128, dtype=torch.bfloat16)
+    base = dict(
+        block_table=torch.tensor([[0, 1, 2]], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
+        seq_lens=torch.tensor([5], dtype=torch.int32),
+        max_query_len=3,
+        max_seq_len=12,
+        softmax_scale=0.125,
+        npu_lengths=(3, 5),
+        online_fp8=True,
+    )
+    query = _MockNPUQuery(torch.zeros(3, N_HEADS, 128, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="Ascend NPU"):
+        ar_diffusion_paged_attention(torch.zeros(3, N_HEADS, 128, dtype=torch.bfloat16), keys, keys, **base)
+    with pytest.raises(ValueError, match="explicit host query/KV lengths"):
+        ar_diffusion_paged_attention(query, keys, keys, **{**base, "npu_lengths": None})
+    cases = [
+        ({"causal": True}, query, keys, keys, "causal attention"),
+        ({"fp8_fa_mode": "BAD"}, query, keys, keys, "unsupported fp8_fa_mode"),
+        ({"fp8_kv_prepare": "BAD"}, query, keys, keys, "unsupported fp8_kv_prepare"),
+        ({"fp8_kv_prepare": "fused_quant"}, query, keys, keys, "fused_quant requires"),
+        (
+            {},
+            _MockNPUQuery(torch.zeros(3, N_HEADS, 64, dtype=torch.bfloat16)),
+            torch.zeros(3, 4, N_HEADS, 64, dtype=torch.bfloat16),
+            torch.zeros(3, 4, N_HEADS, 64, dtype=torch.bfloat16),
+            "head dimension 128",
+        ),
+        (
+            {},
+            _MockNPUQuery(torch.zeros(3, N_HEADS, 128, dtype=torch.float32)),
+            keys.float(),
+            keys.float(),
+            "BF16 query",
+        ),
+        (
+            {},
+            query,
+            keys.half(),
+            keys.half(),
+            "matching BF16 Q/K/V dtypes",
+        ),
+        (
+            {},
+            query,
+            torch.zeros(3, 4, N_HEADS + 1, 128, dtype=torch.bfloat16),
+            torch.zeros(3, 4, N_HEADS + 1, 128, dtype=torch.bfloat16),
+            "head shapes must match",
+        ),
+    ]
+    for extra, q, k, v, match in cases:
+        with pytest.raises(ValueError, match=match):
+            ar_diffusion_paged_attention(q, k, v, **{**base, **extra})
+
+
+@pytest.mark.cpu
+def test_paged_quant_config_validation_and_commit_split():
+    pool = torch.empty(4, N_HEADS, HEAD_DIM)
+    inputs = ARDiffusionPagedLayerInputs(
+        torch.tensor(0),
+        pool,
+        pool,
+        BLOCK,
+        3,
+        torch.zeros(3, dtype=torch.long),
+        torch.zeros(0, dtype=torch.long),
+        torch.zeros((1, 1), dtype=torch.int32),
+        torch.tensor([0, 3], dtype=torch.int32),
+        torch.tensor([3], dtype=torch.int32),
+        3,
+        16,
+        npu_lengths=(3, 3),
+        commit_current=False,
+        quant_method="fp8",
+        fp8_fa_mode="C8V16_TILING512",
+    )
+    query = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    resolve = paged_attention_module._resolve_paged_attention_quant
+    assert resolve(inputs, query, None, None) == (True, "C8V16_TILING512", None)
+    assert resolve(inputs._replace(fp8_kv_prepare="head_major"), query, None, None) == (
+        True,
+        "C8V16_TILING512",
+        "head_major",
+    )
+    assert resolve(inputs._replace(fp8_kv_prepare="fused_quant"), query, None, None) == (
+        True,
+        "C8V16_TILING512",
+        "fused_quant",
+    )
+    assert resolve(inputs._replace(commit_current=True), query, None, None) == (False, None, None)
+    assert resolve(inputs._replace(quant_method=None), query, None, None) == (False, None, None)
+    with pytest.raises(ValueError, match="action K/V"):
+        resolve(inputs, query, torch.zeros(1, N_HEADS, HEAD_DIM), None)
+    with pytest.raises(ValueError, match="precision='fp8'"):
+        resolve(inputs._replace(quant_method="mxfp8"), query, None, None)
+    with pytest.raises(ValueError, match="fp8_fa_mode"):
+        resolve(inputs._replace(fp8_fa_mode="BAD"), query, None, None)
+    with pytest.raises(ValueError, match="fp8_kv_prepare"):
+        resolve(inputs._replace(fp8_kv_prepare="BAD"), query, None, None)
+    with pytest.raises(ValueError, match="fused_quant requires"):
+        resolve(inputs._replace(fp8_kv_prepare="fused_quant", fp8_fa_mode="HIGH_PRECISION"), query, None, None)
+    with pytest.raises(ValueError, match="Ascend NPU"):
+        resolve(inputs, SimpleNamespace(device=SimpleNamespace(type="cpu")), None, None)
+    with pytest.raises(ValueError, match="explicit host query/KV lengths"):
+        resolve(inputs._replace(npu_lengths=None), query, None, None)
+
+
+@pytest.mark.cpu
+def test_npu_online_fp8_custom_op_signature_and_forwarding(monkeypatch):
+    import inspect
+
+    schema = str(torch.ops.vllm_omni.ar_diffusion_npu_paged_write_attn.default._schema)
+    assert "bool online_fp8=False" in schema
+    assert "str? fp8_fa_mode=None" in schema
+    assert "str? fp8_kv_prepare=None" in schema
+    assert "online_fp8" in inspect.signature(paged_attention_module._).parameters
+    assert "fp8_fa_mode" in inspect.signature(paged_attention_module._).parameters
+    assert "fp8_kv_prepare" in inspect.signature(paged_attention_module._).parameters
+
+    query = torch.randn(3, N_HEADS, HEAD_DIM)
+    keys, values = torch.randn_like(query), torch.randn_like(query)
+    key_pool = torch.zeros(12, N_HEADS, HEAD_DIM)
+    value_pool = torch.zeros_like(key_pool)
+    slots = torch.tensor([2, 3, 4])
+    seen = []
+
+    def attention(q, kc, vc, **kwargs):
+        seen.append(kwargs)
+        return q + kc.flatten(0, 1)[slots] + vc.flatten(0, 1)[slots]
+
+    monkeypatch.setattr(paged_attention_module, "ar_diffusion_paged_attention", attention)
+    output = torch.ops.vllm_omni.ar_diffusion_npu_paged_write_attn(
+        query,
+        keys,
+        values,
+        None,
+        None,
+        key_pool,
+        value_pool,
+        4,
+        slots,
+        torch.empty(0, dtype=torch.long),
+        torch.tensor([[0, 1, 2]]),
+        torch.tensor([0, 3]),
+        torch.tensor([5]),
+        3,
+        12,
+        HEAD_DIM**-0.5,
+        3,
+        5,
+        None,
+        True,
+        "C8V16_TILING512",
+        "head_major",
+    )
+    assert seen[-1]["online_fp8"] is True
+    assert seen[-1]["fp8_fa_mode"] == "C8V16_TILING512"
+    assert seen[-1]["fp8_kv_prepare"] == "head_major"
+    assert output.shape == query.shape
 
 
 @pytest.mark.cpu

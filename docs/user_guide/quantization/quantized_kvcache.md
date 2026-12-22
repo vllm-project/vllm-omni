@@ -89,6 +89,7 @@ an incompatible explicit configuration.
 | --- | --- | --- | --- |
 | Wan2.2 | Self-attention on Ascend NPU | NPU interface and T2V smoke tested | Compare quality and latency against a BF16 baseline before production use |
 | Wan2.2 | Self-attention on CUDA SM90 | Full-video E2E exercised | Experimental: quality differences and latency overhead observed |
+| LingBot World v2 | AR-Diffusion paged self-attention on Ascend NPU | Experimental online FP8 or persistent MXFP8 pages | FP8, batch 1, BF16, head dimension 128, singleton non-causal query, no action K/V tokens. Long-video quality acceptance remains outstanding |
 | Other diffusion models | Eligible DiT full-attention FA on Ascend NPU or CUDA SM90 | Not tested | Validate `diffusion_kv_cache_dtype="fp8"` and the skip-step/layer settings for each model |
 
 ### Multi-Stage Omni/TTS Model (Qwen3-Omni, Qwen3-TTS)
@@ -227,6 +228,117 @@ sequence blocks of 128/256/512, V column blocks of 64, quantization modes
 7/7/12, and FIA `inner_precise=4`. MiniMax-H3's suffix-padding adapter also
 applies to these options. Validate output quality and performance on the
 target NPU for the intended workload.
+
+### LingBot World v2 paged self-attention on Ascend
+
+LingBot World v2's realtime AR-Diffusion paged self-attention path reads the
+self-attention policy resolved from `diffusion_attention_config` and passes it
+explicitly through the per-layer paged inputs. Configure the `self` role with
+the `FLASH_ATTN` backend:
+
+```yaml
+stages:
+  - stage_id: 0
+    diffusion_attention_config:
+      per_role:
+        self:
+          backend: FLASH_ATTN
+          quant:
+            precision: fp8
+            fp8_fa_mode: C8V16_TILING512
+```
+
+The global `diffusion_kv_cache_dtype: fp8` selector also works, including the
+`diffusion_kv_cache_skip_steps` and `diffusion_kv_cache_skip_layers` selectors;
+keep `quant.precision` unset when using it. The resolved policy is attached to
+each layer's paged inputs, so separate model instances keep independent
+settings. Without a quantized policy the paged path remains BF16.
+
+Only denoising forwards use the quantized operator. The once-per-chunk Commit
+forward remains BF16, and cross-attention is unchanged. Persistent KV pages stay
+BF16; the visible window is gathered and dynamically quantized on each
+quantized forward. The supported paged matrix is Ascend NPU, `fp8`, BF16 Q/K/V,
+batch size 1, head dimension 128, non-causal singleton queries with explicit
+host query/KV lengths, and no action K/V tokens. Only the realtime
+AR-Diffusion paged KV path supports this configuration; request-local direct
+replay rejects an active quantized policy. Unsupported precision, device, dtype,
+shape, path, or action-token requests raise an error instead of silently falling
+back. Missing MindIE-SD `quant_attention` or its C8V16 operator also raises.
+Validate long-video quality against a BF16 baseline before production use.
+
+#### Persistent MXFP8 KV pages (C8)
+
+For eager LingBot World v2 on Ascend A5, enable persistent storage in the
+AR-Diffusion stage. Keep the existing model and parallel settings. Replace
+the online-only quantization options with the following fields:
+
+```yaml
+stages:
+  - stage_id: 0
+    enforce_eager: true
+    diffusion_attention_config:
+      per_role:
+        self:
+          backend: FLASH_ATTN
+          quant:
+            precision: fp8
+    model_config:
+      ar_diffusion_kv_config:
+        npu_c8: true
+```
+
+Both denoising and commit read physical MXFP8 pages with TorchNPU FIA.
+No linear quantization is required. Leave `fp8_fa_mode` and
+`fp8_kv_prepare` unset. Use BF16 inputs, head dimension 128, one video
+sequence per forward and no action tokens. Disable `lingbot_share_first_block_kv`
+and omit `worldkv` because both require token-indexed storage. Segmented caches, superpages,
+history staging and policies that skip quantization for a layer or step
+are incompatible. Set `npu_c8: false` to keep BF16 history with online
+FP8 attention. Remove the FP8 policy as well to restore BF16 attention.
+
+C8 uses 64-token pages. Whole-page rounding at sink and sliding-window
+boundaries can change the visible tokens compared with smaller pages.
+Use identical window rules and page sizes when measuring the effect of
+quantization. At head dimension 128, one token per local head uses 264
+bytes including scales, compared with 512 bytes for BF16. Allow extra
+space for scratch pages and BF16 tails. Freed capacity can admit more
+sessions, so measure the full workload's high-water mark separately.
+
+### Explicit paged K/V preparation modes
+
+`quant.fp8_kv_prepare` selects the paged -> MindIE-SD attention preparation
+layout for the AR-Diffusion FP8 path. It requires `fp8` attention precision and
+is rejected by dense attention paths and non-FLASH_ATTN backends:
+
+| Value | Behaviour |
+| --- | --- |
+| omitted | Existing gathered BSND path (baseline B) |
+| `head_major` | Gather visible BF16 K/V into contiguous `[1, H, S, D]` BNSD tensors with `S = kv_len` (Ablation C) |
+| `fused_quant` | Fused paged gather + layout + C8V16 block FP8 quantization (Ablation D); requires `fp8_fa_mode: C8V16_TILING512` |
+
+`head_major` returns the exact valid window and keeps MindIE-SD's rotation and
+block quantization unchanged. The `head_major` layout can reuse the existing
+contiguous-transpose helper or an opt-in Triton gather; on the tested Ascend
+950DT SP4 480p geometry the Triton per-token gather was slower than the
+page-contiguous CANN gather plus transpose, so the production path uses the
+latter while retaining the kernel as an experimental helper.
+
+`fused_quant` reproduces the C8V16 block protocol: BF16 K is rotated, rounded to
+BF16, block-quantized with K blocks of 256 tokens; V is block-quantized with
+512-token rows and 64-wide columns; tail blocks include only valid tokens,
+all-zero blocks emit zero payload and zero scale, and a BF16-indexed scale table
+avoids the one-ulp difference of Triton vector division. In isolated NPU checks
+the fused K/V FP8 payloads matched `npu_dynamic_block_quant` bit-for-bit, scale
+metadata differed by at most one fp32 ulp on a small fraction of blocks, and the
+resulting attention output matched MindIE-SD `quant_attention` bit-for-bit. The
+installed MindIE-SD has no public pre-quantized Q/K/V + scale attention entry
+point, so this mode currently calls the internal `fused_infer_attention_score_v2`
+adapter after pre-quantizing Q with the public block-quant operator. It is an
+isolated validation path: kernel microbenchmarks on Ascend 950DT showed it
+slower than the CANN dense path, and it must not be treated as fused into the
+FA kernel until a stable MindIE-SD public interface and a faster kernel exist.
+Unsupported `fp8_kv_prepare` values, incompatible modes, non-contiguous caches,
+or a missing MindIE-SD adapter raise explicitly.
 
 ### Qwen-Image-2.1 on Ascend
 

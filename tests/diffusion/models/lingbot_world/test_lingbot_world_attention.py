@@ -421,6 +421,37 @@ def test_self_attention_uses_one_fused_qkv_projection() -> None:
     assert attention.qkv.calls == 1
 
 
+def test_self_attention_resolves_explicit_paged_attention_quantization() -> None:
+    module = _load_module()
+    attention = module.LingBotSelfAttention(dim=2, num_heads=1)
+    assert attention.paged_attention_quant() == (None, None)
+    assert attention.paged_attention_quant_options() == (None, {})
+    attention.attn.effective_attention_quant = lambda: ("fp8", {"fp8_fa_mode": "C8V16_TILING512"})
+    assert attention.paged_attention_quant() == ("fp8", "C8V16_TILING512")
+    attention.attn.effective_attention_quant = lambda: (
+        "fp8",
+        {"fp8_fa_mode": "C8V16_TILING512", "fp8_kv_prepare": "head_major"},
+    )
+    assert attention.paged_attention_quant_options() == (
+        "fp8",
+        {"fp8_fa_mode": "C8V16_TILING512", "fp8_kv_prepare": "head_major"},
+    )
+    assert attention.paged_attention_quant() == ("fp8", "C8V16_TILING512")
+    attention.attn.effective_attention_quant = lambda: ("float", {})
+    assert attention.paged_attention_quant() == (None, None)
+    assert attention.paged_attention_quant_options() == (None, {})
+
+
+def test_self_attention_rejects_quantized_request_local_direct_path() -> None:
+    module = _load_module()
+    attention = module.LingBotSelfAttention(dim=2, num_heads=1)
+    _set_identity_attention(attention)
+    attention.attn.effective_attention_quant = lambda: ("fp8", {"fp8_fa_mode": "C8V16_TILING512"})
+    cache = _allocate_single_layer(module, max_tokens=2).self_attention[0]
+    with pytest.raises(ValueError, match="realtime AR-Diffusion paged KV path"):
+        attention(_tokens(1, 2), cache=cache, current_start=0, sink_tokens=0)
+
+
 def test_self_attention_routes_paged_inputs_through_engine_owned_cache() -> None:
     module = _load_module()
     attention = module.LingBotSelfAttention(dim=2, num_heads=1)
