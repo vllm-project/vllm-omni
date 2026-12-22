@@ -22,8 +22,10 @@ The Trim release ships an NVFP4-packed text encoder and a lightweight 26-block
 component on Ascend, so this path explicitly uses the base MiniMax-H3 BF16 text
 encoder (its first 50 layers) and the native base video/audio VAEs. Set
 `VLLM_OMNI_MINIMAX_H3_BASE_PATH` to the base snapshot root (the directory that
-contains `FL2VA/`) or to `FL2VA/`. The runtime fails clearly when this path is
-missing; it does not silently select another text encoder or VAE.
+contains `FL2VA/`) or to `FL2VA/`. On NPU, a missing base path is a hard error
+for the NVFP4 text encoder; the runtime does not silently select another text
+encoder. The native VAEs can still be resolved from the Hub when reachable, so
+set this path for fully offline deployment.
 
 The Trim release's `fastvideo_inference.json` omits `model_id`. The runtime
 identifies it from `transformer/config.json`: 42 kept blocks out of the
@@ -59,7 +61,7 @@ request.
 ```bash
 curl --fail-with-body -sS http://127.0.0.1:4199/v1/videos/sync \
   -F 'prompt=A red fox runs through fresh snow at dawn, with pawsteps, winter wind and distant birds.' \
-  -F width=832 -F height=480 -F aspect_ratio=16:9 -F fps=24 \
+  -F width=832 -F height=480 -F fps=24 \
   -F num_inference_steps=8 -F flow_shift=10.0 -F audio_flow_shift=3.0 \
   -F guidance_scale=1 -F seed=1101 \
   -F 'extra_params={"task":"t2va","duration":5.0,"audio_flow_shift":3.0,"preencode_mp4":false}' \
