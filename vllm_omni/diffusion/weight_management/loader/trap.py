@@ -14,7 +14,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
-from threading import local
+from threading import RLock, local
 from types import MethodType, ModuleType
 from typing import Any
 
@@ -23,8 +23,10 @@ import safetensors.torch
 import torch
 from torch import nn
 
-from ..errors import ConstructionError, FinalizeError, WeightManagementError, WriteError
+from ..errors import ConstructionError, FinalizeError, LifecycleError, WeightManagementError, WriteError
 
+_ACTIVE: ReadTrap | None = None
+_PATCH_LOCK = RLock()
 _ABSENT = object()
 _CLASSES = (
     ("transformers.modeling_utils", "PreTrainedModel", "from_pretrained"),
@@ -82,7 +84,6 @@ class ReadTrap:
         self._operation = operation
         self._constructing = constructing
         self._local = local()
-        self._active = False
         self._patches: dict[tuple[int, str], tuple[object, object]] = {}
         self._functions: dict[int, tuple[Callable[..., Any], Callable[..., Any]]] = {}
         self.violations: list[Violation] = []
@@ -103,13 +104,16 @@ class ReadTrap:
 
         @wraps(original)
         def guarded(*args: Any, **kwargs: Any) -> Any:
+            trap = _ACTIVE
             if name.endswith(".safe_open"):
-                return _SafeHandle(self, original(*args, **kwargs))
+                return _SafeHandle(original(*args, **kwargs))
+            if trap is None:
+                return original(*args, **kwargs)
             if name == "Module.load_state_dict":
-                if self._constructing() and _has_real_tensor(args[1] if len(args) > 1 else kwargs.get("state_dict")):
-                    self.check("state_dict", name)
+                if trap._constructing() and _has_real_tensor(args[1] if len(args) > 1 else kwargs.get("state_dict")):
+                    trap.check("state_dict", name)
             else:
-                self.check("payload", name)
+                trap.check("payload", name)
             return original(*args, **kwargs)
 
         self._functions[id(original)] = self._functions[id(guarded)] = original, guarded
@@ -117,9 +121,13 @@ class ReadTrap:
 
     def install(self) -> None:
         """Patch readers and aliases once; restore all owned changes if installation fails."""
-        if self._active:
-            return
-        self._active = True
+        global _ACTIVE
+        with _PATCH_LOCK:
+            if _ACTIVE is self:
+                return
+            if _ACTIVE is not None:
+                raise LifecycleError("another checkpoint read trap is active")
+            _ACTIVE = self
         try:
             for owner, name in (
                 (safetensors, "safe_open"),
@@ -184,13 +192,14 @@ class ReadTrap:
 
     def imported(self, module: ModuleType) -> None:
         """Patch framework definitions and aliases after successful module execution."""
-        if self._active:
-            self._patch_classes(module)
-            self._scan_aliases(module)
+        with _PATCH_LOCK:
+            if _ACTIVE is self:
+                self._patch_classes(module)
+                self._scan_aliases(module)
 
     def check(self, kind: str, call: str) -> None:
         """Record and reject an untrusted call before it can consume tensor bytes."""
-        if self._active and not getattr(self._local, "depth", 0):
+        if _ACTIVE is self and not getattr(self._local, "depth", 0):
             violation = Violation(kind, call, call_location())
             self.violations.append(violation)
             raise self._error_type()(
@@ -220,7 +229,10 @@ class ReadTrap:
 
     def close(self) -> None:
         """Restore every patch; retain failed restores for retry without masking active errors."""
-        self._active = False
+        global _ACTIVE
+        with _PATCH_LOCK:
+            if _ACTIVE is self:
+                _ACTIVE = None
         if self._finder in sys.meta_path:
             sys.meta_path.remove(self._finder)
         active_error = sys.exc_info()[0] is not None
@@ -246,9 +258,9 @@ class ReadTrap:
 class _SafeHandle:
     """Proxy safetensors headers without exposing unchecked payload operations."""
 
-    def __init__(self, trap: ReadTrap, handle: Any) -> None:
-        """Retain the opaque upstream safe_open handle and its operation guard."""
-        self._trap, self._handle = trap, handle
+    def __init__(self, handle: Any) -> None:
+        """Retain the opaque upstream safe_open handle without retaining a startup context."""
+        self._handle = handle
 
     def __enter__(self) -> _SafeHandle:
         """Enter the original handle but return the guarded proxy."""
@@ -261,31 +273,33 @@ class _SafeHandle:
 
     def __getattr__(self, name: str) -> Any:
         """Expose active header methods, or delegate all attributes after close."""
-        if not self._trap._active or name in ("keys", "metadata", "offset_keys"):
+        if _ACTIVE is None or name in ("keys", "metadata", "offset_keys"):
             return getattr(self._handle, name)
         raise AttributeError(name)
 
     def get_tensor(self, name: str) -> torch.Tensor:
         """Read one tensor only under current-thread trust."""
-        self._trap.check("payload", "safe_open.get_tensor")
+        if (trap := _ACTIVE) is not None:
+            trap.check("payload", "safe_open.get_tensor")
         return self._handle.get_tensor(name)
 
     def get_tensors(self) -> dict[str, torch.Tensor]:
         """Guard the upstream bulk tensor API as well as individual reads."""
-        self._trap.check("payload", "safe_open.get_tensors")
+        if (trap := _ACTIVE) is not None:
+            trap.check("payload", "safe_open.get_tensors")
         return self._handle.get_tensors()
 
     def get_slice(self, name: str) -> _SafeSlice:
         """Return guarded slice metadata without materializing tensor bytes."""
-        return _SafeSlice(self._trap, self._handle.get_slice(name))
+        return _SafeSlice(self._handle.get_slice(name))
 
 
 class _SafeSlice:
     """Allow slice shape/dtype metadata and guard every materializing subscript."""
 
-    def __init__(self, trap: ReadTrap, value: Any) -> None:
-        """Keep the opaque safetensors slice and its owning trap."""
-        self._trap, self._value = trap, value
+    def __init__(self, value: Any) -> None:
+        """Keep the opaque safetensors slice without retaining a startup context."""
+        self._value = value
 
     def get_shape(self) -> list[int]:
         """Return dimensions from the safetensors header."""
@@ -297,7 +311,8 @@ class _SafeSlice:
 
     def __getitem__(self, index: Any) -> torch.Tensor:
         """Materialize the upstream tensor slice only within trusted scope."""
-        self._trap.check("payload", "safe_open.get_slice.__getitem__")
+        if (trap := _ACTIVE) is not None:
+            trap.check("payload", "safe_open.get_slice.__getitem__")
         return self._value[index]
 
 
@@ -319,8 +334,8 @@ class _ImportLoader:
 
     def exec_module(self, module: ModuleType) -> None:
         """Track loader restoration, execute upstream code, and guard completed globals."""
-        if self._trap._active and module.__loader__ is self:
-            self._trap._patch(module, "__loader__", self, restore=self._loader)
+        if module.__loader__ is self:
+            module.__loader__ = self._loader
         self._loader.exec_module(module)
         self._trap.imported(module)
 
@@ -348,6 +363,8 @@ class _ImportFinder:
                 finding.remove(id(finder))
             if spec is not None:
                 if spec.loader is not None and hasattr(spec.loader, "exec_module"):
-                    self._trap._patch(spec, "loader", _ImportLoader(spec.loader, self._trap))
+                    with _PATCH_LOCK:
+                        if _ACTIVE is self._trap:
+                            self._trap._patch(spec, "loader", _ImportLoader(spec.loader, self._trap))
                 return spec
         return None

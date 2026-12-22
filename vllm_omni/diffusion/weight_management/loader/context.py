@@ -8,9 +8,11 @@ Payload traps remain active after construction patches are removed by seal().
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from functools import wraps
 from threading import Lock
-from types import TracebackType
-from typing import Literal
+from types import MemberDescriptorType, TracebackType
+from typing import Any, Literal
 
 import torch
 from torch import nn
@@ -38,6 +40,16 @@ def swap_meta_parameter(parameter: nn.Parameter, dtype: torch.dtype | None = Non
     else:
         replacement = parameter.__class__.__new__(parameter.__class__, tensor)
         replacement.requires_grad_(parameter.requires_grad)
+        for cls in type(parameter).__mro__:
+            if cls is nn.Parameter:
+                break
+            for slot in vars(cls).values():
+                if isinstance(slot, MemberDescriptorType):
+                    try:
+                        value = slot.__get__(parameter)
+                    except AttributeError:
+                        continue
+                    slot.__set__(replacement, value)
     replacement.__dict__.update(parameter.__dict__)
     torch.utils.swap_tensors(parameter, replacement)
 
@@ -110,13 +122,27 @@ class StructureContext:
             """Reject allocation through to_empty during structure construction."""
             raise ConstructionError("Module.to_empty reallocates structure buffers")
 
-        replacements = {"register_parameter": register_parameter, "to": to, "to_empty": to_empty}
+        def phase_method(name: str, hook: Callable[..., Any]) -> Callable[..., Any]:
+            """Follow the live Module method even when a constructor retained this hook."""
+
+            @wraps(getattr(nn.Module, name))
+            def dispatch(*args: Any, **kwargs: Any) -> Any:
+                current = getattr(nn.Module, name)
+                return (hook if current is dispatch else current)(*args, **kwargs)
+
+            return dispatch
+
+        replacements: dict[str, Callable[..., Any]] = {
+            "register_parameter": register_parameter,
+            "to": to,
+            "to_empty": to_empty,
+        }
         for name in ("cuda", "cpu", "xpu", "npu", "mlu", "musa", "hpu", "ipu", "mtia"):
             if hasattr(nn.Module, name):
                 replacements[name] = device_only
         for name, replacement in replacements.items():
             self._originals[name] = vars(nn.Module)[name]
-            setattr(nn.Module, name, replacement)
+            setattr(nn.Module, name, phase_method(name, replacement))
 
     def seal(self) -> None:
         """Disable construction patches while retaining read enforcement."""

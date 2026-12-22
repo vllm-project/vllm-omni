@@ -14,12 +14,16 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 def test_registration_preserves_parameter_identity_attrs_and_ties():
     class SpecialParameter(nn.Parameter):
-        pass
+        __slots__ = ("metadata_slot", "unset")
+
+        def __init__(self, *args, **kwargs):
+            self.metadata_slot = object()
 
     original = nn.Module.register_parameter
     with StructureContext() as context:
         parameter = SpecialParameter(torch.ones(2), requires_grad=False)
         parameter.weight_loader = object()
+        slot = parameter.metadata_slot
         loader = parameter.weight_loader
         model = nn.Module()
         model.first = parameter
@@ -29,6 +33,8 @@ def test_registration_preserves_parameter_identity_attrs_and_ties():
         assert type(parameter) is SpecialParameter
         assert parameter.is_meta and not parameter.requires_grad
         assert parameter.weight_loader is loader
+        assert parameter.metadata_slot is slot
+        assert not hasattr(parameter, "unset")
         assert model.buffer.device.type == "cpu"
         assert current_context() is context
         with pytest.raises(LifecycleError, match="already"):
@@ -92,3 +98,24 @@ def test_default_dtype_context_does_not_materialize_registered_parameters():
             assert model.buffer.device.type == "cpu" and model.buffer.dtype == torch.float64
     finally:
         torch.set_default_dtype(original)
+
+
+def test_saved_module_methods_follow_current_construction_phase():
+    layer = nn.Module()
+    with StructureContext() as context:
+        allocate = layer.to_empty
+        register = layer.register_parameter
+        context.seal()
+        register("sealed", nn.Parameter(torch.ones(1)))
+        assert not layer.sealed.is_meta
+        allocate(device="cpu")
+        layer.to_empty(device="cpu")
+    register("closed", nn.Parameter(torch.ones(1)))
+    assert not layer.closed.is_meta
+    allocate(device="cpu")
+    layer.to_empty(device="cpu")
+    with StructureContext():
+        register("again", nn.Parameter(torch.ones(1)))
+        assert layer.again.is_meta
+        with pytest.raises(ConstructionError):
+            allocate(device="cpu")

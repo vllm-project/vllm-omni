@@ -8,6 +8,7 @@ import importlib.machinery
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
+from threading import Event
 from types import ModuleType
 
 import pytest
@@ -517,3 +518,67 @@ def test_passive_scans_do_not_resolve_opaque_globals(scan):
         assert resolved == []
     finally:
         reader_trap.close()
+
+
+def test_retained_readers_follow_the_live_trap_and_its_trust(tmp_path):
+    path = tmp_path / "weights.safetensors"
+    pt = tmp_path / "weights.pt"
+    weight = torch.ones(1)
+    save_file({"weight": weight}, path)
+    torch.save(weight, pt)
+    with StructureContext() as first:
+        load = torch.load
+        handle = safetensors.safe_open(path, framework="pt")
+        with handle:
+            part = handle.get_slice("weight")
+            reads = (lambda: load(pt), lambda: handle.get_tensor("weight"), lambda: part[:])
+            first.close()
+            for read in reads:
+                assert torch.equal(read(), weight)
+            with StructureContext() as second:
+                with first.trap.trusted():
+                    for read in reads:
+                        with pytest.raises(ConstructionError):
+                            read()
+                with second.trap.trusted():
+                    for read in reads:
+                        assert torch.equal(read(), weight)
+                assert len(second.trap.violations) == len(reads)
+                assert not first.trap.violations
+                with pytest.raises(ConstructionError, match="violations"):
+                    second.check_violations()
+
+
+def test_close_during_delegated_find_spec(monkeypatch):
+    started, resume = Event(), Event()
+    name = "trap_inflight_import"
+
+    class Loader(importlib.abc.Loader):
+        def exec_module(self, module):
+            module.read = torch.load
+
+    loader = Loader()
+
+    class Finder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == name:
+                started.set()
+                assert resume.wait(10)
+                return importlib.machinery.ModuleSpec(name, loader)
+            return None
+
+    original = torch.load
+    monkeypatch.setattr(sys, "meta_path", [Finder(), *sys.meta_path])
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with StructureContext():
+                future = pool.submit(importlib.import_module, name)
+                assert started.wait(10)
+            resume.set()
+            module = future.result(timeout=10)
+        assert module.__spec__ is not None
+        assert module.__loader__ is module.__spec__.loader is loader
+        assert module.read is original
+    finally:
+        resume.set()
+        sys.modules.pop(name, None)

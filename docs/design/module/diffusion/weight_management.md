@@ -37,6 +37,8 @@ their identity, ties and attributes on the meta device. Buffers remain real.
 Constructors can still allocate temporary tensors before registration.
 
 `seal()` restores module hooks while keeping the checkpoint read guard active.
+Previously captured module methods follow the current construction phase.
+Retained readers, handles and slices use the active startup’s trust scope.
 Readers may inspect safetensors headers. Only a thread inside `trap.trusted()`
 may read checkpoint payloads through the guarded APIs. Call `check_violations()`
 at phase boundaries to catch reads even when a constructor swallowed the
