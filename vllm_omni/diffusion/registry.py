@@ -697,50 +697,60 @@ def initialize_model(
 
         vae_pp_size = od_config.parallel_config.vae_patch_parallel_size
         vae_mode = od_config.parallel_config.vae_parallel_mode
-        is_distributed_vae = hasattr(model, "vae") and isinstance(model.vae, DistributedVaeMixin)
+        vae = getattr(model, "vae", None)
+        distributed_vae = vae if isinstance(vae, DistributedVaeMixin) else None
+        needs_vae = vae_pp_size > 1 or od_config.vae_use_tiling or od_config.vae_use_slicing or vae_mode != "tile"
+        if distributed_vae is None and needs_vae and not getattr(model, "handles_vae_patch_parallel", False):
+            from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
+
+            candidates = [v for v in ModuleDiscovery.discover(model).vaes if isinstance(v, DistributedVaeMixin)]
+            if len(candidates) == 1:
+                distributed_vae = candidates[0]
+            elif candidates or vae_pp_size > 1 or vae_mode != "tile":
+                logger.warning(
+                    "VAE patch parallelism is NOT enabled for %s: found %d compatible distributed VAEs "
+                    "(vae_patch_parallel_size=%d, vae_parallel_mode=%s).",
+                    od_config.model_class_name,
+                    len(candidates),
+                    vae_pp_size,
+                    vae_mode,
+                )
+
         if (
             vae_pp_size > 1
             and vae_mode in ("spatial_shard_height", "spatial_shard_width")
-            and isinstance(getattr(model, "vae", None), DistributedAutoencoderKLQwenImage)
+            and isinstance(distributed_vae, DistributedAutoencoderKLQwenImage)
             and uses_rank_local_dp_concurrency(od_config)
         ):
             raise ValueError(
                 "Qwen multi-rank spatial VAE decode requires every rank to process the same request. "
                 "With rank-local DP concurrency, shards would come from different requests."
             )
-        if vae_mode == "batch" and not isinstance(getattr(model, "vae", None), DistributedAutoencoderKL_base):
+        if vae_mode == "batch" and not isinstance(distributed_vae, DistributedAutoencoderKL_base):
             raise ValueError(
                 "VAE batch parallel decode requires DistributedAutoencoderKL or DistributedAutoencoderKLFlux2"
             )
-        # A pipeline that wires vae_patch_parallel_size into its own codec opts out of this warning.
-        handles_vae_pp = getattr(model, "handles_vae_patch_parallel", False)
-        if vae_pp_size > 1 and not is_distributed_vae and not handles_vae_pp:
-            logger.warning(
-                "vae_patch_parallel_size=%d is set but VAE patch parallelism is NOT enabled for %s; ignoring.",
-                vae_pp_size,
-                od_config.model_class_name,
-            )
         # Only tile mode distributes the tiled path's tiles; spatial_shard_* decodes the full frame.
-        if vae_pp_size > 1 and is_distributed_vae and vae_mode == "tile" and not od_config.vae_use_tiling:
+        if vae_pp_size > 1 and distributed_vae is not None and vae_mode == "tile" and not od_config.vae_use_tiling:
             logger.info(
                 "vae_patch_parallel_size=%d in tile mode requires vae_use_tiling; automatically enabling it.",
                 vae_pp_size,
             )
             od_config.vae_use_tiling = True
 
-        # Configure VAE memory optimization settings from config
-        if hasattr(model, "vae") and hasattr(model.vae, "use_slicing"):
-            model.vae.use_slicing = od_config.vae_use_slicing
-        if hasattr(model, "vae") and hasattr(model.vae, "use_tiling"):
-            model.vae.use_tiling = od_config.vae_use_tiling
+        vae = distributed_vae if distributed_vae is not None else getattr(model, "vae", None)
+        if vae is not None and hasattr(vae, "use_slicing"):
+            vae.use_slicing = od_config.vae_use_slicing
+        if vae is not None and hasattr(vae, "use_tiling"):
+            vae.use_tiling = od_config.vae_use_tiling
 
         from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 
-        if isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan):
-            model.vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
+        if isinstance(distributed_vae, DistributedAutoencoderKLWan):
+            distributed_vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
 
-        if is_distributed_vae:
-            model.vae.set_parallel_size(vae_pp_size, mode=vae_mode)
+        if distributed_vae is not None:
+            distributed_vae.set_parallel_size(vae_pp_size, mode=vae_mode)
 
         # Apply sequence parallelism if enabled
         # This follows diffusers' pattern where enable_parallelism() is called

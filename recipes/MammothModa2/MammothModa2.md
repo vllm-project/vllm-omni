@@ -147,9 +147,9 @@ runs a single expert.
 
 If CUDA-graph capture runs through MoE (`cudagraph_mode: FULL`, or
 `PIECEWISE` when MoE sits in a captured piece), the graph-safe path must
-record **both** experts and select per token with `torch.where` (see #9764 /
-#9851) unless a specialized FULL graph is replayed. `_is_graph_capturing()`
-is mode-agnostic: PIECEWISE does **not** avoid that dual-expert cost.
+record **both** experts and select per token with `torch.where` (see #9764 and #9851)
+unless a specialized FULL graph is replayed. `_is_graph_capturing()` is
+mode-agnostic: PIECEWISE does **not** avoid that dual-expert cost.
 Measured FULL overhead is ~+25% AR decode on H200 t2i **when every decode
 replays the blend graph**. That number has not been remeasured after replay
 selection.
@@ -295,6 +295,42 @@ to `MammothModa2DiTPipeline`. `DiffusionEngine` step timing is a DEBUG-level,
 per-request message, so it appears only after sending a text-to-image request
 with `VLLM_LOGGING_LEVEL=DEBUG`; it is not a startup marker. Seeing the legacy
 generation model runner for stage 1 is a failed migration.
+
+#### Experimental two-rank VAE patch decode
+
+To split the DiT stage's tiled VAE decode across two GPUs, keep AR on a
+separate GPU and configure stage 1 as a two-rank group (at least three GPUs
+total):
+
+```bash
+vllm serve ./MammothModa2-Preview --omni \
+  --deploy-config vllm_omni/deploy/mammoth_moda2.yaml \
+  --stage-overrides '{"0":{"devices":"0"},"1":{"devices":"1,2","ulysses_degree":2,"vae_patch_parallel_size":2}}' \
+  --port 8099
+```
+
+Mammoth's DiT attention is replicated, not sequence-sharded: the two-rank
+group is used to coordinate VAE tiles. The registry enables VAE tiling
+automatically when `vae_patch_parallel_size=2`. The spatial VAE path uses
+`vae_parallel_mode: tile`; `spatial_shard_height` and `spatial_shard_width`
+are unsupported for this VAE and raise an error. `vae_use_slicing: true`
+also applies to `gen_vae`, including single-rank slicing-only configurations.
+With distributed spatial decode, slicing adds a batch coordinate to each
+tile/patch task. Each decoder input has a single batch row, and merge
+restores the original image order.
+
+To compare VAE decode on one and two ranks with the same checkpoint, run
+
+```bash
+torchrun --nproc-per-node=2 --module benchmarks.diffusion.bench_mammoth_moda2_vae_patch_parallel \
+  --model-config /path/to/config.json --weights-shard /path/to/gen_vae.safetensors \
+  --latent-size 64 --dtype float16 --warmup 1 --iterations 3 --output vae-results.json
+```
+
+The three-GPU AR→DiT deployment has not been validated
+end-to-end and needs sufficient memory for a full DiT copy on each stage-1
+GPU. Compare it against a one-rank stage-1 run on the same checkpoint, prompt,
+seed, and image size before drawing request-level performance conclusions.
 
 #### Migration benchmark
 

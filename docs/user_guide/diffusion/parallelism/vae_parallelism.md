@@ -219,7 +219,7 @@ vllm serve Wan-AI/Wan2.1-T2V-1.3B-Diffusers --omni \
 
 **Constraints and behavior:**
 
-- Spatial-shard decode is **decode-only**, implemented for **Wan** and **Qwen-Image** (`DistributedAutoencoderKLQwenImage`) VAEs. Other distributed VAE classes (for example `DistributedAutoencoderKLQwenImage21`, `DistributedAutoencoderKL`, and `DistributedAutoencoderKLFlux2`) do not dispatch on `spatial_shard_*` modes and silently run tile-parallel decode when selected.
+- Spatial-shard decode is **decode-only**, implemented for **Wan** and **Qwen-Image** (`DistributedAutoencoderKLQwenImage`) VAEs. DistributedAutoencoderKL and DistributedAutoencoderKLFlux2 reject these modes at initialization. DistributedAutoencoderKLQwenImage21 falls back to tile-parallel decode.
 - **Wan:** `vae_patch_parallel_size` must match the DiT process group size; a mismatch logs a warning and falls back to tile-parallel decode for latents larger than one tile, whether or not `vae_use_tiling` is set. Chunked (streaming) decode has no tile-parallel path: there it decodes locally on every rank, or raises if `vae_use_tiling` is set.
 - **Qwen-Image:** the size must match the VAE executor process-group size. A mismatch raises `ValueError`; there is no tile fallback. Multiple ranks require initialized distributed execution and an explicit executor group. Single-rank execution without distributed initialization runs full, non-tiled decode.
 - Qwen multi-rank spatial decoding requires all ranks to serve the same request. Combining it with rank-local DP concurrency, such as DiT layer offload with AllGather across DP ranks, raises `ValueError` during model initialization.
@@ -326,22 +326,14 @@ changing the default.
 **Symptoms**:
 
 ```text
-WARNING: vae_patch_parallel_size=2 is set but VAE patch parallelism is NOT enabled for xxxPipeline; ignoring.
+WARNING: VAE patch parallelism is NOT enabled for xxxPipeline: found 0 compatible distributed VAEs (vae_patch_parallel_size=2, vae_parallel_mode=tile).
 ```
 
-**Root Cause**: VAE Patch Parallelism requires the model's VAE to implement `DistributedVaeMixin`. At startup, `vllm_omni/diffusion/registry.py` checks whether the instantiated pipeline has a `.vae` attribute that is an instance of `DistributedVaeMixin`. If it does not, and the pipeline does not set `handles_vae_patch_parallel = True` to declare that it wires the knob into its own codec, the setting is ignored with this warning:
-
-```python
-vae_pp_size = od_config.parallel_config.vae_patch_parallel_size
-is_distributed_vae = hasattr(model, "vae") and isinstance(model.vae, DistributedVaeMixin)
-handles_vae_pp = getattr(model, "handles_vae_patch_parallel", False)
-if vae_pp_size > 1 and not is_distributed_vae and not handles_vae_pp:
-    logger.warning(
-        "vae_patch_parallel_size=%d is set but VAE patch parallelism is NOT enabled for %s; ignoring.",
-        vae_pp_size,
-        od_config.model_class_name,
-    )
-```
+The registry prefers a `model.vae` implementing `DistributedVaeMixin`. Otherwise,
+unless the pipeline manages its own codec (`handles_vae_patch_parallel = True`),
+it uses `ModuleDiscovery` to find a single compatible VAE, including declared
+`_vae_modules` paths such as `gen_vae`. Multiple distinct candidates are ambiguous.
+Slicing, tiling and non-default modes also trigger discovery at parallel size one.
 
 **Solutions**:
 
