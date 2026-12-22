@@ -175,11 +175,6 @@ def check_fast_path_failures(rank, world_size):
     assert actual_positions == positions
 
 
-def _configure_cpu_worker(patch: pytest.MonkeyPatch) -> None:
-    patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
-    patch.setattr("vllm.distributed.parallel_state._node_count", lambda _pg: 1)
-
-
 def _window_worker(rank, world_size, rendezvous):
     dist.init_process_group(
         "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
@@ -252,8 +247,8 @@ def _window_worker(rank, world_size, rendezvous):
                     "vllm_omni.diffusion.attention.selector._cached_get_backend_cls",
                     lambda *_args, **_kwargs: SDPABackend,
                 )
-                _configure_cpu_worker(patch)
-                init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend="gloo")
+                patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
+                init_distributed_environment(world_size=world_size, rank=rank, local_rank=0, backend="gloo")
                 initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend="gloo")
                 try:
                     with set_forward_context(vllm_config=config):
@@ -497,8 +492,10 @@ def halo_and_hybrid_worker(rank: int, world_size: int, rendezvous: str, backend:
                 lambda *_args, **_kwargs: SDPABackend,
             )
             if device.type == "cpu":
-                _configure_cpu_worker(patch)
-            init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend=backend)
+                patch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
+            init_distributed_environment(
+                world_size=world_size, rank=rank, local_rank=rank if device.type == "cuda" else 0, backend=backend
+            )
             initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend=backend)
             try:
                 with set_forward_context(vllm_config=config):
