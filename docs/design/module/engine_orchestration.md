@@ -167,6 +167,26 @@ all replicas before the handoff, `_forward_to_next_stage_unguarded`
 checks the pool and fails the request before submitting. The
 [`test_forward_to_dead_downstream_stage_fails_request_not_server`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator_error_handling.py) covers this case.
 
+### Source engine aborted at a stop string
+
+The output processor can find a stop string while the source engine is still
+generating. [`StagePool.process_llm_raw_outputs`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/engine/stage_pool.py)
+then aborts that engine request and marks its output `engine_aborted`. The
+worker drops the accumulated full payload and builds its terminal entry from
+the retained token history.
+
+A next-stage input function whose stage can't run on that entry declares
+`_skip_when_source_aborted = True`. The Qwen2.5-Omni and Qwen3-Omni
+`thinker2talker_token_only` functions do, because their Talkers need the
+Thinker's hidden states. For a marked output, the orchestrator doesn't call
+such a function. It submits no next-stage request and ends the request with an
+empty output marked `speech_skipped`.
+
+Functions without the declaration run as usual. For example, Covo-Audio
+rebuilds its speech codes from the token history. The
+[`test_aborted_qwen_thinker_skips_talker` and `test_source_with_a_payload_reaches_next_stage`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py)
+cases cover both.
+
 ## Stage-0 multimodal preprocessing caches
 
 One frontend can route requests to multiple stage-0 replicas, each with its
