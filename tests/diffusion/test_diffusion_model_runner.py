@@ -118,6 +118,40 @@ def test_synchronous_diffusion_shm_startup_failure(tmp_path, monkeypatch, failur
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+def test_synchronous_diffusion_shm_native_kv_worker_shutdown(tmp_path):
+    from vllm.config import KVTransferConfig, VllmConfig
+
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+
+    scope = str(tmp_path)
+    config = OmniDiffusionConfig(
+        stage_id=1,
+        diffusion_kv_mode=DiffusionKVCacheMode.PAGED_SCHEDULER,
+        diffusion_kv_max_rows_per_request=1,
+        kv_transfer_config=KVTransferConfig(engine_id="dit", kv_connector="MooncakeConnector", kv_role="kv_consumer"),
+        omni_kv_config={
+            "stage_id": 1,
+            "connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": scope},
+        },
+    )
+    worker = DiffusionWorker.__new__(DiffusionWorker)
+    runner = worker.model_runner = DiffusionModelRunner(Mock(spec=VllmConfig), config, torch.device("cpu"))
+    sender = SharedMemoryConnector({"stage_id": 0, "wakeup_scope": scope})
+    key = f"{tmp_path.name}-native-kv"
+    try:
+        try:
+            assert runner.kv_transfer_manager is None
+            assert sender.put("0", "1", key, {"conditioning": 1})[0]
+            assert runner._kv_transfer_manager.connector.get("0", "1", key)[0] == {"conditioning": 1}
+        finally:
+            worker._shutdown_services(owns_parallel=False)
+        assert not sender.put("0", "1", f"{key}-closed", {"conditioning": 2})[0]
+    finally:
+        sender.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_synchronous_diffusion_shm_explicit_stage_id(tmp_path):
     scope = str(tmp_path)
     manager = _shm_runner(scope, stage_id=2).kv_transfer_manager

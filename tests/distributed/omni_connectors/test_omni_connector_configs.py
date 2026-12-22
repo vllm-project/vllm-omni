@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -86,6 +87,50 @@ def test_h3_agkv2_shm_edges_share_deployment_scope():
         assert config["type"] == "SharedMemoryConnector"
         assert config["role"] == role
         assert config["wakeup_scope"] == "h3-test-deployment"
+
+
+def test_h3_agkv2_shm_stage_ids_and_first_writes(tmp_path, monkeypatch):
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
+    from vllm_omni.engine.stage_init_utils import (
+        build_diffusion_config,
+        extract_stage_metadata_from_omni_stage_config,
+        inject_kv_stage_info,
+    )
+    from vllm_omni.entrypoints.utils import inject_omni_kv_config
+    from vllm_omni.model_executor.models.minimax_h3.pipeline import MINIMAX_H3_DECODE_PIPELINE
+    from vllm_omni.platforms import current_omni_platform
+
+    path = get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml")
+    stages = VllmOmniConfig.from_pipeline_config(MINIMAX_H3_DECODE_PIPELINE, deploy_config_path=str(path)).stage_configs
+    transfer = load_omni_transfer_config(path, deployment_scope=str(tmp_path))
+    (tmp_path / "FL2VA").mkdir()
+    monkeypatch.setenv(current_omni_platform.device_control_env_var, ",".join(map(str, range(16))))
+    with ExitStack() as stack:
+        managers = []
+        for stage in stages:
+            config, source, destination = resolve_omni_kv_config_for_stage(transfer, stage.stage_id)
+            assert config is not None
+            inject_omni_kv_config(stage, config, source, destination)
+            inject_kv_stage_info(stage, stage.stage_id, stages)
+            if stage.stage_id == 0:
+                manager = OmniKVTransferManager.from_model_config(stage.connector_config)
+            else:
+                metadata = extract_stage_metadata_from_omni_stage_config(stage)
+                od_config = build_diffusion_config(str(tmp_path), stage, metadata)
+                manager = OmniKVTransferManager.from_od_config(od_config)
+            stack.callback(manager.close)
+            assert manager.config.stage_id == stage.stage_id
+            assert manager.connector is not None
+            assert manager.connector.stage_id == stage.stage_id
+            managers.append(manager)
+
+        for src, dst in ((0, 1), (1, 2)):
+            edge = (str(src), str(dst))
+            assert managers[src].send_stages == managers[dst].recv_stages == edge
+            key = f"{tmp_path.name}-hop-{src}"
+            assert managers[src].connector.put(*edge, key, {"hop": src})[0]
+            assert managers[dst].connector.get(*edge, key)[0] == {"hop": src}
 
 
 def get_config_files():
