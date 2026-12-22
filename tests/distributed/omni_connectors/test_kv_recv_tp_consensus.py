@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Pure-TP KV receive consensus (#5627) — CPU-testable mechanism.
 
 In pure TP (LOCAL role) each rank fetches its own KV shard independently and
@@ -11,6 +14,7 @@ ranks working on other requests), and the wiring from both distributed-receive
 entry points.
 """
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -255,3 +259,94 @@ def test_consume_and_distribute_kv_cache_runs_consensus(monkeypatch):
     mgr = _wired_manager(monkeypatch, calls)
     assert mgr.consume_and_distribute_kv_cache(_req_with_kv()) is False
     assert calls == [True]
+
+
+@pytest.mark.parametrize(
+    "pp_rank,cfg_size,cfg_rank,expected",
+    [
+        (0, 1, 0, ["pp"]),
+        (1, 1, 0, ["pp"]),
+        (0, 2, 0, ["cfg_send", "sp", "pp"]),
+        (0, 2, 1, ["cfg_recv", "sp", "pp"]),
+        (1, 2, 1, ["pp"]),
+    ],
+)
+def test_sync_tp_fallback_distributes_cfg_sp_before_pp(pp_rank, cfg_size, cfg_rank, expected, mocker):
+    leader = pp_rank == 0 and cfg_rank == 0
+    topo = _TransferTopoConfig(
+        role=ReceiveRole.LEADER if leader else ReceiveRole.FOLLOWER,
+        tp_active=True,
+        cfg_size=cfg_size,
+        cfg_rank=cfg_rank,
+        cfg_group="cfg",
+        sp_size=cfg_size,
+        sp_rank=0,
+        sp_group="sp",
+        world="world",
+        pp_size=2,
+        pp_rank=pp_rank,
+        pp_group="pp",
+    )
+    manager = _manager(topo)
+    payload = {"past_key_values": object()}
+    calls = []
+    manager._collect_request_kv_payload = mocker.Mock(return_value=payload)
+    manager._build_cfg_rank_local_payloads = mocker.Mock(return_value=[payload, payload])
+    manager._cfg_scatter = mocker.Mock(side_effect=lambda *args: calls.append("cfg_send"))
+
+    def receive(*args):
+        calls.append("cfg_recv")
+        return payload
+
+    def broadcast(group, data, device, src):
+        calls.append(group)
+        assert data is (payload if pp_rank == 0 else None)
+        return payload
+
+    manager._recv_kv_payload = receive
+    manager._broadcast_kv_payload = broadcast
+    assert manager.distribute_kv_cache(_req_with_kv("A"), received=leader) is payload
+    assert calls == expected
+    manager.close()
+
+
+def test_sync_pp0_readers_preserve_tp_receive_consensus():
+    group = _FakeGroup(0, 2, peer_signatures=[(False, ())])
+    manager = _manager(replace(_topo(tp_group=group), role=ReceiveRole.LEADER, pp_size=2))
+    request = _req_with_kv()
+    assert manager._tp_local_receive_consensus(request, True) is False
+    assert group.broadcasts == [False]
+    assert not manager._collect_request_kv_payload(request)
+    manager.close()
+
+
+@pytest.mark.parametrize("has_companions,has_collector", [(False, False), (True, False), (False, True), (True, True)])
+def test_sync_receive_skips_unused_kv_distribution(has_companions, has_collector, monkeypatch):
+    manager = _manager(_topo(), need_recv_cache=False)
+    request = _req_with_kv() if has_companions else SimpleNamespace(request_id="r1")
+    if has_companions:
+        request.sampling_params.cfg_kv_request_ids = {"text": "companion"}
+    received = []
+    distributed = []
+
+    def receive(req, collector, target_device):
+        received.append((req, collector))
+        return False
+
+    def distribute(req, target_device, *, received):
+        distributed.append(req)
+
+    def collect(*args):
+        return {}
+
+    collector = collect if has_collector else None
+    monkeypatch.setattr(manager, "receive_multi_kv_cache", receive)
+    monkeypatch.setattr(manager, "distribute_kv_cache", distribute)
+
+    assert not manager.receive_multi_kv_cache_distributed(request, cfg_kv_collect_func=collector)
+    if has_companions and has_collector:
+        assert received == [(request, collector)]
+        assert distributed == [request]
+    else:
+        assert not received
+        assert not distributed

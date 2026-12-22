@@ -2079,6 +2079,101 @@ class TestStepScheduler:
         self.scheduler: StepScheduler = StepScheduler()
         self.scheduler.initialize(_scheduler_config())
 
+    def test_pipeline_schedules_different_shape_while_first_step_is_in_flight(self) -> None:
+        self.scheduler.max_num_running_reqs = 2
+        self.scheduler.max_num_resident_reqs = 4
+        self.scheduler.step_pp_enabled = True
+        for request_id, size in (("large", 1024), ("small-1", 512), ("small-2", 512)):
+            self.scheduler.add_request(
+                _make_step_request(
+                    request_id,
+                    sampling_params=OmniDiffusionSamplingParams(height=size, width=size, num_inference_steps=4),
+                )
+            )
+
+        first = self.scheduler.schedule()
+        assert first.scheduled_request_ids == ["large"]
+
+        assert self.scheduler.get_execution_wait_timeout(now=0.0) == 0.0
+        second = self.scheduler.schedule()
+        assert second.scheduled_request_ids == ["small-1", "small-2"]
+        assert self.scheduler.get_execution_wait_timeout(now=0.0) is None
+        assert self.scheduler.preempt_request("large") is False
+
+        self.scheduler.update_from_output(first, _make_step_output("large", step_index=1))
+        self.scheduler.update_from_output(
+            second,
+            BatchRunnerOutput.from_list(
+                [_make_step_output(request_id, step_index=1) for request_id in second.scheduled_request_ids]
+            ),
+        )
+
+        continuation = self.scheduler.schedule()
+        assert continuation.scheduled_request_ids == ["large"]
+        assert self.scheduler.schedule().scheduled_request_ids == ["small-1", "small-2"]
+
+    def test_pipeline_schedules_concurrent_mixfusion_batches_with_per_batch_budget(self) -> None:
+        from vllm_omni.diffusion.mixfusion.scheduling import MixFusionRequestInfo
+
+        self.scheduler.max_num_running_reqs = 2
+        self.scheduler.max_num_resident_reqs = 4
+        self.scheduler.step_pp_enabled = True
+
+        def _make_mf_req(req_id: str, height: int, width: int, image_tokens: int) -> OmniDiffusionRequest:
+            req = _make_step_request(
+                req_id,
+                sampling_params=OmniDiffusionSamplingParams(height=height, width=width, num_inference_steps=4),
+            )
+            req.mixfusion_info = MixFusionRequestInfo(
+                num_images=1,
+                image_tokens=image_tokens,
+                min_chunk_tokens=256,
+                max_chunks=128,
+                condition_key=(True,),
+            )
+            return req
+
+        self.scheduler.add_request(_make_mf_req("mf-a", 512, 512, 1024))
+        self.scheduler.add_request(_make_mf_req("mf-b", 1024, 1024, 4096))
+        self.scheduler.add_request(_make_mf_req("mf-c", 512, 512, 1024))
+        self.scheduler.add_request(_make_mf_req("mf-d", 448, 416, 704))
+
+        first = self.scheduler.schedule()
+        assert first.scheduled_request_ids == ["mf-a", "mf-b"]
+        assert first.use_mixfusion is True
+
+        second = self.scheduler.schedule()
+        assert second.scheduled_request_ids == ["mf-c"]
+        assert second.use_mixfusion is True
+
+        third = self.scheduler.schedule()
+        assert third.scheduled_request_ids == ["mf-d"]
+        assert third.use_mixfusion is True
+
+    def test_resident_capacity_alone_keeps_running_compatibility_policy(self) -> None:
+        self.scheduler.max_num_running_reqs = 2
+        self.scheduler.max_num_resident_reqs = 2
+        self.scheduler.add_request(
+            _make_step_request(
+                "req-a",
+                sampling_params=OmniDiffusionSamplingParams(height=1024, width=1024, num_inference_steps=4),
+            )
+        )
+        first = self.scheduler.schedule()
+        assert first.scheduled_request_ids == ["req-a"]
+
+        self.scheduler.add_request(
+            _make_step_request(
+                "req-b",
+                sampling_params=OmniDiffusionSamplingParams(height=512, width=512, num_inference_steps=4),
+            )
+        )
+        assert self.scheduler.schedule().scheduled_request_ids == ["req-a"]
+
+        self.scheduler.step_pp_enabled = True
+        assert self.scheduler.schedule().scheduled_request_ids == ["req-a"]
+        assert self.scheduler.schedule().scheduled_request_ids == ["req-b"]
+
     def test_admission_wait_is_not_supported(self) -> None:
         decision = self.scheduler.get_admission_wait_decision(
             now=10.0,

@@ -12,6 +12,7 @@ import os
 import queue
 import threading
 import time
+from collections import deque
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -39,7 +40,7 @@ from vllm_omni.diffusion.data import (
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
 from vllm_omni.diffusion.diffusion_kv.initialization import initialize_diffusion_kv_control_plane
-from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
+from vllm_omni.diffusion.executor.abstract import DiffusionExecutor, PipelineStepFutures
 from vllm_omni.diffusion.interaction.types import MAX_PENDING_INTERACTION_EVENTS, InteractionBoundaryContext
 from vllm_omni.diffusion.io_support import (
     get_dummy_run_num_frames,
@@ -72,6 +73,7 @@ from vllm_omni.diffusion.sched.interface import (
     DiffusionSchedulerOutput,
     SchedulerRequestState,
 )
+from vllm_omni.diffusion.utils.future_utils import try_set_exception
 from vllm_omni.diffusion.utils.pipeline_utils import (
     pipeline_supports,
     resolve_custom_pipeline_cls,
@@ -99,6 +101,46 @@ logger = init_logger(__name__)
 
 _ASYNC_OUTPUT_TIMEOUT_ENV = "VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT"
 _ASYNC_OUTPUT_TIMEOUT_DEFAULT = 600.0  # seconds
+_PIPELINE_STEP_TIMEOUT_ENV = "VLLM_OMNI_PIPELINE_STEP_TIMEOUT"
+_PIPELINE_STEP_TIMEOUT_FALLBACK_ENV = "VLLM_OMNI_DLO_DP_WAVE_TIMEOUT"
+_PIPELINE_STEP_TIMEOUT_DEFAULT = 600.0
+_PIPELINE_CLOSE_DRAIN_TIMEOUT_S = 5.0
+
+
+def _pipeline_step_timeout() -> float:
+    """Resolve the finite positive Step-PP batch completion timeout in seconds."""
+    for env_name in (_PIPELINE_STEP_TIMEOUT_ENV, _PIPELINE_STEP_TIMEOUT_FALLBACK_ENV):
+        raw = os.environ.get(env_name)
+        if raw is None:
+            continue
+        try:
+            timeout = float(raw)
+        except ValueError:
+            logger.warning_once(
+                "Ignoring %s=%r: not a finite positive number. Using the default %.1fs.",
+                env_name,
+                raw,
+                _PIPELINE_STEP_TIMEOUT_DEFAULT,
+            )
+            return _PIPELINE_STEP_TIMEOUT_DEFAULT
+        if not math.isfinite(timeout) or timeout <= 0 or timeout > threading.TIMEOUT_MAX:
+            logger.warning_once(
+                "Ignoring %s=%r: must be finite, positive, and <= %.1fs. Using the default %.1fs.",
+                env_name,
+                raw,
+                threading.TIMEOUT_MAX,
+                _PIPELINE_STEP_TIMEOUT_DEFAULT,
+            )
+            return _PIPELINE_STEP_TIMEOUT_DEFAULT
+        return timeout
+    return _PIPELINE_STEP_TIMEOUT_DEFAULT
+
+
+@dataclass(slots=True)
+class _PendingPipelineBatch:
+    sched_output: DiffusionSchedulerOutput
+    futures: PipelineStepFutures
+    deadline: float
 
 
 def _async_output_timeout() -> float:
@@ -286,6 +328,7 @@ class DiffusionEngine:
     # don't hit AttributeError when _busy_loop accesses them.
     dp_concurrent: bool = False
     _scheduling_paused: bool = False
+    _pipeline_async_enabled: bool = False
     # Disabled until runtime initialization resolves the pipeline capability.
     _request_cancellations: RequestCancellationRegistry | None = None
     _streaming_playback: dict[str, _StreamingPlayback] | None = None
@@ -433,8 +476,37 @@ class DiffusionEngine:
             )
         return DiffusionExecutionMode.REQUEST_BATCH
 
+    def _resolve_pipeline_async_enabled(
+        self,
+        od_config: OmniDiffusionConfig,
+        executor_class_or_inst: type[DiffusionExecutor] | DiffusionExecutor,
+    ) -> bool:
+        parallel_config = getattr(od_config, "parallel_config", None)
+        pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
+        step_pp_requested = self.execution_mode == DiffusionExecutionMode.STEP_BATCH and pipeline_parallel_size > 1
+        if not step_pp_requested:
+            return False
+
+        pipeline_cls = resolve_pipeline_cls(od_config)
+        supports_executor = bool(getattr(executor_class_or_inst, "supports_async_step_pp", False))
+        supports_model = bool(getattr(pipeline_cls, "supports_step_pipeline_parallel", False))
+        if not supports_executor or not supports_model:
+            raise ValueError(
+                "Step execution with pipeline_parallel_size > 1 requires "
+                "an executor and a model with asynchronous Step-PP support."
+            )
+
+        vae_patch_parallel_size = max(1, int(getattr(parallel_config, "vae_patch_parallel_size", 1) or 1))
+        if vae_patch_parallel_size > 1:
+            raise ValueError(
+                "Asynchronous Step-PP requires vae_patch_parallel_size=1 "
+                "because only the last PP stage decodes the output."
+            )
+        return True
+
     def _init_executor(self, od_config: OmniDiffusionConfig) -> None:
         executor_class = DiffusionExecutor.get_class(od_config)
+        self._pipeline_async_enabled = self._resolve_pipeline_async_enabled(od_config, executor_class)
         self.executor = executor_class(od_config)
         if od_config.streaming_output and not self.step_execution:
             self.executor.register_chunk_ready_handler(self._on_request_chunk_ready)
@@ -487,6 +559,25 @@ class DiffusionEngine:
             )
         else:
             self.dp_concurrent = False
+        parallel_config = getattr(self.od_config, "parallel_config", None)
+        pipeline_parallel_size = max(1, int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1))
+        if self._pipeline_async_enabled:
+            max_concurrent_batches = getattr(self.od_config, "max_concurrent_batches", None)
+            self._max_concurrent_batches = (
+                pipeline_parallel_size if max_concurrent_batches is None else int(max_concurrent_batches)
+            )
+            self.scheduler.max_num_resident_reqs = self.scheduler.max_num_running_reqs * self._max_concurrent_batches
+            if isinstance(self.scheduler, StepScheduler):
+                self.scheduler.step_pp_enabled = True
+        else:
+            self._max_concurrent_batches = pipeline_parallel_size
+        self._pending_batches: deque[_PendingPipelineBatch] = deque()
+        self._pipeline_step_timeout_s: float = _pipeline_step_timeout()
+        self._pipeline_close_drain_timeout_s: float = _PIPELINE_CLOSE_DRAIN_TIMEOUT_S
+        self._close_drain_deadline: float | None = None
+        self._pp0_ready = True
+        self._pipeline_failure: BaseException | None = None
+        self._deferred_pipeline_aborts: set[str] = set()
         self.main_loop: asyncio.AbstractEventLoop | None = None
         self.stop_event: threading.Event | None = None
         self.worker_thread: threading.Thread | None = None
@@ -743,9 +834,17 @@ class DiffusionEngine:
 
     def _busy_loop(self):
         assert self.stop_event is not None
-        while not self.stop_event.is_set():
+        while True:
+            if self._pipeline_async_enabled:
+                try:
+                    self._retire_ready_results()
+                except Exception:
+                    break
+
             self._process_aborts_queue()
             self._process_rpc_queue()
+            if self._pipeline_async_enabled and self._shutting_down:
+                break
             self._expire_streaming_idle()
             if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
                 # A paused/idle engine has no next wave to deliver an abort.
@@ -756,30 +855,30 @@ class DiffusionEngine:
                 self._emit_finished_outputs(pending_finished, None)
 
             with self._cv:
+                if self._pipeline_async_enabled and (
+                    self._pipeline_failure is not None or self._has_ready_or_expired_pending_batch_locked()
+                ):
+                    continue
                 if self._rpc_queue.empty() and self.abort_queue.empty() and not self.stop_event.is_set():
-                    now = time.monotonic()
-                    if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
-                        wait_timeout: float | None = 1.0
-                    else:
-                        wait_timeout = self.scheduler.get_execution_wait_timeout(now)
-                    deadlines = [
-                        state.next_ready_at - now
-                        for state in (self._streaming_playback or {}).values()
-                        if state.pending_boundary and state.next_ready_at > now
-                    ]
-                    deadlines.extend(
-                        max(0.0, state.idle_since + state.idle_timeout_s - now)
-                        for state in (self._streaming_playback or {}).values()
-                        if state.idle_since is not None
-                    )
-                    if deadlines:
-                        wait_timeout = min(deadlines) if wait_timeout is None else min(wait_timeout, *deadlines)
+                    wait_timeout = self._compute_wait_timeout()
                     if wait_timeout != 0:
                         self._cv.wait(timeout=wait_timeout)
                         # Recheck idle expiry, interactions and aborts before scheduling.
                         continue
 
                 if self.stop_event.is_set():
+                    if self._pipeline_async_enabled and self._pending_batches:
+                        now = time.monotonic()
+                        if self._close_drain_deadline is None:
+                            self._close_drain_deadline = min(
+                                now + self._pipeline_close_drain_timeout_s,
+                                self._pending_batches[0].deadline,
+                            )
+                        remaining = self._close_drain_deadline - now
+                        if remaining <= 0:
+                            break
+                        self._cv.wait(timeout=remaining)
+                        continue
                     break
 
                 if (
@@ -792,6 +891,12 @@ class DiffusionEngine:
                     # Only RPC / abort work pending; loop back to drain it.
                     continue
 
+                if self._pipeline_async_enabled and (
+                    not self._can_submit_batch_locked()
+                    or self.scheduler.get_execution_wait_timeout(time.monotonic()) != 0.0
+                ):
+                    continue
+
                 self._wait_for_admission_if_needed_locked()
                 if self._scheduling_paused:
                     # The gate closed while the batching wait released the lock.
@@ -799,6 +904,15 @@ class DiffusionEngine:
 
                 try:
                     self._drain_abort_queue()
+                    if self._pipeline_async_enabled and (
+                        self._shutting_down
+                        or self.stop_event.is_set()
+                        or self._pipeline_failure is not None
+                        or not self._rpc_queue.empty()
+                        or self._has_ready_or_expired_pending_batch_locked()
+                        or not self._can_submit_batch_locked()
+                    ):
+                        continue
                     sched_output = self.scheduler.schedule()
                     for request_id in sched_output.scheduled_request_ids:
                         playback = (self._streaming_playback or {}).get(request_id)
@@ -826,6 +940,16 @@ class DiffusionEngine:
                     if (state := self.scheduler.get_request_state(rid)) is not None and state.is_finished()
                 }
                 self._emit_finished_outputs(finished_ids, None)
+                continue
+
+            if self._pipeline_async_enabled and sched_output.scheduled_request_ids:
+                try:
+                    self._submit_pipeline_batch(sched_output)
+                except Exception as exc:
+                    if self._closed and not isinstance(exc, TimeoutError):
+                        break
+                    self._fail_engine(exc)
+                    return
                 continue
 
             try:
@@ -880,14 +1004,162 @@ class DiffusionEngine:
                 # on the next iteration. Do not mutate the shared result.
                 del runner_output
 
-            if not sched_output.scheduled_request_ids and self.scheduler._kv_draining_requests:
-                # Only exceptional in-flight receives need idle polling. New
-                # requests / aborts wake this wait immediately.
+            has_pending_kv_drains = getattr(self.scheduler, "has_pending_kv_drains", None)
+            if not sched_output.scheduled_request_ids and callable(has_pending_kv_drains) and has_pending_kv_drains():
                 with self._cv:
-                    self._cv.wait(timeout=0.01)
+                    if self._rpc_queue.empty() and self.abort_queue.empty() and not self.stop_event.is_set():
+                        self._cv.wait(timeout=0.01)
 
-        # Engine is stopping: fail any RPCs still queued so callers don't hang.
-        self._fail_pending_rpcs(RuntimeError("DiffusionEngine is shutting down."))
+        shutdown_error = RuntimeError("DiffusionEngine is shutting down.")
+        self._fail_pending_batches(shutdown_error)
+        self._fail_pending_rpcs(shutdown_error)
+
+    def _pipeline_future_done(self, future: concurrent.futures.Future, *, is_pp0: bool = False) -> None:
+        try:
+            error = future.exception()
+        except BaseException as exc:
+            error = exc
+        with self._cv:
+            if error is not None and self._pipeline_failure is None:
+                self._pipeline_failure = error
+            if is_pp0 and error is None:
+                self._pp0_ready = True
+            self._cv.notify_all()
+
+    def _can_submit_batch_locked(self) -> bool:
+        """Check PP batch submission eligibility. Caller must hold self._cv."""
+        return (
+            not self._closed
+            and not self._scheduling_paused
+            and not self._playback_blocked()
+            and self._pp0_ready
+            and len(self._pending_batches) < self._max_concurrent_batches
+        )
+
+    def _has_ready_or_expired_pending_batch_locked(self, now: float | None = None) -> bool:
+        if not self._pending_batches:
+            return False
+        head = self._pending_batches[0]
+        if head.futures.step_done.done():
+            return True
+        if now is None:
+            now = time.monotonic()
+        return now >= head.deadline
+
+    def _fail_pending_batches(self, exc: BaseException) -> None:
+        with self._cv:
+            pending_batches = getattr(self, "_pending_batches", None)
+            if not pending_batches:
+                return
+            pending = list(pending_batches)
+            pending_batches.clear()
+        for item in pending:
+            try_set_exception(item.futures.pp0_done, exc)
+            try_set_exception(item.futures.step_done, exc)
+
+    def _submit_pipeline_batch(self, sched_output: DiffusionSchedulerOutput) -> None:
+        self._prepare_kv_for_forward(sched_output)
+        if not sched_output.scheduled_request_ids:
+            runner_output = BatchRunnerOutput.from_list([])
+            self._poll_native_kv()
+            with self._cv:
+                finished_ids = self.scheduler.update_from_output(sched_output, runner_output)
+            self._emit_outputs(finished_ids, [], runner_output, worker_execution_completed=True)
+            return
+
+        now = time.monotonic()
+        with self._cv:
+            if self._closed or self._shutting_down or (self.stop_event is not None and self.stop_event.is_set()):
+                raise RuntimeError("DiffusionEngine is shutting down.")
+            if self._pipeline_failure is not None:
+                raise self._pipeline_failure
+            step_deadline = now + self._pipeline_step_timeout_s
+            enqueue_deadline = (
+                min(step_deadline, self._pending_batches[0].deadline) if self._pending_batches else step_deadline
+            )
+            self._pp0_ready = False
+
+        futures = self.executor.submit_step(
+            sched_output,
+            timeout=max(0.0, enqueue_deadline - time.monotonic()),
+            stop_event=self.stop_event,
+        )
+        with self._cv:
+            self._pending_batches.append(_PendingPipelineBatch(sched_output, futures, step_deadline))
+            self._cv.notify_all()
+        futures.pp0_done.add_done_callback(lambda future: self._pipeline_future_done(future, is_pp0=True))
+        futures.step_done.add_done_callback(self._pipeline_future_done)
+
+    def _compute_wait_timeout(self) -> float | None:
+        """Compute wait timeout for the busy loop. Caller must hold self._cv."""
+        now = time.monotonic()
+        timeout: float | None = None
+
+        if self._pipeline_async_enabled:
+            if self._can_submit_batch_locked() and self.scheduler.has_requests():
+                timeout = self.scheduler.get_execution_wait_timeout(now)
+            if self._pending_batches:
+                pending_timeout = max(0.0, self._pending_batches[0].deadline - now)
+                timeout = pending_timeout if timeout is None else min(timeout, pending_timeout)
+        else:
+            if self._scheduling_paused or self._playback_blocked() or not self.scheduler.has_requests():
+                timeout = 1.0
+            else:
+                timeout = self.scheduler.get_execution_wait_timeout(now)
+
+        deadlines = [
+            state.next_ready_at - now
+            for state in (self._streaming_playback or {}).values()
+            if state.pending_boundary and state.next_ready_at > now
+        ]
+        deadlines.extend(
+            max(0.0, state.idle_since + state.idle_timeout_s - now)
+            for state in (self._streaming_playback or {}).values()
+            if state.idle_since is not None
+        )
+        if deadlines:
+            timeout = min(deadlines) if timeout is None else min(timeout, *deadlines)
+
+        if timeout is not None:
+            timeout = min(timeout, threading.TIMEOUT_MAX)
+
+        return timeout
+
+    def _retire_ready_results(self) -> None:
+        try:
+            while True:
+                if self._pipeline_failure is not None:
+                    raise self._pipeline_failure
+                if not self._pending_batches:
+                    return
+                pending = self._pending_batches[0]
+                if not pending.futures.step_done.done():
+                    if time.monotonic() >= pending.deadline:
+                        raise TimeoutError(
+                            f"Pipeline step timed out after {self._pipeline_step_timeout_s:g}s "
+                            f"for requests {pending.sched_output.scheduled_request_ids}."
+                        )
+                    return
+                runner_output = pending.futures.step_done.result()
+                with self._cv:
+                    abort_ids = self._take_abort_ids_locked()
+                    for request_id in self._defer_inflight_aborts_locked(abort_ids):
+                        self.abort_queue.put(request_id)
+                    self._pending_batches.popleft()
+                    request_ids = pending.sched_output.scheduled_request_ids
+                    deferred_aborts = self._deferred_pipeline_aborts.intersection(request_ids)
+                    if deferred_aborts:
+                        self.scheduler.finish_requests(list(deferred_aborts), DiffusionRequestStatus.FINISHED_ABORTED)
+                        self._deferred_pipeline_aborts.difference_update(deferred_aborts)
+                    finished_ids = self.scheduler.update_from_output(pending.sched_output, runner_output)
+                self._poll_native_kv()
+                self._emit_outputs(finished_ids, request_ids, runner_output, worker_execution_completed=True)
+        except BaseException as exc:  # noqa: BLE001
+            error = exc if isinstance(exc, Exception) else RuntimeError(f"Pipeline step failed: {exc}")
+            self._fail_engine(error)
+            if error is exc:
+                raise
+            raise error from exc
 
     def _emit_request_started_outputs(self, sched_output: DiffusionSchedulerOutput) -> None:
         """Notify opted-in callers when requests leave the scheduler queue."""
@@ -1183,6 +1455,8 @@ class DiffusionEngine:
         against execute_fn() without any mutual-exclusion locking.
         """
         while True:
+            if getattr(self, "_shutting_down", False):
+                return
             try:
                 task = self._rpc_queue.get_nowait()
             except queue.Empty:
@@ -1232,14 +1506,17 @@ class DiffusionEngine:
                 if not fut.done():
                     fut.set_result(None)
                 return
+            deadline = task.deadline if self._pipeline_async_enabled else None
             if task.method == "pause_scheduler":
-                self._run_pause_barrier(remaining)
+                self._run_pause_barrier(remaining, deadline=deadline)
             elif task.method == "resume_scheduler":
                 self._open_scheduling_gate()
             else:
+                self._drain_pending_batches(deadline=deadline)
+                rpc_timeout = self._remaining_rpc_timeout(remaining, deadline, task.method)
                 result = self.executor.collective_rpc(
                     method=task.method,
-                    timeout=remaining,
+                    timeout=rpc_timeout,
                     args=task.args,
                     kwargs=task.kwargs,
                     unique_reply_rank=task.unique_reply_rank,
@@ -1260,6 +1537,42 @@ class DiffusionEngine:
             if not fut.done():
                 fut.set_result(result)
 
+    def _drain_pending_batches(self, *, deadline: float | None = None) -> None:
+        """Retire all in-flight async PP batches before a synchronous control call."""
+        if not self._pipeline_async_enabled:
+            return
+        while self._pending_batches:
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise RuntimeError("DiffusionEngine is shutting down.")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Control RPC timed out while draining pipeline batches.")
+            self._process_aborts_queue()
+            previous_count = len(self._pending_batches)
+            self._retire_ready_results()
+            if len(self._pending_batches) == previous_count and self._pending_batches:
+                with self._cv:
+                    if not (
+                        (self.stop_event is not None and self.stop_event.is_set())
+                        or self._pipeline_failure is not None
+                        or not self.abort_queue.empty()
+                        or self._has_ready_or_expired_pending_batch_locked()
+                    ):
+                        wait_deadline = self._pending_batches[0].deadline
+                        if deadline is not None:
+                            wait_deadline = min(wait_deadline, deadline)
+                        remaining = max(0.0, wait_deadline - time.monotonic())
+                        if remaining > 0:
+                            self._cv.wait(timeout=remaining)
+
+    @staticmethod
+    def _remaining_rpc_timeout(timeout: float | None, deadline: float | None, method: str) -> float | None:
+        if deadline is None:
+            return timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"RPC call to {method} timed out while draining pipeline batches.")
+        return remaining
+
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
         while True:
             try:
@@ -1273,12 +1586,16 @@ class DiffusionEngine:
         mode = (kwargs or {}).get("mode")
         if mode != "keep":
             raise ValueError(f"DiffusionEngine pause supports mode='keep' only, got {mode!r}.")
-        if self.execution_mode != DiffusionExecutionMode.REQUEST_BATCH:
-            raise NotImplementedError("DiffusionEngine pause supports request-level execution only.")
+        if self.execution_mode != DiffusionExecutionMode.REQUEST_BATCH and not self._pipeline_async_enabled:
+            raise NotImplementedError(
+                "DiffusionEngine pause supports request-level execution and asynchronous Step-PP only."
+            )
 
-    def _run_pause_barrier(self, timeout: float | None) -> None:
+    def _run_pause_barrier(self, timeout: float | None, *, deadline: float | None = None) -> None:
         """Return once every worker has finished the device work of the batch that ran."""
-        self.executor.collective_rpc("synchronize_device", timeout=timeout, kwargs={"timeout": timeout})
+        self._drain_pending_batches(deadline=deadline)
+        rpc_timeout = self._remaining_rpc_timeout(timeout, deadline, "synchronize_device")
+        self.executor.collective_rpc("synchronize_device", timeout=rpc_timeout, kwargs={"timeout": rpc_timeout})
 
     def _open_scheduling_gate(self) -> None:
         with self._cv:
@@ -1308,6 +1625,7 @@ class DiffusionEngine:
             cleanup_targets = target_builder(unique_request_ids) if target_builder is not None else unique_request_ids
             try:
                 if cleanup_targets:
+                    self._drain_pending_batches()
                     self.executor.remove_diffusion_kv_requests(cleanup_targets)
             except Exception as exc:
                 self._fail_engine(exc)
@@ -1322,6 +1640,7 @@ class DiffusionEngine:
         ):
             return
         try:
+            self._drain_pending_batches()
             output = self.executor.prepare_kv_for_forward(sched_output)
             assert output is not None
             self.scheduler.update_kv_connector_output(output)
@@ -1356,11 +1675,16 @@ class DiffusionEngine:
             self._fail_engine(exc)
             raise
 
-    def _poll_native_kv(self, *, drain_request_ids: list[str] | None = None) -> None:
+    def _poll_native_kv(
+        self,
+        *,
+        drain_request_ids: list[str] | None = None,
+        drain_all: bool = False,
+    ) -> None:
         poll = getattr(self.scheduler, "native_kv_poll_output", None)
         if poll is None:
             return
-        output = poll(drain_request_ids=drain_request_ids)
+        output = poll(drain_all=True) if drain_all else poll(drain_request_ids=drain_request_ids)
         if output is not None:
             self._prepare_kv_for_forward(output)
 
@@ -1384,6 +1708,7 @@ class DiffusionEngine:
         logger.error("Diffusion engine failed; stopping workers before releasing KV pages", exc_info=exc)
         for stream in streams:
             self._put_queue_output(stream, DiffusionOutput.from_exception(exc))
+        self._fail_pending_batches(exc)
         self._fail_pending_rpcs(exc)
         # If Worker shutdown fails, retain the Scheduler reservations. A
         # remote producer may still be writing into those allocations.
@@ -1403,6 +1728,7 @@ class DiffusionEngine:
             return
         # Reuse the scheduler cleanup path on every rank, without a new forward.
         try:
+            self._drain_pending_batches()
             self.executor.collective_rpc(
                 "execute_stepwise",
                 args=(
@@ -2424,7 +2750,11 @@ class DiffusionEngine:
         if worker_thread is not None:
             if worker_thread.is_alive():
                 worker_thread.join(timeout=10)
-            if worker_thread.is_alive():
+            still_alive = worker_thread.is_alive()
+            if still_alive and getattr(self, "_shutting_down", False):
+                worker_thread.join(timeout=30.0)
+                still_alive = worker_thread.is_alive()
+            if still_alive:
                 # Keep cancellation names available: an in-flight worker may
                 # not have attached its readers yet. A later close releases
                 # them after execution and executor shutdown have completed.
@@ -2437,15 +2767,12 @@ class DiffusionEngine:
         else:
             self._loop_started = False
 
-        if getattr(self.scheduler, "_native_prefetch_enabled", False):
-            # No new schedules after the busy loop exits. Finish outstanding
-            # writes before shutting down consumers and releasing reservations.
-            self._poll_native_kv(drain_request_ids=list(self.scheduler._kv_loading_request_ids))
-            self.executor.shutdown()
-            self.scheduler.close()
-        else:
-            self.scheduler.close()
-            self.executor.shutdown()
+        if self._shutdown_complete:
+            return
+
+        self._poll_native_kv(drain_all=True)
+        self.executor.shutdown()
+        self.scheduler.close()
         if self._request_cancellations is not None:
             self._request_cancellations.close()
         self._shutdown_complete = True
@@ -2472,20 +2799,46 @@ class DiffusionEngine:
                 self._fail_engine(exc)
                 raise
 
-    def _drain_abort_queue(self) -> None:
+    def _take_abort_ids_locked(self) -> list[str]:
         if self.abort_queue.empty():
-            return
+            return []
 
         request_ids: list[str] = []
         while not self.abort_queue.empty():
             ids = self.abort_queue.get_nowait()
             request_ids.extend((ids,) if isinstance(ids, str) else ids)
+        return list(dict.fromkeys(request_ids))
 
+    def _defer_inflight_aborts_locked(self, request_ids: Iterable[str]) -> list[str]:
+        request_ids_list = list(dict.fromkeys(request_ids))
+        if not getattr(self, "_pipeline_async_enabled", False) or not request_ids_list:
+            return request_ids_list
+
+        in_flight_ids = {
+            request_id for pending in self._pending_batches for request_id in pending.sched_output.scheduled_request_ids
+        }
+        deferred_ids = set(request_ids_list).intersection(in_flight_ids)
+        if deferred_ids:
+            self._deferred_pipeline_aborts.update(deferred_ids)
+            self._cancel_request_chunk_states_locked(deferred_ids)
+            if self._streaming_playback is not None:
+                for request_id in deferred_ids:
+                    self._streaming_playback.pop(request_id, None)
+        return [request_id for request_id in request_ids_list if request_id not in deferred_ids]
+
+    def _drain_abort_queue(self) -> None:
+        request_ids = self._take_abort_ids_locked()
+        if not request_ids:
+            return
         self._abort_requests(request_ids)
 
     def _abort_requests(self, request_ids: str | Iterable[str]) -> None:
         request_ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
         request_ids = list(dict.fromkeys(request_ids))
+
+        request_ids = self._defer_inflight_aborts_locked(request_ids)
+        if not request_ids:
+            return
 
         # Drop late chunks before any further executor wait so a chunk that
         # arrives during KV drain is not delivered as success.
@@ -2496,11 +2849,16 @@ class DiffusionEngine:
                 self._streaming_playback.pop(request_id, None)
             if self.scheduler.get_request_state(request_id) is not None:
                 self.scheduler.finish_requests(request_id, DiffusionRequestStatus.FINISHED_ABORTED)
-        if getattr(self, "execution_mode", None) == DiffusionExecutionMode.STEP_BATCH and request_ids:
+        if (
+            not self._pipeline_async_enabled
+            and getattr(self, "execution_mode", None) == DiffusionExecutionMode.STEP_BATCH
+            and request_ids
+        ):
             # Abort processing is serialized with execution. There may never be
             # another scheduler wave to deliver finished_req_ids to the runner.
             self.executor.collective_rpc("release_step_requests", args=(request_ids,))
-        self._remove_diffusion_kv_requests(request_ids)
+        if request_ids:
+            self._remove_diffusion_kv_requests(request_ids)
 
     def _finalize_finished_request(
         self,

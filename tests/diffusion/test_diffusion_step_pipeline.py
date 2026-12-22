@@ -546,8 +546,10 @@ def _make_runner(
     runner.cache_backend = None
     runner.offload_backend = None
     runner.state_cache = {}
+    runner.input_batch = None
     runner.kv_transfer_manager = SimpleNamespace(
-        receive_multi_kv_cache_distributed=lambda req, cfg_kv_collect_func=None, target_device=None: None
+        config=SimpleNamespace(need_recv_cache=False),
+        receive_multi_kv_cache_distributed=lambda req, cfg_kv_collect_func=None, target_device=None: None,
     )
     return runner
 
@@ -574,7 +576,8 @@ def _make_distributed_runner(mode: str, device: torch.device):
     runner.offload_backend = None
     runner.state_cache = {}
     runner.kv_transfer_manager = SimpleNamespace(
-        receive_multi_kv_cache_distributed=lambda req, cfg_kv_collect_func=None, target_device=None: None
+        config=SimpleNamespace(need_recv_cache=False),
+        receive_multi_kv_cache_distributed=lambda req, cfg_kv_collect_func=None, target_device=None: None,
     )
     return runner
 
@@ -906,6 +909,76 @@ class TestRunner:
             cleanup.assert_called_once_with(["finished-request"])
         else:
             cleanup.assert_not_called()
+
+    def test_scheduler_finished_cleanup_releases_paged_kv_on_retirement_error(self, mocker: MockerFixture):
+        runner = _make_runner(DiffusionKVCacheMode.PAGED_SCHEDULER)
+        release_error = RuntimeError("failed to release finished request")
+        mocker.patch.object(runner, "release_step_requests", side_effect=release_error)
+        cleanup = mocker.patch.object(runner, "remove_diffusion_kv_requests")
+        scheduler_output = DiffusionSchedulerOutput(
+            step_id=1,
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            finished_req_ids={"finished-request"},
+            num_running_reqs=0,
+            num_waiting_reqs=0,
+        )
+
+        with pytest.raises(RuntimeError, match="failed to release finished request") as exc:
+            runner.execute_stepwise(scheduler_output)
+
+        assert exc.value is release_error
+        cleanup.assert_called_once_with(["finished-request"])
+
+    def test_failed_step_removes_installed_kv_and_preserves_error(self, mocker: MockerFixture):
+        runner = _make_runner(DiffusionKVCacheMode.PAGED_SCHEDULER)
+        req = _make_step_request()
+        scheduler_output = _make_scheduler_output(req, step_id=0)
+        metadata = DiffusionKVMetadata(request_id=req.request_id, allocation_generation=1, sequences=())
+        scheduler_output.scheduled_new_reqs[0].diffusion_kv_metadata = metadata
+        install = mocker.patch.object(runner, "install_diffusion_kv_metadata")
+        cleanup = mocker.patch.object(runner, "remove_diffusion_kv_requests")
+        release = mocker.patch.object(runner, "release_step_requests", side_effect=RuntimeError("drain failed"))
+        step_error = RuntimeError("step failed")
+        mocker.patch.object(runner, "_execute_stepwise_core", side_effect=step_error)
+
+        with pytest.raises(RuntimeError, match="step failed") as exc:
+            runner.execute_stepwise(scheduler_output)
+
+        assert exc.value is step_error
+        install.assert_called_once_with(metadata)
+        release.assert_called_once_with([req.request_id])
+        cleanup.assert_called_once_with([req.request_id])
+
+    def test_terminal_step_releases_paged_kv_on_retirement_error(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        mocker: MockerFixture,
+    ):
+        runner = _make_runner(DiffusionKVCacheMode.PAGED_SCHEDULER)
+        cleanup = mocker.patch.object(runner, "remove_diffusion_kv_requests")
+        mocker.patch.object(runner, "install_diffusion_kv_metadata")
+        req = _make_step_request()
+        scheduler_output = _make_scheduler_output(req, step_id=0)
+        scheduler_output.scheduled_new_reqs[0].diffusion_kv_metadata = DiffusionKVMetadata(
+            request_id=req.request_id,
+            allocation_generation=1,
+            sequences=(),
+        )
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+
+        first_output = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
+        assert first_output.get_request_output(req.request_id).finished is False
+        cleanup.assert_not_called()
+
+        release_error = RuntimeError("failed to retire terminal request")
+        mocker.patch.object(runner, "release_step_requests", side_effect=release_error)
+
+        with pytest.raises(RuntimeError, match="failed to retire terminal request") as exc:
+            DiffusionModelRunner.execute_stepwise(runner, _make_cached_scheduler_output(step_id=1))
+
+        assert exc.value is release_error
+        cleanup.assert_called_once_with([req.request_id])
 
     @pytest.mark.parametrize(
         ("diffusion_kv_mode", "should_cleanup"),
@@ -1596,20 +1669,21 @@ class TestRunner:
         kv_payload = object()
 
         class _CapturingStepPipeline(_StepPipeline):
-            device: torch.device
+            device: torch.device = torch.device("cpu")
 
             def prepare_encode(self, state, **kwargs):
                 captured["past_key_values"] = getattr(state.sampling, "past_key_values", None)
                 return super().prepare_encode(state, **kwargs)
 
         class _KVTransferManager:
+            config = SimpleNamespace(need_recv_cache=True)
+
             def receive_multi_kv_cache_distributed(self, req, cfg_kv_collect_func=None, target_device=None):
                 captured["cfg_kv_collect_func"] = cfg_kv_collect_func
                 captured["target_device"] = target_device
                 req.sampling_params.past_key_values = kv_payload
 
         runner.pipeline = _CapturingStepPipeline()
-        runner.pipeline.device = torch.device("cpu")
         runner.od_config.cfg_kv_collect_func = "collect-cfg"
         runner.kv_transfer_manager = _KVTransferManager()
         monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)

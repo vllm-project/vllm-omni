@@ -92,7 +92,11 @@ vllm serve Qwen/Qwen-Image --omni \
 
 Step continuous batching is experimental. Start with `max_num_seqs=1` when
 validating a model or debugging correctness, then increase it for
-multi-request throughput.
+multi-request throughput. Supported pipelines (`Qwen-Image` and
+`HunyuanImage-3.0` `gen_image`) can also combine `--step-execution` with
+`--pipeline-parallel-size > 1` and `--max-concurrent-batches` to overlap
+concurrent requests across pipeline stages; see the
+[Pipeline Parallelism Guide](parallelism/pipeline_parallel.md).
 
 Step execution is capability-based, not a generic switch for every diffusion
 model. Qwen-Image supports step-wise continuous batching. BAGEL supports
@@ -255,6 +259,7 @@ For step execution, set `step_execution: true` and remove
 | --- | ---: | --- |
 | `--step-execution` | disabled | Select step-wise scheduling |
 | `--max-num-seqs` | `1` for diffusion stages | Set request- or step-scheduler capacity |
+| `--max-concurrent-batches` | `pipeline_parallel_size` | Set maximum in-flight Step-PP batches awaiting FIFO retirement |
 | `--request-batch-max-wait-ms` | `0` (`500` with `--hsdp-data-parallel`) | Wait for burst coalescing in request mode |
 | `--diffusion-streaming-output` | disabled | Expose supported intermediate diffusion outputs and require step execution |
 

@@ -104,21 +104,31 @@ vllm serve Wan-AI/Wan2.2-TI2V-5B-Diffusers --omni --port 8091 --pipeline-paralle
 vllm serve Wan-AI/Wan2.2-TI2V-5B-Diffusers --omni --port 8091 \
   --pipeline-parallel-size 2 \
   --cfg-parallel-size 2
+
+# Asynchronous Step-PP for concurrent requests (e.g., Qwen-Image or HunyuanImage-3.0)
+vllm serve Qwen/Qwen-Image --omni --port 8091 \
+  --step-execution \
+  --pipeline-parallel-size 2 \
+  --max-concurrent-batches 4
 ```
 
 ---
 
 ## Configuration Parameters
 
-In `DiffusionParallelConfig`
+In `DiffusionParallelConfig` and `OmniDiffusionConfig`:
 
-| Parameter                | Type | Default | Description                                                                                                      |
-|--------------------------|------|---------|------------------------------------------------------------------------------------------------------------------|
-| `pipeline_parallel_size` | int  | 1       | Number of pipeline-parallel stages. Set to a value greater than 1 to split the denoising transformer across GPUs |
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pipeline_parallel_size` | int | `1` | Number of pipeline-parallel stages. Set above `1` to split the denoising transformer across GPUs |
+| `max_concurrent_batches` | int | `pipeline_parallel_size` | Maximum in-flight Step-PP batches awaiting FIFO retirement when `step_execution=True` (`--max-concurrent-batches`) |
 
 > [!NOTE]
 > Total GPU count is the product of all enabled distributed dimensions, for example
-`pipeline_parallel_size * cfg_parallel_size * tensor_parallel_size * ulysses_degree * ring_degree`.
+> `pipeline_parallel_size * cfg_parallel_size * tensor_parallel_size * ulysses_degree * ring_degree`.
+> Asynchronous Step-PP (`step_execution=True` with `pipeline_parallel_size > 1`) requires
+> `MultiprocDiffusionExecutor`, `vae_patch_parallel_size=1`, and a pipeline declaring
+> `supports_step_pipeline_parallel = True` (currently `Qwen-Image` and `HunyuanImage-3.0` `gen_image`, including `PP×TP`).
 
 ### Manual Layer Partitioning
 
@@ -133,7 +143,6 @@ export VLLM_PP_LAYER_PARTITION=8,12,12,8
 The value must be a comma-separated list of integers whose length equals `pipeline_parallel_size` and whose sum equals
 the total number of transformer layers. This is useful when you want to balance memory or compute asymmetrically across
 ranks.
-
 
 ---
 
@@ -156,9 +165,11 @@ ranks.
 
 ### Expected Behavior
 
-Pipeline Parallelism primarily reduces per-GPU memory usage by splitting the transformer into stage-local blocks.
-Depending on the model, topology, and resolution, it may also help execution fit into available hardware, but it is not
-primarily a latency optimization.
+Pipeline Parallelism reduces per-GPU weight memory by splitting the transformer into stage-local blocks.
+In asynchronous Step-PP mode (`--step-execution` with `--pipeline-parallel-size > 1`), multiple concurrent requests
+overlap across stages to improve serving throughput when concurrency is at least `pipeline_parallel_size` (raising
+`--max-concurrent-batches` provides elastic headroom for mixed-resolution traffic within your memory budget). Single
+requests still traverse stages serially, so PP is not a single-request latency optimization.
 
 ---
 
@@ -177,11 +188,11 @@ primarily a latency optimization.
 parallel_config = DiffusionParallelConfig(pipeline_parallel_size=2)
 ```
 
-2. **Check model support:**
+1. **Check model support:**
     - Verify your model in [supported models](../../diffusion_features.md#supported-models)
     - PP is currently validated only on selected pipelines
 
-3. **Combine with other methods when appropriate:**
+2. **Combine with other methods when appropriate:**
     - PP can be combined with CFG-Parallel, Tensor Parallelism, or Sequence Parallelism on supported models
 
 ### Common Issue 2: PP pipeline fails at import

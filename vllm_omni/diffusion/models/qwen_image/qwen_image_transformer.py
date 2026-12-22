@@ -29,6 +29,8 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.utils import PPMissingLayer, make_layers
+from vllm.sequence import IntermediateTensors
 
 from vllm_omni.quantization.component_config import safe_quant_config
 
@@ -44,7 +46,11 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.base import CachedTransformer
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
-from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_world_size
+from vllm_omni.diffusion.distributed.parallel_state import (
+    get_classifier_free_guidance_world_size,
+    is_pipeline_first_stage,
+    is_pipeline_last_stage,
+)
 from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
@@ -1507,22 +1513,24 @@ class QwenImageTransformer2DModel(CachedTransformer):
             prefix="txt_in",
         )
 
-        self.transformer_blocks = nn.ModuleList(
-            [
-                QwenImageTransformerBlock(
-                    dim=self.inner_dim,
-                    num_attention_heads=num_attention_heads,
-                    attention_head_dim=attention_head_dim,
-                    zero_cond_t=zero_cond_t,
-                    quant_config=quant_config,
-                    prefix=f"transformer_blocks.{i}",
-                    reference_eager=od_config.enforce_eager and od_config.dtype == torch.bfloat16,
-                )
-                for i in range(num_layers)
-            ]
+        self.start_layer, self.end_layer, self.transformer_blocks = make_layers(
+            num_layers,
+            lambda prefix: QwenImageTransformerBlock(
+                dim=self.inner_dim,
+                num_attention_heads=num_attention_heads,
+                attention_head_dim=attention_head_dim,
+                zero_cond_t=zero_cond_t,
+                quant_config=quant_config,
+                prefix=prefix,
+                reference_eager=od_config.enforce_eager and od_config.dtype == torch.bfloat16,
+            ),
+            prefix="transformer_blocks",
         )
 
-        self.reference_precision = any(block.reference_precision for block in self.transformer_blocks)
+        self.reference_precision = any(
+            getattr(block, "reference_precision", False)
+            for block in self.transformer_blocks[self.start_layer : self.end_layer]
+        )
         norm_cls = DiffusersRMSNorm if self.reference_precision else nn.RMSNorm
         self.txt_norm = norm_cls(joint_attention_dim, eps=1e-6)
         # Diffusers constructs these complex tables on CPU before moving them;
@@ -1536,23 +1544,27 @@ class QwenImageTransformer2DModel(CachedTransformer):
         # Final modulation and output projection are kept full precision —
         # they produce the output latent and are precision-sensitive
         # (see #2728).
-        self.norm_out = AdaLayerNormContinuous(self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6)
-        self.norm_out.linear = ReplicatedLinear(
-            self.inner_dim,
-            2 * self.inner_dim,
-            bias=True,
-            return_bias=False,
-            quant_config=None,
-            prefix="norm_out.linear",
-        )
-        self.proj_out = ReplicatedLinear(
-            self.inner_dim,
-            patch_size * patch_size * self.out_channels,
-            bias=True,
-            return_bias=False,
-            quant_config=None,
-            prefix="proj_out",
-        )
+        if is_pipeline_last_stage():
+            self.norm_out = AdaLayerNormContinuous(self.inner_dim, self.inner_dim, elementwise_affine=False, eps=1e-6)
+            self.norm_out.linear = ReplicatedLinear(
+                self.inner_dim,
+                2 * self.inner_dim,
+                bias=True,
+                return_bias=False,
+                quant_config=None,
+                prefix="norm_out.linear",
+            )
+            self.proj_out = ReplicatedLinear(
+                self.inner_dim,
+                patch_size * patch_size * self.out_channels,
+                bias=True,
+                return_bias=False,
+                quant_config=None,
+                prefix="proj_out",
+            )
+        else:
+            self.norm_out = PPMissingLayer()
+            self.proj_out = PPMissingLayer()
 
         self.gradient_checkpointing = False
         self.zero_cond_t = zero_cond_t
@@ -1578,7 +1590,8 @@ class QwenImageTransformer2DModel(CachedTransformer):
         attention_kwargs: dict[str, Any] | None = None,
         additional_t_cond=None,
         return_dict: bool = True,
-    ) -> torch.Tensor | Transformer2DModelOutput | list[torch.Tensor]:
+        intermediate_tensors: IntermediateTensors | None = None,
+    ) -> torch.Tensor | Transformer2DModelOutput | IntermediateTensors | list[torch.Tensor]:
         """
         The [`QwenTransformer2DModel`] forward method.
 
@@ -1634,8 +1647,9 @@ class QwenImageTransformer2DModel(CachedTransformer):
         # This ensures modulate_index sequence dimension matches sharded hidden_states
         timestep, modulate_index = self.modulate_index_prepare(timestep, img_shapes)
 
-        encoder_hidden_states = self.txt_norm(encoder_hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
+        if is_pipeline_first_stage():
+            encoder_hidden_states = self.txt_norm(encoder_hidden_states)
+            encoder_hidden_states = self.txt_in(encoder_hidden_states)
 
         if guidance is not None:
             guidance = guidance.to(hidden_states.dtype) * 1000
@@ -1645,6 +1659,12 @@ class QwenImageTransformer2DModel(CachedTransformer):
             if guidance is None
             else self.time_text_embed(timestep, guidance, hidden_states, additional_t_cond)
         )
+
+        if not is_pipeline_first_stage():
+            if intermediate_tensors is None:
+                raise ValueError("Qwen-Image non-first PP stage requires intermediate_tensors")
+            hidden_states = intermediate_tensors["hidden_states"]
+            encoder_hidden_states = intermediate_tensors["encoder_hidden_states"]
 
         # Check for SP auto_pad: create attention mask dynamically if padding was applied
         # In Ulysses mode, attention is computed on the FULL sequence (after All-to-All)
@@ -1702,7 +1722,7 @@ class QwenImageTransformer2DModel(CachedTransformer):
         elif attention_kwargs is not None:
             attention_kwargs = {k: v for k, v in attention_kwargs.items() if k != QK_NORM_ROPE_TABLE_KEY}
 
-        for index_block, block in enumerate(self.transformer_blocks):
+        for block in self.transformer_blocks[self.start_layer : self.end_layer]:
             encoder_hidden_states, hidden_states = block(
                 hidden_states=hidden_states,
                 encoder_hidden_states=encoder_hidden_states,
@@ -1717,6 +1737,9 @@ class QwenImageTransformer2DModel(CachedTransformer):
                 modulation_guidance=modulation_guidance,
                 modulation_additional_t_cond=modulation_additional_t_cond,
             )
+
+        if not is_pipeline_last_stage():
+            return IntermediateTensors({"hidden_states": hidden_states, "encoder_hidden_states": encoder_hidden_states})
 
         if self.zero_cond_t:
             temb = temb.chunk(2, dim=0)[0]

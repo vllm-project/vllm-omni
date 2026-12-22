@@ -25,6 +25,8 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
+from vllm_omni.diffusion.distributed.parallel_state import is_pipeline_last_stage
+from vllm_omni.diffusion.distributed.pipeline_parallel import PipelineParallelMixin
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.lora.loader import QwenImageLoraLoaderMixin
@@ -258,6 +260,7 @@ def apply_rotary_emb_qwen(
 
 class QwenImagePipeline(
     nn.Module,
+    PipelineParallelMixin,
     QwenImageCFGParallelMixin,
     DiffusionPipelineProfilerMixin,
     SupportsComponentDiscovery,
@@ -269,6 +272,7 @@ class QwenImagePipeline(
     _vae_modules: ClassVar[list[str]] = ["vae"]
 
     supports_step_execution: ClassVar[bool] = True
+    supports_step_pipeline_parallel: ClassVar[bool] = True
     # Opt-in: this pipeline packs mixed-resolution requests into one denoise
     # step via ragged latents, so the scheduler may relax height/width out of
     # the batch key when MixFusion is enabled.
@@ -295,13 +299,29 @@ class QwenImagePipeline(
 
     def merged_lora_spec(self):
         """Return the validated merged-LoRA capability contract for Qwen-Image."""
+        from vllm.model_executor.models.utils import PPMissingLayer
+
         from vllm_omni.lora.capability import (
+            MergedLoRACapabilityError,
             MergedLoRASpec,
             derive_packed_modules_mapping_from_stacked,
         )
 
+        transformer = getattr(self, "transformer", None)
+        pp_size = getattr(
+            getattr(getattr(self, "od_config", None), "parallel_config", None),
+            "pipeline_parallel_size",
+            1,
+        )
+        if pp_size > 1 or (
+            isinstance(transformer, nn.Module) and any(isinstance(m, PPMissingLayer) for m in transformer.modules())
+        ):
+            raise MergedLoRACapabilityError(
+                f"{type(self).__name__} does not support merged LoRA with pipeline parallelism yet."
+            )
+
         stacked = getattr(
-            getattr(self, "transformer", None),
+            transformer,
             "stacked_params_mapping",
             QwenImageTransformer2DModel.stacked_params_mapping,
         )
@@ -959,7 +979,8 @@ class QwenImagePipeline(
                 latents.device, latents.dtype
             )
             latents = latents / latents_std + latents_mean
-        image = self.vae.decode(latents, return_dict=False)[0][:, :, 0]
+        decoded = self.vae.decode(latents, return_dict=False)[0]
+        image = decoded[:, :, 0] if decoded is not None else None
         return DiffusionOutput(
             output=image,
             stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
@@ -1028,6 +1049,7 @@ class QwenImagePipeline(
             state.latents,
             state.do_true_cfg,
             per_request_scheduler=state.scheduler,
+            feedback_required=state.step_index + 1 < state.total_steps,
         )
 
         state.step_index += 1
@@ -1039,7 +1061,10 @@ class QwenImagePipeline(
     ) -> DiffusionOutput:
         """Decode final latents from *state*."""
         self._current_timestep = None
+        if not is_pipeline_last_stage():
+            return DiffusionOutput()
 
+        self._sync_pp_send()
         height = state.sampling.height or self.default_sample_size * self.vae_scale_factor
         width = state.sampling.width or self.default_sample_size * self.vae_scale_factor
         output_type = kwargs.get("output_type") or state.sampling.output_type or "pil"

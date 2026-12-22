@@ -3,7 +3,8 @@
 
 import inspect
 import logging
-from collections.abc import Callable, Iterable
+import math
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
@@ -55,6 +56,7 @@ from vllm.model_executor.models.utils import (
     is_pp_missing_parameter,
     make_layers,
 )
+from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
 
 from vllm_omni.diffusion.attention.backends.abstract import (
@@ -70,6 +72,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     get_pp_group,
     get_sequence_parallel_rank,
     get_sequence_parallel_world_size,
+    is_pp_group_initialized,
 )
 from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
@@ -2275,6 +2278,15 @@ class HunyuanImage3Model(nn.Module):
         self.unifiled_cat = UnifiledCat()
         self.post_processor = HunyuanImagePostprocessor()
 
+    def iter_local_decoder_layers(self) -> Iterator[tuple[int, nn.Module]]:
+        """Yield this stage's real decoder layers with their global layer indexes."""
+        start_layer = getattr(self, "start_layer", 0)
+        end_layer = getattr(self, "end_layer", len(self.layers))
+        for layer_idx in range(start_layer, end_layer):
+            layer = self.layers[layer_idx]
+            if not isinstance(layer, PPMissingLayer):
+                yield layer_idx, layer
+
     def _split_qkv_weight(self, qkv: torch.Tensor):
         num_attention_heads = self.config.num_attention_heads
         num_kv_heads = getattr(self.config, "num_key_value_heads", self.config.num_attention_heads)
@@ -2554,6 +2566,8 @@ class HunyuanImage3Model(nn.Module):
                     name = "norm.weight"
                 if name == "wte.weight":
                     name = "embed_tokens.weight"
+                if is_pp_missing_parameter(name, self):
+                    continue
                 param = params_dict[name]
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
@@ -2587,7 +2601,8 @@ class HunyuanImage3Model(nn.Module):
         ar_kv_reuse_len: int = 0,
         paged_kv_cached_prefix_len: int = 0,
         full_attn_spans: list[list[tuple[int, int]]] | None = None,
-    ) -> tuple | BaseModelOutputWithPast:
+        intermediate_tensors: IntermediateTensors | None = None,
+    ) -> tuple | BaseModelOutputWithPast | IntermediateTensors:
         if self.has_native_moe:
             current_omni_platform.reset_diffusion_fused_moe_forward_context()
 
@@ -2599,11 +2614,13 @@ class HunyuanImage3Model(nn.Module):
 
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
-        if inputs_embeds is None:
+        if intermediate_tensors is not None:
+            hidden_states = intermediate_tensors["hidden_states"]
+        elif inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-
-        # embed positions
-        hidden_states = inputs_embeds
+            hidden_states = inputs_embeds
+        else:
+            hidden_states = inputs_embeds
 
         # decoder layers
         all_hidden_states = () if output_hidden_states else None
@@ -2674,7 +2691,8 @@ class HunyuanImage3Model(nn.Module):
                 k_pad = attention_mask.new_zeros(B, H, Q + pad, pad)
                 attention_mask = torch.cat((attention_mask, k_pad), dim=3)
 
-        for layer_idx, decoder_layer in enumerate(self.layers):
+        for layer_idx in range(self.start_layer, self.end_layer):
+            decoder_layer = self.layers[layer_idx]
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
 
@@ -2717,6 +2735,9 @@ class HunyuanImage3Model(nn.Module):
             # Since the SP system only records the primary padding information from the first stage,
             # but different stages may introduce different padding sizes, we truncate it to ensure correct output.
             hidden_states = hidden_states[:, :origin_query_len, :].contiguous()
+
+        if not get_pp_group().is_last_rank:
+            return IntermediateTensors({"hidden_states": hidden_states})
 
         next_cache = None
         if use_cache:
@@ -3012,6 +3033,91 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
     # ==========================================================
     # Negative CFG Prefill
     # ==========================================================
+    def _forward_negative_cfg_prefill(self, prefill_inputs: dict[str, Any]) -> None:
+        if is_pp_group_initialized() and get_pp_group().world_size > 1:
+            pp_group = get_pp_group()
+            it: IntermediateTensors | None = None
+            if not pp_group.is_first_rank:
+                received = pp_group.recv_tensor_dict()
+                if received is None:
+                    raise RuntimeError("HunyuanImage3 PP negative CFG prefill received no intermediate tensors")
+                it = IntermediateTensors(received)
+            out = self.model.forward_call(**prefill_inputs, intermediate_tensors=it)
+            if not pp_group.is_last_rank:
+                if not isinstance(out, IntermediateTensors):
+                    raise RuntimeError(
+                        "HunyuanImage3 PP negative CFG prefill expected IntermediateTensors on non-last stage"
+                    )
+                step_pp_async = bool(getattr(self.model, "_step_pp_async", False))
+                if step_pp_async:
+                    self.model._prune_pp_send_work()
+                send_work = pp_group.isend_tensor_dict(out.tensors, nonblocking_metadata=step_pp_async)
+                if step_pp_async:
+                    self.model._pp_send_work.extend(send_work)
+                else:
+                    for handle in send_work:
+                        handle.wait()
+        else:
+            self.model.forward_call(**prefill_inputs)
+
+    @staticmethod
+    def _validate_local_ar_kv_layer(
+        layer: Any,
+        layer_kv: dict[str, Any] | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if layer_kv is None or layer_kv.get("key") is None or layer_kv.get("value") is None:
+            raise ValueError(f"AR KV cache is missing key/value tensors for layer {layer.layer_idx}")
+        key = layer_kv["key"]
+        value = layer_kv["value"]
+        if not isinstance(key, torch.Tensor) or not isinstance(value, torch.Tensor) or key.ndim < 2 or value.ndim < 2:
+            raise ValueError(
+                f"AR KV cache for layer {layer.layer_idx} must contain at least 2D key/value tensors, "
+                f"got key={type(key).__name__}({getattr(key, 'shape', None)}), "
+                f"value={type(value).__name__}({getattr(value, 'shape', None)})"
+            )
+        key_width = math.prod(key.shape[1:])
+        value_width = math.prod(value.shape[1:])
+        self_attn = getattr(layer, "self_attn", None)
+        image_attn = getattr(self_attn, "image_attn", None)
+        num_kv_heads = getattr(image_attn, "num_kv_heads", getattr(self_attn, "num_kv_heads", None))
+        head_dim = getattr(image_attn, "head_dim", getattr(self_attn, "head_dim", None))
+        if isinstance(num_kv_heads, int) and isinstance(head_dim, int):
+            expected_width = num_kv_heads * head_dim
+            if key_width != expected_width or value_width != expected_width:
+                raise ValueError(
+                    f"AR KV cache for layer {layer.layer_idx} has incompatible per-token width: "
+                    f"key={tuple(key.shape)}, value={tuple(value.shape)}, "
+                    f"expected width={expected_width} ({num_kv_heads}x{head_dim})"
+                )
+        elif key_width != value_width:
+            raise ValueError(
+                f"AR KV cache for layer {layer.layer_idx} has mismatched key/value widths: "
+                f"key={tuple(key.shape)}, value={tuple(value.shape)}"
+            )
+        return key, value
+
+    @staticmethod
+    def _sync_ar_kv_validation_across_pp(
+        positive_reuse_len: int,
+        local_error: Exception | None,
+    ) -> int:
+        if not (is_pp_group_initialized() and get_pp_group().world_size > 1):
+            if local_error is not None:
+                raise local_error
+            return positive_reuse_len
+
+        pp_group = get_pp_group()
+        local_error_msg = None if local_error is None else (str(local_error) or type(local_error).__name__)
+        local_status = (local_error_msg, int(positive_reuse_len))
+        gathered: list[tuple[str | None, int] | None] = [None] * pp_group.world_size
+        torch.distributed.all_gather_object(gathered, local_status, group=pp_group.cpu_group)
+        if local_error is not None:
+            raise local_error
+        peer_errors = [entry[0] for entry in gathered if entry is not None and entry[0] is not None]
+        if peer_errors:
+            raise ValueError(f"AR KV cache validation failed on another pipeline parallel stage: {peer_errors[0]}")
+        return min(entry[1] for entry in gathered if entry is not None)
+
     def _maybe_run_negative_cfg_prefill(
         self,
         input_ids,
@@ -3044,7 +3150,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
 
             t0 = time.perf_counter()
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=True):
-            self.model.forward_call(**prefill_inputs)
+            self._forward_negative_cfg_prefill(prefill_inputs)
         if logger.isEnabledFor(logging.DEBUG):
             torch.accelerator.synchronize()
             logger.debug("[CFG] Uncond prefill took %.3fs", time.perf_counter() - t0)
@@ -3104,7 +3210,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
     # Keep Negative KV Only
     # ==========================================================
     def _keep_negative_kv_only(self):
-        for layer in self.model.model.layers:
+        for _, layer in self.model.model.iter_local_decoder_layers():
             mgr = layer.self_attn.image_attn
             mgr._injected_ar_kv = [mgr._injected_ar_kv[1]]
 
@@ -3174,7 +3280,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
                     paged_kv_prefill(1, positive_reuse_len),
                     torch.autocast(device_type=device.type, dtype=torch.bfloat16),
                 ):
-                    self.model.forward_call(**prefill_inputs)
+                    self._forward_negative_cfg_prefill(prefill_inputs)
             return self._truncate_reused_prefix(input_ids, model_kwargs, positive_reuse_len), positive_reuse_len
         if ar_kv_data is None:
             logger.debug(
@@ -3190,11 +3296,15 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
 
         # Sampled tokens can extend beyond the prefix actually computed by
         # AR. Every decoder layer must have KV for the prefix we remove.
-        for layer in self.model.model.layers:
-            layer_kv = ar_kv_data.get(layer.layer_idx)
-            if layer_kv is None or layer_kv.get("key") is None or layer_kv.get("value") is None:
-                raise ValueError(f"AR KV cache is missing key/value tensors for layer {layer.layer_idx}")
-            positive_reuse_len = min(positive_reuse_len, layer_kv["key"].shape[0], layer_kv["value"].shape[0])
+        local_error: Exception | None = None
+        try:
+            for _, layer in self.model.model.iter_local_decoder_layers():
+                layer_kv = ar_kv_data.get(layer.layer_idx)
+                key, value = self._validate_local_ar_kv_layer(layer, layer_kv)
+                positive_reuse_len = min(positive_reuse_len, key.shape[0], value.shape[0])
+        except Exception as exc:
+            local_error = exc
+        positive_reuse_len = self._sync_ar_kv_validation_across_pp(positive_reuse_len, local_error)
         if positive_reuse_len <= 0:
             raise ValueError("AR KV cache does not contain a computed prefix")
         if any(
@@ -3320,6 +3430,12 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
         """
         callback_steps = kwargs.pop("callback_steps", None)
         pbar_steps = kwargs.pop("pbar_steps", None)
+
+        if is_pp_group_initialized() and get_pp_group().world_size > 1:
+            raise ValueError(
+                "HunyuanImage3 pipeline parallelism currently requires step execution (step_execution=True); "
+                "request-level generation is not supported when pipeline_parallel_size > 1."
+            )
 
         if isinstance(callback_on_step_end, (PipelineCallback, MultiPipelineCallbacks)):
             callback_on_step_end_tensor_inputs = callback_on_step_end.tensor_inputs

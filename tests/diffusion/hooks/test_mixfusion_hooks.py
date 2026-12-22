@@ -472,3 +472,25 @@ class TestApplyRemove:
         model = _DummyTransformer()
         with pytest.raises(TypeError, match="Unsupported MixFusion plan entry"):
             apply_mixfusion(model, {"norm_out": object()})
+
+    def test_skips_pp_missing_layers_and_rejects_invalid_paths_on_real_modules(self):
+        from vllm.model_executor.models.utils import PPMissingLayer
+
+        model = _DummyTransformer()
+        model.transformer_blocks[0] = PPMissingLayer()
+        model.norm_out = PPMissingLayer()
+
+        apply_mixfusion(model, _plan())
+        assert getattr(model.transformer_blocks[0], "_hook_registry", None) is None
+        assert "mixfusion_expand_rows" in model.transformer_blocks[1].img_mod._hook_registry._hooks
+        assert getattr(model.norm_out, "_hook_registry", None) is None
+
+        remove_mixfusion(model, _plan())
+        assert not model.transformer_blocks[1].img_mod._hook_registry._hooks
+
+        with pytest.raises(ValueError, match="'missing_attr' is not a submodule"):
+            apply_mixfusion(model, {"transformer_blocks.*.missing_attr": MixFusionExpandRows()})
+        with pytest.raises(ValueError, match="can only be used with ModuleList"):
+            apply_mixfusion(model, {"image_rope_prepare.*": MixFusionExpandRows()})
+        with pytest.raises(ValueError, match="can only be used once"):
+            apply_mixfusion(model, {"transformer_blocks.*.*": MixFusionExpandRows()})
