@@ -24,6 +24,7 @@ from vllm_omni.diffusion.attention.backends.utils.piecewise_attn import (
     piecewise_attn,
     run_paged_piecewise_plan,
 )
+from vllm_omni.diffusion.attention.backends.utils.rocm_fp8 import dense_fp8_attention
 from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
 from vllm_omni.diffusion.attention.capabilities import (
     AttentionComputation,
@@ -577,6 +578,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
     # ``Attention(disable_kv_quant=True)``.
     _supported_kv_cache_dtypes = {
         "cuda": {"fp8"},
+        "rocm": {"fp8"},
         "npu": {"fp8", "mxfp8", "mxfp4"},
     }
 
@@ -975,6 +977,40 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 None,
             )
         return paged_kv_context.restore_output(output)
+
+    def forward_hip(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        if attn_metadata is None or attn_metadata.extra.get("kv_cache_dtype") in (None, "float", "auto"):
+            return self.forward_cuda(query, key, value, attn_metadata)
+
+        method = attn_metadata.extra["kv_cache_dtype"]
+        if method != "fp8":
+            raise ValueError(f"ROCm FLASH_ATTN supports only 'fp8' attention precision, got {method!r}")
+        if self._kernel_variant != "aiter":
+            raise RuntimeError("ROCm FP8 attention requires AITER FlashAttention")
+        if self.causal:
+            raise NotImplementedError("ROCm FP8 attention does not support causal attention")
+        if self.fa_deterministic:
+            raise NotImplementedError("ROCm FP8 attention does not support fa_deterministic")
+        if self.qkv_layout is not None and self.qkv_layout.upper() not in ("BSHD", "BSND"):
+            raise ValueError("ROCm FP8 attention requires BSHD inputs")
+        if (
+            attn_metadata.attn_mask is not None
+            or attn_metadata.joint_attn_mask is not None
+            or attn_metadata.cross_query_mask is not None
+            or attn_metadata.full_attn_spans is not None
+            or attn_metadata.packed_padding is not None
+            or attn_metadata.query_ranges is not None
+            or attn_metadata.extra.get("valid_kv_length") is not None
+            or any(name in attn_metadata.extra for name in _PACKED_KEYS)
+        ):
+            raise NotImplementedError("ROCm FP8 attention requires dense, unmasked Q/K/V")
+        return dense_fp8_attention(query, key, value, self.softmax_scale, self.causal)
 
     def forward_cuda(
         self,
