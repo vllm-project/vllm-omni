@@ -130,12 +130,15 @@ async def test_auto_response_commit_consumes_retained_pcm(
         model_state=state,
         emit=lambda payload: None,
         _start_append=start_append,
+        _last_speech_input_event_id=None,
     )
     for name in (
+        "_reserve_commit",
         "_reserve_commit_prefixes",
         "_rollback_commit_reservations",
         "_hold_commit_prefixes",
         "_submit_held_commit_prefixes",
+        "_take_speech_input_event_id",
     ):
         setattr(runner, name, MethodType(getattr(DuplexSessionRunner, name), runner))
     for item_id in item_ids:
