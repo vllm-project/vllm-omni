@@ -202,10 +202,10 @@ factor.
 On Ascend 910B2, runtime LoRA expansion for the standard unquantized BF16 FL2VA
 transformer (DiT tensor parallel size 1) is row-tiled automatically for 4,256 and
 4,312 flattened rows. Pass `--additional-config '{"minimax_h3_npu_lora_expand": false}'`
-to `vllm serve` to restore the original single `addmm`, or `true` to widen tiling beyond
-those row counts. Other shapes, compiled execution, scaled adapters and fused adapters
-keep the existing path. Tiling can change BF16 rounding; verify output quality on your
-workload.
+to `vllm serve` to restore the original single `addmm`. Passing `true` widens tiling to
+4,096-6,144 rows that are divisible by 8; every other row count still uses the single
+`addmm`. Other shapes, compiled execution, scaled adapters and fused adapters keep the
+existing path. Tiling can change BF16 rounding; verify output quality on your workload.
 
 ## Quick Start
 
