@@ -148,6 +148,12 @@ class NemotronVoiceChatPcmAppendBuffer(PcmAppendBuffer):
         self._reservations.append(reservation)
         return reservation
 
+    def discard_item_tail(self, byte_count: int) -> int:
+        size = min(len(self._buffer), byte_count)
+        if size > 0:
+            del self._buffer[-size:]
+        return size
+
     def prepare_retry(self, *, operation_id: str, chunk_period_ms: int) -> NemotronVoiceChatPcmAppendReservation | None:
         """Retry a complete rolled-back frame before consuming another microphone packet."""
         if chunk_period_ms != 80:

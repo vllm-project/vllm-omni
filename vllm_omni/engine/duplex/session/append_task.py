@@ -81,6 +81,18 @@ class AppendAttempt:
     unanswered_source_ids: tuple[int, ...] = ()
     capacity_refused: bool = False
     weight_sync_refused: bool = False
+    on_item_weight_refusal: Callable[[AppendAttempt], None] | None = None
+
+    @property
+    def waiting_for_weights(self) -> bool:
+        return self.on_item_weight_refusal is not None and self.weight_sync_refused
+
+    def still_owns_audio(self) -> bool:
+        if self.pcm_reservation is not None:
+            return self.pcm_reservation.active
+        return self.retained_committed_payload is not None and (
+            self.ctx.model_state.committed_audio_payload is self.retained_committed_payload
+        )
 
     # ------------------------------------------------------------------ #
     # Compensation                                                       #
@@ -147,7 +159,7 @@ class AppendAttempt:
             append_ok = done.result()
         except Exception:
             append_ok = False
-        if not append_ok:
+        if not append_ok and not self.waiting_for_weights:
             self.discard_retained_audio()
 
     def clear_pending_silence(self, done: asyncio.Task[bool]) -> None:
@@ -216,7 +228,10 @@ class AppendAttempt:
         )
         # The retain's first submission is the model's first look at that audio;
         # only a later one resubmits audio it already consumed.
-        replays_retained = consumes_retained and model_state.committed_audio_consume_started
+        replays_retained = (
+            consumes_retained and model_state.committed_audio_consume_started and not self.waiting_for_weights
+        )
+        self.weight_sync_refused = False
         if consumes_retained:
             # Mark before await so a concurrent commit cannot merge this PCM into
             # the next turn while Stage0/1 are still running.
@@ -270,11 +285,18 @@ class AppendAttempt:
             raise
         except DuplexInputCapacityError as exc:
             self.weight_sync_refused = isinstance(exc, DuplexWeightSyncInProgressError)
-            self.abandon(reason=exc.code, discard_pcm=self.weight_sync_refused)
-            if not self.ctx.run.closing and session.state == DuplexSessionState.OPEN and session.epoch == self.epoch:
-                session.restore_unanswered_user_sources(self.unanswered_source_ids)
-            self.capacity_refused = True
-            self.out.emit_error(exc.code, str(exc), retryable=True)
+            if self.weight_sync_refused and self.on_item_weight_refusal is not None:
+                self.on_item_weight_refusal(self)
+            else:
+                self.abandon(reason=exc.code, discard_pcm=self.weight_sync_refused)
+                if (
+                    not self.ctx.run.closing
+                    and session.state == DuplexSessionState.OPEN
+                    and session.epoch == self.epoch
+                ):
+                    session.restore_unanswered_user_sources(self.unanswered_source_ids)
+                self.capacity_refused = True
+                self.out.emit_error(exc.code, str(exc), retryable=True)
             # Already queued successors keep their failed predecessor. A new
             # client commit may retry admission without a poisoned append tail.
             if self.ctx.tasks.append_tail is asyncio.current_task():

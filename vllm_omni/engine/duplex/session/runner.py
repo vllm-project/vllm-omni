@@ -2435,6 +2435,8 @@ class DuplexSessionRunner:
             session.release_input_bytes(input_bytes)
             self._refuse_append("bad_event", str(exc), event, reset_detector=True)
             return
+        if self.tool_input.replaying_item:
+            self.tool_input.record_item_audio(raw_audio_bytes)
         # Only audio the buffer actually took counts as input for the next commit.
         model_state.input_since_commit = True
         model_state.speech_since_commit = speech_since_commit
@@ -2687,6 +2689,12 @@ class DuplexSessionRunner:
             on_append_accepted=on_append_accepted,
             on_append_prepared=self.memory.preempt_for_submission if interactive else None,
             before_append=before_append,
+            on_item_weight_refusal=(
+                self.tool_input.item_weight_refusal_handler()
+                if self.tool_input.replaying_item
+                and (pcm_reservation is not None or retained_committed_payload is not None)
+                else None
+            ),
         )
 
         self._reset_failed_append_tail()
@@ -2705,6 +2713,16 @@ class DuplexSessionRunner:
                 # A deferred turn the end of a response submits belongs to no client input.
                 from_input=self._current_input_ack is not None,
             )
+        return await self._launch_append(attempt, clock_unit=clock_unit, silence_continuation=silence_continuation)
+
+    async def _launch_append(
+        self,
+        attempt: AppendAttempt,
+        *,
+        clock_unit: InputClockUnit | None = None,
+        silence_continuation: bool = False,
+    ) -> asyncio.Task[bool]:
+        """Start or resume a prepared append without repeating admission or commit side effects."""
         task = asyncio.create_task(attempt.run_in_wire_order(self.tasks.append_tail))
         task.add_done_callback(attempt.release_on_failure)
         if clock_unit is not None:
@@ -2713,15 +2731,15 @@ class DuplexSessionRunner:
         self.tasks.append_tail = task
         self.tasks.track_append_task(
             task,
-            epoch=append_epoch,
-            final=final,
-            response_bound=final or precreate_response,
+            epoch=attempt.epoch,
+            final=attempt.final,
+            response_bound=attempt.owns_request,
         )
         task.add_done_callback(self._wake_memory)
         if self.tool_input.enabled and self.tool_input.started:
             self.tool_input._watch_append(task, attempt)
         if silence_continuation:
-            model_state.pending_silence_task = task
+            self.model_state.pending_silence_task = task
             task.add_done_callback(attempt.clear_pending_silence)
         # Let this wire-order effect start before the next mailbox item can cancel it.
         await asyncio.sleep(0)

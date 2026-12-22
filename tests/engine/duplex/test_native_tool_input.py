@@ -4,7 +4,7 @@
 """A native tool must finish before later admitted microphone audio is heard."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 
 import pytest
@@ -629,8 +629,30 @@ def audio_item(*parts, item_id="spoken"):
     )
 
 
+@contextmanager
+def block_weights(h, monkeypatch, *, at_submit):
+    fence = h.manager.weight_sync_fence
+    begin = fence.begin_submit
+
+    def arm_and_submit(session_id):
+        fence.arm()
+        begin(session_id)
+
+    with monkeypatch.context() as patch:
+        if at_submit:
+            patch.setattr(fence, "begin_submit", arm_and_submit)
+        else:
+            fence.arm()
+        try:
+            yield
+        finally:
+            if fence.refusal() is not None:
+                fence.disarm()
+
+
 @pytest.mark.asyncio
-async def test_audio_item_replays_in_wire_order_after_spoken_reply(monkeypatch):
+@pytest.mark.parametrize(("block_index", "at_submit"), [(None, False), (0, False), (0, True), (1, True)])
+async def test_audio_item_replays_in_wire_order_after_spoken_reply(monkeypatch, block_index, at_submit):
     async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
         await h.run(append_audio(samples=1280))
         call_id, _ = await expose_function_call(h)
@@ -640,7 +662,8 @@ async def test_audio_item_replays_in_wire_order_after_spoken_reply(monkeypatch):
         h.submit(audio_item(first, second))
         assert h.session.pending_input_bytes == 3 * 5120
         assert h.session.pending_input_turns == 1
-        await h.settle()
+        events = await h.settle()
+        assert any(e.type == "conversation.item.created" and e.item.get("id") == "spoken" for e in events)
         assert len(h.port.submissions) == count
         await answer(h, call_id, "31")
         await deliver(h, nvc_function_token=[22], nvc_function_response_consumed_generation=1)
@@ -652,12 +675,26 @@ async def test_audio_item_replays_in_wire_order_after_spoken_reply(monkeypatch):
         )
         if h.runner.tool_input.inflight:
             await deliver(h, nvc_function_token=[12])
-        for remaining in (2, 1, 0):
+        await tick(h)
+        assert h.session.pending_input_bytes == 2 * 5120
+        await deliver(h, nvc_function_token=[12])
+        for index in range(2):
+            if index == block_index:
+                submitted = len(h.port.submissions)
+                with block_weights(h, monkeypatch, at_submit=at_submit):
+                    await tick(h)
+                    assert h.manager.weight_sync_fence.refusal() is not None
+                    await tick(h)
+                    assert len(h.port.submissions) == submitted
+                    assert h.session.pending_input_bytes == (2 - index) * 5120
+                    assert h.session.pending_input_turns == 1
+                    assert not any(getattr(e, "code", None) == "weight_sync_in_progress" for e in h.events)
             await tick(h)
-            assert h.session.pending_input_bytes == remaining * 5120
+            assert h.session.pending_input_bytes == (1 - index) * 5120
             await deliver(h, nvc_function_token=[12])
         await tick(h)
         assert h.session.pending_input_turns == 0
+        assert sum(e.type == "input_audio_buffer.committed" and e.item_id == "spoken" for e in h.events) == 1
         replayed = [decode_pcm_f32le(p) for p in submitted_payloads(h)[count:]]
         assert [pcm for pcm in replayed if any(pcm)] == [mic.audio, first.audio, second.audio]
 
@@ -888,3 +925,142 @@ async def test_delete_cannot_detach_the_commit_of_a_partially_replayed_item(monk
         await deliver(h, nvc_function_token=[12])
         await tick(h)
         assert h.session.pending_input_bytes == h.session.pending_input_turns == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear", [False, True])
+async def test_weight_sync_during_item_commit_preserves_partial_frame(monkeypatch, clear):
+    async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
+        first = append_audio(samples=1280, value=0.25)
+        last = append_audio(samples=640, value=0.5)
+        await h.run(audio_item(first, last))
+        await deliver(h, nvc_function_token=[12])
+        with block_weights(h, monkeypatch, at_submit=True):
+            await tick(h)
+            await tick(h)
+            assert h.manager.weight_sync_fence.refusal() is not None
+            assert h.session.pending_input_bytes == len(last.audio)
+            assert len(h.port.submissions) == 1
+            events = await h.run(commands.DeleteItem(item_id="spoken"))
+            assert any(getattr(event, "code", None) == "item_in_progress" for event in events)
+            if clear:
+                await h.run(commands.ClearInput())
+                assert h.session.pending_input_bytes == 0
+        await tick(h)
+        expected = [first.audio] if clear else [first.audio, last.audio + bytes(640 * 4)]
+        assert [decode_pcm_f32le(p) for p in submitted_payloads(h)] == expected
+        assert sum(e.type == "input_audio_buffer.committed" and e.item_id == "spoken" for e in h.events) == 1
+        assert h.session.pending_input_bytes == h.session.pending_input_turns == 0
+        assert not any(getattr(e, "code", None) == "weight_sync_in_progress" for e in h.events)
+
+
+@pytest.mark.asyncio
+async def test_clear_retires_weight_blocked_item_before_reopening(monkeypatch):
+    async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
+        part = append_audio(samples=1280, value=0.25)
+        with block_weights(h, monkeypatch, at_submit=True):
+            await h.run(audio_item(part, part))
+            assert h.manager.weight_sync_fence.refusal() is not None
+            assert h.session.pending_input_bytes == 2 * len(part.audio)
+            assert h.session.pending_input_turns == 1
+            await h.run(commands.ClearInput())
+            assert h.session.pending_input_bytes == h.session.pending_input_turns == 0
+        fresh = append_audio(samples=1280, value=0.5)
+        await h.run(fresh)
+        await tick(h)
+        assert [decode_pcm_f32le(p) for p in submitted_payloads(h)] == [fresh.audio]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_first", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+async def test_cancel_retires_weight_refusal_before_failure_tick(monkeypatch, cancel_first, split):
+    from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncInProgressError
+
+    async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
+        await h.run(append_audio(samples=1280))
+        await deliver(h, nvc_function_token=[12])
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=1920, text="answer"), stage_id=2, segment_finished=False
+        )
+        assert h.session.active_response_id is not None
+        cleared = asyncio.Event()
+        clear = h.runner.tool_input.clear
+        submit = h.runner.model.append_runtime_input
+
+        def on_clear():
+            clear()
+            cleared.set()
+
+        async def refuse(*args, **kwargs):
+            monkeypatch.setattr(h.runner.model, "append_runtime_input", submit)
+            h.submit(commands.CancelResponse())
+            if cancel_first:
+                await asyncio.wait_for(cleared.wait(), timeout=1)
+            raise DuplexWeightSyncInProgressError("sync")
+
+        monkeypatch.setattr(h.runner.tool_input, "clear", on_clear)
+        monkeypatch.setattr(h.runner.model, "append_runtime_input", refuse)
+        parts = [append_audio(samples=640)] if split else []
+        await h.run(audio_item(*parts, append_audio(samples=1280)))
+        await tick(h)
+        assert cleared.is_set()
+        assert not h.runner.model_state.audio_buffer.has_reserved()
+        assert h.session.pending_input_bytes == h.session.pending_input_turns == 0
+        assert not h.runner.closing
+        fresh = append_audio(samples=1280, value=0.5)
+        await h.run(fresh)
+        await tick(h)
+        assert decode_pcm_f32le(submitted_payloads(h)[-1]) == fresh.audio
+
+
+@pytest.mark.asyncio
+async def test_clear_before_weight_refusal_tick_releases_final_request(monkeypatch):
+    async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
+        await h.run(audio_item(append_audio(samples=1280), append_audio(samples=640)))
+        await deliver(h, nvc_function_token=[12])
+        fence = h.manager.weight_sync_fence
+        begin = fence.begin_submit
+
+        def clear_at_submit(session_id):
+            h.submit(commands.ClearInput())
+            fence.arm()
+            begin(session_id)
+
+        monkeypatch.setattr(fence, "begin_submit", clear_at_submit)
+        try:
+            await tick(h)
+            assert fence.refusal() is not None
+            assert h.session.active_request_id is None
+            assert h.session.pending_input_bytes == h.session.pending_input_turns == 0
+        finally:
+            fence.disarm()
+
+
+@pytest.mark.asyncio
+async def test_cancel_item_tail_preserves_earlier_microphone_prefix(monkeypatch):
+    async with buffered(monkeypatch, clock=FakeClock(10.0)) as h:
+        await h.run(append_audio(samples=1280))
+        await deliver(h, nvc_function_token=[12])
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=1920, text="answer"), stage_id=2, segment_finished=False
+        )
+        prefix = append_audio(samples=320, value=0.125)
+        await h.run(prefix)
+        await tick(h)
+        assert h.session.pending_input_bytes == len(prefix.audio)
+        replay = h.runner.tool_input.replay_item_part
+
+        async def cancel_after_part(command):
+            await replay(command)
+            h.submit(commands.CancelResponse())
+
+        monkeypatch.setattr(h.runner.tool_input, "replay_item_part", cancel_after_part)
+        await h.run(audio_item(append_audio(samples=640, value=0.25)))
+        await tick(h)
+        assert h.session.pending_input_turns == 0
+        assert h.session.pending_input_bytes == len(prefix.audio)
+        fresh = append_audio(samples=960, value=0.5)
+        await h.run(fresh)
+        await tick(h)
+        assert decode_pcm_f32le(submitted_payloads(h)[-1]) == prefix.audio + fresh.audio

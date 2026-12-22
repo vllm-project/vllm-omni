@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections import deque
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
@@ -70,6 +71,9 @@ class NativeToolInput:
         self.last_input_at = 0.0
         self.failed = False
         self.units_started = 0
+        self.replaying_item = False
+        self._paused_item: AppendAttempt | None = None
+        self._item_tail_bytes = 0
 
     @property
     def enabled(self) -> bool:
@@ -149,6 +153,7 @@ class NativeToolInput:
                 await runner._on_append_audio(payload, release_queued_input=reservation.close)
             return
         if payload["type"] == "input_audio_buffer.commit":
+            self._item_tail_bytes = 0
             session.release_pending_turn()
         before = session.unanswered_user_items()
         await runner._run_internal_payload(payload)
@@ -189,6 +194,8 @@ class NativeToolInput:
 
     def allow_delete_item(self, item_id: str) -> bool:
         """Once playback starts, the implicit commit must seal any partial PCM."""
+        if self._paused_item is not None and self._paused_item.payload.get("realtime_item_id") == item_id:
+            return False
         for command in self.commands:
             if isinstance(command, BufferedAudioItem) and command.source.item["id"] == item_id:
                 if command.replaying:
@@ -198,7 +205,36 @@ class NativeToolInput:
                 break
         return True
 
+    def item_weight_refusal_handler(self) -> Callable[[AppendAttempt], None]:
+        """Transfer ownership before a cancel or clear can overtake the failure tick."""
+        generation = self.generation
+
+        def pause(attempt: AppendAttempt) -> None:
+            if (
+                generation != self.generation
+                or attempt.epoch != self.runner.session.epoch
+                or self.runner.closing
+                or not attempt.still_owns_audio()
+            ):
+                attempt.abandon(reason="input_cleared", discard_pcm=True)
+                return
+            self._paused_item = attempt
+
+        return pause
+
+    def record_item_audio(self, added_bytes: int) -> None:
+        self._item_tail_bytes = min(
+            self._item_tail_bytes + added_bytes, self.runner.model_state.audio_buffer.pending_byte_count
+        )
+
     def discard(self) -> None:
+        if self._item_tail_bytes:
+            removed = self.runner.model_state.audio_buffer.discard_item_tail(self._item_tail_bytes)
+            self.runner.session.release_input_bytes(removed)
+            self._item_tail_bytes = 0
+        if self._paused_item is not None:
+            self._paused_item.abandon(reason="input_cleared", discard_pcm=True)
+            self._paused_item = None
         while self.commands:
             command = self.commands.popleft()
             self.runner._release_admission(command)
@@ -292,16 +328,27 @@ class NativeToolInput:
 
     async def _replay_next(self) -> None:
         runner = self.runner
+        if self._paused_item is not None:
+            attempt, self._paused_item = self._paused_item, None
+            if attempt.epoch == runner.session.epoch and attempt.still_owns_audio():
+                runner._reset_failed_append_tail()
+                await runner._launch_append(attempt)
+            else:
+                attempt.abandon(reason="input_cleared", discard_pcm=True)
+            return
+        command = self.commands[0]
         buffer = runner.model_state.audio_buffer
-        if isinstance(self.commands[0], AppendAudio | BufferedAudioItem) and buffer.has_pending():
+        if isinstance(command, AppendAudio | BufferedAudioItem) and buffer.has_pending():
             retry = buffer.prepare_retry(
                 operation_id=uuid.uuid4().hex, chunk_period_ms=runner.session.capabilities.chunk_period_ms or 1000
             )
             if retry is not None:
                 if retry.payload is not None:
+                    self.replaying_item = isinstance(command, BufferedAudioItem) and command.replaying
                     await runner._start_append(retry.payload, final=False, pcm_reservation=retry)
                     return
                 retry.rollback()
+        self.replaying_item = isinstance(command, BufferedAudioItem)
         await runner._on_command(self.commands.popleft(), tool_input_replay=True)
 
     async def tick(self, generation: int, *, failed: AppendAttempt | None = None) -> None:
@@ -316,8 +363,20 @@ class NativeToolInput:
         period_s = float(session.capabilities.chunk_period_ms or 1000) / 1000
         if failed is not None:
             if failed.epoch != session.epoch:
+                if self._paused_item is failed:
+                    self._paused_item = None
+                    failed.abandon(reason="input_cleared", discard_pcm=True)
+                    self.inflight = False
+                    self.wake()
                 return
             self.inflight = False
+            if failed.waiting_for_weights:
+                if self._paused_item is failed:
+                    self.deadline = session._clock() + period_s
+                    self.timer = self._timer(period_s)
+                else:
+                    self.wake()
+                return
             if (
                 failed.capacity_refused
                 and failed.pcm_reservation is not None
@@ -361,13 +420,19 @@ class NativeToolInput:
         mode, injection_units = self._refresh_mode()
         if mode == "wait":
             return
-        if mode == "input" and self.commands:
+        if mode == "input" and (self._paused_item is not None or self.commands):
+            item_pending = self._paused_item is not None or isinstance(self.commands[0], BufferedAudioItem)
+            if item_pending and runner.manager.weight_sync_fence.refusal() is not None:
+                self.timer = self._timer(period_s)
+                return
             before = self.units_started
             try:
                 await self._replay_next()
             except BaseException:
                 self.inflight = False
                 raise
+            finally:
+                self.replaying_item = False
             if self.units_started == before:
                 self.inflight = False
                 self.wake()

@@ -195,6 +195,10 @@ class PcmAppendBuffer(ABC):
         allow_emit: bool,
     ) -> PcmAppendReservation | None: ...
 
+    def discard_item_tail(self, byte_count: int) -> int:
+        """Drop unsubmitted PCM from a cancelled item without touching earlier audio or active reservations."""
+        return 0
+
     def prepare_retry(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation | None:
         """Reserve one complete rolled-back native frame before replaying another packet."""
         return None
