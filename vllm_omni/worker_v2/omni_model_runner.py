@@ -723,7 +723,6 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 if forward_was_patched:
                     self.model.forward = original_forward  # type: ignore[assignment]
                 else:
-                    # Storing the bound method back would make the model own itself.
                     del self.model.forward
                 self.use_aux_hidden_state_outputs = use_aux
         else:

@@ -573,7 +573,7 @@ def test_capture_model_leaves_no_bound_forward_on_the_model(monkeypatch):
     monkeypatch.setattr(GPUModelRunner, "capture_model", lambda _self, *, profile_only=False: 0)
     runner.capture_model(profile_only=True)
 
-    assert isinstance(runner.model.forward(), OmniOutput)  # unwrapped again after capture
+    assert isinstance(runner.model.forward(), OmniOutput)
     dropped = weakref.ref(runner.model)
     was_enabled = gc.isenabled()
     gc.disable()
