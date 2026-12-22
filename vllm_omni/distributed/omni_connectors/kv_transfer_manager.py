@@ -1307,10 +1307,11 @@ class OmniKVTransferManager:
             # No explicit endpoint → bg receive would target wrong sender under multi-replica.
             logger.debug("Skip KV prefetch for %s: stub has no kv_sender_info", rid)
             return
+        executor = self._prefetch_executor
+        if executor is None:
+            return
         try:
-            self._prefetch_futures[rid] = cast(ThreadPoolExecutor, self._prefetch_executor).submit(
-                self._prefetch_payload, rid, sender_info, target_device
-            )
+            self._prefetch_futures[rid] = executor.submit(self._prefetch_payload, rid, sender_info, target_device)
         except Exception:
             logger.exception("Failed to submit KV prefetch for %s", rid)
 
@@ -1329,7 +1330,7 @@ class OmniKVTransferManager:
                 # bg thread doesn't inherit the main thread's current device.
                 torch.accelerator.set_device_index(target_device.index)
                 if self._bg_copy_stream is None:
-                    assert cast(ThreadPoolExecutor, self._prefetch_executor)._max_workers == 1
+                    assert self._prefetch_executor is not None and self._prefetch_executor._max_workers == 1
                     self._bg_copy_stream = current_omni_platform.Stream()
                 with current_omni_platform.stream(self._bg_copy_stream):
                     data, size = self.receive_kv_cache_for_request(
@@ -1769,7 +1770,7 @@ class OmniKVTransferManager:
 
         key_cache = cast(Iterable[object], _move_to_device(getattr(primary, "key_cache", []) or [], device))
         value_cache = _move_to_device(getattr(primary, "value_cache", []) or [], device)
-        if not any(isinstance(t, torch.Tensor) for t in key_cache):
+        if not isinstance(key_cache, (list, tuple)) or not any(isinstance(t, torch.Tensor) for t in key_cache):
             return None
         td = KVCacheTransferData(
             request_id="",

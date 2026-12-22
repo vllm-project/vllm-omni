@@ -248,14 +248,14 @@ def _wired_manager(monkeypatch, consensus_calls):
 
 
 def test_receive_multi_kv_cache_distributed_runs_consensus(monkeypatch):
-    calls = []
+    calls: list[bool] = []
     mgr = _wired_manager(monkeypatch, calls)
     assert mgr.receive_multi_kv_cache_distributed(_req_with_kv()) is False
     assert calls == [True]
 
 
 def test_consume_and_distribute_kv_cache_runs_consensus(monkeypatch):
-    calls = []
+    calls: list[bool] = []
     mgr = _wired_manager(monkeypatch, calls)
     assert mgr.consume_and_distribute_kv_cache(_req_with_kv()) is False
     assert calls == [True]
