@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 import json
 import struct
 
@@ -38,6 +41,13 @@ class MockConnector:
 @pytest.fixture
 def mock_connector():
     return MockConnector()
+
+
+def test_send_stages_accept_zero_stage_id():
+    """Stage 0 is falsy; it must still form a valid send edge."""
+    cfg = OmniKVCacheConfig(from_stage=0, to_stage=1, stage_id=0)
+    manager = OmniKVTransferManager(cfg)
+    assert manager.send_stages == ("0", "1")
 
 
 @pytest.fixture
@@ -606,3 +616,45 @@ def test_manager_extraction_no_connector(kv_config, common_constants):
     )
 
     assert req_id in processed
+
+
+class _ClosableConnector(MockConnector):
+    def __init__(self):
+        super().__init__()
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+def test_send_connector_reuses_owned_connector_without_explicit_config(kv_config):
+    manager = OmniKVTransferManager(kv_config)
+    owned = _ClosableConnector()
+    manager._connector = owned
+
+    assert manager.send_connector is owned
+    assert manager._send_connector is None
+
+
+def test_close_closes_explicit_send_connector_once(kv_config):
+    manager = OmniKVTransferManager(kv_config)
+    owned = _ClosableConnector()
+    sender = _ClosableConnector()
+    manager._connector = owned
+    manager._send_connector = sender
+
+    manager.close()
+
+    assert owned.closed == 1
+    assert sender.closed == 1
+
+
+def test_close_does_not_double_close_reused_send_connector(kv_config):
+    manager = OmniKVTransferManager(kv_config)
+    owned = _ClosableConnector()
+    manager._connector = owned
+    manager._send_connector = owned
+
+    manager.close()
+
+    assert owned.closed == 1

@@ -196,4 +196,5 @@ class MooncakeStoreConnector(OmniConnectorBase):
                 self.store = None
                 logger.info("MooncakeStoreConnector closed")
             except Exception as e:
-                logger.error("Error closing Mooncake store: %s", e)
+                if logger is not None:  # module may be unloaded during interpreter shutdown
+                    logger.error("Error closing Mooncake store: %s", e)
