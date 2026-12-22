@@ -53,12 +53,15 @@ def _is_xe3p_device(device_index: int) -> bool:
     return major.isdigit() and int(major) >= _XE3P_MIN_IP_MAJOR
 
 
+@torch.compiler.assume_constant_result
 def is_xe3p() -> bool:
     """Whether the current device is an Intel Xe3P GPU (DeepKLOX / DeepSymm attention kernels).
 
     The XPU counterpart of the CUDA ``capability.major >= 10`` checks: False off XPU and on
     Xe2 (BMG) and older, which keep the existing FLASH_ATTN / SDPA, auto-round-lib SAGE_ATTN
-    and SDPA-ring paths. Cached per device; call it lazily, never at import.
+    and SDPA-ring paths. Cached per device; call it lazily, never at import. The ring
+    attention path calls it inside compiled transformer blocks, so Dynamo evaluates it
+    once as a constant instead of tracing the probe.
     """
     from vllm_omni.platforms import current_omni_platform
 

@@ -147,3 +147,25 @@ def test_non_xpu_platform_is_never_xe3p(monkeypatch):
     monkeypatch.setattr(xpu_utils, "_is_xe3p_device", probe)
 
     assert xpu_utils.is_xe3p() is False
+
+
+def test_is_xe3p_is_a_constant_under_torch_compile(monkeypatch):
+    # Ring attention calls is_xe3p() inside compiled transformer blocks: it must not be traced.
+    calls = []
+
+    def probe(index):
+        calls.append(index)
+        return True
+
+    monkeypatch.setattr(current_omni_platform, "is_xpu", lambda: True)
+    monkeypatch.setattr(torch.xpu, "current_device", lambda: 0)
+    monkeypatch.setattr(xpu_utils, "_is_xe3p_device", probe)
+    torch._dynamo.reset()
+
+    @torch.compile(backend="eager", fullgraph=True)
+    def step(x):
+        return x + 1 if xpu_utils.is_xe3p() else x - 1
+
+    assert torch.equal(step(torch.zeros(2)), torch.ones(2))
+    assert calls == [0]
+    torch._dynamo.reset()
