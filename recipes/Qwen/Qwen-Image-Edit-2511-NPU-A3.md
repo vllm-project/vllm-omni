@@ -252,6 +252,7 @@ PYTHONPATH=/tmp/aiohttp_timeout python3 benchmarks/diffusion/diffusion_benchmark
   ```
 
   `RepoDigests` is the immutable registry digest, not Docker's local `.Id`.
+- **Measured checkpoint**: `Qwen/Qwen-Image-Edit-2511@6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9`.
 - **Scope**: only A3 on `quay.io/ascend/vllm-omni:v0.34.0-a3` is in scope; other hardware and images are out of scope.
 
 ## Notes
