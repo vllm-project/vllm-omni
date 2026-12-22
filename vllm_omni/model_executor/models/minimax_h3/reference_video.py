@@ -29,7 +29,7 @@ logger = init_logger(__name__)
 
 MINIMAX_H3_PREPARED_REFERENCE_VIDEOS_KEY = "minimax_h3_prepared_reference_videos"
 MINIMAX_H3_REFERENCE_DECODE_WORKERS_ENV = "VLLM_OMNI_H3_REFERENCE_DECODE_WORKERS"
-_PASSTHROUGH_FFMPEG_RELEASES = frozenset({(7, 1), (8, 0)})
+_PASSTHROUGH_FFMPEG_RELEASES = frozenset({(7, 1), (8, 0), (9, 0)})
 _DIRECT_DECODE_FFMPEG_RELEASES = _PASSTHROUGH_FFMPEG_RELEASES | {(4, 2), (4, 3), (4, 4), (5, 1), (6, 0), (6, 1), (7, 0)}
 _FFMPEG_LOG_LEVEL_TAG = re.compile(rb"\[(trace|debug|verbose|info|warning|error|fatal|panic)\] ")
 _FFMPEG_GRAPH_INPUT = re.compile(rb"w:\d+ h:\d+ pixfmt:")
@@ -531,7 +531,9 @@ class ReferenceVideoFrames:
         if not (split and self._repeat_late_start):
             command += ["-t", duration]
         command += ["-frames:v", str(len(range(worker, self._frame_limit, self.workers)))]
-        if split or self._passthrough:
+        if _ffmpeg_release() == (9, 0):
+            command += ["-fps_mode", "passthrough"]
+        elif split or self._passthrough:
             command += ["-vsync", "0"]
         return [*command, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
 
