@@ -49,7 +49,7 @@ class CustomProcessMixin:
         Args:
             preprocess_fn: The preprocess function to register.
         """
-        self.preprocess = without_owner(preprocess_fn, self)
+        self.preprocess = without_owner(preprocess_fn, self)  # type: ignore[method-assign]
 
     def set_custom_postprocess(self, postprocess_fn: Callable) -> None:
         """
@@ -57,7 +57,7 @@ class CustomProcessMixin:
         Args:
             postprocess_fn: The postprocess function to register.
         """
-        self.postprocess = without_owner(postprocess_fn, self)
+        self.postprocess = without_owner(postprocess_fn, self)  # type: ignore[method-assign]
 
     def preprocess(
         self, input_ids: torch.Tensor, input_embeds: torch.Tensor, **input_dict: object
