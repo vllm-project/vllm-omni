@@ -2,14 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU regression coverage for audio encoder-component staging."""
 
+import json
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 from torch import nn
 
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3AudioVAE, _VAEPartProxy
 from vllm_omni.diffusion.offloader import module_residency
@@ -48,6 +51,43 @@ class _AudioModel(nn.Module):
         self.preprocess_proj = nn.Linear(4, 4)
         self.logs_proj = nn.Linear(4, 4)
         self.dec_in_proj = nn.Linear(4, 4)
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_encode_only_loads_retained_children(tmp_path, mocker, alias):
+    class CheckpointModel(_AudioModel):
+        def __init__(self, **kwargs):
+            super().__init__()
+            if alias:
+                self.preprocess_proj = self.pre_block
+
+    source = SimpleNamespace(
+        DacAudioVAE=CheckpointModel,
+        _load_yaml=lambda path: {"model_config": {"decoder_dim": 8, "vae_latent_channels": 4}},
+    )
+    mocker.patch.object(vae_module, "get_class_from_dynamic_module", return_value=lambda model: model)
+    mocker.patch.object(vae_module, "importlib").import_module.return_value = source
+    config = {
+        "auto_map": {"AutoModel": "audio.Component"},
+        "source_config_path": "config.yaml",
+        "source_metadata_path": "metadata.json",
+        "source_safetensors_path": "audio.safetensors",
+    }
+    kwargs = {
+        "encoder_rates": [2],
+        "decoder_rates": [2],
+        "attn_proj": False,
+        "decoder_type": "test",
+        "sample_rate": 32000,
+    }
+    (tmp_path / "metadata.json").write_text(json.dumps({"metadata": {"kwargs": kwargs}}))
+    weights = {key: torch.ones_like(tensor) for key, tensor in CheckpointModel().state_dict().items()}
+    save_file(weights, tmp_path / "audio.safetensors")
+
+    model = vae_module._load_audio_vae_encoder(str(tmp_path), config)
+
+    expected = {k: v for k, v in weights.items() if not k.startswith(("decoder.", "dec_in_proj.", "logs_proj."))}
+    torch.testing.assert_close(model.state_dict(), expected, rtol=0, atol=0)
 
 
 class _Remote(nn.Module):
