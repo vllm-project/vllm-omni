@@ -830,29 +830,24 @@ class DiffusionEngine:
                 self._emit_finished_outputs(finished_ids, None)
                 continue
 
-            executing_ids: list[str] | None = None
+            failed_forward = False
             try:
                 self._prepare_kv_for_forward(sched_output)
-                executing_ids = sched_output.scheduled_request_ids
-                runner_output: BaseRunnerOutput = (
-                    self.execute_fn(sched_output) if executing_ids else BatchRunnerOutput.from_list([])
-                )
-                executing_ids = None
-                self._poll_native_kv()
+                if sched_output.scheduled_request_ids:
+                    try:
+                        runner_output: BaseRunnerOutput = self.execute_fn(sched_output)
+                    finally:
+                        failed_forward = self._uni_executor_unavailable()
+                else:
+                    runner_output = BatchRunnerOutput.from_list([])
+                if not failed_forward:
+                    self._poll_native_kv()
                 worker_execution_completed = True
             except Exception as exc:
                 # Shutdown can interrupt an in-flight executor call. Exit through
                 # the loop tail so pending RPCs are failed instead of left waiting.
                 if self._closed:
                     break
-                if (
-                    executing_ids
-                    and self.execution_mode == DiffusionExecutionMode.STEP_BATCH
-                    and isinstance(self.executor, UniProcDiffusionExecutor)
-                    and self.executor.is_dead
-                ):
-                    self._fail_engine(exc, failed_step_ids=set(executing_ids))
-                    return
                 worker_execution_completed = False
                 logger.error(
                     "Execution failed for diffusion requests %s", sched_output.scheduled_request_ids, exc_info=True
@@ -868,6 +863,17 @@ class DiffusionEngine:
                         for request_id in sched_output.scheduled_request_ids
                     ]
                 )
+
+            if failed_forward:
+                failures = {
+                    rid: entry.result
+                    for rid in sched_output.scheduled_request_ids
+                    if (entry := runner_output.get_request_output(rid)) is not None
+                    and entry.result is not None
+                    and entry.result.error
+                }
+                self._fail_engine(EngineDeadError(), failed_outputs=failures)
+                break
 
             self._process_aborts_queue()
             try:
@@ -1374,10 +1380,15 @@ class DiffusionEngine:
         if output is not None:
             self._prepare_kv_for_forward(output)
 
-    def _fail_engine(self, exc: Exception, *, failed_step_ids: set[str] | None = None) -> None:
-        """Stop the engine, limiting a fatal step error to the requests that executed it."""
+    def _uni_executor_unavailable(self) -> bool:
+        return isinstance(getattr(self, "executor", None), UniProcDiffusionExecutor) and self.executor.is_dead
+
+    def _fail_engine(self, exc: Exception, *, failed_outputs: dict[str, DiffusionOutput] | None = None) -> None:
+        """Stop the engine, preserving the executing requests' own terminal errors."""
         with self._cv:
             if getattr(self, "_shutdown_complete", False) or getattr(self, "_shutting_down", False):
+                return
+            if failed_outputs is not None and self._closed:
                 return
             # Mark shutdown before invoking any component callbacks.  A
             # failing shutdown can re-enter this method from another error
@@ -1389,17 +1400,18 @@ class DiffusionEngine:
             if self.stop_event is not None:
                 self.stop_event.set()
             self._cancel_request_chunk_states_locked()
+            if self._streaming_playback is not None:
+                self._streaming_playback.clear()
             while not self.abort_queue.empty():
                 self.abort_queue.get_nowait()
             streams = list(self._out_streams.items())
             self._cv.notify_all()
 
         logger.error("Diffusion engine failed; stopping workers before releasing KV pages", exc_info=exc)
-        unavailable = EngineDeadError() if failed_step_ids is not None else exc
         for request_id, stream in streams:
-            error = exc if failed_step_ids is None or request_id in failed_step_ids else unavailable
-            self._put_queue_output(stream, DiffusionOutput.from_exception(error))
-        self._fail_pending_rpcs(unavailable)
+            output = failed_outputs.get(request_id) if failed_outputs is not None else None
+            self._put_queue_output(stream, output if output is not None else DiffusionOutput.from_exception(exc))
+        self._fail_pending_rpcs(exc)
         # If Worker shutdown fails, retain the Scheduler reservations. A
         # remote producer may still be writing into those allocations.
         self.executor.shutdown()
@@ -2206,7 +2218,10 @@ class DiffusionEngine:
                 if output.error:
                     raise RuntimeError(f"Attention strategy warmup failed: {output.error}")
         finally:
-            status = self.collective_rpc(method="attention_strategy_warmup", args=(False,))
+            unavailable = self._uni_executor_unavailable()
+            status = None if unavailable else self.collective_rpc(method="attention_strategy_warmup", args=(False,))
+        if unavailable:
+            raise EngineDeadError()
         logger.info("Attention strategy warmup evidence: %s", status)
         return status
 
@@ -2454,10 +2469,15 @@ class DiffusionEngine:
         else:
             self._loop_started = False
 
+        if self._shutdown_complete:
+            # The busy loop may have completed fatal teardown while join() waited.
+            return
+
         if getattr(self.scheduler, "_native_prefetch_enabled", False):
             # No new schedules after the busy loop exits. Finish outstanding
             # writes before shutting down consumers and releasing reservations.
-            self._poll_native_kv(drain_request_ids=list(self.scheduler._kv_loading_request_ids))
+            if not self._uni_executor_unavailable():
+                self._poll_native_kv(drain_request_ids=list(self.scheduler._kv_loading_request_ids))
             self.executor.shutdown()
             self.scheduler.close()
         else:

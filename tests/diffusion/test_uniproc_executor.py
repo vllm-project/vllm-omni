@@ -180,14 +180,12 @@ def test_failure_is_latched_and_callbacks_fire_once(executor, monkeypatch):
     died.assert_called_once_with()
 
 
-@pytest.fixture
-def step_engine(executor, monkeypatch):
-    exec_, _ = executor
+def _make_engine(executor, monkeypatch, *, step):
     engine = DiffusionEngine.__new__(DiffusionEngine)
-    engine.executor = exec_
+    engine.executor = executor
     engine.od_config = OmniDiffusionConfig(max_num_seqs=1, diffusion_attention_schedule=None)
-    engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
-    engine.step_execution = True
+    engine.execution_mode = DiffusionExecutionMode.STEP_BATCH if step else DiffusionExecutionMode.REQUEST_BATCH
+    engine.step_execution = step
     monkeypatch.setattr("vllm_omni.diffusion.diffusion_engine.supports_request_cancellation", lambda _: False)
     engine._init_scheduler(engine.od_config)
     engine._init_runtime_state()
@@ -197,9 +195,9 @@ def step_engine(executor, monkeypatch):
     return engine
 
 
-def test_cancelled_rpc_does_not_interrupt_fatal_shutdown(step_engine, executor, monkeypatch):
-    engine = step_engine
-    _, worker = executor
+def test_cancelled_rpc_does_not_interrupt_fatal_shutdown(executor, monkeypatch):
+    exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=True)
     first = engine._submit_rpc("synchronize_device", None, (), None, 0).future
     second = engine._submit_rpc("synchronize_device", None, (), None, 0).future
     deliver = first.set_exception
@@ -215,16 +213,174 @@ def test_cancelled_rpc_does_not_interrupt_fatal_shutdown(step_engine, executor, 
     worker.shutdown.assert_called_once_with()
 
 
-@pytest.mark.parametrize("cached", [False, True])
-def test_fatal_step_preserves_error_only_for_running_request(step_engine, executor, monkeypatch, cached):
-    engine = step_engine
+def _fatal_prefetch_engine(executor, monkeypatch):
+    from tests.diffusion.diffusion_kv.test_native_prefetch import _completed, _request, _scheduler
+
     exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=False)
+    engine.scheduler, connector = _scheduler(monkeypatch)
+    engine.scheduler.od_config.request_batch_max_wait_ms = 0
+    engine.od_config.diffusion_kv_mode = engine.scheduler.od_config.diffusion_kv_mode
+    stopped = []
+    worker.shutdown.side_effect = lambda: stopped.append("worker")
+    monkeypatch.setattr(connector, "shutdown", lambda: stopped.append("connector"), raising=False)
+    monkeypatch.setattr(exec_, "_device_is_usable", lambda: False)
+    exec_.register_failure_callback(engine.stop_event.set)
+    for rid in ("A", "B"):
+        engine._add_prepared_request(_request(rid))
+    pending = []
+
+    def fail_forward(method, *args):
+        if method == "prepare_kv_for_forward":
+            return [_completed("A/0", "A/1", "B/0")]
+        assert method == "execute_model" and args[0].request_id == "A"
+        assert engine.scheduler._kv_loading_request_ids == {"B"}
+        pending.append(engine._submit_rpc("synchronize_device", None, (), None, 0))
+        raise OmniClientError("A failed", status_code=422)
+
+    worker.execute_method.side_effect = fail_forward
+    return engine, pending, stopped
+
+
+def test_fatal_request_preserves_error_before_polling_pending_prefetch(executor, monkeypatch):
+    _, worker = executor
+    engine, pending, stopped = _fatal_prefetch_engine(executor, monkeypatch)
+    engine._busy_loop()
+    result = engine._out_streams["A"].get_nowait()
+    assert result.error == "A failed" and result.error_status_code == 422
+    assert engine._out_streams["B"].get_nowait().error == str(EngineDeadError())
+    assert all(stream.empty() for stream in engine._out_streams.values())
+    (task,) = pending
+    assert isinstance(task.future.exception(timeout=0), EngineDeadError)
+    assert [call.args[0] for call in worker.execute_method.call_args_list] == [
+        "prepare_kv_for_forward",
+        "prepare_kv_for_forward",
+        "execute_model",
+    ]
+    assert stopped == ["worker", "connector"] and engine._shutdown_complete
+
+
+def test_close_wins_fatal_prefetch_race_settles_pending_rpc_once(executor, monkeypatch):
+    exec_, worker = executor
+    engine, pending, stopped = _fatal_prefetch_engine(executor, monkeypatch)
+    streams = engine._out_streams.copy()
+    returned = threading.Event()
+    release = threading.Event()
+    execute = engine.execute_fn
+
+    def return_at_barrier(wave):
+        output = execute(wave)
+        returned.set()
+        assert release.wait(timeout=5)
+        return output
+
+    monkeypatch.setattr(engine, "execute_fn", return_at_barrier)
+    thread = threading.Thread(target=engine._busy_loop, daemon=True)
+    engine.worker_thread = thread
+    join = thread.join
+
+    def hand_off_to_close(timeout):
+        release.set()
+        join(timeout)
+
+    monkeypatch.setattr(thread, "join", hand_off_to_close)
+    close_scheduler = engine.scheduler.close
+
+    def record_close():
+        stopped.append("scheduler")
+        close_scheduler()
+
+    monkeypatch.setattr(engine.scheduler, "close", record_close)
+    thread.start()
+    try:
+        assert returned.wait(timeout=5)
+        engine.close()
+    finally:
+        release.set()
+        join(timeout=5)
+    assert not thread.is_alive() and engine._shutdown_complete
+    (task,) = pending
+    assert isinstance(task.future.exception(timeout=0), RuntimeError)
+    assert engine._rpc_queue.empty() and worker.execute_method.call_count == 3
+    assert stopped == ["worker", "scheduler", "connector"]
+    assert all(stream.qsize() == 1 for stream in streams.values())
+    assert streams["A"].get_nowait().error == "DiffusionEngine is closed."
+
+
+def test_concurrent_close_after_fatal_shutdown_does_not_repeat_teardown(executor, monkeypatch):
+    exec_, worker = executor
+    engine, pending, stopped = _fatal_prefetch_engine(executor, monkeypatch)
+    running = threading.Event()
+    release = threading.Event()
+    shutdown = exec_.shutdown
+
+    def hold_shutdown():
+        running.set()
+        assert release.wait(timeout=5)
+        return shutdown()
+
+    monkeypatch.setattr(exec_, "shutdown", hold_shutdown)
+    thread = threading.Thread(target=engine._busy_loop, daemon=True)
+    engine.worker_thread = thread
+    join = thread.join
+
+    def release_at_join(timeout):
+        release.set()
+        join(timeout)
+
+    monkeypatch.setattr(thread, "join", release_at_join)
+    close_scheduler = engine.scheduler.close
+
+    def record_close():
+        stopped.append("scheduler")
+        close_scheduler()
+
+    monkeypatch.setattr(engine.scheduler, "close", record_close)
+    thread.start()
+    try:
+        assert running.wait(timeout=5)
+        engine.close()
+    finally:
+        release.set()
+        join(timeout=5)
+    assert not thread.is_alive() and engine._shutdown_complete
+    (task,) = pending
+    assert isinstance(task.future.exception(timeout=0), EngineDeadError)
+    assert engine._rpc_queue.empty() and worker.execute_method.call_count == 3
+    assert stopped == ["worker", "scheduler", "connector"]
+    assert engine._out_streams["A"].get_nowait().error == "A failed"
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_strategy_cleanup_preserves_worker_failure(executor, monkeypatch, fatal):
+    exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=False)
+    engine._loop_started = False
+    monkeypatch.setattr(engine, "_prepare_request_for_admission", lambda request: request)
+    monkeypatch.setattr(exec_, "_device_is_usable", lambda: not fatal)
+    worker.execute_method.side_effect = [None, RuntimeError("forward failed"), None]
+    request = OmniDiffusionRequest(prompt="test", request_id="A", sampling_params=OmniDiffusionSamplingParams())
+    with pytest.raises(RuntimeError, match="forward failed"):
+        engine.warmup_attention_strategy([request])
+    assert exec_.is_dead is fatal
+    assert worker.execute_method.call_count == (2 if fatal else 3)
+    if not fatal:
+        worker.execute_method.assert_called_with("attention_strategy_warmup", False)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_fatal_step_preserves_error_only_for_running_request(executor, monkeypatch, cached):
+    exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=True)
+    engine.od_config.streaming_output = True
     monkeypatch.setattr(exec_, "_device_is_usable", lambda: False)
     exec_.register_failure_callback(engine.stop_event.set)
     for rid in ("running", "waiting"):
         engine._add_prepared_request(
             OmniDiffusionRequest(
-                prompt=rid, request_id=rid, sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2)
+                prompt=rid,
+                request_id=rid,
+                sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2, streaming_buffer_seconds=1.0),
             )
         )
     pending = []
@@ -251,6 +407,8 @@ def test_fatal_step_preserves_error_only_for_running_request(step_engine, execut
     assert engine._rpc_queue.empty()
     worker.shutdown.assert_called_once_with()
     assert engine._shutdown_complete and not engine.scheduler.has_requests()
+    assert engine.track_streaming_interaction("running", "late") is None
+    assert not engine._streaming_playback
 
 
 def test_device_probe_is_skipped_when_cuda_was_never_initialized(executor):
