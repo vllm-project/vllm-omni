@@ -187,10 +187,23 @@ source engine reports a normal finish or an error in a later batch, that output
 is ignored because the request has already ended. An error in the same batch
 still fails the request.
 
-Nothing reads the worker's terminal entry, or the full payload if the engine
-finished before the abort reached it. With `SharedMemoryConnector`, both are
-unlinked when the request is released. A connector that uses leases, such as
-NIXL, reclaims them when the lease expires.
+The source engine can also finish by itself before the abort reaches it. The
+worker has then sent a complete payload, but that payload covers every token the
+engine generated: the stop string and any text after it. The orchestrator skips
+the next stage here too, so the result doesn't depend on which came first. The
+cost is one case where the payload would match the reply text: the request sets
+`include_stop_str_in_output`, the end-of-sequence token directly follows the
+stop string, and the engine finishes before the abort arrives. That request gets
+no speech either. A stop string that completes in the step where the engine
+finishes, and a `stop_token_ids` match, need no abort and keep the normal
+handoff.
+
+Nothing reads what the worker sent for a skipped stage. The same is true on the
+connector path when a text-only request never starts its Talker.
+`SharedMemoryConnector` unlinks such entries on a best-effort basis when the
+request is released. A connector that uses leases, such as NIXL, holds them until
+the lease expires. In a `/v1/run` call the stage returns its payload with its
+output instead of sending it through the connector.
 
 Functions without the declaration run as usual. For example, Covo-Audio
 rebuilds its speech codes from the token history. See
