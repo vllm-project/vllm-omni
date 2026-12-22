@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The bundled Qwen3 codec encoder used by Breeze voice cloning."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import torch
 from torch import nn
 from transformers.models.mimi.modeling_mimi import MimiConv1d
@@ -22,6 +25,22 @@ from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.modeling_qwen3_tts
 # frames (2 s) or fewer, encoded alone, would compile again inside its request.
 # Shorter references are padded up to this, as a short row in a batch already is.
 _WARMUP_FRAMES = 32
+
+
+@contextmanager
+def _cudnn_disabled() -> Iterator[None]:
+    """Run reference convolutions on the native FP32 kernels, then restore cuDNN.
+
+    ``torch.backends.cudnn.flags()`` also reads the legacy ``allow_tf32`` value,
+    which raises once vLLM's batch-invariant mode has set convolution and RNN
+    precisions that disagree with it.
+    """
+    enabled = torch.backends.cudnn.enabled
+    torch.backends.cudnn.enabled = False
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.enabled = enabled
 
 
 class BreezeReferenceEncoder(nn.Module):
@@ -71,7 +90,7 @@ class BreezeReferenceEncoder(nn.Module):
         waveform = nn.functional.pad(waveform, (0, frames * 1920 - waveform.shape[1]))
         waveform_frames = waveform.reshape(len(waveforms), -1, 1920).to(device=device, dtype=torch.float32)
         lengths = torch.tensor([waveform.numel() for waveform in waveforms], device=device, dtype=torch.long)
-        with torch.backends.cudnn.flags(allow_tf32=False):
+        with _cudnn_disabled():
             encoded = self._compiled_encode(waveform_frames, lengths)
         return [
             encoded[row, :, :frames].transpose(0, 1).clone(memory_format=torch.contiguous_format)
@@ -80,7 +99,7 @@ class BreezeReferenceEncoder(nn.Module):
 
     def warmup(self, max_batch_size: int) -> None:
         device = next(self.encoder.parameters()).device
-        with torch.backends.cudnn.flags(allow_tf32=False):
+        with _cudnn_disabled():
             for batch in range(1, max_batch_size + 1):
                 waveform_frames = torch.zeros((batch, _WARMUP_FRAMES, 1920), device=device, dtype=torch.float32)
                 lengths = torch.full((batch,), _WARMUP_FRAMES * 1920, device=device, dtype=torch.long)
