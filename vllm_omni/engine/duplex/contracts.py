@@ -363,6 +363,8 @@ class DuplexToolCall:
     call_id: str
     name: str
     arguments: str
+    #: The response that issued the call, not the one that receives its result.
+    response_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

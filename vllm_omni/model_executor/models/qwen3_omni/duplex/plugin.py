@@ -95,9 +95,10 @@ def _tool_turn(
     arguments: str,
     output: str,
     source_id: int | None = None,
+    response_id: str | None = None,
 ) -> dict[str, object]:
     """Keep the exchange independent of its mutable position and response owner."""
-    exchange = DuplexToolExchange(DuplexToolCall(call_id, name, arguments), output, source_id)
+    exchange = DuplexToolExchange(DuplexToolCall(call_id, name, arguments, response_id), output, source_id)
     return {"history_len": history_len, "exchange": exchange}
 
 
@@ -949,7 +950,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             remaining = dict(sources)
             source_id = remaining.pop(call_id)
             updated["qwen_call_sources"] = remaining
-        turns.append(_tool_turn(history_len, call_id, name, arguments, output, source_id))
+        response_id = item.get("response_id")
+        response_id = response_id if isinstance(response_id, str) else None
+        turns.append(_tool_turn(history_len, call_id, name, arguments, output, source_id, response_id))
         updated["qwen_tool_turns"] = turns
         anchors = updated.get("qwen_call_anchors")
         if isinstance(anchors, Mapping):

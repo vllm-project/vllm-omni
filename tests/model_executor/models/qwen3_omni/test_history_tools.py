@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Tool steps participate in the same dialogue selection and compression as text."""
 
+import ast
 import json
 
 import pytest
@@ -20,9 +21,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def dialogue(result="first-result"):
     return [
         {"role": "user", "content": "Compare these cities."},
-        *tool_messages(_tool_turn(1, "call-a", "weather", '{"city":"Paris"}', result)["exchange"]),
+        *tool_messages([_tool_turn(1, "call-a", "weather", '{"city":"Paris"}', result)["exchange"]]),
         {"role": "system", "content": "Use metric units."},
-        *tool_messages(_tool_turn(4, "call-b", "weather", '{"city":"Tokyo"}', "second-result")["exchange"]),
+        *tool_messages([_tool_turn(4, "call-b", "weather", '{"city":"Tokyo"}', "second-result")["exchange"]]),
     ]
 
 
@@ -200,6 +201,82 @@ async def test_each_tool_only_response_passes_its_results_to_the_final_answer():
         prompt = request.prompt["prompt"]
         assert prompt.index("code-Paris") < prompt.index("code-Tokyo") < prompt.index("Both sunny.")
         assert not any(e.type == "error" for e in h.events)
+    finally:
+        await h.manager.shutdown()
+
+
+def _calls(messages):
+    """The call IDs of each assistant message, and each tool result in between."""
+    return [
+        [call["id"] for call in message.get("tool_calls", ())] or message["tool_call_id"]
+        for message in messages
+        if message.get("tool_calls") or message["role"] == "tool"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["full_history", "recent", "incremental"])
+async def test_calls_of_one_response_stay_in_one_assistant_message(policy):
+    h = await open_qwen(
+        modalities=["text"],
+        history_policy=None if policy == "incremental" else policy,
+        playback_commit_policy="commit_all_on_done",
+        extra_body={"function_call_interrupt_policy": "keep"},
+    )
+    try:
+        if policy == "incremental":
+            h.runner.plugin._history_runtime = runtime(max_model_len=8192, recent_messages=1)
+
+        async def user(text):
+            item = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
+            await h.run(CreateItem(item=normalize_conversation_item(item)))
+
+        async def result(call_id):
+            item = {"type": "function_call_output", "call_id": call_id, "output": call_id}
+            # A client cannot assign its result to another response.
+            await h.run(CreateItem(item={**normalize_conversation_item(item), "response_id": call_id}))
+
+        async def answer(*cities):
+            """One response with a call for each city. The first result arrives while it is still open."""
+            await h.run(CreateResponse())
+            rid = h.port.submissions[-1].context.request_id
+            start = len(h.events)
+            for i, city in enumerate(cities, 1):
+                call = json.dumps({"name": "lookup", "arguments": {"city": city}})
+                text = f"<tool_call>{call}</tool_call>"
+                await h.deliver_and_settle(tts_output(rid, samples=0, text=text, finished=i == len(cities)), stage_id=0)
+                done = [e for e in h.events[start:] if e.type == "response.function_call_arguments.done"]
+                assert len(done) == i
+                if i == 1:
+                    await result(done[0].call_id)
+            await h.deliver_and_settle(tts_output(rid, samples=0, text="", finished=True), stage_id=2)
+            for event in done[1:]:
+                await result(event.call_id)
+            return [event.call_id for event in done]
+
+        def prompt():
+            text = h.port.submissions[-1].prompt["prompt"]
+            return json.loads(text) if policy == "incremental" else ast.literal_eval(text)
+
+        await user("Paris and Tokyo?")
+        first = await answer("Paris", "Tokyo", "Oslo")
+        # No new message in between: only the response tells these two answers apart.
+        second = await answer("Rome")
+        assert _calls(prompt()) == [first, *first]
+        await user("And Cairo and Lima?")
+        third = await answer("Cairo", "Lima")
+        assert _calls(prompt()) == [first, *first, second, *second]
+        await h.run(CreateResponse())
+        shown = [first, *first, second, *second, third, *third]
+        assert _calls(prompt()) == shown
+        rid = h.port.submissions[-1].context.request_id
+        await h.deliver_and_settle(tts_output(rid, samples=0, text="All sunny.", finished=True), stage_id=0)
+        await h.deliver_and_settle(tts_output(rid, samples=0, text="", finished=True), stage_id=2)
+        if policy == "incremental":  # The only policy that keeps the calls once an answer has stored its text.
+            await user("Thanks.")
+            await h.run(CreateResponse())
+            assert _calls(prompt()) == shown
+        assert not any(event.type == "error" for event in h.events)
     finally:
         await h.manager.shutdown()
 

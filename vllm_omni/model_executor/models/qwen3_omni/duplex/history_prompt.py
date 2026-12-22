@@ -11,8 +11,9 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import groupby
 
 from vllm_omni.engine.duplex.contracts import DuplexToolCall, DuplexToolExchange
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
@@ -50,14 +51,23 @@ def tool_turns(config: Mapping[str, object], key: str | None = None) -> list[dic
     return turns
 
 
-def tool_messages(exchange: DuplexToolExchange) -> list[dict]:
-    """Use the same template representation before and after playback commits."""
-    call = exchange.call
-    function = {"name": call.name, "arguments": call.arguments}
-    return [
-        {"role": "assistant", "tool_calls": [{"id": call.call_id, "type": "function", "function": function}]},
-        {"role": "tool", "tool_call_id": call.call_id, "content": exchange.output},
-    ]
+def tool_messages(exchanges: Iterable[DuplexToolExchange]) -> list[dict]:
+    """Use the same template representation before and after playback commits.
+
+    Calls that one response made together stay in one assistant message, as the
+    model wrote them. Split up, they read as one call per answer, and the model
+    goes on that way.
+    """
+    messages: list[dict] = []
+    for _, group in groupby(exchanges, key=lambda exchange: exchange.call.response_id or exchange.call.call_id):
+        calls, results = [], []
+        for exchange in group:
+            call = exchange.call
+            function = {"name": call.name, "arguments": call.arguments}
+            calls.append({"id": call.call_id, "type": "function", "function": function})
+            results.append({"role": "tool", "tool_call_id": call.call_id, "content": exchange.output})
+        messages += [{"role": "assistant", "tool_calls": calls}, *results]
+    return messages
 
 
 def ordered_tool_turns(turns: Sequence[dict]) -> list[dict]:
@@ -72,12 +82,13 @@ def splice_tool_turns(messages: Sequence[dict], waiting: Sequence[dict], *, earl
     for message in messages:
         src = message.get("_src")
         src_index = src if isinstance(src, int) else 10**9
+        ready = []
         while pending and src_index >= earliest and pending[0]["history_len"] <= src_index:
-            spliced.extend(tool_messages(pending.popleft()["exchange"]))
+            ready.append(pending.popleft()["exchange"])
+        spliced.extend(tool_messages(ready))
         cleaned = {key: value for key, value in message.items() if key != "_src"}
         spliced.append(cleaned)
-    for turn in pending:
-        spliced.extend(tool_messages(turn["exchange"]))
+    spliced.extend(tool_messages(turn["exchange"] for turn in pending))
     return spliced
 
 
@@ -186,9 +197,10 @@ class PromptGroup:
         next_tool_position = 0
         steps = _tool_steps(state, start, end)
         for index, message in enumerate(state.history[start:end], start):
-            for position, exchange in steps.get(index, ()):
-                messages.extend(tool_messages(exchange))
-                positions.extend((position, position))
+            for position, group in groupby(steps.get(index, ()), key=lambda step: step[0]):
+                paired = tool_messages(exchange for _, exchange in group)
+                messages.extend(paired)
+                positions.extend([position] * len(paired))
                 next_tool_position = position + 1
             if not preserve_images and state.covered_camera(index):
                 continue
