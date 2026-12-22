@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias, cast
 import cache_dit
 import torch.nn as nn
 from cache_dit import BlockAdapter, DBCacheConfig
+from cache_dit.caching.block_adapters import FakeDiffusionPipeline
 from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
 from vllm.logger import init_logger
 
@@ -291,6 +292,16 @@ def enable_cache_for_dit(
     return _build_cache_context_refresh(cache_config, get_pipeline_transformer)
 
 
+def _clear_shared_cached_marker() -> None:
+    """Drop the cached marker that Cache-DiT keeps on its bare-transformer wrapper class.
+
+    The class is shared process-wide, so a marker left by a previous engine or DiT
+    would make the next enable skip cache-context installation.
+    """
+    if "_is_cached" in vars(FakeDiffusionPipeline):
+        del FakeDiffusionPipeline._is_cached
+
+
 def _maybe_build_block_adapter(
     pipeline: SupportsComponentDiscovery,
     get_pipeline_transformer: Callable[[SupportsComponentDiscovery], nn.Module] = _default_get_pipeline_transformer,
@@ -321,12 +332,6 @@ def _maybe_build_block_adapter(
         has_separate_cfg=resolve_has_separate_cfg(adapter_config.has_separate_cfg),
         check_forward_pattern=adapter_config.check_forward_pattern,
     )
-    # cache_dit marks the wrapper pipe's class as cached, and for bare-transformer
-    # adapters that class is shared process-wide; a marker left by a previous
-    # engine would make this enable skip cache-context installation.
-    pipe_cls = type(block_adapter.pipe)
-    if "_is_cached" in vars(pipe_cls):
-        del pipe_cls._is_cached
     return block_adapter
 
 
@@ -363,6 +368,7 @@ class CacheDiTBackend(CacheBackend):
         self._cache_targets = []
         if custom_enabler is not None:
             logger.info("Using custom cache-dit enabler for model: %s", pipeline_name)
+            _clear_shared_cached_marker()
             result = custom_enabler(pipeline, self.config)
             if isinstance(result, CacheDiTEnableResult):
                 self._refresh_funcs = [result.refresh]
@@ -384,6 +390,7 @@ class CacheDiTBackend(CacheBackend):
                 ]
         else:
             for name in _dit_module_names(pipeline):
+                _clear_shared_cached_marker()
                 get_transformer = _make_pipeline_transformer_getter(name)
                 block_adapter = _maybe_build_block_adapter(pipeline, get_transformer)
                 adapter_cls = _maybe_get_cached_adapter_cls(pipeline, get_transformer)
@@ -401,10 +408,10 @@ class CacheDiTBackend(CacheBackend):
             if not self._refresh_funcs:
                 raise ValueError(f"Pipeline {pipeline_name} has no declared DiT modules for Cache-DiT")
 
-        pipeline._cache_dit_targets = tuple(self._cache_targets)
+        pipeline._cache_dit_targets = tuple(self._cache_targets)  # type: ignore[attr-defined]
         # Under CFG parallel, Cache-DiT counts one transformer call per rank as one denoise step
         # (resolve_has_separate_cfg), so CFGParallelMixin must not run two branches on one rank.
-        pipeline._cache_dit_one_call_per_cfg_rank = _cfg_parallel_world_size() > 1
+        pipeline._cache_dit_one_call_per_cfg_rank = _cfg_parallel_world_size() > 1  # type: ignore[attr-defined]
 
         self.enabled = True
         logger.info("Cache-dit enabled successfully on %s", pipeline_name)
@@ -428,7 +435,7 @@ class CacheDiTBackend(CacheBackend):
             self._cache_targets = []
             if hasattr(pipeline, "_cache_dit_targets"):
                 del pipeline._cache_dit_targets
-            pipeline._cache_dit_one_call_per_cfg_rank = False
+            pipeline._cache_dit_one_call_per_cfg_rank = False  # type: ignore[attr-defined]
             if hasattr(pipeline, "_cache_dit_refresh_for_schedule"):
                 del pipeline._cache_dit_refresh_for_schedule
             self.enabled = False

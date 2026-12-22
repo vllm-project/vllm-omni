@@ -140,6 +140,10 @@ class _WrappedForward:
             return self.module._omni_original_forward(*args, **kwargs)
         return registry.dispatch(*args, **kwargs)
 
+    def __get__(self, instance: Any, owner: type | None = None) -> _WrappedForward:
+        """Return the wrapper itself: it already holds its module, and Cache-DiT rebinds ``forward`` on disable."""
+        return self
+
 
 def sort_hooks_after_call(func):
     """Calls the method on the hook registry, then sorts the hooks.
@@ -243,7 +247,7 @@ class HookRegistry:
                 def __init__(self, orig_forward):
                     self.original_forward = orig_forward
 
-            hook.fn_ref = _FnRef(original_forward)
+            hook.fn_ref = _FnRef(original_forward)  # type: ignore[attr-defined]
 
         self._hooks[name] = hook
         # We can only have one hook that overrides new_forward,

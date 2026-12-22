@@ -31,6 +31,7 @@ from vllm_omni.diffusion.cache.cachedit.config import (
 )
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import AttentionConfig, DiffusionCacheConfig
+from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
 from vllm_omni.diffusion.models.helios.helios_transformer import HeliosTransformer3DModel
 from vllm_omni.diffusion.models.longcat_image.longcat_image_transformer import LongCatImageTransformer2DModel
@@ -846,3 +847,108 @@ def test_set_separate_cfg_does_nothing_without_cache_dit(request: pytest.Fixture
         set_separate_cfg(_TinyPattern3Transformer(), True)
 
     mock_refresh_context.assert_not_called()
+
+
+class _TinyWanBlock(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(8, 8)
+
+    def forward(self, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor | None) -> torch.Tensor:
+        return hidden_states + 0.01 * self.linear(hidden_states)
+
+
+class _QwenImageStyleBlock(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.linear = torch.nn.Linear(8, 8)
+
+    def forward(
+        self, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return encoder_hidden_states, hidden_states + 0.01 * self.linear(hidden_states)
+
+
+class QwenImageTransformer2DModel(torch.nn.Module):
+    """Tiny DiT that declares no adapter, so Cache-DiT finds its built-in one by class name."""
+
+    def __init__(self):
+        super().__init__()
+        self.transformer_blocks = torch.nn.ModuleList([_QwenImageStyleBlock() for _ in range(4)])
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        encoder_hidden_states = torch.zeros_like(hidden_states)
+        for block in self.transformer_blocks:
+            encoder_hidden_states, hidden_states = block(hidden_states, encoder_hidden_states)
+        return hidden_states
+
+
+class _TinyWanTransformer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.blocks = torch.nn.ModuleList([_TinyWanBlock() for _ in range(4)])
+
+    def forward(self, hidden_states: torch.Tensor, encoder_hidden_states: torch.Tensor | None = None) -> torch.Tensor:
+        for block in self.blocks:
+            hidden_states = block(hidden_states, encoder_hidden_states)
+        return hidden_states
+
+
+class _CountingHook(ModelHook):
+    def __init__(self):
+        self.calls = 0
+
+    def pre_forward(self, module: torch.nn.Module, *args, **kwargs):
+        self.calls += 1
+        return super().pre_forward(module, *args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("pipeline_name", "dit_cls", "dit_names"),
+    [
+        pytest.param("TinyPipeline", QwenImageTransformer2DModel, ("transformer",), id="built-in-adapter"),
+        pytest.param("TinyPipeline", _TinyPattern3Transformer, ("transformer", "transformer_2"), id="two-dits"),
+        pytest.param("Wan22Pipeline", _TinyWanTransformer, ("transformer",), id="custom-enabler"),
+    ],
+)
+def test_cache_dit_installs_after_an_engine_closed_without_disable(
+    pipeline_name: str, dit_cls: type[torch.nn.Module], dit_names: tuple[str, ...], request: pytest.FixtureRequest
+):
+    """A second engine in one process must get its own cache contexts, on every DiT."""
+    for _ in range(2):
+        pipeline = type(pipeline_name, (), {"_dit_modules": list(dit_names)})()
+        for name in dit_names:
+            setattr(pipeline, name, dit_cls().eval())
+        backend = CacheDiTBackend(DiffusionCacheConfig())
+        backend.enable(pipeline)
+        request.addfinalizer(lambda backend=backend, pipeline=pipeline: backend.disable(pipeline))
+
+        backend.refresh(pipeline, 4, verbose=False)
+        for name in dit_names:
+            dit = getattr(pipeline, name)
+            _run_forwards(dit, 4)
+            assert _cache_context(dit).transformer_executed_steps == 4
+
+
+def test_cache_dit_turns_off_and_on_again_on_a_hooked_dit(request: pytest.FixtureRequest):
+    """CPU offload hooks the DiT's forward, and ``quality`` turns Cache-DiT off and on between requests."""
+    model = _TinyPattern3Transformer().eval()
+    hook = _CountingHook()
+    HookRegistry.get_or_create(model).register_hook("offload", hook)
+    pipeline = type("TinyPipeline", (), {})()
+    pipeline.transformer = model
+    backend = CacheDiTBackend(DiffusionCacheConfig())
+    request.addfinalizer(lambda: backend.disable(pipeline))
+    hidden_states = torch.randn(1, 4, 8)
+
+    with torch.no_grad():
+        native = model(hidden_states)
+        for _ in range(2):
+            backend.enable(pipeline)
+            backend.refresh(pipeline, 1, verbose=False)
+            assert torch.equal(model(hidden_states), native)
+            backend.disable(pipeline)
+            assert not hasattr(model, "_context_manager")
+            assert torch.equal(model(hidden_states), native)
+
+    assert hook.calls == 5
