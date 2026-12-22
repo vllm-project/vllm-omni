@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import { HEIGHT, WIDTH } from './screen.mjs';
+
+const RANGE = 1000;
+const REPROMPT_MS = 1000;
+const AFTER_SPEECH_MS = 2000;
+const UNANSWERED_MS = 3000;
+const MAX_FRUITLESS = 3;
+const SESSION_FULL = 'The server cannot take more input in this session. Press Start for a new one.';
+const FATAL_ERRORS = {
+  input_backpressure: SESSION_FULL,
+  input_capacity_exceeded: SESSION_FULL,
+  server_vad_unavailable: 'The server cannot detect speech. Install vLLM-Omni with the server-vad extra.',
+};
+
+const COORDINATES = `x and y run from 0 to ${RANGE}, from the top left corner of the screen.`;
+const INSTRUCTIONS =
+  'You operate a computer screen for the user. You see the screen as images and you hear the user. ' +
+  'When the user asks for a square, click the centre of that square. The squares move after a click. ' +
+  'When they have moved, click the requested square at its new place without waiting to be asked again. ' +
+  'When the user asks for another square, switch to it. ' +
+  'When the user asks you to stop, talks about something else, or asks for something that is not on the screen, ' +
+  'call the wait tool. ' +
+  `Always click with the click tool. ${COORDINATES} Do not describe what you do.`;
+const CLICK_TOOL = {
+  type: 'function',
+  name: 'click',
+  description: `Click the screen at x, y. ${COORDINATES}`,
+  parameters: {
+    type: 'object',
+    properties: { x: { type: 'integer' }, y: { type: 'integer' } },
+    required: ['x', 'y'],
+  },
+};
+
+const WAIT_TOOL = {
+  type: 'function',
+  name: 'wait',
+  description: 'Stop clicking and wait until the user speaks again.',
+  parameters: { type: 'object', properties: {} },
+};
+
+const RESULTS = {
+  hit: 'ok',
+  empty: 'No square is at this point. Look at the screenshot again and click the centre of the square.',
+  stale: 'Not applied: the screen changed before this click.',
+  waiting: 'Not applied: you called wait.',
+  invalid: `Not applied: click needs x and y as two numbers from 0 to ${RANGE}.`,
+};
+
+export function sessionUpdate(model, sampleRate) {
+  return {
+    type: 'session.update',
+    session: {
+      model,
+      modalities: ['text'],
+      instructions: INSTRUCTIONS,
+      tools: [CLICK_TOOL, WAIT_TOOL],
+      temperature: 0,
+      input_audio_format: 'pcm16',
+      sample_rate_hz: sampleRate,
+      turn_detection: { type: 'server_vad' },
+      overlap_policy: 'barge_in_on_speech',
+      extra_body: { auto_response: false },
+    },
+  };
+}
+
+export function errorOf(event) {
+  if (typeof event.error === 'string') return { code: event.code, message: event.error };
+  return { code: event.error?.code ?? event.code, message: event.error?.message ?? event.message };
+}
+
+export function parsePoint(text) {
+  let point;
+  try {
+    point = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const valid = (value) => Number.isFinite(value) && value >= 0 && value <= RANGE;
+  const pair = Array.isArray(point?.x) && !('y' in point) ? point.x : [point?.x, point?.y];
+  if (pair.length !== 2 || !pair.every(valid)) return null;
+  return { x: (pair[0] * WIDTH) / RANGE, y: (pair[1] * HEIGHT) / RANGE };
+}
+
+export class Agent {
+  #timer = null;
+  #screenshots = new Map();
+  #calls = new Set();
+  #asked = false;
+  #askWhenMoved = false;
+  #busy = false;
+  #speaking = false;
+  #called = false;
+  #waited = false;
+  #fruitless = 0;
+  #shownLayout = null;
+  #admittedLayout = null;
+  #responseLayout = null;
+
+  constructor({ screen, send, screenshot, note, end }) {
+    Object.assign(this, { screen, send, screenshot, note, end });
+    this.active = true;
+  }
+
+  start() {
+    this.#refresh();
+  }
+
+  stop() {
+    this.active = false;
+    clearTimeout(this.#timer);
+  }
+
+  screenMoved() {
+    if (!this.active) return;
+    if (this.#askWhenMoved) this.#ask();
+    else this.#refresh();
+  }
+
+  handle(event) {
+    if (event.type === 'response.output_item.done' && event.item?.type === 'function_call') {
+      this.#call(event.item);
+    } else if (this.active) {
+      this.#follow(event);
+    }
+  }
+
+  #follow(event) {
+    switch (event.type) {
+      case 'conversation.item.created':
+        this.#admittedLayout = this.#screenshots.get(event.item?.id) ?? this.#admittedLayout;
+        break;
+      case 'input_audio_buffer.speech_started':
+        this.#speaking = true;
+        this.#askWhenMoved = false;
+        clearTimeout(this.#timer);
+        this.note('speech_started');
+        break;
+      case 'input_audio_buffer.speech_stopped':
+        this.#speaking = false;
+        this.#waited = false;
+        this.#fruitless = 0;
+        this.note('speech_stopped');
+        this.#askIn(AFTER_SPEECH_MS);
+        break;
+      case 'response.created':
+        clearTimeout(this.#timer);
+        this.#asked = false;
+        this.#askWhenMoved = false;
+        this.#busy = true;
+        this.#called = false;
+        this.#responseLayout = this.#admittedLayout;
+        this.note('response_started', { layout: this.#responseLayout });
+        break;
+      case 'response.output_item.done':
+        for (const { text, transcript } of event.item?.content ?? []) {
+          const said = (text ?? transcript ?? '').trim();
+          if (said) this.note('text', { text: said });
+        }
+        break;
+      case 'response.done':
+        this.note('response_done', { status: event.response?.status });
+        this.#released();
+        break;
+      case 'error':
+        this.#fail(errorOf(event));
+        break;
+    }
+  }
+
+  #call(item) {
+    if (this.#calls.has(item.call_id)) return;
+    this.#calls.add(item.call_id);
+    if (item.name === 'wait') {
+      this.#waited = true;
+      this.note('wait');
+      this.#answer(item, 'ok');
+      return;
+    }
+    this.#called = true;
+    const point = item.name === 'click' ? parsePoint(item.arguments) : null;
+    let outcome;
+    let colour = null;
+    if (!this.active) outcome = 'after_stop';
+    else if (this.#waited) outcome = 'waiting';
+    else if (!point) outcome = 'invalid';
+    else if (this.#responseLayout !== this.screen.layout) outcome = 'stale';
+    else {
+      colour = this.screen.click(point.x, point.y);
+      outcome = colour ? 'hit' : 'empty';
+    }
+    this.note('click', { by: 'model', outcome, colour, ...point, layout: this.#responseLayout });
+    if (outcome === 'hit') this.#fruitless = 0;
+    else if (outcome !== 'stale') this.#fruitless += 1;
+    this.#answer(item, RESULTS[outcome]);
+  }
+
+  #answer(item, output) {
+    if (!this.active) return;
+    this.send({
+      type: 'conversation.item.create',
+      item: { type: 'function_call_output', call_id: item.call_id, output },
+    });
+  }
+
+  #fail({ code, message }) {
+    this.note('error', { code, message });
+    if (FATAL_ERRORS[code]) this.end(FATAL_ERRORS[code]);
+    else if (this.#asked) this.#released();
+  }
+
+  #released() {
+    this.#asked = false;
+    this.#busy = false;
+    if (!this.#called) this.#fruitless += 1;
+    if (this.#speaking) this.#refresh();
+    else if (this.#waited || this.#fruitless >= MAX_FRUITLESS) {
+      this.#refresh();
+      this.note('waiting');
+    } else if (this.#called) this.#askIn(0);
+    else {
+      this.#refresh();
+      this.#askIn(REPROMPT_MS);
+    }
+  }
+
+  #askIn(delay) {
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => this.#ask(), delay);
+  }
+
+  #ask() {
+    this.#askWhenMoved = this.screen.moving;
+    if (this.#askWhenMoved || this.#busy) return;
+    this.#show();
+    this.#asked = true;
+    this.#called = false;
+    this.send({ type: 'response.create' });
+    this.note('asked');
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(() => {
+      this.note('unanswered');
+      this.#released();
+    }, UNANSWERED_MS);
+  }
+
+  #refresh() {
+    const idle = !this.#asked && !this.#busy && !this.screen.moving;
+    if (idle && this.#shownLayout !== this.screen.layout) this.#show();
+  }
+
+  #show() {
+    const id = `screen_${this.#screenshots.size + 1}`;
+    this.#shownLayout = this.screen.layout;
+    this.#screenshots.set(id, this.#shownLayout);
+    this.send({
+      type: 'conversation.item.create',
+      item: {
+        id,
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_image', image_url: this.screenshot() }],
+      },
+    });
+    this.note('screenshot', { id, layout: this.screen.layout });
+  }
+}

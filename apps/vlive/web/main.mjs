@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import { Agent, errorOf, sessionUpdate } from './agent.mjs';
+import { HEIGHT, Screen, WIDTH } from './screen.mjs';
+
+const SAMPLE_RATE = 16_000;
+const MAX_UNSENT_BYTES = 256 * 1024;
+const OPEN_TIMEOUT_MS = 30_000;
+const CLOSE_TIMEOUT_MS = 1000;
+const SERVER_BUSY = 'The server is busy with another session. Close that one, or press Start again in a minute.';
+const OUTCOMES = {
+  hit: (row) => `clicked the ${row.colour} square`,
+  empty: () => 'clicked, but no square was there',
+  stale: () => 'click not applied, the squares had moved',
+  waiting: () => 'click not applied, the model had chosen to wait',
+  invalid: () => 'click not applied, no valid x and y',
+  after_stop: () => 'click not applied, the session had stopped',
+};
+
+const byId = (id) => document.getElementById(id);
+const canvas = byId('screen');
+const context = canvas.getContext('2d');
+const screen = new Screen({ onMoved: screenMoved });
+let session = null;
+let trace = [];
+let changedAt = null;
+
+canvas.width = WIDTH;
+canvas.height = HEIGHT;
+screen.draw(context);
+
+function status(text) {
+  byId('status').textContent = text;
+}
+
+function note(kind, fields = {}) {
+  const row = { at_ms: Math.round(performance.now() * 10) / 10, kind, ...fields };
+  trace.push(row);
+  if (kind === 'speech_started') status('Hearing you…');
+  else if (kind === 'speech_stopped') {
+    changedAt = { at: row.at_ms, what: 'the server heard you stop' };
+    status('Working…');
+  } else if (kind === 'waiting') status('Waiting for you to speak');
+  else if (kind === 'click') showClick(row);
+  else if (kind === 'text') addLine('Model', `said “${row.text}”`);
+  else if (kind === 'error') addLine('Server', row.message ?? row.code ?? 'unknown error');
+}
+
+function addLine(who, text) {
+  const line = document.createElement('li');
+  const name = document.createElement('b');
+  name.textContent = who;
+  line.append(name, ` ${text}`);
+  byId('log').prepend(line);
+}
+
+function showClick(row) {
+  const applied = row.outcome === 'hit' || row.outcome === 'empty';
+  let text = OUTCOMES[row.outcome](row);
+  if (applied) {
+    const marker = byId('marker');
+    marker.style.left = `${(100 * row.x) / WIDTH}%`;
+    marker.style.top = `${(100 * row.y) / HEIGHT}%`;
+    marker.dataset.by = row.by;
+    marker.hidden = false;
+    if (row.by === 'model' && changedAt) {
+      row.since_change_ms = Math.round(row.at_ms - changedAt.at);
+      text += `, ${(row.since_change_ms / 1000).toFixed(2)} s after ${changedAt.what}`;
+    }
+  }
+  addLine(row.by === 'model' ? 'Model' : 'You', text);
+}
+
+function screenMoved() {
+  screen.draw(context);
+  byId('marker').hidden = true;
+  note('moved', { layout: screen.layout });
+  changedAt = { at: trace.at(-1).at_ms, what: 'the squares moved' };
+  session?.agent.screenMoved();
+}
+
+canvas.addEventListener('pointerdown', (event) => {
+  const x = (event.offsetX * WIDTH) / canvas.clientWidth;
+  const y = (event.offsetY * HEIGHT) / canvas.clientHeight;
+  const layout = screen.layout;
+  if (screen.moving) return;
+  const colour = screen.click(x, y);
+  note('click', { by: 'user', outcome: colour ? 'hit' : 'empty', colour, x, y, layout });
+});
+
+function realtimeUrl(server, model) {
+  const url = new URL('/v1/realtime', server.replace(/^http/, 'ws'));
+  url.search = new URLSearchParams({ duplex: '1', autostart: '0', model });
+  return url;
+}
+
+class Session {
+  #media = null;
+  #audio = null;
+  #socket = null;
+  #ended = false;
+
+  constructor(model) {
+    this.model = model;
+    this.ready = false;
+    this.agent = new Agent({
+      screen,
+      note,
+      send: (event) => this.#send(event),
+      screenshot: () => canvas.toDataURL('image/jpeg', 0.9),
+      end: (reason) => this.end(reason),
+    });
+  }
+
+  async open(server) {
+    try {
+      const url = realtimeUrl(server, this.model);
+      if (!navigator.mediaDevices) throw new Error('the microphone needs https or localhost.');
+      status('Waiting for the microphone…');
+      this.#media = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      if (this.#ended) return this.#closeMicrophone();
+      this.#media.getAudioTracks()[0].onended = () => this.end('The microphone was disconnected.');
+      this.#audio = new AudioContext({ sampleRate: SAMPLE_RATE });
+      await this.#audio.audioWorklet.addModule('mic_worklet.mjs');
+      if (this.#ended) return;
+      const capture = new AudioWorkletNode(this.#audio, 'mic-capture');
+      capture.port.onmessage = ({ data }) => this.#sendAudio(data);
+      this.#audio.createMediaStreamSource(this.#media).connect(capture).connect(this.#audio.destination);
+      status('Connecting…');
+      this.#connect(url);
+    } catch (error) {
+      this.end(`Could not start: ${error.message}`);
+    }
+  }
+
+  end(reason) {
+    if (this.#ended) return;
+    this.#ended = true;
+    this.agent.stop();
+    note('stopped', { reason });
+    this.#closeMicrophone();
+    const socket = this.#socket;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'session.close' }));
+      setTimeout(() => socket.close(), CLOSE_TIMEOUT_MS);
+    } else socket?.close();
+    session = null;
+    status(reason);
+    showRunning(false);
+  }
+
+  #connect(url) {
+    const socket = new WebSocket(url);
+    this.#socket = socket;
+    socket.onopen = () => socket.send(JSON.stringify(sessionUpdate(this.model, SAMPLE_RATE)));
+    const refused = `${url.host} did not open a session.`;
+    setTimeout(() => !this.ready && this.end(refused), OPEN_TIMEOUT_MS);
+    socket.onclose = () => this.end(this.ready ? 'The server closed the connection.' : refused);
+    socket.onmessage = ({ data }) => {
+      if (session && session !== this) return;
+      const event = JSON.parse(data);
+      if (event.type === 'session.closed' || event.type === 'session.expired') {
+        socket.close();
+        this.end(`The server closed the session${event.reason ? ` (${event.reason})` : ''}.`);
+      } else if (this.ready) {
+        this.agent.handle(event);
+      } else if (event.type === 'error') {
+        const { code, message } = errorOf(event);
+        this.end(code === 'resource_exhausted' ? SERVER_BUSY : `The server refused the session: ${message}`);
+      } else if (event.type === 'session.created') this.#begin(event.session?.capabilities ?? {});
+    };
+  }
+
+  #begin(capabilities) {
+    if (this.#ended) return;
+    if (capabilities.tool_mode !== 'declared' || !capabilities.supports_image_input) {
+      this.end('This model cannot take both screenshots and a click tool.');
+      return;
+    }
+    this.ready = true;
+    note('session_ready', { model: this.model });
+    this.agent.start();
+    status('Listening');
+  }
+
+  #send(event) {
+    if (this.#socket?.readyState === WebSocket.OPEN) this.#socket.send(JSON.stringify(event));
+  }
+
+  #sendAudio(pcm) {
+    if (!this.ready || this.#ended) return;
+    if (this.#socket.bufferedAmount > MAX_UNSENT_BYTES) {
+      this.end('The connection is too slow for live audio.');
+      return;
+    }
+    this.#send({ type: 'input_audio_buffer.append', audio: btoa(String.fromCharCode(...new Uint8Array(pcm))) });
+  }
+
+  #closeMicrophone() {
+    for (const track of this.#media?.getTracks() ?? []) track.stop();
+    if (this.#audio?.state !== 'closed') this.#audio?.close();
+  }
+}
+
+function showRunning(running) {
+  byId('start').disabled = running;
+  byId('stop').disabled = !running;
+  byId('settings').disabled = running;
+  byId('download').disabled = running || trace.length === 0;
+  byId('status').focus();
+}
+
+byId('controls').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (session) return;
+  trace = [];
+  changedAt = null;
+  byId('marker').hidden = true;
+  byId('log').replaceChildren();
+  session = new Session(byId('model').value.trim());
+  showRunning(true);
+  session.open(byId('server').value.trim());
+});
+
+const stop = () => session?.end('Stopped');
+byId('stop').addEventListener('click', stop);
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') stop();
+});
+
+window.addEventListener('pagehide', stop);
+
+byId('download').addEventListener('click', () => {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(trace, null, 2)], { type: 'application/json' }));
+  link.download = 'vlive-trace.json';
+  link.click();
+  URL.revokeObjectURL(link.href);
+});

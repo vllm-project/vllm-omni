@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+const { after, before, test } = require('node:test');
+const { chromium } = require('playwright');
+
+const APP = path.resolve(__dirname, '../../apps/vlive/web');
+let browser, server, origin;
+
+before(async () => {
+  server = http.createServer((request, response) => {
+    const file = path.join(APP, request.url === '/' ? 'index.html' : path.basename(request.url));
+    response.setHeader('Content-Type', file.endsWith('.html') ? 'text/html' : 'text/javascript');
+    response.end(fs.readFileSync(file));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  origin = `http://127.0.0.1:${server.address().port}`;
+  browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH || undefined,
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],
+  });
+});
+
+after(async () => {
+  await browser?.close();
+  server?.close();
+});
+
+async function findBlue(page, url) {
+  return page.evaluate(async (source) => {
+    const image = await createImageBitmap(await (await fetch(source)).blob());
+    const context = new OffscreenCanvas(image.width, image.height).getContext('2d');
+    context.drawImage(image, 0, 0);
+    const { data } = context.getImageData(0, 0, image.width, image.height);
+    let [count, x, y] = [0, 0, 0];
+    for (let index = 0; index < data.length; index += 4) {
+      if (data[index] > 90 || data[index + 2] < 180) continue;
+      count += 1;
+      x += (index / 4) % image.width;
+      y += Math.floor(index / 4 / image.width);
+    }
+    return { x: Math.round((1000 * x) / count / image.width), y: Math.round((1000 * y) / count / image.height) };
+  }, url);
+}
+
+async function open(t, { speech = true, answers = 100, refusal = null, silent = false, clock = silent, capabilities = { tool_mode: 'declared', supports_image_input: true } } = {}) {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const fake = { page, audio: 0, results: [], types: [], url: null, call: null, socket: null };
+  let screenshot = null;
+  let responses = 0;
+
+  fake.call = async () => {
+    const id = `call_${++responses}`;
+    const item = { type: 'function_call', name: 'click', call_id: id, arguments: JSON.stringify(await findBlue(page, screenshot)) };
+    fake.socket.send(JSON.stringify({ type: 'response.output_item.done', item }));
+  };
+  const respond = async () => {
+    const send = (event) => fake.socket.send(JSON.stringify(event));
+    send({ type: 'response.created', response: {} });
+    if (responses >= answers) return;
+    await fake.call();
+    send({ type: 'response.done', response: { status: 'completed' } });
+  };
+
+  await page.routeWebSocket(/\/v1\/realtime/, (socket) => {
+    fake.socket = socket;
+    fake.url = new URL(socket.url());
+    socket.onMessage(async (data) => {
+      const event = JSON.parse(data);
+      const send = (reply) => socket.send(JSON.stringify(reply));
+      fake.types.push(event.type);
+      if (event.type === 'session.update') {
+        fake.session = event.session;
+        if (!silent) send(refusal ?? { type: 'session.created', session: { capabilities } });
+      } else if (event.type === 'input_audio_buffer.append') {
+        assert.equal(Buffer.from(event.audio, 'base64').length, 1024);
+        fake.loudest = Math.max(fake.loudest ?? 0, ...new Int16Array(new Uint8Array(Buffer.from(event.audio, 'base64')).buffer));
+        fake.audio += 1;
+        if (speech && fake.audio === 20) send({ type: 'input_audio_buffer.speech_started' });
+        if (speech && fake.audio === 40) {
+          send({ type: 'input_audio_buffer.speech_stopped' });
+          await respond();
+        }
+      } else if (event.type === 'conversation.item.create') {
+        if (event.item.type === 'message') screenshot = event.item.content[0].image_url;
+        else fake.results.push(event.item.output);
+        send({ type: 'conversation.item.created', item: event.item });
+      } else if (event.type === 'response.create') await respond();
+      else if (event.type === 'session.close') fake.closed = true;
+    });
+  });
+  await page.addInitScript(() => {
+    const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (options) => (window.microphone = await getUserMedia(options));
+    window.WebSocket = class extends WebSocket {
+      constructor(url) {
+        super(url);
+        window.socket = this;
+      }
+    };
+  });
+  if (clock) await page.clock.install();
+  await page.goto(origin);
+  await page.getByRole('button', { name: 'Start' }).click();
+  return fake;
+}
+
+const log = (page, text) => page.locator('#log li', { hasText: text });
+
+async function savedTrace(page) {
+  const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Save trace' }).click()]);
+  return JSON.parse(fs.readFileSync(await download.path(), 'utf8'));
+}
+
+test('follows the blue square three times, then Stop blocks a late click', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { answers: 3 });
+  const { page } = fake;
+  await log(page, 'blue square').nth(2).waitFor();
+  await page.waitForFunction(() => document.getElementById('marker').hidden);
+  assert.equal(fake.url.pathname, '/v1/realtime');
+  assert.equal(fake.url.searchParams.get('duplex'), '1');
+  assert.equal(fake.url.searchParams.get('autostart'), '0');
+  assert.equal(fake.session.tools[0].name, 'click');
+  assert.equal(fake.session.sample_rate_hz, 16000);
+  assert.ok(fake.loudest > 1000, 'the fake microphone was heard');
+
+  await page.keyboard.press('Escape');
+  await fake.call();
+  await log(page, 'the session had stopped').waitFor();
+  assert.equal(await page.evaluate(() => window.microphone.getAudioTracks()[0].readyState), 'ended');
+  assert.equal(fake.closed, true);
+
+  const trace = await savedTrace(page);
+  const clicks = trace.filter((row) => row.kind === 'click');
+  assert.deepEqual(clicks.map((row) => row.outcome), ['hit', 'hit', 'hit', 'after_stop']);
+  assert.deepEqual(clicks.slice(0, 3).map((row) => row.layout), [0, 1, 2]);
+  assert.ok(clicks.slice(0, 3).every((row) => row.since_change_ms > 0));
+  assert.deepEqual(fake.results, ['ok', 'ok', 'ok']);
+  assert.ok(!JSON.stringify(trace).includes('base64'), 'the trace holds no media');
+});
+
+test('a click by the user moves the squares and shows them to the model', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { speech: false });
+  const { page } = fake;
+  await page.getByText('Listening').waitFor();
+  const screenshots = () => fake.types.filter((type) => type === 'conversation.item.create').length;
+  assert.equal(screenshots(), 1);
+  const blue = await findBlue(page, await page.evaluate(() => document.getElementById('screen').toDataURL('image/png')));
+  const box = await page.locator('#screen').boundingBox();
+  await page.mouse.click(box.x + (box.width * blue.x) / 1000, box.y + (box.height * blue.y) / 1000);
+  await log(page, 'You clicked the blue square').waitFor();
+  await page.waitForFunction(() => document.getElementById('marker').hidden);
+  await page.waitForTimeout(100);
+  assert.equal(screenshots(), 2);
+  await page.getByRole('button', { name: 'Stop' }).click();
+  await page.getByRole('status').filter({ hasText: 'Stopped' }).waitFor();
+  await page.waitForTimeout(100);
+  assert.equal(fake.closed, true);
+});
+
+test('a new session starts clean and ignores the one before', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { speech: false });
+  const { page } = fake;
+  await page.getByText('Listening').waitFor();
+  const box = await page.locator('#screen').boundingBox();
+  await page.mouse.click(box.x + box.width / 4, box.y + box.height / 3);
+  await log(page, 'no square was there').waitFor();
+  assert.equal(await page.locator('#marker').isVisible(), true);
+  const before = fake.socket;
+  await page.getByRole('button', { name: 'Stop' }).click();
+  await page.getByRole('button', { name: 'Start' }).click();
+  await page.getByText('Listening').waitFor();
+  const late = { type: 'function_call', name: 'click', call_id: 'late', arguments: '{"x": 500, "y": 500}' };
+  before.send(JSON.stringify({ type: 'response.output_item.done', item: late }));
+  await page.waitForTimeout(100);
+  assert.equal(await page.locator('#marker').isVisible(), false);
+  assert.equal(await page.locator('#log li').count(), 0);
+});
+
+for (const [name, press] of [
+  ['double click', (button) => button.dblclick()],
+  ['double Enter', async (button) => (await button.press('Enter'), await button.page().keyboard.press('Enter'))],
+]) {
+  test(`a ${name} on Start or Stop acts once`, { timeout: 30_000 }, async (t) => {
+    const { page } = await open(t, { speech: false });
+    await page.getByText('Listening').waitFor();
+    await press(page.locator('#stop'));
+    await page.waitForTimeout(300);
+    assert.equal(await page.getByRole('status').textContent(), 'Stopped');
+    await press(page.locator('#start'));
+    await page.getByText('Listening').waitFor();
+    await page.waitForTimeout(300);
+    assert.equal(await page.getByRole('button', { name: 'Stop' }).isEnabled(), true);
+  });
+}
+
+test('a session that opened keeps running after the time limit for opening', { timeout: 30_000 }, async (t) => {
+  const { page } = await open(t, { speech: false, clock: true });
+  await page.getByText('Listening').waitFor();
+  await page.clock.fastForward(30_000);
+  await page.waitForTimeout(100);
+  assert.equal(await page.getByRole('button', { name: 'Stop' }).isEnabled(), true);
+});
+
+test('an address without ws:// or http:// does not start a session', { timeout: 30_000 }, async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.goto(origin);
+  await page.locator('#server').fill('localhost:8091');
+  await page.getByRole('button', { name: 'Start' }).click();
+  await page.waitForTimeout(100);
+  assert.equal(await page.getByRole('status').textContent(), 'Ready');
+  assert.equal(await page.locator('#server').evaluate((input) => input.validity.patternMismatch), true);
+});
+
+test('leaving the page closes the session', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { speech: false });
+  await fake.page.getByText('Listening').waitFor();
+  await fake.page.evaluate(() => window.dispatchEvent(new Event('pagehide')));
+  await fake.page.waitForTimeout(100);
+  assert.equal(fake.closed, true);
+});
+
+test('Stop during the microphone prompt releases the microphone and never connects', { timeout: 30_000 }, async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  let connected = false;
+  await page.routeWebSocket(/\/v1\/realtime/, () => (connected = true));
+  await page.addInitScript(() => {
+    const getUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    const allowed = new Promise((resolve) => (window.allow = resolve));
+    navigator.mediaDevices.getUserMedia = async (options) => {
+      await allowed;
+      return (window.microphone = await getUserMedia(options));
+    };
+  });
+  await page.goto(origin);
+  await page.getByRole('button', { name: 'Start' }).click();
+  await page.getByRole('button', { name: 'Stop' }).click();
+  await page.evaluate(() => window.allow());
+  await page.waitForFunction(() => window.microphone?.getAudioTracks()[0].readyState === 'ended');
+  assert.equal(connected, false);
+});
+
+for (const [name, options, act, message] of [
+  ['a lost connection', {}, (fake) => fake.socket.close(), 'The server closed the connection.'],
+  ['an expired session', {}, (fake) => fake.socket.send(JSON.stringify({ type: 'session.expired', reason: 'idle_ttl_expired' })), 'The server closed the session (idle_ttl_expired).'],
+  ['an unplugged microphone', {}, ({ page }) => page.evaluate(() => window.microphone.getAudioTracks()[0].dispatchEvent(new Event('ended'))), 'The microphone was disconnected.'],
+  ['a slow connection', {}, ({ page }) => page.evaluate(() => Object.defineProperty(window.socket, 'bufferedAmount', { value: 1e6 })), 'too slow for live audio'],
+  ['a server that never answers', { silent: true }, ({ page }) => page.clock.fastForward(30_000), 'did not open a session.'],
+  ['a model without tools', { capabilities: { tool_mode: 'none', supports_image_input: false } }, () => {}, 'This model cannot take both'],
+  ['a busy server', { refusal: { type: 'error', error: { code: 'resource_exhausted', message: 'duplex_session_capacity_exhausted: limit=1' } } }, () => {}, 'busy with another session'],
+  ['a server without duplex', { refusal: { type: 'error', code: 'unsupported', error: 'VAD realtime is not enabled' } }, () => {}, 'refused the session: VAD realtime is not enabled'],
+]) {
+  test(`${name} ends the session with a reason`, { timeout: 30_000 }, async (t) => {
+    const fake = await open(t, options);
+    if (options.silent) await fake.page.getByText('Connecting…').waitFor();
+    else if (!options.refusal && !options.capabilities) await fake.page.getByText('Listening').waitFor();
+    await act(fake);
+    await fake.page.getByRole('status').filter({ hasText: message }).waitFor();
+    assert.equal(await fake.page.getByRole('button', { name: 'Start' }).isEnabled(), true);
+  });
+}
+
+test('a refused microphone never opens a connection', { timeout: 30_000 }, async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  let connected = false;
+  await page.routeWebSocket(/\/v1\/realtime/, () => (connected = true));
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = async () => {
+      throw new DOMException('Permission denied', 'NotAllowedError');
+    };
+  });
+  await page.goto(origin);
+  await page.getByRole('button', { name: 'Start' }).click();
+  await page.getByRole('status').filter({ hasText: 'Permission denied' }).waitFor();
+  assert.equal(connected, false);
+});

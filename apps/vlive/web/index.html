@@ -1,0 +1,158 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>vLive browser demo</title>
+    <link rel="icon" href="data:," />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --line: light-dark(#d5d8de, #3a3e47);
+        --muted: light-dark(#5b6170, #a3a9b8);
+        --accent: light-dark(#2453d6, #8fabff);
+      }
+      body {
+        margin: 0 auto;
+        max-width: 1080px;
+        padding: 24px;
+        font: 100%/1.5 system-ui, sans-serif;
+      }
+      h1 {
+        margin: 0;
+        font-size: 1.4rem;
+      }
+      p {
+        margin: 4px 0 20px;
+        color: var(--muted);
+      }
+      main {
+        display: grid;
+        grid-template-columns: minmax(0, 640px) minmax(260px, 1fr);
+        gap: 24px;
+      }
+      #stage {
+        position: relative;
+        align-self: start;
+        line-height: 0;
+      }
+      canvas {
+        width: 100%;
+        border-radius: 8px;
+        outline: 1px solid var(--line);
+        cursor: pointer;
+      }
+      #marker {
+        position: absolute;
+        width: 22px;
+        height: 22px;
+        translate: -50% -50%;
+        border: 3px solid #fff;
+        border-radius: 50%;
+        background: #111;
+        pointer-events: none;
+      }
+      #marker[data-by='user'] {
+        border-style: dashed;
+      }
+      #status {
+        margin: 0 0 12px;
+        color: inherit;
+        font-size: 1.15rem;
+        font-weight: 600;
+      }
+      button {
+        padding: 8px 20px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: none;
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      #start {
+        border-color: var(--accent);
+        color: var(--accent);
+      }
+      #stop {
+        border-color: #c62828;
+        background: #c62828;
+        color: #fff;
+      }
+      fieldset {
+        margin: 16px 0;
+        padding: 0;
+        border: 0;
+      }
+      label {
+        display: block;
+        margin-top: 8px;
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+      input {
+        box-sizing: border-box;
+        width: 100%;
+        padding: 6px 8px;
+        font: inherit;
+      }
+      #log {
+        height: 220px;
+        margin: 0;
+        padding: 0;
+        overflow-y: auto;
+        border-block: 1px solid var(--line);
+        font-size: 0.9rem;
+        list-style: none;
+      }
+      #log li {
+        padding: 5px 0;
+      }
+      @media (max-width: 760px) {
+        main {
+          grid-template-columns: 1fr;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <h1>vLive browser demo</h1>
+    <p>
+      Press Start and say “Keep clicking the blue square every time it moves.” You can also click a square yourself. Stop
+      or Esc ends the model's control at once.
+    </p>
+    <main>
+      <div id="stage">
+        <canvas id="screen" role="img" aria-label="Four coloured squares that move when one is clicked"></canvas>
+        <span id="marker" hidden></span>
+      </div>
+      <form id="controls">
+        <div id="status" role="status" tabindex="-1">Ready</div>
+        <button id="start">Start</button>
+        <button id="stop" type="button" disabled>Stop</button>
+        <button id="download" type="button" disabled>Save trace</button>
+        <fieldset id="settings">
+          <label for="server">vLLM-Omni server</label>
+          <input
+            id="server"
+            type="url"
+            pattern="(ws|http)s?://.+"
+            title="Start with ws:// or wss://"
+            value="ws://localhost:8091"
+            required
+          />
+          <label for="model">Model</label>
+          <input id="model" value="Qwen/Qwen3-Omni-30B-A3B-Instruct" required />
+        </fieldset>
+        <ul id="log" aria-label="Clicks and messages"></ul>
+      </form>
+    </main>
+    <script type="module" src="main.mjs"></script>
+  </body>
+</html>
