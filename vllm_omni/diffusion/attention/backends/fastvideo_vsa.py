@@ -32,7 +32,7 @@ logger = init_logger(__name__)
 if not hasattr(torch.ops.vllm_omni, "fastvideo_vsa_bshd"):
 
     @torch.library.custom_op("vllm_omni::fastvideo_vsa_bshd", mutates_args=())
-    def _fastvideo_vsa_bshd_op(
+    def _fastvideo_vsa_bshd_custom_op(
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
@@ -57,7 +57,7 @@ if not hasattr(torch.ops.vllm_omni, "fastvideo_vsa_bshd"):
             compress_attn_weight=compress_attn_weight if compress_attn_weight.numel() else None,
         )
 
-    @_fastvideo_vsa_bshd_op.register_fake
+    @_fastvideo_vsa_bshd_custom_op.register_fake
     def _(
         query,
         key,

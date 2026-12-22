@@ -77,7 +77,7 @@ def split_tile128_map(block_map: torch.Tensor, block_sizes: torch.Tensor) -> tup
 if not hasattr(torch.ops.vllm_omni, "fastvideo_block_sparse_attn_bshd"):
 
     @torch.library.custom_op("vllm_omni::fastvideo_block_sparse_attn_bshd", mutates_args=())
-    def fastvideo_block_sparse_attn_bshd(
+    def _fastvideo_block_sparse_attn_bshd_custom_op(
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
@@ -150,7 +150,7 @@ if not hasattr(torch.ops.vllm_omni, "fastvideo_block_sparse_attn_bshd"):
             out = torch.nn.functional.pad(out, (0, 0, 0, 0, 0, query.shape[1] - out.shape[1]))
         return out
 
-    @fastvideo_block_sparse_attn_bshd.register_fake
+    @_fastvideo_block_sparse_attn_bshd_custom_op.register_fake
     def _(query, key, value, block_map, variable_block_sizes, logical_blocks, block_size=64):
         del key, value, block_map, variable_block_sizes, logical_blocks, block_size
         return torch.empty_like(query)
