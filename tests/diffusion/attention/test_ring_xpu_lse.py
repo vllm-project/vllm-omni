@@ -35,6 +35,36 @@ def test_xpu_sdpa_op_type(op_type, dtype, causal, q_len, kv_len, expected):
     assert ring_kernels._xpu_sdpa_op_type(op_type, dtype, causal, q_len, kv_len) == expected
 
 
+@torch.library.custom_op("vllm_omni_test::flash_probe_without_sycltla", mutates_args=())
+def _flash_probe_without_sycltla(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    raise RuntimeError("flash_attention_forward: Torch XPU was not compiled with SYCLTLA support.")
+
+
+@_flash_probe_without_sycltla.register_fake
+def _(q, k, v):
+    return torch.empty_like(q)  # like the aten flash op: its fake kernel never raises
+
+
+@pytest.mark.cpu
+def test_xpu_has_aten_flash_is_a_constant_under_torch_compile(monkeypatch):
+    # The ring loop runs inside regional torch.compile. Traced on fake tensors the probe never raised, so a
+    # torch build without SYCL-TLA compiled the missing flash op in and failed at run time.
+    monkeypatch.setattr(ring_kernels, "_FLASH_PROBE_DEVICE", "cpu")
+    monkeypatch.setattr(ring_kernels, "_scaled_dot_product_flash_attention", _flash_probe_without_sycltla)
+    ring_kernels._probe_xpu_aten_flash.cache_clear()
+    torch._dynamo.reset()
+
+    @torch.compile(backend="eager", fullgraph=True)
+    def pick(x):
+        return x + 1 if ring_kernels._xpu_has_aten_flash() else x - 1
+
+    try:
+        assert torch.equal(pick(torch.zeros(2)), -torch.ones(2))
+    finally:
+        ring_kernels._probe_xpu_aten_flash.cache_clear()
+        torch._dynamo.reset()
+
+
 @pytest.mark.cpu
 def test_xpu_sdpa_op_type_without_aten_flash():
     # Torch XPU builds without SYCL-TLA have no aten flash op; bf16 then takes the math path too.
@@ -94,4 +124,5 @@ def test_xpu_ring_kernel_merge_matches_full_attention(dtype):
         q.transpose(1, 2).float(), k.transpose(1, 2).float(), v.transpose(1, 2).float(), scale=scale
     ).transpose(1, 2)
     tol = 1e-4 if dtype == torch.float32 else 2e-2
+    assert out is not None
     torch.testing.assert_close(out.float(), ref, atol=tol, rtol=tol)

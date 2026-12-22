@@ -454,15 +454,30 @@ class KloxSageV3RingAccumulator:
         return self.out, self.lse / _LOG2_E
 
 
+# Device of the flash probe below; a module constant so CPU tests can run the probe.
+_FLASH_PROBE_DEVICE = "xpu"
+
+
 @functools.cache
-def _xpu_has_aten_flash() -> bool:
-    """Whether this torch build has the XPU aten flash SDPA op (it needs SYCL-TLA; some builds lack it)."""
-    q = torch.zeros(1, 1, 16, 64, device="xpu", dtype=torch.bfloat16)
+def _probe_xpu_aten_flash() -> bool:
+    q = torch.zeros(1, 1, 16, 64, device=_FLASH_PROBE_DEVICE, dtype=torch.bfloat16)
     try:
         _scaled_dot_product_flash_attention(q, q, q)
     except RuntimeError:
         return False
     return True
+
+
+@torch.compiler.assume_constant_result
+def _xpu_has_aten_flash() -> bool:
+    """Whether this torch build has the XPU aten flash SDPA op (it needs SYCL-TLA; some builds lack it).
+
+    The ring loop calls this inside the DiT's regional torch.compile. Traced, the probe runs on fake
+    tensors that never raise, so a torch build without SYCL-TLA compiled the flash op in and failed at
+    run time. Dynamo evaluates this function eagerly as a constant instead; the marker must sit on a
+    plain function, because Dynamo ignores it on a ``functools.cache`` wrapper and traces through.
+    """
+    return _probe_xpu_aten_flash()
 
 
 def _xpu_sdpa_op_type(
