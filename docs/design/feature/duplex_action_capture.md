@@ -238,8 +238,9 @@ mixed weights.
 `DuplexWeightSyncFence`, owned by the session manager behind one lock, is the
 engine-side enforcement of the second invariant. `DuplexOmni` arms it around
 every fenced entry point — `start_weight_update(update_id)`,
-`update_weights(update_info)`, `finish_weight_update(weight_version)`,
-`add_lora(lora_request)` and `remove_lora(adapter_id)` — and refuses the call
+`update_weights(update_info)`, `finish_weight_update(weight_version, update_id)`,
+`abort_weight_update(update_id)`, `add_lora(lora_request)` and
+`remove_lora(adapter_id)` — and refuses the call
 while any session is *appending*. A session is appending once one of its stage
 submits completed or while one is in flight, until its stage cleanup completes;
 a session that is closing, draining, or awaiting cleanup retry stays appending.
