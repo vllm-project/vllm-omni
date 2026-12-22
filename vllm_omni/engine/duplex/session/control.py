@@ -405,6 +405,9 @@ class SessionControl:
             # here is still a rejection: the session has not adopted anything.
             projector = self._out.require_projector()
             projector.apply_session_defaults(payload)
+        except DuplexConfigError as exc:
+            self._out.emit_error(exc.code, str(exc), event_id=realtime_event_id)
+            return
         except Exception as exc:
             self._out.emit_error("internal_error", str(exc), event_id=realtime_event_id)
             return
