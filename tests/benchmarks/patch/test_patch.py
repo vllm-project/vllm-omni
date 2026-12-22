@@ -1170,7 +1170,7 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
     """
     import itertools
 
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     if save_audio:
         monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
@@ -1185,7 +1185,7 @@ async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
         prompt_len=10,
         output_len=20,
     )
-    header = _create_wav_header(48000, 1, 16)
+    header = create_wav_header(48000, 1, 16)
     assert len(header) == 44
     wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
     mock_response = MockResponse(200, [wav_bytes[:8], wav_bytes[8:64], wav_bytes[64:]])
@@ -1231,7 +1231,7 @@ async def test_wer_capture_on_wav_stream_passes_data_chunk_only(mocker: MockerFi
     44-byte fixture). Detected WAV: the normalizer receives only the data
     chunk, so the audio scored is the audio the server synthesized.
     """
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     monkeypatch.setenv("SEED_TTS_WER_EVAL", "1")
     request_input = MixRequestFuncInput(
@@ -1244,7 +1244,7 @@ async def test_wer_capture_on_wav_stream_passes_data_chunk_only(mocker: MockerFi
         seed_tts_row=True,
     )
     payload = _pcm_s16le_sine(0.5, 0.25)  # 12000 s16 frames
-    wav_bytes = _create_wav_header(48000, 1, 16) + payload
+    wav_bytes = create_wav_header(48000, 1, 16) + payload
     mock_response = MockResponse(200, [wav_bytes[:8], wav_bytes[8:64], wav_bytes[64:]])
     mock_session = mocker.AsyncMock()
     mock_session.post = mocker.MagicMock(return_value=mock_response)
@@ -1281,7 +1281,7 @@ async def test_continuity_starts_at_the_first_pcm_chunk_for_wav_streams(
     """
     import itertools
 
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     if save_audio:
         monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
@@ -1296,7 +1296,7 @@ async def test_continuity_starts_at_the_first_pcm_chunk_for_wav_streams(
         prompt_len=10,
         output_len=20,
     )
-    header = _create_wav_header(48000, 1, 16)
+    header = create_wav_header(48000, 1, 16)
     assert len(header) == 44
     wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
     chunks = [wav_bytes[:44], wav_bytes[44:24044], wav_bytes[24044:]]
@@ -1329,7 +1329,7 @@ async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 ):
     """A partial PCM frame must not start the playback clock or TTFP."""
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     request_input = RequestFuncInput(
         model="test-model",
@@ -1339,7 +1339,7 @@ async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
         prompt_len=10,
         output_len=20,
     )
-    header = _create_wav_header(48000, 1, 16)
+    header = create_wav_header(48000, 1, 16)
     assert len(header) == 44
     wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
     chunks = [wav_bytes[:45], wav_bytes[45:24046], wav_bytes[24046:]]
@@ -1361,7 +1361,7 @@ async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
 @pytest.mark.parametrize("stream_len", [44, 45])
 async def test_zero_complete_frame_wav_streams_are_rejected(mocker: MockerFixture, monkeypatch, stream_len):
     """A WAV stream that ends with zero complete frames must fail."""
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     request_input = RequestFuncInput(
         model="test-model",
@@ -1371,7 +1371,7 @@ async def test_zero_complete_frame_wav_streams_are_rejected(mocker: MockerFixtur
         prompt_len=10,
         output_len=20,
     )
-    stream = _create_wav_header(48000, 1, 16) + _pcm_s16le_sine(0.5, 0.25)
+    stream = create_wav_header(48000, 1, 16) + _pcm_s16le_sine(0.5, 0.25)
     mock_session = mocker.AsyncMock()
     mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [stream[:stream_len]]))
 
@@ -1576,7 +1576,7 @@ async def test_export_off_wav_accounting_matches_export_on(mocker: MockerFixture
 
 @pytest.mark.asyncio
 async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: MockerFixture, monkeypatch):
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
     buf = io.BytesIO()
@@ -1605,7 +1605,7 @@ async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: 
         ("partial-frame", partial_frame_wav, "incomplete final PCM frame"),
         (
             "placeholder-header-only",
-            _create_wav_header(48000, 1, 16)[:44],
+            create_wav_header(48000, 1, 16)[:44],
             "no complete PCM frame",
         ),
     ):
@@ -1620,13 +1620,13 @@ async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: 
 async def test_stream_crossing_the_capture_cap_keeps_metrics_and_skips_export(
     mocker: MockerFixture, monkeypatch, tmp_path, caplog
 ):
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
     patch._BENCH_AUDIO_SAVE_INDEX = count(1)
     patch._BENCH_AUDIO_RUN_DIRS.clear()
     monkeypatch.setattr(patch, "_BENCH_AUDIO_PENDING_BYTE_CAP", 1024)
-    header = bytearray(_create_wav_header(48000, 1, 16))
+    header = bytearray(create_wav_header(48000, 1, 16))
     header[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
     stream = bytes(header) + _pcm_s16le_sine(0.5, 0.25)
     request_input = RequestFuncInput(
@@ -1656,7 +1656,7 @@ async def test_stream_crossing_the_capture_cap_keeps_metrics_and_skips_export(
 
 @pytest.mark.asyncio
 async def test_capture_and_pending_save_share_one_budget(mocker: MockerFixture, monkeypatch, tmp_path, caplog):
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
     patch._BENCH_AUDIO_SAVE_INDEX = count(1)
@@ -1674,7 +1674,7 @@ async def test_capture_and_pending_save_share_one_budget(mocker: MockerFixture, 
         str(tmp_path), held, request_tag="req-held", sample_rate=48000, channels=1, sample_width=2, prompt="held"
     )
     assert patch._BENCH_AUDIO_PENDING_BYTES == len(held)
-    header = bytearray(_create_wav_header(48000, 1, 16))
+    header = bytearray(create_wav_header(48000, 1, 16))
     header[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
     stream = bytes(header) + _pcm_s16le_sine(0.5, 0.25)
     request_input = RequestFuncInput(
@@ -1709,13 +1709,13 @@ async def test_capture_and_pending_save_share_one_budget(mocker: MockerFixture, 
 async def test_failed_stream_releases_its_reservation_for_the_next_export(
     mocker: MockerFixture, monkeypatch, tmp_path, caplog
 ):
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
     patch._BENCH_AUDIO_SAVE_INDEX = count(1)
     patch._BENCH_AUDIO_RUN_DIRS.clear()
     monkeypatch.setattr(patch, "_BENCH_AUDIO_PENDING_BYTE_CAP", 32768)
-    header = bytearray(_create_wav_header(48000, 1, 16))
+    header = bytearray(create_wav_header(48000, 1, 16))
     header[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
     stream = bytes(header) + _pcm_s16le_sine(0.5, 0.25)
 
@@ -1766,13 +1766,13 @@ async def test_failed_stream_releases_its_reservation_for_the_next_export(
 async def test_cancelling_a_stream_releases_the_budget_for_the_next_export(
     mocker: MockerFixture, monkeypatch, tmp_path
 ):
-    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 
     monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
     patch._BENCH_AUDIO_SAVE_INDEX = count(1)
     patch._BENCH_AUDIO_RUN_DIRS.clear()
     monkeypatch.setattr(patch, "_BENCH_AUDIO_PENDING_BYTE_CAP", 32768)
-    header = bytearray(_create_wav_header(48000, 1, 16))
+    header = bytearray(create_wav_header(48000, 1, 16))
     header[40:44] = (0xFFFFFFFF).to_bytes(4, "little")
     stream = bytes(header) + _pcm_s16le_sine(0.5, 0.25)
     request_input = RequestFuncInput(
