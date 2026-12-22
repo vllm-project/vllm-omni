@@ -12,7 +12,6 @@ import torch
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers import linear
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-from vllm.model_executor.layers.utils import default_unquantized_gemm
 from vllm.platforms import current_platform
 
 from tests.helpers.mark import hardware_test
@@ -37,7 +36,11 @@ pytestmark = [pytest.mark.local_model, pytest.mark.diffusion]
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA dispatch smoke test")
-def test_tiny_flux_runs_requested_backends(tmp_path, mocker):
+def test_tiny_flux_runs_requested_backends(tmp_path, mocker, monkeypatch):
+    from vllm import envs
+    from vllm.model_executor.layers.utils import cuda_unquantized_gemm
+
+    monkeypatch.setitem(vars(envs), "VLLM_BATCH_INVARIANT", False)
     stage = VllmOmniDiffusionStageConfig(
         stage_pipeline_config=StagePipelineConfig(
             stage_id=0,
@@ -50,7 +53,7 @@ def test_tiny_flux_runs_requested_backends(tmp_path, mocker):
             "diffusion_attention_config": {"default": "TORCH_SDPA"},
         },
     )
-    args = build_engine_args_dict_from_omni_stage_config(stage, model="unused")
+    args = build_engine_args_dict_from_omni_stage_config(stage, model=str(tmp_path))
     od_config = OmniDiffusionConfig.from_kwargs(
         **extract_diffusion_stage_config_kwargs(
             args,
@@ -90,20 +93,17 @@ def test_tiny_flux_runs_requested_backends(tmp_path, mocker):
             for parameter in model.parameters():
                 parameter.normal_(mean=0.0, std=0.02, generator=generator)
 
-        calls = []
-        handles = []
-        linears = []
+        gemms = {}
         attentions = []
         for name, layer in model.named_modules():
             if isinstance(getattr(layer, "quant_method", None), UnquantizedLinearMethod):
-                assert layer.quant_method._gemm_impl is default_unquantized_gemm
-                linears.append(name)
-                handles.append(layer.register_forward_hook(lambda module, inputs, output: calls.append(module)))
+                assert layer.quant_method._gemm_impl is cuda_unquantized_gemm
+                gemms[layer] = mocker.spy(layer.quant_method, "_gemm_impl")
             if isinstance(layer, Attention):
                 assert isinstance(layer.attention, SDPAImpl)
                 attentions.append(name)
-        assert linears and attentions
-        assert dispatch.call_count == len(linears)
+        assert gemms and attentions
+        assert dispatch.call_count == len(gemms)
         assert all(call.args == ("torch",) for call in dispatch.call_args_list)
 
         def random_tensor(*shape):
@@ -119,13 +119,12 @@ def test_tiny_flux_runs_requested_backends(tmp_path, mocker):
         )
         with torch.inference_mode(), set_forward_context(vllm_config=config, omni_diffusion_config=od_config):
             output = model(**inputs).sample
-        for handle in handles:
-            handle.remove()
-        assert len(calls) >= len(linears)
+        for layer, gemm in gemms.items():
+            assert gemm.called and gemm.call_args.args[0] is layer
         assert output.shape == (1, 4, 64)
         assert torch.isfinite(output).all()
         print(
-            f"Tiny FLUX: {len(linears)} real linear layers executed; GEMM=default_unquantized_gemm; "
+            f"Tiny FLUX: {len(gemms)} real linear layers executed; GEMM=cuda_unquantized_gemm; "
             f"{len(attentions)} attention layers=SDPAImpl; output={tuple(output.shape)} finite"
         )
     finally:
