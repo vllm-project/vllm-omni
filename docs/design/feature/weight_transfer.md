@@ -92,11 +92,14 @@ and drain outstanding chunks before retrying.
 The frontend uses deployment configuration to include subprocess diffusion
 stages even when a client is offline. A missing replica before start returns
 HTTP 503 without reserving a session. Retry when all replicas are available.
-The frontend records the participating replicas at start and checks the reply
-count for each replica throughout the session. A successful worker method can
-return `None`. Empty replies, explicit rejection, an error on any rank, or a
-changed replica set prevent publication. Replaying a committed finish with a
-different target version returns HTTP 409.
+The frontend records the participating replicas and their managed EngineCores
+at start. For every weight RPC, including start and abort, the LLM stage pool
+collects one result per managed EngineCore and checks each result against the
+configured worker world size before combining replies. This detects a missing
+engine even if it is absent from both start and cleanup. A successful worker
+method can return `None`. Empty replies, explicit rejection, an error on any
+rank, or a changed participant set prevent publication. Replaying a committed
+finish with a different target version returns HTTP 409.
 
 Within one frontend lifetime, each version identifies a single publication.
 The frontend remembers the initial version and all versions published by

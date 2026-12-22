@@ -46,12 +46,13 @@ from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.engine.stage_client import (
+    WEIGHT_TRANSFER_RPC_METHODS,
     DiffusionSubmitKwargs,
     StagePoolClient,
     StagePoolDiffusionClient,
     StagePoolLLMClient,
 )
-from vllm_omni.errors import OmniClientError
+from vllm_omni.errors import OmniClientError, WeightUpdateUnavailableError
 from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionPrompt, OmniSamplingParams
 from vllm_omni.metrics import (
@@ -2373,6 +2374,30 @@ class StagePool:
                 return f"Stage {self.stage_id} replica {replica_id} could not disable first-frame delivery: {ready}"
         return None
 
+    async def _llm_weight_rpc(
+        self,
+        client: StagePoolLLMClient,
+        method: str,
+        timeout: float | None,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> list[bool | None]:
+        """Collect every worker vote before combining internal DP engine results."""
+        engines = tuple(client.core_engines)
+        world_size = self._stage_vllm_config.parallel_config.world_size
+        if not engines or world_size < 1:
+            raise WeightUpdateUnavailableError("No workers available for weight transfer")
+
+        results = await client.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+        if tuple(client.core_engines) != engines or len(results) != len(engines):
+            raise WeightUpdateUnavailableError(f"{method} did not confirm all {len(engines)} EngineCores")
+        for engine, replies in zip(engines, results):
+            if not isinstance(replies, list) or len(replies) != world_size:
+                raise WeightUpdateUnavailableError(
+                    f"{method} expected {world_size} worker replies from EngineCore {engine!r}"
+                )
+        return [reply for replies in results for reply in replies]
+
     async def collective_rpc(
         self,
         replica_id: int,
@@ -2408,6 +2433,9 @@ class StagePool:
                 "error": f"stage {self.stage_id} replica {replica_id} is not attached",
             }
         try:
+            if self.stage_type != "diffusion" and method in WEIGHT_TRANSFER_RPC_METHODS:
+                return await self._llm_weight_rpc(cast(StagePoolLLMClient, client), method, timeout, args, kwargs)
+
             if self.stage_type != "diffusion" and method in self._ENGINE_CORE_CONTROL_ASYNC_METHODS:
                 client_method = getattr(client, f"{method}_async", None)
                 if callable(client_method):

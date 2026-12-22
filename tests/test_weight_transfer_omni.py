@@ -567,6 +567,120 @@ def _omni_with_rpc(rpc):
     return omni
 
 
+def _omni_with_internal_dp():
+    from vllm_omni.engine.stage_engine_core_client import DPLBStageEngineCoreClient
+    from vllm_omni.engine.stage_pool import StagePool
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
+
+    client = object.__new__(DPLBStageEngineCoreClient)
+    client.stage_type = "llm"
+    client.core_engines = [b"engine0", b"engine1"]
+    client.vllm_config = SimpleNamespace(
+        weight_transfer_config={"backend": "ipc"}, parallel_config=SimpleNamespace(world_size=2)
+    )
+    pool = StagePool(stage_id=0, clients=[client], stage_vllm_config=client.vllm_config)
+
+    async def dispatch(method, timeout, args, stage_ids):
+        assert stage_ids == [0]
+        return [await pool.collective_rpc(0, method, timeout, args)]
+
+    omni = object.__new__(AsyncOmni)
+    omni.engine = SimpleNamespace(stage_pools=[pool])
+    omni.collective_rpc = dispatch
+    return omni, client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("foreign_engine", [None, b"engine0", b"engine1"])
+async def test_internal_dp_abort_requires_every_engine(foreign_engine):
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    omni, client = _omni_with_internal_dp()
+
+    async def reply(utility, method, timeout, args, kwargs, *, engine):
+        assert utility == "collective_rpc"
+        assert args == ("A",)
+        if method == "start_weight_update_with_id":
+            return [None, None]
+        assert method == "abort_weight_update"
+        return [True, engine != foreign_engine]
+
+    client._call_utility_async = reply
+    await omni.start_weight_update("A")
+    if foreign_engine is None:
+        await omni.abort_weight_update("A")
+    else:
+        with pytest.raises(WeightUpdateConflictError):
+            await omni.abort_weight_update("A")
+    assert omni.weight_transfer_status()["inference_ready"] is (foreign_engine is None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("votes", [[[True, True]], [[True, True], [True]], [[True], [True, True, True]]])
+async def test_internal_dp_rejects_incomplete_start_and_abort(votes):
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    omni, client = _omni_with_internal_dp()
+    client.call_utility_all_async = AsyncMock(return_value=votes)
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.start_weight_update("A")
+    assert client.call_utility_all_async.await_count == 2
+    assert omni.weight_transfer_status()["requires_recovery"]
+    assert not omni.weight_transfer_status()["inference_ready"]
+
+
+@pytest.mark.asyncio
+async def test_internal_dp_rejects_replaced_engine_before_abort():
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    omni, client = _omni_with_internal_dp()
+    client.call_utility_all_async = AsyncMock(return_value=[[None, None], [None, None]])
+    await omni.start_weight_update("A")
+    client.core_engines[1] = b"replacement"
+    with pytest.raises(WeightUpdateUnavailableError, match="replicas changed"):
+        await omni.abort_weight_update("A")
+    client.call_utility_all_async.assert_awaited_once()
+    assert not omni.weight_transfer_status()["inference_ready"]
+
+
+@pytest.mark.asyncio
+async def test_internal_dp_rejects_short_finish_after_complete_start():
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    omni, client = _omni_with_internal_dp()
+    complete = [[None, None], [None, None]]
+    client.call_utility_all_async = AsyncMock(
+        side_effect=[complete, complete, [[None, None]], [[True, True], [True, True]]]
+    )
+    await omni.start_weight_update("A")
+    await omni.update_weights({"update_id": "A", "names": ["w"]})
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.finish_weight_update("18", "A")
+    assert omni.weight_transfer_status()["weight_version"] == "0"
+    assert not omni.weight_transfer_status()["inference_ready"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_count", [1, 2])
+async def test_llm_weight_rpc_preserves_votes_and_timeout(engine_count):
+    from vllm_omni.engine.stage_engine_core_client import DPLBStageEngineCoreClient, StageEngineCoreClient
+    from vllm_omni.engine.stage_pool import StagePool
+
+    cls = DPLBStageEngineCoreClient if engine_count == 2 else StageEngineCoreClient
+    client = object.__new__(cls)
+    client.stage_type = "llm"
+    client.core_engines = [b"0", b"1"][:engine_count]
+    config = SimpleNamespace(parallel_config=SimpleNamespace(world_size=1))
+    pool = StagePool(stage_id=0, clients=[client], stage_vllm_config=config)
+    client.call_utility_all_async = AsyncMock(return_value=[[True], [False]][:engine_count])
+    client.call_utility_async = AsyncMock(return_value=["ordinary"])
+    votes = await pool.collective_rpc(0, "abort_weight_update", timeout=30, args=("A",))
+    assert votes == [True, False][:engine_count]
+    client.call_utility_all_async.assert_awaited_once_with("collective_rpc", "abort_weight_update", 30, ("A",), {})
+    assert await pool.collective_rpc(0, "get_supported_tasks") == ["ordinary"]
+    client.call_utility_async.assert_awaited_once_with("collective_rpc", "get_supported_tasks", None, (), {})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("offline", [False, True])
 async def test_subprocess_diffusion_is_required_even_without_client_config(offline):

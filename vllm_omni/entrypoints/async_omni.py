@@ -97,6 +97,8 @@ WEIGHT_TRANSFER_TIMEOUT_S = 300.0
 WEIGHT_ABORT_TIMEOUT_S = 30.0
 UNNAMED_UPDATE_ID = "__unnamed__"
 
+_WeightTarget = tuple[int, int, int, tuple[bytes, ...]]
+
 
 def _weight_rpc_replies(result: object) -> Iterator[object]:
     """Unpack worker replies without treating a non-empty list as success."""
@@ -2001,7 +2003,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     _active_update_id: str | None = None
     _last_aborted_id: str | None = None
     _weight_reload_required = False
-    _weight_targets: tuple[tuple[int, int, int], ...] = ()
+    _weight_targets: tuple[_WeightTarget, ...] = ()
     _weight_reply_counts: tuple[int, ...] = ()
 
     @cached_property
@@ -2022,15 +2024,17 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         finally:
             self._weight_rpc_busy = False
 
-    def _weight_transfer_targets(self, stage_ids: list[int]) -> tuple[tuple[int, int, int], ...]:
+    def _weight_transfer_targets(self, stage_ids: list[int]) -> tuple[_WeightTarget, ...]:
         if not stage_ids:
             raise RuntimeError("No stage has weight transfer enabled. Set weight_transfer_config in the deploy config.")
-        targets: list[tuple[int, int, int]] = []
+        targets: list[_WeightTarget] = []
         for stage_id in stage_ids:
             pool = self.engine.stage_pools[stage_id]
             if not pool.clients or any(client is None for client in pool.clients):
                 raise WeightUpdateUnavailableError("A weight transfer replica is unavailable")
-            targets.extend((stage_id, index, id(client)) for index, client in enumerate(pool.clients))
+            for index, client in enumerate(pool.clients):
+                engines = tuple(getattr(client, "core_engines", ()))
+                targets.append((stage_id, index, id(client), engines))
         return tuple(targets)
 
     async def _weight_transfer_rpc(self, method: str, args: tuple[object, ...] = ()) -> bool:

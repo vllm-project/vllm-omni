@@ -95,6 +95,7 @@ from vllm_omni.diffusion.weight_management.startup import (
 )
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
+from vllm_omni.engine.stage_client import WEIGHT_TRANSFER_RPC_METHODS
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.errors import WeightUpdateConflictError
 from vllm_omni.inputs.data import OmniInteractionPrompt
@@ -465,17 +466,7 @@ class DiffusionWorker:
     delegated to DiffusionModelRunner.
     """
 
-    rank_vote_methods = frozenset(
-        {
-            "init_weight_transfer_engine",
-            "start_weight_update",
-            "start_weight_update_with_id",
-            "update_weights",
-            "finish_weight_update",
-            "finish_weight_update_with_id",
-            "abort_weight_update",
-        }
-    )
+    rank_vote_methods = WEIGHT_TRANSFER_RPC_METHODS
 
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
