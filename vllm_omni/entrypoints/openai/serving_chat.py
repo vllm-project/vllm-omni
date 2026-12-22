@@ -3814,11 +3814,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             return frame
 
     def _attach_diffusion_images(
-        self, prompt: OmniTextPrompt, images: list[Image.Image], engine: Any
+        self, prompt: OmniTextPrompt, images: list[Image.Image], config: Any
     ) -> ErrorResponse | None:
         if not images:
             return None
-        config = getattr(engine, "od_config", None)
         if len(images) > 1 and config is not None:
             if not getattr(config, "supports_multimodal_inputs", False):
                 return self._create_error_response(
@@ -3857,6 +3856,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         lora_body = extra_body.get("lora")
 
         pil_images: list[Image.Image] = []
+        reference_config = resolve_diffusion_od_config(None, engine) if len(reference_images) > 1 else None
         for index, reference in enumerate(reference_images, start=1):
             if isinstance(reference, Image.Image):
                 pil_images.append(self._snapshot_edit_reference(reference))
@@ -3865,9 +3865,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 img_bytes = base64.b64decode(reference)
                 pil_images.append(open_image(BytesIO(img_bytes)))
             except Exception as e:
-                if len(reference_images) > 1 and getattr(
-                    getattr(engine, "od_config", None), "supports_multimodal_inputs", False
-                ):
+                if len(reference_images) > 1 and getattr(reference_config, "supports_multimodal_inputs", False):
                     return self._create_error_response(f"Could not decode reference image {index}.", status_code=400)
                 logger.warning("Failed to decode reference image: %s", e)
 
@@ -3911,7 +3909,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         )
         if negative_prompt is not None:
             gen_prompt["negative_prompt"] = negative_prompt
-        error = self._attach_diffusion_images(gen_prompt, pil_images, engine)
+        error = self._attach_diffusion_images(gen_prompt, pil_images, reference_config)
         if error is not None:
             return error
 
@@ -4242,14 +4240,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             # Decode reference images if provided
             pil_images: list[Image.Image] = []
+            reference_config = (
+                resolve_diffusion_od_config(None, self._diffusion_engine) if len(reference_images) > 1 else None
+            )
             for index, img_b64 in enumerate(reference_images, start=1):
                 try:
                     img_bytes = base64.b64decode(img_b64)
                     pil_images.append(open_image(BytesIO(img_bytes)))
                 except Exception as e:
-                    if len(reference_images) > 1 and getattr(
-                        getattr(self._diffusion_engine, "od_config", None), "supports_multimodal_inputs", False
-                    ):
+                    if len(reference_images) > 1 and getattr(reference_config, "supports_multimodal_inputs", False):
                         return self._create_error_response(
                             f"Could not decode reference image {index}.", status_code=400
                         )
@@ -4325,7 +4324,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 gen_prompt["modalities"] = ["text"]
 
             # Add reference image if provided (from messages content)
-            error = self._attach_diffusion_images(gen_prompt, pil_images, self._diffusion_engine)
+            error = self._attach_diffusion_images(gen_prompt, pil_images, reference_config)
             if error is not None:
                 return error
 

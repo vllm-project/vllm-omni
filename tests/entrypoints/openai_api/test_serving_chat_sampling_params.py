@@ -1302,7 +1302,10 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
 
 
 @pytest.mark.parametrize(("count", "invalid"), [(2, False), (4, False), (5, False), (3, True)])
-def test_bagel_chat_ordered_references(mock_engine_client, count, invalid):
+@pytest.mark.parametrize("getter", [True, False])
+def test_bagel_chat_ordered_references(mock_engine_client, count, invalid, getter):
+    config = get_diffusion_model_metadata("BagelPipeline")
+    source = {"get_diffusion_od_config": lambda: config} if getter else {"od_config": config}
     server = build_serving_chat(engine_client=mock_engine_client)
     server._diffusion_model_name = "test"
     received = []
@@ -1313,7 +1316,7 @@ def test_bagel_chat_ordered_references(mock_engine_client, count, invalid):
             yield None
 
     server._diffusion_engine = SimpleNamespace(
-        od_config=get_diffusion_model_metadata("BagelPipeline"),
+        **source,
         stage_configs=[SimpleNamespace(stage_type="diffusion")],
         default_sampling_params_list=[OmniDiffusionSamplingParams()],
         generate=generate,
@@ -1343,10 +1346,13 @@ def test_bagel_chat_ordered_references(mock_engine_client, count, invalid):
         assert [image.getpixel((0, 0))[0] for image in received] == list(range(count))
 
 
-def test_edit_references_validate_order_and_configured_limit(mock_engine_client):
+@pytest.mark.parametrize("getter", [True, False])
+def test_edit_references_validate_order_and_configured_limit(mock_engine_client, getter):
+    config = SimpleNamespace(supports_multimodal_inputs=True, max_multimodal_image_inputs=2)
+    source = {"get_diffusion_od_config": lambda: config} if getter else {"od_config": config}
     server = build_serving_chat(engine_client=mock_engine_client)
     server._diffusion_engine = SimpleNamespace(
-        od_config=SimpleNamespace(supports_multimodal_inputs=True, max_multimodal_image_inputs=2),
+        **source,
         stage_configs=[None, None],
     )
     image = Image.new("RGB", (8, 8))
