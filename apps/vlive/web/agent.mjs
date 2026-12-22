@@ -43,12 +43,17 @@ const WAIT_TOOL = {
 };
 
 const RESULTS = {
-  hit: 'ok',
   empty: 'No square is at this point. Look at the screenshot again and click the centre of the square.',
   stale: 'Not applied: the screen changed before this click.',
   waiting: 'Not applied: you called wait.',
   invalid: `Not applied: click needs x and y as two numbers from 0 to ${RANGE}.`,
 };
+
+function hitResult(clicked) {
+  const counts = [...new Set(clicked)].map((colour) => `${clicked.filter((hit) => hit === colour).length} ${colour}`);
+  const squares = `${clicked.length} square${clicked.length > 1 ? 's' : ''}`;
+  return `You clicked the ${clicked.at(-1)} square. Since the user last spoke you have clicked ${squares}: ${counts.join(', ')}.`;
+}
 
 export function sessionUpdate(model, sampleRate) {
   return {
@@ -100,6 +105,9 @@ export class Agent {
   #shownLayout = null;
   #last = null;
   #hits = 0;
+  #clicked = [];
+  #replayedMs = 0;
+  #replayed = false;
   #restart = false;
   #replay = null;
   #admittedLayout = null;
@@ -125,7 +133,7 @@ export class Agent {
     this.#busy = false;
     this.#calls.clear();
     this.#show();
-    replay();
+    this.#replayedMs = replay();
     this.note('restarted');
     this.#askIn(2 * AFTER_SPEECH_MS);
   }
@@ -157,17 +165,19 @@ export class Agent {
         break;
       case 'input_audio_buffer.speech_started':
         this.#speaking = true;
+        this.#replayed = event.audio_start_ms < this.#replayedMs;
         this.#askWhenMoved = false;
         clearTimeout(this.#timer);
-        this.note('speech_started', { ms: event.audio_start_ms });
+        this.note('speech_started', { ms: event.audio_start_ms, replayed: this.#replayed });
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#speaking = false;
+        if (!this.#replayed) this.#clicked = [];
         this.#waited = false;
         this.#fruitless = 0;
         this.#restart = false;
         this.#last = null;
-        this.note('speech_stopped', { ms: event.audio_end_ms });
+        this.note('speech_stopped', { ms: event.audio_end_ms, replayed: this.#replayed });
         this.#askIn(AFTER_SPEECH_MS);
         break;
       case 'response.created':
@@ -217,12 +227,14 @@ export class Agent {
       outcome = colour ? 'hit' : 'empty';
     }
     this.note('click', { by: 'model', outcome, colour, ...point, layout: this.#responseLayout });
-    if (outcome === 'hit') this.#fruitless = 0;
-    else if (outcome !== 'stale') this.#fruitless += 1;
-    if (outcome === 'hit') this.#hits += 1;
+    if (outcome === 'hit') {
+      this.#fruitless = 0;
+      this.#hits += 1;
+      this.#clicked.push(colour);
+    } else if (outcome !== 'stale') this.#fruitless += 1;
     if (outcome === 'empty' && item.arguments === this.#last && this.#hits > 0) this.#restart = true;
     this.#last = item.arguments;
-    this.#answer(item, RESULTS[outcome]);
+    this.#answer(item, outcome === 'hit' ? hitResult(this.#clicked) : RESULTS[outcome]);
   }
 
   #answer(item, output) {

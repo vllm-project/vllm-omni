@@ -149,7 +149,7 @@ test('follows the blue square three times, then Stop blocks a late click', { tim
   assert.deepEqual(clicks.map((row) => row.outcome), ['hit', 'hit', 'hit', 'after_stop']);
   assert.deepEqual(clicks.slice(0, 3).map((row) => row.layout), [0, 1, 2]);
   assert.ok(clicks.slice(0, 3).every((row) => row.since_change_ms > 0));
-  assert.deepEqual(fake.results, ['ok', 'ok', 'ok']);
+  assert.deepEqual(fake.results.slice(-1), ['You clicked the blue square. Since the user last spoke you have clicked 3 squares: 3 blue.']);
   assert.ok(!JSON.stringify(trace).includes('base64'), 'the trace holds no media');
 });
 
@@ -205,6 +205,8 @@ test('two equal misses open a new conversation that hears the last request and t
   first.socket.send(JSON.stringify({ type: 'response.output_item.done', item: late }));
   await page.waitForTimeout(100);
   assert.equal(await log(page, 'no square was there').count(), misses);
+  const counts = fake.results.filter((result) => result.startsWith('You clicked')).map((result) => result.split(': ').at(-1));
+  assert.deepEqual(counts.slice(0, 2), ['1 blue.', '2 blue.']);
   await page.getByRole('button', { name: 'Stop' }).click();
   const restarts = (await savedTrace(page)).filter((row) => row.kind === 'restart');
   assert.equal(restarts.length, 1);

@@ -31,8 +31,9 @@ square every time it moves." To switch, say "Now keep clicking the red square in
 ## What happens in one round
 
 1. Server VAD finds the end of your sentence and the model answers with a `click` call.
-2. The page checks the call and applies it. It returns `ok` for a click on any square and says so when there was no
-   square at that point. The model is never told whether it was the square you asked for.
+2. The page checks the call and applies it. It tells the model which square it clicked and how many of each colour it
+   has clicked since you last spoke, or that there was no square at that point. The model is never told whether it was
+   the square you asked for.
 3. After a hit the squares move. The page sends a new screenshot and asks for the next action.
 
 Step 3 is a loop in the page, because Qwen3-Omni only acts when it is asked. The loop pauses until you speak again when
@@ -53,7 +54,8 @@ result.
 
 **Save trace** downloads the last session as JSON: screenshots sent, requests, responses, clicks and moves, all on the
 browser's clock. It holds no audio or images, but it does hold what the model wrote. `since_change_ms` on a click
-counts from the moment the squares moved, or from the moment the server reported the end of your speech.
+counts from the moment the squares moved, or from the moment the server reported the end of your speech. Speech rows
+with `replayed: true` are your last request, sent again by the page.
 
 ## Limits
 
@@ -62,7 +64,7 @@ counts from the moment the squares moved, or from the moment the server reported
 - The model can get stuck sending its last click again, sometimes after 10 right clicks and sometimes after 100. When
   it repeats a click and hits nothing, the page opens a new conversation and sends your last request again, as audio.
   For this it keeps the last speech it heard in memory until you press **Stop**, and never saves it. If that speech
-  names no square, such as "good, keep going", the new conversation doesn't know your colour, and the model clicks
+  names no square, such as "good, keep going", the new conversation doesn't know your colour, and the model may click
   squares of any colour. Say the colour again then.
 - The server closes a session after five minutes without speech or a response. The page then says so.
 - The squares differ only by colour, which is hard to see with some kinds of colour blindness. The list next to the

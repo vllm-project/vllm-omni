@@ -37,8 +37,8 @@ function admit() {
   }
 }
 
-function speak() {
-  agent.handle({ type: 'input_audio_buffer.speech_started' });
+function speak(ms) {
+  agent.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: ms });
   agent.handle({ type: 'input_audio_buffer.speech_stopped' });
 }
 
@@ -64,7 +64,7 @@ test('one request keeps the model clicking: result, moved squares, new screensho
     admit();
   }
   assert.deepEqual(clicks(), ['hit', 'hit', 'hit']);
-  assert.deepEqual(outputs(), ['ok']);
+  assert.deepEqual(outputs(), ['You clicked the blue square. Since the user last spoke you have clicked 3 squares: 3 blue.']);
 });
 
 test('a miss is reported to the model before the next request', () => {
@@ -397,4 +397,21 @@ test('a repeated miss while the user speaks starts nothing new, then or later', 
 });
 test('Stop before the new conversation is ready sends nothing more', () => {
   speak(); clickRight(1); miss(); miss(); agent.stop(); sent.length = 0; mock.timers.tick(10000); assert.deepEqual(sent, []);
+});
+test('a hit is answered with the colour and the clicks since the user last spoke', () => {
+  speak(); created(); sent.length = 0; call(screen.squares.blue); done(); mock.timers.tick(HOLD_MS); admit();
+  created(); call(screen.squares.red); done(); mock.timers.tick(HOLD_MS); admit(); created(); call({ x: 0, y: 0 }); done();
+  assert.match(outputs()[0], /clicked 1 square: 1 blue\.$/); assert.equal(outputs()[1], 'You clicked the red square. Since the user last spoke you have clicked 2 squares: 1 blue, 1 red.');
+  assert.match(outputs()[2], /^No square is at this point/);
+  mock.timers.tick(1000); admit(); speak(); created(); call(screen.squares.red); done(); assert.match(outputs()[3], /clicked 1 square: 1 red\.$/);
+});
+test('the count goes on in a new conversation, until the user speaks again', () => {
+  const clickRed = () => { created(); call(screen.squares.red); done(); mock.timers.tick(HOLD_MS); admit(); return outputs().at(-1).split('clicked ')[2]; };
+  speak(5000); assert.equal(clickRed(), '1 square: 1 red.'); miss(); miss(); assert.equal(restarts, 1);
+  agent.restarted(() => 640); admit(); speak(0); assert.equal(clickRed(), '2 squares: 2 red.');
+  speak(640); assert.equal(clickRed(), '1 square: 1 red.');
+});
+test('of two clicks in one answer only the first is applied and counted', () => {
+  speak(); created(); call(screen.squares.blue); call(screen.squares.blue); done(); mock.timers.tick(HOLD_MS); admit();
+  created(); call(screen.squares.blue); assert.deepEqual(clicks(), ['hit', 'stale', 'hit']); assert.match(outputs().at(-1), /clicked 2 squares: 2 blue\.$/);
 });

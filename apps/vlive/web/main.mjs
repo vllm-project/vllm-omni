@@ -112,7 +112,6 @@ class Session {
   #from = null;
   #until = -Infinity;
   #waiting = null;
-  #replayedMs = 0;
   #burst = 0;
 
   constructor(model) {
@@ -121,7 +120,7 @@ class Session {
     this.agent = new Agent({
       screen,
       note: (kind, fields) => {
-        this.#remember(kind, fields?.ms);
+        this.#remember(kind, fields);
         note(kind, fields);
       },
       restart: () => this.#restart(),
@@ -154,8 +153,8 @@ class Session {
     }
   }
 
-  #remember(kind, ms) {
-    if (kind === 'speech_started') this.#from = ms < this.#replayedMs ? null : Math.floor(ms / CHUNK_MS);
+  #remember(kind, { ms, replayed } = {}) {
+    if (kind === 'speech_started') this.#from = replayed ? null : Math.floor(ms / CHUNK_MS);
     else if (kind === 'speech_stopped' && this.#from !== null) {
       const until = Math.ceil(ms / CHUNK_MS);
       const continued = this.#from - this.#until < SAME_REQUEST_GAP;
@@ -182,9 +181,9 @@ class Session {
     this.#chunks = [];
     this.#from = null;
     this.#until = -Infinity;
-    this.#replayedMs = this.#said.length * CHUNK_MS;
     for (const pcm of [...this.#said, ...PAUSE, ...live]) this.#sendPcm(pcm);
     this.#burst = this.#socket.bufferedAmount;
+    return this.#said.length * CHUNK_MS;
   }
 
   end(reason) {
