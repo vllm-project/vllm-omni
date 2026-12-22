@@ -55,34 +55,45 @@ def test_host_checkpoint_and_forward_do_not_require_flashinfer(monkeypatch):
         "vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe._flashinfer_ops",
         lambda: pytest.fail("host checkpoint should not import the CUDA backend"),
     )
-    layer.enable_resident_weights()
     layer.prepare_bf16_weights()
     x = torch.randn(4, 16, dtype=torch.bfloat16)
     assert torch.isfinite(layer(x)).all()
     assert {"W_gate", "W_up", "W_down"} <= layer.state_dict().keys()
 
 
+CUDA_DEVICE = pytest.param("cuda", marks=hardware_marks(res={"cuda": ["H100", "H200", "B200", "RTX5090"]}, num_cards=1))
+
+
+def _require_supported_gpu():
+    if not mh_moe.current_omni_platform.is_cuda():
+        pytest.skip("requires NVIDIA CUDA")
+    capability = mh_moe.current_omni_platform.get_device_capability(torch.accelerator.current_device_index())
+    if capability.major not in (9, 10, 12):
+        pytest.skip("FlashInfer multi-head latent MoE requires SM90, SM100 or SM120/121")
+    return capability
+
+
 @pytest.mark.parametrize("dim", [256, 512])
 @pytest.mark.parametrize("resident", [False, True])
-@pytest.mark.parametrize(
-    "device", [pytest.param("cuda", marks=hardware_marks(res={"cuda": ["H200", "B200", "RTX5090"]}, num_cards=1))]
-)
+@pytest.mark.nvidia_only
+@pytest.mark.parametrize("device", [CUDA_DEVICE])
 @torch.inference_mode()
 def test_flashinfer_forward_reload_and_bias(dim, resident, device, monkeypatch):
-    pytest.importorskip("flashinfer.fused_moe.multi_head_latent_moe", reason="install the FlashInfer CUDA recipe pin")
-    capability = mh_moe.current_omni_platform.get_device_capability(torch.accelerator.current_device_index())
+    capability = _require_supported_gpu()
     if capability.major == 12 and dim == 512 and os.getenv("MAGI2_TEST_SM120_WIDE") != "1":
         pytest.skip("extended SM120 revision required; set MAGI2_TEST_SM120_WIDE=1 to run")
     import flashinfer.fused_moe as fi
 
+    torch.manual_seed(419)
     layer = make_layer(dim, device)
     x = torch.randn(19, 2, dim, dtype=torch.bfloat16, device=device)
     state = {name: value.cpu().clone() for name, value in layer.state_dict().items()}
-    if resident:
-        layer.enable_resident_weights()
+    if not resident:
+        layer.enable_weight_streaming()
     layer.prepare_bf16_weights()
     for bias_name, sign in (("ema", 1), ("main", -1)):
         monkeypatch.setenv("MAGI2_ROUTER_BIAS_SOURCE", bias_name)
+        monkeypatch.setenv("MAGI2_DETERMINISTIC", "0")
         state["W_down"].mul_(sign)
         layer.load_state_dict(state)
         packed = fi.prepare_multi_head_latent_moe_weights(
@@ -93,15 +104,54 @@ def test_flashinfer_forward_reload_and_bias(dim, resident, device, monkeypatch):
         expected = fi.multi_head_latent_moe(x, packed, state[key].reshape(2, 8).to(device), top_k=4, route_scale=4.9)
         actual = layer(x.flatten(1)).reshape_as(x)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        prepared = layer._prepared
+        monkeypatch.setenv("MAGI2_DETERMINISTIC", "1")
+        assert torch.equal(layer(x.flatten(1)).reshape_as(x), actual)
+        assert layer._prepared is prepared
         reference = NativeMoE(layer.config, ep_group=layer.ep_group)
         reference.load_state_dict(state)
         oracle = reference(x.cpu().flatten(1)).reshape_as(x).float()
-        assert (actual.cpu().float() - oracle).norm() < 0.025 * oracle.norm()
+        # Native rounds BF16 before SwiGLU7. The adapter must match FlashInfer
+        # exactly above, and stay within 1% relative L2 of the unfused path.
+        assert (actual.cpu().float() - oracle).norm() < 0.01 * oracle.norm()
         if resident:
             assert layer.W_gate.device.type == "cpu"
             assert layer._prepared is not None
         else:
             assert layer._prepared is None
         assert layer._local_forward(x[:0]).shape == x[:0].shape
+    if resident:
+        # The output rank must release the entire device bank for prompt encoding.
+        layer.cpu()
+        assert layer._prepared is None
+        layer.to(device)
+        assert layer._prepared is not None
+        assert torch.equal(layer(x.flatten(1)).reshape_as(x), actual)
     for name, value in layer.cpu().state_dict().items():
         assert torch.equal(value, state[name])
+
+
+@pytest.mark.nvidia_only
+@pytest.mark.parametrize("device", [CUDA_DEVICE])
+@torch.inference_mode()
+def test_rank_local_reuse_and_streamed_overwrite(device):
+    _require_supported_gpu()
+
+    # HSDP places ignored MoE modules on the worker after CPU loading.
+    layer = make_layer(256, "cpu")
+    layer.prepare_bf16_weights()
+    layer.to(device)
+    prepared = layer._prepared
+    assert prepared is not None
+    x = torch.randn(19, 512, dtype=torch.bfloat16, device=device)
+    expected = layer(x)
+    assert layer._prepared is prepared
+
+    streamed = make_layer(256, device)
+    streamed.enable_weight_streaming()
+    streamed.load_state_dict(layer.state_dict())
+    assert torch.equal(streamed(x), expected)
+    # Simulate a new layer using the exact same versionless staging buffer.
+    streamed.W_down.zero_()
+    assert not streamed(x).count_nonzero()
+    assert streamed._prepared is None

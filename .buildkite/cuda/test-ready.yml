@@ -75,6 +75,14 @@ steps:
           - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
           - "timeout 30m pytest -sv tests/diffusion/attention/ -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
           - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/ tests/diffusion/models/minimax_h3/ tests/diffusion/models/hy_nomas/ tests/diffusion/models/sana_wm/ -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
+          - |
+            set -eu
+            fi_dir=$$(mktemp -d)
+            trap 'rm -rf -- "$$fi_dir"' EXIT
+            uv pip install --no-deps --target "$$fi_dir" flashinfer-python==0.7.8
+            export PYTHONPATH="$$fi_dir$${PYTHONPATH:+:$$PYTHONPATH}"
+            python3 -c 'from flashinfer.fused_moe import multi_head_latent_moe, prepare_multi_head_latent_moe_weights'
+            pytest -sv tests/diffusion/models/magi2/test_flashinfer_moe.py -m 'core_model and cuda and H100 and cards_1' --run-level=core_model
         mirror_hardwares: h100_1
 
       - label: "Diffusion · Model Test with 2*H100"

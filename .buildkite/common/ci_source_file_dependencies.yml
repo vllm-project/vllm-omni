@@ -785,9 +785,11 @@ source_file_dependencies:
     - requirements/
     - docker/Dockerfile.ci
     - tests/diffusion/models/hy_nomas/
+    - tests/diffusion/models/magi2/
     - tests/diffusion/models/sana_wm/
     - vllm_omni/diffusion/model_loader/
     - vllm_omni/diffusion/models/hy_nomas/
+    - vllm_omni/diffusion/models/magi2/
     - vllm_omni/diffusion/models/sana_wm/
     - vllm_omni/diffusion/vllm_config.py
     - vllm_omni/platforms/cuda/

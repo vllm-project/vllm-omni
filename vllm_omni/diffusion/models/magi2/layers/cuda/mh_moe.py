@@ -24,7 +24,7 @@ def _flashinfer_ops():
     except ImportError as exc:
         raise RuntimeError(
             "MAGI-2 CUDA routed MoE requires FlashInfer with multi_head_latent_moe and the CuTe DSL backend. "
-            "Install a FlashInfer build containing flashinfer-ai/flashinfer#10199."
+            "See recipes/SandAI/MAGI-2-preview/README.md for FlashInfer 0.7.8 (flashinfer-ai/flashinfer#10199)."
         ) from exc
     return prepare_multi_head_latent_moe_weights, multi_head_latent_moe
 
@@ -46,19 +46,20 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
 
     def __init__(self, config: Magi2MultiHeadMoEConfig, *, ep_group: Magi2ParallelGroup | None = None):
         super().__init__(config, ep_group=ep_group)
-        self._resident_weights = False
+        self._streamed_weights = False
         self._prepared = None
         self._weight_key = None
         self._checkpoint_loaded = False
 
-    def enable_resident_weights(self) -> None:
-        """The resident pipeline owns immutable checkpoint weights across diffusion steps."""
-        self._resident_weights = True
+    def enable_weight_streaming(self) -> None:
+        """Layerwise offload may reuse storage for different weights at the same address."""
+        self._streamed_weights = True
+        self._prepared = self._weight_key = None
 
     def _apply(self, fn, recurse: bool = True):
         self._prepared = self._weight_key = None
         module = super()._apply(fn, recurse=recurse)
-        if self._checkpoint_loaded and self._resident_weights and self.gate.is_cuda:
+        if self._checkpoint_loaded and self.gate.is_cuda:
             self.prepare_bf16_weights()
         return module
 
@@ -86,7 +87,7 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
     def prepare_bf16_weights(self) -> None:
         self._checkpoint_loaded = True
         self._prepared = self._weight_key = None
-        if not self._resident_weights or not self.gate.is_cuda or not self.has_real_moe_heads:
+        if self._streamed_weights or not self.gate.is_cuda or not self.has_real_moe_heads:
             return
         prepared = self._pack()
         for param in (self.W_gate, self.W_up, self.W_down):
@@ -107,15 +108,16 @@ class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
             return torch.empty_like(x_heads)
         if x_heads.dtype != torch.bfloat16:
             raise ValueError("MAGI-2 FlashInfer requires BF16 activations")
-        if self._resident_weights and self._checkpoint_loaded:
+        if self._streamed_weights:
+            weights = self._pack()
+        else:
             if self._prepared is None or self._key() != self._weight_key:
                 self.prepare_bf16_weights()
             weights = self._prepared
-        else:
-            weights = self._pack()
         _, run = _flashinfer_ops()
         main_bias = (os.environ.get("MAGI2_ROUTER_BIAS_SOURCE") or "ema").strip().lower() == "main"
         bias = self.router.expert_bias if main_bias else self.router.expert_bias_ema
+        # FlashInfer combines in fixed FP32 order in both MAGI2_DETERMINISTIC modes.
         return run(
             x_heads,
             weights,

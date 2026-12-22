@@ -119,15 +119,16 @@ def benchmark_cuda_dispatch(torch, moe, tokens, args):
         p.copy_(value)
     layer.gate.normal_(std=1 / 16)
     native.load_state_dict(layer.state_dict())
-    layer.enable_resident_weights()
     layer.prepare_bf16_weights()
     flat_x = x.flatten(1)
     calls = {"torch_reference_dispatch": lambda: native(flat_x), "flashinfer_dispatch": lambda: layer(flat_x)}
     actual = calls["flashinfer_dispatch"]().float()
     expected = calls["torch_reference_dispatch"]().float()
     relative_l2 = ((actual - expected).norm() / expected.norm().clamp_min(1e-6)).item()
-    if not math.isfinite(relative_l2) or relative_l2 >= 0.025:
-        raise AssertionError(f"MoE relative L2 {relative_l2} >= 0.025")
+    # The reference rounds the BF16 projections before SwiGLU7. FlashInfer
+    # fuses that activation and combines expert slots in FP32.
+    if not math.isfinite(relative_l2) or relative_l2 >= 0.01:
+        raise AssertionError(f"MoE relative L2 {relative_l2} >= 0.01")
     timings = measure(torch, calls, args)
     result = {
         "status": "pass",

@@ -612,16 +612,14 @@ class Magi2Pipeline(
             self.transformer.requires_grad_(False)
         else:
             self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
-        if (
-            current_omni_platform.is_cuda()
-            and not self._transformer_is_layerwise_offloaded
-            and not self._transformer_is_hsdp
-        ):
+        # MAGI-2 excludes its rank-local experts from HSDP sharding. Only
+        # layerwise offload (including DLO) replaces their storage each step.
+        if current_omni_platform.is_cuda() and self._transformer_is_layerwise_offloaded:
             from .layers.cuda.mh_moe import Magi2MultiHeadMoE
 
             for module in self.transformer.modules():
                 if isinstance(module, Magi2MultiHeadMoE):
-                    module.enable_resident_weights()
+                    module.enable_weight_streaming()
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,
