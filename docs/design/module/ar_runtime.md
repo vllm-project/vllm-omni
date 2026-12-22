@@ -128,6 +128,27 @@ rounded initial weighted value and the same FMA accumulation order. This
 preserves bitwise parity when the compiler inlines attention into sampling,
 including SM89 code generation affected by LLVM SLP reduction reordering.
 
+## Model-state compatibility
+
+The MRv2 AR runner accepts core vLLM model states with tensor model output
+and the applicable model forward signature. Factory dispatch preserves the
+selected state. The AR runner calls the standard core attention and state
+hooks and invokes Omni extensions when the state provides them. Configured
+native data planes, Omni KV transfer, and model-owned stream graph capture
+require their corresponding state capabilities at load time. Model-owned AR
+structured output requires an Omni output conversion hook. When a core model
+returns a target-layer drafter tuple, the runner unpacks it before validating
+the main output and passes the auxiliary hidden states to the drafter without
+a conversion hook. Models that share these layers through a model-owned
+Omni payload keep their structured output and layer extraction contract.
+
+The MRv2 generation runner (for example, Code2Wav) has its own execution
+path. It does not drive the core `prepare_attn`, `preprocess_state`, and
+`postprocess_state` hooks. Core-state step, sampling, and teardown
+compatibility is validated on AR. Generation keeps the existing
+`OmniOutput` path and uses the model's converter and request buffer when
+legacy output conversion is needed.
+
 ## Qwen3-Omni Talker sampling
 
 The MRv2 Talker adapter follows the selected vLLM sampler's dispatch contract,
