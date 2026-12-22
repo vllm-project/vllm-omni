@@ -1206,17 +1206,22 @@ def _function_call_done_events(state: RealtimeProjectionState, event: dict[str, 
         "arguments": arguments,
     }
     state.conversation_items[item_id] = item
+    open_response = _response_state(state, response_id)
+    output_index = 1 + len(open_response.function_call_items) if open_response is not None else 0
     item_events: list[DuplexEvent] = [
         *_conversation_item_added_events(state, item),
-        OutputItemAdded(response_id=response_id, item=_item_snapshot(item)),
-        FunctionCallArgumentsDelta(response_id=response_id, item_id=item_id, call_id=call_id, delta=arguments),
-        FunctionCallArgumentsDone(response_id=response_id, item_id=item_id, call_id=call_id, arguments=arguments),
-        OutputItemDone(response_id=response_id, item=_item_snapshot(item)),
+        OutputItemAdded(response_id=response_id, output_index=output_index, item=_item_snapshot(item)),
+        FunctionCallArgumentsDelta(
+            response_id=response_id, item_id=item_id, output_index=output_index, call_id=call_id, delta=arguments
+        ),
+        FunctionCallArgumentsDone(
+            response_id=response_id, item_id=item_id, output_index=output_index, call_id=call_id, arguments=arguments
+        ),
+        OutputItemDone(response_id=response_id, output_index=output_index, item=_item_snapshot(item)),
         _conversation_item_done_event(state, item),
     ]
     # A call published into a response that is still open belongs to it; that
     # response's own response.done then carries the call in its output.
-    open_response = _response_state(state, response_id)
     if open_response is not None:
         open_response.function_call_items.append(dict(item))
         return item_events

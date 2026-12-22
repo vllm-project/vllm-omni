@@ -413,11 +413,39 @@ def test_function_call_published_into_an_open_response_ends_with_that_response()
     assert output[1]["call_id"] == "call_1"
 
 
+def test_streamed_output_index_matches_the_item_position_in_response_done():
+    state = RealtimeProjectionState(session_id="duplex-call")
+    events = [
+        projected
+        for event in (
+            {"type": "response.created", "response_id": "resp_1"},
+            {"type": "response.text.delta", "response_id": "resp_1", "delta": "Checking."},
+            {**_function_call_done("resp_1"), "call_id": "call_weather", "item_id": "item_weather"},
+            {**_function_call_done("resp_1"), "call_id": "call_time", "item_id": "item_time"},
+            {"type": "response.done", "response_id": "resp_1"},
+        )
+        for projected in project_internal_event(state, event)
+    ]
+
+    (response_done,) = [event for event in events if isinstance(event, ResponseDone)]
+    final_ids = [item["id"] for item in response_done.response["output"]]
+    assert final_ids == ["item_resp_1", "item_weather", "item_time"]
+    for event in events:
+        if "output_index" in event.to_realtime():
+            assert event.output_index == final_ids.index(event.item_id), event.type
+    assert {event.item_id: event.output_index for event in events if event.type == "response.output_item.done"} == {
+        "item_resp_1": 0,
+        "item_weather": 1,
+        "item_time": 2,
+    }
+
+
 def test_function_call_without_an_open_response_gets_its_own_response():
     state = RealtimeProjectionState(session_id="duplex-call")
 
     call_events = project_internal_event(state, _function_call_done("resp_call"))
 
+    assert {event.output_index for event in call_events if "output_index" in event.to_realtime()} == {0}
     assert _types(call_events)[0] == "response.created"
     response_done = next(event for event in call_events if isinstance(event, ResponseDone))
     assert [item["type"] for item in response_done.response["output"]] == ["function_call"]
