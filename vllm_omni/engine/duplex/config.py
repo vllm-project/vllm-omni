@@ -178,6 +178,10 @@ class DuplexCapabilities:
     #: audio required, video optional when attached to an audio unit.
     required_input_modalities: frozenset[str] = field(default_factory=lambda: frozenset({"audio"}))
     optional_input_modalities: frozenset[str] = field(default_factory=lambda: frozenset({"video"}))
+    #: AURA sticky-camera: a detector-classified silent mic chunk that happens
+    #: to carry a JPEG is echo, not an observation. JoyAI idle camera keeps those
+    #: frames. Default off so only models that opt in drop them.
+    drops_vad_silence_with_video: bool = False
     supports_stage_connector_handoff: bool = False
     supports_independent_io_streams: bool = False
     supports_realtime_endpoint: bool = False
@@ -255,6 +259,7 @@ class DuplexCapabilities:
             "supports_concurrent_turn_requests": self.supports_concurrent_turn_requests,
             "required_input_modalities": sorted(self.required_input_modalities),
             "optional_input_modalities": sorted(self.optional_input_modalities),
+            "drops_vad_silence_with_video": self.drops_vad_silence_with_video,
             "supports_stage_connector_handoff": self.supports_stage_connector_handoff,
             "supports_independent_io_streams": self.supports_independent_io_streams,
             "supports_realtime_endpoint": self.supports_realtime_endpoint,
@@ -304,6 +309,12 @@ class DuplexCapabilities:
     def allows_video_without_audio(self) -> bool:
         """Whether video without speech/audio is legal turn content (AURA video-compulsory)."""
         return self.accepts_input_modality("video") and "audio" not in self.required_input_modalities
+
+    def allows_video_observation(self, *, has_audio: bool, vad_classified: bool) -> bool:
+        """Whether frames on a non-speech append count as an observation."""
+        return self.allows_video_without_audio() and not (
+            has_audio and vad_classified and self.drops_vad_silence_with_video
+        )
 
     def validate_append_modalities(self, *, has_audio: bool, has_video: bool) -> str | None:
         """Return an error message when the append modalities violate this contract."""

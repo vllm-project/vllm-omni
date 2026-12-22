@@ -176,9 +176,10 @@ and automatic responses. Append 1,280-sample (80 ms) input frames; when using
 `stream_pcm`, set `chunk_ms=80`. Pass `instructions` and optional `tools` to
 the preset before opening the session.
 
-JoyAI's native pipeline uses these WebSocket endpoints. Its standalone JoyVL
-HTTP interaction orchestrator remains a separate service; see
-[Standalone Servers](standalone_servers.md).
+For **JoyAI-VL-Interaction**, select `joyai_vl_interaction_duplex.yaml` for
+camera observations or `joyai_vl_interaction_asr_duplex.yaml` to add speech input.
+See the [JoyAI recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/JD/JoyAI-VL-Interaction.md#unified-realtime-session-textvideo)
+for the deployment commands and client events.
 
 ## MiniCPM-o Quick Start
 
@@ -248,3 +249,61 @@ behind the `DuplexClient` API. See the
 See the [MiniCPM-o example](https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/minicpmo)
 and the [full-duplex runtime design](../design/fullduplex.md)
 for model-specific validation and architecture details.
+
+## MiniCPM-o CPU frame preprocessing
+
+For native MiniCPM-o duplex, Stage 0 can prepare incoming video frames on CPU
+threads before their scheduled model step. Set this independent option on
+Stage 0 in your deployment overlay (merged onto the platform defaults under
+`platforms.cuda.stages`):
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      minicpmo_duplex_early_cpu_preprocessing: true
+```
+
+The option defaults to `false` and accepts a boolean. It also works with the
+encoders inside the Thinker process. It changes CPU preparation timing, not
+encoder placement, model precision or the API protocol; turn mode is unchanged.
+Early preparation requires the in-process executor (`uni`, or a subclass of
+`UniProcExecutor`) and a CPU budget of at least four cores. Enabling it on
+turn mode, non-Thinker stages, unsupported executors such as `mp`, or CPU
+budgets below four cores logs a warning once and leaves the hook unbound,
+keeping scheduled preparation.
+Unfinished, failed or mismatched work falls back to scheduled preparation.
+Existing deployment-specific prefetch behavior remains enabled.
+Measure first-audio latency, throughput, busyRTF and output quality for the
+target workload before enabling it in production.
+
+## MiniCPM-o local P/D rotation
+
+In native duplex, the Stage 0 deployment overlay can additionally set:
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      minicpmo_duplex_early_cpu_preprocessing: true
+      minicpmo_duplex_split_prefill_decode: true
+```
+
+The second option rotates prefill and decode batches inside the existing
+Thinker/PD worker; it creates no additional P or D service and requires no
+KV transfer. It defaults to `false`; the audio/vision encoders stay inside
+the Thinker. CPU preprocessing can be enabled independently of rotation.
+Encoder staging is not included.
+
+Rotation applies only while the Thinker has exclusively native duplex work.
+If an ordinary `/v1/chat/completions` request is running or queued, the
+Thinker uses its normal scheduling policy for both chat and WebSocket
+requests. Rotation resumes when only native duplex requests remain.
+
+Note that the default CUDA Stage 0 profile enables AR generation coalescing
+(`ar_default_generation_min_batch_size: 4`, `generation_max_wait_ms: 8`),
+which counts combined prefill and decode readiness before rotation splits the
+step into a single phase; under moderate concurrency this can increase stall
+time if the remaining phase drops below the target batch size. Validate
+correction quality as well as busyRTF, first-audio latency and throughput
+before recommending this experimental combination.
