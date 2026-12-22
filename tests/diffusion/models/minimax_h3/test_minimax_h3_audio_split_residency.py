@@ -170,6 +170,24 @@ def test_whole_component_retains_full_load_contract_and_values():
         torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("decoder_error", [None, RuntimeError("decoder release failed")])
+def test_whole_offload_restores_decoder_after_encoder_cache_failure(mocker, decoder_error):
+    vae = _vae()
+    original = _pointer(vae.model.decoder.weight)
+    vae.load_to_device()
+    cache = mocker.Mock()
+    cache.release_if_needed.side_effect = [RuntimeError("encoder release failed"), decoder_error]
+    vae.set_omni_component_cache(cache)
+
+    with pytest.raises(RuntimeError, match="encoder release failed"):
+        vae.offload_to_cpu()
+
+    assert cache.release_if_needed.call_count == 2
+    assert not vae._encoder_stager.loaded
+    assert not vae._decoder_stager.loaded
+    assert _pointer(vae.model.decoder.weight) == original
+
+
 @pytest.mark.parametrize("options", [{"root_buffer": True}, {"encode_only": True}, {"tied_storage": True}])
 def test_root_state_and_partial_adapters_keep_whole_staging(options):
     vae = _vae(**options)

@@ -736,8 +736,8 @@ logs. A successful HTTP response alone does not prove the cache was used.
 
 ## Reference-audio encoder residency
 
-With manual component offload and the full audio VAE, reference-audio and
-silence encoding stage the encoder group while the decoder stays on the host.
+When the pipeline manually offloads the full audio VAE, reference audio and
+silence use only the encoder group. The decoder stays on the host.
 The file-backed encode-only phase and unrecognized checkpoint layouts stage
 the whole available audio VAE.
 

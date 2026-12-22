@@ -472,7 +472,14 @@ class _SplitVAE(nn.Module):
 
     def offload_to_cpu(self) -> None:
         if self._encoder_stager is not None:
-            self._encoder_stager.offload()
+            try:
+                self._encoder_stager.offload()
+            except BaseException:
+                try:
+                    self._decoder_stager.offload()
+                except BaseException:
+                    logger.exception("%s decoder offload also failed", self._modality)
+                raise
             self._decoder_stager.offload()
         elif self._stager is not None:
             self._stager.offload()
