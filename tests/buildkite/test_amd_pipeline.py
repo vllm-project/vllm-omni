@@ -1453,6 +1453,25 @@ def test_ready_jobs_restore_bf16_aiter_module_without_publishing(label: str, pyt
     assert all("VLLM_ROCM_USE_AITER=0" not in command for command in step["commands"])
 
 
+def test_rocm_fp8_v4_dense_selection() -> None:
+    step = _find_step("ROCm FP8 - AITER MHA v4 dense", AMD_READY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
+    assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "core_model"
+    assert split(step["commands"][-1]) == [
+        "bash",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        "1",
+        "6",
+        "30m",
+        "rocm-fp8-v4-dense",
+        "tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8.py",
+        "-m",
+        "core_model and diffusion and rocm and MI325 and cards_1",
+    ]
+    assert step["artifact_paths"] == ["artifacts/rocm-fp8-v4-dense/**/*"]
+
+
 def test_ready_flashattention_publishes_bf16_aiter_module_on_success() -> None:
     step = _find_step("ROCm · FlashAttention/AITER GPU Coverage", AMD_READY_PIPELINE)
     pytest_commands = [command for command in step["commands"] if "pytest" in command]
