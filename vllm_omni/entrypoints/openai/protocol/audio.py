@@ -39,6 +39,18 @@ DEFAULT_AUDIO_FORMAT: Literal["wav", "pcm", "flac", "mp3", "opus"] = "wav"
 SpeechSampleRate = Annotated[int, Field(gt=0)]
 
 
+def _finite_extra_number(value: object, message: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(message)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(number):
+        raise ValueError(message)
+    return number
+
+
 def _normalize_ref_audio_value(value):
     if value is None:
         return None
@@ -306,10 +318,8 @@ class OpenAICreateSpeechRequest(BaseModel):
                 continue
             bound = "> 0" if name == "repetition_penalty" else ">= 0"
             message = f"extra_params.{name} must be a finite number {bound}"
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError(message)
-            number = float(value)
-            if not math.isfinite(number) or number < 0 or (name == "repetition_penalty" and number == 0):
+            number = _finite_extra_number(value, message)
+            if number < 0 or (name == "repetition_penalty" and number == 0):
                 raise ValueError(message)
         # Canonicalize both public spellings before adapter validation so a
         # model that rejects sampling overrides sees top-level fields too.

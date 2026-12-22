@@ -26,6 +26,18 @@ def test_extra_params_reject_invalid_sampling_numbers(overrides):
         OpenAICreateSpeechRequest(input="hello", extra_params=overrides)
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"temperature": 10**400},
+        {"repetition_penalty": 10**400},
+    ],
+)
+def test_extra_params_reject_overflowing_sampling_values(overrides):
+    with pytest.raises(ValidationError, match="extra_params"):
+        OpenAICreateSpeechRequest(input="hello", extra_params=overrides)
+
+
 def test_null_overrides_preserve_nested_values_and_empty_subtalker_policy():
     extras: dict[str, object] = {"temperature": 0.3, "repetition_penalty": None, "subtalker_sampling_params": {}}
     request = OpenAICreateSpeechRequest(input="hello", temperature=None, repetition_penalty=None, extra_params=extras)
@@ -149,6 +161,14 @@ def test_temperature_overrides_reject_values_above_vllm_limit(speech_sampling_se
     payload: dict[str, object] = {**overrides} if placement == "top-level" else {"extra_params": overrides}
     request = OpenAICreateSpeechRequest.model_validate({"input": "hello", **payload})
     with pytest.raises(ValueError, match="temperature"):
+        asyncio.run(speech_sampling_server._prepare_speech_generation(request, request_id="speech-test"))
+    speech_sampling_server._get_tts_adapter().build.assert_not_awaited()
+
+
+@pytest.mark.parametrize("overrides", [{"top_p": "bad"}, {"top_k": "bad"}, {"top_p": 10**400}, {"top_k": 1.5}])
+def test_invalid_sampling_override_types_are_client_errors(speech_sampling_server, overrides):
+    request = OpenAICreateSpeechRequest.model_validate({"input": "hello", "extra_params": overrides})
+    with pytest.raises(ValueError, match="top_"):
         asyncio.run(speech_sampling_server._prepare_speech_generation(request, request_id="speech-test"))
     speech_sampling_server._get_tts_adapter().build.assert_not_awaited()
 
