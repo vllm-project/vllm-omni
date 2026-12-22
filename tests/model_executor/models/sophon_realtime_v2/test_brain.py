@@ -8,6 +8,7 @@ import json
 import numpy as np
 import pytest
 from PIL import Image
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.model_executor.models.sophon_realtime_v2.brain import (
     AUDIO_PLACEHOLDER,
@@ -15,6 +16,7 @@ from vllm_omni.model_executor.models.sophon_realtime_v2.brain import (
     Conversation,
     EngineBrain,
     Exchange,
+    delta_params,
     with_reasoning,
 )
 from vllm_omni.model_executor.models.sophon_realtime_v2.checkpoint import overlay
@@ -115,3 +117,14 @@ def test_the_thinker_folder_is_thinker_with_vision_laid_over_it(tmp_path) -> Non
     }
     # Laying it over again changes nothing.
     assert overlay(root, tmp_path / "cache") == folder
+
+
+def test_speech_asks_the_talker_stages_for_new_audio_only() -> None:
+    # A cumulative output carries all the audio so far: said as it comes, each clause would be heard again and again.
+    stage = SamplingParams(temperature=0.9, output_kind=RequestOutputKind.CUMULATIVE)
+    params = delta_params(stage)
+    assert params.output_kind == RequestOutputKind.DELTA
+    assert stage.output_kind == RequestOutputKind.CUMULATIVE
+    assert params.temperature == 0.9
+    other = object()
+    assert delta_params(other) is other

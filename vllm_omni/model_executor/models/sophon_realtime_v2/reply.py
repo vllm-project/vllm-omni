@@ -581,7 +581,7 @@ class Reply:
                         continue
                     else:
                         break
-                if self.is_held(text) and written_with != thought.block():
+                if self.is_held(text) and thought.is_complete and written_with != thought.block():
                     # The thought completed while this clause was written without it: write it again.
                     continue
                 elif not held and not thought.is_complete and self.is_held(text):

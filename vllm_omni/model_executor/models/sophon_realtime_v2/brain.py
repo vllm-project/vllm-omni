@@ -140,8 +140,9 @@ def with_reasoning(prompt: str, reasoning: str, is_closed: bool) -> str:
     return head + THINK_OPEN + reasoning
 
 
-def audio_chunks(output: Any) -> list[Any]:
-    """The audio of one talker output: a tensor per step, or a growing list (only its new tail is new)."""
+def audio_chunks(output: Any) -> tuple[list[Any], bool]:
+    """The audio of one talker output, and whether it is a growing list (only its new tail is new) rather than a
+    tensor per step."""
     media = getattr(output, "multimodal_output", None)
     if not media:
         for completion in getattr(output, "outputs", None) or ():
@@ -149,11 +150,19 @@ def audio_chunks(output: Any) -> list[Any]:
             if media:
                 break
     if not media:
-        return []
+        return [], False
     audio = media.get("audio", media.get("model_outputs"))
     if audio is None:
-        return []
-    return audio if isinstance(audio, list) else [audio]
+        return [], False
+    return (audio, True) if isinstance(audio, list) else ([audio], False)
+
+
+def delta_params(params: Any) -> Any:
+    """Stage sampling params that send only what is new (a talker output is otherwise all the audio so far)."""
+    if isinstance(params, SamplingParams) and params.output_kind != RequestOutputKind.DELTA:
+        params = params.clone()
+        params.output_kind = RequestOutputKind.DELTA
+    return params
 
 
 def as_samples(chunk: Any) -> np.ndarray:
@@ -297,7 +306,8 @@ class EngineBrain:
     async def say(self, text: str, voice: str, language: str) -> AsyncIterator[np.ndarray]:
         """24 kHz speech of this text in the voice."""
         request_id = f"sophon-say-{uuid.uuid4().hex}"
-        defaults = list(self.engine.default_sampling_params_list)
+        # Each output carries only the new audio, as for a streaming speech request.
+        defaults = [delta_params(params) for params in self.engine.default_sampling_params_list]
         is_finished = False
         seen = 0
         try:
@@ -308,9 +318,9 @@ class EngineBrain:
                 output_modalities=["audio"],
                 entry_stage_id=TALKER_STAGE,
             ):
-                chunks = audio_chunks(output)
-                media = getattr(output, "multimodal_output", None) or {}
-                if isinstance(media.get("audio"), list):
+                chunks, is_growing = audio_chunks(output)
+                if is_growing:
+                    # A growing list (on the output or on its completion): only its tail is new.
                     chunks, seen = chunks[seen:], len(chunks)
                 for chunk in chunks:
                     samples = as_samples(chunk)

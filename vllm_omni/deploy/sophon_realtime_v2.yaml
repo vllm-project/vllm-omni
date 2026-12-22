@@ -31,7 +31,9 @@ stages:
     max_model_len: 16384
     gpu_memory_utilization: 0.78
     trust_remote_code: false
-    enable_prefix_caching: false
+    # The speaker writes every clause on the same conversation, the turn question asks about the same audio again
+    # and again: without prefix caching each of them prefills it anew, and the thinker's thought falls behind.
+    enable_prefix_caching: true
     async_scheduling: true
     limit_mm_per_prompt:
       audio: 6
