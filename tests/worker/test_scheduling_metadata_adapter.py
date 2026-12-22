@@ -28,6 +28,16 @@ def test_default_adapter_extracts_generic_generation_effects() -> None:
     )
 
 
+@pytest.mark.parametrize("prompt", [[0], []])
+def test_explicit_generation_prompt_overrides_audio_without_modifying_it(prompt):
+    codes = torch.arange(30).reshape(-1, 1)
+    payload = {"codes": {"audio": codes}, "meta": {"next_stage_prompt_ids": prompt}}
+    update = DefaultSchedulingMetadataAdapter().extract(payload, model_mode="generation")
+    assert update == SchedulingMetadataUpdate(prompt_token_ids=tuple(prompt))
+    assert payload["codes"]["audio"] is codes
+    assert DefaultSchedulingMetadataAdapter().extract(payload, model_mode="ar") is None
+
+
 def test_default_adapter_flattens_tensor_codes() -> None:
     update = DefaultSchedulingMetadataAdapter().extract(
         {"codes": {"audio": torch.tensor([[1, 2, 3]], dtype=torch.long)}},

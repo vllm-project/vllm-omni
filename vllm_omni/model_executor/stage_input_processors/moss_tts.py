@@ -222,17 +222,8 @@ def talker2codec_delay_async_chunk(
         # request still completes cleanly.
         codec_flat: list[int] = []
     else:
-        # Stage 1 (LLM_GENERATION codec) consumes ``codes.audio`` as a flat
-        # codebook-major int list — chunk_transfer_adapter assigns it to
-        # ``request.prompt_token_ids`` and the codec rebuilds the (NQ, T) grid.
-        # Keep it a list (not a tensor): the receive path treats a list as the
-        # token-id sequence directly, while a 1-D tensor would be ``.tolist()``-ed
-        # anyway — the list keeps the downstream ``if not new_ids`` checks intact.
         codec_flat = de_delayed.transpose(0, 1).contiguous().reshape(-1).tolist()
 
-    # main migrated the inter-stage connector from plain dicts to typed
-    # ``OmniPayloadStruct`` (the chunk_transfer_adapter sender reads
-    # ``payload_data.meta``); return the struct so MOSS matches that schema.
     return OmniPayloadStruct(
         codes=CodesStruct(audio=codec_flat),
         meta=MetaStruct(

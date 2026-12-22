@@ -50,8 +50,6 @@ def test_a_config_less_checkout_is_matched_by_its_directory_name(tmp_path: Path)
 def test_stage_0_stops_on_the_stop_token_and_stage_1_retains_stream_state() -> None:
     talker, decoder = CHATTERBOX_TURBO_PIPELINE.stages
     assert talker.sampling_constraints["stop_token_ids"] == [ChatterboxConfig().stop_speech_token]
-    # On Model Runner V2 both stages use its native data plane; without the
-    # declaration a stage falls back to the scheduler-side transport.
     assert talker.supports_native_mrv2_data_plane and decoder.supports_native_mrv2_data_plane
     # S3Gen keeps each request's reference and decoder state between chunks.
     # Declaring that state lets native MRV2 safely coalesce ready chunks.

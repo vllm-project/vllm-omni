@@ -83,7 +83,6 @@ def _replace_streaming_session(session: Request) -> None:
     sched.max_model_len = 512
     sched.dropped_streaming_updates = []
     sched.queued_workload_tally = None
-    sched.chunk_transfer_adapter = None
     sched.kv_holding_waiting = set()
     sched.deferred_waiting = set()
     session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
@@ -106,7 +105,6 @@ def _make_drain_sched(session: Request) -> MagicMock:
     sched.structured_output_manager.accept_tokens.return_value = True
     sched._update_request_with_output.return_value = ([42], False)
     sched._process_kv_transfer_trigger.return_value = False
-    sched.chunk_transfer_adapter = MagicMock()
     sched.running = [session]
     sched.waiting_for_transfer_free = set()
     sched.transfer_triggered_requests = set()
@@ -161,14 +159,11 @@ def test_connector_prompt_replacement_drops_old_frame_and_delivers_new_frame() -
     session.num_in_flight_tokens = 1
     session.num_output_placeholders = 1
     sched = _make_drain_sched(session)
-    sched.chunk_transfer_adapter.replaced_streaming_prompt_ids = {session.request_id}
-    sched.chunk_transfer_adapter.requests_with_ready_chunks = {session.request_id}
-    sched.chunk_transfer_adapter.requests_num_chunks_sent = {session.external_req_id: 2}
-
-    OmniSchedulerMixin._reset_ready_async_chunk_replacements(sched)
+    OmniSchedulerMixin._reset_streaming_session_replacement_state(sched, session)
+    OmniSchedulerMixin._release_replaced_streaming_prompt_cache(sched, session)
     assert session.num_stale_output_tokens == 1 and session.drop_stale_output
     assert session.num_output_placeholders == 0
-    sched._release_replaced_streaming_prompt_cache.assert_called_once_with(session)
+    sched._free_request_blocks.assert_called_once_with(session)
     assert _run_step(sched, session, num_scheduled=1, token=42) is False
     assert session.num_stale_output_tokens == 0
     assert _run_step(sched, session, num_scheduled=1, token=43) is True

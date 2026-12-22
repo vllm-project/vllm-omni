@@ -1,15 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import threading
 from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 import torch
 
-from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
 from vllm_omni.model_executor.models.qwen3_tts import streaming_code2wav as module
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code2wav import Qwen3TTSCode2Wav
 from vllm_omni.model_executor.stage_input_processors.qwen3_tts import talker2code2wav_async_chunk
@@ -151,23 +148,33 @@ def test_streaming_memory_snapshot_is_retained(backend, monkeypatch):
 
 
 def test_icl_segment_boundary_resends_reference_and_reprimes(backend):
-    manager = object.__new__(OmniChunkTransferAdapter)
-    manager.code_prompt_token_ids = defaultdict(list)
-    manager.put_req_chunk = defaultdict(int)
-    manager.ramp_chunk_count = defaultdict(int)
+    from tests.worker_v2.test_omni_data_plane import _make_plane, _new_request
+    from vllm_omni.core.sched.output import OmniChunkCommit
+
+    manager = _make_plane(replace_send=False)
+    manager._native_resumable = True
+    manager._code_prompt_token_ids = defaultdict(list)
     manager._adaptive_states = {}
-    manager.request_payload = {}
-    manager.connector = SimpleNamespace(
+    manager.request_payload = {"icl": torch.full((2, 4), 2, dtype=torch.long)}
+    manager._omni_connector = SimpleNamespace(
         config={"extra": {"codec_chunk_frames": 25, "codec_left_context_frames": 72, "initial_codec_chunk_frames": 1}}
     )
-    manager._sender_state_lock = threading.Lock()
-    manager.connector.stage_id = 0
-    manager.connector.put = Mock(return_value=(True, 0, None))
-    manager.request_payload["icl"] = torch.full((2, 4), 2, dtype=torch.long)
-    request = SimpleNamespace(external_req_id="icl", request_id="icl", is_finished=lambda: False)
+    manager.register_request(_new_request("icl", "icl"))
+    payloads = []
+
+    def send_chunks(entries, **kwargs):
+        for snapshot, output in entries:
+            payloads.append(
+                talker2code2wav_async_chunk(manager, output, snapshot, is_finished=snapshot.is_segment_finished)
+            )
+            manager.put_req_chunk["icl"] += 1
+        return len(entries)
+
+    manager.send_chunks = send_chunks
     for _ in range(2):
-        manager.code_prompt_token_ids["icl"] = [[1, 2, 3, 4]]
-        payload = talker2code2wav_async_chunk(manager, {"codes": {"audio": torch.empty(0)}}, request, is_finished=True)
+        manager._uncommitted_payloads["icl"].append({"codes.audio": torch.tensor([[1, 2, 3, 4]])})
+        manager.commit_resumable_outputs([OmniChunkCommit("icl", [1], segment_finished=True)])
+        payload = payloads.pop()
         assert payload.meta.ref_context_included
         assert payload.meta.ref_context_size == 2
         assert payload.codes.audio.numel() == 4 * 3
@@ -186,14 +193,4 @@ def test_icl_segment_boundary_resends_reference_and_reprimes(backend):
         assert backend.decoder.calls[-2][2] == [0]
         assert backend.decoder.calls[-1][2] == [2]
         backend.release(["icl"])
-        manager._send_single_request_for_generation(
-            {
-                "multimodal_output": None,
-                "request": request,
-                "is_finished": False,
-                "is_segment_finished": True,
-                "payload": payload,
-            }
-        )
         assert "icl" not in manager._qwen3_tts_emitted_frames
-    assert manager.put_req_chunk["icl"] == 2

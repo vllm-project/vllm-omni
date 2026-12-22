@@ -56,11 +56,9 @@ configured consumer-side input function remains active.
 
 ## Processor hook contract
 
-The producer hooks run on the producing stage (scheduler / connector
-runtime), not in the orchestrator. Callers:
-`distributed/omni_connectors/transfer_adapter/chunk_transfer_adapter.py`,
-`distributed/omni_connectors/model_runner/omni_connector_runtime.py`,
-`core/sched/omni_ar_scheduler.py`.
+The producing runner invokes the producer hooks through
+`worker_v2/omni_data_plane.py` and
+`distributed/omni_connectors/model_runner/omni_connector_payload_transport.py`.
 
 | Hook | Signature (Qwen3-Omni) | Returns |
 |------|------------------------|---------|

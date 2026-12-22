@@ -33,7 +33,7 @@ from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _make_scheduler(*, chunk_transfer_adapter=None) -> OmniARScheduler:
+def _make_scheduler() -> OmniARScheduler:
     """Minimal OmniARScheduler exercising _free_request()'s no-KV-transfer
     happy path."""
     sched = OmniARScheduler.__new__(OmniARScheduler)
@@ -49,7 +49,7 @@ def _make_scheduler(*, chunk_transfer_adapter=None) -> OmniARScheduler:
     # Scheduler.__init__ starts this empty; a connector-delayed free adds to it.
     sched._kv_transfer_req_ids = set()
     sched._free_input_coordinator_request = MagicMock()
-    sched.chunk_transfer_adapter = chunk_transfer_adapter
+    sched.input_coordinator = None
     return sched
 
 
@@ -68,19 +68,8 @@ def _make_finished_request(request_id: str = "req-1"):
     return _FakeFinishedRequest(request_id)
 
 
-def test_free_request_releases_chunk_transfer_adapter_receiver_state():
-    adapter = MagicMock()
-    sched = _make_scheduler(chunk_transfer_adapter=adapter)
-    request = _make_finished_request("req-1")
-
-    sched._free_request(request)
-
-    adapter.cleanup_receiver.assert_called_once_with("req-1")
-
-
-def test_free_request_is_safe_without_a_chunk_transfer_adapter():
-    """Most stages have no chunk transfer adapter configured."""
-    sched = _make_scheduler(chunk_transfer_adapter=None)
+def test_free_request_is_safe_without_an_input_coordinator():
+    sched = _make_scheduler()
     request = _make_finished_request("req-1")
 
     sched._free_request(request)  # must not raise
@@ -122,7 +111,7 @@ def test_window_operations_round_trip_in_order_on_a_finish_only_step():
 
 
 def test_native_mooncake_finish_uses_confirmed_token_boundary() -> None:
-    sched = _make_scheduler(chunk_transfer_adapter=None)
+    sched = _make_scheduler()
     sched.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace(kv_connector="MooncakeConnector"))
     observed = {}
 

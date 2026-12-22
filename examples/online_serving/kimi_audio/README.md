@@ -63,10 +63,8 @@ the model task. Set both fields explicitly:
 `output_type: "text"` with audio in `modalities` is incompatible. The renderer
 does not receive top-level `modalities`. In batch mode the AR-to-decoder boundary
 rejects this combination after AR completes. In async-chunk mode the producer
-records the conversion failure, but the framework does not propagate it as an
-immediate HTTP error; it can result in empty audio. Joint HTTP validation and
-streaming conversion-error propagation remain incomplete. Use the compatible
-combinations above.
+reports a request-level error at the end of AR generation. Other requests can
+continue streaming. Use the compatible combinations above.
 For text-only requests, set `output_type: "text"` and
 `modalities: ["text"]` together. Do not put `modalities` inside
 `chat_template_kwargs`; that experimental option has been replaced by

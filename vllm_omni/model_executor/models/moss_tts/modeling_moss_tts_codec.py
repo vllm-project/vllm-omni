@@ -755,7 +755,7 @@ class MossTTSCodecDecoder(nn.Module):
         """Decode audio VQ codes to waveform.
 
         Stage 0 emits flat codebook-major ``[NQ * T_chunk]`` audio codes. The
-        chunk transfer adapter assigns those to ``request.prompt_token_ids``,
+        runner assigns those to ``request.prompt_token_ids``,
         which arrives here as ``input_ids`` concatenated across all requests.
         Per-request slice boundaries are computed from
         ``kwargs["seq_token_counts"]`` (token counts, one per request).

@@ -264,13 +264,8 @@ class _OmniConnectorRuntimeMixin:
             self._kv_transfer_manager.kv_payload_merger = self._merge_rank_sharded_kv_payloads
             self._kv_transfer_manager.kv_payload_slicer = self._slice_rank_sharded_kv_payload
 
-        # -- chunk index tracking (ported from OmniChunkTransferAdapter) --
         self._put_req_chunk: dict[str, int] = defaultdict(int)
         self._get_req_chunk: dict[str, int] = defaultdict(int)
-        # Segment-local chunk counter: incremented alongside _put_req_chunk
-        # and popped at request cleanup. Note: the mixin path (uniproc mode)
-        # does not have segment boundary infrastructure; multi-segment support
-        # is only available via chunk_transfer_adapter (distributed path).
         self._ramp_chunk_count: dict[str, int] = defaultdict(int)
         self._adaptive_states: dict[str, Any] = {}
         # Send-side async accumulation / staging buffer. Receive-side payload
@@ -540,14 +535,6 @@ class _OmniConnectorRuntimeMixin:
         # are also protected above. Their scheduler wake-up may lag the recv
         # thread by one execute_model() cycle, especially when the request was
         # added after the current scheduler_output snapshot.
-        #
-        # Orphaned pending recv entries (e.g. from upstream stage crash) are
-        # handled by collect_timed_out_request_ids() -- on
-        # OmniSchedulingCoordinator for full-payload requests, and on
-        # OmniChunkTransferAdapter for async-chunk ones -- which detect
-        # wait-time violations.  The scheduler then removes the request from
-        # its queues, sets FINISHED_ERROR, and calls _free_request() which
-        # ultimately triggers cleanup_finished_request() here.
         for attr_name in (
             "_request_ids_mapping",
             "_get_req_chunk",

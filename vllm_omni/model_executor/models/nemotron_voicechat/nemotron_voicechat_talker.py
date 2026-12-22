@@ -942,8 +942,6 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         #     engine round trip (scheduler + sampler + IPC) per 80 ms frame;
         #     the codes are computed in the same order as the stepwise loop,
         #     so the output is bit-identical,
-        #   * the save_async background thread can coalesce thinker steps into
-        #     one chunk (fewer wakes than new positions), and
         #   * the prompt-region PAD steps (logical_prompt_len - 1 of them) all
         #     become available with chunk 0 and must not cost one upstream
         #     chunk each.

@@ -186,36 +186,29 @@ def kimi_audio_to_decoder_async_chunk(
     previously sent codes are replayed here.
     """
     request_id = request.external_req_id
-    try:
-        state = transfer_manager.request_payload.setdefault(request_id, {})
-        if "kimi_audio" not in state:
-            prepared = KimiAudioPreparedInput.from_wire(request.model_intermediate_buffer["kimi_audio_input"])
-            if prepared.output_type != "both":
-                raise ValueError("Kimi-Audio audio streaming requires output_type='both'")
-            state["kimi_audio"] = {
-                "offset": prepared.audio_token_offset,
-                "vocab_size": prepared.audio_vocab_size,
-                # Resolved at admission; sampling_params.seed stays None when omitted.
-                "audio_seed": request.model_intermediate_buffer["kimi_audio_seed"],
-                "chunk_seq": 0,
-            }
-        state = state["kimi_audio"]
-        pending = transfer_manager.code_prompt_token_ids[request_id]
-        audio = (multimodal_output or {}).get("codes", {}).get("audio")
-        if audio is not None:
-            if not isinstance(audio, torch.Tensor) or audio.ndim != 1 or audio.dtype not in (torch.int32, torch.int64):
-                raise ValueError("Kimi-Audio codes.audio must be a one-dimensional integer tensor")
-            codes = audio[audio >= state["offset"]] - state["offset"]
-            if torch.any(codes >= state["vocab_size"]):
-                raise ValueError("Kimi-Audio output exceeds the audio codebook vocabulary")
-            pending.extend(codes.cpu().tolist())
-    except Exception as exc:
-        # The connector swallows processor exceptions. Record the request ID
-        # through its existing reporting channel, too. This is diagnostic:
-        # the scheduler only logs send failures; it does not propagate an
-        # immediate client error. Receive deadlines remain framework-owned.
-        transfer_manager.record_send_failure(request.request_id, str(exc))
-        return None
+    state = transfer_manager.request_payload.setdefault(request_id, {})
+    if "kimi_audio" not in state:
+        prepared = KimiAudioPreparedInput.from_wire(request.model_intermediate_buffer["kimi_audio_input"])
+        if prepared.output_type != "both":
+            if not is_finished and not request.is_finished():
+                return None
+            raise OmniClientError("Kimi-Audio audio streaming requires output_type='both'")
+        state["kimi_audio"] = {
+            "offset": prepared.audio_token_offset,
+            "vocab_size": prepared.audio_vocab_size,
+            "audio_seed": request.model_intermediate_buffer["kimi_audio_seed"],
+            "chunk_seq": 0,
+        }
+    state = state["kimi_audio"]
+    pending = transfer_manager.code_prompt_token_ids[request_id]
+    audio = (multimodal_output or {}).get("codes", {}).get("audio")
+    if audio is not None:
+        if not isinstance(audio, torch.Tensor) or audio.ndim != 1 or audio.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Kimi-Audio codes.audio must be a one-dimensional integer tensor")
+        codes = audio[audio >= state["offset"]] - state["offset"]
+        if torch.any(codes >= state["vocab_size"]):
+            raise ValueError("Kimi-Audio output exceeds the audio codebook vocabulary")
+        pending.extend(codes.cpu().tolist())
 
     # The scheduler is authoritative, including max_tokens termination while
     # the audio/text streams have not both reached their native end markers.
@@ -233,11 +226,10 @@ def kimi_audio_to_decoder_async_chunk(
         meta=MetaStruct(
             finished=torch.tensor(finished, dtype=torch.bool),
             stream_finished=torch.tensor(finished, dtype=torch.bool),
+            next_stage_prompt_ids=[0] if chunk else [],
             chunk_seq=state["chunk_seq"],
             audio_seed=state["audio_seed"],
         ),
     )
     state["chunk_seq"] += 1
-    # The transfer adapter owns cleanup on completion/abort. An empty terminal
-    # sequence has no acoustic state to flush because of the holdback above.
     return payload

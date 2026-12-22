@@ -4601,7 +4601,7 @@ class Orchestrator(OrchestratorBase):
                         self.async_chunk
                         and active_stage_id == stage_id
                         and getattr(model_config, "session_mode", "turn") == "turn"
-                        and (native_resume or not uses_native_mrv2_data_plane(model_config))
+                        and native_resume
                         and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
                         and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
                         and self._stage_receives_async_chunks(stage_id + 1)

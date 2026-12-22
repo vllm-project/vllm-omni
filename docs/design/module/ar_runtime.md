@@ -155,8 +155,7 @@ The receive flow is
 `recv_full_payload_inputs()` -> `SchedulingMetadataAdapter.extract()` ->
 `OmniConnectorOutput` -> `update_request_metadata()`. Native MRV2 async
 receive also uses this coordinator and typed updates, with the built-in
-metadata adapter. Other async-chunk paths retain `OmniChunkTransferAdapter`
-ownership of chunk transfer and request updates.
+metadata adapter. The runner owns chunk transfer on every streaming edge.
 
 ## Admission on stages that cannot replay preemption
 
@@ -236,10 +235,10 @@ hidden states can set `omni_pooler_payload_include_hidden = False`. Hidden
 states remain available for logits and sampling; prefill conditioning and
 other required multimodal outputs still cross the stage boundary.
 
-A chunk processor that needs IDs on steps without a tensor payload declares
-`requires_token_updates = True`. The scheduler then enqueues nonempty sampled
-IDs while preserving final-stage exclusions and the processor's EOF handling.
-Processors without this declaration retain their tensor-payload trigger.
+A processor that needs cumulative sampled IDs on steps without a tensor payload
+declares `_requires_full_token_history = True`. The runner preserves the prefix
+through the final flush. Other processors receive a snapshot with the latest
+token and count after the first chunk.
 
 When hidden and multimodal payloads are absent, the shared runner skips empty
 per-request payload construction. Prefix-cache merges and pending model

@@ -100,7 +100,7 @@ def _qwen3_tts_degenerate_finished_payload():
     full-payload deploys: it produces a zero-token Stage-1 request, which the
     generation scheduler placeholder-schedules once and then never collects
     (the ``required_tokens <= 0`` branch only finishes requests through the
-    async-chunk transfer adapter). The request is left parked in ``running``
+    chunk coordinator). The request is left parked in ``running``
     while the base-scheduler fallback schedules it at ``num_new_tokens = -1``,
     which killed the whole stage EngineCore before #5269 and no-ops after it,
     so the request never finishes either way (#5196, #5471).
@@ -440,9 +440,6 @@ def talker2code2wav_async_chunk(
             ref_context = ref_context[-ref_code_context_frames:]
         ref_context_size = int(ref_context.shape[0]) if ref_context.ndim > 1 else 0
         if ref_context_size > 0:
-            # Transport chunk IDs span segments. The adapter clears this watermark
-            # in OmniChunkTransferAdapter._send_single_request_for_generation
-            # when is_segment_finished is set, so the next segment re-sends reference.
             if request_id not in emitted_frames:
                 ref_context_request_id = request_id
                 ref_frames = list(ref_context.to(device="cpu").unbind(0))

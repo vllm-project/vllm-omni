@@ -144,7 +144,6 @@ def _make_scheduler_stub(requests: list[_Request]) -> SimpleNamespace:
         perf_metrics=None,
         connector=None,
         aux_output_connector=None,
-        chunk_transfer_adapter=None,
         requests={request.request_id: request for request in requests},
         running=list(requests),
         waiting=_RequestQueue(),

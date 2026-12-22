@@ -64,7 +64,6 @@ def test_finish_requests_cleans_input_coordinator_for_finished_ids(
 ) -> None:
     coordinator = FakeInputCoordinator()
     scheduler = scheduler_cls.__new__(scheduler_cls)
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = coordinator
     scheduler.requests = {}
     scheduler.running = []
@@ -99,7 +98,6 @@ def test_ar_free_request_cleans_input_coordinator_on_normal_free() -> None:
     scheduler = OmniARScheduler.__new__(OmniARScheduler)
     scheduler._model_input_streams = {}
     scheduler.input_coordinator = coordinator
-    scheduler.chunk_transfer_adapter = None
     scheduler._omits_kv_transfer_cache = {"req-free": (1, True, False)}
     scheduler.encoder_cache_manager = SimpleNamespace(free=lambda request: None)
     scheduler.finished_req_ids = set()
@@ -156,7 +154,6 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
 
     scheduler = OmniGenerationScheduler.__new__(OmniGenerationScheduler)
     scheduler._native_data_plane = True
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = coordinator
     scheduler.max_num_scheduled_tokens = 8
     scheduler.waiting = create_request_queue(SchedulingPolicy.FCFS)

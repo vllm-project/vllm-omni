@@ -213,7 +213,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
     def _handle_async_chunk_updates(self, scheduler_output: SchedulerOutput) -> None:
         """In-place update cached requests whose prompt_token_ids changed.
 
-        In async_chunk mode, the ``ChunkTransferAdapter`` replaces
+        In async_chunk mode, the ``OmniSchedulingCoordinator`` replaces
         ``Request.prompt_token_ids`` with new codec frames for each
         chunk and resets ``num_computed_tokens`` to 0.  The scheduler
         propagates the new ``prompt_token_ids`` via
@@ -565,11 +565,6 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         self.req_states.num_computed_tokens.apply_write()
         kv_connector_output = self.kv_connector.post_forward(execute_model_state.finished_req_ids)
 
-        # Generation models don't do token sampling.  Return one empty
-        # list per request so the scheduler does NOT trigger check_stop
-        # (which would prematurely finish the request).  The request
-        # stays RUNNING until the orchestrator marks it done via
-        # chunk_transfer_adapter.finished_requests.
         sampled_token_ids: list[list[int]] = [[] for _ in range(len(req_ids))]
         output = OmniModelRunnerOutput(
             req_ids=req_ids,

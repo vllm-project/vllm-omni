@@ -1,9 +1,6 @@
 # GLM-TTS deploy: 2-stage AR -> DiT flow-matching.
 #
 # Default mode is async-chunk streaming through SharedMemoryConnector.
-# Stage 0 (AR LLM) streams speech token chunks to Stage 1 (DiT + vocoder)
-# via the shared-memory connector. Stage 1 runs as LLM_GENERATION type
-# to support chunk_transfer_adapter consumption.
 #
 # Stage 1 keeps vLLM eager scheduling but enables the GLM-TTS bucketed DiT
 # CUDA graph wrapper via hf_overrides.use_dit_cuda_graphs. Graph capture falls

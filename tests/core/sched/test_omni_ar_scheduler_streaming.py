@@ -51,10 +51,6 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     has_tts_text_conditioning,
 )
 from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-from vllm_omni.model_executor.stage_input_processors.cosyvoice3 import talker2code2wav_async_chunk
-from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import (
-    OmniChunkTransferAdapter,
-)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import MiniCPMO45SchedulerWindowPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import prepare_stage0_window
 
@@ -99,7 +95,7 @@ def _make_scheduler(*, stage_id: int = 0, session_mode: str = "turn") -> OmniARS
     sched.max_model_len = 512
     sched.dropped_streaming_updates = []
     sched.queued_workload_tally = None
-    sched.chunk_transfer_adapter = None
+    sched._native_data_plane = False
     # vLLM 0.34 Scheduler state reached via the inherited upstream requeue /
     # cleanup paths; __new__ bypasses the __init__ that creates them.
     sched.connector = None
@@ -262,32 +258,6 @@ def _make_minicpm_window_update(
     return update
 
 
-def _make_talker_adapter(
-    *,
-    max_model_len: int = 100,
-    recompute_on_capacity: bool = True,
-    receives_chunks: bool = False,
-    segment_finished_requests: set[str] | None = None,
-    requests_num_chunks_sent: dict[str, int] | None = None,
-    replaced_streaming_prompt_ids: set[str] | None = None,
-    requests_with_ready_chunks: set[str] | None = None,
-) -> OmniChunkTransferAdapter:
-    adapter = OmniChunkTransferAdapter.__new__(OmniChunkTransferAdapter)
-    adapter.receives_chunks = receives_chunks
-    adapter._max_model_len = max_model_len
-    adapter._streaming_prompt_previous_chunks = 1
-    adapter._streaming_prompt_recompute_on_capacity = recompute_on_capacity
-    adapter._streaming_condition_lengths = {}
-    adapter._streaming_condition_seqs = {}
-    adapter.segment_finished_requests = set() if segment_finished_requests is None else segment_finished_requests
-    adapter.requests_num_chunks_sent = {} if requests_num_chunks_sent is None else requests_num_chunks_sent
-    if replaced_streaming_prompt_ids is not None:
-        adapter.replaced_streaming_prompt_ids = replaced_streaming_prompt_ids
-    if requests_with_ready_chunks is not None:
-        adapter.requests_with_ready_chunks = requests_with_ready_chunks
-    return adapter
-
-
 def _make_talker_update(
     condition_len: int,
     *,
@@ -313,7 +283,6 @@ def _run_resumable_segment_stop(
     *,
     session_finished: bool = False,
     handle_stopped=None,
-    chunk_transfer_adapter=None,
     inter_stage_output=None,
 ):
     sched = MagicMock()
@@ -335,7 +304,6 @@ def _run_resumable_segment_stop(
         sched._handle_stopped_request.return_value = session_finished
     else:
         sched._handle_stopped_request.side_effect = handle_stopped
-    sched.chunk_transfer_adapter = chunk_transfer_adapter
     sched.running = [session]
     sched.waiting_for_transfer_free = set()
     sched.transfer_triggered_requests = set()
@@ -423,150 +391,6 @@ def test_update_from_output_settles_in_flight_tokens() -> None:
     assert session.num_in_flight_tokens == 0
 
 
-def test_resumable_segment_boundary_keeps_pre_transition_send_watermark() -> None:
-    """The old segment's transfer must not observe the next segment's reset.
-
-    A queued streaming update can replace the same mutable Request while the
-    stop output is still being handled. The connector needs the confirmed
-    token count from before that replacement to avoid dropping the boundary.
-    """
-    session = _make_request()
-    session.status = RequestStatus.RUNNING
-    session.resumable = True
-    session.num_computed_tokens = 26
-    adapter = MagicMock()
-    adapter._confirmed_num_computed_tokens.return_value = 26
-    inter_stage_output = {"codes": {"audio": [7]}}
-
-    def replace_with_next_segment(request: Request) -> bool:
-        request.num_computed_tokens = 0
-        request._omni_segment_generation = 1
-        request.status = RequestStatus.WAITING
-        return False
-
-    _run_resumable_segment_stop(
-        session,
-        handle_stopped=replace_with_next_segment,
-        chunk_transfer_adapter=adapter,
-        inter_stage_output=inter_stage_output,
-    )
-
-    adapter.save_async.assert_called_once_with(
-        inter_stage_output,
-        session,
-        True,
-        new_token_ids=[42],
-        confirmed_num_computed_tokens=26,
-        segment_generation=0,
-    )
-
-
-def test_dflash_boundary_send_keeps_the_previous_prompt():
-    session = _make_request()
-    session.status = RequestStatus.RUNNING
-    session.resumable = True
-    session.append_output_token_ids([7, 8])
-    adapter = MagicMock()
-    adapter.uses_dflash = True
-    adapter._confirmed_num_computed_tokens.return_value = 3
-    adapter._snapshot_processor_request.side_effect = OmniChunkTransferAdapter._snapshot_processor_request
-
-    def install_next_prompt(request):
-        request.prompt_token_ids.extend([8, 9])
-        request._output_token_ids.clear()
-        return False
-
-    _run_resumable_segment_stop(
-        session,
-        handle_stopped=install_next_prompt,
-        chunk_transfer_adapter=adapter,
-        inter_stage_output={"meta": {"decode_span": True}},
-    )
-
-    _, snapshot, segment_finished = adapter.save_async.call_args.args
-    assert segment_finished
-    assert snapshot.prompt_token_ids == [1, 2, 3]
-    assert list(snapshot.output_token_ids) == [7, 8]
-    assert session.prompt_token_ids == [1, 2, 3, 8, 9]
-
-
-@pytest.mark.parametrize(
-    "processor",
-    [None, talker2code2wav_async_chunk, SimpleNamespace(_requires_full_token_history=True)],
-    ids=["no_opt_in", "cosyvoice3", "full_token_history"],
-)
-@pytest.mark.parametrize("new_token_ids", [[], [42]], ids=["no_tokens", "sampled_token"])
-@pytest.mark.parametrize("omit_chunk_transfer", [False, True], ids=["downstream", "stage0_final"])
-def test_running_decode_step_without_inter_stage_payload_does_not_raise(
-    processor, new_token_ids, omit_chunk_transfer, mocker
-) -> None:
-    """A decode step that neither stops nor carries an inter-stage payload.
-
-    ``finished`` is only assigned when the request stops, yet the async-chunk
-    save condition reads it for every request, so this step used to raise
-    ``UnboundLocalError: cannot access local variable 'finished'``.
-    """
-    session = _make_request()
-    session.status = RequestStatus.RUNNING
-    session.additional_information = {"omni_final_stage_id": 0} if omit_chunk_transfer else None
-
-    sched = mocker.MagicMock()
-    sched.grammar_compile_error_reqs = {}
-    sched._hold_payloadless_outputs = False
-    sched.requests = {session.request_id: session}
-    sched.perf_metrics = None
-    sched.structured_output_manager.accept_tokens.return_value = True
-    sched._update_request_with_output.return_value = (new_token_ids, False)
-    sched._process_kv_transfer_trigger.return_value = False
-    sched.chunk_transfer_adapter = mocker.MagicMock()
-    sched.chunk_transfer_adapter.custom_process_next_stage_input_func = processor
-    sched.running = [session]
-    sched.waiting_for_transfer_free = set()
-    sched.transfer_triggered_requests = set()
-    sched.active_kv_transfers = set()
-    sched.pending_stop_after_extraction = set()
-    sched.connector = None
-    sched.kv_cache_manager.take_events.return_value = None
-    sched.kv_cache_manager.estimate_cached_tokens.return_value = 0
-    sched.finished_req_ids_dict = {}
-    sched.make_stats.return_value = None
-    bind_omits_transfer_helpers(sched)
-
-    scheduler_output = mocker.MagicMock(spec=SchedulerOutput)
-    scheduler_output.num_scheduled_tokens = {session.request_id: 1}
-    scheduler_output.scheduled_spec_decode_tokens = {}
-    scheduler_output.num_invalid_spec_tokens = 0
-
-    model_runner_output = mocker.MagicMock(spec=ModelRunnerOutput)
-    model_runner_output.sampled_token_ids = [new_token_ids]
-    model_runner_output.logprobs = None
-    model_runner_output.prompt_logprobs_dict = {}
-    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
-    # the real default or .get() returns a child mock instead of None.
-    model_runner_output.prompt_token_id_logprobs_dict = {}
-    model_runner_output.pooler_output = None
-    model_runner_output.num_nans_in_logits = None
-    model_runner_output.kv_connector_output = None
-    model_runner_output.cudagraph_stats = None
-    # req_id_to_index was dropped upstream; the pin derives it from req_ids.
-    model_runner_output.req_ids = [session.request_id]
-    model_runner_output.routed_experts = None
-    model_runner_output.inter_stage_outputs = None
-
-    OmniARScheduler.update_from_output(sched, scheduler_output, model_runner_output)
-
-    if omit_chunk_transfer or processor is None or not new_token_ids:
-        sched.chunk_transfer_adapter.save_async.assert_not_called()
-    else:
-        sched.chunk_transfer_adapter.save_async.assert_called_once_with(
-            None,
-            session,
-            False,
-            new_token_ids=[42],
-            confirmed_num_computed_tokens=None,
-        )
-
-
 def test_queued_streaming_update_on_async_stop_fences_in_flight_once() -> None:
     """Native duplex + async: the next unit is usually already queued when the
     current one stops, so _handle_stopped_request applies the update and the
@@ -622,7 +446,6 @@ def test_stale_async_frame_is_dropped_before_output_processing() -> None:
 
     sched._update_request_with_output.side_effect = discard_stale_output
     sched._process_kv_transfer_trigger.return_value = False
-    sched.chunk_transfer_adapter = MagicMock()
     sched.running = [session]
     sched.waiting_for_transfer_free = set()
     sched.transfer_triggered_requests = set()
@@ -663,7 +486,6 @@ def test_stale_async_frame_is_dropped_before_output_processing() -> None:
     assert session.status == RequestStatus.RUNNING
     assert session.num_computed_tokens == num_computed_tokens
     assert session.num_output_placeholders == num_output_placeholders
-    sched.chunk_transfer_adapter.save_async.assert_not_called()
 
     session.sampling_params = SamplingParams(max_tokens=8)
     next_payload = {"hidden": object()}
@@ -674,13 +496,7 @@ def test_stale_async_frame_is_dropped_before_output_processing() -> None:
 
     OmniARScheduler.update_from_output(sched, scheduler_output, model_runner_output)
 
-    sched.chunk_transfer_adapter.save_async.assert_called_once_with(
-        next_payload,
-        session,
-        False,
-        new_token_ids=[43],
-        confirmed_num_computed_tokens=None,
-    )
+    sched._update_request_with_output.assert_called_once()
 
 
 def test_legacy_stale_async_marker_bypasses_real_placeholder_accounting() -> None:
@@ -695,7 +511,6 @@ def test_legacy_stale_async_marker_bypasses_real_placeholder_accounting() -> Non
     sched._hold_payloadless_outputs = False
     sched.requests = {request.request_id: request}
     sched.perf_metrics = None
-    sched.chunk_transfer_adapter = None
     sched.connector = None
     sched.ec_connector = None
     sched.waiting_for_transfer_free = set()
@@ -1232,7 +1047,6 @@ def test_joyai_serialized_payload_replaces_talker_codec_instead_of_appending() -
     AdditionalInformationPayload. The old isinstance(dict) check missed it.
     """
     sched = _make_scheduler(stage_id=1)
-    sched.chunk_transfer_adapter = _make_talker_adapter()
     session = _parked_talker_after_first_sentence()
     update = _make_update([0] * 44)
     update.additional_information = _joyai_sentence_payload(replace=True)
@@ -1252,7 +1066,6 @@ def test_joyai_serialized_payload_replaces_talker_codec_instead_of_appending() -
 def test_talker_update_without_replace_flag_keeps_old_codec() -> None:
     """Control: streaming-input append is unchanged when the flag is absent."""
     sched = _make_scheduler(stage_id=1)
-    sched.chunk_transfer_adapter = _make_talker_adapter()
     session = _parked_talker_after_first_sentence()
     update = _make_update([0] * 44)
     update.additional_information = _joyai_sentence_payload(replace=False)
@@ -1266,7 +1079,6 @@ def test_talker_update_without_replace_flag_keeps_old_codec() -> None:
 
 def test_explicit_streaming_payload_replaces_placeholder_prompt() -> None:
     sched = _make_scheduler(stage_id=1)
-    sched.chunk_transfer_adapter = _make_talker_adapter()
     session = _make_request()
     session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
     update = _make_update([10, 20])
@@ -1292,12 +1104,9 @@ def test_explicit_streaming_payload_replaces_placeholder_prompt() -> None:
     sched.encoder_cache_manager.free.assert_called_once_with(session)
 
 
-def test_explicit_model_intermediate_prompt_replacement_releases_cache_and_watermark() -> None:
+def test_explicit_model_intermediate_prompt_replacement_releases_cache() -> None:
     sched = _make_scheduler(stage_id=1)
     session = _make_request()
-    sched.chunk_transfer_adapter = _make_talker_adapter(
-        requests_num_chunks_sent={session.external_req_id: 59},
-    )
     session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
     session.prompt_token_ids = [0] * 59
     del session._all_token_ids[:]
@@ -1326,401 +1135,8 @@ def test_explicit_model_intermediate_prompt_replacement_releases_cache_and_water
     assert session.additional_information is None
     assert session.model_intermediate_buffer == update.model_intermediate_buffer
     assert session.status == RequestStatus.WAITING
-    assert sched.chunk_transfer_adapter.requests_num_chunks_sent == {}
     sched._free_request_blocks.assert_called_once_with(session)
     sched.encoder_cache_manager.free.assert_called_once_with(session)
-
-
-def test_talker_capacity_exact_fit_extends_from_declared_length_without_ids_prompt() -> None:
-    sched = _make_scheduler(stage_id=1)
-    adapter = _make_talker_adapter(max_model_len=100)
-    sched.chunk_transfer_adapter = adapter
-    session = _make_request()
-    session.external_req_id = "external-capacity-exact-fit"
-    session.prompt_token_ids = [0] * 70
-    del session._all_token_ids[:]
-    session._all_token_ids.extend(session.prompt_token_ids)
-    session._output_token_ids.clear()
-    session.append_output_token_ids([7, 8, 9, 10])
-    session.num_prompt_tokens = 70
-    session.num_computed_tokens = 74
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    sched.num_waiting_for_streaming_input = 1
-    adapter._streaming_condition_lengths[session.request_id] = 20
-    adapter._streaming_condition_seqs[session.request_id] = 0
-    update = _make_talker_update(16, condition_seq=1)
-    update.model_intermediate_buffer["ids"] = {"tts": [1, 2, 3]}
-
-    sched._update_request_as_session(session, update)
-
-    assert session.num_computed_tokens == 74
-    assert session.num_prompt_tokens == 90
-    assert list(session._all_token_ids[-20:]) == [7, 8, 9, 10] + [0] * 16
-    assert update.model_intermediate_buffer["meta"] == {
-        "next_stage_prompt_len": 16,
-        "next_stage_generation_tokens": 10,
-        "streaming_condition_seq": 1,
-        "streaming_prompt_recompute": False,
-    }
-    assert adapter._streaming_condition_lengths[session.request_id] == 16
-    assert adapter._streaming_condition_seqs[session.request_id] == 1
-    assert session._omni_segment_generation == 1
-    assert session.status == RequestStatus.WAITING
-    assert sched.num_waiting_for_streaming_input == 0
-    sched._free_request_blocks.assert_not_called()
-    sched.encoder_cache_manager.free.assert_not_called()
-
-
-def test_talker_first_update_seeds_sender_condition_tracking() -> None:
-    sched = _make_scheduler(stage_id=1)
-    adapter = _make_talker_adapter(max_model_len=100)
-    sched.chunk_transfer_adapter = adapter
-    session = _make_request()
-    session.external_req_id = "external-capacity-first-update"
-    session.prompt_token_ids = [0] * 20
-    del session._all_token_ids[:]
-    session._all_token_ids.extend(session.prompt_token_ids)
-    session._output_token_ids.clear()
-    session.append_output_token_ids([7, 8, 9])
-    session.num_prompt_tokens = 20
-    session.num_computed_tokens = 23
-    session.model_intermediate_buffer = {
-        "native_duplex": True,
-        "meta": {
-            "next_stage_prompt_len": 20,
-            "next_stage_generation_tokens": 10,
-            "streaming_condition_seq": 0,
-        },
-    }
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    sched.num_waiting_for_streaming_input = 1
-    update = _make_talker_update(16, condition_seq=1)
-
-    sched._update_request_as_session(session, update)
-
-    assert update.model_intermediate_buffer["meta"]["streaming_condition_seq"] == 1
-    assert update.model_intermediate_buffer["meta"]["streaming_prompt_recompute"] is False
-    assert adapter._streaming_condition_lengths[session.request_id] == 16
-    assert adapter._streaming_condition_seqs[session.request_id] == 1
-    assert session.num_computed_tokens == 23
-    assert session.num_prompt_tokens == 39
-    sched._free_request_blocks.assert_not_called()
-    sched.encoder_cache_manager.free.assert_not_called()
-
-
-def test_talker_first_sliding_update_recomputes_from_seeded_condition() -> None:
-    sched = _make_scheduler(stage_id=1)
-    adapter = _make_talker_adapter(recompute_on_capacity=False)
-    sched.chunk_transfer_adapter = adapter
-    session = _make_request()
-    session.external_req_id = "external-sliding-first-update"
-    session.prompt_token_ids = [0] * 20
-    del session._all_token_ids[:]
-    session._all_token_ids.extend(session.prompt_token_ids)
-    session._output_token_ids.clear()
-    previous_codes = [7, 8, 9]
-    session.append_output_token_ids(previous_codes)
-    session.num_prompt_tokens = 20
-    session.num_computed_tokens = 23
-    session.model_intermediate_buffer = {
-        "native_duplex": True,
-        "meta": {
-            "next_stage_prompt_len": 20,
-            "next_stage_generation_tokens": 10,
-            "streaming_condition_seq": 0,
-        },
-    }
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    sched.num_waiting_for_streaming_input = 1
-    update = _make_talker_update(16, condition_seq=1)
-
-    sched._update_request_as_session(session, update)
-
-    assert session.num_computed_tokens == 0
-    assert session.num_prompt_tokens == 39
-    assert update.model_intermediate_buffer["ids"]["streaming_prompt_previous_codes"] == previous_codes
-    assert update.model_intermediate_buffer["meta"]["streaming_prompt_recompute"] is True
-    assert adapter._streaming_condition_lengths[session.request_id] == 16
-    assert adapter._streaming_condition_seqs[session.request_id] == 1
-    sched._free_request_blocks.assert_called_once_with(session)
-    sched.encoder_cache_manager.free.assert_called_once_with(session)
-
-
-@pytest.mark.parametrize(
-    ("condition_seq", "error"),
-    [
-        (None, "missing streaming_condition_seq"),
-        (0, "expected=1, received=0"),
-        (2, "expected=1, received=2"),
-    ],
-)
-def test_talker_invalid_condition_sequence_does_not_advance_tracking(mocker, condition_seq, error) -> None:
-    sched = _make_scheduler(stage_id=1)
-    adapter = _make_talker_adapter()
-    adapter.record_receive_failure = mocker.MagicMock()
-    adapter._streaming_condition_lengths["req-ar-streaming-test"] = 20
-    adapter._streaming_condition_seqs["req-ar-streaming-test"] = 0
-    sched.chunk_transfer_adapter = adapter
-    session = _make_request()
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    sched.num_waiting_for_streaming_input = 1
-    update = _make_talker_update(16, condition_seq=condition_seq)
-
-    sched._update_request_as_session(session, update)
-
-    failure = adapter.record_receive_failure.call_args.args
-    assert failure[0] == session.request_id
-    assert error in failure[1]
-    assert adapter._streaming_condition_lengths[session.request_id] == 20
-    assert adapter._streaming_condition_seqs[session.request_id] == 0
-    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-
-
-def test_talker_first_update_that_cannot_fit_window_is_request_local(mocker) -> None:
-    sched = _make_scheduler(stage_id=1)
-    adapter = _make_talker_adapter()
-    adapter.record_receive_failure = mocker.MagicMock()
-    sched.chunk_transfer_adapter = adapter
-    session = _make_request()
-    session.prompt_token_ids = [0] * 20
-    del session._all_token_ids[:]
-    session._all_token_ids.extend(session.prompt_token_ids)
-    session._output_token_ids.clear()
-    session.append_output_token_ids(list(range(9)))
-    session.num_prompt_tokens = 20
-    session.num_computed_tokens = 29
-    session.model_intermediate_buffer = {
-        "native_duplex": True,
-        "meta": {
-            "next_stage_prompt_len": 20,
-            "next_stage_generation_tokens": 10,
-            "streaming_condition_seq": 0,
-        },
-    }
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    sched.num_waiting_for_streaming_input = 1
-    update = _make_talker_update(62, condition_seq=1)
-
-    sched._update_request_as_session(session, update)
-
-    failure = adapter.record_receive_failure.call_args.args
-    assert failure[0] == session.request_id
-    assert "sliding streaming prompt plus generation reserve exceeds max_model_len" in failure[1]
-    assert adapter._streaming_condition_lengths == {}
-    assert adapter._streaming_condition_seqs == {}
-    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-
-
-def test_talker_capacity_overflow_recomputes_then_resumes_accumulation() -> None:
-    sched = _make_scheduler(stage_id=1)
-    adapter = _make_talker_adapter(max_model_len=100)
-    sched.chunk_transfer_adapter = adapter
-    session = _make_request()
-    session.external_req_id = "external-capacity-rollover"
-    session.prompt_token_ids = [0] * 70
-    del session._all_token_ids[:]
-    session._all_token_ids.extend(session.prompt_token_ids)
-    session._output_token_ids.clear()
-    previous_codes = [7, 8, 9, 10]
-    session.append_output_token_ids(previous_codes)
-    session.num_prompt_tokens = 70
-    session.num_computed_tokens = 74
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    sched.num_waiting_for_streaming_input = 1
-    adapter._streaming_condition_lengths[session.request_id] = 20
-    adapter._streaming_condition_seqs[session.request_id] = 0
-    adapter.segment_finished_requests.add(session.request_id)
-    adapter.requests_num_chunks_sent[session.external_req_id] = 74
-    overflow_update = _make_talker_update(17, condition_seq=1)
-
-    sched._update_request_as_session(session, overflow_update)
-
-    assert session.num_computed_tokens == 0
-    assert session.num_prompt_tokens == 41
-    assert session.prompt_token_ids == [0] * 41
-    assert overflow_update.model_intermediate_buffer["ids"]["streaming_prompt_previous_codes"] == previous_codes
-    assert overflow_update.model_intermediate_buffer["meta"]["streaming_condition_seq"] == 1
-    assert overflow_update.model_intermediate_buffer["meta"]["streaming_prompt_recompute"] is True
-    assert adapter.segment_finished_requests == set()
-    assert adapter.requests_num_chunks_sent == {}
-    assert session._omni_segment_generation == 1
-    sched._free_request_blocks.assert_called_once_with(session)
-    sched.encoder_cache_manager.free.assert_called_once_with(session)
-
-    # Once the replacement has been recomputed, later conditions append to
-    # the new full-attention prefix until capacity is approached again.
-    next_codes = [21, 22, 23, 24, 25, 26]
-    session.append_output_token_ids(next_codes)
-    session.num_computed_tokens = 47
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    sched.num_waiting_for_streaming_input = 1
-    append_update = _make_talker_update(20, condition_seq=2)
-
-    sched._update_request_as_session(session, append_update)
-
-    assert session.num_computed_tokens == 47
-    assert session.num_prompt_tokens == 67
-    assert list(session._all_token_ids[-26:]) == next_codes + [0] * 20
-    assert append_update.model_intermediate_buffer["meta"]["streaming_condition_seq"] == 2
-    assert append_update.model_intermediate_buffer["meta"]["streaming_prompt_recompute"] is False
-    assert session._omni_segment_generation == 2
-    assert sched._free_request_blocks.call_count == 1
-    assert sched.encoder_cache_manager.free.call_count == 1
-
-    # A later overflow replaces the accumulated prefix again rather than
-    # reverting to recompute-on-every-condition behavior.
-    second_rollover_codes = [31, 32, 33, 34, 35, 36]
-    session.num_computed_tokens = session.num_prompt_tokens
-    session.append_output_token_ids(second_rollover_codes)
-    session.num_computed_tokens += len(second_rollover_codes)
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    sched.num_waiting_for_streaming_input = 1
-    second_overflow_update = _make_talker_update(18, condition_seq=3)
-
-    sched._update_request_as_session(session, second_overflow_update)
-
-    assert session.num_computed_tokens == 0
-    assert session.num_prompt_tokens == 44
-    assert second_overflow_update.model_intermediate_buffer["ids"]["streaming_prompt_previous_codes"] == (
-        second_rollover_codes
-    )
-    assert second_overflow_update.model_intermediate_buffer["meta"]["streaming_condition_seq"] == 3
-    assert second_overflow_update.model_intermediate_buffer["meta"]["streaming_prompt_recompute"] is True
-    assert session._omni_segment_generation == 3
-    assert sched._free_request_blocks.call_count == 2
-    assert sched.encoder_cache_manager.free.call_count == 2
-
-
-def test_talker_invalid_capacity_update_is_reported_per_request(mocker) -> None:
-    sched = _make_scheduler(stage_id=1)
-    adapter = _make_talker_adapter(max_model_len=100)
-    adapter.record_receive_failure = mocker.MagicMock()
-    sched.chunk_transfer_adapter = adapter
-    session = _make_request()
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    sched.num_waiting_for_streaming_input = 1
-    update = _make_talker_update(91, condition_seq=0)
-
-    sched._update_request_as_session(session, update)
-
-    adapter.record_receive_failure.assert_called_once_with(
-        session.request_id,
-        "fresh streaming prompt plus generation reserve exceeds max_model_len: prompt=91, reserve=10, limit=100",
-    )
-    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-    assert sched.num_waiting_for_streaming_input == 1
-    sched._free_request_blocks.assert_not_called()
-    sched.encoder_cache_manager.free.assert_not_called()
-
-
-def test_ready_async_chunk_prompt_replacement_releases_stale_kv_once() -> None:
-    sched = _make_scheduler(stage_id=1)
-    session = _make_request()
-    session.external_req_id = "external-ar-streaming-test"
-    session.num_in_flight_tokens = 2
-    # _update_request_as_session() may have already fenced this frame before
-    # the connector marks the explicit replacement ready.
-    session.num_stale_output_tokens = 2
-    session.num_output_placeholders = 2
-    session.spec_token_ids = [-1, -1]
-    sched.requests = {session.request_id: session}
-    sched._inflight_prefills.add(session)
-    sched.chunk_transfer_adapter = _make_talker_adapter(
-        replaced_streaming_prompt_ids={session.request_id},
-        requests_with_ready_chunks={session.request_id},
-        requests_num_chunks_sent={session.external_req_id: 4090},
-    )
-
-    sched._reset_ready_async_chunk_replacements()
-    sched._reset_ready_async_chunk_replacements()
-
-    sched._free_request_blocks.assert_called_once_with(session)
-    sched.encoder_cache_manager.free.assert_called_once_with(session)
-    assert session not in sched._inflight_prefills
-    assert session.num_stale_output_tokens == 2
-    assert session.num_output_placeholders == 0
-    assert session.spec_token_ids == []
-    assert sched.chunk_transfer_adapter.replaced_streaming_prompt_ids == set()
-    assert sched.chunk_transfer_adapter.requests_with_ready_chunks == {session.request_id}
-    assert sched.chunk_transfer_adapter.requests_num_chunks_sent == {}
-
-
-def test_chunk_segment_cleanup_keeps_requeued_resumable_receiver() -> None:
-    """A WAITING_FOR_CHUNK stop must not delete its newly parked session."""
-    session = _make_request()
-    session.resumable = True
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    session._omni_segment_generation = 0
-
-    def queue(*requests):
-        result = MagicMock()
-        result.requests = set(requests)
-        result.add_request.side_effect = result.requests.add
-        result.remove_requests.side_effect = result.requests.difference_update
-        return result
-
-    sched = OmniARScheduler.__new__(OmniARScheduler)
-    sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="duplex"))
-    sched.running = []
-    sched.waiting = queue()
-    sched.kv_holding_waiting = queue(session)
-    # vLLM 0.34 Scheduler state reached via the inherited upstream requeue /
-    # cleanup paths; __new__ bypasses the __init__ that creates them.
-    sched.connector = None
-    sched.async_kv_waiting = queue()
-    sched.deferred_waiting = set()
-    sched.num_waiting_for_streaming_input = 1
-    sched.chunk_transfer_adapter = _make_talker_adapter(
-        receives_chunks=True,
-        segment_finished_requests={session.request_id},
-    )
-
-    sched._resume_downstream_chunk_receiver(session)
-    sched._remove_stopped_requests_from_queues(set(), {session})
-
-    assert session.status == RequestStatus.WAITING
-    assert session in sched.waiting.requests
-    assert session._omni_segment_generation == 1
-    assert session not in sched.kv_holding_waiting.requests
-    assert sched.num_waiting_for_streaming_input == 0
-    assert session.request_id not in sched.chunk_transfer_adapter.segment_finished_requests
-
-
-@pytest.mark.parametrize(
-    ("receives_chunks", "session_mode"),
-    [
-        (False, "duplex"),
-        (True, "turn"),
-    ],
-)
-def test_chunk_segment_cleanup_keeps_explicit_update_stage_parked(
-    receives_chunks: bool,
-    session_mode: str,
-) -> None:
-    """Only duplex connector-driven receivers resume without an update."""
-    session = _make_request()
-    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    session._omni_segment_generation = 0
-
-    sched = OmniARScheduler.__new__(OmniARScheduler)
-    sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode=session_mode))
-    sched.num_waiting_for_streaming_input = 1
-    sched.chunk_transfer_adapter = _make_talker_adapter(
-        receives_chunks=receives_chunks,
-        segment_finished_requests={session.request_id},
-    )
-    sched.kv_holding_waiting = MagicMock()
-    sched.deferred_waiting = set()
-    sched._enqueue_waiting_request = MagicMock()
-
-    sched._resume_downstream_chunk_receiver(session)
-
-    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
-    assert session._omni_segment_generation == 0
-    assert sched.num_waiting_for_streaming_input == 1
-    assert session.request_id not in sched.chunk_transfer_adapter.segment_finished_requests
-    sched.kv_holding_waiting.remove_requests.assert_not_called()
-    sched._enqueue_waiting_request.assert_not_called()
 
 
 def _make_live_session_scheduler(*, max_model_len: int) -> OmniARScheduler:
@@ -2826,32 +2242,17 @@ def test_duplex_session_without_the_sample_reserve_crashes_on_the_exact_fill(tmp
     assert sched.requests["long"].num_prompt_tokens == DUPLEX_MAX_MODEL_LEN
 
 
-@pytest.mark.parametrize("native", [True, False])
-def test_async_chunk_reserves_parked_slots_during_ar_admission(monkeypatch, native) -> None:
+def test_async_chunk_reserves_parked_slots_during_ar_admission(monkeypatch) -> None:
     sched = _make_scheduler(stage_id=1)
     parked = SimpleNamespace(request_id="parked")
     sched.requests = {"parked": parked}
     sched.waiting = []
     sched.running = []
-    sched._native_data_plane = native
+    sched._native_data_plane = True
     sched.max_num_active_reqs = 8
     sched.max_num_running_reqs = 8
-    sched.input_coordinator = (
-        SimpleNamespace(_async_chunk=True, _waiting_for_chunk_running=[parked], restore_queues=lambda _w, _r: None)
-        if native
-        else None
-    )
-    sched.chunk_transfer_adapter = (
-        None
-        if native
-        else SimpleNamespace(
-            waiting_for_chunk_running_requests=[parked],
-            _held_non_active=[],
-            process_pending_chunks=lambda *_a, **_kw: None,
-            collect_failed_send_request_ids=lambda: {},
-            restore_queues=lambda *_a, **_kw: None,
-            postprocess_scheduler_output=lambda *_a, **_kw: None,
-        )
+    sched.input_coordinator = SimpleNamespace(
+        receives_chunks=True, parked_running_requests=[parked], restore_queues=lambda _w, _r: None
     )
     sched._consume_pending_connector_output = lambda model_mode: None
     sched._process_pending_input_timeouts = lambda: None
@@ -2872,11 +2273,7 @@ def test_async_chunk_reserves_parked_slots_during_ar_admission(monkeypatch, nati
     assert sched.max_num_active_reqs == 8
 
 
-@pytest.mark.parametrize(
-    ("attention_type", "prompt_len", "recompute"),
-    [("full_attention", 70, True), ("full_attention", 20, False), ("sliding_recompute", 20, True)],
-)
-def test_mrv2_talker_reuses_confirmed_prompt_window(attention_type, prompt_len, recompute) -> None:
+def _native_talker_session(attention_type, prompt_len):
     sched = _make_scheduler(stage_id=1, session_mode="duplex")
     sched._native_data_plane = True
     sched.vllm_config.model_config.custom_process_next_stage_input_func = (
@@ -2908,6 +2305,27 @@ def test_mrv2_talker_reuses_confirmed_prompt_window(attention_type, prompt_len, 
             "streaming_condition_seq": 0,
         },
     }
+    return sched, session
+
+
+@pytest.mark.parametrize(("condition_seq", "length"), [(None, 20), (0, 20), (2, 20), (1, 80)])
+def test_mrv2_talker_rejects_invalid_condition_without_advancing_session(condition_seq, length):
+    sched, session = _native_talker_session("full_attention", 20)
+    sched._streaming_context_overflow = {}
+    update = _make_talker_update(length, reserve=10, condition_seq=condition_seq)
+    assert sched._update_request_as_session(session, update) is False
+    sched.finish_requests.assert_called_once_with((session.request_id,), RequestStatus.FINISHED_ERROR)
+    assert session.request_id in sched._streaming_context_overflow
+    assert session.model_intermediate_buffer["meta"]["streaming_condition_seq"] == 0
+    assert session.num_prompt_tokens == 20
+
+
+@pytest.mark.parametrize(
+    ("attention_type", "prompt_len", "recompute"),
+    [("full_attention", 70, True), ("full_attention", 20, False), ("sliding_recompute", 20, True)],
+)
+def test_mrv2_talker_reuses_confirmed_prompt_window(attention_type, prompt_len, recompute) -> None:
+    sched, session = _native_talker_session(attention_type, prompt_len)
     update = _make_talker_update(20, reserve=10, condition_seq=1)
     sched._update_request_as_session(session, update)
     assert session.num_computed_tokens == (0 if recompute else prompt_len + 3)

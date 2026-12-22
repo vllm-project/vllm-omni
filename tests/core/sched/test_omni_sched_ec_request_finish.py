@@ -57,7 +57,6 @@ def _make_free_request_sched(*, ec_connector) -> tuple[OmniARScheduler, MagicMoc
     # Scheduler.__init__ starts this empty; a connector-delayed free adds to it.
     sched._kv_transfer_req_ids = set()
     sched._free_input_coordinator_request = MagicMock()
-    sched.chunk_transfer_adapter = None
     return sched, order
 
 
@@ -137,7 +136,6 @@ def _make_finish_sched(request: Request) -> MagicMock:
     sched._handle_stopped_request.return_value = True
     sched._free_request.return_value = (None, EC_PARAMS)
     sched.kv_cache_manager.estimate_cached_tokens.return_value = 0
-    sched.chunk_transfer_adapter = None
     sched.finished_req_ids_dict = None
     sched._new_prompt_len_snapshot = {}
     return sched

@@ -5,7 +5,6 @@
 native terminal state, in-flight no-resubmission, slot release on finish,
 and single scheduling of a terminal empty-prompt chunk."""
 
-from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -25,46 +24,6 @@ from vllm_omni.engine.serialization import serialize_additional_information
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-class FakeAdapter:
-    """Minimal mock of OmniChunkTransferAdapter tracking restore calls."""
-
-    def __init__(self):
-        self.receives_chunks = True
-        self.requests_with_ready_chunks: set[str] = set()
-        self.waiting_for_chunk_waiting_requests: deque = deque()
-        self.waiting_for_chunk_running_requests: deque = deque()
-        self.restore_called = False
-        self.done_request_ids = set()
-
-    def process_pending_chunks(self, waiting, running, scheduler_requests=None):
-        if running:
-            req = running.pop()
-            self.waiting_for_chunk_running_requests.append(req)
-
-    def is_done_receiving_chunks(self, request_id):
-        return request_id in self.done_request_ids
-
-    def collect_timed_out_request_ids(self, timeout_s):
-        """These fixtures have ready chunks, not stalled input waits."""
-        return set()
-
-    def collect_failed_send_request_ids(self):
-        return {}
-
-    def restore_queues(self, waiting, running, scheduler_requests=None):
-        self.restore_called = True
-        running.extend(self.waiting_for_chunk_running_requests)
-        self.waiting_for_chunk_running_requests = deque()
-
-    def postprocess_scheduler_output(self, output, requests=None, *, consume_chunks=True):
-        if consume_chunks:
-            for request_id in output.num_scheduled_tokens:
-                self.requests_with_ready_chunks.discard(request_id)
-
-    def mark_chunk_consumed(self, request_id):
-        self.requests_with_ready_chunks.discard(request_id)
-
-
 def _make_generation_scheduler(waiting_request):
     scheduler = OmniGenerationScheduler.__new__(OmniGenerationScheduler)
     scheduler.max_num_scheduled_tokens = 8
@@ -78,10 +37,10 @@ def _make_generation_scheduler(waiting_request):
     scheduler.deferred_waiting = set()
     scheduler.requests = {waiting_request.request_id: waiting_request}
     scheduler.policy = SchedulingPolicy.FCFS
-    scheduler.chunk_transfer_adapter = FakeAdapter()
-    scheduler.chunk_transfer_adapter.requests_with_ready_chunks.add(waiting_request.request_id)
-    scheduler._native_data_plane = False
-    scheduler.input_coordinator = None
+    scheduler.input_coordinator = OmniSchedulingCoordinator(stage_id=1, scheduler_max_num_seqs=1, async_chunk=True)
+    scheduler.input_coordinator.requests_with_ready_chunks.add(waiting_request.request_id)
+    scheduler._native_data_plane = True
+    scheduler._pending_data_plane_terminal_req_ids = set()
     scheduler.collect_stats = False
     scheduler.scheduler_config = SimpleNamespace(enable_chunked_prefill=True)
     scheduler.num_lookahead_tokens = 0
@@ -225,7 +184,6 @@ def test_chunk_lifecycle_no_resubmit_and_state_survives_requeue(monkeypatch) -> 
     scheduler = _make_generation_scheduler(_chunk_request("unused"))
     monkeypatch.setattr("vllm_omni.core.sched.omni_generation_scheduler.create_request_queue", create_request_queue)
     scheduler._native_data_plane = True
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
     scheduler.running = []
     scheduler.waiting = create_request_queue(scheduler.policy)
@@ -263,7 +221,7 @@ def test_generation_scheduler_schedules_terminal_empty_prompt_chunk_once(monkeyp
         ),
     )
     scheduler = _make_generation_scheduler(waiting)
-    scheduler.chunk_transfer_adapter.done_request_ids.add("terminal")
+    scheduler.input_coordinator.finished_requests.add("terminal")
     scheduler.requests = {"terminal": waiting}
     assert _has_async_chunk_payload_to_run(waiting)
     # A terminal codec request with an empty prompt is still scheduled exactly once.
@@ -280,8 +238,7 @@ def test_generation_scheduler_schedules_terminal_empty_prompt_chunk_once(monkeyp
 def test_generation_waits_for_in_flight_result_before_finishing(in_running: bool) -> None:
     request = _chunk_request("in-flight", num_computed_tokens=1, num_in_flight_tokens=1, status=RequestStatus.RUNNING)
     scheduler = _make_generation_scheduler(request)
-    scheduler.chunk_transfer_adapter.process_pending_chunks = lambda *args, **kwargs: None
-    scheduler.chunk_transfer_adapter.done_request_ids.add(request.request_id)
+    scheduler.input_coordinator.finished_requests.add(request.request_id)
     if in_running:
         scheduler.waiting.pop_request()
         scheduler.running.append(request)
@@ -294,71 +251,20 @@ def test_generation_waits_for_in_flight_result_before_finishing(in_running: bool
     assert request.num_in_flight_tokens == 1
 
 
-class TestRestoreQueuesOnError:
-    """Verify that restore_queues is called even when rewrapping raises."""
+def test_restore_parked_running_after_output_error(monkeypatch):
+    parked = _chunk_request("parked")
+    scheduler = _make_generation_scheduler(_chunk_request("ready"))
+    scheduler.requests[parked.request_id] = parked
+    scheduler.input_coordinator._waiting_for_chunk_running.append(parked)
 
-    def test_requests_not_lost_on_exception(self):
-        """Simulate the error path: process_pending_chunks moves a request
-        out, then an exception occurs during rewrapping.
-        The finally block must restore the request to the queue."""
+    def fail(output):
+        raise ValueError("cannot wrap request")
 
-        adapter = FakeAdapter()
-        running = ["req-A", "req-B"]
-
-        # Step 1: process_pending_chunks moves req-B out
-        adapter.process_pending_chunks(waiting=[], running=running)
-        assert running == ["req-A"]
-        assert len(adapter.waiting_for_chunk_running_requests) == 1
-
-        # Step 2: simulate the try/except/finally pattern
-        try:
-            raise RuntimeError("OmniNewRequestData construction failed")
-        except Exception:
-            pass  # Log error, leave output unchanged
-        finally:
-            # This is what guarantees restore always runs
-            adapter.restore_queues(waiting=[], running=running)
-
-        # Step 3: verify request is restored
-        assert adapter.restore_called is True
-        assert "req-B" in running
-        assert len(adapter.waiting_for_chunk_running_requests) == 0
-
-    def test_requests_lost_without_fix(self):
-        """Demonstrate the bug: without restore in except, request is lost."""
-
-        adapter = FakeAdapter()
-        running = ["req-A", "req-B"]
-
-        adapter.process_pending_chunks(waiting=[], running=running)
-        assert running == ["req-A"]
-
-        # Simulate the BUGGY code: except without restore
-        try:
-            raise RuntimeError("OmniNewRequestData construction failed")
-        except Exception:
-            pass  # Bug: no restore_queues call
-
-        # Request is lost!
-        assert "req-B" not in running
-        assert len(adapter.waiting_for_chunk_running_requests) == 1
-
-    def test_happy_path_restores_via_finally(self):
-        """When no exception, restore_queues is still called via finally."""
-
-        adapter = FakeAdapter()
-        running = ["req-A", "req-B"]
-
-        adapter.process_pending_chunks(waiting=[], running=running)
-
-        # Happy path: no exception, finally still runs
-        try:
-            pass  # Rewrapping succeeds
-        finally:
-            adapter.restore_queues(waiting=[], running=running)
-
-        assert adapter.restore_called is True
-        assert "req-B" in running
+    monkeypatch.setattr(scheduler, "_rewrap_scheduled_new_reqs", fail)
+    with pytest.raises(ValueError, match="cannot wrap request"):
+        scheduler.schedule()
+    assert parked in scheduler.running
+    assert not scheduler.input_coordinator._waiting_for_chunk_running
 
 
 def test_first_chunk_express_slack_guard_tracks_emitted_audio(monkeypatch):
@@ -405,7 +311,6 @@ def _express_scheduler():
     scheduler.max_num_active_reqs = 4
     scheduler.max_num_running_reqs = 4
     scheduler._native_data_plane = True
-    scheduler.chunk_transfer_adapter = None
     scheduler.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
     scheduler._first_chunk_express = True
     scheduler._last_step_express = False

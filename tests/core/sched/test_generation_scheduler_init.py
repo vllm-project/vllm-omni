@@ -18,10 +18,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 @pytest.fixture
 def construct_scheduler(monkeypatch, mocker):
-    # Only upstream cache allocation and connector construction are omitted.
-    # Keep the actual Omni I/O initialization, native decision and constructor.
-    mocker.patch("vllm_omni.core.sched.omni_scheduler_mixin.OmniChunkTransferAdapter")
-
     def upstream_init(self, config):
         self.vllm_config = config
         self.max_num_running_reqs = config.scheduler_config.max_num_seqs
@@ -45,7 +41,7 @@ def _config(*, native=True, stateful=True, tp=1, pp=1, extras=None, capacity=128
     )
 
 
-def test_legacy_custom_readiness_enables_batch_waiting(construct_scheduler):
+def test_local_custom_readiness_enables_batch_waiting(construct_scheduler):
     class OrchestratorScheduler(OmniGenerationScheduler):
         def _get_coalescing_ready_request_ids(self, connector_outputs=()):
             return set()
@@ -53,7 +49,7 @@ def test_legacy_custom_readiness_enables_batch_waiting(construct_scheduler):
     config = _config(native=False, extras={"generation_min_batch_size": 4, "generation_max_wait_ms": 12})
     config.model_config.async_chunk = False
     scheduler = OrchestratorScheduler(config)
-    assert scheduler.chunk_transfer_adapter is None
+    assert scheduler.input_coordinator is None
     assert scheduler._generation_min_batch_size == 4
     assert scheduler._generation_max_wait_s == 0.012
 
@@ -101,10 +97,11 @@ def test_minicpmo_cuda_capacity_override(tmp_path, monkeypatch, construct_schedu
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
-def test_legacy_stage_zero_enables_batch_waiting_without_override(construct_scheduler, mocker, async_chunk):
-    adapter = mocker.patch("vllm_omni.core.sched.omni_scheduler_mixin.OmniChunkTransferAdapter")
-    adapter.return_value.receives_chunks = False
-    config = _config(native=False, extras={"generation_min_batch_size": 4, "generation_max_wait_ms": 12})
+@pytest.mark.parametrize("stateful", [False, True])
+def test_local_stage_zero_enables_batch_waiting_without_override(construct_scheduler, async_chunk, stateful):
+    config = _config(
+        native=False, stateful=stateful, extras={"generation_min_batch_size": 4, "generation_max_wait_ms": 12}
+    )
     config.model_config.stage_id = 0
     config.model_config.async_chunk = async_chunk
     scheduler = construct_scheduler(config)
@@ -142,7 +139,18 @@ def test_moss_profile_generation_constructor_after_platform_resolution(
     warning.assert_not_called()
 
 
-@pytest.mark.parametrize("stateful,tp,pp", [(False, 1, 1), (True, 2, 1), (True, 1, 2)])
+@pytest.mark.parametrize("native", [False, True])
+def test_stateless_chunk_receiver_supports_fixed_waiting(construct_scheduler, native):
+    extras: dict[str, int | str] = {"generation_min_batch_size": 2, "generation_max_wait_ms": 10}
+    scheduler = construct_scheduler(_config(native=native, stateful=False, extras=extras))
+    assert scheduler._generation_min_batch_size == 2
+    assert scheduler._generation_max_wait_s == 0.01
+    extras["generation_coalescing_policy"] = "idle_wait"
+    with pytest.raises(ValueError, match="only the fixed"):
+        construct_scheduler(_config(native=native, stateful=False, extras=extras))
+
+
+@pytest.mark.parametrize("stateful,tp,pp", [(False, 2, 1), (True, 2, 1), (True, 1, 2)])
 def test_native_batch_waiting_still_rejects_unsupported_state_or_topology(construct_scheduler, stateful, tp, pp):
     config = _config(
         stateful=stateful, tp=tp, pp=pp, extras={"generation_min_batch_size": 32, "generation_max_wait_ms": 12}
@@ -188,22 +196,12 @@ def test_personaplex_native_decoder_enables_batch_waiting(construct_scheduler, m
         ({"generation_coalescing_policy": "unknown"}, "generation_coalescing_policy"),
     ],
 )
-def test_non_native_fallback_still_rejects_invalid_values(construct_scheduler, extras, message):
+def test_implicit_runner_transport_rejects_invalid_values(construct_scheduler, extras, message):
     with pytest.raises(ValueError, match=message):
         construct_scheduler(_config(native=False, extras=extras))
 
 
-@pytest.mark.parametrize("stateful", [False, True])
-def test_legacy_chunk_receiver_enables_batch_waiting(construct_scheduler, stateful):
-    config = _config(
-        native=False, stateful=stateful, extras={"generation_min_batch_size": 4, "generation_max_wait_ms": 10}
-    )
-    scheduler = construct_scheduler(config)
-    assert scheduler._generation_min_batch_size == 4
-    assert scheduler._generation_max_wait_s == 0.01
-
-
-def test_legacy_rejects_idle_inbox_waiting(construct_scheduler):
+def test_local_rejects_idle_inbox_waiting(construct_scheduler):
     config = _config(
         native=False,
         extras={
@@ -212,21 +210,23 @@ def test_legacy_rejects_idle_inbox_waiting(construct_scheduler):
             "generation_coalescing_policy": "idle_wait",
         },
     )
+    config.model_config.async_chunk = False
+    config.model_config.stage_id = 0
     with pytest.raises(ValueError, match="only the fixed"):
         construct_scheduler(config)
 
 
-def test_sender_only_adapter_keeps_batch_waiting_disabled(construct_scheduler, mocker):
-    adapter = mocker.patch("vllm_omni.core.sched.omni_scheduler_mixin.OmniChunkTransferAdapter")
-    adapter.return_value.receives_chunks = False
-    config = _config(native=False, extras={"generation_min_batch_size": 4, "generation_max_wait_ms": 10})
+def test_sender_only_stage_keeps_batch_waiting_disabled(construct_scheduler, mocker):
+    config = _config(
+        native=False, extras={"role": "sender", "generation_min_batch_size": 4, "generation_max_wait_ms": 10}
+    )
     scheduler = construct_scheduler(config)
     assert scheduler._generation_min_batch_size == 1
     assert scheduler._generation_max_wait_s == 0
 
 
 @pytest.mark.parametrize("tp,pp", [(2, 1), (1, 2)])
-def test_legacy_batch_waiting_rejects_parallel_topologies(construct_scheduler, tp, pp):
+def test_local_batch_waiting_rejects_parallel_topologies(construct_scheduler, tp, pp):
     config = _config(native=False, tp=tp, pp=pp, extras={"generation_min_batch_size": 4, "generation_max_wait_ms": 10})
     with pytest.raises(ValueError, match="TP1/PP1"):
         construct_scheduler(config)
@@ -239,6 +239,6 @@ def test_batch_target_option_requires_a_boolean(construct_scheduler, value):
 
 
 @pytest.mark.parametrize("native", [False, True])
-def test_batch_target_option_reaches_each_runner(construct_scheduler, native):
+def test_batch_target_option_with_explicit_or_implicit_runner_transport(construct_scheduler, native):
     scheduler = construct_scheduler(_config(native=native, extras={"generation_always_wait_target_batch": True}))
     assert scheduler._generation_always_wait_target_batch is True

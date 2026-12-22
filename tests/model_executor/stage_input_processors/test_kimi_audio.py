@@ -74,7 +74,6 @@ def test_stream_transfer_emits_each_code_once_and_flushes_final_chunk(prompt_bui
     transfer = SimpleNamespace(
         request_payload={},
         code_prompt_token_ids=defaultdict(list),
-        record_send_failure=lambda request_id, reason: pytest.fail(reason),
     )
     request = SimpleNamespace(
         request_id="internal-request",
@@ -106,3 +105,11 @@ def test_stream_transfer_emits_each_code_once_and_flushes_final_chunk(prompt_bui
     assert prompt["model_intermediate_buffer"]["kimi_audio_seed"] == audio_seed
     assert all(chunk.meta.audio_seed == audio_seed for chunk in chunks)
     assert transfer.code_prompt_token_ids[request.external_req_id] == []
+
+
+def test_invalid_codes_propagate_to_runner(audio_request):
+    prompt, _ = audio_request
+    transfer = SimpleNamespace(request_payload={}, code_prompt_token_ids=defaultdict(list))
+    request = SimpleNamespace(external_req_id="invalid", model_intermediate_buffer=prompt["model_intermediate_buffer"])
+    with pytest.raises(ValueError, match="one-dimensional integer tensor"):
+        kimi_audio_to_decoder_async_chunk(transfer, {"codes": {"audio": torch.tensor([1.0])}}, request)

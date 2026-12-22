@@ -116,6 +116,8 @@ AURA_OMNI_JUDGED_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=1,
             model_stage="response_judge",
+            supports_native_mrv2_data_plane=True,
+            supports_duplex_mrv2=True,
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(0,),
             owns_tokenizer=True,

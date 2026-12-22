@@ -319,7 +319,6 @@ def test_cleanup_lets_the_same_external_id_speak_again():
         _OmniConnectorPayloadTransportMixin,
     )
     from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime import _OmniConnectorRuntimeMixin
-    from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
 
     _rows, _chunks, manager = _run_turn([11, 12, TOOL_CALL_START_TOKEN_ID, 99, EOS], publish=True)
     assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
@@ -346,17 +345,9 @@ def test_cleanup_lets_the_same_external_id_speak_again():
     )
     _OmniConnectorPayloadTransportMixin._decrement_pending_save_count(transport, "ext")
     assert "ext" not in deferred
-    sender = SimpleNamespace(
-        put_req_chunk=manager.put_req_chunk,
-        request_payload=manager.request_payload,
-        code_prompt_token_ids={},
-        requests_num_chunks_sent={},
-        _segment_generation={},
-        ramp_chunk_count={},
-        _adaptive_states={},
-        _pending_streaming_prefills=manager._pending_streaming_prefills,
-    )
-    OmniChunkTransferAdapter._clear_sender_state_locked(sender, "r")
+    runtime._send_side_request_payload = manager.request_payload
+    _OmniConnectorRuntimeMixin._drop_send_side_payload_state(runtime, "r", None)
+    manager.put_req_chunk.pop("r", None)
     assert "r" not in manager.request_payload
     rows, _chunks, manager = _run_turn([11, 12, EOS], publish=True, manager=manager)
     assert rows == [11, 12]

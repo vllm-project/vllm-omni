@@ -82,7 +82,7 @@ class OmniModelRunnerOutput(ModelRunnerOutput):
         multimodal_outputs: Optional per-request list of client-facing multimodal
             output dicts, indexed by req_index.
         inter_stage_outputs: Optional per-request list of inter-stage payload dicts
-            for connector transport (``save_async`` / full_payload).  Not forwarded
+            for streaming or full-payload transport. They are not forwarded
             to the orchestrator output processor.
     """
 

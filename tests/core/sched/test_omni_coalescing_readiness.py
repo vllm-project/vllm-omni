@@ -8,7 +8,7 @@ import pytest
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import RequestStatus
 
-from tests.core.sched.test_generation_scheduler_atomic_chunk import FakeAdapter, _make_request
+from tests.core.sched.test_generation_scheduler_atomic_chunk import _make_request
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
 from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
@@ -20,21 +20,20 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.fixture(params=[OmniARScheduler, OmniGenerationScheduler])
 def scheduler(request):
     s = request.param.__new__(request.param)
-    s.chunk_transfer_adapter = None
     s.input_coordinator = None
     s._native_data_plane = False
     s.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=1))
     return s
 
 
-def test_legacy_readiness_is_a_snapshot(scheduler):
-    adapter = scheduler.chunk_transfer_adapter = FakeAdapter()
+def test_chunk_readiness_is_a_snapshot(scheduler):
+    coordinator = scheduler.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
     assert scheduler._get_coalescing_ready_request_ids() == set()
-    adapter.requests_with_ready_chunks.add("ready")
+    coordinator.requests_with_ready_chunks.add("ready")
     ready = scheduler._get_coalescing_ready_request_ids()
     assert ready == {"ready"}
     ready.clear()
-    assert adapter.requests_with_ready_chunks == {"ready"}
+    assert coordinator.requests_with_ready_chunks == {"ready"}
 
 
 @pytest.mark.parametrize("connector_form", ["absent", "flat", "nested", "object"])
@@ -56,11 +55,9 @@ def test_shared_config_resolution_preserves_connector_precedence(scheduler, conn
     assert extra == {"generation_min_batch_size": 8}
 
 
-@pytest.mark.parametrize("source", ["none", "sender", "stage_zero", "full_payload"])
+@pytest.mark.parametrize("source", ["none", "stage_zero", "full_payload"])
 def test_unsupported_sources_are_distinct_from_empty(scheduler, source):
-    if source == "sender":
-        scheduler.chunk_transfer_adapter = FakeAdapter(receives_chunks=False)
-    elif source in ("stage_zero", "full_payload"):
+    if source in ("stage_zero", "full_payload"):
         scheduler._native_data_plane = True
         scheduler.input_coordinator = OmniSchedulingCoordinator(
             stage_id=0 if source == "stage_zero" else 1,
@@ -104,14 +101,12 @@ def test_native_readiness_includes_unapplied_terminal_notifications(scheduler):
     assert output.chunk_finished_req_ids == {"new_finished"}
 
 
-@pytest.mark.parametrize("transport", ["none", "legacy_sender", "native_sender"])
+@pytest.mark.parametrize("transport", ["none", "native_sender"])
 def test_stage_zero_readiness_follows_queued_input(scheduler, transport):
     scheduler.vllm_config.model_config.stage_id = 0
     scheduler._native_data_plane = transport == "native_sender"
     if transport == "native_sender":
         scheduler.input_coordinator = OmniSchedulingCoordinator(stage_id=0, async_chunk=True)
-    elif transport == "legacy_sender":
-        scheduler.chunk_transfer_adapter = FakeAdapter(receives_chunks=False)
     # Policy initialization must work before request queues exist.
     assert scheduler._get_coalescing_ready_request_ids() == set()
     scheduler.waiting = create_request_queue(SchedulingPolicy.FCFS)
@@ -146,15 +141,10 @@ def test_stage_zero_excludes_blocked_or_finished_queued_requests(scheduler, stat
     assert scheduler._get_coalescing_ready_request_ids() == set()
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_connector_readiness_takes_precedence_over_stage_zero_queues(scheduler, native):
+def test_connector_readiness_takes_precedence_over_stage_zero_queues(scheduler):
     scheduler.vllm_config.model_config.stage_id = 0
     scheduler.waiting = [_make_request("queued", 8)]
-    if native:
-        scheduler._native_data_plane = True
-        owner = scheduler.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
-    else:
-        owner = scheduler.chunk_transfer_adapter = FakeAdapter()
+    owner = scheduler.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
     assert scheduler._get_coalescing_ready_request_ids() == set()
     owner.requests_with_ready_chunks.add("connector")
     assert scheduler._get_coalescing_ready_request_ids() == {"connector"}

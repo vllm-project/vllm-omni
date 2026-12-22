@@ -16,7 +16,7 @@ from vllm import SamplingParams
 
 from vllm_omni.core.sched.output import OmniChunkRecvHandle
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
-from vllm_omni.outputs import OmniModelRunnerOutput
+from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput
 from vllm_omni.worker_v2.delivery import DeliveryCancelledError, DeliveryState, OmniDeliveryManager
 from vllm_omni.worker_v2.native_output_worker import NativeOutputWorker
 from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
@@ -575,13 +575,14 @@ def test_connector_dispatch_prefers_explicit_payload_argument(plane, processor):
     assert payload is model_output
 
 
-@pytest.mark.parametrize("model", ["nemotron", "higgs", "voxtral"])
+@pytest.mark.parametrize("model", ["nemotron", "higgs", "voxtral", "miso"])
 @pytest.mark.parametrize("total_frames", [0, 1, 5, 13, 15, 25, 26, 50, 53])
 @pytest.mark.parametrize("terminal_in_flight", [False, True])
 def test_native_codec_chunks_deliver_each_frame_once(plane, model, total_frames, terminal_in_flight):
     from vllm_omni.model_executor.stage_input_processors.higgs_audio_v2 import (
         talker2code2wav_async_chunk as higgs,
     )
+    from vllm_omni.model_executor.stage_input_processors.miso_tts import talker2mimi_async_chunk as miso
     from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
         talker2code2wav_async_chunk as nemotron,
     )
@@ -589,7 +590,7 @@ def test_native_codec_chunks_deliver_each_frame_once(plane, model, total_frames,
         generator2tokenizer_async_chunk as voxtral,
     )
 
-    plane._custom_process_func = {"nemotron": nemotron, "higgs": higgs, "voxtral": voxtral}[model]
+    plane._custom_process_func = {"nemotron": nemotron, "higgs": higgs, "voxtral": voxtral, "miso": miso}[model]
     plane._omni_connector = SharedMemoryConnector(
         {
             "extra": {
@@ -617,15 +618,18 @@ def test_native_codec_chunks_deliver_each_frame_once(plane, model, total_frames,
     request = _new_request()
     request.resumable = False
     plane.register_request(request)
-    num_codebooks = 31 if model == "nemotron" else 8
+    num_codebooks = {"nemotron": 31, "miso": 32}.get(model, 8)
     prompt_len = 3
     expected = torch.arange(total_frames).reshape(-1, 1).expand(-1, num_codebooks)
+    if model == "miso":
+        expected = expected + 1
     input_rows = expected
     if model == "higgs" and total_frames:
         positions = torch.arange(total_frames + num_codebooks + 1)[:, None] - torch.arange(num_codebooks) - 1
         input_rows = positions.masked_fill(positions < 0, 1024).masked_fill(positions >= total_frames, 1025)
     try:
         for count in range(1, len(input_rows) + 1):
+            model_output: dict
             if model == "nemotron":
                 # Nemotron supplies cumulative timeline rows, including prompt
                 # context. The independent EOF has neither codes nor metadata.
@@ -633,6 +637,8 @@ def test_native_codec_chunks_deliver_each_frame_once(plane, model, total_frames,
                 model_output = {"codes": {"audio": codes}, "meta": {"nvc_logical_prompt_len": prompt_len}}
             else:
                 model_output = {"codes": {"audio": input_rows[count - 1 : count]}}
+                if model == "miso":
+                    model_output["done"] = [count == len(input_rows)]
             plane.reserve_outputs([request.req_id])
             if terminal_in_flight and count == len(input_rows):
                 assert plane.request_terminal({request.req_id}) == 0
@@ -1220,9 +1226,6 @@ def test_nemotron_ar_receive_replaces_cumulative_timeline_through_eof(plane, con
 
 
 def test_terminal_without_processor_payload_still_sends_finish_marker(raw_plane, monkeypatch):
-    # Qwen3-Omni's Talker processor returns None on the terminal call when the
-    # last frames ended exactly on a chunk boundary; Code2Wav must still learn
-    # that the stream finished, as with the V1 chunk adapter.
     raw_plane._async_chunk = True
     raw_plane._omni_connector = object()
     raw_plane._request_ids_mapping = {}
@@ -1333,8 +1336,7 @@ def test_connected_stages_create_native_data_plane(monkeypatch, producer, consum
         )
         runner = OmniGPUModelRunner(config, torch.device("cpu"))
         plane = runner._omni_data_plane
-        if not stage.supports_native_mrv2_data_plane:
-            # Scheduler-managed resumable profiles deliberately bypass native transport.
+        if not async_chunk and not stage.supports_native_mrv2_data_plane:
             assert plane is None
             continue
         assert plane is not None, f"stage {stage.stage_id} has no payload transport owner"
@@ -1645,3 +1647,91 @@ def test_resumable_prefill_replay_after_preemption_stays_aligned(plane):
     torch.testing.assert_close(chunk.embed.prefill[:-1], rows)
     torch.testing.assert_close(chunk.hidden_states.output, hidden)
     assert chunk.embed.prefill.shape[0] == len(chunk.ids.prompt) + 1
+
+
+@pytest.mark.parametrize("serialized", [False, True])
+def test_stage_zero_final_request_skips_chunks_but_releases_state(plane, serialized):
+    from vllm_omni.engine.serialization import serialize_additional_information
+
+    text = _new_request("text", "text-ext")
+    tags = {"omni_final_stage_id": 0, "omni_force_kv_transfer": True}
+    text.additional_information = serialize_additional_information(tags) if serialized else tags
+    plane.register_request(text)
+    plane.register_request(_new_request("speech", "speech-ext"))
+    plane.reserve_outputs(["text", "speech"])
+    plane.complete_outputs(
+        req_ids=["text", "speech"], inter_stage_outputs=[{"text": True}, {"audio": True}], sampled_token_ids=[[1], [2]]
+    )
+    plane.request_terminal({"text", "speech"})
+    assert [r.req_id for batch in plane.record.batches for r, _ in batch] == ["speech", "speech"]
+    assert set(plane.record.cleaned) == {"text", "speech"}
+    assert not plane._native_requests
+
+
+@pytest.mark.parametrize("preceding_text_request", [False, True])
+def test_kimi_runner_preserves_audio_seed_and_flushes_held_block(raw_plane, preceding_text_request):
+    from vllm_omni.data_entry_keys import to_dict
+    from vllm_omni.model_executor.models.kimi_audio.prompt import KimiAudioPreparedInput
+    from vllm_omni.model_executor.stage_input_processors.kimi_audio import kimi_audio_to_decoder_async_chunk
+
+    plane = raw_plane
+    plane._custom_process_func = kimi_audio_to_decoder_async_chunk
+    plane._omni_connector = SimpleNamespace(config={})
+    plane._code_prompt_token_ids = defaultdict(list)
+    plane.request_payload = {}
+    plane._request_ids_mapping = {}
+    plane._return_stage_payload = lambda *args: False
+    payloads = []
+
+    def enqueue(snapshot, payload, **kwargs):
+        plane._put_req_chunk[snapshot.external_req_id] += 1
+        payloads.append(payload)
+        return True, None
+
+    plane._enqueue_chunk_payload = enqueue
+    request = _new_request()
+    request.resumable = False
+    request.model_intermediate_buffer = {
+        "kimi_audio_input": KimiAudioPreparedInput(
+            text_token_ids=[1],
+            audio_token_ids=[0],
+            audio_spans=[],
+            output_type="both",
+            special_tokens={},
+            audio_token_offset=256,
+            audio_vocab_size=128,
+        ).to_wire(),
+        "kimi_audio_seed": 42,
+    }
+    if preceding_text_request:
+        plane._lock = threading.RLock()
+        failures: list[OmniConnectorOutput] = []
+        plane._omni_connector_output_sink = failures.append
+        text = _new_request("text", "text-external")
+        text.resumable = False
+        text.model_intermediate_buffer = {
+            "kimi_audio_input": dict(request.model_intermediate_buffer["kimi_audio_input"], output_type="text")
+        }
+        plane.register_request(text)
+        plane.reserve_outputs([text.req_id])
+        _complete(plane, [{"codes.audio": torch.empty(0, dtype=torch.long)}], req=text.req_id)
+        plane.request_terminal({text.req_id})
+        assert not payloads
+        assert not plane._native_requests
+        [failure] = failures
+        assert failure.permanent_send_failures == plane._permanent_send_failures
+        assert "output_type='both'" in failure.permanent_send_failures[text.req_id][1]
+    plane.register_request(request)
+    for offset in (0, 30):
+        plane.reserve_outputs([request.req_id])
+        _complete(plane, [{"codes.audio": torch.arange(256 + offset, 286 + offset)}])
+    assert len(payloads) == 1
+    plane.request_terminal({request.req_id})
+    assert [p.meta.chunk_seq for p in payloads] == [0, 1]
+    assert [bool(p.meta.finished) for p in payloads] == [False, True]
+    assert [p.meta.audio_seed for p in payloads] == [42, 42]
+    assert torch.cat([p.codes.audio for p in payloads]).flatten().tolist() == list(range(60))
+    plane._model_mode = "generation"
+    updates = [plane._extract_scheduling_metadata_update(to_dict(payload)) for payload in payloads]
+    assert [update.prompt_token_ids for update in updates] == [(0,), (0,)]
+    assert [update.input_terminal for update in updates] == [False, True]

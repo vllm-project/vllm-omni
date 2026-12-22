@@ -389,7 +389,7 @@ These intervals can overlap with other timings of the same request: the upstream
 Two more cases where an interval covers more than its name suggests:
 
 - A KV-transfer sender (a stage with `kv_transfer_criteria`) keeps the request running until the KV extraction is acknowledged, and the token-less `kv_ready` output it emits still advances the last-token timestamp. `vllm_decode_ms` therefore includes the wait for that acknowledgement.
-- `vllm_num_preemptions` counts `PREEMPTED` events. In the default (non-windowed) path, when the chunk transfer adapter moves running requests over `max_num_seqs` back to the waiting queue, it sets `PREEMPTED` without recording an event, so that wait is not counted as a preemption and stays inside prefill or decode.
+- `vllm_num_preemptions` counts `PREEMPTED` events. When the chunk coordinator moves excess running requests back to the waiting queue to respect `max_num_seqs`, it retains their KV blocks and sets their status to `WAITING`. This wait counts toward prefill or decode time without adding a preemption.
 
 The per-request `[StageRequestStats]` table is logged at `DEBUG` (for example `VLLM_LOGGING_LEVEL=DEBUG`); at `INFO` only the `[OmniTiming]` line is printed.
 

@@ -17,6 +17,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+
 # Imports must run in this order: vllm_omni applies patches to vllm.v1.request before
 # Request / StreamingUpdate are bound in this module. Ruff isort would reorder them.
 # isort: off
@@ -41,18 +43,12 @@ class _SkippedWaitingStub:
         return False
 
 
-class _ChunkTransferAdapterStub:
-    def __init__(self) -> None:
-        self.segment_finished_requests: set[str] = set()
-
-
 class _SchedulerStub(OmniGenerationScheduler):
     """Minimal scheduler surface required by OmniGenerationScheduler."""
 
     def __init__(self, *, collect_stats: bool = False) -> None:
         self.num_waiting_for_streaming_input = 0
         self.collect_stats = collect_stats
-        self.chunk_transfer_adapter = _ChunkTransferAdapterStub()
         self.kv_holding_waiting = _SkippedWaitingStub()
         self.deferred_waiting: set[Request] = set()
 
@@ -63,7 +59,9 @@ class _SchedulerStub(OmniGenerationScheduler):
 class _AsyncChunkStopSchedulerStub(OmniGenerationScheduler):
     def __init__(self) -> None:
         self.num_waiting_for_streaming_input = 0
-        self.chunk_transfer_adapter = SimpleNamespace(receives_chunks=True)
+        self._native_resumable = True
+        self._resume_chunk_receivers: set[str] = set()
+        self.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
         self.enqueued: list[Request] = []
         self.enqueued_statuses: list[RequestStatus] = []
 
@@ -84,7 +82,6 @@ class _ActionCaptureSchedulerStub(OmniGenerationScheduler):
         self._pooling_output_decoder = None
         self.requests = {session.request_id: session}
         self.perf_metrics = None
-        self.chunk_transfer_adapter = None
         self._supports_pending_generation = False
         self._native_data_plane = False
         self.running = [session]
@@ -159,11 +156,9 @@ def test_resumable_generation_stop_marks_segment_boundary() -> None:
     sched._express_min_slack_s = 0.0
     sched.requests = {session.request_id: session}
     sched.perf_metrics = None
-    sched.chunk_transfer_adapter = SimpleNamespace(
-        is_done_receiving_chunks=lambda _request_id: True,
-        segment_finished_requests={session.request_id},
-        mark_chunk_consumed=lambda _request_id: None,
-    )
+    sched._native_data_plane = True
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    sched.input_coordinator.segment_finished_req_ids.add(session.request_id)
 
     def rearm_resumable_request(request: Request) -> bool:
         request.status = RequestStatus.WAITING
@@ -278,17 +273,10 @@ def test_rejected_grammar_finishes_and_frees_generation_request(prompt_complete:
     sched._express_min_slack_s = 0.0
     sched.requests = {session.request_id: session}
     sched.perf_metrics = None
-    sched.chunk_transfer_adapter = SimpleNamespace(
-        is_done_receiving_chunks=lambda _request_id: True,
-        segment_finished_requests={session.request_id},
-        mark_chunk_consumed=lambda _request_id: None,
-    )
-
     sched._async_chunk_transport_enabled.return_value = False
     sched._native_data_plane = False
     sched._handle_stopped_request.return_value = True
     sched._free_request.return_value = (None, None)
-    sched.chunk_transfer_adapter.cleanup = MagicMock()
     sched.running = [session]
     sched._remove_stopped_requests_from_queues.side_effect = lambda running, preempted: (
         OmniSchedulerMixin._remove_stopped_requests_from_queues(sched, running, preempted)
@@ -338,7 +326,7 @@ def test_rejected_grammar_finishes_and_frees_generation_request(prompt_complete:
     assert session.resumable is False
     sched._handle_stopped_request.assert_called_once_with(session)
     sched._free_request.assert_called_once_with(session)
-    sched.chunk_transfer_adapter.cleanup.assert_called_once()
+    sched._free_request.assert_called_once_with(session)
     assert session not in sched.running
 
 
@@ -355,13 +343,13 @@ def test_async_chunk_resumable_stop_rearms_connector_polling() -> None:
     assert sched.enqueued_statuses == [RequestStatus.WAITING]
     assert session.status == RequestStatus.WAITING
     assert sched.num_waiting_for_streaming_input == 0
+    assert sched._resume_chunk_receivers == {session.request_id}
 
 
 def test_native_input_terminal_finishes_resumable_code2wav() -> None:
     """MRv2 last-chunk hang: input_terminal must request-finish, not park.
 
-    V1 ChunkTransferAdapter recv set ``request.resumable = False`` on
-    ``meta.finished``. Native MRv2 only stamps ``input_terminal``; without
+    The runner marks the final input with ``input_terminal``. Without
     dropping resumable, ``_handle_stopped_request`` parks Code2Wav as
     WAITING_FOR_STREAMING_REQ and the client times out with ``done=False``.
     """
@@ -377,7 +365,6 @@ def test_native_input_terminal_finishes_resumable_code2wav() -> None:
     sched._express_min_slack_s = 0.0
     sched.requests = {session.request_id: session}
     sched.perf_metrics = None
-    sched.chunk_transfer_adapter = None
     sched._native_data_plane = True
     sched._async_chunk_transport_enabled.return_value = True
     sched._input_execution_is_terminal.return_value = True
@@ -815,3 +802,35 @@ class TestPurgeFinishedFromRunning:
 
         assert held_ref is sched.running
         assert held_ref == [alive]
+
+
+@pytest.mark.parametrize("prompt", [[], [1, 2, 3]])
+@pytest.mark.parametrize("already_finished", [False, True])
+def test_deferred_chunk_finish_releases_once(prompt, already_finished):
+    session = _make_request(prompt_token_ids=prompt or [1])
+    session.prompt_token_ids = prompt
+    session.num_computed_tokens = len(prompt)
+    session.status = RequestStatus.FINISHED_STOPPED if already_finished else RequestStatus.RUNNING
+    session.resumable = True
+    sched = _ActionCaptureSchedulerStub(session)
+    sched._native_data_plane = True
+    sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    sched.input_coordinator.finished_requests.add(session.request_id)
+    sched._pending_finish_reqs = [session]
+    sched._handle_stopped_request = MagicMock(return_value=True)
+    sched._free_request = MagicMock(return_value=({"mock": "kv_params"}, None))
+    sched.make_stats = MagicMock(return_value=None)
+    output = SchedulerOutput.make_empty()
+    result = sched.update_from_output(
+        output, OmniModelRunnerOutput(req_ids=[], sampled_token_ids=[], prompt_logprobs_dict={})
+    )
+    assert not sched._pending_finish_reqs
+    if already_finished:
+        sched._free_request.assert_not_called()
+        assert not result
+    else:
+        sched._free_request.assert_called_once_with(session)
+        assert not session.resumable
+        [item] = result[session.client_index].outputs
+        assert item.finish_reason == FinishReason.STOP
+        assert item.kv_transfer_params == {"mock": "kv_params"}

@@ -293,7 +293,6 @@ def _ar_scheduler() -> OmniARScheduler:
     sched._should_transfer_kv_for_request = lambda req_id: False
     sched._free_blocks = MagicMock()
     sched._free_input_coordinator_request = MagicMock()
-    sched.chunk_transfer_adapter = None
     sched.requests = {}
     sched._discarded_req_ids = set()
     sched._pending_data_plane_terminal_req_ids = set()

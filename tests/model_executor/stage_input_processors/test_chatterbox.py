@@ -1,13 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Chatterbox's stage handoff on both transports, as the engine builds them.
-
-Stage 0's two transports are built from the deploy file's stage 0 config:
-the scheduler-side ``OmniChunkTransferAdapter`` and Model Runner V2's
-``OmniRunnerDataPlane``. Each sends through its own shared-memory
-connector; stage 1's connector, built from stage 1's config, reads what
-arrives. Requests are the engine's own request objects.
-"""
+"""Chatterbox stage handoff through the MRv2 data plane and shared-memory connector."""
 
 import inspect
 import time
@@ -34,7 +27,6 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoord
 from vllm_omni.core.sched.output import OmniNewRequestData
 from vllm_omni.data_entry_keys import OmniPayloadStruct, to_dict, to_struct
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
-from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.model_executor.models.chatterbox.chatterbox_s3gen import SAMPLES_PER_FRAME, S3GenDecoder
 from vllm_omni.model_executor.models.chatterbox.conditioning import build_prompt
@@ -49,12 +41,10 @@ from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
 pytestmark = [pytest.mark.core_model]
 
 STOP = ChatterboxConfig().stop_speech_token
-PLANES = ["scheduler-side", "runner-side"]
 # The GPUs the decoding tests run on.
 L4 = {"cuda": "L4", "rocm": "MI325"}
 # Long enough for every utterance below to end on its stop token or its own cap.
 MAX_TOKENS = 1000
-# How long the scheduler-side transport's sender thread may take for one chunk.
 DELIVERY_SECONDS = 10.0
 
 
@@ -162,17 +152,9 @@ def plane(stage_configs: list) -> Iterator[OmniRunnerDataPlane]:
 
 
 @pytest.fixture
-def adapter(stage_configs: list) -> Iterator[OmniChunkTransferAdapter]:
-    """Stage 0's scheduler-side transport, as the scheduler builds it from stage 0's config."""
-    adapter = OmniChunkTransferAdapter(stage_configs[0])
-    yield adapter
-    adapter.shutdown()
-
-
-@pytest.fixture
 def receiver(stage_configs: list) -> Iterator[SharedMemoryConnector]:
     """Stage 1's connector, which reads what stage 0 sends."""
-    connector = OmniChunkTransferAdapter.create_connector(stage_configs[1].model_config)
+    connector = OmniRunnerDataPlane._create_connector(stage_configs[1].model_config)
     yield connector
     connector.close()
 
@@ -216,41 +198,23 @@ def test_the_whole_utterance_decodes_through_stage_1(decoder: S3GenDecoder) -> N
     assert decoder.streams == {}
 
 
-def scheduler_side_payloads(
-    adapter: OmniChunkTransferAdapter, receiver: SharedMemoryConnector, prompt: dict, tokens: list[int], capped: bool
-) -> list[OmniPayloadStruct]:
-    """Everything stage 1 receives for one utterance from the scheduler-side transport.
-
-    The scheduler hands the transport the request after every sampled token,
-    with the token appended. It finishes on the stop token it samples next
-    or, when ``capped``, on the last token itself, as a request that reaches
-    ``max_tokens`` does; that step's call is the finished one.
-    """
-    external_id = f"external-{uuid.uuid4().hex}"
-    attributes = set(vars(adapter))
-    request = stage0_request(prompt, external_id, len(tokens) if capped else MAX_TOKENS)
-    for token in tokens if capped else [*tokens, STOP]:
-        request.append_output_token_ids(token)
-        request.num_computed_tokens = request.num_prompt_tokens + request.num_output_tokens - 1
-        if token == STOP:
-            request.status = RequestStatus.FINISHED_STOPPED
-        elif request.num_output_tokens == request.max_tokens:
-            request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-        adapter.save_async(None, request, new_token_ids=[token])
-    payloads = receive_through_final(receiver, external_id)
-    # The sender thread frees both entries after the put that delivered the final chunk.
-    deadline = time.monotonic() + DELIVERY_SECONDS
-    while external_id in adapter.request_payload or external_id in adapter.code_prompt_token_ids:
-        assert time.monotonic() < deadline, "the sender kept the request's state after its final chunk"
-        time.sleep(0.001)
-    # Nothing was added to the transport.
-    assert set(vars(adapter)) == attributes
-    assert received(receiver, external_id, len(payloads)) == []
-    return payloads
+def chunk_sequence(payloads: list[OmniPayloadStruct]) -> list[tuple]:
+    """What stage 1 is sent, in a form two runs can be compared in."""
+    return [
+        (
+            payload.codes.audio.tolist(),
+            payload.meta.left_context_size,
+            payload.meta.num_processed_tokens,
+            bool(payload.meta.finished),
+            None if payload.meta.stream_finished is None else bool(payload.meta.stream_finished),
+            sorted(to_dict(payload).get("embed", {})),
+        )
+        for payload in payloads
+    ]
 
 
-def runner_side_payloads(
-    plane: OmniRunnerDataPlane, receiver: SharedMemoryConnector, prompt: dict, tokens: list[int], capped: bool
+def streamed_payloads(
+    plane: OmniRunnerDataPlane, receiver: SharedMemoryConnector, prompt: dict, tokens: list[int], capped: bool = False
 ) -> list[OmniPayloadStruct]:
     """Everything stage 1 receives for one utterance from the runner-side transport.
 
@@ -281,57 +245,18 @@ def runner_side_payloads(
     return payloads
 
 
-def streamed_payloads(
-    side: str,
-    adapter: OmniChunkTransferAdapter,
-    plane: OmniRunnerDataPlane,
-    receiver: SharedMemoryConnector,
-    prompt: dict,
-    tokens: list[int],
-    capped: bool = False,
-) -> list[OmniPayloadStruct]:
-    if side == "scheduler-side":
-        return scheduler_side_payloads(adapter, receiver, prompt, tokens, capped)
-    return runner_side_payloads(plane, receiver, prompt, tokens, capped)
-
-
-def chunk_sequence(payloads: list[OmniPayloadStruct]) -> list[tuple]:
-    """What stage 1 is sent, in a form two runs can be compared in."""
-    return [
-        (
-            payload.codes.audio.tolist(),
-            payload.meta.left_context_size,
-            payload.meta.num_processed_tokens,
-            bool(payload.meta.finished),
-            None if payload.meta.stream_finished is None else bool(payload.meta.stream_finished),
-            sorted(to_dict(payload).get("embed", {})),
-        )
-        for payload in payloads
-    ]
-
-
-def decoded_samples(side: str, decoder: S3GenDecoder, payloads: list[OmniPayloadStruct]) -> int:
-    """How many samples stage 1 returns for one request's payloads.
-
-    The scheduler-side transport merges each chunk into the request's
-    payload, so stage 1 sees the first chunk's voice again on every later
-    one. The runner-side transport hands over each chunk's payload alone.
-    """
-    merged: dict = {}
+def decoded_samples(decoder: S3GenDecoder, payloads: list[OmniPayloadStruct]) -> int:
+    """Number of samples stage 1 returns when consuming one chunk at a time."""
     samples = 0
     for payload in payloads:
-        merged = {**merged, **to_dict(payload)} if side == "scheduler-side" else to_dict(payload)
         codes = payload.codes.audio
-        (audio,) = decoder.decode_step(codes, [codes.numel()], [merged], ["scheduler-id"])
+        (audio,) = decoder.decode_step(codes, [codes.numel()], [to_dict(payload)], ["scheduler-id"])
         samples += audio.numel()
     return samples
 
 
 @hardware_test(res=L4, num_cards=1)
-@pytest.mark.parametrize("side", PLANES)
 def test_streamed_chunks_decode_to_the_whole_utterance(
-    side: str,
-    adapter: OmniChunkTransferAdapter,
     plane: OmniRunnerDataPlane,
     receiver: SharedMemoryConnector,
     decoder: S3GenDecoder,
@@ -339,7 +264,7 @@ def test_streamed_chunks_decode_to_the_whole_utterance(
     """The processor chunks as the deploy file says and emits payloads stage 1 accepts."""
     tokens = torch.randint(0, 6561, (120,)).tolist()
 
-    payloads = streamed_payloads(side, adapter, plane, receiver, request_prompt(250), tokens)
+    payloads = streamed_payloads(plane, receiver, request_prompt(250), tokens)
 
     # First hop 15 plus 5 to align the 250-token reference, then 30, then 60;
     # every chunk but the last waits for the 3-token lookahead. Once more
@@ -354,7 +279,7 @@ def test_streamed_chunks_decode_to_the_whole_utterance(
         )
         for payload in payloads
     ] == [(23, 0, 0, False), (53, 20, 0, False), (113, 50, 0, False), (60, LEFT_CONTEXT, 60, True)]
-    assert decoded_samples(side, decoder, payloads) == 2 * (120 + 3) * SAMPLES_PER_FRAME
+    assert decoded_samples(decoder, payloads) == 2 * (120 + 3) * SAMPLES_PER_FRAME
     assert decoder.streams == {}
 
 
@@ -371,7 +296,6 @@ SCHEDULES = {
 @pytest.mark.parametrize("capped", [False, True], ids=["stop token", "length cap"])
 @pytest.mark.parametrize("prompt_tokens", [250, 202])
 def test_every_utterance_length_is_sent_once_and_finished_once(
-    adapter: OmniChunkTransferAdapter,
     plane: OmniRunnerDataPlane,
     receiver: SharedMemoryConnector,
     prompt_tokens: int,
@@ -386,73 +310,44 @@ def test_every_utterance_length_is_sent_once_and_finished_once(
     but the lookahead: 23 and 53 tokens for the 250-token reference (hops of
     20 and 30), 26 and 56 for the 202-token one (23 and 30).
 
-    Every length is played through both transports. The scheduler-side one
-    shows the processor the whole token history on every call and finishes
-    on the call that brings the request's last token; the runner-side one
-    shows the history only until the first chunk was sent, then one id per
-    call, and finishes on a call of its own. They give the same chunks,
-    except for a request cut off by its token cap exactly on a boundary:
-    the scheduler-side transport learns of the end with the last token and
-    sends one final chunk, the runner-side one has already sent that chunk
-    as an ordinary one when it learns.
+    The runner sends the token history through the first chunk, then one ID per step.
+    A separate terminal call flushes the last lookahead even at a length cap.
     """
     lookahead = ChatterboxConfig().pre_lookahead_len
     hops, boundaries = SCHEDULES[prompt_tokens]
     prompt = request_prompt(prompt_tokens)
     tokens = torch.randint(0, 6561, (240,)).tolist()
 
-    ended_on_a_boundary: dict[str, list[int]] = {side: [] for side in PLANES}
+    ended_on_a_boundary = []
     for length in range(1, 241):
-        sequences = []
-        for side in PLANES:
-            payloads = streamed_payloads(side, adapter, plane, receiver, prompt, tokens[:length], capped)
-            sequences.append(chunk_sequence(payloads))
-            codes = [payload.codes.audio.tolist() for payload in payloads]
-            starts = [payload.meta.num_processed_tokens for payload in payloads]
-            ends = [start + len(sent) for start, sent in zip(starts, codes, strict=True)]
-            # Tokens already played, counted from the start of the utterance.
-            played = [start + payload.meta.left_context_size for start, payload in zip(starts, payloads, strict=True)]
+        payloads = streamed_payloads(plane, receiver, prompt, tokens[:length], capped)
+        codes = [payload.codes.audio.tolist() for payload in payloads]
+        starts = [payload.meta.num_processed_tokens for payload in payloads]
+        ends = [start + len(sent) for start, sent in zip(starts, codes, strict=True)]
+        played = [start + payload.meta.left_context_size for start, payload in zip(starts, payloads, strict=True)]
 
-            # One final payload, the last, holding the whole utterance; nothing after it.
-            finals = [bool(payload.meta.stream_finished) for payload in payloads]
-            assert finals == [bool(payload.meta.finished) for payload in payloads], (side, length)
-            assert finals == [False] * (len(payloads) - 1) + [True], (side, length)
-            assert ends[-1] == length, (side, length)
-            # Each payload is the utterance's tokens from its start, with
-            # something past the played ones to decode, and at most
-            # LEFT_CONTEXT played tokens of context.
-            assert all(sent == tokens[start:end] for sent, start, end in zip(codes, starts, ends, strict=True)), (
-                side,
-                length,
-            )
-            assert all(end > done for end, done in zip(ends, played, strict=True)), (side, length)
-            assert starts == [max(0, done - LEFT_CONTEXT) for done in played], (side, length)
-            # The cursor starts at 0 and moves by the hops. A chunk that is not
-            # the last ends exactly the lookahead past the next one's cursor: the
-            # next chunk decodes from where this one stopped, no token twice.
-            assert played == [sum(hops[:sent]) for sent in range(len(payloads))], (side, length)
-            assert [end - lookahead for end in ends[:-1]] == played[1:], (side, length)
-            # The reference travels once.
-            assert [payload.embed is not None for payload in payloads] == [True] + [False] * (len(payloads) - 1), (
-                side,
-                length,
-            )
+        finals = [bool(payload.meta.stream_finished) for payload in payloads]
+        assert finals == [bool(payload.meta.finished) for payload in payloads], length
+        assert finals == [False] * (len(payloads) - 1) + [True], length
+        assert ends[-1] == length, length
+        assert all(sent == tokens[start:end] for sent, start, end in zip(codes, starts, ends, strict=True)), (length,)
+        assert all(end > done for end, done in zip(ends, played, strict=True)), length
+        assert starts == [max(0, done - LEFT_CONTEXT) for done in played], length
+        assert played == [sum(hops[:sent]) for sent in range(len(payloads))], length
+        assert [end - lookahead for end in ends[:-1]] == played[1:], length
+        assert [payload.embed is not None for payload in payloads] == [True] + [False] * (len(payloads) - 1), (length,)
 
-            if len(payloads) > 1 and ends[-1] == ends[-2]:
-                ended_on_a_boundary[side].append(length)
-        assert (sequences[0] == sequences[1]) != (capped and length in boundaries), length
+        if len(payloads) > 1 and ends[-1] == ends[-2]:
+            ended_on_a_boundary.append(length)
 
     # After an end on a boundary the last payload ends where the one before
     # did, with a new cursor, and only the lookahead is left to decode.
-    assert ended_on_a_boundary == {"scheduler-side": [] if capped else boundaries, "runner-side": boundaries}
+    assert ended_on_a_boundary == boundaries
 
 
 @hardware_test(res=L4, num_cards=1)
-@pytest.mark.parametrize("side", PLANES)
 @pytest.mark.parametrize(("prompt_tokens", "length"), [(250, 53), (202, 56)])
 def test_an_utterance_ending_on_a_chunk_boundary_decodes_to_its_own_length(
-    side: str,
-    adapter: OmniChunkTransferAdapter,
     plane: OmniRunnerDataPlane,
     receiver: SharedMemoryConnector,
     decoder: S3GenDecoder,
@@ -462,12 +357,12 @@ def test_an_utterance_ending_on_a_chunk_boundary_decodes_to_its_own_length(
     """The stop token's payload adds the lookahead's audio and nothing that was already played."""
     tokens = torch.randint(0, 6561, (length,)).tolist()
 
-    payloads = streamed_payloads(side, adapter, plane, receiver, request_prompt(prompt_tokens), tokens)
+    payloads = streamed_payloads(plane, receiver, request_prompt(prompt_tokens), tokens)
 
     # Both of the last two payloads run to the utterance's end, each from its own start.
     for payload in payloads[-2:]:
         assert payload.codes.audio.tolist() == tokens[payload.meta.num_processed_tokens :]
-    assert decoded_samples(side, decoder, payloads) == 2 * (length + 3) * SAMPLES_PER_FRAME
+    assert decoded_samples(decoder, payloads) == 2 * (length + 3) * SAMPLES_PER_FRAME
     assert decoder.streams == {}
 
 
@@ -485,40 +380,17 @@ def receive_on_the_runner_side(terminal: OmniPayloadStruct, stage1_request: Omni
     assert "r" in coordinator.input_terminal_req_ids
 
 
-def receive_on_the_scheduler_side(
-    terminal: OmniPayloadStruct, stage1_request: OmniRequest, stage_configs: list, receiver: SharedMemoryConnector
-) -> None:
-    """The default runner: stage 1's OmniChunkTransferAdapter reads the chunk from its connector."""
-    stage1 = OmniChunkTransferAdapter(stage_configs[1])
-    try:
-        receiver.put("0", "1", f"{stage1_request.external_req_id}_0_0", to_dict(terminal))
-        stage1.load_async(stage1_request)
-        deadline = time.monotonic() + DELIVERY_SECONDS
-        while not stage1.is_done_receiving_chunks("r"):
-            assert time.monotonic() < deadline, "stage 1 did not receive the terminal chunk"
-            time.sleep(0.001)
-    finally:
-        stage1.shutdown()
-
-
 @pytest.mark.cpu
-@pytest.mark.parametrize("receiving_side", PLANES)
-@pytest.mark.parametrize("side", PLANES)
 def test_an_utterance_with_no_speech_tokens_ends_with_explicit_empty_codes(
-    side: str,
-    receiving_side: str,
-    adapter: OmniChunkTransferAdapter,
     plane: OmniRunnerDataPlane,
     receiver: SharedMemoryConnector,
     stage_configs: list,
 ) -> None:
     """Stage 1 was started on a placeholder prompt, and only an explicit empty ``codes.audio`` clears it.
 
-    The terminal payload is received as stage 1 receives any chunk, on
-    either data plane: the request's prompt becomes empty and its upstream
-    is done.
+    The receiver clears the prompt and marks the upstream finished.
     """
-    (terminal,) = streamed_payloads(side, adapter, plane, receiver, request_prompt(250), [])
+    (terminal,) = streamed_payloads(plane, receiver, request_prompt(250), [])
     assert terminal.codes.audio.numel() == 0 and bool(terminal.meta.finished)
     # The same terminal contract as a final chunk with tokens.
     assert bool(terminal.meta.stream_finished) and terminal.meta.left_context_size == 0
@@ -530,10 +402,7 @@ def test_an_utterance_with_no_speech_tokens_ends_with_explicit_empty_codes(
         external_req_id=f"stage-1-{uuid.uuid4().hex}",
     )
 
-    if receiving_side == "runner-side":
-        receive_on_the_runner_side(terminal, stage1_request, stage_configs)
-    else:
-        receive_on_the_scheduler_side(terminal, stage1_request, stage_configs, receiver)
+    receive_on_the_runner_side(terminal, stage1_request, stage_configs)
 
     assert stage1_request.prompt_token_ids == [] and stage1_request.num_prompt_tokens == 0
 
@@ -569,12 +438,8 @@ def test_a_stream_aborted_between_chunks_is_flushed_and_freed(
 
 
 @pytest.mark.cpu
-def test_a_finished_request_is_sent_its_terminal_chunk_once(adapter: OmniChunkTransferAdapter) -> None:
-    """Called again for a request it has finished, the processor sends nothing more.
-
-    The processor is called the way the scheduler-side transport calls it,
-    with the transport itself and the engine's request.
-    """
+def test_a_finished_request_is_sent_its_terminal_chunk_once(plane: OmniRunnerDataPlane) -> None:
+    """Called again for a request it has finished, the processor sends nothing more."""
     external_id = f"external-{uuid.uuid4().hex}"
     request = stage0_request(request_prompt(250), external_id)
     for token in (10, 11, STOP):
@@ -583,7 +448,7 @@ def test_a_finished_request_is_sent_its_terminal_chunk_once(adapter: OmniChunkTr
 
     def call() -> OmniPayloadStruct | None:
         return t3_to_s3gen_async_chunk(
-            transfer_manager=adapter, multimodal_output=None, request=request, is_finished=True
+            transfer_manager=plane, multimodal_output=None, request=request, is_finished=True
         )
 
     terminal = call()
@@ -591,7 +456,6 @@ def test_a_finished_request_is_sent_its_terminal_chunk_once(adapter: OmniChunkTr
     assert terminal is not None and terminal.codes is not None and terminal.meta is not None
     assert terminal.codes.audio.tolist() == [10, 11] and bool(terminal.meta.finished)
     assert call() is None
-    adapter.cleanup(request.request_id, external_id)
 
 
 @pytest.mark.cpu
@@ -629,29 +493,25 @@ def test_tokens_sampled_but_never_shown_are_an_error(plane: OmniRunnerDataPlane)
     "key", ["codec_chunk_frames", "codec_max_chunk_frames", "codec_stream_scale_factor", "codec_left_context_frames"]
 )
 def test_a_deploy_file_without_a_chunk_setting_is_an_error(stage_configs: list, key: str) -> None:
-    """The schedule is the deploy file's; no setting has a default to fall back on.
-
-    The deploy file lacks the setting, and stage 0's scheduler-side
-    transport is built from it.
-    """
+    """The schedule is the deploy file's; no setting has a default to fall back on."""
     deploy = modify_stage_config(
         get_deploy_config_path(DEPLOY["turbo"]), deletes={f"connectors.connector_of_shared_memory.extra.{key}": None}
     )
     config = stage_vllm_config(stage_configs[0].model_config.model, deploy, 0)
     assert key not in config.model_config.stage_connector_config["extra"]
-    adapter = OmniChunkTransferAdapter(config)
+    plane = OmniRunnerDataPlane(vllm_config=config, model_config=config.model_config)
     request = stage0_request(request_prompt(250), f"external-{uuid.uuid4().hex}")
     request.append_output_token_ids(10)
     try:
         with pytest.raises(KeyError, match=key):
-            t3_to_s3gen_async_chunk(adapter, None, request)
+            t3_to_s3gen_async_chunk(plane, None, request)
     finally:
-        adapter.shutdown()
+        plane.close()
 
 
 @pytest.mark.cpu
 def test_two_requests_interleaved_keep_their_own_schedule_and_voice(
-    adapter: OmniChunkTransferAdapter, receiver: SharedMemoryConnector
+    plane: OmniRunnerDataPlane, receiver: SharedMemoryConnector
 ) -> None:
     """Two requests with references of different lengths, their tokens arriving in turn.
 
@@ -668,14 +528,23 @@ def test_two_requests_interleaved_keep_their_own_schedule_and_voice(
         for (name, prompt), max_tokens in zip(prompts.items(), (60, 40), strict=True)
     }
 
+    for name, request in requests.items():
+        request.request_id = name
+        plane.register_request(
+            OmniNewRequestData.from_request(request, ([],), prefill_token_ids=prompts[name]["prompt_token_ids"])
+        )
+
     def feed(name: str) -> None:
         request = requests[name]
         token = tokens[name][request.num_output_tokens]
         request.append_output_token_ids(token)
-        request.num_computed_tokens = request.num_prompt_tokens + request.num_output_tokens - 1
+        plane.complete_outputs(
+            req_ids=[name],
+            inter_stage_outputs=[{"meta.codec_frame_valid": torch.zeros(1, dtype=torch.bool)}],
+            sampled_token_ids=[[token]],
+        )
         if request.num_output_tokens == request.max_tokens:
-            request.status = RequestStatus.FINISHED_LENGTH_CAPPED
-        adapter.save_async(None, request, new_token_ids=[token])
+            plane.request_terminal({name})
 
     for _ in range(40):
         for name in prompts:

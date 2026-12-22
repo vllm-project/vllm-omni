@@ -27,6 +27,7 @@ from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime i
     should_accumulate_full_payload_output,
 )
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
+from vllm_omni.errors import OmniClientError
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, SchedulingMetadataUpdate
 from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
 
@@ -1225,6 +1226,16 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             self._save_work_available.wait(timeout=0.01)
             self._save_work_available.clear()
 
+    def _record_permanent_send_failure(self, req_id: str, client_index: int, reason: str) -> None:
+        with self._lock:
+            self._permanent_send_failure_map().setdefault(req_id, (client_index, reason))
+        sink = getattr(self, "_omni_connector_output_sink", None)
+        if sink is not None:
+            try:
+                sink(OmniConnectorOutput(permanent_send_failures={req_id: (client_index, reason)}))
+            except Exception:
+                logger.exception("Connector output sink failed for send give-up %s", req_id)
+
     def _permanent_send_failure_map(self) -> dict[str, tuple[int, str]]:
         failures = getattr(self, "_permanent_send_failures", None)
         if failures is None:
@@ -1415,14 +1426,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 client_index = int(client_index)
             except (TypeError, ValueError):
                 client_index = 0
-            with self._lock:
-                self._permanent_send_failure_map().setdefault(req_id, (client_index, reason))
-            sink = getattr(self, "_omni_connector_output_sink", None)
-            if sink is not None:
-                try:
-                    sink(OmniConnectorOutput(permanent_send_failures={req_id: (client_index, reason)}))
-                except Exception:
-                    logger.exception("Connector output sink failed for send give-up %s", req_id)
+            self._record_permanent_send_failure(req_id, client_index, reason)
             logger.error(
                 "[Stage-%s] Giving up on send for %s after %d retries",
                 stage_id,
@@ -1437,10 +1441,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             if completion is not None:
                 completion.set_result()
             self._decrement_pending_save_count(req_id)
-
-    # ------------------------------------------------------------------ #
-    #  Chunk-level poll / send  (ported from OmniChunkTransferAdapter)
-    # ------------------------------------------------------------------ #
 
     @staticmethod
     def _stage_payload_recv_spec(
@@ -1846,10 +1846,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._ramp_chunk_count.pop(cleanup_req_id, None)
                 self._adaptive_states.pop(cleanup_req_id, None)
 
-    # ------------------------------------------------------------------ #
-    #  Payload accumulation  (ported from OmniChunkTransferAdapter)
-    # ------------------------------------------------------------------ #
-
     def _accumulate_payload(self, req_id: str, payload_data: OmniPayload) -> OmniPayload:
         """Accumulate chunk payloads (concat tensors, extend lists)."""
         if req_id not in self._send_side_request_payload:
@@ -2070,10 +2066,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         return payload
 
     def _publish_chunk_cohort(self, entries: list[tuple[Any, Any]], *, wait_for_delivery: bool) -> int:
-        # A request's last chunk must carry its finish marker even when the
-        # processor has nothing left to send (e.g. its frames ended exactly on
-        # a chunk boundary), as the V1 chunk adapter guarantees; otherwise the
-        # receiver waits for input until its deadline.
         entries = [
             (request, self._annotate_resumable_chunk(request, payload))
             if hasattr(request, "is_segment_finished")
@@ -2145,22 +2137,24 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
 
         batch_func = getattr(self, "_custom_process_batch_func", None)
         if batch_func is None:
-            payloads = []
+            built = []
             for request, pooling_output in entries:
                 raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
                 request_id = self._resolve_external_req_id(request, raw_req_id)
-                payloads.append(
-                    self._build_custom_process_payload(
+                try:
+                    payload = self._build_custom_process_payload(
                         request_id=request_id,
                         request=request,
                         pooling_output=pooling_output,
                         propagate_errors=propagate_errors,
                     )
-                )
-            return self._publish_chunk_cohort(
-                [(request, payload) for (request, _), payload in zip(entries, payloads, strict=True)],
-                wait_for_delivery=wait_for_delivery,
-            )
+                except OmniClientError as exc:
+                    if raw_req_id is None:
+                        raise
+                    self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(exc))
+                    continue
+                built.append((request, payload))
+            return self._publish_chunk_cohort(built, wait_for_delivery=wait_for_delivery)
 
         requests = [request for request, _ in entries]
         pooling_outputs = [pooling_output for _, pooling_output in entries]

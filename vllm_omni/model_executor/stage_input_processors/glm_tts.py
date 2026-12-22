@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Stage input processor for GLM-TTS: AR → DiT Pipeline.
 
 Supports both sync (non-streaming) and async_chunk (streaming) modes.
@@ -201,7 +201,7 @@ def ar_to_dit_async_chunk(
     - Per-request state tracking (seen tokens, prompt sent flag)
     - First chunk carries voice clone conditioning payload
     - Each chunk includes left_context_size, stream_finished, req_id
-    - code_predictor_codes for chunk_transfer_adapter consumption
+    - code_predictor_codes for runner consumption
 
     Unlike codec left-context decoders, official GLM-TTS sends the cumulative
     AR token prefix to the flow stage on every chunk and reuses diffusion

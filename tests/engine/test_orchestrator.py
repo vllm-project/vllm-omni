@@ -5312,7 +5312,7 @@ def test_diffusion_params_carry_the_sample_count(n: int, per_sample_kv: bool, co
         (True, True, "dflash", 1, True, "scheduler", True, False),
         (True, True, "dflash", 1, True, "native", False, True),
         (True, True, "dflash", 1, True, "native", True, False),
-        (True, True, "dflash", 1, True, "mixed", False, False),
+        (True, True, "dflash", 1, True, "mixed", False, True),
         (True, True, "dflash", 1, True, "duplex", False, False),
         (True, True, "dflash", 1, True, "async-scheduling", False, False),
         (True, True, "dflash", 1, True, "no-receiver", False, False),

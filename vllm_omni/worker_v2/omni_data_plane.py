@@ -17,7 +17,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.core.sched.output import OmniChunkCommit
-from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, unflatten_payload
+from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, returns_stage_payload, unflatten_payload
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 from vllm_omni.worker.omni_connector_model_runner_mixin import (
     OmniConnectorModelRunnerMixin,
@@ -47,6 +47,7 @@ class _NativeRequestState:
     output_token_ids: list[int] = field(default_factory=list)
     finished: bool = False
     output_stopped: bool = False
+    skip_chunk_send: bool = False
     # Set by ``abort_requests``: the scheduler ended the request outside its
     # own output (cancel, error or a parked close), so the runner has no
     # finish reason. MiniCPM-o duplex Talkers only end this way.
@@ -391,11 +392,18 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             if req_id not in self._uncommitted_payloads:
                 self._native_outputs_in_flight.pop(req_id, None)
             self._native_terminal_pending.discard(req_id)
+            info = getattr(request_data, "additional_information", None)
+            if isinstance(info, dict):
+                final_stage = info.get("omni_final_stage_id")
+            else:
+                entry = getattr(info, "entries", {}).get("omni_final_stage_id")
+                final_stage = getattr(entry, "scalar_data", None)
             self._native_requests[req_id] = _NativeRequestState(
                 request_id=req_id,
                 external_req_id=external_req_id,
+                skip_chunk_send=self._async_chunk and final_stage == 0 and not returns_stage_payload(info),
                 prompt_token_ids=list(getattr(request_data, "prompt_token_ids", None) or []),
-                additional_information=getattr(request_data, "additional_information", None),
+                additional_information=info,
                 model_intermediate_buffer=getattr(request_data, "model_intermediate_buffer", None),
                 sampling_params=getattr(request_data, "sampling_params", None),
                 num_computed_tokens=int(getattr(request_data, "num_computed_tokens", 0) or 0),
@@ -441,11 +449,13 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 state.finished = commit.request_finished
                 snapshot = state.snapshot(include_token_history=True, sampled_token_ids=commit.token_ids)
                 snapshot.is_segment_finished = commit.segment_finished
-                self._send_chunk_entries([(snapshot, unflatten_payload(payload) if payload is not None else None)])
+                if not state.skip_chunk_send:
+                    self._send_chunk_entries([(snapshot, unflatten_payload(payload) if payload is not None else None)])
                 if commit.segment_finished:
                     ext_id = state.external_req_id
                     self._code_prompt_token_ids.pop(ext_id, None)
                     self._ramp_chunk_count.pop(ext_id, None)
+                    getattr(self, "_qwen3_tts_emitted_frames", {}).pop(ext_id, None)
                     state.output_token_ids.clear()
                 if commit.request_finished:
                     self._native_terminal_pending.discard(commit.request_id)
@@ -758,6 +768,10 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             if state is None:
                 continue
             state.finished = req_id in terminal_req_ids
+            if state.skip_chunk_send:
+                if state.finished:
+                    finished_req_ids.append(req_id)
+                continue
             # Native transport runs ahead of scheduler consumption. Its
             # terminal notification fences resource cleanup, not the sampled
             # token boundary: a later in-flight frame must not reach the codec.

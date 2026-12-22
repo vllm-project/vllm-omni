@@ -168,7 +168,7 @@ def test_release_reaches_native_data_plane_runner(mocker):
     runner = mocker.Mock()
     worker_wrapper = SimpleNamespace(worker=SimpleNamespace(model_runner=runner))
     engine = StageEngineCoreProc.__new__(StageEngineCoreProc)
-    engine.scheduler = SimpleNamespace(chunk_transfer_adapter=None, _native_data_plane=True)
+    engine.scheduler = SimpleNamespace(_native_data_plane=True)
     engine.model_executor = SimpleNamespace(
         collective_rpc=lambda method, args=(): [run_method(worker_wrapper, method, args, {})]
     )

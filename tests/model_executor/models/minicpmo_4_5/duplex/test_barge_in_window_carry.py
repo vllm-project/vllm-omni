@@ -105,7 +105,6 @@ def _scheduler() -> OmniARScheduler:
     sched.queued_workload_tally = None
     sched.max_model_len = 4096
     sched.hash_block_size = 16
-    sched.chunk_transfer_adapter = None
     sched.kv_holding_waiting = set()
     sched.deferred_waiting = set()
     sched._free_request_blocks = MagicMock()
