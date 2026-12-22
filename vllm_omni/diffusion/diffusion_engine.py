@@ -100,6 +100,22 @@ logger = init_logger(__name__)
 _ASYNC_OUTPUT_TIMEOUT_ENV = "VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT"
 _ASYNC_OUTPUT_TIMEOUT_DEFAULT = 600.0  # seconds
 
+_SKIP_STARTUP_WARMUP_ENV = "VLLM_OMNI_SKIP_STARTUP_WARMUP"
+
+
+def _skip_startup_warmup() -> bool:
+    """Whether to skip the internal dummy warmup run at engine startup.
+
+    Opt-in via ``VLLM_OMNI_SKIP_STARTUP_WARMUP=1`` for deployments that follow
+    the readiness endpoint with their own warmup request and prefer a shorter
+    time-to-ready. Model outputs are unchanged; the first real request pays
+    the one-time compilation the dummy run would otherwise have paid, and
+    validation failures that would surface during the dummy run move to that
+    first request. Incompatible with ``diffusion_attention_config.strategy``,
+    whose warmup is performed by the dummy run.
+    """
+    return os.environ.get(_SKIP_STARTUP_WARMUP_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
 
 def _async_output_timeout() -> float:
     """Seconds to wait for one step's background D2H/SHM copy.
@@ -1980,12 +1996,24 @@ class DiffusionEngine:
                 raise RuntimeError(f"Could not {action} profiler: {e}") from e
 
     def run_startup_warmup(self) -> None:
-        try:
-            self._dummy_run()
-        except Exception as e:
-            logger.error(f"Dummy run failed: {e}")
-            self.close()
-            raise
+        if _skip_startup_warmup():
+            attention_config = getattr(self.od_config, "diffusion_attention_config", None)
+            if getattr(attention_config, "strategy", None) is not None:
+                message = (
+                    f"{_SKIP_STARTUP_WARMUP_ENV}=1 is incompatible with diffusion_attention_config.strategy: "
+                    "the startup dummy warmup run performs the attention-strategy warmup."
+                )
+                logger.error(message)
+                self.close()
+                raise ValueError(message)
+            logger.info("Skipping the startup dummy warmup run (%s is set)", _SKIP_STARTUP_WARMUP_ENV)
+        else:
+            try:
+                self._dummy_run()
+            except Exception as e:
+                logger.error(f"Dummy run failed: {e}")
+                self.close()
+                raise
 
         additional_config = getattr(self.od_config, "additional_config", None) or {}
         graph_profiles = additional_config.get("diffusion_graph_warmup_profiles")

@@ -458,3 +458,78 @@ def test_explicit_strategy_warmup_restores_serving_policy(failure):
     else:
         assert engine.warmup_attention_strategy([object()]) == status
     assert events == [True, False]
+
+
+def test_startup_warmup_skip_env_is_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(diffusion_attention_config=None, additional_config={})
+    engine._dummy_run = Mock()
+    engine.collective_rpc = Mock()
+    engine.close = Mock()
+    monkeypatch.setenv("VLLM_OMNI_SKIP_STARTUP_WARMUP", "1")
+
+    engine.run_startup_warmup()
+
+    engine._dummy_run.assert_not_called()
+    engine.collective_rpc.assert_not_called()
+    engine.close.assert_not_called()
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "false", "no", "off", "maybe"])
+def test_startup_warmup_runs_dummy_unless_opted_in(
+    monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(diffusion_attention_config=None, additional_config={})
+    engine._dummy_run = Mock()
+    engine.collective_rpc = Mock()
+    engine.close = Mock()
+    if value is None:
+        monkeypatch.delenv("VLLM_OMNI_SKIP_STARTUP_WARMUP", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_SKIP_STARTUP_WARMUP", value)
+
+    engine.run_startup_warmup()
+
+    engine._dummy_run.assert_called_once_with()
+    engine.collective_rpc.assert_not_called()
+    engine.close.assert_not_called()
+
+
+def test_startup_warmup_skip_rejects_attention_strategy(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(
+        diffusion_attention_config=SimpleNamespace(strategy=object()),
+        additional_config={},
+    )
+    engine._dummy_run = Mock()
+    engine.collective_rpc = Mock()
+    engine.close = Mock()
+    monkeypatch.setenv("VLLM_OMNI_SKIP_STARTUP_WARMUP", "1")
+
+    with pytest.raises(ValueError, match="VLLM_OMNI_SKIP_STARTUP_WARMUP"):
+        engine.run_startup_warmup()
+
+    engine._dummy_run.assert_not_called()
+    engine.collective_rpc.assert_not_called()
+    engine.close.assert_called_once_with()
+
+
+def test_startup_warmup_with_attention_strategy_warms_without_opt_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = SimpleNamespace(
+        diffusion_attention_config=SimpleNamespace(strategy=object()),
+        additional_config={},
+    )
+    engine._dummy_run = Mock()
+    engine.collective_rpc = Mock()
+    engine.close = Mock()
+    monkeypatch.delenv("VLLM_OMNI_SKIP_STARTUP_WARMUP", raising=False)
+
+    engine.run_startup_warmup()
+
+    engine._dummy_run.assert_called_once_with()
+    engine.collective_rpc.assert_not_called()
+    engine.close.assert_not_called()
