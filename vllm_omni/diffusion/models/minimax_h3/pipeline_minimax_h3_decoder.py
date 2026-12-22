@@ -8,6 +8,7 @@ from typing import ClassVar
 
 import torch
 from torch import nn
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -28,8 +29,10 @@ from .pipeline_minimax_h3 import (
     _prepare_minimax_h3_video_output,
     get_minimax_h3_post_process_func,
 )
-from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE
+from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, resolve_minimax_h3_vae_build_fp32
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
+
+logger = init_logger(__name__)
 
 
 def resolve_minimax_h3_decoder_model_path(
@@ -100,6 +103,9 @@ class MiniMaxH3DecoderPipeline(
         ):
             load_device = torch.device("cpu")
             self._offload_plan = OffloadPlan(on_demand_component_paths=frozenset({"video_vae"}))
+        vae_build_fp32 = resolve_minimax_h3_vae_build_fp32(od_config.additional_config)
+        if vae_build_fp32:
+            logger.info("MiniMax H3 VAE numerics: build_fp32=True")
         self.video_vae = MiniMaxH3VideoVAE(
             str(model_path / "video_vae"),
             device=self.device,
@@ -109,6 +115,7 @@ class MiniMaxH3DecoderPipeline(
             lightvae_decoder_path=resolve_h3_lightvae_decoder_path(od_config.additional_config),
             stack_decode_tiles=od_config.vae_stack_tiles,
             quantization_config=quantization_config,
+            build_fp32=vae_build_fp32,
         )
         self.audio_vae = MiniMaxH3AudioVAE(
             str(model_path / "audio_vae"),
@@ -116,6 +123,7 @@ class MiniMaxH3DecoderPipeline(
             decode_only=True,
             trust_remote_code=od_config.trust_remote_code,
             additional_config=od_config.additional_config,
+            build_fp32=vae_build_fp32,
         )
         self.vae = self.video_vae
         self.weights_sources = []
