@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +16,26 @@ from vllm_omni.worker.talker_cuda_graph import (
 )
 
 pytestmark = pytest.mark.core_model
+
+
+@pytest.mark.cpu
+def test_framewise_kv_snapshot_restores_one_frame_per_row_across_shared_and_separate_slot_maps():
+    caches = {name: torch.arange(12).reshape(2, 1, 6, 1) + offset for offset, name in enumerate(("a", "b", "c"))}
+    shared = torch.tensor([[1, 2], [7, 8], [-1, -1]])
+    separate = torch.tensor([[3, 4], [3, 5], [-1, -1]])
+    tx = FlashAttentionKVTransaction(caches, {"a": shared, "b": shared, "c": separate})
+    saved = tx.snapshot(first_frame_only=True)
+    assert saved["a:slots"].tolist() == saved["b:slots"].tolist() == [1, 7]
+    assert saved["c:slots"].tolist() == [3]
+    expected = {name: cache.clone() for name, cache in caches.items()}
+    for name, cache in caches.items():
+        cache.fill_(-1)
+        untouched = torch.ones(cache.numel(), dtype=torch.bool)
+        untouched[saved[name + ":slots"]] = False
+        expected[name].view(-1)[untouched] = -1
+    tx.restore(saved)
+    for name, cache in caches.items():
+        torch.testing.assert_close(cache, expected[name])
 
 
 class _State:
@@ -135,7 +155,6 @@ class _FakeCUDA:
         monkeypatch.setattr(torch.cuda, "current_stream", lambda *args: self)
         monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
         monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: self)
-        monkeypatch.setattr(torch.cuda, "graph", self.capture)
 
     def wait_stream(self, stream):
         pass
@@ -145,14 +164,13 @@ class _FakeCUDA:
         if self.failure == "registration":
             raise RuntimeError("registration failed")
 
-    @contextmanager
-    def capture(self, graph):
+    def capture_begin(self):
         self.captures += 1
         self.in_capture = True
-        try:
-            yield
-        finally:
-            self.in_capture = False
+
+    def capture_end(self):
+        assert self.in_capture
+        self.in_capture = False
 
     def replay(self):
         self.replays += 1
@@ -389,6 +407,44 @@ def test_capture_gc_guard_preserves_state_without_collecting(monkeypatch, enable
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("fail", [False, True])
+def test_capture_after_warmup_pauses_gc(monkeypatch, mocker, fail: bool):
+    import gc
+
+    from vllm_omni.worker.talker_cuda_graph import capture_after_warmup
+
+    monkeypatch.setattr(torch.cuda, "Stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "current_stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *_a, **_k: nullcontext())
+
+    gc_states: list[bool] = []
+
+    def forward():
+        gc_states.append(gc.isenabled())
+        if fail and len(gc_states) == 2:
+            raise RuntimeError("capture failed")
+        return "ok"
+
+    initial = gc.isenabled()
+    try:
+        gc.enable()
+        if fail:
+            with pytest.raises(RuntimeError, match="capture failed"):
+                capture_after_warmup(torch.device("cpu"), forward, lambda _s: None, None)
+        else:
+            _, output = capture_after_warmup(torch.device("cpu"), forward, lambda _s: None, None)
+            assert output == "ok"
+        gc_after = gc.isenabled()
+    finally:
+        gc.enable() if initial else gc.disable()
+
+    assert gc_states == [True, False]
+    assert gc_after
+
+
+@pytest.mark.cpu
 def test_fused_rejects_invalid_frame_count_without_advancing_state():
     state = _State()
     narrow = _narrow(state, frames=0)
@@ -398,3 +454,122 @@ def test_fused_rejects_invalid_frame_count_without_advancing_state():
             state.advance, state_key="invalid", snapshot=state.snapshot, restore=state.restore, framewise=True
         )
     state.assert_matches(initial)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("length", "bound"), [(1, 512), (512, 512), (513, 4096), (4096, 4096), (4097, 8192)])
+def test_talker_graph_context_bound_covers_every_scheduled_position(length, bound):
+    from vllm_omni.worker.talker_cuda_graph import _graph_seq_bound
+
+    assert _graph_seq_bound(length) == bound
+
+
+@pytest.mark.cpu
+def test_talker_narrow_step_stays_within_short_bound_and_switches_past_512():
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    owner = SimpleNamespace()
+    frames = 26
+    positions = torch.arange(2 * frames)
+    embeds = torch.zeros((2 * frames, 2), dtype=torch.float32)
+
+    def make_meta(seq_lens: list[int], max_seq_len: int):
+        return FlashAttentionMetadata(
+            num_actual_tokens=2 * frames,
+            max_query_len=frames,
+            query_start_loc=torch.tensor([0, frames, 2 * frames], dtype=torch.int32),
+            max_seq_len=max_seq_len,
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+            block_table=torch.zeros((2, 32), dtype=torch.int32),
+            slot_mapping=torch.arange(2 * frames),
+        )
+
+    def run_step(seq_lens_a: list[int], max_a: int, seq_lens_b: list[int], max_b: int):
+        meta_a = make_meta(seq_lens_a, max_a)
+        meta_b = make_meta(seq_lens_b, max_b)
+        context = SimpleNamespace(
+            attn_metadata={"a": meta_a, "b": meta_b},
+            slot_mapping={"a": meta_a.slot_mapping, "b": meta_b.slot_mapping},
+            cudagraph_runtime_mode=None,
+        )
+        step = begin_cuda_narrow_step(
+            forward_context=context,
+            frames=frames,
+            positions=positions,
+            inputs_embeds=embeds,
+            spans=[(0, frames), (frames, 2 * frames)],
+            graph_owner=owner,
+        )
+        assert step is not None
+        try:
+            for frame in range(frames):
+                step.select(frame)
+                for name, meta in (("a", meta_a), ("b", meta_b)):
+                    item = step.metadata[name]
+                    assert int(item.seq_lens.max()) <= item.max_seq_len
+                    assert torch.equal(item.seq_lens, meta.seq_lens - (frames - 1) + frame)
+        finally:
+            step.restore()
+        return step
+
+    short_step = run_step([500, 512], 512, [490, 512], 512)
+    assert short_step.metadata["a"].max_seq_len == 512
+    assert short_step.metadata["b"].max_seq_len == 512
+    mixed_step = run_step([500, 512], 512, [500, 513], 513)
+    assert mixed_step is not short_step
+    assert mixed_step.metadata["a"].max_seq_len == 512
+    assert mixed_step.metadata["b"].max_seq_len == 4096
+    long_step = run_step([512, 513], 513, [512, 513], 513)
+    assert long_step is not mixed_step
+    assert long_step.metadata["a"].max_seq_len == 4096
+    assert long_step.metadata["b"].max_seq_len == 4096
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("failure", ["warmup", "capture"])
+def test_framewise_first_frame_kv_rollback_recovers_exact_all_frame_writes(monkeypatch, failure):
+    frames = 4
+    state = _State()
+    narrow = _narrow(state, fake_cuda=True, frames=frames)
+    kv = torch.zeros((2, 1, 8, 1), dtype=torch.float32)
+    slots = torch.tensor([[0, 1, 2, 3], [8, 9, 10, 11]], dtype=torch.long)
+    tx = FlashAttentionKVTransaction({"layer": kv}, {"layer": slots})
+    cursor = torch.zeros((), dtype=torch.long)
+    attempted = False
+
+    def snapshot():
+        return state.snapshot(), tx.snapshot(first_frame_only=True), cursor.clone()
+
+    def restore(saved):
+        state.restore(saved[0])
+        tx.restore(saved[1])
+        cursor.copy_(saved[2])
+
+    def forward():
+        nonlocal attempted
+        step = int(cursor.item())
+        frame_slots = slots[:, step]
+        kv[frame_slots // 8, :, frame_slots % 8, :] += float(step + 1)
+        out = state.advance()
+        cursor.add_(1)
+        if not attempted and (
+            (failure == "warmup" and not cuda.in_capture) or (failure == "capture" and cuda.in_capture)
+        ):
+            attempted = True
+            raise RuntimeError(f"{failure} failed after frame-0 kv write")
+        return out
+
+    cuda = _FakeCUDA(monkeypatch, forward, failure)
+    narrow.run_fused(
+        forward,
+        state_key="framewise-kv",
+        snapshot=snapshot,
+        restore=restore,
+        framewise=True,
+    )
+    assert ("fused", "framewise-kv") in narrow.capture_failures
+    assert narrow.eager_calls == frames
+    assert int(cursor.item()) == frames
+    expected = torch.tensor([1.0, 2.0, 3.0, 4.0])
+    torch.testing.assert_close(kv[0, 0, :4, 0], expected)
+    torch.testing.assert_close(kv[1, 0, :4, 0], expected)

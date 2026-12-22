@@ -123,6 +123,24 @@ def test_encode_image_base64():
     assert decoded_img.format == "PNG"
 
 
+@pytest.mark.parametrize("mode", ["RGB", "P"])
+def test_encode_image_base64_preserves_png_transparency(mode):
+    img = Image.new(mode, (2, 1))
+    if mode == "P":
+        img.putpalette([255, 0, 0, 0, 255, 0])
+        img.putdata([0, 1])
+        img.info["transparency"] = 0
+    else:
+        img.putdata([(255, 0, 0), (0, 255, 0)])
+        img.info["transparency"] = (255, 0, 0)
+
+    payload = base64.b64decode(encode_image_base64(img, output_compression=100), validate=True)
+    with Image.open(io.BytesIO(payload)) as decoded:
+        assert decoded.mode == mode
+        assert decoded.info["transparency"] == img.info["transparency"]
+        assert decoded.convert("RGBA").tobytes() == img.convert("RGBA").tobytes()
+
+
 # Integration Tests (with mocking)
 
 
@@ -1843,19 +1861,27 @@ def make_test_image_bytes(size=(64, 64)) -> bytes:
     return buf.getvalue()
 
 
-def test_image_edit_images_processing(async_omni_test_client):
+def test_image_edit_images_processing(async_omni_test_client, monkeypatch):
     img_bytes_1 = make_test_image_bytes((16, 16))
     img_bytes_2 = make_test_image_bytes((32, 32))
 
-    # uploadfile with image key
-    response = async_omni_test_client.post(
-        "/v1/images/edits",
-        files=[
-            ("image", img_bytes_1),
-            ("image", img_bytes_2),
-        ],
-        data={"prompt": "hello world."},
-    )
+    # Only the generated 64x64 image should need encoding.
+    save = Image.Image.save
+
+    def save_output(image, *args, **kwargs):
+        assert image.size == (64, 64)
+        return save(image, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Image.Image, "save", save_output)
+        response = async_omni_test_client.post(
+            "/v1/images/edits",
+            files=[
+                ("image", img_bytes_1),
+                ("image", img_bytes_2),
+            ],
+            data={"prompt": "hello world."},
+        )
     assert response.status_code == 200
     engine = async_omni_test_client.app.state.engine_client
     captured_prompt = engine.captured_prompt
@@ -2143,6 +2169,29 @@ def test_image_edit_parameter_pass(async_omni_test_client):
         assert img.format.lower() == "jpeg"
         assert data["output_format"] == "jpeg"
         assert data["size"] == "64x64"
+
+
+@pytest.mark.parametrize("n, steps, scale, seed", [(1, 1, 0.0, -(2**63)), (10, 200, 20.0, 2**63 - 1)])
+def test_image_edit_accepts_parameter_bounds(async_omni_test_client, n, steps, scale, seed):
+    response = async_omni_test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((16, 16)))],
+        data={
+            "prompt": "edit",
+            "n": n,
+            "num_inference_steps": steps,
+            "guidance_scale": scale,
+            "guidance_scale_2": scale,
+            "true_cfg_scale": scale,
+            "seed": seed,
+        },
+    )
+    assert response.status_code == 200, response.text
+    params = async_omni_test_client.app.state.engine_client.captured_sampling_params_list[-1]
+    assert params.num_outputs_per_prompt == n
+    assert params.num_inference_steps == steps
+    assert params.guidance_scale == params.guidance_scale_2 == params.true_cfg_scale == scale
+    assert params.seed == seed
 
 
 def test_image_edit_layers_and_resolution(async_omni_test_client):

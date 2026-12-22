@@ -8,7 +8,8 @@
             "cuda": [
               "H100",
               "B200"
-            ]
+            ],
+            "rocm": "MI325"
           },
           "num_cards": 4
         }
@@ -62,12 +63,12 @@
         "baseline": {
           "H100": {
             "mean_e2el_ms": [
-              1849.8335140175186,
-              5414.036436966853
+              1469.4865,
+              5384.5516
             ],
             "request_throughput": [
-              0.5399214614406311,
-              0.7066488166455321
+              0.6843,
+              0.7112
             ]
           }
         },
@@ -117,6 +118,7 @@
             "tensor_parallel_size": 1,
             "sequence_parallel_size": 4,
             "ulysses_degree": 4,
+            "ulysses_a2a_backend": "copy_engine",
             "ring_degree": 1,
             "allgather_degree": 1,
             "vae_patch_parallel_size": 4,

@@ -206,6 +206,94 @@ def test_runner_hook_computes_once_and_scalar_fusion_reuses_it(thinker, monkeypa
     assert calls == [(2, 0), (2, steady_drop)]
 
 
+@pytest.mark.parametrize("prefill", [True, False])
+def test_mrv2_rejects_duplicate_sessions_before_commit(thinker, prefill):
+    infos = [{"req_id": "same", "duplex": append(i, 1)} for i in range(2)]
+    with pytest.raises(ValueError, match="duplicate session"):
+        if prefill:
+            thinker.preprocess_batch_mrv2(req_infos=infos, device=DEVICE)
+        else:
+            thinker.preprocess_decode_batch_mrv2(
+                input_ids=torch.zeros(2, dtype=torch.long),
+                input_embeds=torch.zeros(2, thinker._hidden),
+                req_infos=infos,
+            )
+    assert not thinker._sessions
+
+
+@pytest.mark.parametrize("prefill", [True, False])
+@torch.inference_mode()
+def test_mrv2_batches_appended_audio_and_matches_scalar_fusion(thinker, monkeypatch, prefill):
+    from types import SimpleNamespace
+
+    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+    state = object.__new__(OmniModelState)
+    state.model = thinker
+    state.has_preprocess = True
+    state._has_mtp = False
+    state._decode_preprocess_is_identity = False
+    state.preprocess_keeps_mm_inputs = False
+    state._static_inputs_embeds = None
+    state._preprocess_error = None
+    state.intermediate_buffer = OmniIntermediateBuffer(2)
+    state._stage_batched_preprocess_inputs = lambda req_indices, device: None
+
+    expected = []
+    for row in range(2):
+        for req_id in (f"r{row}", f"ref{row}"):
+            thinker.preprocess(torch.zeros(3, dtype=torch.long), None, req_id=req_id, duplex=append(row, 1))
+            thinker._duplex_previous_text_tokens[req_id] = 2
+        state.intermediate_buffer.buffers[row] = {"req_id": f"r{row}", "duplex": append(row, 2)}
+        _, fused, updates = thinker.preprocess(
+            torch.zeros(1, dtype=torch.long),
+            None,
+            req_id=f"ref{row}",
+            duplex=append(row, 2),
+            _omni_num_computed_tokens=3,
+        )
+        expected.append((fused, updates))
+    assert not torch.allclose(expected[0][0], expected[1][0])
+
+    calls = []
+    original = thinker.perception.encoder.cache_aware_stream_step
+
+    def record(**kwargs):
+        calls.append(kwargs["processed_signal"].shape[0])
+        return original(**kwargs)
+
+    monkeypatch.setattr(thinker.perception.encoder, "cache_aware_stream_step", record)
+    input_batch = SimpleNamespace(
+        idx_mapping_np=np.array([1, 0]),
+        num_reqs=2,
+        query_start_loc_np=np.array([0, 1, 2]),
+        num_scheduled_tokens=np.array([1, 1]),
+        input_ids=torch.zeros(2, dtype=torch.int32),
+        num_computed_tokens_np=np.full(2, 3),
+        num_tokens=2,
+    )
+    req_states = SimpleNamespace(prompt_len=np.full(2, 4 if prefill else 3), num_computed_tokens_np=np.full(2, 3))
+    model_inputs = {
+        "input_ids": input_batch.input_ids,
+        "inputs_embeds": torch.zeros((2, thinker._hidden)),
+    }
+
+    state.run_preprocess(input_batch, model_inputs, req_states)
+
+    assert calls == [2]
+    for index, row in enumerate(input_batch.idx_mapping_np):
+        fused, updates = expected[row]
+        torch.testing.assert_close(model_inputs["inputs_embeds"][index], fused[0], atol=5e-6, rtol=3e-5)
+        buffer = state.intermediate_buffer.buffers[row]
+        for key, value in updates.items():
+            assert buffer[key] == value
+        actual = thinker._sessions[f"r{row}"]
+        assert actual["last_input_seq"] == 2
+        for key in (*CACHE_KEYS, "duplex_frame"):
+            torch.testing.assert_close(actual[key], thinker._sessions[f"ref{row}"][key], atol=5e-6, rtol=3e-5)
+
+
 def test_mixed_start_replay_and_finished_request_are_isolated(thinker):
     old: dict[str, Any] = {}
     thinker._duplex_stable_frames([(old, append(0, 1))], DEVICE)

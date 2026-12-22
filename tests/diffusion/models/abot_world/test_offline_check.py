@@ -55,6 +55,7 @@ def test_tiny_checkpoint_is_required_only_when_selected(tmp_path) -> None:
 
 
 def test_registry_loads_model_and_processing_functions() -> None:
+    from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
     from vllm_omni.diffusion.models.abot_world.pipeline_abot_world import ABotWorldCausalPipeline
     from vllm_omni.diffusion.registry import (
         DiffusionModelRegistry,
@@ -65,6 +66,7 @@ def test_registry_loads_model_and_processing_functions() -> None:
     config = SimpleNamespace(model_class_name="ABotWorldCausalPipeline")
 
     assert DiffusionModelRegistry._try_load_model_cls(config.model_class_name) is ABotWorldCausalPipeline
+    assert get_diffusion_model_metadata(config.model_class_name).final_output_type == "video"
     assert callable(get_diffusion_pre_process_func(config))
     assert callable(get_diffusion_post_process_func(config))
 

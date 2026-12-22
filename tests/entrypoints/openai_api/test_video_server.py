@@ -813,6 +813,37 @@ def test_client():
         yield client
 
 
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("typed_stage", [False, True], ids=["legacy", "typed"])
+@pytest.mark.parametrize("step_execution", [False, True], ids=["offline", "realtime"])
+def test_vidu_s3_rejects_http_video_generation(
+    endpoint, typed_stage, step_execution, test_client, mocker: MockerFixture
+):
+    from vllm_omni.config.config_factory import StageConfigFactory
+
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "ViduS3Pipeline"
+    options = {
+        "model_class_name": "ViduS3Pipeline",
+        "step_execution": step_execution,
+        "streaming_output": step_execution,
+    }
+    engine.stage_configs = (
+        list(StageConfigFactory.create_typed_default_diffusion("test-model", options).stage_configs)
+        if typed_stage
+        else StageConfigFactory.create_default_diffusion(options)
+    )
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"encoded-video")
+
+    response = test_client.post(endpoint, data={"prompt": "A person speaking."})
+
+    assert response.status_code == 400
+    assert (
+        response.json()["detail"] == "Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni."
+    )
+    assert engine.captured_prompt is None
+
+
 def _make_test_image_bytes(size=(64, 64)) -> bytes:
     image = Image.new("RGB", size, color="blue")
     buf = io.BytesIO()
@@ -1312,6 +1343,97 @@ def test_magi2_i2v_preserves_reference_geometry_for_model_preprocessing(test_cli
     assert input_image.size == (48, 32)
 
 
+@pytest.mark.parametrize(
+    ("overrides", "frames", "seed"),
+    [({}, 240, 42), ({"num_frames": 107, "seed": 0}, 107, 0), ({"seconds": "4"}, 96, 42)],
+)
+def test_r1_full_request_sampling_defaults(overrides, frames, seed):
+    from vllm_omni.config.stage_config import load_deploy_config
+
+    deploy = Path(__file__).resolve().parents[3] / "vllm_omni" / "deploy" / "taomate_r1_usp4_full_request.yaml"
+    defaults = load_deploy_config(deploy).stages[0].default_sampling_params
+    engine = FakeAsyncOmni()
+    engine.model_class_name = "TaoMateR1Pipeline"
+    engine.default_sampling_params_list = [OmniDiffusionSamplingParams(**defaults)]
+    handler = OmniOpenAIServingVideo.for_diffusion(diffusion_engine=engine, model_name="TaoMate-R1")
+    asyncio.run(
+        handler._run_and_extract(
+            VideoGenerationRequest(prompt="p", **overrides),
+            "r1",
+            reference_image=ReferenceImage(Image.new("RGB", (48, 32))),
+        )
+    )
+    assert engine.captured_sampling_params_list is not None
+    sampling = engine.captured_sampling_params_list[0]
+    assert (sampling.num_frames, sampling.seed) == (frames, seed)
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("kind", ["video", "audio"])
+def test_r1_http_rejects_mixed_references_before_decode(endpoint, kind, test_client, mocker):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "TaoMateR1Pipeline"
+    helpers = "vllm_omni.entrypoints.openai.video.generation.helpers"
+    decode = mocker.patch(f"{helpers}.decode_input_reference")
+    audio = mocker.patch(f"{helpers}.decode_audio_url")
+    response = test_client.post(
+        endpoint,
+        data={
+            "prompt": "p",
+            "image_reference": json.dumps({"image_url": _make_test_image_data_url()}),
+            f"{kind}_reference": json.dumps({f"{kind}_url": "https://example.com/media"}),
+        },
+    )
+    assert response.status_code == 400
+    assert "only image references" in response.text
+    decode.assert_not_called()
+    audio.assert_not_called()
+    assert engine.captured_prompt is None
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_r1_http_preserves_ordered_images(endpoint, test_client, mocker):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "TaoMateR1Pipeline"
+    sizes = [(48, 32), (32, 48)]
+    references = [{"image_url": _make_test_image_data_url(size)} for size in sizes]
+    response = test_client.post(endpoint, data={"prompt": "p", "image_reference": json.dumps(references)})
+    assert response.status_code == 200
+    if endpoint == "/v1/videos":
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    assert [image.size for image in engine.captured_prompt["multi_modal_data"]["image"]] == sizes
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("count", [0, 10])
+def test_r1_http_requires_one_to_nine_images(endpoint, count, test_client, mocker):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "TaoMateR1Pipeline"
+    decode = mocker.patch("vllm_omni.entrypoints.openai.video.generation.helpers.decode_input_reference")
+    data = {"prompt": "p"}
+    if count:
+        data["image_reference"] = json.dumps([{"image_url": _make_test_image_data_url()}] * count)
+    response = test_client.post(endpoint, data=data)
+    assert response.status_code == 400
+    assert "between 1 and 9" in response.text
+    decode.assert_not_called()
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_r1_http_rejects_video_upload_as_image(endpoint, test_client, mocker):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "TaoMateR1Pipeline"
+    decode = mocker.patch("vllm_omni.entrypoints.openai.video.generation.helpers.decode_input_reference")
+    response = test_client.post(
+        endpoint, data={"prompt": "p"}, files={"input_reference": ("clip.mp4", b"video", "video/mp4")}
+    )
+    assert response.status_code == 400
+    assert "not a valid image" in response.text
+    decode.assert_not_called()
+    assert engine.captured_prompt is None
+
+
 def test_magi2_serving_applies_native_defaults_and_rejects_explicit_frame_mismatch():
     engine = FakeAsyncOmni()
     engine.model_class_name = "Magi2Pipeline"
@@ -1668,6 +1790,150 @@ def test_multi_video_generation_preserves_uploaded_files_until_generation(
     assert engine.captured_sampling_params_list[0].extra_args["duration"] == 15.0
 
 
+def _h3_reference_png(red: int) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (256, 256), color=(red, 0, 0)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _prepare_captured_h3_references(monkeypatch, engine):
+    import torch
+
+    from vllm_omni.model_executor.models.minimax_h3 import encoder_processing
+
+    multi_modal_data = engine.captured_prompt["multi_modal_data"]
+    video_bytes = dict(zip(multi_modal_data.get("video") or [], engine.captured_reference_video_bytes or []))
+    monkeypatch.setattr(
+        encoder_processing,
+        "prepare_reference_videos",
+        lambda videos, **kwargs: [
+            {"original_path": path, "prepared_path": path, "input_has_audio": False, "duration_seconds": 5.0}
+            for path in videos
+        ],
+    )
+    monkeypatch.setattr(
+        encoder_processing,
+        "load_video_frames",
+        lambda path: np.full((4, 8, 8, 3), video_bytes[path][-1], dtype=np.uint8),
+    )
+    monkeypatch.setattr(
+        encoder_processing,
+        "sample_reference_video_frames",
+        lambda path, decoded_frames: {"block_timestamps": [0.0], "frames": [decoded_frames[0]]},
+    )
+    monkeypatch.setattr(encoder_processing, "validate_reference_audio_files", lambda value: None)
+    monkeypatch.setattr(
+        encoder_processing,
+        "_load_audios",
+        lambda value: [
+            (torch.full((3 * 16_000,), 0.5), 16_000) for _ in ([value] if isinstance(value, str) else value)
+        ],
+    )
+    sampling = OmniDiffusionSamplingParams(height=64, width=64, fps=24, num_frames=107, extra_args={"task": "ref2va"})
+    return encoder_processing.prepare_encoder_inputs(
+        {"prompt": "p", "multi_modal_data": multi_modal_data}, sampling, task="ref2va"
+    )
+
+
+@pytest.mark.parametrize(
+    ("uploads", "labels"),
+    [
+        (["image-1", "video-1"], [("image", 1), ("video", 1)]),
+        (["video-1", "image-1"], [("video", 1), ("image", 1)]),
+        (["image-1", "video-1", "image-2", "video-2"], [("image", 1), ("video", 1), ("image", 2), ("video", 2)]),
+        (["video-1", "image-1", "video-2", "image-2"], [("video", 1), ("image", 1), ("video", 2), ("image", 2)]),
+        (["audio-1", "image-1", "video-1"], [("audio", 1), ("image", 1), ("video", 1)]),
+    ],
+)
+def test_h3_multipart_references_pack_in_upload_order(test_client, mocker: MockerFixture, monkeypatch, uploads, labels):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    files = {
+        "image-1": ("one.png", _h3_reference_png(10), "image/png"),
+        "image-2": ("two.png", _h3_reference_png(20), "image/png"),
+        "video-1": ("one.mp4", b"video-1", "video/mp4"),
+        "video-2": ("two.mp4", b"video-2", "video/mp4"),
+        "audio-1": ("voice.wav", b"audio-1", "audio/wav"),
+    }
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "Use the references.", "extra_params": json.dumps({"task": "ref2va"})},
+        files=[("input_references", files[name]) for name in uploads],
+    )
+
+    assert response.status_code == 200
+    assert engine.captured_prompt["multi_modal_data"]["reference_order"] == [name[:-2] for name in uploads]
+    prepared = _prepare_captured_h3_references(monkeypatch, engine)
+    assert prepared.condition_labels == labels
+    assert [frames[0, 0, 0, 0] for frames, _ in prepared.qwen_videos] == [
+        ord(name[-1]) for name in uploads if name.startswith("video")
+    ]
+    assert [image.getpixel((0, 0))[0] for image in prepared.images] == [
+        10 * int(name[-1]) for name in uploads if name.startswith("image")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("uploads", "labels"),
+    [
+        (["image-1", "video-1"], [("image", 1), ("video", 1), ("audio", 1)]),
+        (["video-1", "image-1"], [("video", 1), ("image", 1), ("audio", 1)]),
+        (["audio-1", "image-1", "video-1"], [("audio", 1), ("image", 1), ("video", 1), ("audio", 2)]),
+    ],
+)
+def test_h3_multipart_references_place_audio_reference_last(
+    test_client, mocker: MockerFixture, monkeypatch, uploads, labels
+):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    files = {
+        "image-1": ("one.png", _h3_reference_png(10), "image/png"),
+        "video-1": ("one.mp4", b"video-1", "video/mp4"),
+        "audio-1": ("voice.wav", b"audio-1", "audio/wav"),
+    }
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={
+            "prompt": "Use the references.",
+            "audio_reference": json.dumps([{"audio_url": "data:audio/mp3;base64,ZmFrZQ=="}]),
+            "extra_params": json.dumps({"task": "ref2va"}),
+        },
+        files=[("input_references", files[name]) for name in uploads],
+    )
+
+    assert response.status_code == 200
+    multi_modal_data = engine.captured_prompt["multi_modal_data"]
+    assert multi_modal_data["reference_order"] == [name[:-2] for name in uploads] + ["audio"]
+    assert _prepare_captured_h3_references(monkeypatch, engine).condition_labels == labels
+
+
+def test_h3_typed_references_pack_images_videos_then_audio(test_client, mocker: MockerFixture, monkeypatch):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "MiniMaxH3Pipeline"
+    images = [
+        {"image_url": "data:image/png;base64," + base64.b64encode(_h3_reference_png(red)).decode()} for red in (10, 20)
+    ]
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={
+            "prompt": "Use the references.",
+            "image_reference": json.dumps(images),
+            "video_reference": json.dumps({"video_url": _make_test_video_data_url((32, 24), 2)}),
+            "audio_reference": json.dumps([{"audio_url": "data:audio/mp3;base64,ZmFrZQ=="}]),
+            "extra_params": json.dumps({"task": "ref2va"}),
+        },
+    )
+
+    assert response.status_code == 200
+    assert "reference_order" not in engine.captured_prompt["multi_modal_data"]
+    prepared = _prepare_captured_h3_references(monkeypatch, engine)
+    assert prepared.condition_labels == [("image", 1), ("image", 2), ("video", 1), ("audio", 1)]
+    assert [image.getpixel((0, 0))[0] for image in prepared.images] == [10, 20]
+
+
 def test_mixed_reference_capability_uses_model_metadata_when_config_defaults_false(test_client):
     handler = test_client.app.state.openai_serving_video
     handler._engine_client.model_class_name = None
@@ -1820,6 +2086,39 @@ def test_h3_latent_edit_uploads_reach_generation_and_are_cleaned(endpoint, test_
     )
     assert not Path(multi_modal_data["source_video"]).exists()
     assert not Path(multi_modal_data["source_audio"]).exists()
+
+
+@pytest.mark.parametrize("path", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize(
+    "fields, output", [({}, "2560x1440"), ({"seconds": "15", "output_size": "3840x2160"}, "3840x2160")]
+)
+def test_ic_output_size_keeps_the_source_canvas(test_client, mocker, path, fields, output):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "RegenerateH3Pipeline"
+    response = test_client.post(
+        path,
+        data={"prompt": "fox", "size": "1344x768", **fields},
+        files={"source_video": ("source.mp4", b"draft", "video/mp4")},
+    )
+    assert response.status_code == 200
+    if path == "/v1/videos":
+        assert response.json()["size"] == output
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    params = engine.captured_sampling_params_list[0]
+    assert engine.captured_latent_edit_source_bytes == {"source_video": b"draft"}
+    assert (params.width, params.height, params.fps) == (1344, 768, 24)
+    assert params.extra_args["output_size"] == output
+    if "seconds" in fields:
+        assert params.extra_args["duration"] == 15
+
+
+@pytest.mark.parametrize("fields", [{"output_size": "1000x1000"}, {"extra_params": '{"latent_upscale":2}'}])
+def test_ic_rejects_invalid_delivery_size(test_client, fields):
+    test_client.app.state.openai_serving_video._engine_client.model_class_name = "RegenerateH3Pipeline"
+    response = test_client.post("/v1/videos", data={"prompt": "fox", **fields})
+    assert response.status_code == 400
+    assert "output_size" in response.json()["detail"]
 
 
 def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixture):
@@ -4490,6 +4789,25 @@ def test_sync_does_not_create_store_entry(test_client, mocker: MockerFixture):
     finally:
         loop.close()
     assert len(stored) == 0
+
+
+def test_lance_video_seed_per_request(test_client, mocker: MockerFixture):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import load_deploy_config
+
+    _mock_encode_video_bytes(mocker)
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "LancePipeline"
+    defaults = load_deploy_config(get_deploy_config_path("lance.yaml")).stages[0].default_sampling_params
+    engine.default_sampling_params_list = [OmniDiffusionSamplingParams(**(defaults or {}))]
+    # Control only the request's random fallback so the test cannot fail on a seed collision.
+    mocker.patch("vllm_omni.diffusion.request.random").randint.side_effect = [17, 23]
+    for fields, expected in (({}, 17), ({"seed": "0"}, 0), ({}, 23)):
+        response = test_client.post("/v1/videos/sync", data={"prompt": "a cat walking", **fields})
+        assert response.status_code == 200, response.text
+        params = engine.captured_sampling_params_list[0]
+        request = OmniDiffusionRequest(prompt=engine.captured_prompt, request_id=str(expected), sampling_params=params)
+        assert request.sampling_params.seed == expected
 
 
 def test_sync_sampling_params_pass_through(test_client, mocker: MockerFixture):
