@@ -82,12 +82,12 @@ def _check_gather(world_size: int, tmp_path):
 
 
 @pytest.mark.core_model
-@hardware_test(res={"cuda": "L4"}, num_cards=2)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)
 def test_root_only_gather_two_gpus(tmp_path):
     _check_gather(2, tmp_path)
 
 
 @pytest.mark.core_model
-@hardware_test(res={"cuda": "L4"}, num_cards=4)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=4)
 def test_root_only_gather_four_gpus(tmp_path):
     _check_gather(4, tmp_path)

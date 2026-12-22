@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# Fish Audio Realtime1-Mini-ATD (4.86B dense hybrid, 320 ms streaming turn detection)
+# Single-stage Model Runner V2 deploy tuned for 1x CUDA GPU (~9.3 GiB BF16 weights).
+pipeline: fish_atd
+async_chunk: false
+trust_remote_code: false
+dtype: bfloat16
+enable_prefix_caching: false
+enable_chunked_prefill: true
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    limit_mm_per_prompt:
+      audio: 32
+    max_num_seqs: 64
+    max_model_len: 16384
+    max_num_batched_tokens: 1024
+    gpu_memory_utilization: 0.25
+    enforce_eager: false
+    async_scheduling: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: true
+    mm_processor_cache_gb: 0
+    # AudioEncoder captures static-shape FULL CUDA graphs per batch bucket inside
+    # embed_multimodal(), while the 32L Qwen3.5 hybrid backbone uses PIECEWISE
+    # CUDA graphs with FlashInfer paged varlen attention across growing 0->2000 chunks.
+    compilation_config:
+      cudagraph_mode: PIECEWISE
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 1
+      detokenize: true
+      # Sliced 8-row turn_head masks non-turn tokens to -inf, so top-8 logprobs
+      # deterministically returns all 8 ATD turn probabilities.
+      logprobs: 8
+
+platforms: {}

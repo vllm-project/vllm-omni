@@ -79,6 +79,7 @@ def test_cfm_sampler_falls_back_to_native_on_cpu():
     assert torch.equal(out, ref)
 
 
+@pytest.mark.nvidia_only
 @nvidia_cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("seq_len", [3, 5, 8, 37])
@@ -131,6 +132,7 @@ def test_fused_qkv_rope_attn_matches_native_and_respects_fallbacks(
     assert calls == 0
 
 
+@pytest.mark.nvidia_only
 @nvidia_cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("patch_size", [1, 4])
@@ -167,6 +169,7 @@ def test_fused_cfm_euler_sde_step_matches_native(
     torch.testing.assert_close(got_cast, got.to(torch.bfloat16), atol=0.0, rtol=0.0)
 
 
+@pytest.mark.nvidia_only
 @nvidia_cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize(
@@ -240,6 +243,7 @@ def test_cfm_sampler_fast_matches_native_and_replays_in_cudagraph(
     torch.testing.assert_close(graph_out[0], got.to(torch.bfloat16), atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.nvidia_only
 @nvidia_cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @torch.inference_mode()

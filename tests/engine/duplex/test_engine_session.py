@@ -1098,6 +1098,13 @@ def test_overlap_policy_defaults_and_invalid_values_to_listen_only():
     assert DuplexSessionConfig.from_event({"session": {"overlap_policy": "bogus"}}).overlap_policy == "listen_only"
 
 
+@pytest.mark.parametrize("barge_in", [True, False])
+def test_positional_plugin_capabilities_preserve_barge_in(barge_in):
+    caps = DuplexCapabilities(True, frozenset({"text"}), ("text",), False, True, True, barge_in)
+    assert caps.supports_barge_in is barge_in
+    assert caps.supports_input_processing_ack is False
+
+
 def test_capabilities_as_dict_reports_declared_implementation():
     caps = DuplexCapabilities().as_dict()
 

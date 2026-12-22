@@ -11,16 +11,27 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.forward_context import (
+    get_forward_context,
+    is_forward_context_available,
+    record_attention_schedule_step,
+)
 from vllm_omni.diffusion.sampler import ModelEvaluation, SamplingState
 
 from .latent_mask import MiniMaxH3LatentEdit
 from .scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.attention.schedule import AttentionScheduleTrace
+
     from .denoise_loop import MiniMaxH3DenoiseBranch
 
 logger = init_logger(__name__)
+
+
+def _hyperflow_endpoints(times: torch.Tensor, sigma: float, next_sigma: float) -> torch.Tensor:
+    current = times.new_tensor(1.0 - sigma)
+    return torch.where(torch.isclose(times, current, atol=1e-6, rtol=0), 1.0 - next_sigma, times)
 
 
 def _assign_rows(rows: torch.Tensor, index: torch.Tensor, values: torch.Tensor) -> None:
@@ -49,10 +60,12 @@ class MiniMaxH3Model:
         model_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_schedule=None,
         attention_sigma_schedule=(),
+        attention_schedule_trace: AttentionScheduleTrace | None = None,
     ):
         self.transformer, self.branch, self.rows = transformer, branch, rows
         self.attention_schedule = attention_schedule
         self.attention_sigma_schedule = attention_sigma_schedule
+        self.attention_schedule_trace = attention_schedule_trace
         self.edits, self.cond_timesteps = edits, cond_timesteps
         # Fixed condition rows stay in this buffer; each prediction replaces
         # the target rows. Keep it for the entire request, including retries.
@@ -90,6 +103,8 @@ class MiniMaxH3Model:
     def prepare(self, evaluation: ModelEvaluation):
         rows = self.rows_for(evaluation.latents)
         times = tuple(1.0 - sigma for sigma in evaluation.sigmas)
+        if isinstance(getattr(self.transformer, "hyperflow_gate", None), float):
+            times = (times[0], 1.0)
         cond = tuple(max(t, anchor) for t, anchor in zip(times, self.cond_timesteps, strict=True))
         prepared = []
         for row, mask, edit, t, c, sigma in zip(
@@ -148,6 +163,8 @@ class MiniMaxH3ModelBatch:
         if pdd:
             # PDD heads take one request-local step index per forward.
             return logger.debug, "MiniMax H3 PDD heads execute requests separately with request-local step indices."
+        if any(isinstance(getattr(m.transformer, "hyperflow_gate", None), float) for m in models):
+            return logger.debug, "H3 HyperFlow executes each request with its own endpoint profile."
         if len({id(m.transformer) for m in models}) > 1:
             return logger.warning_once, "MiniMax H3 step batch contains requests for different task-specific DiTs."
         if any("reference_kv_state" in m.branch.static_kwargs for m in models):
@@ -204,6 +221,9 @@ class MiniMaxH3ModelBatch:
         # step-gated attention stays dense, its safe default.
         minimax_h3_publish_denoise_progress(*(request_progress[0] if uniform_progress else (None, None, None)))
         context = get_forward_context() if is_forward_context_available() else None
+        scheduled = context is not None and bool(
+            getattr(context, "attention_schedule", None) or getattr(context, "attention_sigma_schedule", None)
+        )
         try:
             transformer = models[0].transformer
             pdd = (
@@ -211,9 +231,6 @@ class MiniMaxH3ModelBatch:
                 or getattr(getattr(transformer, "final_layer", None), "fused_pdd_heads", None) is not None
             )
             if len(models) > 1:
-                scheduled = context is not None and bool(
-                    getattr(context, "attention_schedule", None) or getattr(context, "attention_sigma_schedule", None)
-                )
                 reason = self._unpacked_reason(models, pdd=pdd, scheduled=scheduled, uniform_progress=uniform_progress)
                 if reason is not None:
                     level, message = reason
@@ -249,7 +266,16 @@ class MiniMaxH3ModelBatch:
             reference_kv_state = kwargs.get("reference_kv_state")
             if reference_kv_state is not None:
                 reference_kv_state.begin_step(evaluations[0].state.step_index, sigma=float(evaluations[0].sigmas[0]))
+            if isinstance(getattr(transformer, "hyperflow_gate", None), float):
+                evaluation = evaluations[0]
+                kwargs["endpoint_timesteps"] = _hyperflow_endpoints(
+                    kwargs["unique_timesteps"],
+                    evaluation.sigmas[0],
+                    evaluation.state.sigmas[0][evaluation.state.step_index + 1],
+                )
             video, audio = models[0].transformer(**kwargs)
+            if scheduled:
+                record_attention_schedule_step(*(model.attention_schedule_trace for model in models))
             if reference_kv_state is not None:
                 reference_kv_state.end_step()
             check_request_cancellation()

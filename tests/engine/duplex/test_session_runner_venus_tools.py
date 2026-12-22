@@ -26,8 +26,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @asynccontextmanager
-async def venus_session(**kwargs):
-    plugin = RealtimeVenusDuplexPlugin(lambda *args: "")
+async def venus_session(*, encode_audio=None, **kwargs):
+    plugin = RealtimeVenusDuplexPlugin(encode_audio or (lambda *args: ""))
     h = await open_harness(plugin=plugin, **kwargs)
     plugin._tokenizers[_tokenizer_key(None)] = SimpleNamespace(encode=lambda text, **kw: list(text.encode()))
     try:
@@ -103,6 +103,39 @@ async def test_result_reaches_one_append_and_duplicate_cannot_replay_it(boundary
         assert error_codes(await answer(h, call_id, "WRONG")) == ["invalid_function_call_output"]
         assert h.runner.tool_calls.record(call_id).state is ToolCallState.ACCEPTED
         assert not any(ord("W") in ids for ids in submitted_results(h))
+
+
+@pytest.mark.asyncio
+async def test_second_delegate_is_published_and_continues_on_the_same_request():
+    async with venus_session(encode_audio=lambda *args: "AA==") as h:
+        call_ids = []
+        request_id = h.stage0_request_id()
+        for question, result in [("Look up the widget inventory", "73"), ("Look up the gadget inventory", "46")]:
+            turn_id = h.session.turn_id
+            call_ids.append(await delegate(h, question))
+            assert h.stage0_request_id() == request_id
+            events = await h.deliver_and_settle(
+                tts_output(request_id, text="", samples=0, tts_is_last_chunk=True, turn_end=True, turn_id=turn_id)
+            )
+            assert error_codes(events) == []
+            assert error_codes(await answer(h, call_ids[-1], result)) == []
+            assert error_codes(await h.run(append_audio(is_speech=False))) == []
+            assert submitted_results(h).count(list(f"<backend>{result}</backend>".encode())) == 1
+            events = await h.deliver_and_settle(
+                tts_output(
+                    request_id,
+                    text=f"Inventory is {result}.",
+                    samples=24000,
+                    tts_is_last_chunk=True,
+                    turn_end=True,
+                    turn_id=h.session.turn_id,
+                )
+            )
+            assert error_codes(events) == []
+            assert "response.done" in types(events)
+            assert h.session.turn_id > turn_id
+            assert h.stage0_request_id() == request_id
+        assert len(set(call_ids)) == 2
 
 
 @pytest.mark.asyncio

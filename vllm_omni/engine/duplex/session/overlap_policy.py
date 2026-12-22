@@ -35,6 +35,36 @@ def decide(
     is_speech = input_looks_like_speech(session, event, payload)
     if not session.capabilities.supports_barge_in and event_requests_barge_in(event):
         return defer_unsupported_barge_in(session, duration_ms=duration_ms, is_speech=is_speech)
+
+    # 3-level neural turn-controller overlap policy (Fish ATD / sidecar turn_controller):
+    # - backchannel / third_party -> continue output without contaminating user audio buffer
+    # - taken -> immediate barge-in with onset lookback recovery
+    tc_event = event.get("turn_controller_event") or payload.get("turn_controller_event")
+    if isinstance(tc_event, str):
+        tc_norm = tc_event.strip().lower()
+        if tc_norm in {"backchannel", "third_party"}:
+            session.reset_overlap_speech()
+            return {
+                "action": "continue_output",
+                "reason": f"turn_controller_{tc_norm}",
+                "duration_ms": duration_ms,
+                "overlap_speech_ms": session.overlap_speech_ms,
+                "buffer_audio": False,
+                "defer_runtime_append": True,
+            }
+        if tc_norm == "taken":
+            if not session.capabilities.supports_barge_in:
+                return defer_unsupported_barge_in(session, duration_ms=duration_ms, is_speech=True)
+            lookback_ms = event.get("onset_lookback_ms") or payload.get("onset_lookback_ms") or 640
+            return {
+                "action": "barge_in",
+                "reason": "turn_controller_taken",
+                "cancel_reason": "turn_detected",
+                "duration_ms": duration_ms,
+                "overlap_speech_ms": session.overlap_speech_ms,
+                "buffer_audio": True,
+                "onset_lookback_ms": int(lookback_ms) if isinstance(lookback_ms, int | float) else 640,
+            }
     explicit = event.get("overlap_action") or event.get("overlap")
     if isinstance(explicit, str):
         normalized = explicit.strip().lower()
@@ -300,7 +330,9 @@ def input_audio_duration_ms(event: dict[str, object], payload: dict[str, object]
     if fmt == "pcm_f32le" and isinstance(sample_rate_hz, int) and sample_rate_hz > 0 and isinstance(audio, str):
         # Measured, not decoded: the runner's segments are base64 this process encoded.
         size = base64_decoded_size(audio) or 0
-        return int((size // 4) * 1000 / sample_rate_hz)
+        raw_channels = payload.get("channels", 1)
+        channels = int(raw_channels) if isinstance(raw_channels, int | float) else 1
+        return int((size // 4) * 1000 / sample_rate_hz / max(1, channels))
     return 0
 
 

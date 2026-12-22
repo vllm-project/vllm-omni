@@ -649,6 +649,7 @@ class Wan22I2VPipeline(
             self.scheduler.set_timesteps(num_steps, device=device, shift=flow_shift)
         else:
             self.scheduler.set_timesteps(num_steps, device=device)
+            flow_shift = self._flow_shift
         timesteps = self.scheduler.timesteps
         self._num_timesteps = len(timesteps)
         # Bound sigma windows read these sigmas at every step; reject unusable ones before the first forward.
@@ -806,6 +807,7 @@ class Wan22I2VPipeline(
             DiffusionOutput(
                 output=output,
                 stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+                execution_facts={"flow_shift": flow_shift},
             ),
             req,
             num_outputs_per_prompt=num_outputs_per_prompt,

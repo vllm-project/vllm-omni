@@ -3,10 +3,17 @@
 """Record per-file pytest wall time for automatic_shard planning.
 
 Loaded with ``pytest -p pytest_file_timings`` after
-``.buildkite/common/scripts`` is on ``PYTHONPATH``. Each process writes
+``.buildkite/common/scripts`` is on ``PYTHONPATH``. The xdist controller,
+or the only process when ``-n`` is not used, writes
 ``timings/jobs/<job>-<pid>.json`` and refreshes it after every test, including
 on SIGTERM, so a later pytest in the same Buildkite job does not replace the
 first and a job timeout still leaves the files already finished.
+
+xdist workers load this plugin too and still apply the shard allowlist. They
+do not record or write timings. The controller re-emits
+``pytest_runtest_logstart`` and ``pytest_runtest_logfinish`` for every test
+the workers run, so its file is the whole shard. A worker file under the same
+``BUILDKITE_JOB_ID`` would be summed again by ``merge_shard_timings``.
 """
 
 from __future__ import annotations
@@ -42,6 +49,17 @@ def _parallel_job() -> int | None:
     return int(raw)
 
 
+def _is_xdist_worker(config=None) -> bool:
+    """True only in a pytest-xdist worker.
+
+    The controller and a run without ``-n`` do not set ``PYTEST_XDIST_WORKER``
+    and have no ``config.workerinput``. Those are the processes that record.
+    """
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        return True
+    return config is not None and hasattr(config, "workerinput")
+
+
 def _write() -> None:
     if not _timings:
         return
@@ -68,7 +86,8 @@ def _on_signal(signum: int, _frame) -> None:
 
 def pytest_configure(config) -> None:
     global _hooks_installed
-    if _hooks_installed:
+    # Workers must not install the SIGTERM flush. The controller owns the file.
+    if _is_xdist_worker(config) or _hooks_installed:
         return
     _hooks_installed = True
     atexit.register(_write)
@@ -112,10 +131,14 @@ def pytest_collection_modifyitems(config, items) -> None:
 
 
 def pytest_runtest_logstart(nodeid: str, location) -> None:
+    if _is_xdist_worker():
+        return
     _started[nodeid] = time.perf_counter()
 
 
 def pytest_runtest_logfinish(nodeid: str, location) -> None:
+    if _is_xdist_worker():
+        return
     begin = _started.pop(nodeid, None)
     if begin is None:
         return
@@ -125,4 +148,6 @@ def pytest_runtest_logfinish(nodeid: str, location) -> None:
 
 
 def pytest_sessionfinish(session, exitstatus: int) -> None:
+    if _is_xdist_worker():
+        return
     _write()

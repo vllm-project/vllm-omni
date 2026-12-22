@@ -45,8 +45,8 @@ def _sample_request() -> OmniDuplexEvalSampleRequest:
     )
 
 
-def _request() -> RequestFuncInput:
-    request = RequestFuncInput(
+def _request() -> patch.MixRequestFuncInput:
+    request = patch.MixRequestFuncInput(
         model="test-model",
         model_name="test-model",
         prompt="",
@@ -227,6 +227,8 @@ async def test_stall_is_not_retried_beyond_the_last_attempt(monkeypatch) -> None
     returned = iter(results)
 
     async def generate_sample(*_args, **_kwargs):
+        _kwargs["admission"].retry_count += 1
+        _kwargs["admission"].wait_ms += 25.0
         clock.advance(_SESSION_S)
         return next(returned)
 
@@ -234,6 +236,8 @@ async def test_stall_is_not_retried_beyond_the_last_attempt(monkeypatch) -> None
     output = await patch._async_request_duplex_eval(_request(), pbar=None)
 
     assert output.duplex_retries == 1
+    assert output.duplex_admission_retries == 2
+    assert output.duplex_admission_wait_ms == 50.0
     assert next(returned, None) is None
     # The last attempt is the reported one, stall recorded and all.
     assert output.duplex_session_metrics is results[-1].session_metrics
@@ -262,12 +266,21 @@ def test_retry_tally_aggregates_per_sample_counts() -> None:
     for retries in (0, 1, 0, 2):
         output = patch.MixRequestFuncOutput()
         output.duplex_retries = retries
+        output.duplex_admission_retries = 2 * retries
+        output.duplex_admission_wait_ms = 10.5
         outputs.append(output)
 
-    assert patch._duplex_retry_tally(outputs) == {"duplex_retried_samples": 2, "duplex_retry_count": 3}
+    assert patch._duplex_retry_tally(outputs) == {
+        "duplex_retried_samples": 2,
+        "duplex_retry_count": 3,
+        "duplex_admission_retry_count": 6,
+        "duplex_admission_wait_ms_total": 42.0,
+    }
     assert patch._duplex_retry_tally([SimpleNamespace()]) == {
         "duplex_retried_samples": 0,
         "duplex_retry_count": 0,
+        "duplex_admission_retry_count": 0,
+        "duplex_admission_wait_ms_total": 0.0,
     }
 
 
@@ -513,3 +526,22 @@ async def test_timeout_logging_distinguishes_inner_and_outer_timeouts(monkeypatc
     assert output.duplex_retries == 1
     assert len(logged) == 1
     assert expected in logged[0]
+
+
+async def test_input_clock_counts_one_failed_budget_after_retries(monkeypatch):
+    from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
+
+    async def timeout(*args, admission, **kwargs):
+        admission.units_expected = 2
+        raise asyncio.TimeoutError
+
+    _install_fakes(monkeypatch, _FakeClock(), timeout)
+    output = await patch._async_request_duplex_eval(_request(), pbar=None)
+    assert not output.success and output.duplex_retries == 1
+    successful = {"units_expected": 1, "unit_lags_s": [0.3], "units_missed": 0}
+    metrics = duplex_stream_metrics([successful, output.duplex_session_metrics])
+    assert metrics["sessions_failed"] == 1
+    assert metrics["units_on_time"] == 1
+    assert metrics["units_expected"] == 3
+    assert metrics["units_completed"] == 1
+    assert metrics["unit_miss_rate"] == pytest.approx(2 / 3)

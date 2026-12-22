@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for the diffusion FusedMoE adapter."""
 
 import sys
@@ -99,10 +99,20 @@ class TestSetForwardContextDPMetadata:
 class TestFusedMoEFactory:
     """Test FusedMoE factory __new__ and mapping delegation."""
 
+    def test_platform_runner_bypasses_native_context_hooks(self, mocker):
+        import vllm_omni.diffusion.layers.fused_moe as fused_moe
+
+        platform = mocker.patch.object(fused_moe, "current_omni_platform")
+        result = fused_moe.FusedMoE(prefix="dit.moe")
+        assert result is platform.create_diffusion_fused_moe.return_value
+        platform.prepare_diffusion_op_runtime.assert_not_called()
+        platform.register_additional_diffusion_fused_moe_hooks.assert_not_called()
+
     def test_new_returns_vllm_runner_and_registers_hooks(self, mocker, monkeypatch):
         import vllm_omni.diffusion.layers.fused_moe as fused_moe
 
         mock_platform = mocker.MagicMock()
+        mock_platform.create_diffusion_fused_moe.return_value = None
         mocker.patch.object(fused_moe, "current_omni_platform", mock_platform)
 
         mock_runner = mocker.MagicMock()
@@ -141,7 +151,8 @@ class TestFusedMoEFactory:
             "vllm.model_executor.layers.fused_moe",
             SimpleNamespace(FusedMoEFactory=mocker.MagicMock(return_value=mock_runner)),
         )
-        mocker.patch.object(fused_moe, "current_omni_platform", mocker.MagicMock())
+        platform = mocker.patch.object(fused_moe, "current_omni_platform")
+        platform.create_diffusion_fused_moe.return_value = None
         mock_set_num_tokens = mocker.patch.object(fused_moe, "_set_forward_context_num_tokens")
         mock_set_dp_metadata = mocker.patch.object(fused_moe, "_set_forward_context_dp_metadata")
 
@@ -171,7 +182,8 @@ class TestFusedMoEFactory:
             "vllm.model_executor.layers.fused_moe",
             SimpleNamespace(FusedMoEFactory=mocker.MagicMock(return_value=mock_runner)),
         )
-        mocker.patch.object(fused_moe, "current_omni_platform", mocker.MagicMock())
+        platform = mocker.patch.object(fused_moe, "current_omni_platform")
+        platform.create_diffusion_fused_moe.return_value = None
         mock_set_num_tokens = mocker.patch.object(fused_moe, "_set_forward_context_num_tokens")
         mock_set_dp_metadata = mocker.patch.object(fused_moe, "_set_forward_context_dp_metadata")
 

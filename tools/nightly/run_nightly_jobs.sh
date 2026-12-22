@@ -25,7 +25,7 @@
 #              When unset, -m defaults to H800 (CUDA stability fleet; use --pytest-mark A3 on NPU).
 #   local    — pytest -sv -m "<MODEL_TYPE markers> and local_model" from repo root (no YAML step extract)
 #              When LABEL_SUBSTR is set, also runs matching tests/**/test_*.py and perf JSON configs under
-#              tests/dfx/perf/tests/*.json via run_benchmark.py / run_diffusion_benchmark.py.
+#              tests/dfx/perf/tests/*.json via run_benchmark.py.
 #   all      — no test-kind filter for YAML steps (any leaf step with pytest in test-nightly.yml)
 #
 # Model area (--model-type / MODEL_TYPE), multiple allowed (OR semantics):
@@ -42,7 +42,7 @@
 #     From repo root: pytest -sv -m "<markers> and local_model" (markers from MODEL_TYPE: omni, tts,
 #     diffusion; all → "(omni or tts or diffusion) and local_model"). Not filtered by nightly YAML.
 #     LABEL_SUBSTR: if set, restrict to tests/**/test_*.py basenames and tests/dfx/perf/tests/*.json
-#                   whose filename contains the substring (benchmark runner via is_diffusion_perf_config).
+#                   whose filename contains the substring (run via run_benchmark.py).
 #
 #   stability (when included in TEST_TYPE):
 #     From repo root: pytest -s -v --run-level=full_model \
@@ -50,7 +50,7 @@
 #     -m comes from --pytest-mark / PYTEST_MARK when set (e.g. H800 or A3).
 #     Otherwise -m defaults to H800. PYTEST_MARK is rejected unless stability is enabled.
 #     model_type: omni → qwen3_omni + minicpmo_4_5; tts → qwen3_tts;
-#                 diffusion → qwen_image + wan22 + hunyuan_image + minimax_h3 + hunyuanvideo15 + cosmos3 + lingbot_video + lingbot_world
+#                 diffusion → qwen_image + wan22 + hunyuan_image + minimax_h3 + minimax_image_h3 + hunyuanvideo15 + cosmos3 + lingbot_video + lingbot_world
 #     stability_minimax_h3: download FastH3 LoRA only when VLLM_TEST_MINIMAX_H3_FASTH3_LORA is unset,
 #     then export before pytest (collection skipif needs the path).
 #     LABEL_SUBSTR: if set, config path / job key / filename must contain it
@@ -609,6 +609,7 @@ STABILITY_CASES: list[tuple[str, str, tuple[str, ...]]] = [
     ("stability_wan22", "tests/dfx/stability/tests/test_wan22.json", ("diffusion",)),
     ("stability_hunyuan_image", "tests/dfx/stability/tests/test_hunyuan_image.json", ("diffusion",)),
     ("stability_minimax_h3", "tests/dfx/stability/tests/test_minimax_h3.json", ("diffusion",)),
+    ("stability_minimax_image_h3", "tests/dfx/stability/tests/test_minimax_image_h3.json", ("diffusion",)),
     ("stability_hunyuanvideo15", "tests/dfx/stability/tests/test_hunyuanvideo15.json", ("diffusion",)),
     ("stability_cosmos3", "tests/dfx/stability/tests/test_cosmos3.json", ("diffusion",)),
     ("stability_lingbot_video", "tests/dfx/stability/tests/test_lingbot_video.json", ("diffusion",)),
@@ -702,7 +703,6 @@ def local_test_files_by_filename(substr: str) -> list[str]:
 
 PERF_TESTS_REL = Path("tests/dfx/perf/tests")
 RUN_BENCHMARK_REL = Path("tests/dfx/perf/scripts/run_benchmark.py")
-RUN_DIFFUSION_BENCHMARK_REL = Path("tests/dfx/perf/scripts/run_diffusion_benchmark.py")
 TTS_PERF_JSON_HINTS = ("test_tts", "voxcpm", "higgs_audio")
 
 
@@ -717,20 +717,13 @@ def perf_json_model_family(json_basename: str) -> str:
 
 
 def perf_json_runner(json_basename: str) -> Path:
-    """Pick benchmark runner from JSON schema (``dataset`` vs ``dataset_name``)."""
-    json_path = REPO_ROOT / PERF_TESTS_REL / json_basename
-    try:
-        if str(REPO_ROOT) not in sys.path:
-            sys.path.insert(0, str(REPO_ROOT))
-        from tests.dfx.conftest import is_diffusion_perf_config, load_configs
+    """Return ``run_benchmark.py`` for a committed perf JSON config.
 
-        configs = load_configs(str(json_path))
-        if configs and any(is_diffusion_perf_config(cfg) for cfg in configs):
-            return RUN_DIFFUSION_BENCHMARK_REL
-        return RUN_BENCHMARK_REL
-    except Exception as exc:
-        print(f"# warn: could not classify {json_basename}: {exc}", file=sys.stderr)
-    return RUN_DIFFUSION_BENCHMARK_REL
+    Every remaining file under ``tests/dfx/perf/tests/`` uses ``dataset_name``.
+    ``json_basename`` is the config the caller already selected.
+    """
+    del json_basename
+    return RUN_BENCHMARK_REL
 
 
 def perf_json_matches_model_type(json_basename: str, model_types: list[str]) -> bool:
@@ -751,8 +744,9 @@ def local_perf_json_configs(substr: str, model_types: list[str]) -> list[tuple[s
         if not perf_json_matches_model_type(path.name, model_types):
             continue
         runner = perf_json_runner(path.name)
-        if not (REPO_ROOT / runner).is_file():
-            print(f"# skip (missing runner): {runner}", file=sys.stderr)
+        if runner is None or not (REPO_ROOT / runner).is_file():
+            if runner is not None:
+                print(f"# skip (missing runner): {runner}", file=sys.stderr)
             continue
         matches.append(
             (

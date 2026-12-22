@@ -29,6 +29,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import (
 )
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_judge import DuplexJudge
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import (
+    BACKEND_LIVE,
     DEFAULT_INSTRUCTIONS,
     MIX_QUESTION,
     GenerateSampleResult,
@@ -39,7 +40,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import (
     write_sample_result,
 )
 from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_NONE
-from vllm_omni.benchmarks.duplex_session_metrics import build_duplex_metrics_report
+from vllm_omni.benchmarks.duplex_session_metrics import build_duplex_metrics_report, failed_unit_metrics
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +116,8 @@ def get_duplex_eval_samples(args: argparse.Namespace) -> list[SampleRequest]:
         )
     requests: list[SampleRequest] = []
     reference = PreparedReferenceAudio.from_path(args.duplex_eval_ref_audio) if args.duplex_eval_ref_audio else None
+    # Live sessions keep the model's own default prompt unless one is given.
+    default_instructions = None if getattr(args, "backend", None) == BACKEND_LIVE else DEFAULT_INSTRUCTIONS
     for index, sample in enumerate(samples):
         requests.append(
             OmniDuplexEvalSampleRequest(
@@ -129,7 +132,7 @@ def get_duplex_eval_samples(args: argparse.Namespace) -> list[SampleRequest]:
                 mix=args.duplex_eval_mix,
                 turn_detection=args.duplex_eval_turn_detection,
                 instructions=(
-                    DEFAULT_INSTRUCTIONS
+                    default_instructions
                     if args.duplex_eval_instructions is None
                     else args.duplex_eval_instructions or None
                 ),
@@ -202,6 +205,28 @@ def _evaluate_published_samples(
     return summary
 
 
+def update_delivery_rtf_coverage(
+    report: dict[str, object], samples: list[SampleRequest], outputs: list[RequestFuncOutput]
+) -> None:
+    """Include measured sessions that timed out before producing any metrics."""
+    coverage = report.get("real_time_factor_coverage")
+    if not isinstance(coverage, dict):
+        from vllm_omni.benchmarks.duplex_session_inputs import TURN_DETECTION_SERVER_VAD
+
+        if not any(
+            isinstance(sample, OmniDuplexEvalSampleRequest) and sample.turn_detection == TURN_DETECTION_SERVER_VAD
+            for sample in samples
+        ):
+            return
+        coverage = dict.fromkeys(
+            ("replies", "zero_pcm", "one_packet", "measured", "excluded_failed_session", "interrupted", "unfinished"), 0
+        )
+        report["real_time_factor_coverage"] = coverage
+        report["real_time_factor"] = {"count": 0, "p50": None, "p90": None, "p99": None, "max": None}
+    coverage["sessions_attempted"] = len(outputs)
+    coverage["sessions_successful"] = sum(output.success for output in outputs)
+
+
 def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFuncOutput]) -> dict[str, object] | None:
     """Publish and optionally score measured sessions, off the timed event-loop path."""
     rows = [
@@ -217,11 +242,43 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
     published: list[OmniDuplexEvalSampleRequest] = []
     published_with_unfinished_responses = 0
     failed_diagnostics = 0
+    admission_without_result = []
     for sample, output in rows:
         result = getattr(output, "duplex_eval_result", None)
+        if not output.success:
+            # A timeout can leave a known input-clock budget without a sample result.
+            metrics = (
+                result.session_metrics
+                if isinstance(result, GenerateSampleResult)
+                else getattr(output, "duplex_session_metrics", None)
+            )
+            if metrics and isinstance(expected := metrics.get("units_expected"), int):
+                units = failed_unit_metrics(expected)
+                if sample.sample is not None:
+                    units.update(split=sample.sample.split, sample_id=sample.sample.id)
+                session_metrics.append(units)
         if not isinstance(result, GenerateSampleResult):
+            if sample.sample is None:
+                continue
+            admission_without_result.append(
+                {
+                    "split": sample.sample.split,
+                    "id": sample.sample.id,
+                    "admission_retry_count": getattr(output, "duplex_admission_retries", 0),
+                    "admission_wait_ms": getattr(output, "duplex_admission_wait_ms", 0.0),
+                }
+            )
             continue
         if not output.success:
+            # Keep coverage without publishing failed replies or their timings.
+            if "real_time_factor_coverage" in result.session_metrics:
+                session_metrics.append(
+                    {
+                        key: result.session_metrics[key]
+                        for key in ("split", "sample_id", "real_time_factor_coverage")
+                        if key in result.session_metrics
+                    }
+                )
             try:
                 write_failed_sample_diagnostics(result)
                 failed_diagnostics += 1
@@ -243,6 +300,7 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
             logger.exception(message)
     root = rows[0][0].response_root
     report = build_duplex_metrics_report(request_metrics=request_metrics, session_metrics=session_metrics)
+    update_delivery_rtf_coverage(report, samples, outputs)
     try:
         (root / "duplex_metrics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     except OSError as exc:
@@ -253,6 +311,7 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
         "published": len(published),
         "published_with_unfinished_responses": published_with_unfinished_responses,
         "failed_diagnostics": failed_diagnostics,
+        "admission_without_result": admission_without_result,
         "artifact_errors": errors,
     }
     if published_with_unfinished_responses:

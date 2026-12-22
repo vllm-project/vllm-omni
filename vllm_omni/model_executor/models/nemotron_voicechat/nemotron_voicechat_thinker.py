@@ -33,9 +33,10 @@ Timeline contract (verified against NeMo ``_init_inference``/``_step_zero``/
 * The function channel is load-bearing for numerical correctness (fusion
   weight 2.0), emits tool calls, and accepts client tool results while keeping
   the text channel padded during forced response injection.
-* Inside a tool call the thinker can be driven back to back: a fast-path append
-  carries a silence frame where client audio would go, and one token per append
-  still holds, so the call completes without waiting on the 80 ms client frame.
+* Inside a tool call, and while a tool response is injected, the thinker can be
+  driven back to back: a fast-path append carries a silence frame where client
+  audio would go, and one token per append still holds, so neither the call nor
+  the response injection waits on the 80 ms client frame.
 """
 
 from __future__ import annotations
@@ -61,6 +62,8 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput as MRv2SamplerOutput
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import decode_pcm_f32le
 from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import (
+    FAST_PATH_CALL,
+    FAST_PATH_RESPONSE,
     merge_runtime_info,
     require_request_id,
 )
@@ -550,14 +553,17 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 session = self._sessions.get(info.get("request_id"), {}) if isinstance(info, dict) else {}
                 active = bool(session.get("function_call_active", False))
                 if token is None:
-                    active = False
-                elif not isinstance(session.get("forced_function_token"), int):
+                    flag = 0
+                elif isinstance(session.get("forced_function_token"), int):
+                    flag = FAST_PATH_RESPONSE
+                else:
                     decision = int(token.item())
                     if decision == session.get("nvc_function_sotc_id"):
                         active = True
                     elif decision == session.get("nvc_function_eotc_id"):
                         active = False
-                fast_path.append(torch.tensor([int(active)], dtype=torch.int64))
+                    flag = FAST_PATH_CALL if active else 0
+                fast_path.append(torch.tensor([flag], dtype=torch.int64))
             if any(bool(flag.item()) for flag in fast_path):
                 multimodal_outputs["nvc_function_fast_path"] = fast_path
             if len(info_dicts) == 1:
@@ -723,10 +729,17 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         device: torch.device,
     ) -> None:
         """Prepare new duplex acoustic frames before the runner's scalar fusion."""
+        rows = ((req_id, model_intermediate_buffer.get(req_id)) for req_id in req_ids)
+        self._prepare_duplex_frames(rows, device)
+
+    def preprocess_batch_mrv2(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
+        rows = ((require_request_id(merge_runtime_info(info), "thinker"), info) for info in req_infos)
+        self._prepare_duplex_frames(rows, device)
+
+    def _prepare_duplex_frames(self, rows: Iterable[tuple[str, dict[str, Any] | None]], device: torch.device) -> None:
         entries = []
         sessions = {}
-        for request_id in req_ids:
-            info = model_intermediate_buffer.get(request_id)
+        for request_id, info in rows:
             if not isinstance(info, dict):
                 continue
             duplex = self._duplex_info(merge_runtime_info(info))
@@ -748,6 +761,25 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             entries.append((session, duplex))
         self._duplex_stable_frames(entries, device)
         self._sessions.update(sessions)
+
+    def preprocess_decode_batch_mrv2(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        input_embeds: torch.Tensor,
+        req_infos: list[dict[str, Any]],
+    ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
+        if not req_infos:
+            return input_ids, input_embeds, []
+
+        self.preprocess_batch_mrv2(req_infos=req_infos, device=input_ids.device)
+        fused_rows: list[torch.Tensor] = []
+        updates: list[dict[str, Any]] = []
+        for row, info in enumerate(req_infos):
+            _, fused, update = self.preprocess(input_ids[row : row + 1], None, **info)
+            fused_rows.append(fused)
+            updates.append(update)
+        return input_ids, torch.cat(fused_rows, dim=0), updates
 
     def _duplex_stable_frame(
         self,

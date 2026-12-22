@@ -50,16 +50,16 @@ class HiggsModelState(OmniModelState):
         # triggers the MLP-graph disarm and the mutual-exclusion assert there.)
         model._ensure_decode_state_capacity(max(self.max_num_tokens, 128), device)
         logger.info("Higgs MRV2 custom sampler and owned audio snapshots enabled")
-        if model.mrv2_options.audio_mrv2_static_inputs:
+        if model.audio_options.audio_static_inputs:
             self._static_inputs_embeds = torch.zeros(
                 (self.max_num_tokens, model.model.embed_tokens.weight.shape[1]),
                 dtype=self.dtype,
                 device=device,
             )
-        self.direct_payload = model.mrv2_options.audio_mrv2_direct_payload
+        self.direct_payload = model.audio_options.audio_direct_payload
         self.sampling_slots = None
         self.request_slots = {}
-        if model.mrv2_options.audio_mrv2_slot_parameters:
+        if model.audio_options.audio_slot_parameters:
             capacity = self.scheduler_config.max_num_seqs
             self.sampling_slots = {
                 "temperature": torch.zeros(capacity, device=device),
@@ -125,7 +125,7 @@ class HiggsModelState(OmniModelState):
             or params.min_p != 0
         ):
             raise ValueError(
-                "Higgs Audio v3 model_runner: v2 supports temperature/top-k/top-p/seed sampling only; "
+                "The Higgs Audio v3 sampler supports temperature/top-k/top-p/seed sampling only; "
                 f"request {new_req_data.req_id} set a text-generation sampling parameter "
                 "(frequency/presence/repetition penalty, logprobs, min_tokens, min_p, "
                 "allowed/bad token ids, or logit_bias). "

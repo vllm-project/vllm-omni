@@ -21,9 +21,9 @@ sweep-aligned lists):
 reduces each metric to the value for this sweep step; a non-hardware-nested
 baseline raises. Keep list lengths aligned with the sweep.
 
-Use the result field names of the runner that would read them. The example above
-uses the legacy runner's names (`throughput_qps`, `latency_mean`,
-`peak_memory_mb_mean`); a unified-runner row should use `request_throughput`,
+Use the result field names `run_benchmark.py` reads. The example above
+uses older names (`throughput_qps`, `latency_mean`,
+`peak_memory_mb_mean`); a current row should use `request_throughput`,
 `mean_e2el_ms`, and `mean_peak_memory_mb`. With `--assert-baseline`, every
 finite metric in the matching hardware bucket is compared (see below).
 `mean_tpot_ms` is also checked for a finite sample even when the flag is off.
@@ -34,12 +34,11 @@ baseline check logs a warning and skips comparison.
 
 ## What a baseline does
 
-With the unified runner, `run_benchmark()` writes the sweep-resolved `baseline`
-into the result JSON (`result["baseline"]`). The legacy diffusion runner stores
-the same resolved map on the metrics it returns.
+`run_benchmark()` writes the sweep-resolved `baseline` into the result JSON
+(`result["baseline"]`).
 
 `--assert-baseline` (registered in `tests/dfx/conftest.py`, default off) makes
-both runners call `assert_baseline_within_tolerance()` in
+`run_benchmark.py` call `assert_baseline_within_tolerance()` in
 `tests/dfx/conftest.py`:
 
 - Compare the bucket whose key is the runtime `Hardware` value. Missing or

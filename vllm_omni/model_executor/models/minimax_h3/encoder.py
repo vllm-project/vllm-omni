@@ -249,4 +249,22 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
         return loaded
 
 
-__all__ = ["MiniMaxH3Encoder"]
+class MiniMaxH3StandaloneEncoder(MiniMaxH3Encoder):
+    """MiniMax H3 encoder deployed as the terminal stage.
+
+    Declares the conditioning keys its clients read. The non-async-chunk
+    runner publishes the full stage payload, which is exactly these keys.
+
+    Text-encoder path validated; multimodal path unvalidated.
+    """
+
+    omni_client_multimodal_output_keys = (
+        "hidden_states.output",
+        "meta.token_role_ids",
+        "embed.embedding",
+        "embed.speech_feat",
+        f"kv_metadata.{MINIMAX_H3_ENCODER_LAYOUT_KEY}",
+    )
+
+
+__all__ = ["MiniMaxH3Encoder", "MiniMaxH3StandaloneEncoder"]

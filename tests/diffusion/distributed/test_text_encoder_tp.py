@@ -176,7 +176,8 @@ def test_shard_layout():
 
 def test_qwen3_vl_uses_fallback_plan():
     model = _tiny_qwen3_vl()
-    assert not getattr(model.config.get_text_config(decoder=True), "base_model_tp_plan", None)
+    upstream_plan = getattr(model.config.get_text_config(decoder=True), "base_model_tp_plan", None) or {}
+    assert not any(style in ("colwise", "rowwise", "colwise_gather_output") for style in upstream_plan.values())
     model = shard_text_encoder(model, _ThreadGroup(2, 0, {}))
     layer = model.model.language_model.layers[0]
     assert layer.self_attn.q_proj.weight.shape == (32, 64)

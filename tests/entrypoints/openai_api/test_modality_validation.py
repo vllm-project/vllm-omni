@@ -80,6 +80,31 @@ async def test_preprocess_chat_owns_output_modalities_template_kwarg(
     client_template_modalities,
 ):
     """The public modalities field, not template kwargs, selects the model task."""
+    renderer = await _preprocess_chat(mocker, request_modalities, client_template_modalities)
+    rendered_chat_params = renderer.render_chat_async.call_args.args[1]
+    assert rendered_chat_params.chat_template_kwargs["vllm_omni_output_modalities"] == request_modalities
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("inline", "content", "use_sync"),
+    [
+        (False, "hello", False),
+        (True, "hello", True),
+        (True, [{"type": "text", "text": "x" * 2048}], True),
+        (True, "x" * 2049, False),
+        (True, [{"type": "image_url", "image_url": {"url": "example"}}], False),
+    ],
+)
+async def test_preprocess_chat_inline_short_text(mocker, inline, content, use_sync):
+    renderer = await _preprocess_chat(mocker, ["text"], None, inline=inline, content=content)
+    selected = renderer.render_chat if use_sync else renderer.render_chat_async
+    assert renderer.render_chat_async.await_count == int(not use_sync)
+    assert renderer.render_chat.call_count == int(use_sync)
+    assert selected.call_args.kwargs["prompt_extras"]["cache_salt"] == "isolated"
+
+
+async def _preprocess_chat(mocker, request_modalities, client_template_modalities, *, inline=False, content="hello"):
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
     serving = object.__new__(OmniOpenAIServingChat)
@@ -94,13 +119,17 @@ async def test_preprocess_chat_owns_output_modalities_template_kwarg(
     renderer.tokenizer = None
     renderer.get_tokenizer.return_value = mocker.Mock()
     renderer.render_chat_async = mocker.AsyncMock(return_value=([[]], [{}]))
+    renderer.render_chat.return_value = ([[]], [{}])
+    serving.model_config.stage_connector_config = {"extra": {"inline_short_text": inline}}
 
     chat_params = ChatParams(chat_template_kwargs={"vllm_omni_output_modalities": client_template_modalities})
     request = mocker.Mock(spec=ChatCompletionRequest)
-    request.messages = [{"role": "user", "content": "hello"}]
+    request.messages = [{"role": "user", "content": content}]
     request.modalities = request_modalities
     request.mm_processor_kwargs = None
-    request.cache_salt = None
+    request.cache_salt = "isolated"
+    request.chat_template = None
+    request.chat_template_kwargs = None
     request.tool_choice = None
     request.additional_information = None
     request.voice = None
@@ -118,9 +147,7 @@ async def test_preprocess_chat_owns_output_modalities_template_kwarg(
         default_template_kwargs={"vllm_omni_output_modalities": client_template_modalities},
         renderer=renderer,
     )
-
-    rendered_chat_params = renderer.render_chat_async.call_args.args[1]
-    assert rendered_chat_params.chat_template_kwargs["vllm_omni_output_modalities"] == request_modalities
+    return renderer
 
 
 @pytest.mark.asyncio

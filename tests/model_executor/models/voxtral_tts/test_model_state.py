@@ -115,6 +115,7 @@ def test_scheduler_preemption_restores_voxtral_frames_without_cross_request_leak
     state.model = model
     state.rope_state = None
     state.prompt_embeds_state = None
+    state.mm_prefix_ranges = None
     state.intermediate_buffer = OmniIntermediateBuffer(4)
     state._suspended_feedback_history = {}
     state.device = torch.device("cpu")

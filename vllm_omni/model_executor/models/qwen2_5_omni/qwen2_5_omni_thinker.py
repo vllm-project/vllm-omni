@@ -20,6 +20,7 @@ from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
 from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
     Qwen2_5OmniAudioEncoder,
 )
+from transformers.utils import is_flash_attn_2_available
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.inputs import MultiModalHashes
@@ -95,10 +96,6 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config,
 )
 
-try:
-    import flash_attn
-except (ImportError, ModuleNotFoundError):
-    flash_attn = None
 logger = init_logger(__name__)
 
 _PER_VIDEO_USE_AUDIO_IN_VIDEO_KEY = "_vllm_omni_per_video_use_audio_in_video"
@@ -1053,7 +1050,12 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
 
         # force "use_flash_attention_2=True" to audio tower to align
         # the results.
-        if flash_attn is not None:
+        # NOTE: availability must match transformers' own dispatch decision.
+        # A bare `import flash_attn` succeeds spuriously when a namespace
+        # package (e.g. flashinfer's flash_attn/cute) is installed without
+        # the flash-attn distribution, and transformers would then raise
+        # ImportError while building the audio tower.
+        if is_flash_attn_2_available():
             audio_config = thinker_config.audio_config
             audio_config._attn_implementation_autoset = True
             audio_config._attn_implementation = "flash_attention_2"
@@ -1303,9 +1305,19 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                     llm_pos_ids_list.append(grid_indices.reshape(3, -1) + st_idx)
                     st = offset + grid_t * grid_h * grid_w
                 else:
-                    pos_ids, token_count = self._compute_interleaved_positions(st_idx, data)
+                    vision_start_id = getattr(self.config, "vision_start_token_id", None)
+                    vision_end_id = getattr(self.config, "vision_end_token_id", None)
+                    bos_pos = st_idx - 1 if offset > 0 and input_tokens[offset - 1] == vision_start_id else st_idx
+                    llm_pos_ids_list.append(np.full((3, 1), bos_pos, dtype=np.int64))
+                    pos_ids, token_count = self._compute_interleaved_positions(bos_pos + 1, data)
                     llm_pos_ids_list.append(pos_ids)
-                    st = offset + token_count
+                    after_audio_eos = offset + token_count + 2
+                    shares_vision_eos = (
+                        after_audio_eos < len(input_tokens) and input_tokens[after_audio_eos] == vision_end_id
+                    )
+                    eos_pos = int(pos_ids[:, -1].max()) + 1
+                    llm_pos_ids_list.append(np.full((3, 1 + shares_vision_eos), eos_pos, dtype=np.int64))
+                    st = after_audio_eos + shares_vision_eos
 
         if st < len(input_tokens):
             st_idx = int(llm_pos_ids_list[-1].max()) + 1 if llm_pos_ids_list else 0

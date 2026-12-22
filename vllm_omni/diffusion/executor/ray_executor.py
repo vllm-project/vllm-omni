@@ -38,10 +38,10 @@ from vllm_omni.diffusion.data import (
     OmniDiffusionConfig,
     uses_rank_local_dp_concurrency,
 )
+from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
 from vllm_omni.diffusion.media import DiffusionMediaOutput
-from vllm_omni.diffusion.offloader.config import any_selected_component_uses_allgather
 from vllm_omni.diffusion.request_streaming import request_chunk_transport
 from vllm_omni.diffusion.sched.request_scheduler import (
     build_rank_local_dp_extra_args_signature,
@@ -399,6 +399,9 @@ class RayDiffusionWorkerWrapper:
                             result = self.worker.execute_method(method, *(args or ()), **(kwargs or {}))
                     else:
                         result = self.worker.execute_method(method, *(args or ()), **(kwargs or {}))
+        except DistributedExecutionError:
+            logger.exception("Fatal distributed execution failure on Ray worker %s", self.rank)
+            os._exit(1)
         except SystemExit:
             # A fatal Worker cleanup must not become a recoverable Ray task
             # error. Graceful exit_actor can wait forever on wait_for_exit in
@@ -897,8 +900,10 @@ class RayDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             if new_req.diffusion_kv_metadata is not None:
                 args += (new_req.diffusion_kv_metadata,)
             try:
+                from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
+
                 timeout_options: dict[str, Any] = {}
-                if any_selected_component_uses_allgather(self.od_config):
+                if execution_offload_facts(self.od_config).weight_collectives:
                     timeout_options["timeout"] = _DLO_DP_WAVE_TIMEOUT_S
                 result = self.collective_rpc(
                     "execute_model",

@@ -14,6 +14,7 @@ from tests.helpers.mark import hardware_test
 pytestmark = [pytest.mark.core_model, pytest.mark.skipif(not NVIDIA_CUDA_OR_XPU, reason="requires NVIDIA CUDA or XPU")]
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(DEVICE_TYPE != "cuda", reason="requires CUDA Graph replay")
 def test_bonus_graph_keeps_sampler_workspace_when_batch_grows(monkeypatch):
@@ -71,6 +72,7 @@ def test_bonus_graph_keeps_sampler_workspace_when_batch_grows(monkeypatch):
         assert torch.equal(actual, reference)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("numel", [8 * 1026, 1000, 300000])
 def test_batched_generator_noise_matches_per_request_exponential(numel):
@@ -104,6 +106,7 @@ def test_batched_generator_noise_matches_per_request_exponential(numel):
             assert got.get_offset() == want.get_offset()
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 def test_fused_decode_embeddings_match_feedback_and_zero_padding():
     from vllm_omni.model_executor.models.higgs_audio_v3.step_kernels import decode_embeddings
@@ -127,6 +130,7 @@ def test_fused_decode_embeddings_match_feedback_and_zero_padding():
     assert torch.all(out[7] == 3)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @pytest.mark.parametrize("prompt_mode", [False, True])
 def test_step_tail_guard_matches_eager_restore_reset_and_validation(prompt_mode):
@@ -155,6 +159,7 @@ def test_step_tail_guard_matches_eager_restore_reset_and_validation(prompt_mode)
     assert int(error.item()) == (0 if prompt_mode else 1)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(DEVICE_TYPE != "cuda", reason="requires CUDA")
 def test_audio_history_keeps_only_committed_rows_in_request_slots():

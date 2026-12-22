@@ -190,6 +190,7 @@ def test_scales_stay_fp32_under_a_half_precision_default_dtype() -> None:
     assert quantized.out_dtype == torch.bfloat16
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @_needs_fp8
 @torch.inference_mode()
@@ -214,6 +215,7 @@ def test_fp8_linear_matches_the_model_dtype_linear(bias: bool, dtype: torch.dtyp
         torch.testing.assert_close(quantized(x.float()), out, atol=0, rtol=0)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @_needs_fp8
 @torch.inference_mode()
@@ -242,6 +244,7 @@ def test_fp8_step_runs_with_an_fp32_model() -> None:
     assert _relative_error(fp8, velocity(reference)) < 0.05
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @_needs_fp8
 @torch.inference_mode()
@@ -259,6 +262,7 @@ def test_out_of_range_activations_saturate() -> None:
     assert _relative_error(out, linear(x.clamp(-limit, limit))) < 0.06
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @_needs_fp8
 @torch.inference_mode()

@@ -385,6 +385,8 @@ def build_dit_trt_stepper(
     device: torch.device | str = "cuda",
     dtype: torch.dtype = torch.float16,
     max_batch: int = 16,
+    max_len: int = 3000,
+    max_cache_len: int = 1000,
     cache_dir: str | Path | None = None,
 ) -> TrtDiTStepper:
     """Export (if needed), build (if needed) and load the DiT TRT engine.
@@ -404,12 +406,30 @@ def build_dit_trt_stepper(
     major, minor = torch.cuda.get_device_capability(device)
     sm_tag = f"sm{major}{minor}"
     onnx_path = cache / f"dit_chunk.d{dims['depth']}.{dtype_tag}.onnx"
-    plan_path = cache / (f"dit_chunk.d{dims['depth']}.{dtype_tag}.b{max_batch}.{sm_tag}.trt{trt.__version__}.plan")
+    bounds_tag = "" if (max_len == 3000 and max_cache_len == 1000) else f".l{max_len}.c{max_cache_len}"
+    plan_path = cache / (
+        f"dit_chunk.d{dims['depth']}.{dtype_tag}.b{max_batch}{bounds_tag}.{sm_tag}.trt{trt.__version__}.plan"
+    )
 
     if not plan_path.is_file() or plan_path.stat().st_size == 0:
         if not onnx_path.is_file() or onnx_path.stat().st_size == 0:
             export_dit_chunk_onnx(dit, onnx_path, device, dtype)
-        convert_onnx_to_trt(onnx_path, plan_path, dims, max_batch=max_batch)
+        convert_onnx_to_trt(
+            onnx_path,
+            plan_path,
+            dims,
+            max_batch=max_batch,
+            max_len=max_len,
+            max_cache_len=max_cache_len,
+        )
     else:
         logger.info("Reusing cached DiT TRT engine %s", plan_path)
-    return TrtDiTStepper(plan_path, dims, device, dtype, max_batch=max_batch)
+    return TrtDiTStepper(
+        plan_path,
+        dims,
+        device,
+        dtype,
+        max_batch=max_batch,
+        max_len=max_len,
+        max_cache_len=max_cache_len,
+    )

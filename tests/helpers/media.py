@@ -24,11 +24,14 @@ import uuid
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
 
 import numpy as np
 import soundfile as sf
 from PIL import Image
+
+if TYPE_CHECKING:
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -367,12 +370,14 @@ def generate_synthetic_video(
     embed_audio: bool = False,
     force_regenerate: bool = False,
     cache_dir: Path | str | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """
     Generate synthetic MP4 (optional AAC audio). Caches final bytes by
     ``width`` / ``height`` / ``num_frames`` / ``embed_audio`` unless
     ``force_regenerate`` is true. Cache root: ``cache_dir`` if given, else the
-    default temp subdirectory.
+    default temp subdirectory. A seed selects a reproducible scene with its
+    own cache entry, without changing the caller's random state.
 
     ``embed_audio=True`` requires successful TTS generation and FFmpeg muxing.
     Cached MP4s with corrupt/incomplete media or without the requested audio
@@ -380,7 +385,8 @@ def generate_synthetic_video(
     """
     root = _resolve_synthetic_media_cache_dir(cache_dir)
     root.mkdir(parents=True, exist_ok=True)
-    cache_path = root / f"synth_video_w{width}_h{height}_nf{num_frames}_ea{int(embed_audio)}.mp4"
+    suffix = "" if seed is None else f"_seed{seed}"
+    cache_path = root / f"synth_video_w{width}_h{height}_nf{num_frames}_ea{int(embed_audio)}{suffix}.mp4"
 
     if not force_regenerate and cache_path.is_file():
         video_bytes = cache_path.read_bytes()
@@ -428,19 +434,24 @@ def generate_synthetic_video(
         radius: int
         color_bgr: tuple[int, int, int]
 
-    num_balls = random.randint(3, 8)
+    if seed is None:
+        randint, uniform = random.randint, random.uniform
+    else:
+        rng = random.Random(seed)
+        randint, uniform = rng.randint, rng.uniform
+    num_balls = randint(3, 8)
     balls: list[_BouncingBall] = []
     for _ in range(num_balls):
         radius = min(width, height) // 8
         if radius < 1:
             raise ValueError(f"Video dimensions ({width}x{height}) too small")
-        x = random.randint(radius, width - radius)
-        y = random.randint(radius, height - radius)
-        speed = random.uniform(3.0, 8.0)
-        angle = random.uniform(0, 2 * math.pi)
+        x = randint(radius, width - radius)
+        y = randint(radius, height - radius)
+        speed = uniform(3.0, 8.0)
+        angle = uniform(0, 2 * math.pi)
         vx = speed * math.cos(angle)
         vy = speed * math.sin(angle)
-        color_bgr = (random.randint(50, 255), random.randint(50, 255), random.randint(50, 255))
+        color_bgr = (randint(50, 255), randint(50, 255), randint(50, 255))
         balls.append(
             {
                 "x": float(x),
@@ -716,13 +727,19 @@ class _AudioBuffer:
 
 
 def _merge_base64_audio_to_segment(base64_list: list[str]) -> _AudioBuffer:
+    raw_chunks = [base64.b64decode(b64.split(",", 1)[-1]) for b64 in base64_list]
+    if raw_chunks and raw_chunks[0].startswith(b"RIFF"):
+        # Chat WAV streams have one header, followed by raw PCM chunks.
+        # Decode the complete stream to preserve its native rate and channels.
+        waveform, sr = sf.read(io.BytesIO(b"".join(raw_chunks)), dtype="float32")
+        return _AudioBuffer(waveform, int(sr))
+
     from vllm.multimodal.media.audio import AudioMediaIO
 
     io_ = AudioMediaIO()
     chunks: list[np.ndarray] = []
     sample_rate: int | None = None
-    for b64 in base64_list:
-        raw = base64.b64decode(b64.split(",", 1)[-1])
+    for raw in raw_chunks:
         waveform, sr = io_.load_bytes(raw)
         if sample_rate is None:
             sample_rate = int(sr)
@@ -802,6 +819,53 @@ def _get_whisper_model(model_size: str) -> Any:
     return model
 
 
+_HF_WHISPER_MODELS: dict[str, tuple["WhisperForConditionalGeneration", "WhisperProcessor"]] = {}
+
+
+def _get_hf_whisper_model(model_id: str) -> tuple["WhisperForConditionalGeneration", "WhisperProcessor"]:
+    global _WHISPER_LOADED_DEVICE
+    cached = _HF_WHISPER_MODELS.get(model_id)
+    if cached is None:
+        import torch
+        from transformers import WhisperForConditionalGeneration, WhisperProcessor
+
+        device = _WHISPER_LOADED_DEVICE
+        if device is None:
+            device = _select_whisper_device()
+            _WHISPER_LOADED_DEVICE = device
+        processor = WhisperProcessor.from_pretrained(model_id)
+        model = WhisperForConditionalGeneration.from_pretrained(model_id, dtype=torch.float32).to(device)
+        model.eval()
+        cached = (model, processor)
+        _HF_WHISPER_MODELS[model_id] = cached
+    return cached
+
+
+def _load_audio_16k_mono(output_path: str) -> np.ndarray:
+    """Decode to 16 kHz mono float32, as Whisper's input features require."""
+    from vllm.multimodal.audio import AudioResampler
+
+    data, sample_rate = sf.read(output_path, dtype="float32", always_2d=True)
+    waveform = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
+    waveform = np.ascontiguousarray(waveform, dtype=np.float32)
+    if int(sample_rate) != 16000:
+        waveform = AudioResampler(target_sr=16000).resample(waveform, orig_sr=int(sample_rate))
+    return np.asarray(waveform, dtype=np.float32).reshape(-1)
+
+
+def _hf_whisper_transcribe(output_path: str, model_id: str, language: str | None) -> str:
+    import torch
+
+    model, processor = _get_hf_whisper_model(model_id)
+    audio = _load_audio_16k_mono(output_path)
+    inputs = processor(audio, sampling_rate=16000, return_tensors="pt")
+    input_features = inputs.input_features.to(model.device)
+    generate_kwargs: dict[str, Any] = {"language": language} if language else {}
+    with torch.no_grad():
+        predicted_ids = model.generate(input_features, **generate_kwargs)
+    return (processor.batch_decode(predicted_ids, skip_special_tokens=True)[0] or "").strip()
+
+
 def _whisper_process_reserved_gib() -> float:
     """GiB held by this worker's caching allocator, or 0 on CPU / if unreadable.
 
@@ -830,22 +894,21 @@ def _whisper_transcribe_in_current_process(
     language: str | None = None,
     temperature_fallback: bool = False,
 ) -> tuple[str, str, float]:
-    model = _get_whisper_model(model_size)
-    if temperature_fallback:
-        import torch
+    if "/" in model_size:
+        text = _hf_whisper_transcribe(output_path, model_size, language)
+    else:
+        model = _get_whisper_model(model_size)
+        if temperature_fallback:
+            import torch
 
-        # Seed only the isolated ASR worker. This keeps fallback sampling
-        # reproducible without modifying the model server or pytest RNG state.
-        torch.manual_seed(WHISPER_TEMPERATURE_FALLBACK_SEED)
-    text = model.transcribe(
-        output_path,
-        temperature=WHISPER_TEMPERATURE_FALLBACK if temperature_fallback else 0.0,
-        word_timestamps=True,
-        condition_on_previous_text=False,
-        # None keeps whisper's auto-detection. Do not default this to a
-        # language: callers include non-English audio tests.
-        language=language,
-    )["text"]
+            torch.manual_seed(WHISPER_TEMPERATURE_FALLBACK_SEED)
+        text = model.transcribe(
+            output_path,
+            temperature=WHISPER_TEMPERATURE_FALLBACK if temperature_fallback else 0.0,
+            word_timestamps=True,
+            condition_on_previous_text=False,
+            language=language,
+        )["text"]
     device = _WHISPER_LOADED_DEVICE or "cpu"
     reserved = _whisper_process_reserved_gib() if _accelerator_index_from_device(device) is not None else 0.0
     return text or "", device, reserved

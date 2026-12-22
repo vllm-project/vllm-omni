@@ -1,5 +1,15 @@
 # Multi-Level Automated Testing System Overview
 
+## H100 and L4 job isolation
+
+H100 and L4 jobs use fresh per-job caches, isolated service accounts without
+Kubernetes API tokens, and restricted container privileges. The command container
+receives `hf-readonly-token/token` as `VLLM_CI_HF_TOKEN`; the uploader exports it
+as `HF_TOKEN` at runtime so a stale scheduled-build value cannot override it.
+The cluster admission policy must explicitly permit this alias. The token only
+authorizes the repositories granted to that account; it does not automatically
+provide access to gated models.
+
 ## Document Overview
 
 This testing system aims to build a complete, efficient, and well-structured quality assurance framework for the development, integration, and release of model services. It draws on the concept of the test pyramid from modern software engineering, progressively expanding testing activities from basic code logic verification to complex end-to-end (E2E) functionality, performance, accuracy, and even long-term stability validation.
@@ -179,7 +189,7 @@ Before entering specific testing levels, the project establishes two common spec
 
 CUDA **L4** (`full_model`) jobs are defined once in [`.buildkite/cuda/test-nightly.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/cuda/test-nightly.yml). That file is reused at two cadences:
 
-- **Nightly:** scheduled `main` builds with `NIGHTLY=1` (and PR labels such as `nightly-test` / `omni-test`). Default fleet is typically H100.
+- **Nightly:** scheduled release-line builds with `NIGHTLY=1`; CUDA/NPU tier labels do not trigger nightly CI. Default fleet is typically H100.
 - **Pre-release:** the same L4 suite runs again on extra GPU SKUs before a release (for example B200 via `MIRROR_HW=b200`), so `full_model` coverage is not limited to the nightly machine type.
 
 AMD has an experimental, non-blocking `full_model` nightly vertical slice in [`.buildkite/amd/test-amd-nightly.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/amd/test-amd-nightly.yml). It selects ROCm Qwen3-Omni function-expansion, accuracy, documentation-example, and AITER-on smoke coverage on the MI300 pool. AMD-only PR validation uses `amd-test` to admit the external AMD pipeline and `nightly-test` to select this suite; scheduled `main` builds select it with `NIGHTLY=1`. Keep it non-blocking while the lane accumulates stability and completion-time evidence.

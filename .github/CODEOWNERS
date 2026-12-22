@@ -154,3 +154,6 @@
 # Diffusion offloader (CPU offloading, DLO)
 # — docs/design/module/diffusion/offloader.md
 /vllm_omni/diffusion/offloader/ @yuanheng-zhao @david6666666 @lishunyang12
+
+/vllm_omni/diffusion/weight_management/ @david6666666 @yuanheng-zhao
+/tests/diffusion/weight_management/coexistence/ @david6666666 @yuanheng-zhao

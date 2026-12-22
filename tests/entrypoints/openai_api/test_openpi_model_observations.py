@@ -116,6 +116,7 @@ def test_model_observations_through_openpi(model, invalid_horizon):
 
     with TestClient(app) as client, client.websocket_connect("/v1/realtime/robot/openpi") as websocket:
         assert _unpack(websocket.receive_bytes()) == policy_config
+        engine_session_id = None
         for index, observation in enumerate(observations):
             websocket.send_bytes(_pack({**observation, "seed": 42}))
             response = _unpack(websocket.receive_bytes())
@@ -127,7 +128,13 @@ def test_model_observations_through_openpi(model, invalid_horizon):
             params = engine.calls[index]["sampling_params_list"][0]
             _assert_observation_equal(params.extra_args["robot_obs"], observation)
             assert params.seed == 42
-            assert params.extra_args["session_id"] == observation["session_id"]
+            session_id = params.extra_args["session_id"]
+            namespace, separator, raw_id = session_id.partition(":")
+            assert namespace and separator
+            assert raw_id == observation["session_id"]
+            if index == 0:
+                engine_session_id = session_id
+            assert session_id == engine_session_id
             assert params.extra_args["reset"] is (index == 0)
         websocket.send_bytes(_pack({"endpoint": "reset"}))
         assert _unpack(websocket.receive_bytes()) == {"status": "reset successful"}

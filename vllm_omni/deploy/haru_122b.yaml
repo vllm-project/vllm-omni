@@ -1,0 +1,31 @@
+# Haru-122B-A10B-Preview (bfloat16) deploy: one AR stage, TP=4 across 4x 80/96 GB GPUs.
+pipeline: haru
+session_mode: duplex
+duplex_session:
+  max_sessions: 128
+  max_pending_output_bytes_per_session: 67108864
+  warmup_frames: 8
+
+async_chunk: false
+dtype: bfloat16
+distributed_executor_backend: mp
+
+stages:
+  - stage_id: 0
+    devices: "0,1,2,3"
+    tensor_parallel_size: 4
+    # Haru selects experts with router bias; triton is non-monolithic for unquantized bfloat16 MoE.
+    moe_backend: triton
+    mamba_ssm_cache_dtype: bfloat16
+    max_num_seqs: 128
+    max_model_len: 8192
+    gpu_memory_utilization: 0.90
+    skip_tokenizer_init: true
+    enable_prefix_caching: false
+    async_scheduling: true
+    max_num_batched_tokens: 4096
+    default_sampling_params:
+      temperature: 0.7
+      top_k: 25
+      repetition_penalty: 1.0
+      max_tokens: 1

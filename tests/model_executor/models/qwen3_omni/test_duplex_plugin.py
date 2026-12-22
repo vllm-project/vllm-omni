@@ -248,7 +248,7 @@ async def test_parsed_qwen_call_registers_the_publish_anchor():
         assert not any(getattr(event, "code", None) for event in created)
         turns = h.session.runtime_config["qwen_tool_turns"]
         assert turns[0]["history_len"] == 1
-        assert turns[0]["messages"][1]["content"] == "18C"
+        assert turns[0]["exchange"].output == "18C"
     finally:
         await h.manager.shutdown()
 

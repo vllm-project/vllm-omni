@@ -286,7 +286,7 @@ dependencies, even though it does not generate media.
 ```bash
 pytest --collect-only -q tests/e2e/accuracy/<slug>/test_<slug>.py::<test_node> \
   -m "<the exact CI marker expression>" --run-level full_model
-python tools/pre_commit/check_test_marks.py tests/e2e/accuracy/<slug>/test_<slug>.py
+python tools/pre_commit/check_marks.py tests/e2e/accuracy/<slug>/test_<slug>.py
 ```
 
 Inspect the expected collected node IDs, including parametrized deployments.

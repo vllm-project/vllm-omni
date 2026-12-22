@@ -147,6 +147,9 @@ with each transformer's checkpoint metadata. Its invariants are:
 - If no active configuration exists, valid checkpoint metadata can be used for
   auto-detection.
 - A method mismatch is an error rather than an implicit conversion.
+- An active MXFP4 recipe survives storage-policy rebuilds. An explicitly
+  different checkpoint recipe is rejected; omitted recipe metadata preserves
+  the active recipe, while disk auto-detection still uses the disk recipe.
 - Serialized-checkpoint flags rebuild an online configuration into the
   matching offline configuration.
 - Checkpoint-specific `ignored_layers` are preserved by rebuilding the active
@@ -156,6 +159,15 @@ with each transformer's checkpoint metadata. Its invariants are:
 This prevents a model from interpreting serialized weights with an online
 loader or silently applying the wrong method to one transformer in a
 multi-transformer pipeline.
+
+For MiniMax-H3 `startup-merge`, LoRA fusion consumes original floating
+checkpoint matrices before TP slicing and before any online quantization.
+On NPU, the final fused floating tensor remains on its layer's load device and
+enters the existing online quantizer directly, without a floating-weight D2H
+round trip. The same parameter loaders retain TP slicing and quantization
+completion tracking. The quantizer computes its scales from the fused policy. This mode
+rejects pre-quantized checkpoints and never reconstructs quantized base weights.
+See the [LoRA guide](../../user_guide/diffusion/lora.md#fixed-startup-fusion-before-quantization-minimax-h3).
 
 ## Model and layer integration
 
@@ -176,6 +188,14 @@ quantizable layers are affected. Ordinary `torch.nn` encoder layers, VAEs,
 schedulers, and tokenizers are not rewritten automatically. A component map can
 select a narrower scope, but it cannot add quantization support to a layer.
 
+Hy-Nomas can select Tencent's serialized PixelUMM checkpoint through
+`custom_pipeline_args.pixelumm_fp8_checkpoint`. The decoder validates the file's
+layer manifest and constructs vLLM block-FP8 linear layers for its Q, O and MLP
+projections. The weight source filters out the encoder before tensor
+materialization and loads the original BF16 K/V shards into a separate projection.
+The Diffusers configuration continues to provide the decoder architecture.
+See the [Hy-Nomas recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md).
+
 For checkpoints using `modelopt_fp4`, a transformer module may intentionally
 keep a full-precision parameter even when the checkpoint stores a packed
 `uint8` weight of shape `[N, K/2]`. The checkpoint adapter dequantizes matching
@@ -194,6 +214,28 @@ Weight quantization and quantized KV cache are separate paths. The former is
 resolved through `quantization_config`; runtime attention/KV-cache quantization
 is configured by the diffusion attention configuration and must be validated
 independently.
+
+MiniMax-H3's initial serialized MXFP4 integration consumes native H3 tensor
+names with the shared single-scale or DualScale storage layouts. It resolves
+the transformer's disk metadata before construction, preserves fine/coarse
+scale alignment through QKV permutation and gate/up sharding, and rejects
+missing required tensors. Runtime LoRA and Diffusers-named serialized MX
+artifacts are rejected by this initial path. Floating SLA projections remain
+model-owned parameters; four-step schedule metadata remains release-owned.
+See the [H3 QAT/SLA design](minimax_h3_qat_sla.md) for composition and validation.
+
+The explicit NPU `mxfp4` recipe `mxfp4_c7` encodes floating weights and
+activations into native E2M1/E8M0 operands. It preserves C7 input-dtype
+arithmetic, requires local K divisible by 64, and currently requires DLO to
+be disabled. Default OCP/UOS behavior is unchanged.
+
+The opt-in `mxfp4_fake` method provides explicit E2M1-reference and supplied C7 QDQ recipes through
+ordinary floating weight storage and GEMM. It reuses vLLM linear weight loading,
+applies weight fake quantization after loading and activation fake quantization
+on each call. It requires no serialized scales and is not native W4A4 execution
+or full training/runtime C7 parity. H3 requires adapters to be merged first and keeps SLA
+projections outside this route. See the
+[reference configuration](../../user_guide/quantization/mxfp4.md#explicit-fake-quantization-reference).
 
 ## Platform and parallelism boundaries
 

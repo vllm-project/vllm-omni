@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import logging
+import subprocess
 import traceback
 from itertools import chain
 from typing import TYPE_CHECKING
@@ -15,6 +16,29 @@ from vllm_omni.plugins import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def sail_omni_platform_plugin() -> str | None:
+    """Check if SAIL PPU OmniPlatform should be activated."""
+    logger.debug("Checking if SAIL PPU OmniPlatform is available.")
+    try:
+        subprocess.run(["ppu-smi"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("SAIL PPU OmniPlatform is not available because: %s", exc)
+        return None
+
+    qualname = "vllm_omni.platforms.sail.platform.PPUOmniPlatform"
+    try:
+        resolve_obj_by_qualname(qualname)
+    except Exception as exc:
+        logger.warning(
+            "ppu-smi succeeded but the SAIL platform could not load. "
+            "Check vllm-sail and the SAIL SDK. Continuing platform detection: %s",
+            exc,
+        )
+        return None
+
+    return qualname
 
 
 def cuda_omni_platform_plugin() -> str | None:
@@ -68,6 +92,12 @@ def npu_omni_platform_plugin() -> str | None:
     logger.debug("Checking if NPU OmniPlatform is available.")
     try:
         import torch
+
+        if not hasattr(torch, "npu"):
+            try:
+                import torch_npu  # noqa: F401
+            except ImportError:
+                pass
 
         if hasattr(torch, "npu") and torch.npu.is_available():
             is_npu = True
@@ -131,6 +161,11 @@ builtin_omni_platform_plugins = {
 
 def resolve_current_omni_platform_cls_qualname() -> str:
     """Resolve the current OmniPlatform class qualified name."""
+    # SAIL's NVML compatibility layer also reports PPUs as CUDA devices.
+    sail_platform = sail_omni_platform_plugin()
+    if sail_platform is not None:
+        return sail_platform
+
     platform_plugins = load_omni_plugins_by_group(OMNI_PLATFORM_PLUGINS_GROUP)
 
     activated_plugins = []

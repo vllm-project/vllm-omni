@@ -19,6 +19,7 @@ so the streaming producer must delta it before feeding code2wav's causal cache.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import torch
@@ -73,6 +74,35 @@ def _request_info(request: Any) -> dict[str, Any]:
             if isinstance(decoded, dict):
                 return decoded
     return {}
+
+
+def _request_info_sources(request: Any) -> Iterator[dict[str, Any]]:
+    """Yield request-info sources in the full-payload prompt lookup order.
+
+    Unlike ``_request_info``, this does not stop at the first dict: an earlier
+    source can contain unrelated fields while a later source carries the key a
+    caller needs.  The order also deliberately preserves the full-payload
+    producer's original ``additional_information`` before
+    ``additional_information_cpu`` lookup; ``model_intermediate_buffer`` is
+    checked last so widening the source list does not change which of the two
+    legacy fields wins.
+    """
+    for name in (
+        "additional_information",
+        "additional_information_cpu",
+        "model_intermediate_buffer",
+    ):
+        info = getattr(request, name, None)
+        if isinstance(info, dict):
+            yield info
+        elif info is not None and hasattr(info, "entries"):
+            from vllm_omni.engine.serialization import (
+                deserialize_additional_information,
+            )
+
+            decoded = deserialize_additional_information(info)
+            if isinstance(decoded, dict):
+                yield decoded
 
 
 def thinker2talker_token_only(
@@ -473,10 +503,11 @@ def talker2code2wav_full_payload(
 ) -> OmniPayloadStruct | None:
     """Producer: ship the talker's prompt-trimmed ``[frames, 31]`` code stack.
 
-    Codes accumulate per frame under ``("codes","audio")`` in the request's
-    additional_information; the prompt-region rows were never emitted by the
-    talker (it only stores codes for generated positions), so no extra trim is
-    needed here. Ships once, at request finish, with replace semantics.
+    Codes accumulate per frame under ``("codes","audio")`` in the request info
+    or output payload. Prompt-region rows are trimmed here using the talker's
+    logical prompt length, resolved from any request-info source (dict or
+    serialized) or the talker output meta. Ships once, at request finish, with
+    replace semantics.
     """
     # NOTE: no is_finished gating — in sync full-payload mode the producer only
     # runs at flush time (request already finished), and the flush-time request
@@ -520,15 +551,29 @@ def talker2code2wav_full_payload(
     # region: NeMo keeps gen_codes rows t = P..T-1 (P = logical prompt len),
     # i.e. row indices P-1 onward here. P >= 1 always (a system prompt is
     # required), so this never drops acoustic frames.
-    prompt_len = _info_get(getattr(request, "additional_information", None), "nvc_logical_prompt_len")
-    if prompt_len is None:
-        prompt_len = _info_get(getattr(request, "additional_information_cpu", None), "nvc_logical_prompt_len")
+    # Preserve the base two-step request lookup: an earlier dict can hold
+    # unrelated fields while additional_information_cpu carries the prompt
+    # length. Also decode serialized request payloads and accept both the
+    # nested and flattened output-meta key forms.
+    prompt_len = None
+    for source in (
+        *_request_info_sources(request),
+        pooling_output,
+        kwargs.get("multimodal_output"),
+    ):
+        prompt_len = _info_get(source, "nvc_logical_prompt_len")
+        if prompt_len is None:
+            prompt_len = _info_get(source, "meta.nvc_logical_prompt_len")
+        if prompt_len is not None:
+            break
     if prompt_len is None:
         # Explicit failure, never a silent trim=0 (untrimmed prompt-region codes
         # would ship to the codec). The connector layer logs producer errors.
         raise ValueError(
-            "NemotronVoiceChat talker request is missing 'nvc_logical_prompt_len' in its "
-            "additional_information; cannot trim the prompt-region codes for code2wav."
+            "NemotronVoiceChat talker request is missing 'nvc_logical_prompt_len' in any "
+            "request-info source (additional_information, additional_information_cpu, "
+            "model_intermediate_buffer — dict or serialized) or in the talker output meta; "
+            "cannot trim the prompt-region codes for code2wav."
         )
     audio = audio[max(int(prompt_len) - 1, 0) :]
     if audio.shape[0] == 0:

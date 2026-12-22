@@ -50,8 +50,8 @@ pytestmark = [pytest.mark.core_model]
 
 STOP = ChatterboxConfig().stop_speech_token
 PLANES = ["scheduler-side", "runner-side"]
-# The GPU the decoding tests run on.
-L4 = {"cuda": "L4"}
+# The GPUs the decoding tests run on.
+L4 = {"cuda": "L4", "rocm": "MI325"}
 # Long enough for every utterance below to end on its stop token or its own cap.
 MAX_TOKENS = 1000
 # How long the scheduler-side transport's sender thread may take for one chunk.

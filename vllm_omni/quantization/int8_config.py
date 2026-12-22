@@ -18,6 +18,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_int8_linear_kernel,
 )
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -174,10 +175,13 @@ class DiffusionInt8Config(QuantizationConfig):
         is_checkpoint_int8_serialized: bool = False,
         activation_scheme: str = "dynamic",
         ignored_layers: list[str] | None = None,
+        *,
+        quantize_experts: bool = False,
     ) -> None:
         super().__init__()
 
         self.is_checkpoint_int8_serialized = is_checkpoint_int8_serialized
+        self.quantize_experts = quantize_experts
 
         if activation_scheme not in ACTIVATION_SCHEMES:
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
@@ -190,6 +194,8 @@ class DiffusionInt8Config(QuantizationConfig):
 
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+        if _is_npu_310p():
+            return [torch.float16]
         return [torch.bfloat16, torch.float16]
 
     @classmethod
@@ -218,6 +224,7 @@ class DiffusionInt8Config(QuantizationConfig):
             is_checkpoint_int8_serialized=is_checkpoint_int8_serialized,
             activation_scheme=activation_scheme,
             ignored_layers=ignored_layers,
+            quantize_experts=config.get("quantize_experts", False),
         )
 
     def get_quant_method(
@@ -248,6 +255,21 @@ class DiffusionInt8Config(QuantizationConfig):
                 else:
                     raise NotImplementedError("The current platform is not supported int8 offline quant.")
                 return offline_method
+        if (
+            self.quantize_experts
+            and isinstance(layer, RoutedExperts)
+            and current_omni_platform.is_npu()
+            and not self.is_checkpoint_int8_serialized
+        ):
+            from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
+
+            return AscendOnlineMoEMethod("int8", layer.moe_config)
+        if self.quantize_experts:
+            create_expert_quant_method = getattr(layer, "create_expert_quant_method", None)
+            if create_expert_quant_method is not None:
+                if self.activation_scheme != "dynamic":
+                    raise ValueError(f"{prefix}: INT8 expert quantization requires dynamic activations")
+                return create_expert_quant_method("int8", prefix, offline=self.is_checkpoint_int8_serialized)
         return None
 
 
@@ -495,6 +517,12 @@ class Int8LinearMethod(BaseInt8LinearMethod):
         return output.reshape(*x.shape[:-1], output.shape[-1])
 
 
+def _is_npu_310p() -> bool:
+    from vllm_omni.platforms.npu._310p import is_310p
+
+    return is_310p()
+
+
 class NPUInt8LinearMethod(BaseInt8LinearMethod):
     """
     NPU Linear method for Int8
@@ -506,6 +534,15 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
 
     def __init__(self, quant_config: DiffusionInt8Config):
         super().__init__(quant_config)
+        self._is_310p: bool = _is_npu_310p()
+
+    @staticmethod
+    def _validate_310p_fp16(dtype: torch.dtype | None) -> None:
+        if dtype is not None and dtype != torch.float16:
+            raise NotImplementedError(
+                "Ascend 310P INT8 linear (npu_quant_matmul_dequant) only supports "
+                f"torch.float16 activations, got {dtype}."
+            )
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs) -> None:
         if _fell_back_to_unquantized_npu(layer, *args, **kwargs):
@@ -513,8 +550,14 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         super().create_weights(layer, *args, **kwargs)
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        layer.weight.data = layer.weight.data.t().contiguous()
-        layer.weight_scale.data = layer.weight_scale.data.squeeze()
+        if self._is_310p:
+            self._validate_310p_fp16(getattr(layer, "orig_dtype", None))
+            layer.weight.data = layer.weight.data.contiguous()
+            layer.weight_scale.data = layer.weight_scale.data.flatten().to(torch.float32).contiguous()
+        else:
+            layer.weight.data = layer.weight.data.t().contiguous()
+            layer.weight_scale.data = layer.weight_scale.data.squeeze()
+        layer.register_buffer("weight_scale_fp32", layer.weight_scale.data.float(), persistent=False)
 
     def apply(
         self,
@@ -526,6 +569,19 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         ori_dtype = x.dtype
 
         x = x.reshape(-1, ori_shape[-1])
+        if self._is_310p:
+            self._validate_310p_fp16(ori_dtype)
+            output = torch_npu.npu_quant_matmul_dequant(
+                x.contiguous(),
+                layer.weight,
+                layer.weight_scale,
+                bias=None,
+                quant_mode="pertoken",
+            )
+            if bias is not None:
+                output = output + bias.to(ori_dtype)
+            return output.to(ori_dtype).reshape(*ori_shape[:-1], -1)
+
         quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
 
         output = torch_npu.npu_quant_matmul(
@@ -593,6 +649,9 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
+        if self._is_310p:
+            self._validate_310p_fp16(getattr(layer, "orig_dtype", None))
+
         if layer.weight.device == torch.device("meta"):
             weight = ModelWeightParameter(
                 data=torch.empty_like(layer.weight, device=layer._load_device),
@@ -607,11 +666,16 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         weight = layer.weight
         qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
 
-        qweight = qweight.t().contiguous()
+        if self._is_310p:
+            qweight = qweight.contiguous()
+            weight_scale = weight_scale.flatten().to(torch.float32).contiguous()
+        else:
+            qweight = qweight.t().contiguous()
 
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)
         replace_parameter(layer, "weight_scale", weight_scale)
+        layer.register_buffer("weight_scale_fp32", weight_scale.float(), persistent=False)
 
         # Prevent duplicate processing (e.g., during weight reload)
         layer._already_called_process_weights_after_loading = True

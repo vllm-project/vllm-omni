@@ -846,7 +846,7 @@ class StepAudio2ThinkerForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 return name
 
         # Apply mapping to weights
-        mapped_weights = [(weight_mapper(name), tensor) for name, tensor in weights]
+        mapped_weights = ((weight_mapper(name), tensor) for name, tensor in weights)
 
         loader = AutoWeightsLoader(self)
         return loader.load_weights(mapped_weights)

@@ -6,18 +6,104 @@ order, KV-cache assembly across step phases, and the post-process func."""
 
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21 as pipeline_module
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
     QwenImage21Pipeline,
     get_qwen_image_21_post_process_func,
 )
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.mark.parametrize(
+    "cuda,degree,backend,chunks,expected",
+    [
+        (True, 4, "auto", 0, "nccl"),
+        (True, 4, "copy_engine", 0, "copy_engine"),
+        (True, 4, "nccl", 0, "nccl"),
+        (True, 4, "auto", 2, "auto"),
+        (True, 1, "auto", 0, "auto"),
+        (False, 4, "auto", 0, "auto"),
+    ],
+)
+def test_ulysses_transport_default(
+    monkeypatch: pytest.MonkeyPatch, cuda: bool, degree: int, backend: str, chunks: int, expected: str
+) -> None:
+    parallel = DiffusionParallelConfig(
+        ulysses_degree=degree, ulysses_a2a_backend=backend, ulysses_overlap_chunks=chunks
+    )
+    config = OmniDiffusionConfig(model=".", parallel_config=parallel)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_module, "prefetch_subfolders", MagicMock())
+    monkeypatch.setattr(pipeline_module.FlowMatchEulerDiscreteScheduler, "from_pretrained", MagicMock())
+    monkeypatch.setattr(pipeline_module, "from_pretrained_with_prefetch", MagicMock())
+
+    class TransportProbe(nn.Module):
+        def __init__(self, od_config: OmniDiffusionConfig, **kwargs: object) -> None:
+            super().__init__()
+            active = get_forward_context().omni_diffusion_config
+            assert active is not None
+            self.backend = active.parallel_config.ulysses_a2a_backend
+            assert od_config.parallel_config.ulysses_a2a_backend == self.backend
+
+    monkeypatch.setattr(pipeline_module, "QwenImage21Transformer2DModel", TransportProbe)
+    with set_forward_context(omni_diffusion_config=config):
+        pipeline = QwenImage21Pipeline(od_config=config)
+        assert pipeline.transformer.backend == expected
+        assert get_forward_context().omni_diffusion_config is config
+        replacement = TransportProbe(od_config=config)
+        assert replacement.backend == backend
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("enable_sleep_mode", True),
+        ("lora_path", "adapter"),
+        ("lora_application", "merged"),
+        ("weight_transfer_config", {}),
+        ("quantization_config", object()),
+        ("cache_backend", "tea_cache"),
+        ("parallel_config", DiffusionParallelConfig(tensor_parallel_size=2)),
+    ],
+)
+def test_mutable_or_parallel_pipeline_uses_plain_offload(monkeypatch, field, value):
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    pipeline = _toy_pipeline()
+    pipeline.od_config = OmniDiffusionConfig(enable_cpu_offload=True, enforce_eager=True)
+    assert pipeline._offload_plan is not None
+    setattr(pipeline.od_config, field, value)
+    assert pipeline._offload_plan is None
+
+
+@pytest.mark.parametrize(
+    "platform,eager,expected",
+    [("cuda", True, True), ("cuda", False, False), ("npu", False, True), ("rocm", True, False)],
+)
+def test_static_model_offload_plan(monkeypatch, platform, eager, expected):
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: platform == "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
+    pipeline = _toy_pipeline()
+    pipeline.od_config = OmniDiffusionConfig(enforce_eager=eager)
+    assert pipeline._offload_plan is None
+    pipeline.od_config = OmniDiffusionConfig(enable_layerwise_offload=True, enforce_eager=eager)
+    assert pipeline._offload_plan is None
+    pipeline.od_config = OmniDiffusionConfig(enable_cpu_offload=True, enforce_eager=eager)
+    plan = pipeline._offload_plan
+    if expected:
+        assert plan is not None and plan.immutable_component_paths == {"transformer", "text_encoder"}
+    else:
+        assert plan is None
 
 
 def _toy_pipeline() -> QwenImage21Pipeline:
@@ -349,6 +435,44 @@ def test_resolve_prompt_seq_len_keeps_prefill_padding_after_batch_shrink():
 # ---------------------------------------------------------------------------
 # post-process func
 # ---------------------------------------------------------------------------
+
+
+def test_prompt_encoding_keeps_all_hidden_states_without_generation_cache():
+    pipeline = _toy_pipeline()
+    pipeline.device = torch.device("cpu")
+    pipeline.prompt_template_t2i = "{}"
+    pipeline._max_length = 128
+    pipeline._img_token_id = 99
+    pipeline._drop_idx = 1
+    ids = torch.tensor([[1, 2, 3, 4]])
+    mask = torch.ones_like(ids)
+    hidden = torch.arange(12, dtype=torch.float32).view(1, 4, 3)
+
+    class Processor:
+        def tokenizer(self, text, **kwargs):
+            return SimpleNamespace(attention_mask=mask)
+
+        def __call__(self, **kwargs):
+            return SimpleNamespace(to=lambda device: SimpleNamespace(input_ids=ids, attention_mask=mask))
+
+    class Encoder(nn.Module):
+        dtype = torch.float32
+
+        def __init__(self):
+            super().__init__()
+            self.model = SimpleNamespace(norm=nn.LayerNorm(3))
+
+        def forward(self, input_ids, attention_mask, output_hidden_states, logits_to_keep, use_cache):
+            assert output_hidden_states and logits_to_keep == 1 and not use_cache
+            return SimpleNamespace(hidden_states=(self.model.norm(hidden),))
+
+    pipeline.processor = Processor()
+    pipeline.text_encoder = Encoder()
+    embeddings, attention_mask, slots = pipeline._get_qwen_prompt_embeds("sample")
+    assert torch.equal(embeddings, hidden[:, 1:])
+    assert torch.equal(attention_mask, mask[:, 1:])
+    assert not slots.any()
+    assert not pipeline.text_encoder.model.norm._forward_hooks
 
 
 @pytest.fixture

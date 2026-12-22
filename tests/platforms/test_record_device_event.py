@@ -10,37 +10,55 @@ pytestmark = [pytest.mark.core_model]
 
 
 class TestOmniPlatformRecordDeviceEventInterface:
-    """Test that the base OmniPlatform returns None (safe no-op fallback)."""
+    """The base implementation serves every backend; only NPU still overrides."""
 
     @pytest.mark.cpu
-    def test_base_class_returns_none(self):
+    def test_base_class_records_when_an_accelerator_is_available(self, mocker):
         from vllm_omni.platforms.interface import OmniPlatform
+
+        mock_event = mocker.MagicMock()
+        mocker.patch("torch.accelerator.is_available", return_value=True)
+        mocker.patch("torch.Event", return_value=mock_event)
+
+        result = OmniPlatform.record_device_event()
+
+        assert result is mock_event
+        mock_event.record.assert_called_once()
+
+    @pytest.mark.cpu
+    def test_base_class_returns_none_without_an_accelerator(self, mocker):
+        from vllm_omni.platforms.interface import OmniPlatform
+
+        event_cls = mocker.patch("torch.Event")
+        mocker.patch("torch.accelerator.is_available", return_value=False)
+
+        assert OmniPlatform.record_device_event() is None
+        event_cls.assert_not_called()
+
+    @pytest.mark.cpu
+    def test_base_class_returns_none_on_failure(self, mocker):
+        from vllm_omni.platforms.interface import OmniPlatform
+
+        mocker.patch("torch.accelerator.is_available", return_value=True)
+        mocker.patch("torch.Event", side_effect=RuntimeError("no device"))
 
         assert OmniPlatform.record_device_event() is None
 
 
 class TestCudaOmniPlatformRecordDeviceEvent:
-    """Test CudaOmniPlatform.record_device_event with mocked torch.Event."""
+    """CUDA inherits the base implementation; no override should reappear."""
 
     @pytest.mark.cpu
     def test_records_event_successfully(self, mocker):
         from vllm_omni.platforms.cuda.platform import CudaOmniPlatform
 
         mock_event = mocker.MagicMock()
+        mocker.patch("torch.accelerator.is_available", return_value=True)
         mocker.patch("torch.Event", return_value=mock_event)
 
         result = CudaOmniPlatform.record_device_event()
         assert result is mock_event
         mock_event.record.assert_called_once()
-
-    @pytest.mark.cpu
-    def test_returns_none_on_failure(self, mocker):
-        from vllm_omni.platforms.cuda.platform import CudaOmniPlatform
-
-        mocker.patch("torch.Event", side_effect=RuntimeError("no CUDA"))
-
-        result = CudaOmniPlatform.record_device_event()
-        assert result is None
 
 
 class TestXPUOmniPlatformRecordDeviceEvent:
@@ -62,6 +80,7 @@ class TestXPUOmniPlatformRecordDeviceEvent:
         from vllm_omni.platforms.xpu.platform import XPUOmniPlatform
 
         mock_event = mocker.MagicMock()
+        mocker.patch("torch.accelerator.is_available", return_value=True)
         mocker.patch("torch.Event", return_value=mock_event)
         xpu_event = mocker.patch("torch.xpu.Event")
 

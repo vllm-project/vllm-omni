@@ -134,6 +134,7 @@ def test_text_to_audio_002(omni_server, online_client, ref_audio_data_url) -> No
         "stream": True,
         "stream_format": "audio",
         "response_format": "pcm",
+        "expected_sample_rate": 48000,
         "ref_audio": ref_audio_data_url,
         "min_hnr_db": -5.0,
     }

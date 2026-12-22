@@ -1,0 +1,108 @@
+# ACE-Music-V1-Flash Single-GPU Deploy (96 GB class GPU):
+#   GPU 0: Stage 0 Looped Qwen3.5 2B FP8 (lm-fp8) + DSpark K=7 + FULL_DECODE_ONLY CUDA Graph
+#          + Stage 1 FlowText2Music 2B BF16 DiT + 48 kHz stereo FP16 SpecDecoder
+pipeline: ace_music_v1_flash
+async_chunk: true
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      codec_streaming: true
+      connector_get_sleep_s: 0.002
+      connector_get_max_wait_first_chunk: 30000
+      connector_get_max_wait: 10000
+      dit_steps: 15
+      dit_sampler: ab3
+      redo_frames: 16
+
+stages:
+  - stage_id: 0
+    model_subdir: lm-fp8
+    tokenizer_subdir: lm
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.45
+    dtype: bfloat16
+    mamba_ssm_cache_dtype: float32
+    max_model_len: 24576
+    max_num_batched_tokens: 16384
+    enable_prefix_caching: true
+    enforce_eager: false
+    async_scheduling: true
+    limit_mm_per_prompt: {image: 0, video: 0}
+    skip_mm_profiling: true
+    devices: "0"
+    compilation_config:
+      cudagraph_mode: FULL_DECODE_ONLY
+      cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 48, 64]
+    speculative_config:
+      method: dspark
+      model: drafter
+      num_speculative_tokens: 7
+      draft_sample_method: probabilistic
+      enable_adaptive_verification: false
+    logits_processors:
+      - vllm_omni.model_executor.models.ace_music_flash.logits_processors:TextVocabLimitLogitsProcessor
+      - vllm_omni.model_executor.models.ace_music_flash.logits_processors:StageWindowPenaltyLogitsProcessor
+    hf_overrides:
+      architectures: ["AceMusicFlashARForConditionalGeneration"]
+      text_config:
+        num_hidden_layers: 32
+        layer_types:
+          - linear_attention
+          - linear_attention
+          - linear_attention
+          - full_attention
+          - linear_attention
+          - linear_attention
+          - linear_attention
+          - full_attention
+          - linear_attention
+          - linear_attention
+          - linear_attention
+          - full_attention
+          - linear_attention
+          - linear_attention
+          - linear_attention
+          - full_attention
+          - linear_attention
+          - linear_attention
+          - linear_attention
+          - full_attention
+          - linear_attention
+          - linear_attention
+          - linear_attention
+          - full_attention
+          - linear_attention
+          - linear_attention
+          - linear_attention
+          - full_attention
+          - linear_attention
+          - linear_attention
+          - linear_attention
+          - full_attention
+    output_connectors:
+      to_stage_1: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 1.0
+      top_k: 100
+      top_p: 0.95
+      max_tokens: 15000
+      detokenize: false
+
+  - stage_id: 1
+    max_num_seqs: 8
+    gpu_memory_utilization: 0.30
+    dtype: bfloat16
+    enforce_eager: true
+    async_scheduling: false
+    enable_prefix_caching: false
+    max_model_len: 4096
+    max_num_batched_tokens: 8192
+    devices: "0"
+    input_connectors:
+      from_stage_0: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 4096
+      seed: 42

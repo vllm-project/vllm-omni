@@ -745,6 +745,7 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         *,
         call_id: str,
         history_len: int,
+        source_id: int | None = None,
     ) -> dict[str, object] | None:
         del history_len
         batch = runtime_config.get("aura_tool_batch")

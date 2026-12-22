@@ -17,7 +17,7 @@ window is summarized rather than computed exactly.
 
 | Model / checkpoint | Required adapter | Tasks | Steps | Parallelism |
 | --- | --- | --- | --- | --- |
-| `MiniMaxAI/MiniMax-H3` (FL2VA partition) | [`OpenVDN/vdn-minimax-h3`](https://huggingface.co/OpenVDN/vdn-minimax-h3) (`stage-dmd-step-250`) | T2VA, FL2VA | 8 | Tensor parallelism |
+| `MiniMaxAI/MiniMax-H3` (FL2VA partition) | [`OpenVDN/vdn-minimax-h3`](https://huggingface.co/OpenVDN/vdn-minimax-h3) (`stage-dmd-step-250`) | T2VA, FL2VA | 8 | Tensor parallelism; rank-local DLO |
 
 ## Quick start
 
@@ -103,6 +103,12 @@ another LoRA. `VDNH3_ATTN` and the VDN checkpoint must be selected together:
 another backend would run the hybrid weights as dense attention, so a mismatch
 is rejected at startup.
 
+DLO is supported with rank-local weight transfer. Add
+`--enable-distributed-layerwise-offload --dlo-no-use-allgather` to the serve
+command. The loader runs VDN-H3's ordinary fused path first, then DLO streams
+the resulting TP-local blocks; direct-checkpoint mmap is intentionally skipped
+so the adapter merge cannot be bypassed.
+
 ## Performance
 
 torch.compile is on by default. In addition to the DiT blocks, it fuses the
@@ -139,6 +145,14 @@ plus the linear branch's output projection. The branch's narrow gate and decay
 projections stay in BF16. FP8 shifts outputs by about as much as it does for
 base MiniMax-H3, so compare it against BF16 with the same seed before you
 deploy it.
+
+## Ascend NPU
+
+The window path uses `torch_npu.npu_fusion_attention`; layers without window
+metadata delegate to the dense MindIE-SD path, so `mindiesd` is required.
+
+The delta-rule factors are inverted with a scaled FP32 Newton-Schulz iteration
+instead of the triangular solve.
 
 ## Verify the window
 

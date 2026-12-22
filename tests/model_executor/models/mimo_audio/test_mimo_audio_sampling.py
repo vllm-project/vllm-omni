@@ -88,7 +88,7 @@ def test_global_sampler_preserves_precision_and_filter_order(dtype: torch.dtype)
     assert sampler.sample(scores, [_EMPTY_ID]).item() == 0
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("batch_size", [1, 8])
 def test_local_sampler_cuda_replay(dtype: torch.dtype, batch_size: int) -> None:

@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""MRv2 lifecycle for PersonaPlex's model-owned duplex frame state."""
+"""MRv2 lifecycle for PersonaPlex's model-owned duplex and Live frame state."""
+
+from typing import Any
 
 import torch
 
+from vllm_omni.config.live_session import LIVE_PREEMPTED_KEY
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.model_executor.models.personaplex.live.stage0 import LIVE_KEY
 from vllm_omni.utils.device_copy import index_to_device
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 
@@ -86,11 +90,13 @@ class PersonaPlexModelState(OmniModelState):
 
     def postprocess_model_output(self, model_output, input_batch, req_states):
         hidden = model_output.text_hidden_states if isinstance(model_output, OmniOutput) else model_output
-        if (
-            getattr(self.model.vllm_config.model_config, "session_mode", "turn") != "duplex"
-            and self._turn_codes is None
-        ):
-            return hidden, {}
+        is_duplex = getattr(self.model.vllm_config.model_config, "session_mode", "turn") == "duplex"
+        if not is_duplex:
+            live_outputs = self._live_step_outputs(hidden, input_batch)
+            if live_outputs is not None:
+                return hidden, live_outputs
+            if self._turn_codes is None:
+                return hidden, {}
         codes = torch.zeros(
             (input_batch.num_tokens, self.model.num_active_codebooks), dtype=torch.long, device=hidden.device
         )
@@ -101,6 +107,66 @@ class PersonaPlexModelState(OmniModelState):
             codes.index_copy_(0, indices, values[:, : self.model.num_active_codebooks])
             valid.index_fill_(0, indices, True)
         return hidden, {"codes": {"audio": codes}, "meta": {"codec_frame_valid": valid}}
+
+    def _live_step_outputs(self, hidden: torch.Tensor, input_batch) -> dict[str, Any] | None:
+        """Per-request agent codes for the Live sessions in this step's batch.
+
+        A Live frame's depformer step runs in the next frame's ``preprocess``
+        (``live/stage0.py``), so the codes it produced trail by one frame.
+        They are emitted as one entry per batch row, since a Live row's codes
+        have no token axis. None: no Live request in the batch.
+        """
+        live = getattr(self.model, "_personaplex_live_stage0", None)
+        if live is None:
+            return None
+        buffers = self.intermediate_buffer.gather(input_batch)
+        live_rows = {
+            row: str(info["req_id"])
+            for row, info in enumerate(buffers)
+            if isinstance(info, dict) and LIVE_KEY in info and info.get("req_id") is not None
+        }
+        if not live_rows:
+            return None
+        turn_codes = None
+        turn_valid = None
+        if self._turn_codes is not None:
+            # A turn-mode request in the same batch uses the same token axis as
+            # the duplex/turn path; keep its rows aligned with each request.
+            indices, values = self._turn_codes
+            self._turn_codes = None
+            turn_codes = torch.zeros(
+                (input_batch.num_tokens, self.model.num_active_codebooks),
+                dtype=torch.long,
+                device=hidden.device,
+            )
+            turn_valid = torch.zeros(input_batch.num_tokens, dtype=torch.bool, device=hidden.device)
+            turn_codes.index_copy_(0, indices, values[:, : self.model.num_active_codebooks])
+            turn_valid.index_fill_(0, indices, True)
+        spans = self._request_token_spans(input_batch)
+        empty = torch.empty((0, self.model.dep_q), dtype=torch.long, device=hidden.device)
+        per_request: list[torch.Tensor] = []
+        per_valid: list[torch.Tensor] = []
+        preempted: list[bool] = []
+        for row in range(input_batch.num_reqs):
+            request_id = live_rows.get(row)
+            if request_id is not None:
+                codes = live.take_codes(request_id)
+                per_request.append(codes if codes is not None else empty)
+                per_valid.append(torch.tensor([codes is not None], dtype=torch.bool, device=hidden.device))
+                preempted.append(live.is_preempted(request_id))
+                continue
+            start, end = spans[row]
+            per_request.append(turn_codes[start:end] if turn_codes is not None else empty)
+            per_valid.append(
+                turn_valid[start:end]
+                if turn_valid is not None
+                else torch.zeros(0, dtype=torch.bool, device=hidden.device)
+            )
+            preempted.append(False)
+        outputs: dict[str, Any] = {"codes": {"audio": per_request}, "meta": {"codec_frame_valid": per_valid}}
+        if any(preempted):
+            outputs[LIVE_PREEMPTED_KEY] = preempted
+        return outputs
 
     def post_sample(
         self,

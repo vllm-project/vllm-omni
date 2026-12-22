@@ -444,7 +444,7 @@ class TestStateEvictionContract:
         assert talker._should_stop_from_cached_logits(states[0]) is True
         assert talker._should_stop_from_cached_logits(states[1]) is False
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_batched_stop_precompute_sets_audio_collect_cache(self) -> None:
         if not DEVICE_MODULE.is_available():
             pytest.skip("CUDA is required to exercise batched stop D2H precompute")
@@ -495,7 +495,7 @@ class TestStateEvictionContract:
         assert states[1].precomputed_is_stopping is False
         assert states[1].is_stopping is False
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_length_limit_discard_synchronizes_and_clears_pending(self) -> None:
         if not DEVICE_MODULE.is_available():
             pytest.skip("CUDA is required to exercise the stop-mask discard path")
@@ -1364,7 +1364,7 @@ class TestAudioEmitCoalescing:
         assert len(out.multimodal_outputs["model_outputs"]) == 1
         torch.testing.assert_close(out.multimodal_outputs["model_outputs"][0], torch.tensor([1.0, 2.0]))
 
-    @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
     def test_make_omni_output_coalesces_gpu_audio_to_cpu(self) -> None:
         if not DEVICE_MODULE.is_available():
             pytest.skip("CUDA is required to exercise D2H coalescing")

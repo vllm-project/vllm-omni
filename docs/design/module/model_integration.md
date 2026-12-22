@@ -58,6 +58,23 @@ sufficient; an override MUST document the behavioral difference.
 Test registration, checkpoint loading, input conversion, and representative
 model execution. Test shared utilities against more than one integration.
 
+Magenta RealTime 3 is a native single-stage audio-to-audio integration. Its
+official checkpoint is a config-less Flax/Safetensors bundle; the adapter loads
+all 510 learned tensors strictly, keeps per-session codec/attention state
+outside paged KV, and requires FP32 execution. With fixed RVQ decisions, compare
+hidden states, logits and decoded PCM against JAX; independent samplers need
+not generate identical trajectories. The worker captures auxiliary frame graphs
+after loading. Nonterminal scheduler preemption preserves the stream's state;
+terminal cleanup releases its slot and resets the codec and temporal caches.
+
+Ming3's single-stage model state retains a decode-limit decision through the
+extra AudioVAE flush step and copies it with the final PCM output. The marker
+is request-slot state, cleared on admission and snapshotted before slot reuse.
+It distinguishes reaching the effective decode cap from a natural stop-head
+ending without inferring the reason from token counts or synchronizing the GPU
+on each step. The serving adapter maps it to the existing speech error envelope.
+Custom two-stage deployments do not emit this final-PCM marker.
+
 ## Platform-specific model adapters
 
 Drama 3's Ascend attention compatibility, hybrid model state, and FP8 expert

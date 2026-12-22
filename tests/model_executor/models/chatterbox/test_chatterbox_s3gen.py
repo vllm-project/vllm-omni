@@ -220,6 +220,29 @@ def test_one_final_row_is_upstreams_flow_inference(decoder: S3GenDecoder, refere
     assert torch.equal(mel, feat[:, :, prompt_frames:])
 
 
+def test_encoder_attention_returns_the_key_value_cache_without_an_input_cache() -> None:
+    """A first chunk with no ``cache`` gets back its keys and values, as an empty cache of the right shape does.
+
+    The encoder discards the returned cache, but an incremental caller passes
+    it to the next chunk.
+    """
+    from vllm_omni.model_executor.models.chatterbox.s3gen_core.attention import EspnetRelPositionMultiHeadedAttention
+
+    torch.manual_seed(3)
+    attention = EspnetRelPositionMultiHeadedAttention(n_head=2, n_feat=8, dropout_rate=0.0).eval()
+    x = torch.randn(1, 3, 8)
+    pos = torch.randn(1, 5, 8)
+
+    with torch.no_grad():
+        out, cache = attention(x, x, x, pos_emb=pos)
+        shaped_out, shaped_cache = attention(x, x, x, pos_emb=pos, cache=torch.zeros(1, 2, 0, 8))
+        _, k, v = attention.forward_qkv(x, x, x)
+
+    assert cache.shape == (1, 2, 3, 8)
+    assert torch.equal(cache, torch.cat((k, v), dim=-1))
+    assert torch.equal(cache, shaped_cache) and torch.equal(out, shaped_out)
+
+
 def test_the_encoder_is_upstreams_when_nothing_is_padded(decoder: S3GenDecoder) -> None:
     """``UpsampleConformerEncoder.forward`` zeroes padding after its input layer; without padding that is a no-op.
 
@@ -1104,3 +1127,48 @@ def test_streaming_batch_preserves_request_state(decoder: S3GenDecoder) -> None:
             if i != 10:
                 assert torch.equal(changed_state.source, state.source)
                 assert torch.equal(changed_state.speech, state.speech)
+
+
+def test_sinusoidal_pos_emb_preserves_fp32_phase_for_bf16_timesteps() -> None:
+    """1000 * t must be computed in FP32 so BF16 timesteps do not introduce phase errors."""
+    from vllm_omni.model_executor.models.chatterbox.s3gen_core.matcha_decoder import SinusoidalPosEmb
+
+    pos_emb = SinusoidalPosEmb(320)
+    t_bf16 = torch.tensor([0.546875], dtype=torch.bfloat16)
+    t_fp32 = t_bf16.float()
+    out_bf16 = pos_emb(t_bf16)
+    out_fp32 = pos_emb(t_fp32)
+    assert out_bf16.dtype == torch.float32
+    assert torch.allclose(out_bf16, out_fp32, atol=1e-6, rtol=0.0)
+
+
+def test_original_cfm_schedule_matches_mu_dtype_quantized_times() -> None:
+    """Original flow computes the cosine schedule in mu.dtype, then promotes to FP32 in solve_euler."""
+    from vllm_omni.model_executor.models.chatterbox.s3gen_core.flow_matching import CausalConditionalCFM
+
+    seen_t: list[torch.Tensor] = []
+
+    class _CaptureEstimator(nn.Module):
+        dtype = torch.float32
+
+        def attention_inputs(self, mask, dtype):
+            return {}
+
+        def forward(self, x, mask=None, mu=None, t=None, spks=None, cond=None, r=None):
+            seen_t.append(t.clone())
+            return torch.zeros_like(x)
+
+    cfm = CausalConditionalCFM(estimator=_CaptureEstimator())
+    mu = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
+    mask = torch.ones(1, 1, 4, dtype=torch.bfloat16)
+    noised = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
+    spks = torch.zeros(1, 80, dtype=torch.bfloat16)
+    cond = torch.zeros(1, 80, 4, dtype=torch.bfloat16)
+    cfm(mu, mask, n_timesteps=10, noised_mels=noised, spks=spks, cond=cond, meanflow=False)
+
+    expected = torch.linspace(0, 1, 11, dtype=torch.bfloat16)
+    expected = (1 - torch.cos(expected * 0.5 * torch.pi)).float()
+    assert len(seen_t) == 10
+    assert all(t.dtype == torch.float32 for t in seen_t)
+    actual = torch.stack([t[0] for t in seen_t])
+    assert torch.equal(actual, expected[:-1])

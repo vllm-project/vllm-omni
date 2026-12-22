@@ -23,7 +23,11 @@ from vllm_omni.diffusion.layers.adalayernorm import (
     AdaLayerNorm,
 )
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
+]
 
 # Unique channels + eps so the failed keys used here cannot collide with
 # other tests in the same session.

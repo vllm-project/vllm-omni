@@ -26,6 +26,17 @@ def synthetic_audio(mocker):
     return mocker.patch.object(media, "generate_synthetic_audio", return_value={"np_array": waveform})
 
 
+def test_seeded_video_scene_is_reproducible_and_cache_isolated(tmp_path):
+    first = media.generate_synthetic_video(64, 64, 6, seed=2, cache_dir=tmp_path)
+    second = media.generate_synthetic_video(64, 64, 6, seed=2, force_regenerate=True, cache_dir=tmp_path)
+    different = media.generate_synthetic_video(64, 64, 6, seed=3, cache_dir=tmp_path)
+    unseeded = media.generate_synthetic_video(64, 64, 6, cache_dir=tmp_path)
+
+    np.testing.assert_array_equal(first["np_array"], second["np_array"])
+    assert not np.array_equal(first["np_array"], different["np_array"])
+    assert len({first["file_path"], different["file_path"], unseeded["file_path"]}) == 3
+
+
 def test_audio_generation_failure_is_not_cached(mocker, tmp_path):
     failure = RuntimeError("TTS dependency unavailable")
     mocker.patch.object(media, "generate_synthetic_audio", side_effect=failure)

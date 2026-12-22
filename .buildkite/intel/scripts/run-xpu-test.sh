@@ -8,6 +8,10 @@ set -ex
 omni_source_dir=$(git rev-parse --show-toplevel)
 
 : "${VLLM_VERSION:?VLLM_VERSION must be set}"
+# VLLM_VERSION and VLLM_COMMIT are the vLLM release under test, the same pair
+# the CUDA and ROCm builds target. docker/Dockerfile.xpu layers Omni on the
+# vllm-openai-xpu image of that release and asserts its vLLM is that commit.
+: "${VLLM_COMMIT:?VLLM_COMMIT must be set to the full commit of VLLM_VERSION}"
 # Official upstream XPU image. It is published from vllm's own
 # docker/Dockerfile.xpu, which is exactly what build_vllm_base() clones and
 # builds below, so pulling it is equivalent to building the fallback base.
@@ -51,6 +55,7 @@ build_vllm_base() (
     git clone --depth 1 --branch "${VLLM_VERSION}" \
         https://github.com/vllm-project/vllm "${vllm_source_dir}"
 
+    # Upstream's Dockerfile defaults match the published image (Python 3.14).
     local out=("${export_args[@]/'{{IMAGE}}'/${base_image_name}}")
     docker build "${out[@]}" \
         --target vllm-openai \
@@ -89,8 +94,12 @@ resolve_vllm_base() {
 
 resolve_vllm_base
 
-# Try building the docker image
-docker_build "${image_name}" --build-arg "VLLM_BASE=${base_image_name}" --build-arg "VLLM_VERSION=${VLLM_VERSION}"
+# Try building the docker image. The Dockerfile fails the build unless the
+# base's vLLM is VLLM_VERSION at VLLM_COMMIT.
+docker_build "${image_name}" \
+    --build-arg "VLLM_BASE=${base_image_name}" \
+    --build-arg "VLLM_VERSION=${VLLM_VERSION}" \
+    --build-arg "VLLM_COMMIT=${VLLM_COMMIT}"
 
 # Setup cleanup
 remove_docker_container() {
@@ -106,9 +115,9 @@ HF_MOUNT="/root/.cache/huggingface"
 
 # Test budget inside the container; the pipeline gives the broad scope more.
 # Each stage also has its own cap, per job:
-#   pr · 1 card   6+13+28+2 = 49m
+#   pr · 1 card   15+13+28+2 = 58m
 #   pr · 2 cards  10m
-#   broad (both card groups in one step)  49+20+10+15 = 94m
+#   broad (both card groups in one step)  58+20+10+15 = 103m
 # so one runaway stage cannot eat the whole budget, and the stages that run
 # last still get their full cap. Measured end to end in the pr scope:
 # 3m40s dispatch + 10m05s omni + 23m01s core 1-card + 23s mxfp8 on the 1-card
@@ -302,7 +311,10 @@ PY
                 echo "WARNING: ${f} is in xpu-path-tests.txt but no longer exists" >&2
             fi
         done < <(grep -v "^#" .buildkite/intel/xpu-path-tests.txt | grep .)
-        stage "xpu dispatch (no card)" 6m "${one_card}" -n "${XPU_CPU_WORKERS:-8}" \
+        # 15m, not the ~4m it takes alone: its compile, gloo and multi-process
+        # tests slow down 1.5-2x when the other agents on the host are busy,
+        # and 6m timed out at ~98% done in about half of the runs (2026-12-02).
+        stage "xpu dispatch (no card)" 15m "${one_card}" -n "${XPU_CPU_WORKERS:-8}" \
             "${xpu_path[@]}" \
             -m "core_model and cpu and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)"
 

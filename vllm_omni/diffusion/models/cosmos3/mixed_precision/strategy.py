@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from vllm.config.quantization import QuantSpec
-from vllm.model_executor.layers.linear import LinearMethodBase
+from vllm.model_executor.layers.linear import LinearMethodBase, QKVParallelLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod
 from vllm.model_executor.layers.quantization.utils import nvfp4_emulation_utils
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -221,8 +221,14 @@ class Nvfp4W4A4W4A16Strategy(Cosmos3PrecisionStrategy):
                 "select linear_backend='emulation' for emulated W4A4 on GPUs without native FP4"
             )
         global_scale = _nvfp4_global_scale(layer)
-        if global_scale is None or global_scale.numel() != 1:
+        if global_scale is None:
             raise ValueError(f"{module_name} is missing ModelOpt NVFP4 scales")
+        if global_scale.numel() != 1 and not (
+            isinstance(layer, QKVParallelLinear)
+            and global_scale.shape == (3,)
+            and (global_scale == global_scale[0]).all()
+        ):
+            raise ValueError(f"{module_name} requires ModelOpt NVFP4 scales with a single shared global weight scale")
         # Emulation retains row-major block scales; CUTLASS-family kernels
         # swizzle them during post-load processing. Preserve the live layout
         # rather than copying weights or changing the checkpoint-native path.

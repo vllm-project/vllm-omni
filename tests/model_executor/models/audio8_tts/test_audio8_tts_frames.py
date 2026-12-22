@@ -40,6 +40,7 @@ def test_mrv2_emits_audio8_frames_from_current_sample_and_hidden(monkeypatch):
             dtype=torch.bfloat16,
             head_dtype=None,
             enable_prompt_embeds=False,
+            supports_multimodal_inputs=False,
             uses_mrope=False,
             max_model_len=32,
             get_inputs_embeds_size=lambda: _DIM,
@@ -61,7 +62,7 @@ def test_mrv2_emits_audio8_frames_from_current_sample_and_hidden(monkeypatch):
         semantic_code = (semantic_token_id - _SEMANTIC_BEGIN).clamp_min(0)
         return torch.stack((semantic_code, slow_ar_hidden[:, 0].long()), dim=1)
 
-    monkeypatch.setattr(audio8_tts_slow_ar, "Qwen2Model", lambda **_: backbone)
+    monkeypatch.setattr(audio8_tts_slow_ar, "Qwen3Model", lambda **_: backbone)
     monkeypatch.setattr(audio8_tts_slow_ar, "Audio8TTSFastAR", lambda **_: fast_ar)
     monkeypatch.setattr(audio8_tts_slow_ar, "get_pp_group", lambda: SimpleNamespace(is_last_rank=False))
     with set_current_vllm_config(config):

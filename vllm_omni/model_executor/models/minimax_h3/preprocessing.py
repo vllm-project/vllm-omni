@@ -37,6 +37,7 @@ _VIDEO_TAG = 0
 MINIMAX_H3_OUTPUT_SHORT_EDGE = 768
 MINIMAX_H3_OUTPUT_MAX_PIXELS = 768 * 1344
 MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE = 32
+MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE = 2048
 MINIMAX_H3_SUPPORTED_ASPECT_RATIOS = {
     "21:9": 21.0 / 9.0,
     "16:9": 16.0 / 9.0,
@@ -139,8 +140,12 @@ def resolve_minimax_h3_reference_image_shape(
     image: Image.Image,
     *,
     max_area: int | None = None,
+    reference_resize_mode: str | None = None,
 ) -> tuple[int, int]:
-    """Preserve reference resolution, rounding each axis to the 32-pixel grid.
+    """Preserve input size by default, then align both axes to 32 pixels.
+
+    ``max`` caps the short edge at 2048 without upscaling. ``diffusers``
+    scales the short edge to 2048 even for smaller references.
 
     ``max_area`` scales the reference down, keeping its aspect ratio, so its
     pixel area does not exceed the output canvas. Timeline-guided requests use
@@ -152,7 +157,15 @@ def resolve_minimax_h3_reference_image_shape(
         raise OmniClientError(f"reference image aspect ratio must be in [0.4, 2.5], got {width}x{height}")
     if min(width, height) < 256 or max(width, height) > 5760:
         raise OmniClientError(f"reference image dimensions must be in [256, 5760] pixels, got {width}x{height}")
-    scale = 1.0 if max_area is None else min(1.0, math.sqrt(max_area / (width * height)))
+    scale = 1.0
+    if reference_resize_mode is not None:
+        if reference_resize_mode not in ("max", "diffusers"):
+            raise OmniClientError("MiniMax H3 reference_resize_mode must be 'max' or 'diffusers'")
+        scale = MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE / min(width, height)
+        if reference_resize_mode == "max":
+            scale = min(1.0, scale)
+    if max_area is not None:
+        scale = min(scale, math.sqrt(max_area / (width * height)))
     return (
         _align_multiple(width * scale, MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE),
         _align_multiple(height * scale, MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE),

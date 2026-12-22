@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from typing import Any
 
@@ -50,26 +50,16 @@ def _set_forward_context_dp_metadata(num_tokens: int) -> None:
 
 
 class FusedMoE:
-    """Adapter that configures the upstream FusedMoE ``MoERunner`` for diffusion models.
+    """Build a platform diffusion MoE runner, falling back to the vLLM factory.
 
-    Upstream commit dc68bd8c41 refactored FusedMoE from a class (``nn.Module``)
-    into a factory function that returns a ``MoERunner`` instance, whose expert
-    weights live in a ``routed_experts`` submodule
-    (``...experts.routed_experts.w13_weight`` / ``...w2_weight``).
-
-    This adapter builds that runner, installs the diffusion forward-context
-    setup and additional platform hooks, and returns the runner *directly* from
-    ``__new__`` so the parent MoE block registers it as a real ``nn.Module``
-    submodule.
-
-    Returning the runner (rather than wrapping it in a plain object that holds it
-    in an attribute) is required for correctness: a non-Module wrapper hides the
-    runner's parameters from ``named_parameters()``, so ``load_weights`` cannot
-    find ``...experts.routed_experts.w13_weight`` and raises ``KeyError`` during
-    weight loading.
+    Return the module directly so model weight loaders see routed expert parameters
+    at the same paths on every platform. Native vLLM runners require context hooks.
     """
 
     def __new__(cls, *, prefix: str = "", **kwargs: Any) -> Any:
+        runner = current_omni_platform.create_diffusion_fused_moe(prefix=prefix, **kwargs)
+        if runner is not None:
+            return runner
         current_omni_platform.prepare_diffusion_op_runtime("fused_moe")
 
         # Current vLLM FusedMoE handles output reduction internally.

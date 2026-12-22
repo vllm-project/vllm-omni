@@ -567,9 +567,11 @@ def get_pip_packages(run_lambda, patterns=None):
             print("uv is set")
             cmd = ["uv", "pip", "list", "--format=freeze"]
         else:
-            raise RuntimeError("Could not collect pip list output (pip or uv module not available)")
+            return None
 
         out = run_and_read_all(run_lambda, cmd)
+        if out is None:
+            return None
         return "\n".join(line for line in out.splitlines() if _matches_package_pattern(line, patterns))
 
     pip_version = "pip3" if sys.version[0] == "3" else "pip"

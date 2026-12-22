@@ -951,3 +951,32 @@ def test_vae_encode_patch_does_not_hide_other_errors(monkeypatch: pytest.MonkeyP
         vae.encode("image")
     assert vae.encode_calls == [False]
     assert vae.use_tiling is True
+
+
+def test_prefix_shard_patch_opts_transformer_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_qwen_image_21_patch(monkeypatch)
+    transformer = SimpleNamespace(shard_prefill_prefix=False)
+    module.enable_prefill_prefix_shard(SimpleNamespace(transformer=transformer))
+    assert transformer.shard_prefill_prefix is True
+
+
+def test_prefix_shard_patch_ignores_models_without_the_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_qwen_image_21_patch(monkeypatch)
+    transformer = SimpleNamespace()
+    module.enable_prefill_prefix_shard(SimpleNamespace(transformer=transformer))
+    assert not hasattr(transformer, "shard_prefill_prefix")
+    module.enable_prefill_prefix_shard(SimpleNamespace())
+
+
+def test_qwen_image_21_patches_enable_prefix_shard(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_qwen_image_21_patch(monkeypatch)
+    calls: list[str] = []
+    monkeypatch.setattr(module, "apply_rotary_patches", lambda: calls.append("rotary"))
+    monkeypatch.setattr(module, "apply_text_encoder_dtype", lambda model, config: calls.append("dtype"))
+    monkeypatch.setattr(module, "apply_vae_encode_tiling_patch", lambda model, config: calls.append("vae"))
+
+    transformer = SimpleNamespace(shard_prefill_prefix=False)
+    module.apply_qwen_image_21_patches(SimpleNamespace(transformer=transformer), None)
+
+    assert transformer.shard_prefill_prefix is True
+    assert calls == ["rotary", "dtype", "vae"]

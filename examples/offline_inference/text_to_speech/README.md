@@ -20,20 +20,22 @@ list of supported architectures across all modalities, see
 | Chatterbox Turbo / Original | `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox` | 2 (AR + S3Gen/HiFT) | ✓ (no transcript) | ✓ (async chunk) | English; Original CFG / exaggeration | 24 kHz |
 | CosyVoice3 | `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | 2 (talker + code2wav) | ✓ | ✓ | — | 24 kHz |
 | Confucius4-TTS | `netease-youdao/Confucius4-TTS` | 2 (talker + S2A diffusion/BigVGAN) | ✓ (required) | — | 14 languages (`--lang`) | 22.05 kHz |
-| Fish Audio Drama 3 | `fishaudio/drama-3` | 2 (AR + DAC codec) | ✓ | ✓ (online) | speaker and event tags; no example script | 44.1 kHz |
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | dual-AR | ✓ | ✓ | — | 44.1 kHz |
 | Gepard-1.0 | `nineninesix/gepard-1.0` | single (native AR + NanoCodec) | — (zero-shot; cloning later) | ✓ (online) | zero-shot | 22.05 kHz |
 | GLM-TTS | `zai-org/GLM-TTS` | 2 (AR + DiT) | ✓ (required) | ✓ | — | 24 kHz |
 | Ming-omni-tts | `inclusionAI/Ming-omni-tts-0.5B` | 2 (AR + audio VAE) | ✓ | ✓ | style / IP / dialect / TTA / podcast | 44.1 kHz |
 | Ming-flash-omni-TTS | `Jonathan1909/Ming-flash-omni-2.0` | single (talker only) | — (caption-controlled) | — | style / IP / basic captions | 44.1 kHz |
 | MOSS-TTS-Nano | `OpenMOSS-Team/MOSS-TTS-Nano` | single (AR + codec) | ✓ (required) | ✓ | voice_clone, continuation | 48 kHz |
+| Miso TTS | `MisoLabs/MisoTTS` | 2 (talker + Mimi) | — (speaker id) | ✓ | multi-speaker ids | 24 kHz |
 | OmniVoice | `k2-fsa/OmniVoice` | 2 (gen + dec) | ✓ | — | voice design, language hint | 24 kHz |
 | Qwen3-TTS | `Qwen/Qwen3-TTS-12Hz-1.7B-{CustomVoice,VoiceDesign,Base}` | 2 (talker + code2wav) | ✓ (Base) | ✓ | 3 task variants | 24 kHz |
-| VibeVoice-1.5B | `vibevoice/VibeVoice-1.5B-hf` | 1 (LLM_AR, eager) | ✓ (optional) | — | offline only; no example script (use `vllm_omni.model_executor.models.vibevoice.prompt`) | 24 kHz |
+| VibeVoice-1.5B | `vibevoice/VibeVoice-1.5B-hf` | 1 (LLM_AR, eager) | ✓ (optional) | — | requires the retired V1 runner | 24 kHz |
 | VoxCPM2 | `openbmb/VoxCPM2` | single (native AR) | ✓ | ✓ (online) | continuation | 48 kHz |
 | IndexTTS-2 | `IndexTeam/IndexTTS-2` | 2 (AR talker + S2Mel DiT + BigVGAN) | ✓ (required) | — | emotion control (`--emo-audio`, `--emo-text`, `--emo-vector`) | 22.05 kHz |
 | IndexTTS-2.5 | native `checkpoints/` bundle | 2 (AR talker + EnhancedCodec + S2Mel DiT + BigVGAN) | ✓ (required) | — | multilingual (`--lang`) + emotion control | 22.05 kHz |
 | Voxtral TTS | `mistralai/Voxtral-4B-TTS-2603` | varies | ✓ | ✓ | voice presets | 24 kHz |
+
+For the earlier Fish Audio deployment, see [Drama 3](#fish-audio-drama-3).
 
 ## Chatterbox Turbo and Original
 
@@ -308,6 +310,10 @@ Text → [Stage 0: AR] → Speech Tokens → [Stage 1: DiT + HiFT] → Audio (24
 
 ## Fish Audio Drama 3
 
+On vLLM 0.34, the default profile resolves both the AR and DAC stages to Model
+Runner V2. End-to-end speech generation with this profile is unvalidated.
+The following example documents the earlier deployment.
+
 35B-total / 3B-active MoE TTS at 44.1 kHz with the same DAC codec stage as
 Fish Speech S2 Pro. There is no separate example script: build the request
 with `additional_information` and size the placeholder prompt with
@@ -507,6 +513,34 @@ python examples/offline_inference/text_to_speech/moss_tts_nano/end2end.py \
 - Default `--max-new-frames 375` ≈ 14 s of audio; raise for longer outputs.
 - `--ref-text` is rejected in `voice_clone` mode and required only with `--mode continuation`.
 - Run `--help` for the full sampling-knob surface (`--audio-temperature`, `--audio-top-k`, `--audio-top-p`, `--text-temperature`).
+
+---
+
+## Miso TTS
+
+8B Llama 3.2 backbone + 300M codebook decoder (talker stage), then Mimi codec decode (stage 1) at 24 kHz with ``async_chunk`` streaming like Qwen3-TTS.
+
+### Prerequisites
+
+```bash
+uv pip install -e ".[miso_tts]"
+```
+
+### Quick start
+
+```bash
+python examples/offline_inference/text_to_speech/miso_tts/end2end.py \
+    --text "I'm just honestly not that into him, you know?" \
+    --speaker 0 \
+    --output miso_out.wav
+```
+
+### Notes
+
+- Deploy config: `vllm_omni/deploy/miso_tts.yaml` is loaded by default (sets `hf_overrides` when the HF repo lacks `config.json`); pass `--deploy-config` to override.
+- Default `--max-generation-frames 125` ≈ 10 s of audio (80 ms per frame).
+- Online serving: pass OpenAI `voice` as the speaker id string (`"0"`, `"1"`).
+- Optional multi-turn context can be supplied offline via `additional_information["context"]` (list of `{text, speaker, audio}`).
 
 ---
 
@@ -938,7 +972,7 @@ python examples/offline_inference/text_to_speech/breeze_tts_2/end2end.py \
 
 ## VibeVoice
 
-Single-stage eager offline TTS for the native Transformers checkpoint `vibevoice/VibeVoice-1.5B-hf` (single speaker, 24 kHz mono). There is no example script; build the prompt with the model's helper:
+This example requires Model Runner V1. VibeVoice offline TTS is unavailable with vLLM 0.34. The historical example uses the native Transformers checkpoint `vibevoice/VibeVoice-1.5B-hf` (single speaker, 24 kHz mono).
 
 ```python
 import soundfile as sf

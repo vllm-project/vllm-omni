@@ -19,6 +19,7 @@ RUNNER = Path(".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh")
     ("overrides", "expected_status", "executes_tests"),
     [
         ({}, 0, True),
+        ({"CLOCK_SHIFT": "1"}, 0, True),
         ({"ROCM_DIFFUSION_RUN_LEVEL": "core_model"}, 0, True),
         ({"COLLECTED": "0"}, 1, False),
         ({"COLLECTED": "4"}, 1, False),
@@ -41,6 +42,7 @@ RUNNER = Path(".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh")
     ],
     ids=[
         "pass",
+        "wall-clock-correction",
         "core-model-run-level",
         "empty-collection",
         "missing-case",
@@ -67,6 +69,10 @@ def test_nightly_runner_fails_closed(
 ):
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
+    proc = tmp_path / "proc/100"
+    proc.mkdir(parents=True)
+    proc.joinpath("stat").write_text("100 (bash) S 1 " + "0 " * 17 + "1000", encoding="utf-8")
+    leak_stat = "200 (python) S 1 " + "0 " * 17 + "2000"
 
     def executable(name: str, body: str) -> None:
         path = fake_bin / name
@@ -81,13 +87,19 @@ def test_nightly_runner_fails_closed(
         "python3",
         'if [[ "$#" == 2 && "$1" == - && "$2" != *.xml ]]; then cat >/dev/null; exit 0; fi\n'
         'if [[ "${1:-}" == -m ]]; then exit 0; fi\n'
+        'if [[ "${1:-}" == *check_process_cleanup.py && "${2:-}" == snapshot ]]; then\n'
+        '  exec "$REAL_PYTHON" "$@" --proc-root "$STATE/proc"; fi\n'
         'exec "$REAL_PYTHON" "$@"\n',
     )
     executable(
         "ps",
         'if [[ -f "$STATE/ps-called" ]]; then\n'
         '  if [[ "$PS_FAILURE" == 1 ]]; then exit 1; fi\n'
-        '  if [[ "$LEAK" == 1 ]]; then echo "200 1 Mon Nov 2 10:00:01 2026 S python leaked-server"; fi\n'
+        '  if [[ "$LEAK" == 1 ]]; then\n'
+        '    mkdir -p "$STATE/proc/200"\n'
+        f'    printf "%s\\n" "{leak_stat}" > "$STATE/proc/200/stat"\n'
+        "  fi\n"
+        '  if [[ "$CLOCK_SHIFT" == 1 ]]; then echo "100 1 Mon Nov 2 09:59:59 2026 S bash baseline"; exit 0; fi\n'
         "fi\n"
         'echo "100 1 Mon Nov 2 10:00:00 2026 S bash baseline"\n'
         'touch "$STATE/ps-called"\n',
@@ -138,6 +150,7 @@ def test_nightly_runner_fails_closed(
         "TIMEOUT_STATUS": "0",
         "LEAK": "0",
         "PS_FAILURE": "0",
+        "CLOCK_SHIFT": "0",
         "ROCM_DIFFUSION_RUN_LEVEL": "full_model",
         **overrides,
     }

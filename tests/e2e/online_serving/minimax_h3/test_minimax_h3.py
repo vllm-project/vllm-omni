@@ -21,10 +21,29 @@ from vllm_omni.platforms import current_omni_platform
 
 MODEL = os.environ.get("VLLM_TEST_MINIMAX_H3_MODEL", "MiniMaxAI/MiniMax-H3")
 UPSCALER = os.environ.get("VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER")
-pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.full_model, pytest.mark.diffusion]
 
 
-@pytest.mark.skipif(not UPSCALER, reason="set VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER to the real upscaler checkpoint")
+@pytest.fixture(scope="module")
+def omni_server(request: pytest.FixtureRequest, run_level: str):
+    import json
+
+    from tests.helpers.fixtures.runtime import omni_fixture_lock
+    from tests.helpers.runtime import iter_omni_server
+
+    from ._common import download_latent_upscaler
+
+    path = download_latent_upscaler()
+    params = request.param
+    server_args = list(params.server_args or [])
+    index = server_args.index("--additional-config")
+    config = json.loads(server_args[index + 1])
+    config["latent_upscaler_path"] = path
+    server_args[index + 1] = json.dumps(config)
+    request.param = params._replace(server_args=server_args)
+    yield from iter_omni_server(request, run_level, omni_fixture_lock)
+
+
 @pytest.mark.parametrize(
     "omni_server",
     [
@@ -63,6 +82,9 @@ pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
                     json.dumps({"latent_upscaler_path": UPSCALER, "latent_upscaler_dtype": "bf16"}),
                 ],
                 env_dict={"VLLM_WORKER_MULTIPROC_METHOD": "spawn"},
+                init_timeout=1800,
+                # Stage 0 loads the H3 encoder; the fixture otherwise passes the 600 s stage default.
+                stage_init_timeout=1800,
             ),
             id="minimax_h3_latent_upscale_refine_tp2",
         ),
@@ -72,8 +94,8 @@ pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
 @pytest.mark.parametrize(
     "task",
     [
-        pytest.param("t2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)),
-        pytest.param("fl2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)),
+        pytest.param("t2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)),
+        pytest.param("fl2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)),
     ],
 )
 def test_latent_upscale_and_refine(

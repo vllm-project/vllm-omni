@@ -53,6 +53,7 @@ from vllm.config import VllmConfig
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.model_executor.models.chatterbox.s3gen_core.decoder import ConditionalDecoder
+from vllm_omni.model_executor.models.chatterbox.s3gen_core.flat_decoder import FlowMirror
 from vllm_omni.model_executor.models.chatterbox.s3gen_core.flow import CausalMaskedDiffWithXvec
 from vllm_omni.model_executor.models.chatterbox.s3gen_core.flow_matching import CausalConditionalCFM
 from vllm_omni.model_executor.models.chatterbox.s3gen_core.upsample_encoder import UpsampleConformerEncoder
@@ -154,6 +155,8 @@ def flow_mels(
     n_timesteps: int,
     meanflow: bool,
     noise: torch.Tensor,
+    *,
+    mirror: FlowMirror | None = None,
 ) -> list[torch.Tensor]:
     """Mels for a batch of token rows in one flow call.
 
@@ -174,12 +177,18 @@ def flow_mels(
         noise: Shape (B, 80, F), the noise every frame of the flow's input
             starts from, prompt frames included. ``S3GenDecoder`` takes it by
             position from its buffer; upstream's ``flow_inference`` draws it.
+        mirror: The flow's CUDA execution mirror, or None to run ``flow`` itself.
+
+    Frames past the longest valid row are zero in every row, and the
+    left-causal convolutions and masked attention never read them, so they
+    are trimmed before the flow's solver runs.
 
     Returns:
         B mels of shape (1, 80, F_i) with ``F_i = 2 * N_i``, minus the
         lookahead's six frames when not final: the generated frames only.
     """
-    device = flow.input_embedding.weight.device
+    exec_flow = mirror.flow if mirror is not None else flow
+    device = exec_flow.input_embedding.weight.device
     ratio = flow.token_mel_ratio
     prompt_lens = [ref.prompt_token.shape[1] for ref in references]
     row_lens = [prompt + row.numel() for prompt, row in zip(prompt_lens, tokens, strict=True)]
@@ -187,31 +196,44 @@ def flow_mels(
         length * ratio - (0 if final else flow.pre_lookahead_len * ratio)
         for length, final in zip(row_lens, finalize, strict=True)
     ]
+    max_valid = max(valid)
+    all_valid = all(v == max_valid for v in valid)
+    all_rows_equal = all(rl == row_lens[0] for rl in row_lens)
 
     token = nn.utils.rnn.pad_sequence(
         [torch.cat([ref.prompt_token[0], row]) for ref, row in zip(references, tokens, strict=True)],
         batch_first=True,
     )
     token_len = torch.tensor(row_lens, device=device)
-    embedding = flow.spk_embed_affine_layer(
-        nn.functional.normalize(torch.cat([ref.embedding for ref in references]), dim=1)
-    )
+    spk_in = nn.functional.normalize(torch.cat([ref.embedding for ref in references]), dim=1)
+    if mirror is not None and spk_in.dtype != mirror.dtype:
+        spk_in = spk_in.to(mirror.dtype)
+    embedding = exec_flow.spk_embed_affine_layer(spk_in)
     # The encoder zeroes padded positions itself after its input projection.
-    h = flow.encoder_proj(flow.encoder(flow.input_embedding(token), token_len))
+    enc_in = exec_flow.input_embedding(token)
+    enc_out = exec_flow.encoder(enc_in, token_len, all_valid=all_rows_equal)
+    h = exec_flow.encoder_proj(enc_out)[:, :max_valid]
+    noise = noise[:, :, :max_valid]
 
-    frames = torch.arange(h.shape[1], device=device)
-    mask = (frames[None, :] < torch.tensor(valid, device=device)[:, None]).unsqueeze(1).to(h)
+    if all_valid and h.is_cuda:
+        mask = None
+    else:
+        frames = torch.arange(max_valid, device=device)
+        mask = (frames[None, :] < torch.tensor(valid, device=device)[:, None]).unsqueeze(1).to(h)
     conds = torch.zeros_like(h)
     for i, ref in enumerate(references):
-        conds[i, : prompt_lens[i] * ratio] = ref.prompt_feat[0]
+        pf = ref.prompt_feat[0]
+        conds[i, : prompt_lens[i] * ratio] = pf.to(h.dtype) if pf.dtype != h.dtype else pf
     feat, _ = flow.decoder(
         mu=h.transpose(1, 2).contiguous(),
         mask=mask,
         spks=embedding,
-        cond=conds.transpose(1, 2),
+        cond=conds.transpose(1, 2).contiguous(),
         n_timesteps=n_timesteps,
         noised_mels=noise,
         meanflow=meanflow,
+        estimator=mirror.estimator if mirror is not None else None,
+        estimator_dtype=mirror.dtype if mirror is not None else None,
     )
     return [feat[i : i + 1, :, prompt_lens[i] * ratio : valid[i]] for i in range(len(tokens))]
 
@@ -328,6 +350,53 @@ class S3GenDecoder(nn.Module):
         # One entry per request mid-stream, keyed by the scheduler's request
         # id. No lock: forward and on_requests_finished run on one thread.
         self.streams: dict[str, StreamState] = {}
+        self._flow_mirror: FlowMirror | None = None
+        self.flow.register_load_state_dict_post_hook(lambda _module, _keys: self.invalidate_flow_mirror())
+
+    def invalidate_flow_mirror(self) -> None:
+        """Drop the flow mirror, so the next decode copies the current weights."""
+        self._flow_mirror = None
+
+    def process_weights_after_loading(self) -> None:
+        """Fill the flow mirror from the weights vLLM just loaded.
+
+        vLLM calls this after the initial load and after every in-place
+        reload, including kernel-format reloads that copy into the parameters
+        without ``load_state_dict``. An existing mirror is refilled in place,
+        so its tensors keep their addresses. Otherwise the mirror is built
+        here, and loading accounts for its memory on CUDA.
+        """
+        mirror = self._flow_mirror
+        if mirror is not None and mirror.fits(self.flow, self.config.flow_dtype):
+            mirror.refill(self.flow)
+        else:
+            self._get_flow_mirror(ignore_training=True)
+
+    def _get_flow_mirror(self, *, ignore_training: bool = False) -> FlowMirror | None:
+        """The flow's CUDA execution mirror, built from the current weights on first use.
+
+        The mirror is not a submodule, so ``state_dict()`` does not change.
+        Loading weights into the flow, alone or through this decoder, drops it.
+        A mirror on another device or in another ``flow_dtype`` is rebuilt,
+        and one left over when the flow moves off CUDA is dropped.
+
+        Args:
+            ignore_training: Build the mirror even in training mode, as
+                ``process_weights_after_loading`` does.
+
+        Returns:
+            The mirror, or None off CUDA and in training mode.
+        """
+        if not self.flow.input_embedding.weight.is_cuda or not current_omni_platform.is_cuda():
+            self._flow_mirror = None
+            return None
+        if self.training and not ignore_training:
+            return None
+        if self._flow_mirror is None or not self._flow_mirror.fits(self.flow, self.config.flow_dtype):
+            # Drop the old mirror first, so two never share the device.
+            self._flow_mirror = None
+            self._flow_mirror = FlowMirror(self.flow, self.config.flow_dtype)
+        return self._flow_mirror
 
     def vocode(self, mels: list[torch.Tensor], cache: torch.Tensor) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         """HiFT over B mels, one call per mel length.
@@ -366,6 +435,9 @@ class S3GenDecoder(nn.Module):
         frames | utterance region, the frames of the row's tokens by their
         position in the utterance | zero padding]``. The appended silence
         tokens continue the positions.
+
+        Only the flow runs in ``flow_dtype``: on the mirror on CUDA, under
+        autocast elsewhere. HiFT stays in FP32.
 
         Args:
             chunks: The step's chunks, one per request.
@@ -410,11 +482,11 @@ class S3GenDecoder(nn.Module):
             offsets.append(chunk.token_offset)
             # (F_i, 80), the layout pad_sequence pads.
             noise.append(torch.cat([self.flow_noise[0, :, :prompt_frames], self.flow_noise[0, :, start:end]], dim=1).T)
-        # HiFT is FP32-only; only the flow runs under autocast.
+        mirror = self._get_flow_mirror()
         with torch.autocast(
             device_type=self.flow_noise.device.type,
             dtype=torch.bfloat16,
-            enabled=self.config.flow_dtype == "bfloat16",
+            enabled=mirror is None and self.config.flow_dtype == "bfloat16",
         ):
             mels = flow_mels(
                 self.flow,
@@ -424,6 +496,7 @@ class S3GenDecoder(nn.Module):
                 self.config.n_cfm_timesteps,
                 self.config.meanflow,
                 nn.utils.rnn.pad_sequence(noise, batch_first=True).transpose(1, 2),
+                mirror=mirror,
             )
         return [mel[:, :, offset * ratio :].float() for mel, offset in zip(mels, offsets, strict=True)]
 
@@ -718,3 +791,13 @@ class ChatterboxS3Gen(S3GenDecoder):
         state = {name: tensor for name, tensor in weights if not name.startswith(REFERENCE_ENCODER_PREFIXES)}
         self.load_state_dict(state, strict=True)
         return set(state)
+
+    def capture_auxiliary_graphs(self) -> None:
+        """Load the varlen attention kernel before the stage serves; captures no graph.
+
+        The worker calls this hook once ``load_model`` has returned, also with
+        ``enforce_eager``.
+        """
+        mirror = self._get_flow_mirror()
+        if mirror is not None:
+            mirror.estimator.warm_up_varlen()

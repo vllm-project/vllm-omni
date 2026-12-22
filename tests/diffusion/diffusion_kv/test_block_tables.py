@@ -13,8 +13,8 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
+from vllm_omni.diffusion.attention.layer import DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv import model_runner_backend as model_runner_backend_module
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.metadata import (
@@ -62,7 +62,7 @@ def test_cache_layer_registration_installs_adapters_with_ulysses_local_geometry(
     )
     unrelated = object()
     vllm_config.compilation_config.static_forward_context.update({"layer-0": layer, "unrelated": unrelated})
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=16,
         num_kv_heads=4,
         head_size=8,
@@ -102,7 +102,7 @@ def test_cache_layer_registration_rejects_backend_without_paged_support() -> Non
     layer = SimpleNamespace(
         attn_backend=SimpleNamespace(supports_paged_kv=False, get_name=lambda: "SDPA"),
     )
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=16,
         num_kv_heads=4,
         head_size=8,
@@ -126,7 +126,7 @@ def test_cache_layer_registration_resolves_platform_paged_hooks(monkeypatch: pyt
     )
 
     with pytest.raises(NotImplementedError, match="no paged BlockTables"):
-        backend.register_kv_cache_layers({"layer-0": (object(), Mock(spec=FullAttentionSpec))})
+        backend.register_kv_cache_layers({"layer-0": (object(), Mock(spec=DiffusionFullAttentionSpec))})
 
 
 @pytest.mark.parametrize(
@@ -160,6 +160,16 @@ class _FakeSpec:
     def max_num_blocks_per_req(self, vllm_config: object, max_len: int) -> int:
         self.capacity_calls.append((vllm_config, max_len))
         return math.ceil(max_len / self.block_size)
+
+
+class _FakeGroup:
+    def __init__(self, layer_names: list[str], spec: _FakeSpec) -> None:
+        self.layer_names = layer_names
+        self.kv_cache_spec = spec
+        self.block_size = spec.block_size
+
+    def max_num_blocks_per_req(self, vllm_config: object, max_len: int) -> int:
+        return self.kv_cache_spec.max_num_blocks_per_req(vllm_config, max_len)
 
 
 class _FakeStagedTable:
@@ -352,8 +362,8 @@ def _runner(
     config = SimpleNamespace(
         num_blocks=32,
         kv_cache_groups=[
-            SimpleNamespace(layer_names=["layer-0"], kv_cache_spec=_FakeSpec(4)),
-            SimpleNamespace(layer_names=["layer-1"], kv_cache_spec=_FakeSpec(8)),
+            _FakeGroup(["layer-0"], _FakeSpec(4)),
+            _FakeGroup(["layer-1"], _FakeSpec(8)),
         ],
     )
     backend.initialize_kv_cache(config)
@@ -426,8 +436,8 @@ def test_initialize_failure_does_not_publish_partial_cache_state(
     config = SimpleNamespace(
         num_blocks=32,
         kv_cache_groups=[
-            SimpleNamespace(layer_names=["layer-0"], kv_cache_spec=_FakeSpec(4)),
-            SimpleNamespace(layer_names=["layer-1"], kv_cache_spec=_FakeSpec(8)),
+            _FakeGroup(["layer-0"], _FakeSpec(4)),
+            _FakeGroup(["layer-1"], _FakeSpec(8)),
         ],
     )
 

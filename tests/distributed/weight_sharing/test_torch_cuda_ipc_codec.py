@@ -289,7 +289,18 @@ def device_identity(codec_module, monkeypatch, mocker):
     process.getpid.return_value = 101
     monkeypatch.setattr(codec_module, "os", process, raising=False)
     monkeypatch.setattr(codec_module, "_validated_gpu_uuids", set(), raising=False)
+    # NVML validation is the NVIDIA path; ROCm images report a HIP version.
+    monkeypatch.setattr(torch.version, "hip", None)
     return properties, nvml, process
+
+
+def test_rocm_device_uuid_skips_nvml(codec_module, device_identity, monkeypatch):
+    properties, nvml, _ = device_identity
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+
+    assert codec_module._device_uuid(0) == _GPU_UUID
+    properties.assert_called_once_with(0, ("uuid",), init_cuda=True)
+    nvml.nvmlInit.assert_not_called()
 
 
 def test_device_uuid_caches_success_per_process_and_physical_gpu(codec_module, device_identity, mocker):

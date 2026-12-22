@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Hashable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from importlib import import_module
@@ -36,6 +36,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
     DuplexOutputContext,
     DuplexOutputDecision,
+    DuplexToolExchange,
     ToolCallAbandonReason,
     abandoned_tool_call_notice,
 )
@@ -43,14 +44,24 @@ from vllm_omni.engine.duplex.contracts import (
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
+    from vllm_omni.config.omni_config import StageConfigType
     from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig
     from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
+    from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
     from vllm_omni.engine.duplex.session.history_calibration import HistoryCalibrationPolicy
     from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
     from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment, ToolCallOrigin, ToolCallSettlement
 
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True)
+class DuplexResponseCommit:
+    """Settle the runtime and attach tool steps to the same stored answer."""
+
+    runtime_config: dict[str, object]
+    tool_exchanges: tuple[DuplexToolExchange, ...]
 
 
 class DuplexRuntimeConfigError(ValueError):
@@ -146,6 +157,10 @@ class PcmAppendReservation(ABC):
 
 
 class PcmAppendBuffer(ABC):
+    def joint_frame_bytes(self, frames: object) -> int:
+        """Bytes retained alongside PCM that must not advance the audio clock."""
+        return 0
+
     @property
     @abstractmethod
     def pending_byte_count(self) -> int: ...
@@ -419,6 +434,10 @@ class DuplexUnitOutputs:
 class DuplexDataPlane(ABC):
     """Projects raw stage outputs of one model into internal duplex events."""
 
+    def final_stage0_is_listen(self, output: object) -> bool:
+        """Read a final Stage0 unit's listen outcome before projecting it on the session mailbox."""
+        return False
+
     @abstractmethod
     def begin_request(self, request_id: str) -> None: ...
 
@@ -464,6 +483,7 @@ class PartialStageForward:
     close_only: bool = False
     queue_close_after: bool = False
     source_stage_id: int | None = None
+    target_stage_id: int | None = None
 
 
 def duplex_text_history(conversation: Iterable[Mapping[str, object]]) -> tuple[tuple[str, str], ...]:
@@ -503,11 +523,14 @@ class DuplexAuxiliaryPolicy:
     ``source_key`` must remain unchanged when unrelated input is appended so
     that observation traffic cannot reset retries for the same failed work.
     ``allow_during_response`` permits queueing alongside ordinary responses;
-    pending or active user interactions still take priority.
+    pending or active user interactions still take priority. An explicit
+    ``after_interaction_stage`` permits work on that stage once the bound user
+    request has finished there, while later stages continue the response.
     """
 
     source_key: Hashable
     allow_during_response: bool = False
+    after_interaction_stage: int | None = None
 
 
 @dataclass(frozen=True)
@@ -549,6 +572,7 @@ class DuplexModelPlugin(ABC):
 
     projects_intermediate_outputs: bool = False
     supports_auxiliary_requests: bool = False
+    refresh_auxiliary_policy_while_running: bool = True
     #: Whether sessions of this model may set ``extra_body.clock == "input"``;
     #: otherwise such a session is refused (``input_clock_unsupported``).
     #: MiniCPM-o 4.5 opts in. A plugin opts in once ``unit_decision`` /
@@ -570,15 +594,7 @@ class DuplexModelPlugin(ABC):
     #: its input's acknowledgement was fixed and is reported with the next
     #: client input; a plugin that relies on those paths does not opt in yet.
     supports_input_clock: bool = False
-    #: Input modalities an input-clocked session of this model accepts, or
-    #: ``None`` for the model's usual ones. A model whose committed turn can
-    #: split into several Stage-0 submissions for some modality (vision units
-    #: it replays separately, ``PcmAppendBuffer.prepare_commit_prefix``) is
-    #: not accounted for by the clock when that commit is deferred behind a
-    #: response, so it names the other modalities here: the session is created
-    #: without the rest (``apply_input_clock_capabilities``) and an append
-    #: carrying one of them is refused (``invalid_input_modality``) and
-    #: acknowledged as rejected.
+    input_audio_channels: int = 1
     input_clock_input_modalities: frozenset[str] | None = None
     plugin_id: str = ""
     private_runtime_config_keys: frozenset[str] = frozenset()
@@ -600,6 +616,10 @@ class DuplexModelPlugin(ABC):
     def configure_pipeline(self, pipeline_config: PipelineConfig) -> None:
         """Bind model policy to the resolved deployment topology before admission."""
         self._pipeline_config = pipeline_config
+
+    def configure_resolved_stages(self, stages: Sequence[StageConfigType], *, local_full_pipeline: bool) -> None:
+        """Configure model-owned stage options after deployment resolution and before worker startup."""
+        del stages, local_full_pipeline
 
     def deployment_capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         """Resolve model capabilities against the topology bound at startup.
@@ -700,6 +720,22 @@ class DuplexModelPlugin(ABC):
         model. None leaves the shared probe unchanged.
         """
         return None
+
+    def action_capture_stage_ids(self) -> frozenset[int]:
+        """Stages whose per-step segment deliveries carry action-capture payloads.
+
+        With per-session ``action_capture`` on, every unit-bearing (not
+        finished) segment delivery of these stages must carry a capture
+        payload; one without it is the session-fatal ``action_capture_invalid``.
+        A finished delivery closes its segment and carries a payload only when
+        its final step sampled a token. Models that never set
+        ``supports_action_capture`` keep the empty default. The guarantee is
+        per delivery: a model emits one payload per decode step, keyed by the
+        model-side ``seq`` and stamped with the unit's counter, and the ledger
+        folds a unit's steps into one record; a mid-segment poll without a
+        payload surfaces as a missing-payload failure.
+        """
+        return frozenset()
 
     # ---- engine policy (was DuplexRuntimeExtension) ----
 
@@ -915,6 +951,10 @@ class DuplexModelPlugin(ABC):
         """Stages that keep a turn-commit request open across downstream segments."""
         del stage_count
         return frozenset()
+
+    # A resident request can restart its draining stages for each utterance.
+    # Opt in when those stages form an independent async-chunk chain.
+    isolate_draining_requests: bool = False
 
     def draining_stage_ids(self, *, stage_count: int) -> frozenset[int]:
         """Output stages that may keep running after the next user turn starts.
@@ -1168,15 +1208,20 @@ class DuplexModelPlugin(ABC):
         *,
         call_id: str,
         history_len: int,
+        source_id: int | None = None,
     ) -> dict[str, object] | None:
-        """Record where this call sat in session history when it was published.
+        """Record the source of a published call for later result insertion.
 
-        The session calls this from ``function_call.done``, before a later user
-        turn can grow the history. A plugin that splices the result back into
-        that history stores the length in its own runtime. The default keeps
-        nothing.
+        A non-resumable request with a history snapshot supplies its submitted
+        position and source ID. Other calls use the live history at publication.
         """
         del runtime_config, call_id, history_len
+        return None
+
+    def prune_tool_followups(
+        self, runtime_config: Mapping[str, object], *, history_source_ids: Callable[[], set[int]]
+    ) -> Mapping[str, object] | None:
+        """Drop obsolete waiting results before a bare response.create, or return None for no change."""
         return None
 
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
@@ -1226,14 +1271,16 @@ class DuplexModelPlugin(ABC):
         awaiting_playback: bool = False,
         response_id: str | None = None,
         release_owner: bool = False,
-    ) -> dict[str, object] | None:
+    ) -> dict[str, object] | DuplexResponseCommit | None:
         """Adjust runtime after a response ends.
 
         ``committed`` is false when the response was cancelled or failed before
         its text was stored. ``awaiting_playback`` means audio was produced and
-        a later playback ACK may still store that text. ``release_owner`` means
-        that response failed before any playback ACK can store the answer, so a
-        retry may take the tool pair. The default keeps the runtime unchanged.
+        a later playback ACK may still store that text. ``release_owner`` lets
+        the next response take the pair after a failure or a tool-only step
+        with no possible playback commit. Return ``DuplexResponseCommit`` to
+        record tool steps alongside a stored answer. The default keeps the
+        runtime unchanged.
         """
         del runtime_config, committed, awaiting_playback, response_id, release_owner
         return None
@@ -1347,7 +1394,7 @@ class DuplexModelPlugin(ABC):
 
 def settle_response_runtime(
     plugin: object,
-    session: object,
+    session: DuplexEngineSession,
     *,
     committed: bool,
     awaiting_playback: bool = False,
@@ -1372,6 +1419,11 @@ def settle_response_runtime(
         response_id=response_id,
         release_owner=release_owner,
     )
+    if isinstance(updated, DuplexResponseCommit):
+        if not committed or response_id is None:
+            raise ValueError("Tool history requires a committed response")
+        session.commit_response_tools(response_id, updated.tool_exchanges)
+        updated = updated.runtime_config
     if updated is not None:
         replace(updated)
 
@@ -1456,6 +1508,7 @@ __all__ = [
     "DuplexUnitOutputs",
     "DuplexModelPlugin",
     "DuplexModelSessionState",
+    "DuplexResponseCommit",
     "DuplexRuntimeConfigError",
     "EncodeAudio",
     "PcmAppendBuffer",

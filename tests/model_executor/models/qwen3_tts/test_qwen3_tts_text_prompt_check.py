@@ -13,6 +13,7 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     check_text_update,
     has_tts_text_conditioning,
 )
+from vllm_omni.model_executor.models.qwen3_tts.text_lead import TextLeadError
 from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -164,6 +165,55 @@ def test_talker_check_keeps_accepting_blank_text():
     assert not has_tts_text_conditioning({"text": []})
     # Likewise, the Talker keeps accepting ids it would discard and falls back to the text.
     assert has_tts_text_conditioning({"text": ["  "], PRECOMPUTED_TEXT_IDS_KEY: [[]]})
+
+
+# Precomputed template ids: 3 role ids, a 3-id text, 5 closing ids.
+_LEAD_IDS = {PRECOMPUTED_TEXT_IDS_KEY: [[1, 2, 3, 20, 21, 22, 4, 5, 6, 7, 8]]}
+_STREAMING = {"non_streaming_mode": [False]}
+_REJECTED_LEADS = {
+    "malformed": (_prompt(["Hello."], text_lead=["two"], **_STREAMING), "integer >= 0"),
+    "bool": (_prompt(["Hello."], text_lead=[True], **_STREAMING), "integer >= 0"),
+    # CustomVoice defaults to the non-streaming prompt, which has no lead.
+    "default-mode": (_prompt(["Hello."], text_lead=[2]), "non_streaming_mode=false"),
+    "voice-design": (_prompt(["Hi."], "VoiceDesign", text_lead=[2], **_STREAMING), "only valid for CustomVoice"),
+    "past-precomputed-ids": (_prompt(["Hi."], text_lead=[5], **_STREAMING, **_LEAD_IDS), "exceeds the text's 3"),
+    # Model Runner V2 lays the buffer over additional_information.
+    "buffer-past-ids": (_prompt(["Hi."], buffer={"text_lead": [5]}, **_STREAMING, **_LEAD_IDS), "exceeds"),
+    "buffer-mode": (
+        _prompt(["Hi."], buffer={"non_streaming_mode": [True]}, text_lead=[2], **_STREAMING),
+        "non_streaming_mode=false",
+    ),
+}
+_ACCEPTED_LEADS = {
+    "fits-precomputed-ids": _prompt(["Hi."], text_lead=[4], **_STREAMING, **_LEAD_IDS),
+    # Without precomputed ids stage 0 cannot count the text; the Talker lays out the largest lead.
+    "raw-text": _prompt(["Hello."], text_lead=[9], **_STREAMING),
+    # An input stream takes the streaming layout and has no length yet.
+    "input-stream": _prompt(["Hi."], text_lead=[9], input_stream={"token_ids": [20], "final": False}, **_LEAD_IDS),
+    "zero": _prompt(["Hello."], text_lead=[0]),
+}
+
+
+@pytest.mark.parametrize(("prompt", "message"), list(_REJECTED_LEADS.values()), ids=list(_REJECTED_LEADS))
+def test_a_lead_the_talker_cannot_lay_out_is_rejected_before_submission(prompt, message):
+    with pytest.raises(TextLeadError, match=message):
+        check_text_prompt(prompt, [])
+    # A replacing streaming update installs both payloads, so it gets the same check.
+    replace = {**prompt, "model_intermediate_buffer": {**prompt.get("model_intermediate_buffer", {}), **_REPLACE}}
+    with pytest.raises(TextLeadError, match=message):
+        check_text_update(replace, [])
+
+
+@pytest.mark.parametrize("prompt", list(_ACCEPTED_LEADS.values()), ids=list(_ACCEPTED_LEADS))
+def test_a_lead_the_talker_can_lay_out_passes(prompt):
+    assert check_text_prompt(prompt, []) is prompt
+
+
+def test_a_plain_update_buffer_with_a_malformed_lead_is_rejected():
+    # The first chunk's mode is not visible to a plain update; a malformed lead would raise in the Talker.
+    with pytest.raises(TextLeadError, match="integer >= 0"):
+        check_text_update(_update(buffer={"text_lead": ["two"]}), [])
+    assert check_text_update(_update(buffer={"text_lead": [3]}), []) is not None
 
 
 @pytest.mark.parametrize("pipeline", [QWEN3_TTS_PIPELINE, QWEN3_TTS_FUSED_PIPELINE])

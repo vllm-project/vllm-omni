@@ -51,6 +51,7 @@ class PackedExecutionPlan:
     # Stream name -> (gather rows out of the packed result, scatter targets in
     # the padded per-request output space or None when no padding is needed).
     output_indices: dict[str, tuple[torch.Tensor, torch.Tensor | None]]
+    dense_attention_mask: torch.Tensor | None = None
 
 
 def build_execution_plan(

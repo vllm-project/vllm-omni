@@ -11,7 +11,7 @@ from vllm_omni.diffusion.layers import fused_qk_norm_rope as fqk
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": "L4"}, num_cards=1),
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
     pytest.mark.skipif(not torch.cuda.is_available() or not fqk.HAS_TRITON, reason="CUDA and Triton required"),
 ]
 

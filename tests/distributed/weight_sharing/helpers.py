@@ -67,6 +67,37 @@ def load_weight_sharing() -> ModuleType:
     return module
 
 
+def load_offload_config() -> ModuleType:
+    """Import the real offload config under a private package.
+
+    ``config.py`` uses relative imports, so loading it as a standalone script
+    has no parent package and fails. A synthetic package rooted at the real
+    offloader directory keeps that import graph intact without executing the
+    GPU-heavy ``vllm_omni.diffusion.offloader.__init__``.
+    """
+    package_name = "_offload_config_test_package"
+    directory = Path(__file__).resolve().parents[3] / "vllm_omni" / "diffusion" / "offloader"
+    if package_name not in sys.modules:
+        package = ModuleType(package_name)
+        package.__path__ = [str(directory)]
+        sys.modules[package_name] = package
+    name = f"{package_name}.config"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, directory / "config.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        for loaded_name in tuple(sys.modules):
+            if loaded_name == package_name or loaded_name.startswith(f"{package_name}."):
+                del sys.modules[loaded_name]
+        raise
+    return module
+
+
 def make_tensor_specs(api, bindings, aliases=None):
     aliases = aliases or {}
     return tuple(

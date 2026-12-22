@@ -81,7 +81,7 @@ from tests.helpers.speaker_similarity import (
 from tests.helpers.stage_config import get_deploy_config_path
 
 pytestmark = [
-    pytest.mark.full_model,
+    pytest.mark.slow,
     pytest.mark.tts,
 ]
 

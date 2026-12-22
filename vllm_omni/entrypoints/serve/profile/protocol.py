@@ -16,7 +16,7 @@ class ProfileRequest(BaseModel):
 
     stages: list[int] | None = Field(
         default=None,
-        description="List of stage IDs to profile. If None, profiles all stages.",
+        description="List of stage IDs to profile. Defaults to stages with a configured profiler.",
     )
     profile_prefix: str | None = None
     delay_iterations: int | None = None

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
@@ -119,19 +119,26 @@ class FastVideoVSABackend(AttentionBackend):
         # FastVideo accepts variable-sized edge blocks. This lets packed
         # [real, pad] inputs run on their valid prefix without materializing an
         # attention mask; the implementation restores the ignored pad rows.
-        # Only forward_cuda honours packed_padding: every other platform hands
-        # the tensors straight to SDPA, which reads attn_mask and nothing else,
-        # so the pad rows would be attended as real keys.
+        if current_omni_platform.is_npu():
+            return True
+        if current_omni_platform.is_xpu():
+            from vllm_omni.diffusion.attention.ops.ark_block_sparse import supports_ark_sparse
+
+            return supports_ark_sparse()
         return current_omni_platform.is_cuda()
 
     @classmethod
     def validate_available(cls) -> None:
-        if all(importlib.util.find_spec(name) is None for name in ("fastvideo_kernel", "flashinfer", "cudnn")):
+        if current_omni_platform.is_npu():
+            return
+        if all(
+            importlib.util.find_spec(name) is None
+            for name in ("fastvideo_kernel", "flashinfer", "cudnn", "auto_round_kernel")
+        ):
             raise ImportError(
-                "FASTVIDEO_VSA requires the optional fastvideo-kernel package "
-                "included in vllm-omni[vsa]. Install with `uv pip install 'vllm-omni[vsa]'` "
-                "(from source: `uv pip install -e '.[vsa]'`). "
-                "Prebuilt kernels require Linux, Python 3.12 and glibc >= 2.34."
+                "FASTVIDEO_VSA requires fastvideo-kernel on CUDA or auto-round-lib with "
+                "block_sparse_sdpa on XPU. Install the `vsa` extra on CUDA "
+                "(`uv pip install -e '.[vsa]'`) or install auto-round-lib for XPU."
             )
 
     @staticmethod
@@ -175,16 +182,16 @@ class FastVideoVSAImpl(AttentionImpl):
 
         self.provider = backend_kwargs.get("provider", "auto")
         self.precision = backend_kwargs.get("precision", "bf16")
-        if self.provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton") or self.precision not in (
+        if self.provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu") or self.precision not in (
             "bf16",
             "sage",
         ):
-            raise ValueError("VSA requires provider auto/fastvideo/flashinfer/cudnn/triton and precision bf16/sage")
-        if self.provider in ("cudnn", "triton") and not self._supports_tile64_provider:
+            raise ValueError("VSA requires provider auto/fastvideo/flashinfer/cudnn/triton/xpu and precision bf16/sage")
+        if self.provider in ("cudnn", "triton", "xpu") and not self._supports_tile64_provider:
             raise ValueError(f"{self.provider} VSA requires an implementation with explicit block routing")
         if self.provider == "auto" and not self._supports_tile64_provider:
             self.provider = "fastvideo"
-        if self.precision == "sage" and self.provider in ("fastvideo", "cudnn", "triton"):
+        if self.precision == "sage" and self.provider in ("fastvideo", "cudnn", "triton", "xpu"):
             raise ValueError("Sage VSA requires the FlashInfer provider")
         if self.provider == "flashinfer":
             from vllm_omni.diffusion.attention.ops.flashinfer_block_sparse import require_flashinfer_sparse
@@ -232,6 +239,8 @@ class FastVideoVSAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None,
         reason: str,
+        *,
+        forward_sdpa: Callable[..., torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run dense SDPA, honouring the mask-free packed contract this backend claims.
 
@@ -241,14 +250,13 @@ class FastVideoVSAImpl(AttentionImpl):
         and leave the pad rows zeroed, exactly as the VSA path does.
         """
         logger.warning_once("FASTVIDEO_VSA falling back to SDPA: %s", reason)
+        forward_sdpa = self.sdpa_fallback.forward if forward_sdpa is None else forward_sdpa
         packed = attn_metadata.packed_padding if attn_metadata is not None else None
         if attn_metadata is None or packed is None or attn_metadata.attn_mask is not None:
-            return self.sdpa_fallback.forward(query, key, value, attn_metadata)
+            return forward_sdpa(query, key, value, attn_metadata)
         q_length = min(int(packed.q_length), query.shape[1])
         kv_length = min(int(packed.kv_length), key.shape[1])
-        output = self.sdpa_fallback.forward(
-            query[:, :q_length], key[:, :kv_length], value[:, :kv_length], attn_metadata
-        )
+        output = forward_sdpa(query[:, :q_length], key[:, :kv_length], value[:, :kv_length], attn_metadata)
         if q_length == query.shape[1]:
             return output
         restored = torch.zeros(
@@ -437,7 +445,16 @@ class FastVideoVSAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        return self.sdpa_fallback.forward_npu(query, key, value, attn_metadata)
+        if attn_metadata is None or attn_metadata.packed_padding is None:
+            return self.sdpa_fallback.forward_npu(query, key, value, attn_metadata)
+        return self._fallback(
+            query,
+            key,
+            value,
+            attn_metadata,
+            "NPU VSA execution is using SDPA",
+            forward_sdpa=self.sdpa_fallback.forward_npu,
+        )
 
     def forward_xpu(
         self,
@@ -446,7 +463,7 @@ class FastVideoVSAImpl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        return self.sdpa_fallback.forward_xpu(query, key, value, attn_metadata)
+        return self._fallback(query, key, value, attn_metadata, "XPU VSA execution is using SDPA")
 
     def forward_musa(
         self,

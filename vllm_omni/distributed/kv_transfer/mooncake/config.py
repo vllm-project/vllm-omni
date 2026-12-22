@@ -17,6 +17,18 @@ CONNECTOR_MODULE = "vllm_omni.distributed.kv_transfer.mooncake.connector"
 EXTRA_CONFIG_KEY = "omni_mooncake"
 
 
+def is_omni_mooncake_connector(kv_transfer_config: object | None) -> bool:
+    """Whether a vLLM transfer configuration loads this KV/HS connector.
+
+    vLLM resolves the class through ``kv_connector_module_path``, so a matching
+    class name alone does not identify this connector.
+    """
+    return (
+        getattr(kv_transfer_config, "kv_connector", None) == CONNECTOR_NAME
+        and getattr(kv_transfer_config, "kv_connector_module_path", None) == CONNECTOR_MODULE
+    )
+
+
 @dataclass(frozen=True)
 class MooncakeConfig:
     """Explicit cache identity and bounded temporary HS resources.

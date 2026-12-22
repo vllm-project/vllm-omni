@@ -77,6 +77,7 @@ class _PipelineBackedEngine:
 
     def __init__(self, pipeline: _StepStreamingPipeline | _FailingStreamingPipeline) -> None:
         self.pipeline = pipeline
+        self.shutdown_complete = False
         self.executor = SimpleNamespace(
             is_dead=False,
             register_failure_callback=MagicMock(),
@@ -108,6 +109,9 @@ class _PipelineBackedEngine:
 
     def abort(self, request_id: str) -> None:
         del request_id
+
+    def close(self) -> None:
+        self.shutdown_complete = True
 
 
 def _streaming_diffusion_output(
@@ -378,6 +382,9 @@ class TestPipelineStreamingOutputToEntrypoint:
             self.num_stages = 1
             self.supported_tasks = ("generate",)
             self._alive = True
+
+        def get_frontend_diffusion_od_config(self) -> None:
+            return None
 
         async def add_request_async(
             self,

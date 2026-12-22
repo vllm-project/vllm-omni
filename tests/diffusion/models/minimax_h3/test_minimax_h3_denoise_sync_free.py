@@ -19,7 +19,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 def _devices() -> list:
     devices = [pytest.param("cpu", marks=pytest.mark.cpu, id="cpu")]
     if torch.cuda.is_available():
-        devices.append(pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1), id="cuda"))
+        devices.append(
+            pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1), id="cuda")
+        )
     return devices
 
 
@@ -69,7 +71,7 @@ def test_host_built_unique_matches_fill_and_torch_unique(device: str, locked_aud
         timesteps = torch.empty(branch.seq_len, dtype=torch.float32, device=device)
         branch.fill_timesteps(timesteps, **scalars)
         expected_unique, expected_inverse = torch.unique(timesteps, sorted=True, return_inverse=True)
-        unique, inverse = branch._unique_step_timesteps(**scalars)
+        unique, inverse = branch.unique_step_timesteps(**scalars)
         assert unique.dtype == expected_unique.dtype and inverse.dtype == expected_inverse.dtype
         assert torch.equal(unique, expected_unique)
         assert torch.equal(inverse, expected_inverse)
@@ -104,7 +106,7 @@ def test_assign_rows_rejects_values_not_sized_to_target_rows(device: str, values
     assert not rows.any()
 
 
-@hardware_test(res={"cuda": "L4"})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_step_kwargs_do_not_synchronize() -> None:
     branch = _branch("cuda")
@@ -129,7 +131,7 @@ def test_step_kwargs_do_not_synchronize() -> None:
         torch.cuda.set_sync_debug_mode("default")
 
 
-@hardware_test(res={"cuda": "L4"})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_sampler_adapter_row_updates_do_not_synchronize() -> None:
     branch = _branch("cuda")

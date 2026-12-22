@@ -422,17 +422,8 @@
     else liveAssistantTurn = null;
   }
 
-  function bytesToBase64(bytes) {
-    let binary = '';
-    const chunkSize = 0x8000;
-    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
-    }
-    return btoa(binary);
-  }
-
   function int16ToBase64(pcm) {
-    return bytesToBase64(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
+    return window.OmniRealtimeProfiles.bytesToBase64(new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength));
   }
 
   function base64ToBytes(encoded) {
@@ -574,7 +565,7 @@
     }
 
     if (pendingCapture.length === 0) return;
-    if (!microphoneUploadEnabled()) {
+    if (!microphoneUploadEnabled() && !(running && muted && profile.silenceWhenMuted)) {
       pendingCapture = [];
       return;
     }
@@ -598,13 +589,17 @@
       pcm = padded;
     }
     if (!pcm.length) return;
+    inputSamplesSent += pcm.length;
+    if (profile.appendMessages) {
+      for (const event of profile.appendMessages(pcm)) socket.send(JSON.stringify(event));
+      return;
+    }
     const frame = cameraPendingFrame || (profile.stickyCamera ? cameraLastFrame : null);
     cameraPendingFrame = null;
     const appendEvent = profile.pushToTalk
       ? profile.append(int16ToBase64(pcm), frame, { isSpeech: true })
       : profile.append(int16ToBase64(pcm), frame);
     socket.send(JSON.stringify(appendEvent));
-    inputSamplesSent += pcm.length;
     if (profile.pushToTalk) pttUploadedInput = true;
   }
 
@@ -769,7 +764,9 @@
     if (action.kind === 'text-final' && action.role === 'assistant' && responseId) {
       transcriptDoneResponses.add(responseId);
     }
-    const existing = responseId && action.role === 'assistant' ? assistantRowByResponse.get(responseId) : null;
+    if (action.role === 'assistant' && action.newTranscript) finishTranscript('assistant');
+    const transcriptId = action.transcriptId || responseId;
+    const existing = transcriptId && action.role === 'assistant' ? assistantRowByResponse.get(transcriptId) : null;
     if (existing) {
       if (action.kind === 'text') {
         if (!action.text) return;
@@ -783,6 +780,7 @@
     }
     if (
       action.role === 'assistant'
+      && !action.newTranscript
       && !liveAssistantTurn
       && action.text
       && action.text === lastClosedAssistantText
@@ -794,8 +792,8 @@
     }
     if (action.kind === 'text') {
       addTranscript(action.role, action.text);
-      if (action.role === 'assistant' && responseId && liveAssistantTurn) {
-        assistantRowByResponse.set(responseId, liveAssistantTurn);
+      if (action.role === 'assistant' && transcriptId && liveAssistantTurn) {
+        assistantRowByResponse.set(transcriptId, liveAssistantTurn);
       }
       return;
     }
@@ -804,7 +802,7 @@
         const turn = ensureTurn('assistant');
         turn.value = action.text;
         showTurnText(turn, 'assistant');
-        if (responseId) assistantRowByResponse.set(responseId, turn);
+        if (transcriptId) assistantRowByResponse.set(transcriptId, turn);
       }
     } else finishTranscript(action.role, action.text, action.itemId);
   }
@@ -959,11 +957,11 @@
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
-        sampleRate: { ideal: INPUT_RATE },
+        sampleRate: { ideal: profile.inputSampleRate || INPUT_RATE },
       },
     });
     try {
-      captureContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: INPUT_RATE });
+      captureContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: profile.inputSampleRate || INPUT_RATE });
     } catch (_error) {
       captureContext = new (window.AudioContext || window.webkitAudioContext)();
     }
@@ -975,6 +973,7 @@
       const pcm = new Int16Array(message.data);
       updateMeter(pcm);
       if (microphoneUploadEnabled()) pendingCapture.push(pcm);
+      else if (running && muted && profile.silenceWhenMuted) pendingCapture.push(new Int16Array(pcm.length));
     };
     const silentSink = captureContext.createGain();
     silentSink.gain.value = 0;
@@ -1290,6 +1289,7 @@
       sendCapturedAudio({ padToUnit: true });
     }
     muted = !muted;
+    if (muted) profile.onMute?.();
     pendingCapture = [];
     muteButton.textContent = muted ? 'Unmute' : 'Mute';
     muteButton.classList.toggle('is-active', muted);

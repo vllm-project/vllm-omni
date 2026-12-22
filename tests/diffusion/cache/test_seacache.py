@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -75,6 +76,75 @@ def test_real_extractor_keeps_partial_target_but_not_control_in_indicator(with_c
     assert len(ctx.extra_states["sea_cache_latents"]) == 1
     assert ctx.extra_states["sea_cache_latents"][0] is target
     assert ctx.extra_states["sea_cache_noisy_frame_mask"] is mask
+
+
+@pytest.mark.parametrize("with_control", [False, True])
+def test_real_multiview_extractor_keeps_camera_target_only_in_indicator(with_control, mocker):
+    from vllm_omni.diffusion.cache.teacache.extractors import extract_cosmos3_multiview_context
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import _PackedPrepared
+
+    control, camera = torch.randn(1, 2, 3, 2, 2), torch.randn(1, 2, 3, 2, 2)
+    lidar_control, lidar = torch.randn(1, 2, 3, 1, 4), torch.randn(1, 2, 3, 1, 4)
+    camera_item, lidar_item = MaskItem((3, 1, 1), 1), MaskItem((3, 1, 1), 1, is_lidar=True)
+    items: tuple[MaskItem, ...] = (camera_item, lidar_item)
+    streams = [camera, lidar]
+    if with_control:
+        items = (replace(camera_item, is_control=True), camera_item, replace(lidar_item, is_control=True), lidar_item)
+        streams = [control, camera, lidar_control, lidar]
+    prep = _PackedPrepared(items, streams, mocker.sentinel.context, None, mocker.Mock())
+    hidden, freqs_gen = torch.randn(1, 6, 2), (mocker.sentinel.cos, mocker.sentinel.sin)
+    mask = torch.tensor([0, 1, 1]).reshape(1, 1, 3, 1, 1)
+    module = mocker.Mock()
+    module._packed_preprocess.return_value = prep
+    module._packed_gen_inputs.return_value = (hidden, freqs_gen)
+
+    ctx = extract_cosmos3_multiview_context(
+        module,
+        mocker.sentinel.packed,
+        mocker.sentinel.timestep,
+        mocker.sentinel.text_ids,
+        mocker.sentinel.layout,
+        mocker.sentinel.packed_shapes,
+        mocker.sentinel.caption_lengths,
+        control_latents=mocker.sentinel.controls,
+        noisy_frame_mask=mask,
+        rig_view_ids=mocker.sentinel.rig_view_ids,
+        lidar_condition_frames=2,
+    )
+
+    module._packed_preprocess.assert_called_once_with(
+        mocker.sentinel.packed,
+        mocker.sentinel.timestep,
+        mocker.sentinel.text_ids,
+        mocker.sentinel.layout,
+        mocker.sentinel.packed_shapes,
+        mocker.sentinel.caption_lengths,
+        control_latents=mocker.sentinel.controls,
+        lidar_control_latents=None,
+        noisy_frame_mask=mask,
+        rig_view_ids=mocker.sentinel.rig_view_ids,
+        lidar_condition_frames=2,
+    )
+    module._packed_gen_inputs.assert_called_once_with(prep)
+    assert ctx.hidden_states is hidden
+    assert len(ctx.extra_states["sea_cache_latents"]) == 1
+    assert ctx.extra_states["sea_cache_latents"][0] is camera
+    assert ctx.extra_states["sea_cache_noisy_frame_mask"] is mask
+    ctx.run_transformer_blocks()
+    module._run_packed_gen_layers.assert_called_once_with(prep, hidden, freqs_gen, gather_output=False)
+    ctx.postprocess(hidden)
+    module._packed_postprocess.assert_called_once_with(hidden, prep, gather=True)
+
+
+def test_cosmos3_multiview_is_not_on_the_no_cache_list_and_seacache_is_registered():
+    from vllm_omni.diffusion.cache.seacache.backend import CUSTOM_SEACACHE_ENABLERS
+    from vllm_omni.diffusion.cache.teacache.extractors import extract_cosmos3_multiview_context
+    from vllm_omni.diffusion.registry import _NO_CACHE_ACCELERATION
+
+    assert "Cosmos3MultiviewPipeline" not in _NO_CACHE_ACCELERATION
+    assert CUSTOM_SEACACHE_ENABLERS["Cosmos3MultiviewPipeline"] is CUSTOM_SEACACHE_ENABLERS["Cosmos3OmniPipeline"]
+    assert get_extractor("Cosmos3MultiviewVFMTransformer") is extract_cosmos3_multiview_context
 
 
 def test_peer_ineligible_bypasses_and_clears_local_history(monkeypatch):
@@ -875,3 +945,49 @@ def test_shared_config_defaults() -> None:
     assert config.sea_residual_order == 1
     assert config.sea_max_consecutive_cached == 2
     assert config.sea_power_exp == 3.0
+
+
+def test_strategy_cache_misses_dispatch_without_resetting_history():
+    from vllm_omni.diffusion.attention.strategy import AttentionStrategyRunner, ForwardStrategyPlan
+    from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
+
+    metadata = SimpleNamespace(step=0, sigma=1.0, num_steps=4)
+    layouts = []
+
+    class StrategyTransformer(TinyCosmos3Transformer):
+        _run_gen_stack = Cosmos3VFMTransformer._run_gen_stack
+
+        def _run_gen_layers(self, hidden_gen):
+            return self._run_gen_stack(hidden_gen)
+
+        def _run_gen_layers_from_prep(self, prep, attention_layout, attention_context):
+            layouts.append(attention_layout)
+            return prep * (2 + attention_layout)
+
+    transformer = StrategyTransformer()
+    transformer.norm_moe_gen = torch.nn.Identity()
+    plan = ForwardStrategyPlan(("dense", "sparse"), "step_index", ((1, 0), (None, 1)))
+    transformer.forward_with_attention_layout = lambda **kwargs: None
+    runner = AttentionStrategyRunner(transformer, plan)
+    transformer._attention_strategy_runner = runner
+    hook = _apply_test_hook(transformer, metadata, SeaCacheConfig(threshold=100.0, max_consecutive_cached=2))
+    hook.refresh(transformer)
+    for step, timestep in enumerate((1000, 750, 500, 250)):
+        metadata.step = step
+        metadata.sigma = timestep / 1000
+        with override_forward_context(ForwardContext(denoise_step_idx=step, total_denoise_steps=4)):
+            _run_step(transformer, timestep, 1.0 - step * 0.01, hook=hook)
+    assert layouts == [0, 1]
+    assert hook.full_count == 2
+    assert hook.skip_count == 2
+    assert [step for step, _ in hook.state_manager._states["cond"].history] == [0, 3]
+
+    # Explicit warmup must exercise both layouts even through the cache boundary.
+    runner.set_warmup(True)
+    layouts.clear()
+    with override_forward_context(ForwardContext(denoise_step_idx=3, total_denoise_steps=4)):
+        result = transformer._run_gen_stack(torch.ones(1))
+    assert layouts == [0, 1]
+    torch.testing.assert_close(result, torch.full((1,), 3.0))
+    assert runner.warmup_status()["layouts_pending"] == ()

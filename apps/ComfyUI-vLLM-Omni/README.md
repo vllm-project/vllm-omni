@@ -166,14 +166,14 @@ The **MiniMax-H3 Control** node conditions generation on a prepared control vide
 
 The server must be started with the Fun ControlNet checkpoint (`--controlnet-model-path`); otherwise it rejects control requests.
 
-Control videos are re-encoded as lossless H.264 (CRF 0) and uploaded whole, so each must stay under the server's 512 MiB limit; trim long clips to the generated length first. The encode needs a ComfyUI whose video `save_to` accepts `crf`; this was tested on ComfyUI 0.35.0.
+Control, source and mask videos are re-encoded as H.264 at CRF 0 and uploaded whole, so each must stay under the server's 512 MiB limit; trim long clips to the generated length first. CRF 0 preserves the encoded YUV samples, but ComfyUI uses YUV420 chroma subsampling: fine colored details can change, and RGB pixels are not guaranteed to round-trip exactly. The encode needs a ComfyUI whose video `save_to` accepts `crf`; this was tested on ComfyUI 0.35.0.
 
 > [!TIP]
 > The node does not run any preprocessor. Build the control video in the workflow, for example `SDPose Keypoint Extractor` -> `SDPose Draw Keypoints` -> `Create Video` for `pose`, and pass an `IMAGE` batch through **Create Video** before connecting it.
 >
 > `inpaint` needs a mask. `source_video` without a mask, a structure mode without `control_video`, or `mask` together with `mask_video` are rejected before the request is sent.
 >
-> Control requires a MiniMax-H3 model. With a custom `--served-model-name`, connect **MiniMax-H3 Video Params** so the request is recognised as MiniMax-H3; this is not needed when **FastH3 Deployment** is connected.
+> Control requires a MiniMax-H3 model and output FPS set to 24. With a custom `--served-model-name`, connect **MiniMax-H3 Video Params** so the request is recognised as MiniMax-H3; this is not needed when **FastH3 Deployment** is connected.
 
 Load [MiniMax-H3 ControlNet Canny](example_workflows/vLLM-Omni%20MiniMax-H3%20ControlNet%20Canny.json) for a complete `canny` example. It builds the control video inside the workflow: **Load Video** -> fit to 1344x768 -> first 124 frames -> **Canny** -> **Create Video** at 24 FPS. It also saves the control video so you can check the edges. The **Load Video** filename is a placeholder; put your source clip in `ComfyUI/input`.
 
@@ -419,6 +419,14 @@ model. Neither replaces a real-model run: generate against H3, save with
 `ffprobe -v error -count_frames -show_streams -show_format -of json "$OUTPUT"`
 and `ffmpeg -v error -i "$OUTPUT" -f null -`, and watch and listen to it.
 
+### MiniMax-H3 Fun ControlNet Union (WF-06)
+
+The [ControlNet workflow](example_workflows/vLLM-Omni%20MiniMax-H3%20Fun%20ControlNet%20Union.json)
+shares one remote generation chain across **Canny, Depth, HED, MLSD, Pose, and Inpaint**.
+It includes a default Canny path, an SDPose extraction subgraph, prepared-hint inputs,
+and static/dynamic mask inputs. See the [setup and mode-switching guide](docs/minimax-h3-controlnet.md)
+for models, source preparation, parameters and validation.
+
 ### TTS (e.g., Qwen TTS series)
 
 (Also available at **ComfyUI sidebar->Template->vLLM-Omni->vLLM-Omni TTS**)
@@ -496,7 +504,7 @@ Node tints and the title-bar mark are applied in `web/main.js`, keyed off each n
 
 - Single server mode only. No automatic load balancing or failover.
 - Control conditioning is prepared client-side. The nodes upload prepared control, source and mask media; they neither run preprocessors nor load ControlNet weights in the ComfyUI process.
-- MiniMax-H3 control cannot be combined with image or clip timeline guides. The client does not check this; with a nonzero control strength the server rejects the job when generation starts. Audio-only guides work with control.
+- MiniMax-H3 control with nonzero strength cannot be combined with image or clip timeline guides; the client rejects this combination before encoding or uploading media. Audio-only guides work with control, and visual guides are allowed when control strength is zero.
 - Features set is bounded to vLLM-Omni's online service capability, including
     - The types of models supported in online mode,
     - The types of sampling parameters supported in the online mode,

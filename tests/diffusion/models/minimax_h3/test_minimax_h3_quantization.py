@@ -40,6 +40,9 @@ class _FakeAttention(nn.Module):
     def __init__(self, **kwargs):
         del kwargs
         super().__init__()
+        from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+
+        self.attn_backend = FlashAttentionBackend
 
     def add_schedule_candidate_check(self, check):
         del check
@@ -68,7 +71,7 @@ def _small_od_config(*, class_name=None):
         arch["_class_name"] = class_name
     return SimpleNamespace(
         tf_model_config=arch,
-        parallel_config=SimpleNamespace(ulysses_degree=1),
+        parallel_config=SimpleNamespace(ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
     )
 
 
@@ -88,7 +91,7 @@ def test_fp8_scope_and_prefix_propagation(monkeypatch):
     monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
 
     ignored_layers = {
@@ -150,7 +153,7 @@ def test_explicit_native_weight_format_overrides_diffusers_class_name(monkeypatc
     monkeypatch.setattr(blocks, "MergedColumnParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
     monkeypatch.setattr(h3, "ColumnParallelLinear", _FakeLinear)
     monkeypatch.setattr(h3, "RowParallelLinear", _FakeLinear)
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -288,7 +291,7 @@ def test_loader_adapter_declares_equivalent_direct_mmap_transform(monkeypatch):
 
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
-    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(blocks, "build_attention", _FakeAttention)
 
     arch = blocks.MiniMaxH3DiTArchConfig(
         hidden_size=1,

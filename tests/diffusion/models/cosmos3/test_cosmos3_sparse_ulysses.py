@@ -42,6 +42,7 @@ def move_inputs(values, device):
     }
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_sparse_head_shards_and_padding_on_one_gpu(monkeypatch):
@@ -412,12 +413,14 @@ def test_static_sparse_ulysses_two_rank_parity(tmp_path, offload_mode):
     )
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("offload_mode", ["model", "layerwise"])
 def test_static_sparse_offloading(tmp_path, offload_mode):
     _worker(0, offload_mode, f"file://{tmp_path / 'rendezvous'}", degree=1)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("tp_rank", [0, 1])
 @pytest.mark.parametrize("sparse_role", ["cosmos3.gen", "cosmos3.gen_multi_control"])
@@ -503,6 +506,7 @@ def test_cosmos3_sparse_tensor_parallel_local_heads(monkeypatch, tp_rank, sparse
     assert calls == [sparse_role] * (1 if sparse_role == "cosmos3.gen" else 2)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("multi_control_sparse", [False, True])
 @pytest.mark.usefixtures("_single_rank_tensor_parallel")

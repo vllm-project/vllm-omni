@@ -95,8 +95,7 @@
   #   depends_on: image-build
   #   key: upload-nightly-pipeline
   #   if: >-
-  #     (build.branch == "main" && build.env("NIGHTLY") == "1") ||
-  #     (build.branch != "main" && build.pull_request.labels includes "nightly-test")
+  #     build.branch == "main" && build.env("NIGHTLY") == "1"
   #   commands:
   #     - buildkite-agent pipeline upload .buildkite/npu/test-npu-nightly.yml
   #   agents:

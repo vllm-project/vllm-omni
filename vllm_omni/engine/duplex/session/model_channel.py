@@ -26,13 +26,18 @@ import copy
 import json
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.config import DuplexSessionState
+from vllm_omni.engine.duplex.config import (
+    DEFAULT_SILENCE_CONTINUATION_MAX_LEAD_UNITS,
+    DuplexSessionState,
+    resolve_silence_continuation_max_lead_units,
+)
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
     DuplexFence,
@@ -55,7 +60,14 @@ from vllm_omni.engine.duplex.plugin import (
     settle_response_runtime,
 )
 from vllm_omni.engine.duplex.session import helpers
-from vllm_omni.engine.duplex.session.context import CommittedInputContinuation, DuplexSessionContext, StageOutput
+from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError
+from vllm_omni.engine.duplex.session.context import (
+    CommittedInputContinuation,
+    DuplexSessionContext,
+    InterruptionPlaybackSnapshot,
+    StageOutput,
+    SubmittedUnitAudioSpan,
+)
 from vllm_omni.engine.duplex.session.emitter import SessionEmitter
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, DuplexFenceMismatchError
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
@@ -68,11 +80,29 @@ from vllm_omni.engine.duplex.session.tool_calls import (
 from vllm_omni.metrics.stats import OrchestratorAggregator, StageRequestStats
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.duplex import attach_duplex_output_decision
+from vllm_omni.protocol.duplex.action_records import ORIGIN_CLIENT, ORIGIN_ENGINE, ActionPayloadError
 
 if TYPE_CHECKING:
     from vllm.outputs import RequestOutput
 
 logger = init_logger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _PlaybackBoundary:
+    turn_id: int
+    seq: int
+    audio_start_ms: int | None
+    audio_end_ms: int | None
+
+
+@dataclass(slots=True)
+class _PendingTTSSegment:
+    turn_id: int
+    through_seq: int
+    audio_start_ms: int | None = None
+    audio_completed: bool = False
+    audio_end_ms: int | None = None
 
 
 def _response_awaits_playback_ack(session, response_id, *, should_commit: bool, committed_message) -> bool:
@@ -170,6 +200,54 @@ class SilenceContinuationScheduler(Protocol):
     ) -> bool: ...
 
 
+def _is_unit_rollback_control(payload: object) -> bool:
+    return isinstance(payload, Mapping) and payload.get("duplex_interruption") is True
+
+
+def _capture_input_modality(payload: object) -> str:
+    """The capture ledger's input modality for one appended unit."""
+    if not isinstance(payload, Mapping):
+        return "audio"
+    if str(payload.get("type", "")) == "text" or payload.get("text") is not None:
+        return "text"
+    if payload.get("video_frames"):
+        return "vision"
+    return "audio"
+
+
+def capture_input_origin(payload: object) -> str:
+    """Ledger origin for one append.
+
+    Injected silence and a commit flush of audio already fed are engine.
+    A paced client chunk is client.
+    """
+    if isinstance(payload, Mapping) and (payload.get("engine_injected_unit") or payload.get("retained_committed_unit")):
+        return ORIGIN_ENGINE
+    return ORIGIN_CLIENT
+
+
+def _with_action_capture_envelope(
+    prompt: dict[str, object], *, seed: int | None, response_index: int
+) -> dict[str, object]:
+    """Stamp ``duplex.action_capture`` on the append envelope (enabled flag,
+    seed, scope index); mirrors ``with_perf_chunk`` for envelope-less prompts."""
+    buffer = prompt.get("model_intermediate_buffer")
+    if buffer is None:
+        buffer = {}
+    if not isinstance(buffer, Mapping):
+        return prompt
+    duplex = buffer.get("duplex")
+    if duplex is None:
+        duplex = {}
+    if not isinstance(duplex, Mapping):
+        return prompt
+    entry = {"enabled": True, "seed": int(seed) if seed is not None else None, "response_index": int(response_index)}
+    return {
+        **prompt,
+        "model_intermediate_buffer": {**buffer, "duplex": {**duplex, "action_capture": entry}},
+    }
+
+
 class ModelChannel:
     """Appends out to the model, events back from it, for one session."""
 
@@ -186,6 +264,7 @@ class ModelChannel:
         schedule_silence_continuation: SilenceContinuationScheduler,
         silence_continuation_enabled: Callable[[], bool] = lambda: False,
         abort_request: Callable[..., Awaitable[None]],
+        rearm_playback_deferred_silence: Callable[[], None] = lambda: None,
     ) -> None:
         self._ctx = ctx
         self._out = out
@@ -193,6 +272,15 @@ class ModelChannel:
         self._schedule_silence_continuation = schedule_silence_continuation
         self._silence_continuation_enabled = silence_continuation_enabled
         self._abort_request = abort_request
+        self._rearm_playback_deferred_silence = rearm_playback_deferred_silence
+        interruption_payload = getattr(ctx.plugin, "interruption_payload", None)
+        self._tracks_unit_playback = interruption_payload is not None and _is_unit_rollback_control(
+            interruption_payload()
+        )
+        self._pending_tts: deque[_PendingTTSSegment] = deque()
+        self._playback_boundaries: deque[_PlaybackBoundary] = deque()
+        self._reported_compacted_seq = 0
+        self._ledger_epoch: int | None = None
         self._input_transcriptions: dict[str, CommittedInputContinuation] = {}
         self._deferred_text_listen: tuple[int, dict[str, object]] | None = None
 
@@ -237,6 +325,12 @@ class ModelChannel:
             "epoch": epoch,
             "modalities": list(response_config.resolved_modalities),
         }
+        if (
+            session.capabilities.supports_input_processing_ack
+            and not self._ctx.run.interruption_pending
+            and session.active_response_turn_id is not None
+        ):
+            payload["model_turn_id"] = session.active_response_turn_id
         if request_id is not None:
             payload["request_id"] = request_id
         metadata = response_config.extra_body.get("realtime_response_metadata")
@@ -344,6 +438,13 @@ class ModelChannel:
     ) -> dict[str, object] | None:
         """Submit one planned append to the stage port and bind the resulting stage request."""
         session = self._ctx.session
+        # Drop the engine-injected markers before the plugin plans the append:
+        # ledger bookkeeping, not a model hint.
+        engine_unit = isinstance(payload, Mapping) and bool(payload.get("engine_injected_unit"))
+        input_origin = capture_input_origin(payload)
+        if isinstance(payload, dict):
+            payload.pop("engine_injected_unit", None)
+            payload.pop("retained_committed_unit", None)
         # Session stats: the chunk's in-engine interval starts when its append is taken up.
         accepted_ns = session.perf.now_ns() if session.perf is not None else 0
         if self._ctx.stage_port.stage_count == 0:
@@ -566,6 +667,14 @@ class ModelChannel:
             if on_append_prepared is not None:
                 on_append_prepared()
             prompt = dict(append_plan.prompt)
+            is_silence_continuation = engine_unit and not (
+                isinstance(payload, Mapping) and payload.get("fast_path") is True
+            )
+            if is_silence_continuation:
+                mib = prompt.get("model_intermediate_buffer")
+                if isinstance(mib, dict) and isinstance(mib.get("duplex"), dict):
+                    mib = {**mib, "duplex": {**mib["duplex"], "silence_continuation": True}}
+                    prompt["model_intermediate_buffer"] = mib
             perf, perf_chunk = session.perf, None
             if perf is not None:
                 # Before submit: a live resumable request can report spans while it awaits.
@@ -577,19 +686,84 @@ class ModelChannel:
                     submitted_ns=accepted_ns,
                 )
                 prompt = with_perf_chunk(prompt, perf_chunk)
+            input_note: int | None = None
+            if session.actions is not None and session.config.action_capture:
+                input_note = session.actions.note_input_unit(
+                    fence.epoch,
+                    reservation.update.seq,
+                    modality=("silence" if engine_unit else _capture_input_modality(payload)),
+                    origin=input_origin,
+                )
+                prompt = _with_action_capture_envelope(
+                    prompt,
+                    seed=session.config.seed,
+                    response_index=session.capture_scope_index(),
+                )
+            interruption = _is_unit_rollback_control(payload)
+            unit = None
+            if not interruption:
+                unit = self._record_submitted_unit(
+                    epoch=fence.epoch,
+                    seq=reservation.update.seq,
+                    turn_id=reservation.update.turn_id,
+                    silence_continuation=is_silence_continuation,
+                )
+            compacted_seq = self._reported_compacted_seq
             try:
+                if unit is not None:
+                    mib = prompt.get("model_intermediate_buffer")
+                    if isinstance(mib, dict) and isinstance(mib.get("duplex"), dict):
+                        first_live_seq = self._ctx.run.submitted_unit_ledger[0].seq
+                        boundaries = self._playback_boundaries
+                        floor = (boundaries[0].seq if boundaries else first_live_seq) - 1
+                        window_playback: dict[str, object] = {"playback_rollback_floor_seq": floor}
+                        start = max(floor, self._reported_compacted_seq) + 1
+                        stop = first_live_seq
+                        gaps = []
+                        for boundary in reversed(boundaries):
+                            if boundary.seq < start:
+                                break
+                            if boundary.seq + 1 < stop:
+                                gaps.append((boundary.seq + 1, stop))
+                            stop = boundary.seq
+                        if start < stop:
+                            gaps.append((start, stop))
+                        if gaps:
+                            window_playback["playback_rollback_idle_ranges"] = gaps[::-1]
+                        compacted_seq = first_live_seq - 1
+                        prompt["model_intermediate_buffer"] = {
+                            **mib,
+                            "duplex": {**mib["duplex"], **window_playback},
+                        }
                 runtime_patch = self._ctx.plugin.runtime_patch_for_submitted_prompt(prompt)
+                submit_context = request_context
+                if append_plan.sampling_params is not None and request_context.stage_id < len(
+                    request_context.sampling_params
+                ):
+                    sp_list = list(request_context.sampling_params)
+                    sp_list[request_context.stage_id] = append_plan.sampling_params
+                    submit_context = replace(request_context, sampling_params=tuple(sp_list))
                 submission = DuplexStageSubmission(
-                    context=request_context,
+                    context=submit_context,
                     prompt=prompt,
                     already_submitted=already_submitted,
                     resumable=resumable,
                     input_capacity=append_plan.input_capacity,
                 )
-                if remaining_transcription_input is not None:
-                    self._input_transcriptions[request_id] = remaining_transcription_input
-                submission_result = await self._ctx.stage_port.submit(submission)
+                weight_sync = self._ctx.manager.weight_sync_fence
+                weight_sync.begin_submit(session.session_id)
+                submitted = False
+                try:
+                    if remaining_transcription_input is not None:
+                        self._input_transcriptions[request_id] = remaining_transcription_input
+                    submission_result = await self._ctx.stage_port.submit(submission)
+                    submitted = True
+                finally:
+                    weight_sync.end_submit(session.session_id, submitted=submitted)
             except BaseException:
+                self._discard_submitting_unit(unit)
+                if input_note is not None and session.actions is not None:
+                    session.actions.discard_input_annotation(fence.epoch, input_note)
                 if perf is not None and perf_chunk is not None:
                     perf.drop_chunk(perf_chunk)
                 raise
@@ -617,9 +791,25 @@ class ModelChannel:
                         if bound is not None:
                             session.replace_runtime_config(bound)
                 update = session.commit_append(reservation)
+                self._reported_compacted_seq = compacted_seq
                 session.bind_stage_request(stage_id, request_id, fence=fence)
+                if snapshot is not None and not resumable:
+                    session.request_resources[(stage_id, request_id)].tool_history_anchor = (
+                        len(snapshot.source_ids),
+                        snapshot.source_ids[-1] if snapshot.source_ids else None,
+                    )
                 self._ctx.plugin.commit_append_plan(request_id)
+                if interruption:
+                    self._ctx.run.submitted_unit_ledger.clear()
+                    self._ctx.run.submitted_unit_ledger_generation += 1
+                    self._playback_boundaries.clear()
+                    self._pending_tts.clear()
+                else:
+                    self.prune_submitted_unit_ledger()
             except BaseException:
+                self._discard_submitting_unit(unit)
+                if input_note is not None and session.actions is not None:
+                    session.actions.discard_input_annotation(fence.epoch, input_note)
                 if perf is not None and perf_chunk is not None:
                     perf.drop_chunk(perf_chunk)
                 try:
@@ -882,6 +1072,64 @@ class ModelChannel:
                 # A chunk's turn cannot be final before its outputs are handled.
                 perf.mark_handled(item.context.perf_chunks)
 
+    async def _ingest_action_capture(self, item: StageOutput, expected_epoch: int) -> None:
+        """Ingest one capture step's payload.
+
+        A step the producer marked as not unit-bearing may carry no payload. A
+        unit-bearing step without one lost it in transit, terminal or not. An
+        invalid payload closes the session either way. A unit that lands for a
+        scope already spilled is dropped with one warning; the session records on.
+        """
+        session = self._ctx.session
+        actions = session.actions
+        if actions is None or not session.config.action_capture:
+            return
+        if item.stage_id not in self._ctx.plugin.action_capture_stage_ids():
+            return
+        payload = item.context.segment_capture_payload
+        if payload is None:
+            if not item.context.segment_unit_bearing:
+                logger.info(
+                    "duplex action capture step without payload: session=%s stage=%s request=%s",
+                    session.session_id,
+                    item.stage_id,
+                    item.request_id,
+                )
+                return
+            await self._fail_action_capture(
+                f"capture delivery without payload: stage={item.stage_id} request={item.request_id}"
+            )
+            return
+        try:
+            index = actions.ingest(
+                payload,
+                epoch=expected_epoch,
+                turn_id=item.context.identity.fence.turn_id,
+                response_id=session.active_response_id,
+                stage_id=item.stage_id,
+                input_modality="",
+            )
+        except (ActionLedgerError, ActionPayloadError) as exc:
+            await self._fail_action_capture(str(exc))
+        else:
+            if index < 0:
+                logger.warning(
+                    "duplex action capture payload dropped: its sealed scope was spilled: "
+                    "session=%s stage=%s request=%s",
+                    session.session_id,
+                    item.stage_id,
+                    item.request_id,
+                )
+
+    async def _fail_action_capture(self, message: str, *, code: str | None = None) -> None:
+        error_code = code if code is not None else "action_capture_invalid"
+        logger.error("duplex action capture failed session=%s: %s", self._ctx.session.session_id, message)
+        self._out.emit_error(error_code, f"Action capture failed: {message}", retryable=False)
+        try:
+            await self._close_from_runtime("action_capture_invalid")
+        except Exception:
+            logger.exception("closing the session after an action-capture failure failed")
+
     async def _on_stage_output_item(self, item: StageOutput) -> CommittedInputContinuation | None:
         session = self._ctx.session
         if session.state == DuplexSessionState.CLOSED or self._ctx.run.closing:
@@ -893,6 +1141,18 @@ class ModelChannel:
             # Lease already closed/expired: the output belongs to a dead session.
             return None
         session.touch_lease(DuplexLeaseActivity.MODEL_OUTPUT)
+        pending_capture_error = session.capture_pending_error
+        if pending_capture_error is not None:
+            session.capture_pending_error = None
+            pending_code = session.capture_pending_error_code
+            session.capture_pending_error_code = None
+            await self._fail_action_capture(pending_capture_error, code=pending_code)
+            return None
+        if item.capture_only:
+            # After the epoch/lease guards and before any data-plane check: a
+            # closed request still delivers its final unit here.
+            await self._ingest_action_capture(item, expected_epoch)
+            return None
         if self._ctx.plugin.data_plane.is_terminal(item.request_id):
             return None
         if self._out.auto_responds():
@@ -929,14 +1189,14 @@ class ModelChannel:
             # Pass-through ASR belongs to the user, not the assistant output
             # projector. Its metrics and transcript still use this mailbox.
             return None
-        fast_path = self._note_fast_path(item)
-        engine_output = self._build_stage_output(item)
         runtime_config = self._ctx.plugin.runtime_config_after_model_output(
             dict(session.runtime_config),
             item.context.segment_output_metadata,
         )
         if runtime_config is not None:
             session.replace_runtime_config(runtime_config)
+        fast_path = self._note_fast_path(item)
+        engine_output = self._build_stage_output(item)
         drain_result = {"data_plane_outputs": [engine_output]}
         close_reason, emitted_response = await self._send_model_output_events(
             drain_result, expected_epoch=expected_epoch, model_turn_id=item.context.model_turn_id
@@ -1039,7 +1299,10 @@ class ModelChannel:
                     # the ordered append commits, so it cannot invalidate an
                     # in-flight reservation and abort the resident request.
                     session.complete_model_turn(result_turn, advance_input_fence=False)
-                    if not run.interruption_pending and session.active_response_id is not None:
+                    if run.interruption_pending:
+                        continue
+                    self._advance_queued_unit_turns(session.turn_id)
+                    if session.active_response_id is not None:
                         # Text or an explicit commit/create can reserve the next reply
                         # while controls are pending. Keep that response and
                         # its options, but replace the cancelled turn captured
@@ -1063,6 +1326,7 @@ class ModelChannel:
             close_reason_for_result, did_emit = await self._send_one_model_output_event(
                 model_result,
                 expected_epoch=expected_epoch,
+                stage_turn_id=model_turn_id,
             )
             emitted_response = emitted_response or did_emit
             close_reason = close_reason or close_reason_for_result
@@ -1075,7 +1339,7 @@ class ModelChannel:
             pending_turn = coerce_int(pending_result.get("model_turn_id"))
             if pending_epoch == session.epoch and pending_turn is not None and pending_turn >= session.turn_id:
                 pending_close, pending_emitted = await self._send_one_model_output_event(
-                    pending_result, expected_epoch=pending_epoch
+                    pending_result, expected_epoch=pending_epoch, replaying_listen=True
                 )
                 close_reason = close_reason or pending_close
                 emitted_response = emitted_response or pending_emitted
@@ -1220,7 +1484,7 @@ class ModelChannel:
         close_reason: str | None = None
         emitted_response = False
         if self._ctx.run.fast_path_active:
-            # Inside a tool call the fast path owns the next frame: this pad
+            # On the fast path the model owns the next frame: this pad
             # token does not mean the model is listening, and the step is
             # already scheduled by the output handler.
             return close_reason, emitted_response
@@ -1382,7 +1646,7 @@ class ModelChannel:
         model_result: Mapping[str, object],
         function_call: Mapping[str, object],
         *,
-        data_plane_request_id: object,
+        data_plane_request_id: str | None,
     ) -> None:
         """Publish and free a non-resumable turn whose only output is a function call.
 
@@ -1400,7 +1664,10 @@ class ModelChannel:
             session.end_response(commit_text=False, preserve_request=False)
         else:
             session.clear_request()
-        await self._expose_function_call(function_call, response_id=response_id)
+        model_turn_id = coerce_int(model_result.get("model_turn_id"))
+        await self._expose_function_call(
+            function_call, response_id=response_id, model_turn_id=model_turn_id, request_id=data_plane_request_id
+        )
         if response_id is not None:
             self._out.emit(
                 {
@@ -1418,7 +1685,6 @@ class ModelChannel:
             if callable(mark_terminal):
                 mark_terminal(data_plane_request_id)
             await self._abort_request([data_plane_request_id], notify=False)
-        model_turn_id = coerce_int(model_result.get("model_turn_id"))
         if model_turn_id is not None:
             session.complete_model_turn(model_turn_id)
         await self._release_ephemeral_request(data_plane_request_id, whole_turn=True)
@@ -1428,6 +1694,8 @@ class ModelChannel:
         function_call: Mapping[str, object],
         *,
         response_id: str | None = None,
+        model_turn_id: int | None = None,
+        request_id: str | None = None,
     ) -> None:
         """Register a recognized call before publishing it.
 
@@ -1469,10 +1737,12 @@ class ModelChannel:
                 await self._close_from_runtime("tool_call_lifecycle")
             return
         try:
+            history_len, source_id = session.tool_history_anchor(request_id)
             updated_runtime = self._ctx.plugin.note_published_function_call(
                 session.runtime_config,
                 call_id=call_id,
-                history_len=len(session.history),
+                history_len=history_len,
+                source_id=source_id,
             )
         except Exception:
             # The call is already in the ledger and the client has not seen it.
@@ -1486,18 +1756,19 @@ class ModelChannel:
             return
         if updated_runtime is not None:
             session.replace_runtime_config(updated_runtime)
-        self._out.emit(
-            {
-                "type": "function_call.done",
-                "session_id": session.session_id,
-                "epoch": session.epoch,
-                "call_id": call_id,
-                "name": name,
-                "arguments": arguments,
-                "item_id": item_id,
-                "response_id": response_id,
-            }
-        )
+        event: dict[str, object] = {
+            "type": "function_call.done",
+            "session_id": session.session_id,
+            "epoch": session.epoch,
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+            "item_id": item_id,
+            "response_id": response_id,
+        }
+        if session.capabilities.supports_input_processing_ack and model_turn_id is not None:
+            event["model_turn_id"] = model_turn_id
+        self._out.emit(event)
 
     async def _suppress_function_call(self, call_id: str, name: str, arguments: str, blocked_by: str) -> None:
         """Refuse a repeat without exposing or recording it.
@@ -1552,6 +1823,8 @@ class ModelChannel:
         model_result: dict[str, object],
         *,
         expected_epoch: int | None = None,
+        replaying_listen: bool = False,
+        stage_turn_id: int | None = None,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         data_plane = self._ctx.plugin.data_plane
@@ -1598,6 +1871,7 @@ class ModelChannel:
             )
             return close_reason, True
         if isinstance(function_call, dict):
+            request_id = data_plane_request_id if isinstance(data_plane_request_id, str) else None
             if (
                 not session.capabilities.supports_core_resumable_request
                 and self._ctx.plugin.function_call_releases_turn(model_result)
@@ -1608,7 +1882,7 @@ class ModelChannel:
                 await self._finish_ephemeral_tool_call_turn(
                     model_result,
                     function_call,
-                    data_plane_request_id=data_plane_request_id,
+                    data_plane_request_id=request_id,
                 )
             else:
                 # A spoken prefix already owns this response. Publishing the
@@ -1618,7 +1892,9 @@ class ModelChannel:
                 speech_response_id = session.active_response_id
                 await self._expose_function_call(
                     function_call,
+                    request_id=request_id,
                     response_id=speech_response_id if isinstance(speech_response_id, str) else None,
+                    model_turn_id=coerce_int(model_result.get("model_turn_id")),
                 )
             return close_reason, True
         model_turn_id = coerce_int(model_result.get("model_turn_id"))
@@ -1629,6 +1905,7 @@ class ModelChannel:
             return close_reason, False
         is_listen = model_result.get("is_listen")
         if model_result.get("is_buffering") is True or model_result.get("prefill_success") is False:
+            self._record_unit_buffered()
             if model_result.get("data_plane_request_id") == session.active_request_id:
                 session.clear_request()
             payload = {
@@ -1642,6 +1919,10 @@ class ModelChannel:
             self._attach_runtime_metadata(payload, model_result)
             self._out.emit(payload)
             return close_reason, emitted_response
+        if is_listen is True and not replaying_listen:
+            self._record_unit_listened(
+                model_result, model_turn_id=stage_turn_id if model_turn_id is None else model_turn_id
+            )
         if is_listen is True and not draining:
             ended_turn_id = self._terminal_listen_turn_id(
                 model_result, model_turn_id=model_turn_id, data_plane_request_id=data_plane_request_id
@@ -1672,6 +1953,14 @@ class ModelChannel:
             tts_segment_ended = (
                 model_result.get("stage_role") == "tts" and model_result.get("abort_data_plane_request") is True
             )
+            if tts_segment_ended and (not draining or model_turn_id is not None):
+                self._record_unit_audio_progress(
+                    turn_id=model_turn_id,
+                    previous_sent_ms=None,
+                    mark_duration_ms=None,
+                    segment_ended=True,
+                    exact_turn_only=draining,
+                )
             text_unit_ended = model_result.get("segment_complete") is True
             auto_continues = auto_response and (model_turn_id is not None or session.active_response_id is not None)
             # Without a TTS stage, unit ends are the only thing that continues an explicit response.
@@ -1723,6 +2012,13 @@ class ModelChannel:
             and session.active_response_id is None
             and draining_response_id is None
         ):
+            if model_result.get("stage_role") == "tts" and (model_turn_id is None or model_turn_id >= session.turn_id):
+                self._record_unit_audio_progress(
+                    turn_id=model_turn_id,
+                    previous_sent_ms=None,
+                    mark_duration_ms=None,
+                    segment_ended=True,
+                )
             emitted_response = self._complete_model_turn_without_output(
                 model_result,
                 model_turn_id=model_turn_id,
@@ -1847,6 +2143,18 @@ class ModelChannel:
             audio_complete=model_result.get("audio_complete") is True,
             response_id=target_id,
         )
+        if target_id is None or model_turn_id is not None:
+            self._record_unit_audio_progress(
+                turn_id=model_turn_id,
+                previous_sent_ms=previous_sent_ms,
+                mark_duration_ms=mark_duration_ms,
+                segment_ended=bool(
+                    (model_result.get("stage_role") == "tts" and model_result.get("abort_data_plane_request") is True)
+                    or end_of_turn
+                ),
+                has_audio=has_audio,
+                exact_turn_only=target_id is not None,
+            )
         if self._ctx.history_calibration is not None and response_id is not None:
             self._ctx.history_calibration.record(target_id or response_id, model_result)
         if not emits_audio:
@@ -2018,6 +2326,7 @@ class ModelChannel:
             committed=committed,
             awaiting_playback=awaiting_playback and not committed,
             response_id=response_id if isinstance(response_id, str) else None,
+            release_owner=should_commit and not committed and not awaiting_playback,
         )
         return committed
 
@@ -2161,6 +2470,7 @@ class ModelChannel:
             "reason": "continuation_limit",
             "model_listen": False,
         }
+        self._attach_runtime_metadata(payload, {"model_turn_id": response_turn_id})
         if response_id is not None:
             payload["response_id"] = response_id
         self._out.emit(payload)
@@ -2198,7 +2508,7 @@ class ModelChannel:
         return item.context.segment_output_metadata
 
     def _note_fast_path(self, item: StageOutput) -> bool:
-        """Track whether this decoded frame is a back-to-back tool-call step.
+        """Track whether this decoded frame is a back-to-back tool-call or tool-response step.
 
         Only a decoded frame can start or end the fast path; a partial output
         neither carries the model's flag nor advances the plugin's step budget.
@@ -2232,7 +2542,7 @@ class ModelChannel:
             model_state.last_native_submit_monotonic = time.monotonic()
             model_state.silence_deadline_monotonic = None
             logger.debug(
-                "Duplex session %s: tool-call fast path ended, %d client frames dropped",
+                "Duplex session %s: fast path ended, %d client frames dropped",
                 self._ctx.session.session_id,
                 self._ctx.run.fast_path_dropped_frames,
             )
@@ -2249,9 +2559,9 @@ class ModelChannel:
     ) -> None:
         """Submit the next silence frame at once instead of on the 80 ms clock.
 
-        The fast path is the model decoding a tool call: its tokens come back
-        to back, so waiting for a client frame between them only adds a frame
-        period per token. These steps are not counted against the response
+        The fast path is the model decoding a tool call or injecting a tool
+        response: its tokens come back to back, so waiting for a client frame
+        between them only adds a frame period per token. These steps are not counted against the response
         continuation limits; the plugin owns the step budget.
         """
         session = self._ctx.session
@@ -2297,6 +2607,395 @@ class ModelChannel:
         except Exception as exc:
             self._ctx.run.fast_path_active = False
             logger.exception("Failed to schedule a duplex tool-call fast-path append: %s", exc)
+
+    def _record_submitted_unit(
+        self,
+        *,
+        epoch: int,
+        seq: int,
+        turn_id: int,
+        silence_continuation: bool,
+    ) -> SubmittedUnitAudioSpan | None:
+        run = self._ctx.run
+        if not self._tracks_unit_playback or not self._ctx.session.capabilities.emits_audio:
+            return None
+        ledger = run.submitted_unit_ledger
+        if self._ledger_epoch != epoch:
+            self._reported_compacted_seq = 0
+            self._ledger_epoch = epoch
+            ledger.clear()
+            run.submitted_unit_ledger_generation += 1
+            self._playback_boundaries.clear()
+            self._pending_tts.clear()
+        interrupted = run.interrupted_through_turn
+        if interrupted is not None and interrupted[0] == epoch:
+            turn_id = max(turn_id, interrupted[1] + 1)
+        unit = SubmittedUnitAudioSpan(epoch=epoch, seq=seq, turn_id=turn_id, silence_continuation=silence_continuation)
+        ledger.append(unit)
+        return unit
+
+    def _discard_submitting_unit(self, unit: SubmittedUnitAudioSpan | None) -> None:
+        if unit is None or unit.epoch != self._ctx.session.epoch:
+            return
+        ledger = self._ctx.run.submitted_unit_ledger
+        removed = unit in ledger
+        if removed:
+            ledger.remove(unit)
+        if self._pending_tts and self._pending_tts[-1].through_seq == unit.seq:
+            undecided = (u for u in ledger if u.stage0_decided is None and u.seq < unit.seq)
+            candidate = next(undecided, None)
+            retained: deque[_PendingTTSSegment] = deque()
+            for segment in self._pending_tts:
+                if segment.through_seq == unit.seq:
+                    if candidate is None or candidate.turn_id > segment.turn_id:
+                        continue
+                    segment.through_seq = unit.seq - 1
+                retained.append(segment)
+                if (
+                    candidate is not None
+                    and candidate.seq <= segment.through_seq
+                    and candidate.turn_id <= segment.turn_id
+                ):
+                    candidate = next(undecided, None)
+            self._pending_tts = retained
+        if removed:
+            self._rearm_playback_deferred_silence()
+
+    def prune_submitted_unit_ledger(self) -> None:
+        """Compact settled entries, retaining rewind points for the latest playback owner."""
+        ledger = self._ctx.run.submitted_unit_ledger
+        session = self._ctx.session
+        if self._ctx.run.interruption_pending or not ledger or self._ledger_epoch != session.epoch:
+            return
+        if len(ledger) <= 128 and not self._playback_boundaries:
+            return
+        if ledger[0].stage0_decided is None:
+            return
+        owner_turn = session.active_response_turn_id
+        if owner_turn is None:
+            owner_turn = session.last_response_turn_id
+        min_turn = session.turn_id if owner_turn is None else min(session.turn_id, owner_turn)
+        if ledger[0].turn_id < min_turn:
+            for unit in ledger:
+                if unit.epoch == session.epoch and unit.stage0_decided == "speak" and not unit.audio_completed:
+                    min_turn = min(min_turn, unit.turn_id)
+        boundaries = self._playback_boundaries
+        while boundaries and boundaries[0].turn_id < min_turn:
+            boundaries.popleft()
+        count = 0
+        while count < len(ledger) - 128:
+            head = ledger[count]
+            if head.stage0_decided is None:
+                break
+            if head.turn_id >= min_turn and (head.stage0_decided != "listen" or head.silence_continuation):
+                if head.stage0_decided != "listen" and not head.audio_completed:
+                    break
+                if (
+                    head.audio_start_ms is not None
+                    or not boundaries
+                    or boundaries[-1].turn_id != head.turn_id
+                    or boundaries[-1].audio_start_ms is not None
+                ):
+                    boundaries.append(_PlaybackBoundary(head.turn_id, head.seq, head.audio_start_ms, head.audio_end_ms))
+            count += 1
+        if count:
+            del ledger[:count]
+
+    def _advance_queued_unit_turns(self, turn_id: int) -> None:
+        for unit in self._ctx.run.submitted_unit_ledger:
+            if unit.epoch == self._ctx.session.epoch and unit.stage0_decided is None:
+                unit.turn_id = max(unit.turn_id, turn_id)
+
+    def _pending_output_unit(
+        self, turn_id: int | None, *, decision: str | None = None, exact_turn: bool = False
+    ) -> SubmittedUnitAudioSpan | None:
+        epoch = self._ctx.session.epoch
+        oldest = None
+        for unit in self._ctx.run.submitted_unit_ledger:
+            if unit.epoch != epoch or unit.stage0_decided != decision or unit.audio_completed:
+                continue
+            if turn_id is not None and unit.turn_id > turn_id:
+                continue
+            if turn_id is None or unit.turn_id == turn_id:
+                return unit
+            if exact_turn:
+                continue
+            if decision is None:
+                self._advance_queued_unit_turns(turn_id)
+                return unit
+            if oldest is None:
+                oldest = unit
+        if oldest is not None and turn_id is not None:
+            oldest.turn_id = max(oldest.turn_id, turn_id)
+        return oldest
+
+    def record_unit_stage0_forwarded(
+        self,
+        *,
+        epoch: int,
+        model_turn_id: int | None = None,
+        ledger_generation: int | None = None,
+    ) -> None:
+        """Mark the oldest undecided Stage-0 unit as forwarded to TTS (speaking)."""
+        if epoch != self._ctx.session.epoch:
+            return
+        run = self._ctx.run
+        if run.interruption_pending:
+            return
+        if ledger_generation is not None and ledger_generation != run.submitted_unit_ledger_generation:
+            return
+        interrupted = run.interrupted_through_turn
+        if (
+            interrupted is not None
+            and interrupted[0] == epoch
+            and model_turn_id is not None
+            and model_turn_id <= interrupted[1]
+        ):
+            return
+        target = self._pending_output_unit(model_turn_id)
+        if target is not None:
+            target.stage0_decided = "speak"
+            if self._pending_tts:
+                segment = self._pending_tts[0]
+                if target.seq <= segment.through_seq and model_turn_id in (None, segment.turn_id):
+                    self._pending_tts.popleft()
+                    target.turn_id = segment.turn_id
+                    target.audio_end_ms = segment.audio_end_ms
+                    target.audio_start_ms = segment.audio_start_ms
+                    target.audio_completed = segment.audio_completed
+                    if target.audio_completed:
+                        self.prune_submitted_unit_ledger()
+
+    def _record_unit_buffered(self) -> None:
+        epoch = self._ctx.session.epoch
+        for u in self._ctx.run.submitted_unit_ledger:
+            if u.epoch == epoch and u.stage0_decided is None:
+                self._discard_submitting_unit(u)
+                self.prune_submitted_unit_ledger()
+                break
+
+    def _record_unit_listened(
+        self,
+        model_result: Mapping[str, object],
+        *,
+        model_turn_id: int | None,
+    ) -> None:
+        if model_result.get("interruption_completed") is True:
+            return
+        source = model_result.get("listen_source")
+        if model_result.get("model_listen") is False and source != "empty_input_unit":
+            if source == "auto_response_segment_complete":
+                self._record_unit_audio_progress(
+                    turn_id=model_turn_id,
+                    previous_sent_ms=None,
+                    mark_duration_ms=None,
+                    segment_ended=True,
+                )
+            return
+        target = self._pending_output_unit(model_turn_id)
+        if target is not None:
+            target.stage0_decided = "listen"
+            self.prune_submitted_unit_ledger()
+
+    def _record_unit_audio_progress(
+        self,
+        *,
+        turn_id: int | None,
+        previous_sent_ms: int | None,
+        mark_duration_ms: int | None,
+        segment_ended: bool,
+        has_audio: bool = False,
+        exact_turn_only: bool = False,
+    ) -> None:
+        session = self._ctx.session
+        resolved_turn = (
+            turn_id
+            if turn_id is not None
+            else (session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id)
+        )
+        target: SubmittedUnitAudioSpan | _PendingTTSSegment | None = self._pending_output_unit(
+            resolved_turn, decision="speak", exact_turn=exact_turn_only
+        )
+        if target is None:
+            if exact_turn_only:
+                target = next(
+                    (s for s in self._pending_tts if s.turn_id == resolved_turn and not s.audio_completed),
+                    None,
+                )
+            elif (
+                self._pending_tts
+                and self._pending_tts[-1].turn_id == resolved_turn
+                and not self._pending_tts[-1].audio_completed
+            ):
+                target = self._pending_tts[-1]
+            else:
+                ledger = self._ctx.run.submitted_unit_ledger
+                last = next(
+                    (
+                        u
+                        for u in reversed(ledger)
+                        if u.epoch == session.epoch and u.stage0_decided is None and u.turn_id <= resolved_turn
+                    ),
+                    None,
+                )
+                if last is not None:
+                    target = _PendingTTSSegment(resolved_turn, last.seq)
+                    self._pending_tts.append(target)
+        if target is None:
+            return
+        prev_ms = 0 if previous_sent_ms is None else max(0, int(previous_sent_ms))
+        if has_audio and mark_duration_ms is not None and mark_duration_ms > prev_ms:
+            if target.audio_start_ms is None:
+                target.audio_start_ms = prev_ms
+            target.audio_end_ms = mark_duration_ms
+        if segment_ended:
+            target.audio_completed = True
+            self.prune_submitted_unit_ledger()
+
+    def silence_continuation_playback_backpressured(self) -> bool:
+        """Whether silence continuation should pause until ``playback.ack`` catches up."""
+        session = self._ctx.session
+        if not session.capabilities.emits_audio or session.active_response_id is None:
+            return False
+        playback = session.playback
+        audio_ms = max(playback.sent_ms, playback.generated_ms)
+        if audio_ms <= 0 and "audio" not in session.response_config.resolved_modalities:
+            return False
+        max_lead = resolve_silence_continuation_max_lead_units(session.config.extra_body)
+        if max_lead == 0:
+            return False
+        if max_lead is None:
+            if not session.playback_ack_received:
+                return False
+            effective_max_lead = DEFAULT_SILENCE_CONTINUATION_MAX_LEAD_UNITS
+        else:
+            effective_max_lead = max_lead
+        chunk_period_ms = max(1, int(session.capabilities.chunk_period_ms or 1000))
+        acked_ms = max(playback.played_ms, playback.committed_ms)
+        active_turn = (
+            session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id
+        )
+        unvoiced_units = sum(
+            1
+            for u in self._ctx.run.submitted_unit_ledger
+            if u.epoch == session.epoch
+            and u.turn_id >= active_turn
+            and u.silence_continuation
+            and u.stage0_decided != "listen"
+            and not u.audio_completed
+            and u.audio_start_ms is None
+        )
+        if self._pending_tts:
+            undecided = iter(
+                u for u in self._ctx.run.submitted_unit_ledger if u.epoch == session.epoch and u.stage0_decided is None
+            )
+            unit = next(undecided, None)
+            for segment in self._pending_tts:
+                if unit is None:
+                    break
+                if unit.seq > segment.through_seq or unit.turn_id > segment.turn_id:
+                    continue
+                if (
+                    unit.silence_continuation
+                    and unit.turn_id >= active_turn
+                    and (segment.audio_completed or segment.audio_start_ms is not None)
+                ):
+                    unvoiced_units -= 1
+                unit = next(undecided, None)
+        if max(0, audio_ms - acked_ms) + unvoiced_units * chunk_period_ms >= effective_max_lead * chunk_period_ms:
+            return True
+        voiced_units = sum(
+            u.audio_end_ms is not None and u.audio_end_ms > acked_ms
+            for u in self._ctx.run.submitted_unit_ledger
+            if u.epoch == session.epoch and u.turn_id == active_turn
+        ) + sum(
+            s.audio_end_ms is not None and s.audio_end_ms > acked_ms
+            for s in self._pending_tts
+            if s.turn_id == active_turn
+        )
+        for boundary in reversed(self._playback_boundaries):
+            if boundary.turn_id != active_turn:
+                break
+            if boundary.audio_end_ms is not None:
+                if boundary.audio_end_ms <= acked_ms:
+                    break
+                voiced_units += 1
+                if voiced_units + unvoiced_units >= effective_max_lead:
+                    return True
+        return voiced_units + unvoiced_units >= effective_max_lead
+
+    def capture_interruption_playback_snapshot(self) -> InterruptionPlaybackSnapshot | None:
+        """Capture active playback state before response cancellation clears the cursor."""
+        session = self._ctx.session
+        if not session.capabilities.emits_audio:
+            return None
+        playback = session.playback
+        cutoff = session.playback_rollback_cutoff_ms
+        playback_owner_turn = session.active_response_turn_id
+        if playback_owner_turn is None:
+            playback_owner_turn = session.last_response_turn_id
+        active_turn = session.turn_id if playback_owner_turn is None else playback_owner_turn
+        inflight_speak_turns = [
+            u.turn_id
+            for u in self._ctx.run.submitted_unit_ledger
+            if u.epoch == session.epoch and u.stage0_decided == "speak" and not u.audio_completed
+        ]
+        inflight_speak_turns.extend(s.turn_id for s in self._pending_tts if not s.audio_completed)
+        if inflight_speak_turns:
+            active_turn = min(active_turn, min(inflight_speak_turns))
+        acked_ms = cutoff if cutoff is not None else max(playback.played_ms, playback.committed_ms)
+        return InterruptionPlaybackSnapshot(
+            epoch=session.epoch,
+            active_turn=active_turn,
+            ack_received=session.playback_ack_received,
+            acked_ms=acked_ms,
+            playback_owner_turn=playback_owner_turn,
+        )
+
+    def resolve_interruption_rollback_seq(self, snapshot: InterruptionPlaybackSnapshot) -> int | None:
+        """Find the unheard suffix after the last audible unit once preceding appends have settled."""
+        segments = reversed(self._pending_tts)
+        pending = next(segments, None)
+        keep_seq = None
+        for unit in reversed(self._ctx.run.submitted_unit_ledger):
+            if unit.epoch != snapshot.epoch or (unit.stage0_decided == "listen" and not unit.silence_continuation):
+                continue
+            turn_id, audio_start_ms, audio_completed = unit.turn_id, unit.audio_start_ms, unit.audio_completed
+            if (
+                pending is not None
+                and unit.stage0_decided is None
+                and unit.seq <= pending.through_seq
+                and unit.turn_id <= pending.turn_id
+            ):
+                turn_id, audio_start_ms, audio_completed = (
+                    pending.turn_id,
+                    pending.audio_start_ms,
+                    pending.audio_completed,
+                )
+                pending = next(segments, None)
+            if turn_id < snapshot.active_turn:
+                continue
+            if snapshot.heard(turn_id, audio_start_ms) or (
+                snapshot.playback_owner_turn is not None
+                and turn_id < snapshot.playback_owner_turn
+                and audio_start_ms is not None
+                and audio_completed
+            ):
+                return keep_seq
+            keep_seq = max(0, unit.seq - 1)
+        if self._ledger_epoch != snapshot.epoch:
+            return keep_seq
+        for boundary in reversed(self._playback_boundaries):
+            if boundary.turn_id < snapshot.active_turn:
+                continue
+            if snapshot.heard(boundary.turn_id, boundary.audio_start_ms) or (
+                snapshot.playback_owner_turn is not None
+                and boundary.turn_id < snapshot.playback_owner_turn
+                and boundary.audio_start_ms is not None
+            ):
+                break
+            keep_seq = boundary.seq - 1
+        return keep_seq
 
     def silence_continuation_is_stale(
         self,
@@ -2426,6 +3125,9 @@ class ModelChannel:
                 )
             return
         payload = self.silence_unit_payload()
+        # Engine bookkeeping for the origin annotation; stripped before the
+        # plugin sees the payload.
+        payload["engine_injected_unit"] = True
         if auto_response and count + 1 == continuation_limit:
             payload["force_listen"] = True
         explicit_create_id = model_state.explicit_response_create_id if response_owned else None

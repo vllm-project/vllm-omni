@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Offline Chatterbox audio consolidation on both model runners."""
+"""Offline Chatterbox audio consolidation on both model runners.
+
+Real-weight cases are ``slow`` and run from CUDA weekly E2E.
+"""
 
 import pytest
 
@@ -29,9 +32,9 @@ RUNNERS = [
 ]
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_runner", RUNNERS, indirect=True)
 def test_text_to_audio_001(omni_runner, offline_client):
     """A batch returns full 24 kHz waveforms, including every streamed chunk."""

@@ -129,7 +129,7 @@ def _state(output_kind):
         max_tokens_param=None,
         arrival_time=0.0,
         queue=None,
-        log_stats=False,
+        collect_stats=False,
         stream_interval=1,
         output_kind=output_kind,
     )

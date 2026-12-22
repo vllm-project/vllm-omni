@@ -113,6 +113,10 @@ class _PinnedSlabPlan:
         return sum(self.allocations)
 
 
+class _PinnedMasterAllocationError(RuntimeError):
+    """An optional CPU master could not be pinned."""
+
+
 class _PinnedSlabAllocationError(RuntimeError):
     """A packed pinned allocation failed before any module storage changed."""
 
@@ -257,6 +261,7 @@ def _copy_groups_to_cpu(
     pin_memory: bool,
     pack_pinned: bool,
     non_blocking: bool,
+    optional_pinning: bool = False,
 ) -> list[_StorageGroup]:
     if pack_pinned and any(group.source.device.type not in {"cpu", "cuda"} for group in source_groups):
         pack_pinned = False
@@ -266,7 +271,16 @@ def _copy_groups_to_cpu(
             storage_view = _physical_storage_view(group.source)
             master = storage_view.detach() if storage_view.device.type == "cpu" else storage_view.to("cpu")
             if pin_memory and not master.is_pinned():
-                master = master.pin_memory()
+                try:
+                    master = master.pin_memory()
+                except (RuntimeError, MemoryError) as exc:
+                    if not optional_pinning or not (
+                        isinstance(exc, (MemoryError, torch.OutOfMemoryError))
+                        or "out of memory" in str(exc).lower()
+                        or "MallocHost" in str(exc)
+                    ):
+                        raise
+                    raise _PinnedMasterAllocationError from exc
             groups.append(_StorageGroup(master=master, bindings=group.bindings))
         return groups
 
@@ -454,6 +468,7 @@ class PinnedModuleStager:
         copy_stream: Any | None = None,
         cache_retention: BoundedAllocatorCache | None = None,
         retain_device_storage: bool = False,
+        _prepared_groups: list[_StorageGroup] | None = None,
     ) -> None:
         modules = (module,) if isinstance(module, nn.Module) else tuple(module)
         if not modules or not all(isinstance(item, nn.Module) for item in modules):
@@ -465,13 +480,39 @@ class PinnedModuleStager:
         self.cache_retention = cache_retention
         self.retain_device_storage = retain_device_storage
         self.loaded = False
-        self._groups = self._snapshot_groups(
-            modules,
-            pin_memory=pin_memory,
-            pack_pinned=pin_memory and current_omni_platform.is_rocm(),
-        )
+        if _prepared_groups is None:
+            _prepared_groups = self._snapshot_groups(
+                modules,
+                pin_memory=pin_memory,
+                pack_pinned=pin_memory and current_omni_platform.is_rocm(),
+            )
+        self._groups = _prepared_groups
         self._device_storages: list[torch.Tensor] = []
         self._restore_masters()
+
+    @classmethod
+    def try_stage_modules(
+        cls, modules: Iterable[nn.Module], device: torch.device
+    ) -> dict[int, PinnedModuleStager] | None:
+        """Prepare every optional CPU master before rebinding any module."""
+        prepared = []
+        for module in modules:
+            try:
+                groups = _copy_groups_to_cpu(
+                    _collect_source_groups((module,)),
+                    pin_memory=True,
+                    pack_pinned=False,
+                    non_blocking=False,
+                    optional_pinning=True,
+                )
+            except _PinnedMasterAllocationError:
+                logger.warning(
+                    "Cannot pin CPU weights for %s; using pageable model offload for this pipeline.",
+                    type(module).__name__,
+                )
+                return None
+            prepared.append((module, groups))
+        return {id(module): cls(module, device, _prepared_groups=groups) for module, groups in prepared}
 
     @staticmethod
     def _snapshot_groups(

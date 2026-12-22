@@ -88,7 +88,7 @@ RELEASE_LINE_BUILDKITE_PATTERN = _buildkite_regex_literal(RELEASE_LINE_VERSION_P
 
 # Bootstrap Buildkite ``if`` expressions.
 # ``*_MAIN_IF``: release-line push + env schedule.
-# ``*_LABEL_IF``: PR label (and/or composed with MAIN).
+# ``READY_LABEL_IF``: PR Ready label; other tiers have no label gate.
 # ``*_UPLOAD_IF``: full gate for uploading that child pipeline.
 #
 # ``build.branch`` on a pull request is the source branch. A PR opened from
@@ -98,20 +98,15 @@ _RELEASE_LINE_BRANCH_IF = (
     f'(build.branch == "main" || (build.branch =~ {RELEASE_LINE_BUILDKITE_PATTERN} && build.pull_request.id == null))'
 )
 NIGHTLY_MAIN_IF = f'{_RELEASE_LINE_BRANCH_IF} && build.env("NIGHTLY") == "1"'
-NIGHTLY_LABEL_IF = (
-    f'({NIGHTLY_MAIN_IF}) || (build.branch != "main" && build.pull_request.labels includes "nightly-test")'
-)
 WEEKLY_E2E_IF = f'{_RELEASE_LINE_BRANCH_IF} && build.env("WEEKLY") == "1"'
 WEEKLY_MAIN_IF = f'{_RELEASE_LINE_BRANCH_IF} && (build.env("WEEKLY") == "1" || build.env("NON_CRITICAL") == "1")'
-WEEKLY_LABEL_IF = f'({WEEKLY_MAIN_IF}) || (build.branch != "main" && build.pull_request.labels includes "weekly-test")'
 READY_LABEL_IF = 'build.branch != "main" && build.pull_request.labels includes "ready"'
-MERGE_LABEL_IF = 'build.branch != "main" && build.pull_request.labels includes "merge-test"'
 MERGE_MAIN_IF = (
     f'{_RELEASE_LINE_BRANCH_IF} && build.env("NIGHTLY") != "1" && '
     'build.env("WEEKLY") != "1" && build.env("NON_CRITICAL") != "1"'
 )
 READY_UPLOAD_IF = f"({WEEKLY_E2E_IF}) || ({READY_LABEL_IF})"
-MERGE_UPLOAD_IF = f"({WEEKLY_E2E_IF}) || (({MERGE_MAIN_IF}) || ({MERGE_LABEL_IF}))"
+MERGE_UPLOAD_IF = f"({WEEKLY_E2E_IF}) || ({MERGE_MAIN_IF})"
 BOOTSTRAP_DISABLED_IF = "false"
 BOOTSTRAP_ENABLED_IF = "true"
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 # Copyright 2026 Krea AI and The HuggingFace Team. All rights reserved.
 #
@@ -19,6 +19,7 @@ import inspect
 import logging
 import os
 from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import ClassVar
 
 import numpy as np
@@ -41,6 +42,7 @@ from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_p
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.models.krea2.krea2_transformer import Krea2Transformer2DModel
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
+from vllm_omni.diffusion.models.utils import calculate_shift
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
@@ -72,20 +74,6 @@ def get_krea2_post_process_func(od_config: OmniDiffusionConfig):
         return image_processor.postprocess(images)
 
     return post_process_func
-
-
-# Copied from diffusers.pipelines.flux.pipeline_flux.calculate_shift
-def calculate_shift(
-    image_seq_len,
-    base_seq_len: int = 256,
-    max_seq_len: int = 4096,
-    base_shift: float = 0.5,
-    max_shift: float = 1.15,
-):
-    m = (max_shift - base_shift) / (max_seq_len - base_seq_len)
-    b = base_shift - m * base_seq_len
-    mu = image_seq_len * m + b
-    return mu
 
 
 # Copied from diffusers.pipelines.stable_diffusion.pipeline_stable_diffusion.retrieve_timesteps
@@ -523,6 +511,17 @@ class Krea2Pipeline(nn.Module, DiffusionPipelineProfilerMixin, ProgressBarMixin,
         if output_type == "latent":
             image = latents
         else:
+            image = self._decode_latents(latents, height, width)
+
+        return DiffusionOutput(
+            output=image,
+            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+        )
+
+    def _decode_latents(self, latents: torch.Tensor, height: int, width: int) -> torch.Tensor:
+        """Unpack, normalize, and VAE-decode Krea2 latents."""
+        prep_guard = getattr(self.vae, "spatial_decode_preparation_guard", None)
+        with prep_guard("Krea2 latent preparation") if prep_guard is not None else nullcontext():
             latents = self._unpack_latents(latents, height, width)
             latents = latents.to(self.vae.dtype)
             latents_mean = (
@@ -534,12 +533,7 @@ class Krea2Pipeline(nn.Module, DiffusionPipelineProfilerMixin, ProgressBarMixin,
                 latents.device, latents.dtype
             )
             latents = latents / latents_std + latents_mean
-            image = self.vae.decode(latents, return_dict=False)[0][:, :, 0]
-
-        return DiffusionOutput(
-            output=image,
-            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
-        )
+        return self.vae.decode(latents, return_dict=False)[0][:, :, 0]
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)

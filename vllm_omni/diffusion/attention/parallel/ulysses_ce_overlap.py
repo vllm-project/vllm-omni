@@ -108,6 +108,7 @@ class CEOverlapUlysses:
         self.data_off = self._flag_bytes(self.max_chunks)
         self.out_off = self.data_off + chunks * chunk_bytes
         alloc = self.alloc
+        assert alloc is not None
         self.inputs = [
             alloc[self.data_off + c * chunk_bytes : self.data_off + (c + 1) * chunk_bytes]
             .view(dtype)
@@ -143,6 +144,8 @@ class CEOverlapUlysses:
             )
         # Like a2a_permute's grow-only workspace: nothing may still use the previous allocation when it is released.
         torch.accelerator.synchronize(self.device)
+        # cuMemCreate cannot reuse free blocks held by PyTorch's caching allocator.
+        torch.accelerator.empty_cache()
         alloc = symm_mem._SymmetricMemory.empty_strided_p2p((capacity,), (1,), torch.uint8, self.device)
         alloc.zero_()  # flags start below every epoch
         handle = symm_mem.rendezvous(alloc, self.group.group_name)
@@ -258,14 +261,28 @@ _RUNNERS: dict[tuple, CEOverlapUlysses] = {}
 VERDICTS: dict[tuple, bool] = {}
 
 
-def run_ulysses_ce_overlap(pg, query, key, value, attn_fn, *, chunks: int) -> torch.Tensor:
-    """One runner per (group, device), grown to the largest shape seen; growth is collective and happens in lockstep
-    on all ranks."""
+def run_ulysses_ce_overlap(
+    pg,
+    query,
+    key,
+    value,
+    attn_fn,
+    *,
+    chunks: int,
+    chunk_sizes: tuple[int, ...] | None = None,
+) -> torch.Tensor:
+    """Overlap QKV exchange with attn_fn and return the runner's reusable output.
+
+    CUDA workspace growth is collective across ranks. Explicit chunk_sizes
+    select the ordered NPU layout and raise ValueError on other devices.
+    """
     if query.device.type == "npu":
         # Ascend has no copy engines, so the same pipeline is built from asynchronous HCCL collectives.
         from vllm_omni.diffusion.attention.parallel.ulysses_overlap_npu import run_ulysses_overlap_npu
 
-        return run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks)
+        return run_ulysses_overlap_npu(pg, query, key, value, attn_fn, chunks=chunks, chunk_sizes=chunk_sizes)
+    if chunk_sizes is not None:
+        raise ValueError("explicit chunk sizes require NPU HCCL overlap")
     _, s, h, d = query.shape
     cache_key = (pg.group_name, query.device)
     runner = _RUNNERS.get(cache_key)

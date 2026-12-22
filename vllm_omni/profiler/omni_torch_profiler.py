@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import uuid
 from collections.abc import Mapping
 from datetime import datetime
 from inspect import signature
@@ -232,16 +233,17 @@ class OmniTorchProfilerWrapper(WorkerProfiler):
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         base_name = self._trace_filename or self._worker_name
 
-        if os.path.dirname(base_name):
-            parent_dir = os.path.dirname(base_name)
-            leaf_name = os.path.basename(base_name)
-            session_name = f"{ts}_{leaf_name}"
-            self._session_dir = os.path.join(parent_dir, session_name)
-        else:
-            session_name = f"{ts}_{base_name}"
-            self._session_dir = os.path.join(self._trace_dir, session_name)
-
-        os.makedirs(self._session_dir, exist_ok=True)
+        parent_dir = os.path.dirname(base_name) or self._trace_dir
+        session_name = f"{ts}_{os.path.basename(base_name)}"
+        os.makedirs(parent_dir, exist_ok=True)
+        path = os.path.join(parent_dir, session_name)
+        try:
+            os.mkdir(path)
+        except FileExistsError:
+            # Replicas can share a stage, rank, prefix and start second.
+            path = f"{path}_{uuid.uuid4().hex}"
+            os.mkdir(path)
+        self._session_dir = path
         self._artifact_paths["session_dir"] = self._session_dir
         return self._session_dir
 

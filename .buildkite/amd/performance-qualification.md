@@ -88,3 +88,12 @@ Only propose blocking promotion after a fresh stable window (recommended:
 seven consecutive scheduled runs with enforcement enabled), complete artifacts
 and review of every failure. None of the five jobs currently meets that bar
 based on the historical replay alone.
+
+## Scheduling
+
+`Qwen3-Omni Async-Chunk Perf` starts after `Qwen3-Omni No-Async-Chunk Perf`
+finishes instead of with it. Its first attempt missed the TTFT reference on
+every scheduled nightly from 12-05 to 12-11, starting alongside the no-async job
+and the rest of the 09:17 UTC wave; every retry outside that window passed. On
+[build 18648](https://buildkite.com/vllm/vllm-omni-amd-ci/builds/18648) the same
+revision measured 1.2-12x the reference at 09:27 and 8-45% under it alone.

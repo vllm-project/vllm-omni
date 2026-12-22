@@ -121,6 +121,7 @@ def test_direct_fill_fallback_preserves_ordered_draws(monkeypatch, rows) -> None
         DEVICE_MODULE.set_rng_state(original_default)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("vocab", [6562, 300_000])
 def test_batched_steps_match_torch_noise_at_each_request_offset(vocab):
@@ -142,6 +143,7 @@ def test_batched_steps_match_torch_noise_at_each_request_offset(vocab):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_higgs_noise_preview_follows_committed_positions_after_batch_reorder():
     from vllm_omni.model_executor.models.higgs_audio_v3.spec_decode import HiggsAudioSpeculator

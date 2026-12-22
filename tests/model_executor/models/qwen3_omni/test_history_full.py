@@ -4,11 +4,13 @@
 
 import json
 from dataclasses import replace
+from io import BytesIO
 from unittest.mock import Mock
 
 import numpy as np
 import pybase64
 import pytest
+from PIL import Image
 from vllm.config import ModelConfig, MultiModalConfig
 from vllm.sampling_params import SamplingParams
 
@@ -32,9 +34,13 @@ from vllm_omni.protocol.duplex.events import ErrorEvent
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def plugin_for(policy=None, *, max_audio=8, max_images=12, history_limits=None):
+def plugin_for(policy=None, *, max_audio=8, max_images=12, history_limits=None, camera_timestamps=None):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     options = {} if policy is None else {"history_policy": policy}
+    if policy == "incremental":
+        history_limits = {"max_visual_summary_tokens": 512, **(history_limits or {})}
+    if camera_timestamps is not None:
+        options["history_camera_timestamps"] = camera_timestamps
     if history_limits is not None:
         options["history_limits"] = history_limits
     plugin.configure_server(DuplexSessionRuntimeConfig(model_custom_options=options))
@@ -44,19 +50,19 @@ def plugin_for(policy=None, *, max_audio=8, max_images=12, history_limits=None):
     return plugin
 
 
-@pytest.mark.parametrize("policy", [None, "bounded_recent", "incremental", "recent"])
+@pytest.mark.parametrize("policy", [None, "incremental", "recent"])
 def test_history_media_limits_follow_deployment_and_strategy_budgets(policy):
     plugin = plugin_for(policy, max_audio=12, max_images=16)
     owner = plugin._history_runtime
     assert (owner.max_audio, owner.max_images) == ((4, 8) if policy == "recent" else (12, 16))
-    if policy in {"bounded_recent", "incremental"}:
-        owner = type(owner)(policy, {"max_audio_items": 6})
+    if policy == "incremental":
+        owner = type(owner)(policy, {"max_audio_items": 6, "max_visual_summary_tokens": 512})
         media = MultiModalConfig(limit_per_prompt={"audio": 12, "image": 16})
         owner.bind(plugin.processor, Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=media))
         assert (owner.max_audio, owner.max_images) == (6, 16)
 
 
-@pytest.mark.parametrize("policy", [None, "bounded_recent", "incremental"])
+@pytest.mark.parametrize("policy", [None, "incremental"])
 def test_nonlegacy_policies_keep_six_audio_inputs_and_nine_images(policy):
     plugin = plugin_for(policy, max_audio=12, max_images=16)
     state = plugin.create_session_state()
@@ -72,12 +78,11 @@ def test_nonlegacy_policies_keep_six_audio_inputs_and_nine_images(policy):
     assert "heard 0" in prompt["prompt"]
 
 
-@pytest.mark.parametrize("policy", ["bounded_recent", "incremental"])
 @pytest.mark.parametrize("budget", ["items", "bytes"])
-def test_budgeted_audio_cache_inherits_strategy_limits(policy, budget):
+def test_budgeted_audio_cache_inherits_strategy_limits(budget):
     _, payload = audio_message(0)
     limits = {"max_audio_items": 2} if budget == "items" else {"max_audio_bytes": len(payload["audio"])}
-    plugin = plugin_for(policy, history_limits=limits)
+    plugin = plugin_for("incremental", history_limits=limits)
     state = plugin.create_session_state()
     history = []
     for index in range(3):
@@ -216,6 +221,36 @@ def test_full_history_uses_original_images_and_rejects_media_overflow_without_tr
         assert prompt["prompt"].count('"type": "image"') == 9
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "format_name,mode,size,expected",
+    [
+        ("PNG", "RGBA", (896, 448), (448, 224)),
+        ("JPEG", "L", (320, 640), (224, 448)),
+        ("PNG", "RGB", (32, 48), (32, 48)),
+    ],
+)
+async def test_original_and_compressed_paths_normalize_the_same_pixels(format_name, mode, size, expected):
+    with BytesIO() as buffer:
+        Image.new(mode, size, "red").save(buffer, format_name)
+        data = pybase64.b64encode(buffer.getvalue()).decode()
+    frame = image_message()
+    frame["content"][0]["image_url"]["url"] = f"data:image/{format_name.lower()};base64,{data}"
+    history = [frame, {"role": "assistant", "content": "seen"}, *text_history(4)]
+    original = plan(plugin_for("full_history"), history)["multi_modal_data"]["image"][0]
+    owner = runtime(recent_messages=2)
+    state = owner.create_state()
+    bind_history(state, history)
+    state.reconcile(history)
+    foreground = owner.build_foreground(owner.foreground(state, {}), {}, 64)
+    summary = await owner.prepare(state)
+    assert original.mode == "RGB" and original.size == expected
+    for prompt in (foreground, summary.prompt):
+        image = prompt["multi_modal_data"]["image"][0]
+        assert image.mode == original.mode and image.size == expected
+        assert image.tobytes() == original.tobytes()
+
+
 @pytest.mark.parametrize("kind", ["text", "audio", "image"])
 def test_full_history_checks_exact_expanded_input_and_reserved_output(kind):
     plugin = plugin_for()
@@ -263,7 +298,7 @@ def test_full_history_keeps_tool_anchors_outside_the_recent_window():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("keep_question", [False, True])
-@pytest.mark.parametrize("policy", ["full_history", "bounded_recent", "incremental"])
+@pytest.mark.parametrize("policy", ["full_history", "incremental"])
 async def test_history_capacity_error_preserves_session_and_can_retry_after_deletion(keep_question, policy):
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
     from vllm_omni.engine.duplex.commands import CreateItem, CreateResponse, DeleteItem
@@ -318,7 +353,7 @@ async def test_history_capacity_error_preserves_session_and_can_retry_after_dele
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("complete_first", "delete_all"), [(False, False), (True, False), (False, True)])
-@pytest.mark.parametrize("policy", ["full_history", "recent", "bounded_recent", "incremental"])
+@pytest.mark.parametrize("policy", ["full_history", "recent", "incremental"])
 async def test_deleting_one_merged_commit_removes_only_its_pcm(complete_first, delete_all, policy):
     from tests.engine.duplex.test_session_runner import append_audio, tts_output
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
@@ -367,9 +402,8 @@ async def test_deleting_one_merged_commit_removes_only_its_pcm(complete_first, d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy", ["bounded_recent", "incremental"])
 @pytest.mark.parametrize("evict_before_delete", [False, True])
-async def test_deleted_pcm_is_removed_from_pool_after_foreground_cache_eviction(policy, evict_before_delete):
+async def test_deleted_pcm_is_removed_from_pool_after_foreground_cache_eviction(evict_before_delete):
     from tests.engine.duplex.test_session_runner import append_audio, tts_output
     from tests.model_executor.models.qwen3_omni.test_duplex_plugin import open_qwen
     from vllm_omni.engine.duplex.commands import AckPlayback, Commit, CreateItem, CreateResponse, DeleteItem
@@ -377,7 +411,7 @@ async def test_deleted_pcm_is_removed_from_pool_after_foreground_cache_eviction(
     h = await open_qwen()
     try:
         plugin = h.runner.plugin
-        plugin._history_runtime = runtime(policy)
+        plugin._history_runtime = runtime()
         # Two clips exceed the foreground cache, while the larger pool keeps
         # both. This exercises the same eviction without allocating 8 MiB.
         plugin._history_runtime.behavior = replace(plugin._history_runtime.behavior, audio_cache_bytes=100000)
@@ -759,3 +793,66 @@ def test_original_audio_retention_rejects_missing_pcm_even_when_overflow_can_fit
     assert len(shown["multi_modal_data"].get("audio", ())) == int(not use_view)
     assert len(state.audio_history) == 1
     assert plan(plugin, history, state=state)["multi_modal_data"]["audio"][0][0][0] == 1
+
+
+@pytest.mark.parametrize("previous_answer", [None, "", "Player A"])
+def test_camera_question_uses_full_history_layout_before_compression(previous_answer):
+    history = []
+    for index, color in enumerate(("red", "blue")):
+        frame = image_message(color)
+        frame["content"].insert(0, {"type": "text", "text": f"<{index}.000 seconds>"})
+        history.append(frame)
+        if index == 0 and previous_answer is not None:
+            history.extend(
+                [
+                    {"role": "user", "content": "Who served?"},
+                    {"role": "assistant", "content": previous_answer},
+                ]
+            )
+    history.append({"role": "user", "content": "What is the score?"})
+    original = json.dumps(history)
+    runtime_config = {"instructions": "Use the video."}
+    full = plan(plugin_for("full_history"), history, runtime=runtime_config)
+    plugin = plugin_for("incremental")
+    state = plugin.create_session_state()
+    bind_history(state.history_policy_state, history)
+    actual = plan(plugin, history, state=state, runtime=runtime_config)
+
+    def user_turns(prompt):
+        return [msg["content"] for msg in json.loads(prompt["prompt"]) if msg["role"] == "user"]
+
+    turns = user_turns(actual)
+    assert turns == user_turns(full)
+    assert len(turns) == (1 if previous_answer is None else 2)
+    assert turns[-1][0] == {"type": "image"}
+    assert turns[-1][-1] == {"type": "text", "text": "What is the score?"}
+    assert actual["multi_modal_data"]["image"] == full["multi_modal_data"]["image"]
+    assert json.dumps(history) == original
+
+
+def test_compressed_memory_stays_separate_from_current_frame_and_question():
+    from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import VisualEvidence
+
+    owner = runtime(camera_timestamps=True)
+    state = owner.create_state()
+    history = [image_message(), {"role": "user", "content": "What is the score?"}]
+    bind_history(state, history)
+    state.reconcile(history)
+    context = replace(
+        owner.foreground(state, {}),
+        summary="Player A served.",
+        visual_summaries=(VisualEvidence(0, "Score 15."), VisualEvidence(1, "Score 30.")),
+    )
+    messages = json.loads(owner.build_foreground(context, {}, 64)["prompt"])
+    assert len(messages) == 4
+    assert messages[0]["content"].endswith("Player A served.")
+    assert messages[1]["content"].endswith("Score 15.")
+    assert messages[2]["content"].endswith("Score 30.")
+    assert messages[3] == {
+        "role": "user",
+        "content": [
+            {"type": "image"},
+            {"type": "text", "text": f"<{state.snapshot.source_times_s[0]:.6f} seconds>"},
+            {"type": "text", "text": "What is the score?"},
+        ],
+    }

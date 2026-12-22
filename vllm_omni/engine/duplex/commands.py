@@ -28,7 +28,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from vllm_omni.protocol.duplex import RealtimeProtocolError
 from vllm_omni.protocol.duplex import commands as _duplex_wire
@@ -93,7 +93,7 @@ class UpdateSession(DuplexCommand, _duplex_wire.UpdateSession):
     def payload(self) -> dict[str, object]:
         data = DuplexCommand.payload(self)
         data["event"] = "session.update"
-        data["payload"] = dict(data.pop("patch", {}) or {})
+        data["payload"] = dict(cast("dict[str, object]", data.pop("patch", {}) or {}))
         return data
 
 
@@ -171,7 +171,7 @@ class CreateItem(DuplexCommand, _duplex_wire.CreateItem):
     def payload(self) -> dict[str, object]:
         data = DuplexCommand.payload(self)
         data["event"] = "conversation.item.create"
-        payload: dict[str, object] = {"item": dict(data.pop("item"))}
+        payload: dict[str, object] = {"item": dict(cast("dict[str, object]", data.pop("item")))}
         previous = data.pop("previous_item_id", None)
         if previous is not None:
             payload["previous_item_id"] = previous

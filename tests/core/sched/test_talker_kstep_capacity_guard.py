@@ -204,6 +204,10 @@ def test_dynamic_width_is_booked_by_real_upstream_accounting():
         num_tokens: int
         num_output_placeholders: int
         use_structured_output: bool
+        # The pinned schedule() body frees consumed encoder inputs at
+        # schedule time and reads this attribute on every request; a text-only
+        # Talker session carries the disabled default.
+        has_encoder_inputs: bool = False
 
     sched = object.__new__(OmniARScheduler)
     fixture = _dynamic_sched()
@@ -252,6 +256,9 @@ def test_resumed_single_token_condition_is_not_booked_as_kstep_decode(with_decod
         prompt_token_ids: list[int]
         num_output_placeholders: int
         use_structured_output: bool
+        # Read on every scheduled request by the pinned _update_after_schedule;
+        # Request derives it from mm_features, empty for these text-only rows.
+        has_encoder_inputs: bool = False
 
     sched = object.__new__(OmniARScheduler)
     sched._talker_kstep_armed = lambda: True

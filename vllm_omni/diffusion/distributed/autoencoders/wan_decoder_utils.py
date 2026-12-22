@@ -68,8 +68,10 @@ def _frames_nhwc(x: torch.Tensor) -> torch.Tensor:
     return frames
 
 
-def _resample_forward_channels_last(self: nn.Module, x: torch.Tensor, feat_cache=None, feat_idx=[0]) -> torch.Tensor:  # noqa: B006
+def _resample_forward_channels_last(self: nn.Module, x: torch.Tensor, feat_cache=None, feat_idx=None) -> torch.Tensor:
     """``WanResample.forward`` for the upsample modes with the layout-preserving interleave and frame view."""
+    if feat_idx is None:
+        feat_idx = [0]
     b, c, t, h, w = x.size()
     if self.mode == "upsample3d" and feat_cache is not None:
         idx = feat_idx[0]

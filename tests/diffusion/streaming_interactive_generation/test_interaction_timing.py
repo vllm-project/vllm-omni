@@ -259,6 +259,21 @@ def test_coalesced_metadata_merges_with_deduplication():
     assert result.as_dict()["coalesced_event_ids"] == ["a", "b", "c"]
 
 
+def test_an_event_completes_only_when_no_part_is_still_active():
+    prompt_done = InteractionChunkMetadata(
+        started_event_ids=["both"], active_event_ids=["both"], completed_event_ids=["both"]
+    )
+    skill_running = InteractionChunkMetadata(
+        started_event_ids=["both", "tap"], active_event_ids=["both", "tap"], completed_event_ids=["tap"]
+    )
+    merged = merge_interaction_metadata([prompt_done, skill_running])
+    assert merged.active_event_ids == ["both", "tap"]
+    assert merged.completed_event_ids == ["tap"]
+
+    skill_done = InteractionChunkMetadata(active_event_ids=["both"], completed_event_ids=["both"])
+    assert merge_interaction_metadata([InteractionChunkMetadata(), skill_done]).completed_event_ids == ["both"]
+
+
 def test_target_transition_completes_once_on_media_grid(state):
     handler = SE3DeltaCameraHandler()
     enqueue(handler, state, "target", 0, mode="target", z=1, transition=1)

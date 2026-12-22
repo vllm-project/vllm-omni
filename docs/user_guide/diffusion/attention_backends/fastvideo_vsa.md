@@ -99,6 +99,27 @@ stages:
 
 </details>
 
+### FastH3 on Ascend
+
+With `FASTVIDEO_VSA` selected, set these environment variables before starting
+the server to choose how FastH3 video attention runs.
+
+| Mode | Startup environment |
+| --- | --- |
+| Default NPU attention (SDPA) | Leave both variables unset. |
+| MindIE SD dense | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=dense` |
+| VSA with trained gate | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=vsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.9` |
+| BSA | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=bsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.8` |
+
+Sparsity is in `[0, 1)`. BSA requires an explicit value. VSA uses the
+checkpoint's target sparsity if omitted. Dense takes no sparsity value. The
+fine attention precision and backend are set with `VLLM_OMNI_FASTH3_ASCEND_PRECISION`
+and `VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND`. Explicit modes use the MindIE SD
+`vsa_attention` API from revision `884ea0403ca3ca23d7341f4ec07ac9aa7c67ca69`
+([MindIE SD PR #1065](https://gitcode.com/Ascend/MindIE-SD/pull/1065)).
+The operator accepts matching BSND Q/K/V and a projected gate in VSA mode,
+and returns a BSND tensor matching the unpadded query.
+
 ## Choose top-k
 
 The four-step FastH3 adapter uses 64-token video blocks and keeps all prefix
@@ -178,9 +199,33 @@ For H3, check `FastH3 adapter active` at startup and
 The Wan route requires CUDA tensors in FP16 or BF16, 256-token blocks,
 standard `head_size**-0.5` scaling, equal Q/K/V head counts, no attention mask,
 and no active sequence-parallel context. The MiniMax-H3 route uses 64-token
-`(4, 4, 4)` blocks and supports pure Ulysses. NPU and XPU paths do not execute
-the FastVideo VSA CUDA kernel. FastH3 Omni uses `(4, 4, 8)` logical blocks
-instead; see its recipe for the separate tile128 provider requirements.
+`(4, 4, 4)` blocks and supports pure Ulysses. NPU paths do not execute the
+FastVideo VSA CUDA kernel. FastH3 Omni uses `(4, 4, 8)` logical blocks instead;
+see its recipe for the separate tile128 provider requirements.
+
+On XPU, FastH3 uses the `xpu` provider automatically (`auto` resolves to it).
+The provider executes through ARK's `block_sparse_sdpa` kernel:
+
+```yaml
+diffusion-attention-config:
+  default:
+    backend: FASTVIDEO_VSA
+```
+
+The XPU provider requires `auto-round-lib>=0.17.0` with
+`auto_round_kernel.sparse_attention.block_sparse_sdpa`, BF16 inputs, and
+head dimension 64 or 128. FastH3 (head dimension 128) prefers ARK's Q256
+multirow path: each Q256 workgroup consumes four independent 64Q routing rows.
+Omni's logical tile128 selection is split into two 64Q query rows and two 64K
+key blocks; both query halves inherit the same selected 128-token K tiles. This
+preserves FastH3 routing without a Q128 kernel. When the installed ARK build
+does not expose Q256 multirow support the provider falls back to the Q64 kernel,
+which is correct but slower. FastH3 tiles H3's padded latent grid, so partial
+edge blocks are normal; ARK's per-K-block valid lengths
+(`block_sparse_sdpa(k_block_valid=...)`) mask the zero-padded tail tokens before
+softmax. Startup fails with an actionable error when the installed ARK build
+cannot mask those tails, because the padded keys would otherwise change the
+attention weights.
 
 ## Automatic provider selection
 
@@ -241,7 +286,9 @@ either `diffusion_attention_config.default` or a `per_role` entry alongside
 [H3 AdaLN offload](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md#default-adaln-weight-offload)
 for its separate SM120 default and overrides.
 
-Set `fastvideo_vsa_provider` to `fastvideo`, `flashinfer`, `cudnn`, or `triton` to choose a fixed
-provider. Explicit FlashInfer selection requires compatible hardware and
-installed kernels. Logs show the selected provider and precision. GPU testing
-covers SM120; SM121 BF16 support follows the upstream kernel requirements.
+Set `fastvideo_vsa_provider` to `fastvideo`, `flashinfer`, `cudnn`, `triton`,
+or `xpu` to choose a fixed provider. Explicit FlashInfer selection requires
+compatible hardware and installed kernels. Logs show the selected provider and
+precision. GPU testing covers SM120; the B70 ARK BF16 kernel and synthetic H3
+routing are validated, with full-model qualification pending. SM121 BF16
+support follows the upstream kernel requirements.

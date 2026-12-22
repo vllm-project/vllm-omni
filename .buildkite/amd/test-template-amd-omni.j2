@@ -55,10 +55,12 @@
 {{ indent }}              - name: PYTORCH_ROCM_ARCH
 {{ indent }}                value: ""
 {{ indent }}        volumes:
+{{ indent }}          # 16 GiB per GPU: multi-GPU stages pass KV caches and tensors through
+{{ indent }}          # /dev/shm (shared_memory_connector), which outgrows one GPU's share.
 {{ indent }}          - name: devshm
 {{ indent }}            emptyDir:
 {{ indent }}              medium: Memory
-{{ indent }}              sizeLimit: 16Gi
+{{ indent }}              sizeLimit: {{ 16 * (step.agent_pool[-1:] | int) }}Gi
 {%- endmacro %}
 
 {% if env %}
@@ -138,6 +140,9 @@ steps:
         depends_on: {{ step.depends_on }}
 {% else %}
         depends_on: amd-build
+{% endif %}
+{% if step.allow_dependency_failure %}
+        allow_dependency_failure: true
 {% endif %}
         agents:
           {% if step.agent_pool %}
@@ -222,6 +227,9 @@ steps:
     depends_on: {{ step.depends_on }}
 {% else %}
     depends_on: amd-build
+{% endif %}
+{% if step.allow_dependency_failure %}
+    allow_dependency_failure: true
 {% endif %}
     agents:
       {% if step.agent_pool %}

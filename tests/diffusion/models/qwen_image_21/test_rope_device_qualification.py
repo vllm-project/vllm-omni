@@ -176,3 +176,27 @@ def test_unqualified_attention_uses_reference_norm_and_rope(monkeypatch):
     result = attention(torch.empty(2, sequence, 4096, device=DEVICE_TYPE, dtype=torch.bfloat16), freqs)
     assert observed == [True]
     torch.testing.assert_close(result, projection[:, :, 2].flatten(2), rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("per_request", [False, True])
+@torch.no_grad()
+def test_compiled_cuda_bf16_rope(monkeypatch, per_request):
+    """Exercise interleaved pairs from a strided QKV projection with shared or per-request positions."""
+    torch.manual_seed(42)
+    batch, seq = (2 if per_request else 1), 37
+    projection = torch.randn(batch, seq, 3, 4, 128, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    x = projection[:, :, 0]
+    shape = (batch, seq, 64) if per_request else (seq, 64)
+    angles = torch.randn(shape, device=DEVICE_TYPE)
+    freqs = torch.polar(torch.ones_like(angles), angles)
+    pairs = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
+    expected = torch.view_as_real(pairs * freqs.unsqueeze(-2)).flatten(-2).to(x.dtype)
+
+    def unexpected_fallback(*args):
+        raise AssertionError("Compiled CUDA BF16 should use the real-valued rotation")
+
+    monkeypatch.setattr(transformer, "rotary", unexpected_fallback)
+    compiled = torch.compile(transformer._apply_qwen_image21_rotary_emb, fullgraph=True, dynamic=True)
+    # FMA contraction may vary by compiler and GPU. Allow a BF16 rounding step.
+    torch.testing.assert_close(compiled(x, freqs), expected, rtol=torch.finfo(x.dtype).eps, atol=1e-6)

@@ -1069,6 +1069,7 @@ class TestPromptUpdateIntegration:
             ready_for_next_chunk: Callable[[StepRequestState], bool] | None = None,
         ) -> None:
             self.streaming_pipeline = streaming_pipeline
+            self.shutdown_complete = False
             self._runner = runner
             # Default: the next chunk waits for a queued prompt update.
             self._ready_for_next_chunk = ready_for_next_chunk or (
@@ -1127,6 +1128,9 @@ class TestPromptUpdateIntegration:
 
         def abort(self, request_id: str) -> None:
             del request_id
+
+        def close(self) -> None:
+            self.shutdown_complete = True
 
 
 def test_unpaced_prompt_updates_keep_latest_pending_target(pipeline):

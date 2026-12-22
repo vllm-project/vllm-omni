@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for LayerNorm and RMSNorm custom ops in diffusion layers."""
 
+import gc
 import sys
 import types
+import weakref
 
 import pytest
 import torch
@@ -943,3 +945,89 @@ def test_rmsnorm_hip_uses_cuda_path_by_default(mocker: MockerFixture, monkeypatc
 
     assert RMSNorm(16).forward_hip(x) is sentinel
     cuda_forward.assert_called_once_with(x, None)
+
+
+@pytest.mark.cpu
+def test_layernorm_forward_npu_falls_back_to_native_on_cpu_tensor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LayerNorm.forward_npu must fall back to forward_native for CPU tensors even when mindiesd is present."""
+    from vllm_omni.diffusion.layers import norm as norm_mod
+    from vllm_omni.diffusion.layers.norm import LayerNorm
+
+    fake_mindiesd = types.ModuleType("mindiesd")
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("mindiesd.fast_layernorm must not be called on CPU tensors")
+
+    fake_mindiesd.fast_layernorm = _boom
+    monkeypatch.setattr(norm_mod, "_HAS_MINDIESD", True)
+    monkeypatch.setitem(sys.modules, "mindiesd", fake_mindiesd)
+
+    layer = LayerNorm(32, eps=1e-6)
+    x = torch.randn(2, 4, 32, dtype=torch.bfloat16)
+    out = layer.forward_npu(x)
+    expected = layer.forward_native(x)
+    torch.testing.assert_close(out, expected)
+    assert out.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu
+def test_wan_rmsnorm_vae_forward_npu_falls_back_to_native_on_cpu_tensor() -> None:
+    """RMSNormVAE.forward_npu must fall back to forward_native on CPU tensors without calling torch_npu."""
+    from vllm_omni.diffusion.models.wan2_2.norm import RMSNormVAE
+
+    layer = RMSNormVAE(16, channel_first=True, images=False, bias=True)
+    x = torch.randn(1, 16, 2, 4, 4, dtype=torch.float32)
+    out = layer.forward_npu(x)
+    expected = layer.forward_native(x)
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.cpu
+def test_wan_rmsnorm_vae_forward_npu_uses_current_gamma_after_offload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RMSNormVAE.forward_npu must not retain a stale gamma view across CPU offload cycles."""
+    from vllm_omni.diffusion.models.wan2_2.norm import RMSNormVAE
+
+    seen_storage_ptrs: list[int] = []
+
+    class _FakeNpuTensor:
+        device = types.SimpleNamespace(type="npu")
+
+        def __init__(self, data: torch.Tensor) -> None:
+            self.data = data
+
+        def transpose(self, dim0: int, dim1: int) -> "_FakeNpuTensor":
+            return _FakeNpuTensor(self.data.transpose(dim0, dim1))
+
+    fake_torch_npu = types.ModuleType("torch_npu")
+
+    def _fake_npu_rms_norm(x: _FakeNpuTensor, gamma: torch.Tensor, epsilon: float = 1e-6) -> tuple[torch.Tensor]:
+        seen_storage_ptrs.append(gamma.untyped_storage().data_ptr())
+        out = torch.nn.functional.rms_norm(x.data, (gamma.shape[0],), gamma, eps=epsilon)
+        return (out,)
+
+    fake_torch_npu.npu_rms_norm = _fake_npu_rms_norm
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+
+    layer = RMSNormVAE(16, channel_first=True, images=False, bias=False)
+    x_data = torch.randn(1, 16, 2, 4, 4, dtype=torch.float32)
+
+    # First encode: gamma has initial storage filled with 1.0.
+    first_gamma_data = layer.gamma.data
+    first_ptr = first_gamma_data.untyped_storage().data_ptr()
+    first_ref = weakref.ref(first_gamma_data)
+    out1 = layer.forward_npu(_FakeNpuTensor(x_data))
+    assert seen_storage_ptrs[-1] == first_ptr
+
+    # Simulate CPU offload and re-upload replacing parameter storage with same device/dtype.
+    layer.to("cpu")
+    layer.gamma.data = torch.full_like(layer.gamma.data, 2.0)
+    second_ptr = layer.gamma.untyped_storage().data_ptr()
+    assert second_ptr != first_ptr
+    del first_gamma_data
+    gc.collect()
+    assert first_ref() is None
+
+    # Second encode must read from the current parameter storage, not the previous allocation.
+    out2 = layer.forward_npu(_FakeNpuTensor(x_data))
+    assert seen_storage_ptrs[-1] == second_ptr
+    torch.testing.assert_close(out2, out1 * 2.0)

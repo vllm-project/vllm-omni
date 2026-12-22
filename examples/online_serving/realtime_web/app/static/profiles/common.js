@@ -2,6 +2,14 @@
 (function (root) {
   'use strict';
   const profiles = root.OmniRealtimeProfiles = root.OmniRealtimeProfiles || {};
+  profiles.bytesToBase64 = (bytes) => {
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+    }
+    return btoa(binary);
+  };
   profiles.url = (config, location) => {
     const url = new URL(config.realtimePath || 'v1/realtime', location);
     if (url.protocol === 'http:') url.protocol = 'ws:';

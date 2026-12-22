@@ -136,6 +136,41 @@ try:  # Triton is NPU-only; other backends keep the eager prologue.
         tl.store(out_ptr + row * vocab + offsets, scores, valid)
 
     @triton.jit
+    def _advance_codec_frame(
+        sampled,
+        history,
+        steps,
+        finished,
+        last,
+        limits,
+        stop_mask,
+        row_ids,
+        tokens,
+        emits,
+        stops,
+        eos_id: tl.constexpr,
+        vocab: tl.constexpr,
+        window: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        token = tl.load(sampled + row)
+        step = tl.load(steps + row)
+        done = tl.load(finished + row)
+        stop_row = tl.load(row_ids + row)
+        stop = (token == eos_id) | tl.load(stop_mask + stop_row * vocab + token) | (step + 1 >= tl.load(limits + row))
+        emit = ~(done | stop)
+        idx = tl.arange(0, window)
+        following = tl.load(history + row * window + idx + 1, idx < window - 1, other=0)
+        shifted = tl.where(idx == window - 1, token, following)
+        tl.store(history + row * window + idx, shifted, emit)
+        tl.store(tokens + row, token)
+        tl.store(emits + row, emit)
+        tl.store(stops + row, done | stop)
+        tl.store(steps + row, step + 1, ~done)
+        tl.store(finished + row, done | stop)
+        tl.store(last + row, token, emit)
+
+    @triton.jit
     def _topk_topp_mask_kernel(
         vals_ptr,
         idx_ptr,
@@ -539,7 +574,14 @@ class TalkerCudaKStepState:
         if batched_noise:
             assert self.exponential_noise is not None
             scores = scores if len(groups) == 1 else torch.cat(filtered)
-            sampled_ids = (scores.softmax(dim=-1) / self.exponential_noise[frame]).argmax(dim=-1)
+            probabilities = scores.softmax(dim=-1)
+            cursor = getattr(self, "_replay_cursor", None)
+            if cursor is None:
+                sampled_ids = (probabilities / self.exponential_noise[frame]).argmax(dim=-1)
+            else:
+                from .ops.codec_nucleus import draw_frame_noise
+
+                sampled_ids = draw_frame_noise(probabilities, self.exponential_noise, cursor)
             return self.advance(sampled_ids, frame, eos_token_id)
 
         sampled = []
@@ -554,6 +596,30 @@ class TalkerCudaKStepState:
         return self.advance(torch.cat(sampled), frame, eos_token_id)
 
     def advance(self, sampled: torch.Tensor, frame: int, eos_token_id: int) -> torch.Tensor:
+        if (
+            self._native_prelude_eos == eos_token_id
+            and sampled.is_cuda
+            and torch.version.hip is None
+            and sampled.is_contiguous()
+        ):
+            _advance_codec_frame[(sampled.numel(),)](
+                sampled,
+                self.history,
+                self.steps,
+                self.finished,
+                self.last_tokens,
+                self.max_tokens,
+                self.stop_mask,
+                self.row_ids,
+                self.tokens[frame],
+                self.emits[frame],
+                self.stops[frame],
+                eos_id=eos_token_id,
+                vocab=VOCAB_SIZE,
+                window=HISTORY_WINDOW,
+                num_warps=1,
+            )
+            return self.last_tokens
         was_finished = self.finished.clone()
         next_step = self.steps + 1
         stop = (sampled == eos_token_id) | self.stop_mask[self.row_ids, sampled] | (next_step >= self.max_tokens)
@@ -970,6 +1036,22 @@ def _truncate_codec_logits(logits: torch.Tensor, *, top_k: int, top_p: float, fu
     # deployment pins top_k=25/top_p=0.85) -- the eager pair is dominated by
     # per-launch overhead at this vocab. Either path leaves the caller's
     # softmax + multinomial input identical in shape, dtype and RNG stream.
+    if (
+        fused_tail
+        and _HAS_TRITON
+        and logits.is_cuda
+        and torch.version.hip is None
+        and logits.dtype == torch.float32
+        and logits.ndim == 2
+        and logits.shape[0] > 0
+        and logits.shape[-1] == VOCAB_SIZE
+        and logits.is_contiguous()
+        and 0 < top_k <= 32
+        and 0.0 < top_p < 1.0
+    ):
+        from .ops.codec_nucleus import filter_codec_nucleus
+
+        return filter_codec_nucleus(logits, top_k, top_p)
     tail = _topk_topp_fused(logits, top_k, top_p) if (fused_tail and top_k > 0 and 0.0 < float(top_p) < 1.0) else None
     if tail is not None:
         return tail

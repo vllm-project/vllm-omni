@@ -40,6 +40,8 @@ import torch
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
+
 logger = init_logger(__name__)
 
 BLOCK_SIZE = 16
@@ -351,7 +353,7 @@ class DecodeGraphRunner:
         # wrapper appears: measured, that grew device memory by about 40 MiB per
         # request and never levelled off. The platform pool is shared, which is
         # what every other captured path in the tree uses.
-        with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+        with pause_gc_during_capture(), torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
             logits = self._forward()
         self.captures += 1
         logger.debug("Captured decode graph for bucket=%d generation=%d", self.cache.bucket, self.cache.generation)

@@ -462,7 +462,7 @@ def test_hunyuan_image3_ar_tp2_dit_tp2_it2i_offline(
     _assert_accuracy(image, cot, label, SIMILARITY_THRESHOLDS_BY_DEVICE)
 
 
-@hardware_test(res={"cuda": ["H100", "H200", "B200"], "npu": "A3"}, num_cards=4)
+@hardware_test(res={"cuda": ["H100", "H200", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=4)
 @pytest.mark.parametrize("omni_server_function", [_DIT_SERVER_PARAMS], indirect=True)
 @pytest.mark.full_model
 def test_hunyuan_image3_dit_tp4_it2i_online(

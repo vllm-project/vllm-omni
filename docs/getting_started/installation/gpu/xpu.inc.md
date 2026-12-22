@@ -18,8 +18,10 @@ vLLM-Omni is built on vLLM. The XPU builds of vLLM and PyTorch are not on PyPI,
 and `requirements/xpu.txt` does not install them. Install vLLM for XPU first,
 following the
 [vLLM XPU installation guide](https://github.com/vllm-project/vllm/blob/v0.34.0/docs/getting_started/installation/gpu.xpu.inc.md)
-for the version that `docker/Dockerfile.xpu` targets (`VLLM_VERSION`, currently
-v0.34.0), including the oneAPI runtime packages it lists for XPU graph support.
+for vLLM 0.34.0, the release the published 0.34.0 XPU wheel below is built
+for, including the oneAPI runtime packages it lists for XPU graph support.
+A source checkout of this branch instead targets vLLM 0.35.0, installed
+over that runtime; see the source and Docker build instructions below.
 
 #### Installation of vLLM-Omni
 
@@ -40,16 +42,33 @@ matching development runtime.
 
 # --8<-- [start:build-wheel-from-source]
 
-For development or Gradio demos in a source environment with the matching
-upstream XPU runtime already installed, run from the Omni repository root:
+This checkout targets vLLM v0.35.0 at commit
+`4cc0dd4cb95e7cbe783e2532778520cfda95b914`; it does not import on vLLM 0.34.0.
+Start from a Python 3.12 environment that
+has the vLLM 0.34.0 XPU runtime installed as described above. That runtime
+ships the same Torch 2.15.0+xpu and Triton 3.9.0+xpu that vLLM 0.35.0
+requires.
+
+For development or Gradio demos, run from the Omni repository root. The
+command replaces vLLM with the official `0.35.0+xpu` wheel from the
+commit-scoped index in the same solve as Omni's dependencies:
 
 ```bash
 python tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13
 VLLM_OMNI_TARGET_DEVICE=xpu uv pip install --no-build-isolation \
-  --excludes <(printf 'torch\ntriton-xpu\n') -e '.[dev,demo]' \
+  --excludes <(printf 'torch\ntriton\ntriton-xpu\n') \
+  --extra-index-url https://wheels.vllm.ai/4cc0dd4cb95e7cbe783e2532778520cfda95b914/xpu \
+  --find-links https://vllm-project.github.io/vllm-xpu-kernels/whl/vllm-xpu-kernels/ \
+  --extra-index-url https://download.pytorch.org/whl/xpu \
+  --index-strategy unsafe-first-match \
+  'vllm==0.35.0+xpu' -e '.[dev,demo]' \
   /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl
 uv pip check
+python -c 'import vllm, vllm._version as v; print(vllm.__version__, v.__commit_id__)'
 ```
+
+The last command should print `0.35.0 g4cc0dd4cb`. `--excludes` leaves the
+installed PyTorch and Triton builds in place.
 
 Keep the upstream PyTorch and Triton packages paired. See the
 [source dependency instructions](https://docs.vllm.ai/projects/vllm-omni/en/latest/getting_started/installation/#source-development-and-demo-dependencies)
@@ -63,23 +82,27 @@ XPU runtime acceptance remains pending.
 #### Build docker image
 
 ```bash
-export VLLM_VERSION=v0.34.0
-DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.xpu -t vllm-omni-xpu --shm-size=4g \
-  --build-arg VLLM_VERSION="$VLLM_VERSION" .
+DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.xpu -t vllm-omni-xpu --shm-size=4g .
 ```
 
-This layers vLLM-Omni on top of the selected `vllm/vllm-openai-xpu:<VLLM_VERSION>`
-base image. The Dockerfile targets the published v0.34.0 tag; if the image
-cannot be fetched, build the upstream source image at that tag as shown below. Keep its
-PyTorch and Triton packages paired. The Dockerfile retains the upstream runtime instead of
-replacing Triton with the older `triton-xpu` package, and checks installed
-dependency requirements after adding Omni. XPU runtime validation with this
-checkout remains pending. To target a different vLLM release, pass
-`--build-arg VLLM_VERSION=<tag>`. If that tag has not been published yet, build
-the base from upstream's own Dockerfile first and point the build at it:
+The Dockerfile targets vLLM v0.35.0 at commit
+`4cc0dd4cb95e7cbe783e2532778520cfda95b914`, the same release the CUDA and ROCm
+builds use. It starts from the published `vllm/vllm-openai-xpu:v0.35.0` image,
+which supplies the XPU runtime (Python 3.14, PyTorch, Triton, oneCCL and
+vLLM `0.35.0+xpu`), and installs Omni's dependencies on top. The base's vLLM,
+PyTorch and Triton packages are kept, and the older `triton-xpu` package is
+not installed. vLLM v0.35.0 pins `auto-round-lib==0.16.0`; the Dockerfile
+overrides it to `0.17.0`, which Omni's XPU FastH3 VSA path needs and which vLLM
+main already pins. The build fails unless the installed vLLM is `0.35.0+xpu`
+at the pinned commit. This check needs no XPU device.
+
+To target a different vLLM release, pass `--build-arg VLLM_VERSION=<tag>` and
+`--build-arg VLLM_COMMIT=<full commit>` together. If the base image cannot be
+fetched, build it from upstream's own Dockerfile first and point the build at
+it:
 
 ```bash
-git clone --depth 1 --branch "$VLLM_VERSION" https://github.com/vllm-project/vllm /tmp/vllm
+git clone --depth 1 --branch v0.35.0 https://github.com/vllm-project/vllm /tmp/vllm
 DOCKER_BUILDKIT=1 docker build -t vllm-openai-xpu:local --target vllm-openai \
   -f /tmp/vllm/docker/Dockerfile.xpu /tmp/vllm
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.xpu -t vllm-omni-xpu --shm-size=4g \

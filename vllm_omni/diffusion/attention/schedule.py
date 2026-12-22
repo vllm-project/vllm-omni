@@ -5,7 +5,7 @@
 
 import numbers
 from collections.abc import Collection, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from vllm_omni.diffusion.models.interface import role_loads_component
@@ -58,6 +58,27 @@ class AttentionScheduleRange:
 
 
 AttentionSchedule: TypeAlias = tuple[AttentionScheduleRange, ...]
+
+
+@dataclass
+class AttentionScheduleTrace:
+    """The selected ranges, in sequence order, using each sequence's local step indices."""
+
+    ranges: list[AttentionScheduleRange] = field(default_factory=list)
+    _sequence_start: int = field(default=0, init=False)
+
+    def start_sequence(self) -> None:
+        self._sequence_start = len(self.ranges)
+
+    def record(self, step: int, profile: str) -> None:
+        if len(self.ranges) > self._sequence_start and self.ranges[-1].profile == profile:
+            last = self.ranges[-1]
+            if last.end == step:
+                self.ranges[-1] = AttentionScheduleRange(last.start, step + 1, profile)
+                return
+            if last.end == step + 1:
+                return
+        self.ranges.append(AttentionScheduleRange(step, step + 1, profile))
 
 
 def parse_attention_schedule(value: object) -> AttentionSchedule | None:

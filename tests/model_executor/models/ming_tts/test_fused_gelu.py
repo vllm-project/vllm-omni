@@ -11,7 +11,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.tts]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("approximate", ["tanh", "none"])
 @torch.inference_mode()
 def test_feed_forward_fused_gelu_matches_module_path(approximate):

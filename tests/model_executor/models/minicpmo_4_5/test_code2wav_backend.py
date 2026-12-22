@@ -34,6 +34,38 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+def test_reference_acoustic_window_keeps_rows_and_full_speaker_embeddings():
+    from types import SimpleNamespace
+
+    backend = token2wav_module.BatchedToken2Wav.__new__(token2wav_module.BatchedToken2Wav)
+    torch.nn.Module.__init__(backend)
+    backend.flow = SimpleNamespace(up_rate=2)
+    backend._acoustic_reference_frames = 3
+    backend._prompt_features = {}
+    tokens = torch.arange(16, dtype=torch.int32).reshape(2, 8)
+    mels = torch.full((2, 16, 3), -14.0)
+    mels[0, 8:14] = 0
+    mels[1, 2:8] = 0
+    speakers = torch.tensor([[1.0, 2.0], [-1.0, 3.0]])
+    keys = [("one", "a"), ("two", "b")]
+    backend._store_batched_references(keys, tokens, speakers, mels, 2)
+    for row, start in enumerate((4, 1)):
+        feature = backend._prompt_features[keys[row]]
+        torch.testing.assert_close(feature.speech_tokens, tokens[row : row + 1, start : start + 3])
+        torch.testing.assert_close(feature.mels, mels[row : row + 1, start * 2 : (start + 3) * 2])
+        torch.testing.assert_close(feature.speaker_embedding, speakers[row : row + 1])
+        single = backend._store_reference(
+            keys[row], tokens[row : row + 1], speakers[row : row + 1], mels[row : row + 1]
+        )
+        torch.testing.assert_close(single.speech_tokens, feature.speech_tokens)
+    for keep_tokens, keep_mels in ((tokens[:, :2], mels[:, :4]), (tokens, mels[:, :-1])):
+        actual_tokens, actual_mels = backend._reference_acoustic_window(keep_tokens, keep_mels)
+        assert actual_tokens is keep_tokens and actual_mels is keep_mels
+    backend._acoustic_reference_frames = 0
+    kept_tokens, kept_mels = backend._reference_acoustic_window(tokens, mels)
+    assert kept_tokens is tokens and kept_mels is mels
+
+
 class _FakeToken2Wav:
     def __init__(self, path, **kwargs):
         self.device = (
@@ -77,6 +109,8 @@ class _FakeBackend:
     def __init__(self, token2wav, **kwargs):
         self.token2wav = token2wav
         self.kwargs = kwargs
+        self.speech_window = torch.zeros(4)
+        self.flow = torch.nn.Identity().eval()
         self._whole_euler_graph_wrapper = None
 
 
@@ -425,6 +459,7 @@ def test_reference_graphs_respect_selected_backend(tmp_path, monkeypatch, mocker
 
     def device_speaker(self, *, use_trt):
         speaker = CampplusTorch.__new__(CampplusTorch)
+        speaker.model = torch.nn.Identity()
         speaker.device = device
         self._core._spk_model = speaker
 
@@ -815,3 +850,77 @@ def test_default_prompt_wav_follows_resolved_model_path(monkeypatch, tmp_path):
     model = MiniCPMO45Code2Wav(vllm_config=config)
     model.model_path = "/resolved/snapshot"
     assert model._default_prompt_wav == "/resolved/snapshot/assets/HT_ref_audio.wav"
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({}, 3),
+        ({"cfm_max_companions": None}, 3),
+        ({"cfm_max_companions": 0}, 0),
+        ({"cfm_max_companions": 1}, 1),
+        ({"cfm_max_companions": 2}, 2),
+        ({"cfm_max_companions": 3}, 3),
+        ({"max_companions": 0}, 0),
+    ],
+)
+def test_cfm_max_companions_forwarded_through_wrapper_construction(tmp_path, monkeypatch, extra, expected):
+    """Connector extra `cfm_max_companions` must reach WholeEulerCFMGraphWrapper (including 0 and default)."""
+    monkeypatch.setattr(current_omni_platform, "device_type", "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+
+    model, _ = _build_backend(tmp_path, monkeypatch, {**extra, "enable_cfm_graph": True})
+    assert model._cfm_graph_config["max_companions"] == expected
+    assert model.backend.kwargs["cfm_graph_config"]["max_companions"] == expected
+
+    captured = {}
+
+    class _RecordingWrapper:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self._max_companions = max(0, int(kwargs["max_companions"]))
+            self.offset_bucket_frames = kwargs["offset_bucket_frames"]
+            self.modulation_fn = kwargs["modulation_fn"]
+            self.enabled = True
+            self.att_slots = 0
+
+    monkeypatch.setattr(token2wav_module, "WholeEulerCFMGraphWrapper", _RecordingWrapper)
+
+    cuda_param = SimpleNamespace(device=SimpleNamespace(type="cuda"), dtype=torch.float32)
+
+    class _FakeEstimator:
+        def parameters(self):
+            return iter([cuda_param])
+
+        def blocks_forward_chunk(self, *_a, **_k):
+            return None
+
+    fake_t2w = SimpleNamespace(
+        flow=SimpleNamespace(
+            decoder=SimpleNamespace(
+                estimator=_FakeEstimator(),
+                inference_cfg_rate=0.7,
+            ),
+            token_mel_ratio=2,
+            parameters=lambda: iter([cuda_param]),
+        ),
+        hift=SimpleNamespace(parameters=lambda: iter([torch.zeros(1)])),
+        float16=False,
+        n_timesteps=10,
+        mel_cache_len=8,
+        source_cache_len=16,
+        speech_window=torch.zeros(4),
+    )
+    wrapper_backend = token2wav_module.BatchedToken2Wav(
+        fake_t2w,
+        cfm_graph_config=model._cfm_graph_config,
+    )
+    assert captured["max_companions"] == expected
+    assert wrapper_backend._whole_euler_graph_wrapper._max_companions == expected
+
+
+def test_negative_cfm_max_companions_rejected(tmp_path, monkeypatch, device_platform):
+    with pytest.raises(ValueError, match="cfm_max_companions"):
+        _build_backend(tmp_path, monkeypatch, {"cfm_max_companions": -1})

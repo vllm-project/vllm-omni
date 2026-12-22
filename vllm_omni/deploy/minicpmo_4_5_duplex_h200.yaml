@@ -16,8 +16,6 @@ connectors:
       # Stage 2: Pre-allocated persistent slot pool and row offset merging
       cfm_slot_pool: true
       cfm_row_offset_merge: true
-      # Stage 2: Compress DiT attention cache to bf16
-      code2wav_bfloat16_attention_cache: true
 
 stages:
   - stage_id: 0
@@ -33,6 +31,12 @@ stages:
       vision_cuda_graph: true
       # Stage 0: Steady Whisper streaming audio encoder CUDA graph
       duplex_audio_encoder_cuda_graph: true
-      duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions: true
       # Stage 0: Pinned memory async H2D copy for streaming audio chunks
       duplex_audio_encoder_pinned_h2d: true
+
+platforms:
+  cuda:
+    stages:
+      - stage_id: 2
+        num_replicas: 4
+        devices: "0,0,0,0"

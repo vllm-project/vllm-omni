@@ -21,7 +21,7 @@
 #
 # Coverage + artifact upload run only on scheduled weekly E2E sweeps
 # (WEEKLY=1 on a release-line push: main, or non-PR release/vX.Y.Z — same gate as bootstrap --e2e).
-# All other invocations (PR merge-test, regular release-line merge, local) run the
+# All other invocations (regular release-line merge, single-job comments, local) run the
 # same combined pytest as the job used before coverage was added.
 #
 # Exits non-zero if any half or the upload failed.

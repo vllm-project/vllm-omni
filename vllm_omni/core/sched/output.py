@@ -7,6 +7,7 @@ from typing import Any
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
 from vllm.v1.request import Request
 
+from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointOp
 from vllm_omni.core.sched.window_policy import WindowOperation
 from vllm_omni.engine import AdditionalInformationPayload, PayloadSenderInfo
 
@@ -155,8 +156,6 @@ class OmniSchedulerOutput(SchedulerOutput):
     """Scheduler output with omni-specific transfer metadata."""
 
     finished_requests_needing_kv_transfer: dict[str, dict] = field(default_factory=dict)
-    # Scheduler-confirmed history for terminal speculative full-payload sends.
-    finished_req_output_token_ids: dict[str, list[int]] = field(default_factory=dict)
     pending_input_registrations: list[OmniChunkRecvHandle] = field(default_factory=list)
     data_plane_terminal_req_ids: set[str] = field(default_factory=set)
     input_terminal_req_ids: set[str] = field(default_factory=set)
@@ -170,3 +169,5 @@ class OmniSchedulerOutput(SchedulerOutput):
     discarded_req_ids: set[str] = field(default_factory=set)
     #: Apply in list order before worker cleanup, including steps with no scheduled tokens.
     duplex_carry_ops: list[WindowOperation] = field(default_factory=list)
+    #: Atomic hybrid (KV + GDN/Mamba) checkpoint save/restore/release ops.
+    omni_checkpoint_ops: list[HybridCheckpointOp] = field(default_factory=list)

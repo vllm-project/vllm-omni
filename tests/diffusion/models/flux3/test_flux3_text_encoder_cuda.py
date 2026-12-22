@@ -11,7 +11,7 @@ from tests.helpers.mark import hardware_test
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}, num_cards=1)
 def test_compiled_language_model_matches_eager() -> None:
     torch.manual_seed(0)
     enc = _make_encoder().eval().to(device="cuda", dtype=torch.bfloat16)

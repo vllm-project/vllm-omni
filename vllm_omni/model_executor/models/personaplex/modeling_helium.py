@@ -34,7 +34,8 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
-from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowSpec
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 from vllm_omni.model_executor.models.personaplex.configuration_helium import (
     HeliumConfig,
@@ -134,25 +135,33 @@ def check_rope_covers_context(max_model_len: int, max_position_embeddings: int) 
         )
 
 
-def check_window_bounds_kv_cache(max_model_len: int, context: int, kv_cache_spec: KVCacheSpec | None) -> None:
+def check_window_bounds_kv_cache(
+    max_model_len: int, context: int, kv_cache_layer_config: KVCacheLayerConfig | None
+) -> None:
     """Refuse a context past Helium's window unless the layer's KV cache is windowed.
 
     A call longer than the window relies on the attention layer resolving to
-    a ``SlidingWindowSpec``: only then does the KV manager free the pages
-    behind the window. With any other spec a long call keeps every page until
-    the pool runs out, so fail at startup instead.
+    a ``SlidingWindowManager`` whose params carry the window: only then does
+    the KV manager free the pages behind the window. (Upstream #61452 moved
+    window reach out of the spec — a windowed layer's spec is a plain
+    ``AttentionSpec`` now — so the manager policy is what to check.) With any
+    other policy a long call keeps every page until the pool runs out, so
+    fail at startup instead.
     """
     if max_model_len <= context:
         return
     window = moshi_attention_window(context)
-    if isinstance(kv_cache_spec, SlidingWindowSpec) and kv_cache_spec.sliding_window == window:
+    params = getattr(getattr(kv_cache_layer_config, "manager_config", None), "params", None)
+    if isinstance(params, SlidingWindowManager.Params) and params.sliding_window == window:
         return
-    resolved = type(kv_cache_spec).__name__
-    if isinstance(kv_cache_spec, SlidingWindowSpec):
-        resolved += f"(sliding_window={kv_cache_spec.sliding_window})"
+    resolved = type(kv_cache_layer_config).__name__
+    if kv_cache_layer_config is not None:
+        resolved = kv_cache_layer_config.manager_config.manager_cls.__name__
+        if isinstance(params, SlidingWindowManager.Params):
+            resolved += f"(sliding_window={params.sliding_window})"
     raise ValueError(
         f"max_model_len {max_model_len} runs past Helium's {context}-frame window, which needs a "
-        f"SlidingWindowSpec of {window} keys so the KV behind the window is freed, but the attention "
+        f"SlidingWindowManager of {window} keys so the KV behind the window is freed, but the attention "
         f"backend resolved {resolved}. Use a backend with sliding-window support, or keep "
         f"max_model_len within {context}."
     )
@@ -161,22 +170,22 @@ def check_window_bounds_kv_cache(max_model_len: int, context: int, kv_cache_spec
 def check_window_bounds_kv_caches(
     max_model_len: int,
     context: int,
-    kv_cache_specs: Iterable[KVCacheSpec | None],
+    kv_cache_layer_configs: Iterable[KVCacheLayerConfig | None],
     *,
     num_layers: int,
 ) -> None:
-    """Check the resolved KV spec of every attention layer on this rank.
+    """Check the resolved KV config of every attention layer on this rank.
 
-    ``kv_cache_specs`` is only consumed when the context exceeds the window.
-    A rank that holds layers but yields no spec was not checked at all, so it
-    is refused too; a rank with no layers (an empty pipeline-parallel slice)
-    holds no Helium KV and has nothing to check.
+    ``kv_cache_layer_configs`` is only consumed when the context exceeds the
+    window. A rank that holds layers but yields no config was not checked at
+    all, so it is refused too; a rank with no layers (an empty
+    pipeline-parallel slice) holds no Helium KV and has nothing to check.
     """
     if max_model_len <= context:
         return
     checked = 0
-    for kv_cache_spec in kv_cache_specs:
-        check_window_bounds_kv_cache(max_model_len, context, kv_cache_spec)
+    for kv_cache_layer_config in kv_cache_layer_configs:
+        check_window_bounds_kv_cache(max_model_len, context, kv_cache_layer_config)
         checked += 1
     if checked == 0 and num_layers > 0:
         raise ValueError(
@@ -400,7 +409,12 @@ class HeliumModel(nn.Module):
         check_window_bounds_kv_caches(
             vllm_config.model_config.max_model_len,
             config.sliding_window,
-            (module.get_kv_cache_spec(vllm_config) for module in self.modules() if isinstance(module, Attention)),
+            (
+                kv_config
+                for module in self.modules()
+                if isinstance(module, Attention)
+                for kv_config in (module.get_kv_cache_config(vllm_config),)
+            ),
             num_layers=self.end_layer - self.start_layer,
         )
         if get_pp_group().is_last_rank:

@@ -20,6 +20,7 @@ from vllm.transformers_utils.repo_utils import file_or_path_exists
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
+from vllm_omni.config.omni_config import VllmOmniDiffusionStageConfig
 from vllm_omni.config.stage_config import merge_sampling_constraints
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.engine.messages import (
@@ -244,6 +245,15 @@ class OmniBase(PDDisaggregationMixin):
         # value on ``engine.async_chunk``; mirror it here so ``--no-async-chunk``
         # (explicit ``False``) is not fallen-back-through by ``or``.
         self.async_chunk = bool(getattr(self.engine, "async_chunk", False))
+        self.enable_execution_summary = any(
+            (
+                stage.diffusion_config.enable_execution_summary
+                if isinstance(stage, VllmOmniDiffusionStageConfig)
+                else getattr(getattr(stage, "engine_args", None), "enable_execution_summary", False)
+            )
+            is True
+            for stage in self.engine.stage_configs
+        )
 
         self.mod_metrics = OmniModalityMetrics(model_name=model, log_stats=log_stats)
 
@@ -426,6 +436,7 @@ class OmniBase(PDDisaggregationMixin):
             return
 
         req_state.failure_recorded = True
+        req_state.failure_reason = reason
         prom.request_failed()
         prom.inc_requests_failed(normalize_failure_reason(reason))
 
@@ -460,6 +471,10 @@ class OmniBase(PDDisaggregationMixin):
                 # Emit per-request orchestrator timing (including e2e_total_ms)
                 # before dropping request state.
                 req_state.metrics.log_timing_summary()
+            if self.enable_execution_summary:
+                req_state.metrics.log_execution_summary(
+                    request_id, req_state.external_request_id, req_state.failure_reason
+                )
         except Exception:
             logger.exception(
                 "[%s] Failed to build/log summary for req=%s",
@@ -666,7 +681,7 @@ class OmniBase(PDDisaggregationMixin):
             req_state = self.request_states.get(req_id)
             consumed = req_state.consumed_metric_message_ids if req_state is not None else None
             if consumed is not None and msg_id not in consumed:
-                metrics.accumulate_diffusion_metrics(stage_meta.stage_type, req_id, engine_outputs)
+                metrics.accumulate_diffusion_metrics(stage_meta.stage_type, req_id, engine_outputs, stage_id=stage_id)
                 metrics.on_stage_metrics(stage_id, req_id, _m, output_type)
                 consumed.add(msg_id)
                 if peak_memory_mb > 0:

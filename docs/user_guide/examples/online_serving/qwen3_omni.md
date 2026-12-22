@@ -14,6 +14,36 @@ Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
+The default two-GPU CUDA launch enables high-concurrency speech tuning.
+The Thinker and Code2Wav share GPU 0 through MPS. The Talker runs on GPU 1.
+The Thinker uses a 0.92 memory fraction. The decoder keeps 64 streams of
+codec history. All stages need a shared Linux `/dev/shm` tmpfs with
+`O_TMPFILE` support and access to `/proc/self/fd`.
+
+An overlay can set the Talker's `compilation_config` and Code2Wav's device
+and memory budget directly under `stages`. For example, this overlay disables
+Talker graphs and moves Code2Wav to GPU 1.
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+stages:
+  - stage_id: 1
+    compilation_config:
+      cudagraph_mode: NONE
+      custom_ops: ["+rotary_embedding"]
+  - stage_id: 2
+    devices: "1"
+    gpu_memory_utilization: 0.10
+```
+
+An explicit Talker compilation block replaces its default prefill sizes.
+Use `platforms.cuda.stages` for CUDA-only overrides. If you raise the Thinker
+budget, account for Code2Wav's 0.06 on GPU 0 unless you also move it.
+
+For a single H200, use `--deploy-config vllm_omni/deploy/qwen3_omni_moe_h200.yaml`
+with an external MPS daemon. The CUDA memory fractions are 0.60 for the
+Thinker, 0.22 for the Talker and 0.06 for Code2Wav.
+
 For a local deployment with multiple API frontend processes sharing one set
 of stage engines, add `--api-server-count`:
 
@@ -27,16 +57,47 @@ replica, including stages configured with multiple `num_replicas`. Headless,
 remote, diffusion, intra-replica data-parallel, and Ray stage deployments
 remain single-frontend.
 
+To reload or reset Talker or Code2Wav weights with multiple API frontends,
+set `talker_first_audio: false` in the connector's `extra` configuration at startup.
+
 The default deployment configuration situated at `vllm_omni/deploy/qwen3_omni_moe.yaml` is resolved and loaded
 automatically via the model registry, obviating the necessity for the `--deploy-config` flag in standard deployment topologies.
 The bundled Qwen3-Omni setup explicitly sets `moe_backend: triton` for the Thinker and Talker stages. This keeps
 both stages on vLLM's Triton unquantized MoE path and avoids the unstable FlashInfer CUTLASS unquantized MoE path on
 some GPUs.
 Asynchronous chunk streaming is **enabled by default** within the bundled configuration.
-On CUDA and NPU the same file selects model runner v2 for all three stages. The Thinker prefix cache is enabled on CUDA; NPU keeps it disabled by default (set `enable_prefix_caching: true` on stage 0 to opt in). Talker and Code2Wav keep it disabled.
+On CUDA and NPU the same file selects model runner v2 for all three stages. The Thinker prefix cache is enabled on CUDA only; the Talker and Code2Wav keep prefix caching disabled.
+
+All three CUDA stages set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` to
+reduce memory fragmentation as batch sizes change. The duplex and single-H200
+profiles inherit this setting. It replaces the same shell variable in each stage.
+To use custom allocator options, edit the `env` entries under `platforms.cuda.stages`.
+
+The bundled NPU Thinker sets `HCCL_OP_EXPANSION_MODE: AIV` in its stage `env`.
+The duplex profile inherits this setting. It takes precedence over the shell environment
+for the Thinker at any tensor parallel size. To use another mode, change the value in
+`platforms.npu.stages` for stage 0 in your deploy YAML. Remove the key to inherit the shell setting.
+
+On Ascend NPU, the first audio request can stall ongoing text decoding while the Thinker
+initializes its audio convolutions. To move that work to startup, save this overlay as
+`audio-warmup.yaml`, adjust the base path and add `--deploy-config audio-warmup.yaml` to
+the launch command.
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      npu_audio_warmup: true
+```
+
+Each Thinker rank runs one silent mel chunk through its audio encoder after the worker's
+standard warmup and before the server accepts requests. This adds startup time and is
+disabled by default. Leave it disabled for deployments that never accept audio.
+
+The default two-GPU CUDA deployment sends four codec frames in its first packet and 25 in each continuation. Code2Wav renders the first packet. The single-H200, duplex and non-CUDA profiles use the `[1, 2, 4, 8, 16, 25]` ramp. Eligible CUDA Talkers in the ramped profiles can deliver the first frame directly. See the [codec tuning and opt-out settings](../../../design/qwen3_omni_streaming_performance.md) for platform conditions and overrides.
 The NPU Thinker and Talker use an Ascend model state for attention metadata while retaining Omni request lifecycle and M-RoPE handling. Code2Wav uses Ascend input batches and forward context with the shared V2 chunk lifecycle. It runs without outer graph padding and copies audio to host synchronously before publishing each output. Code2Wav captures up to 32 exact-shape NPU graphs at startup for its streaming decode windows; other shapes run eagerly and nothing is captured while serving. Set `enforce_eager: true` on stage 2 to disable them.
-All AR and generation stages use Model Runner V2. `model_runner: v1` is rejected;
-backend and model-state support must be validated for the selected hardware.
+All AR and generation stages use Model Runner V2.
 
 On B200/B300-class GPUs (SM100/SM103) with cuDNN 9.20.0, Qwen3-Omni
 automatically runs Code2Wav in FP32 when its configured precision resolves to
@@ -67,18 +128,19 @@ connectors:
       codec_cudnn_fp32_fallback: false
 ```
 
-Use the MRv2 deployment as `base_config` if that is your existing profile.
 The bundled profiles share this connector definition, so the setting reaches
 both the Code2Wav stage and the Talker's optional decoder copy. For custom
 profiles with different connectors, set it on the incoming connector used by
-each of those stages. Disabling the fallback can reintroduce the reported
+each of those stages. If the two settings differ, Code2Wav decodes the entire
+stream, including the first frame. Disabling the fallback can reintroduce the reported
 audio corruption; only do so after validating your stack and decode windows.
 
 FP32 increases Code2Wav memory use; latency depends on the selected kernels.
 The Instruct checkpoint's 216,016,577 Code2Wav parameters occupy about 412 MiB
 in BF16/FP16 and 824 MiB in FP32, an increase of 412 MiB **per decoder copy**.
-The default profile loads one copy. Profiles enabling Talker first-frame audio
-load a second copy, adding another 412 MiB to the Talker process. Activations,
+When the default profile enables Talker first-frame audio, it loads a second
+decoder copy in the Talker process. Deployments using Code2Wav for every
+frame load one copy. Activations,
 cuDNN workspace and CUDA Graph pools need additional memory; these weight-only
 figures do not establish the peak memory or that a deployment fits its budgets.
 
@@ -129,7 +191,7 @@ inside its `vllm_omni/transformers_utils/chat_templates` directory.
 ### Launch individual stages (stage-based CLI)
 
 Adopt the stage-based CLI architecture to independently instantiate execution processes per functional stage.
-The example below pins Stage 0 to GPU 0 and Stage 1/2 to GPU 1 via
+The example below pins stages 0 and 2 to GPU 0 and stage 1 to GPU 1 via
 `CUDA_VISIBLE_DEVICES`.
 
 #### 1. Stage 0 (Thinker + API server)
@@ -155,7 +217,7 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 #### 3. Stage 2 (Code2Wav)
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
     --stage-id 2 \
     --headless \
     --omni-master-address 127.0.0.1 \
@@ -424,6 +486,40 @@ when testing the full dataset. The `max_num_batched_tokens` setting controls
 prefill chunk size, while `max_model_len` bounds each request's total context.
 A ready stage input exceeding that stage's context limit ends with a
 request-local error containing the prompt length and configured limit.
+
+### Optional Ascend graph sizing for DFlash
+
+The default NPU profile uses PIECEWISE with framework-selected graph sizes.
+Enabling DFlash alone preserves those defaults. To try the measured TP2
+configuration with four draft tokens and 32 sequences, save this separate
+deployment overlay and replace both paths. Repeat `cudagraph_mode` because
+the overlay replaces the entire `compilation_config` mapping.
+
+```yaml
+base_config: /path/to/qwen3_omni_moe.yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        max_num_seqs: 32
+        async_scheduling: false
+        speculative_config:
+          method: dflash
+          model: /path/to/dflash-draft
+          num_speculative_tokens: 4
+        compilation_config:
+          cudagraph_mode: PIECEWISE
+          cudagraph_capture_sizes: [1, 2, 4, 5, 8, 10, 16, 20, 32, 40, 60, 80, 120, 160]
+```
+
+vLLM applies explicit graph sizes independently of speculation. To disable
+DFlash and restore framework sizing, remove the entire overlay. Removing
+only `speculative_config` leaves the explicit sizes active. To keep DFlash
+with framework sizing, omit the `compilation_config` override.
+
+Check output repeatability and first-audio latency on your workload.
+This list improved C32 throughput in our tests but reduced throughput at
+C1 and C8 and sometimes increased C16 first-audio latency.
 
 ## Other Thinker speculation with async_chunk
 

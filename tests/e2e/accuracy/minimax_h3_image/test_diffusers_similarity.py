@@ -26,7 +26,7 @@ from tests.e2e.accuracy.helpers import (
     write_json_artifact,
 )
 from tests.helpers.client import OnlineOmniClient
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks
 from tests.helpers.runtime import OmniServer
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
@@ -54,9 +54,57 @@ NPU_OMNI_INIT_TIMEOUT_S = 1200
 NPU_OMNI_STARTUP_TIMEOUT_S = 1260
 IMAGE_REQUEST_TIMEOUT_S = 180
 
+PROFILE_CASES = [
+    pytest.param(
+        "default-dlo",
+        ["--num-gpus", "1"],
+        id="default-dlo",
+        marks=hardware_marks(res={"cuda": "H100", "rocm": "MI325", "npu": "A3"}, num_cards=1),
+    ),
+    pytest.param(
+        "cuda-tp1-nightly",
+        [
+            "--num-gpus",
+            "1",
+            "--enable-distributed-layerwise-offload",
+            "--dlo-no-use-allgather",
+            "--cache-config",
+            '{"minimax_h3_adaln_cache":true}',
+            "--additional-config",
+            (
+                '{"minimax_h3_vae_decode_tile_batch_size":128,'
+                '"minimax_h3_reuse_refined_text":true,'
+                '"minimax_h3_adaln_online":true,'
+                '"minimax_h3_dlo_pack_bf16":true}'
+            ),
+        ],
+        id="cuda-tp1-nightly",
+        marks=hardware_marks(res={"cuda": "H100"}, num_cards=1),
+    ),
+    pytest.param(
+        "cuda-tp4-nightly",
+        [
+            "--num-gpus",
+            "4",
+            "--tensor-parallel-size",
+            "4",
+            "--usp",
+            "1",
+            "--text-encoder-tp-size",
+            "4",
+            "--cache-config",
+            '{"minimax_h3_adaln_cache":false}',
+            "--additional-config",
+            '{"minimax_h3_vae_decode_tile_batch_size":32,"minimax_h3_reuse_refined_text":true}',
+        ],
+        id="cuda-tp4-nightly",
+        marks=hardware_marks(res={"cuda": "H100"}, num_cards=4),
+    ),
+]
 
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
-def test_diffusers_similarity(accuracy_artifact_root):
+
+@pytest.fixture(scope="module")
+def diffusers_reference(accuracy_artifact_root):
     device_type = current_omni_platform.device_type
     cases = CASES.copy()
     if device_type == "npu":
@@ -102,9 +150,10 @@ def test_diffusers_similarity(accuracy_artifact_root):
     )
     revision = Path(model).name  # The Hub returns a snapshots/<commit> directory.
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    output = (accuracy_artifact_root / "minimax_h3_image" / run_id).resolve()
-    output.mkdir(parents=True)
-    edit_input = output / "edit-input.png"
+    artifact_dir = Path(os.environ.get("H3_IMAGE_ARTIFACT_DIR", accuracy_artifact_root / "minimax_h3_image"))
+    ref_dir = (artifact_dir / run_id).resolve()
+    ref_dir.mkdir(parents=True)
+    edit_input = ref_dir / "edit-input.png"
     if "edit" in cases:
         examples = Path(model) / "examples"
         shutil.copyfile(examples / "reference1.png", edit_input)
@@ -116,7 +165,7 @@ def test_diffusers_similarity(accuracy_artifact_root):
         "response_format": "b64_json",
         "output_format": "png",
     }
-    request_file = output / "request.json"
+    request_file = ref_dir / "request.json"
     write_json_artifact(request_file, {**common, "cases": cases, "revision": revision, "device_type": device_type})
     command = [python, str(Path(__file__).with_name("run_reference.py")), str(request_file)]
     env = dict(os.environ)
@@ -139,7 +188,7 @@ def test_diffusers_similarity(accuracy_artifact_root):
                 env["PYTHONPATH"] = os.pathsep.join(cann_paths)
     for preflight in (True, False):
         log_name = "reference-preflight.log" if preflight else "reference.log"
-        with (output / log_name).open("w") as log:
+        with (ref_dir / log_name).open("w") as log:
             subprocess.run(
                 [*command, *(["--preflight"] if preflight else [])],
                 env=env,
@@ -148,14 +197,46 @@ def test_diffusers_similarity(accuracy_artifact_root):
                 check=True,
                 timeout=REFERENCE_PREFLIGHT_TIMEOUT_S if preflight else reference_timeout,
             )
-    args = [
-        "--num-gpus",
-        "1",
-        "--diffusion-offload-config",
-        '{"mode":"layer","components":["dit","text_encoder"]}',
-        "--init-timeout",
-        str(init_timeout),
-    ]
+    return {
+        "device_type": device_type,
+        "cases": cases,
+        "calibration": calibration,
+        "policy": policy,
+        "tables": tables,
+        "thresholds": thresholds,
+        "model": model,
+        "revision": revision,
+        "ref_dir": ref_dir,
+        "edit_input": edit_input,
+        "common": common,
+        "init_timeout": init_timeout,
+        "startup_timeout": startup_timeout,
+    }
+
+
+@pytest.mark.parametrize(("profile", "profile_args"), PROFILE_CASES)
+def test_diffusers_similarity(diffusers_reference, profile, profile_args):
+    device_type = diffusers_reference["device_type"]
+    cases = diffusers_reference["cases"]
+    calibration = diffusers_reference["calibration"]
+    policy = diffusers_reference["policy"]
+    tables = diffusers_reference["tables"]
+    thresholds = diffusers_reference["thresholds"]
+    model = diffusers_reference["model"]
+    revision = diffusers_reference["revision"]
+    ref_dir = diffusers_reference["ref_dir"]
+    edit_input = diffusers_reference["edit_input"]
+    common = diffusers_reference["common"]
+    init_timeout = diffusers_reference["init_timeout"]
+    startup_timeout = diffusers_reference["startup_timeout"]
+
+    output = (ref_dir / profile).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    args = [*profile_args, "--init-timeout", str(init_timeout)]
+    if profile == "default-dlo" and not current_omni_platform.is_rocm():
+        # MI300-class GPUs hold the whole model, and layerwise offload of both
+        # components exceeds the 150 GiB host memory of the one-GPU AMD CI pod.
+        args += ["--diffusion-offload-config", '{"mode":"layer","components":["dit","text_encoder"]}']
     if device_type == "npu":
         args.append("--enforce-eager")
     with OmniServer(model, args, startup_timeout=startup_timeout) as server:
@@ -189,7 +270,7 @@ def test_diffusers_similarity(accuracy_artifact_root):
     for task in cases:
         with (
             Image.open(output / f"native-{task}.png") as prediction,
-            Image.open(output / f"diffusers-{task}.png") as baseline,
+            Image.open(ref_dir / f"diffusers-{task}.png") as baseline,
         ):
             ssim, psnr = compute_image_ssim_psnr(prediction=prediction, reference=baseline)
         metrics[task] = {"ssim": ssim, "psnr_db": "inf" if psnr == math.inf else psnr}
@@ -202,6 +283,7 @@ def test_diffusers_similarity(accuracy_artifact_root):
             baseline=baseline_from_similarity_thresholds(tables[task]) if task in tables else None,
             result_dir=output,
             extra={
+                "profile": profile,
                 "case": task,
                 "size": cases[task]["size"],
                 "seed": cases[task]["seed"],
@@ -217,7 +299,7 @@ def test_diffusers_similarity(accuracy_artifact_root):
     for task, floors in thresholds.items():
         scores = metrics[task]
         assert_similarity_metrics(
-            model_name=f"MiniMax-H3-Image {task}",
+            model_name=f"MiniMax-H3-Image {profile} {task}",
             ssim_score=float(scores["ssim"]),
             psnr_score=float(scores["psnr_db"]),
             ssim_threshold=floors.ssim,

@@ -24,12 +24,11 @@ from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import modify_stage_config
 
 BASELINE_REGRESSION_TOLERANCE = 0.10
-BENCHMARK_RESULT_PATH_KEY = "_vllm_omni_benchmark_result_path"
 
-# Substrings, not a closed metric list. ``throughput_qps`` matches the higher
-# group only; ``mean_audio_rtf`` and ``peak_memory_mb_mean`` match the lower group.
-_LOWER_IS_BETTER_TOKENS = ("latency", "ttft", "tpot", "itl", "e2el", "ttfp", "ttfc", "interval", "rtf", "memory")
-_HIGHER_IS_BETTER_TOKENS = ("throughput", "qps", "fps")
+BUILDKITE_BASELINE_FAILURE_EXIT_STATUS = 42
+_BASELINE_FAILURE_COUNT = pytest.StashKey[int]()
+_PLUGIN_NAME = "vllm-omni-baseline-retry"
+_THRESHOLD_REGRESSION_PROPERTY = "performance_baseline_threshold_regression"
 
 
 class PerformanceBaselineRegressionError(AssertionError):
@@ -46,13 +45,60 @@ class PerformanceBaselineRegressionError(AssertionError):
         self.failed_metrics = frozenset(failed_metrics)
         self.threshold_metrics = frozenset(threshold_metrics)
 
+    @property
+    def is_threshold_regression(self) -> bool:
+        return bool(self.failed_metrics) and self.failed_metrics == self.threshold_metrics
 
-class BenchmarkResult(dict[str, Any]):
-    """Benchmark metrics with an out-of-band path to their persisted JSON."""
 
-    def __init__(self, metrics: Mapping[str, Any], *, result_path: Path) -> None:
-        super().__init__(metrics)
-        self.result_path = result_path
+def _is_threshold_regression_report(report: pytest.TestReport) -> bool:
+    return any(name == _THRESHOLD_REGRESSION_PROPERTY and value is True for name, value in report.user_properties)
+
+
+class _BaselineFailureCounter:
+    """Count threshold regressions on the process that owns the exit status."""
+
+    def __init__(self, config: pytest.Config) -> None:
+        self.config = config
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.when != "call" or not _is_threshold_regression_report(report):
+            return
+        stash = self.config.stash
+        stash[_BASELINE_FAILURE_COUNT] = stash.get(_BASELINE_FAILURE_COUNT, 0) + 1
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if config.pluginmanager.has_plugin(_PLUGIN_NAME):
+        return
+    config.pluginmanager.register(_BaselineFailureCounter(config), _PLUGIN_NAME)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]):
+    report = yield
+    error = call.excinfo.value if call.excinfo is not None else None
+    if (
+        report.failed
+        and report.when == "call"
+        and isinstance(error, PerformanceBaselineRegressionError)
+        and error.is_threshold_regression
+    ):
+        report.user_properties.append((_THRESHOLD_REGRESSION_PROPERTY, True))
+    return report
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if exitstatus != pytest.ExitCode.TESTS_FAILED or not os.environ.get("BUILDKITE_BRANCH"):
+        return
+    baseline_failures = session.config.stash.get(_BASELINE_FAILURE_COUNT, 0)
+    if baseline_failures and baseline_failures == session.testsfailed:
+        session.exitstatus = BUILDKITE_BASELINE_FAILURE_EXIT_STATUS
+
+
+# Substrings, not a closed metric list. ``throughput_qps`` matches the higher
+# group only; ``mean_audio_rtf`` and ``peak_memory_mb_mean`` match the lower group.
+_LOWER_IS_BETTER_TOKENS = ("latency", "ttft", "tpot", "itl", "e2el", "ttfp", "ttfc", "interval", "rtf", "memory")
+_HIGHER_IS_BETTER_TOKENS = ("throughput", "qps", "fps")
 
 
 def metric_lower_is_better(name: str) -> bool:
@@ -273,22 +319,6 @@ def resolve_pytest_marks(mark_field: Any) -> list[pytest.MarkDecorator]:
     raise ValueError(f"mark must be a list; got {type(mark_field).__name__}")
 
 
-def is_diffusion_perf_config(cfg: dict[str, Any]) -> bool:
-    """True for perf JSON cases intended for ``run_diffusion_benchmark.py``.
-
-    Schema split (not marks / endpoints):
-
-    - ``benchmark_params[].dataset`` → diffusion client (``run_diffusion_benchmark.py``)
-    - ``benchmark_params[].dataset_name`` → ``vllm bench serve --omni`` (``run_benchmark.py``)
-    """
-    for params in cfg.get("benchmark_params") or []:
-        if not isinstance(params, dict):
-            continue
-        if "dataset" in params and "dataset_name" not in params:
-            return True
-    return False
-
-
 def _marks_by_test_name(configs: list[dict[str, Any]]) -> dict[str, list[pytest.MarkDecorator]]:
     return {str(cfg["test_name"]): resolve_pytest_marks(cfg.get("mark")) for cfg in configs}
 
@@ -365,6 +395,33 @@ def load_configs(config_path: str) -> list[dict[str, Any]]:
         raise RuntimeError(f"Failed to load configuration file: {str(e)}")
 
 
+def _reject_retired_perf_schema(configs: list[Any], source: str) -> None:
+    """Fail before parametrization when a case still uses the retired perf schema.
+
+    ``benchmark_params[].dataset`` without ``dataset_name`` was the diffusion-client
+    shape previously routed to ``run_diffusion_benchmark.py``. That runner is gone.
+    Do not skip the case: an explicit file or a leftover JSON in a directory merge
+    must not reach ``run_benchmark.py``.
+    """
+    if not isinstance(configs, list):
+        return
+    for config in configs:
+        if not isinstance(config, dict):
+            continue
+        params_list = config.get("benchmark_params") or []
+        if not isinstance(params_list, list):
+            continue
+        for params in params_list:
+            if isinstance(params, dict) and "dataset" in params and "dataset_name" not in params:
+                test_name = config.get("test_name", "<unnamed>")
+                raise ValueError(
+                    f"{source}: case {test_name!r} uses the retired diffusion-client schema "
+                    "(benchmark_params has 'dataset' without 'dataset_name'). "
+                    "Migrate to the standard dataset_name schema used by run_benchmark.py; "
+                    "run_diffusion_benchmark.py is retired."
+                )
+
+
 def load_benchmark_configs(
     config_path: str | None = None,
     *,
@@ -375,14 +432,22 @@ def load_benchmark_configs(
     When *config_path* is omitted, every ``*.json`` in *config_dir* is loaded and
     concatenated. Pytest ``-m`` expressions then select cases via each entry's
     ``mark`` field (e.g. ``-m tts`` after bulk load).
+
+    Both the explicit file and the directory merge reject the retired perf schema
+    (``dataset`` without ``dataset_name``) before the caller parametrizes cases.
+    ``load_configs`` stays a raw JSON parse for callers that still use that shape.
     """
     if config_path is not None:
-        return load_configs(config_path)
+        configs = load_configs(config_path)
+        _reject_retired_perf_schema(configs, str(Path(config_path).resolve()))
+        return configs
     if config_dir is None:
         raise ValueError("load_benchmark_configs requires config_path or config_dir")
-    configs: list[dict[str, Any]] = []
+    configs = []
     for path in sorted(config_dir.glob("*.json")):
-        configs.extend(load_configs(str(path)))
+        loaded = load_configs(str(path))
+        _reject_retired_perf_schema(loaded, str(path.resolve()))
+        configs.extend(loaded)
     if not configs:
         raise ValueError(f"No benchmark JSON files found under {config_dir}")
     return configs
@@ -762,6 +827,80 @@ def _cli_int_argument(args: list[str], name: str) -> int | None:
     return int(args[args.index(name) + 1])
 
 
+def _prefixed_accuracy_metrics(result: Mapping[str, object], prefix: str) -> dict[str, object]:
+    return {key: value for key, value in result.items() if isinstance(key, str) and key.startswith(prefix)}
+
+
+def _without_prefixed_keys(result: Mapping[str, object], prefix: str) -> Mapping[str, object]:
+    """Drop ``prefix*`` keys from the persisted perf JSON only; callers keep ``result``."""
+    if not any(isinstance(key, str) and key.startswith(prefix) for key in result):
+        return result
+    return {key: value for key, value in result.items() if not (isinstance(key, str) and key.startswith(prefix))}
+
+
+def _write_chat_accuracy_result(
+    result: Mapping[str, object],
+    *,
+    args: list[str],
+    test_name: str,
+    dataset_name: str,
+    suite: str,
+    metric_prefix: str,
+    default_acc_dir: Path,
+    num_prompt: int,
+    returncode: int,
+    started_at: datetime,
+    current_dt: str,
+    benchmark_params_name: str | None,
+    accuracy_baseline: Mapping[str, object] | None,
+) -> Path | None:
+    """Copy Daily-Omni / Seed-TTS scores into ``result_acc_*.json`` when CI opts in.
+
+    Opt-in is ``ACC_BENCH_RESULT_DIR``. Unset jobs keep scores only in the perf JSON.
+    When set, the persist path also strips those prefixed keys from the written
+    perf JSON and leaves them on the in-memory result for quality assertions.
+    """
+    if not os.environ.get("ACC_BENCH_RESULT_DIR"):
+        return None
+    from tests.e2e.accuracy.helpers import (
+        _acc_result_filename,
+        dfx_accuracy_result_dir,
+        write_dfx_accuracy_result,
+    )
+
+    model_id = result.get("model_id") or _cli_argument(args, "--model")
+    accuracy_path = dfx_accuracy_result_dir(default_acc_dir) / _acc_result_filename(
+        str(model_id),
+        suite,
+        when=started_at,
+    )
+    accuracy = _prefixed_accuracy_metrics(result, metric_prefix)
+    if not accuracy:
+        accuracy = {"status": "failed", "error": "benchmark did not produce an accuracy result"}
+    write_dfx_accuracy_result(
+        accuracy_path,
+        test_name=test_name,
+        name=benchmark_params_name,
+        model_id=str(model_id),
+        dataset=suite,
+        dataset_path=_cli_argument(args, "--dataset-path", dataset_name),
+        date=str(result.get("date") or current_dt),
+        hardware=str(result["Hardware"]),
+        baseline=accuracy_baseline or {},
+        branch=str(result["branch"]),
+        num_prompts=num_prompt,
+        max_concurrency=_cli_int_argument(args, "--max-concurrency"),
+        benchmark_exit_code=returncode,
+        generation={
+            "completed": result.get("completed", 0),
+            "failed": result.get("failed", 0),
+        },
+        accuracy=accuracy,
+    )
+    print(f"Accuracy result saved to {accuracy_path}")
+    return accuracy_path
+
+
 def _write_omniinteract_accuracy_result(
     result: dict[str, Any],
     *,
@@ -945,7 +1084,9 @@ def annotate_dataset_result(
         dataset=dataset.replace("-", "_"),
         dataset_revision=source["revision"],
         dataset_manifest_sha256=source["sha256"],
-        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        # The ROCm CI image copies the source tree without .git.
+        commit=os.environ.get("BUILDKITE_COMMIT")
+        or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         software_versions=versions,
         quality_thresholds=limits,
         benchmark_exit_code=returncode,
@@ -956,6 +1097,199 @@ def annotate_dataset_result(
             if key.endswith("_tpot_ms"):
                 annotated[key] = None
     return helpers._json_safe_metric_value(annotated)
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RESULT_RECORD_KEYS = frozenset({"dataset_name", "model_config_fields"})
+_RESULT_RECORD_SERVE_ARGS = frozenset({"deploy-config", "revision", "init-timeout", "stage-init-timeout"})
+_RESULT_RECORD_UNSUPPORTED_SERVER_PARAMS = ("extra_cli_args", "update", "delete", "stage_config_name")
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return value
+
+
+def _deep_merge_override(base: Any, override: Any) -> Any:
+    """Overlay ``override`` on ``base`` the way ``--stage-overrides`` does: mappings merge, anything else replaces."""
+    if not isinstance(base, Mapping) or not isinstance(override, Mapping):
+        return override
+    merged = dict(base)
+    for key, value in override.items():
+        merged[key] = _deep_merge_override(base.get(key), value)
+    return merged
+
+
+def _apply_record_stage_overrides(stages: list[Mapping[str, Any]], stage_overrides: Any) -> list[Mapping[str, Any]]:
+    """Return the deploy stages with ``server_params.stage_overrides`` applied, as the server sees them."""
+    if not stage_overrides:
+        return stages
+    if not isinstance(stage_overrides, Mapping):
+        raise ValueError("server_params.stage_overrides must be an object")
+    by_id = {str(stage.get("stage_id", index)): index for index, stage in enumerate(stages)}
+    effective = list(stages)
+    for stage_id, overrides in stage_overrides.items():
+        key = str(stage_id).lstrip("0") or "0"
+        if key not in by_id:
+            raise ValueError(f"server_params.stage_overrides targets unknown stage {stage_id!r}")
+        if not isinstance(overrides, Mapping):
+            raise ValueError(f"server_params.stage_overrides[{stage_id!r}] must be an object")
+        effective[by_id[key]] = _deep_merge_override(effective[by_id[key]], overrides)
+    return effective
+
+
+def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    """Typed record fields requested by a benchmark's optional ``result_record`` object.
+
+    ``result_record`` is opt-in per ``benchmark_params`` entry and never reaches the
+    benchmark CLI. When present, the persisted result gains:
+
+    * ``dataset_name``: the record-level dataset label, if ``result_record.dataset_name``
+      is set. The benchmark still runs with ``params["dataset_name"]`` (the backend
+      selector); :func:`apply_result_record_fields` keeps that value as ``dataset_backend``.
+    * ``physical_model_cards``: the case's ``hardware_marks.num_cards``; ``platform``: its
+      single ``hardware_marks.res`` key (``cuda``, ``npu``, ...).
+    * From the case's ``deploy-config`` YAML: ``deploy_config``, ``stage_count``,
+      ``dtype`` and, for a single-stage deployment, ``tensor_parallel_size``,
+      ``sequence_parallel_size`` (also as ``usp``), ``ulysses_degree``, ``ring_degree``,
+      ``enforce_eager`` (``None`` when the stage omits it) and, when the stage sets it,
+      ``default_sampling_params.num_inference_steps``.
+      ``server_params.stage_overrides`` is applied to the YAML stages first, so these
+      fields describe the launched topology rather than the base file; the overrides
+      themselves are recorded as ``stage_overrides``. Launch inputs the record cannot
+      reflect are rejected: ``serve_args`` other than ``deploy-config``, ``revision``,
+      ``init-timeout`` and ``stage-init-timeout``, and ``extra_cli_args``, ``update``,
+      ``delete`` or ``stage_config_name``.
+    * ``result_record.model_config_fields`` maps stage ``model_config`` keys to the
+      pipeline default used when the YAML omits the key; the effective value is recorded.
+    """
+    record = params.get("result_record")
+    if record is None:
+        return {}
+    if not isinstance(record, Mapping):
+        raise ValueError("result_record must be an object")
+    if unknown := set(record) - _RESULT_RECORD_KEYS:
+        raise ValueError(f"result_record has unknown keys: {sorted(unknown)}")
+    fields: dict[str, Any] = {}
+    if "dataset_name" in record:
+        label = record["dataset_name"]
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("result_record.dataset_name must be a non-empty string")
+        fields["dataset_name"] = label
+
+    for item in case_config.get("mark") or []:
+        if isinstance(item, Mapping) and isinstance(item.get("hardware_marks"), Mapping):
+            hardware = item["hardware_marks"]
+            fields["physical_model_cards"] = _positive_int(hardware.get("num_cards", 1), "hardware_marks.num_cards")
+            res = hardware.get("res")
+            if isinstance(res, Mapping) and len(res) == 1:
+                fields["platform"] = str(next(iter(res)))
+
+    server_params = case_config.get("server_params") or {}
+    stage_overrides = server_params.get("stage_overrides")
+    serve_args = server_params.get("serve_args") or {}
+    deploy_path = (
+        serve_args.get("deploy-config", serve_args.get("deploy_config")) if isinstance(serve_args, dict) else None
+    )
+    model_config_fields = record.get("model_config_fields", {})
+    if not isinstance(model_config_fields, Mapping):
+        raise ValueError("result_record.model_config_fields must be an object")
+    if deploy_path is None:
+        if model_config_fields:
+            raise ValueError("result_record.model_config_fields requires a deploy-config server argument")
+        return fields
+    if "deploy-config" in serve_args and "deploy_config" in serve_args:
+        raise ValueError("result_record deployment metadata requires a single deploy-config server argument")
+    unsupported = sorted(
+        f"serve_args.{key}" for key in serve_args if str(key).replace("_", "-") not in _RESULT_RECORD_SERVE_ARGS
+    ) + [key for key in _RESULT_RECORD_UNSUPPORTED_SERVER_PARAMS if server_params.get(key)]
+    if unsupported:
+        raise ValueError(f"result_record deployment metadata does not support launch overrides: {unsupported}")
+
+    import yaml
+
+    path = Path(str(deploy_path))
+    with open(path if path.is_absolute() else _REPO_ROOT / path, encoding="utf-8") as f:
+        deploy = yaml.safe_load(f)
+    if not isinstance(deploy, Mapping):
+        raise ValueError(f"deploy config {deploy_path} must be a mapping")
+    if deploy.get("base_config"):
+        from vllm_omni.config.stage_config import resolve_deploy_yaml
+
+        deploy = resolve_deploy_yaml(_REPO_ROOT / path)
+    stages = deploy.get("stages")
+    if not isinstance(stages, list) or not stages or not all(isinstance(stage, Mapping) for stage in stages):
+        raise ValueError(f"deploy config {deploy_path} must define a non-empty stages list")
+    if deploy.get("platforms") and "platform" in fields:
+        from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+
+        cli_overrides: dict[str, Any] = {}
+        if isinstance(stage_overrides, Mapping):
+            for stage_id, overrides in stage_overrides.items():
+                if isinstance(overrides, Mapping):
+                    cli_overrides.update({f"stage_{stage_id}_{key}": value for key, value in overrides.items()})
+        effective = _apply_platform_overrides(
+            load_deploy_config(_REPO_ROOT / path), platform=fields["platform"], cli_overrides=cli_overrides
+        )
+        stages = [
+            {
+                **stage.engine_extras,
+                "stage_id": stage.stage_id,
+                "enforce_eager": stage.enforce_eager,
+                "default_sampling_params": stage.default_sampling_params,
+            }
+            for stage in effective.stages
+        ]
+    stages = _apply_record_stage_overrides(stages, stage_overrides)
+    fields["deploy_config"] = str(deploy_path)
+    if stage_overrides:
+        fields["stage_overrides"] = stage_overrides
+    fields["stage_count"] = len(stages)
+    dtypes = {stage.get("dtype", deploy.get("dtype")) for stage in stages}
+    fields["dtype"] = dtypes.pop() if len(dtypes) == 1 else None
+    if len(stages) == 1:
+        parallel = stages[0].get("parallel_config") or {}
+        for key in ("tensor_parallel_size", "sequence_parallel_size", "ulysses_degree", "ring_degree"):
+            fields[key] = _positive_int(parallel.get(key, 1), f"parallel_config.{key}")
+        fields["usp"] = fields["sequence_parallel_size"]
+        fields["enforce_eager"] = stages[0].get("enforce_eager")
+        steps = (stages[0].get("default_sampling_params") or {}).get("num_inference_steps")
+        if steps is not None:
+            fields["num_inference_steps"] = _positive_int(steps, "default_sampling_params.num_inference_steps")
+    elif model_config_fields:
+        raise ValueError("result_record.model_config_fields supports single-stage deployments only")
+    model_config = stages[0].get("model_config") or {}
+    for key, default in model_config_fields.items():
+        fields[str(key)] = model_config.get(key, default)
+    return fields
+
+
+def apply_result_record_fields(result: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge :func:`build_result_record_fields` output into a benchmark result in place.
+
+    A differing measured ``dataset_name`` is kept as ``dataset_backend``. A measured
+    string that spells the same scalar (``--metadata sequence_parallel_size=4``) is
+    replaced by the typed value; any other field that would overwrite a different
+    measured value is rejected, as :func:`annotate_dataset_result` does for
+    ``result_metadata``.
+    """
+
+    def same(measured: Any, value: Any) -> bool:
+        if measured == value:
+            return True
+        scalar = value is None or isinstance(value, (bool, int, float, str))
+        return scalar and isinstance(measured, str) and measured in {str(value), json.dumps(value)}
+
+    collisions = sorted(
+        key for key, value in fields.items() if key != "dataset_name" and key in result and not same(result[key], value)
+    )
+    if collisions:
+        raise ValueError(f"result_record cannot overwrite measured result fields {collisions}")
+    if "dataset_name" in fields and "dataset_name" in result and result["dataset_name"] != fields["dataset_name"]:
+        result["dataset_backend"] = result["dataset_name"]
+    result.update(fields)
+    return result
 
 
 def run_benchmark(
@@ -972,10 +1306,10 @@ def run_benchmark(
     resource_label: str | None = None,
     num_warmups: int = 2,
     benchmark_params_name: str | None = None,
-    result_filename_suffix: str | None = None,
     accuracy_baseline: dict[str, Any] | None = None,
     check_duplex_eval_exit_code: bool = True,
     result_transform: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
+    record_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one ``vllm bench serve --omni`` iteration and return parsed metrics.
 
@@ -988,8 +1322,8 @@ def run_benchmark(
     ``benchmark_params_name`` (the ``name`` field from ``benchmark_params``) is
     persisted in the result JSON and filename so multiple generation configs
     under one ``test_name`` stay distinguishable (e.g. Wan USP2 832x480 vs
-    1280x720). ``result_filename_suffix`` distinguishes internal repeated runs,
-    such as baseline-confirmation attempts, until the caller consolidates them.
+    1280x720). ``record_fields`` (see :func:`build_result_record_fields`) is merged
+    into the persisted record; the CLI still runs with ``dataset_name``.
     """
     started_at = datetime.now()
     current_dt = started_at.strftime("%Y%m%d-%H%M%S")
@@ -999,16 +1333,11 @@ def run_benchmark(
     name_token = _safe_filename_token(benchmark_params_name) if benchmark_params_name else ""
     if name_token == "na":
         name_token = ""
-    suffix_token = _safe_filename_token(result_filename_suffix) if result_filename_suffix else ""
-    if suffix_token == "na":
-        suffix_token = ""
     name_parts = [f"result_{test_name}"]
     if hw:
         name_parts.append(hw)
     if name_token:
         name_parts.append(name_token)
-    if suffix_token:
-        name_parts.append(suffix_token)
     name_parts.extend(
         [
             str(dataset_name),
@@ -1099,17 +1428,41 @@ def run_benchmark(
         result["name"] = benchmark_params_name
     if result_transform is not None:
         result = result_transform(result, returncode)
+    if record_fields:
+        apply_result_record_fields(result, record_fields)
     # OmniInteract accuracy is published only in ``result_acc_*.json`` below;
     # its perf result must not carry a second copy. ``result`` keeps it in memory so the
     # caller's IA-QTF1 floor assertions still see it.
-    persisted = result
+    persisted: Mapping[str, object] = result
     if isinstance(omniinteract_summary := result.get("omniinteract"), dict) and "accuracy" in omniinteract_summary:
         persisted = {
             **result,
             "omniinteract": {key: value for key, value in omniinteract_summary.items() if key != "accuracy"},
         }
+    # Daily-Omni / Seed-TTS follow the same persist split when CI sets
+    # ``ACC_BENCH_RESULT_DIR``: prefixed scores live only in ``result_acc_*.json``.
+    if os.environ.get("ACC_BENCH_RESULT_DIR") and (
+        dataset_name == "daily-omni" or (dataset_name == "seed-tts" and "--seed-tts-wer-eval" in args)
+    ):
+        from tests.e2e.accuracy.helpers import _DAILY_OMNI_METRIC_PREFIX, _SEED_TTS_METRIC_PREFIX
+
+        prefix = _DAILY_OMNI_METRIC_PREFIX if dataset_name == "daily-omni" else _SEED_TTS_METRIC_PREFIX
+        persisted = _without_prefixed_keys(persisted, prefix)
     with open(result_path, "w", encoding="utf-8") as f:
         json.dump(persisted, f, ensure_ascii=False, indent=2)
+    if dataset_name in {"ovo-bench", "videomme-streaming"}:
+        from tests.e2e.accuracy.long_video_qa.validation import write_accuracy_result
+
+        accuracy_path = write_accuracy_result(
+            result,
+            args=args,
+            num_prompts=num_prompt,
+            returncode=returncode,
+            test_name=test_name,
+            name=benchmark_params_name,
+            when=started_at,
+        )
+        print(f"Accuracy result saved to {accuracy_path}")
     # Evaluated scores must be published even when no quality baseline is configured.
     if dataset_name == "omni-duplex-eval" and "--duplex-eval-evaluate" in args:
         from tests.e2e.accuracy.helpers import (
@@ -1158,6 +1511,34 @@ def run_benchmark(
             # exception, independent of publishing record-only evaluated scores.
             allowed_exit_codes = (0, -6) if current_omni_platform.is_npu() else (0,)
             assert returncode in allowed_exit_codes, f"benchmark exited with unexpected code {returncode}"
+    if dataset_name == "daily-omni" or (dataset_name == "seed-tts" and "--seed-tts-wer-eval" in args):
+        from tests.e2e.accuracy.helpers import (
+            _DAILY_OMNI_DATASET,
+            _DAILY_OMNI_DEFAULT_ACC_DIR,
+            _DAILY_OMNI_METRIC_PREFIX,
+            _SEED_TTS_DATASET,
+            _SEED_TTS_DEFAULT_ACC_DIR,
+            _SEED_TTS_METRIC_PREFIX,
+        )
+
+        chat_suite = _DAILY_OMNI_DATASET if dataset_name == "daily-omni" else _SEED_TTS_DATASET
+        chat_prefix = _DAILY_OMNI_METRIC_PREFIX if dataset_name == "daily-omni" else _SEED_TTS_METRIC_PREFIX
+        chat_dir = _DAILY_OMNI_DEFAULT_ACC_DIR if dataset_name == "daily-omni" else _SEED_TTS_DEFAULT_ACC_DIR
+        _write_chat_accuracy_result(
+            result,
+            args=args,
+            test_name=test_name,
+            dataset_name=dataset_name,
+            suite=chat_suite,
+            metric_prefix=chat_prefix,
+            default_acc_dir=chat_dir,
+            num_prompt=num_prompt,
+            returncode=returncode,
+            started_at=started_at,
+            current_dt=current_dt,
+            benchmark_params_name=benchmark_params_name,
+            accuracy_baseline=accuracy_baseline,
+        )
     if dataset_name == "omniinteract" and "--omniinteract-evaluate" in args:
         _write_omniinteract_accuracy_result(
             result,
@@ -1171,7 +1552,7 @@ def run_benchmark(
             benchmark_params_name=benchmark_params_name,
             accuracy_baseline=accuracy_baseline,
         )
-    return BenchmarkResult(result, result_path=Path(result_path).resolve())
+    return result
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -1196,6 +1577,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "Fail a perf case when a metric is more than 10% worse than the baseline for this hardware. "
             "Throughput and QPS fail when they fall below 90% of the baseline. "
             "Latency, memory, and real-time factor fail when they rise above 110% of the baseline. "
+            "A benchmark_params entry may set baseline_tolerance to replace the default 10% for that entry, "
+            "with 0 for explicit limits that already include their margin. "
             "Missing or unmatched hardware logs a warning and skips baseline validation (default: off)."
         ),
     )
@@ -1205,6 +1588,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help=(
             "Enforce the same 10% performance tolerance as --assert-baseline, "
+            "including any per-entry baseline_tolerance (default 10%, 0 for explicit limits), "
             "and fail when the runtime hardware has no matching baseline (default: off)."
         ),
     )

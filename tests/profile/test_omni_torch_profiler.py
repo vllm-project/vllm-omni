@@ -193,6 +193,20 @@ def wrapper(fake_config, fake_profiler_factory):
     )
 
 
+def test_replicas_with_same_rank_and_start_second_keep_separate_traces(fake_config, fake_profiler_factory, monkeypatch):
+    instant = profiler_mod.datetime.now()
+    monkeypatch.setattr(profiler_mod, "datetime", SimpleNamespace(now=lambda: instant))
+    paths = []
+    for replica in range(2):
+        worker = OmniTorchProfilerWrapper(fake_config, worker_name="stage2_rank0", local_rank=0, activities=["CPU"])
+        worker.set_trace_filename("vocoder")
+        path = Path(worker._artifact_path("trace", ".json"))
+        path.write_text(str(replica))
+        paths.append(path)
+    assert paths[0].parent != paths[1].parent
+    assert [path.read_text() for path in paths] == ["0", "1"]
+
+
 def test_session_profiler_kwargs_override_and_reset_defaults(wrapper, fake_profiler_factory):
     wrapper._active = False
     overrides = {"record_shapes": False, "with_stack": False}

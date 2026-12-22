@@ -4,8 +4,9 @@
 
 The server-level ``enable_mixfusion`` flag only sets the request-level
 default; a request may opt in whenever the pipeline declares
-``supports_mixfusion``. Plans are mounted even with the server flag off;
-actual capability discovery happens after all runtime wrappers are installed.
+``supports_mixfusion``. Plans are mounted even with the server flag off
+when step execution is on; actual capability discovery happens after all
+runtime wrappers are installed.
 """
 
 from __future__ import annotations
@@ -43,14 +44,21 @@ class _FakePipeline(nn.Module):
             self.transformer = transformer
 
 
-def _od_config(*, enable: bool):
-    return SimpleNamespace(enable_mixfusion=enable)
+def _od_config(*, enable: bool, step_execution: bool = True):
+    return SimpleNamespace(enable_mixfusion=enable, step_execution=step_execution)
 
 
-def _mount(*, supports: bool, adapter: object | None, enable: bool = False, plan: dict | None = None):
+def _mount(
+    *,
+    supports: bool,
+    adapter: object | None,
+    enable: bool = False,
+    plan: dict | None = None,
+    step_execution: bool = True,
+):
     transformer = _FakeTransformer(adapter=adapter, plan=plan)
     pipeline = _FakePipeline(transformer)
-    mount_mixfusion(pipeline, _od_config(enable=enable), supported=supports)
+    mount_mixfusion(pipeline, _od_config(enable=enable, step_execution=step_execution), supported=supports)
     return pipeline, transformer
 
 
@@ -62,6 +70,20 @@ def test_request_opt_in_mounts_driver_with_server_flag_off():
     assert isinstance(driver, MixFusionDriver)
     assert (driver.adapter, driver.transformer) == (adapter, transformer)
     # Hooks are installed but stay inert until ``armed`` publishes a step.
+    assert transformer._mixfusion_hooks_applied is True
+
+
+def test_request_execution_without_server_flag_mounts_nothing():
+    pipeline, transformer = _mount(supports=True, adapter=object(), step_execution=False)
+
+    assert not hasattr(pipeline, "mixfusion_driver")
+    assert getattr(transformer, "_mixfusion_hooks_applied", False) is False
+
+
+def test_server_flag_mounts_driver_without_step_execution():
+    pipeline, transformer = _mount(supports=True, adapter=object(), enable=True, step_execution=False)
+
+    assert isinstance(pipeline.mixfusion_driver, MixFusionDriver)
     assert transformer._mixfusion_hooks_applied is True
 
 

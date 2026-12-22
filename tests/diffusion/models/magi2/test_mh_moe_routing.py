@@ -161,6 +161,7 @@ def test_selection_bias_does_not_reach_the_route_weight() -> None:
     torch.testing.assert_close(probs, expected, rtol=ROUTE_WEIGHT_RTOL, atol=ROUTE_WEIGHT_ATOL)
 
 
+@pytest.mark.nvidia_only
 @_requires_fused_cuda_tie_break
 @hardware_test(res={"cuda": ["B200", "H100", "L4"]}, num_cards=1)
 def test_fused_routing_ties_break_towards_the_lowest_expert() -> None:
@@ -222,6 +223,7 @@ def test_narrow_dtype_expert_bias_matches_reference(bias_dtype: torch.dtype) -> 
     )
 
 
+@pytest.mark.nvidia_only
 @_requires_fused_cuda_tie_break
 @hardware_test(res={"cuda": ["B200", "H100", "L4"]}, num_cards=1)
 def test_exhausted_selection_scores_still_pick_distinct_experts() -> None:
@@ -242,6 +244,7 @@ def test_exhausted_selection_scores_still_pick_distinct_experts() -> None:
     assert indices[0, 0].tolist() == [2, 0, 1]
 
 
+@pytest.mark.nvidia_only
 @_requires_fused_cuda_tie_break
 @hardware_test(res={"cuda": ["B200", "H100", "L4"]}, num_cards=1)
 @pytest.mark.parametrize("route_norm", [True, False])
@@ -477,6 +480,7 @@ def _median_microseconds(operation, *, warmup: int = 10, iterations: int = 30) -
 # ``hardware_test`` only attaches markers for a single-platform, single-card
 # entry, so it selects CI jobs without keeping the test off other platforms.
 # The floor is NVIDIA-only, hence the explicit platform guard.
+@pytest.mark.nvidia_only
 @pytest.mark.skipif(
     not current_omni_platform.is_cuda(),
     reason="Routing speedup floor is calibrated on NVIDIA CUDA only",

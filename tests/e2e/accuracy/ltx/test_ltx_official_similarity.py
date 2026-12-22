@@ -237,6 +237,24 @@ TWO_STAGE_CASES = (
 WEEKLY_CASES = TWO_STAGE_CASES
 
 
+_MIOPEN_ASM_NHWC_FWD = "MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC"
+
+
+def _pin_rocm_audio_conv_solver(env: dict[str, str]) -> None:
+    """Keep the official reference on the MIOpen solver Omni's audio decode uses.
+
+    For the audio VAE input convolution (8-128-18, 3x3, 512 out, bf16), MIOpen
+    Find times ConvAsmImplicitGemmGTCDynamicFwdXdlopsNHWC and
+    ConvHipImplicitGemmGroupFwdXdlops within about 2% of each other, so each
+    process picks one at random. Their rounding differs by ~1e-3, which the audio
+    decoder and vocoder amplify to 10-20% waveform error. Disabling the ASM NHWC
+    forward solver leaves the group solver, which Omni already lands on in CI.
+    FIND_MODE=FAST does not work here: its heuristic picks a third solver.
+    """
+    if torch.version.hip is not None:
+        env.setdefault(_MIOPEN_ASM_NHWC_FWD, "0")
+
+
 def _run(command: list[str], *, env: dict[str, str], timeout: int = 1800) -> None:
     start = time.perf_counter()
     subprocess.run(command, env=env, timeout=timeout, check=True)
@@ -413,6 +431,20 @@ def _omni_model_with_pinned_artifacts(
     return overlay
 
 
+@pytest.mark.parametrize(
+    ("hip_version", "preset", "expected"),
+    [("6.3.0", None, "0"), ("6.3.0", "1", "1"), (None, None, None)],
+    ids=["rocm", "rocm-explicit", "cuda"],
+)
+def test_reference_runs_pin_the_audio_conv_solver_on_rocm(
+    monkeypatch: pytest.MonkeyPatch, hip_version: str | None, preset: str | None, expected: str | None
+) -> None:
+    monkeypatch.setattr(torch.version, "hip", hip_version)
+    env = {} if preset is None else {_MIOPEN_ASM_NHWC_FWD: preset}
+    _pin_rocm_audio_conv_solver(env)
+    assert env.get(_MIOPEN_ASM_NHWC_FWD) == expected
+
+
 def test_omni_model_overlay_pins_artifacts(tmp_path: Path) -> None:
     model = tmp_path / "model"
     model.mkdir()
@@ -515,6 +547,26 @@ def _audio_metrics(reference: np.ndarray, prediction: np.ndarray) -> dict[str, f
     }
 
 
+def _export_diagnostics(output_root: Path, case_name: str) -> None:
+    """Copy both raw audio outputs and the run metadata to the CI artifact directory, if one is set.
+
+    The full output tree also holds the official source checkout and the video arrays, which
+    are too large to upload. These files are enough to tell which side moved (#12106).
+    """
+    artifact_dir = os.environ.get("ROCM_DIFFUSION_ARTIFACT_DIR")
+    if not artifact_dir:
+        return
+    target = Path(artifact_dir) / "ltx_official" / case_name
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("metrics.json", "request.json"):
+        shutil.copy2(output_root / name, target / name)
+    for side in ("official", "omni"):
+        (target / side).mkdir(parents=True, exist_ok=True)
+        for name in ("audio.npy", "metadata.json"):
+            if (output_root / side / name).is_file():
+                shutil.copy2(output_root / side / name, target / side / name)
+
+
 @pytest.mark.parametrize("case", WEEKLY_CASES, ids=lambda case: case.name)
 @pytest.mark.slow
 @pytest.mark.benchmark
@@ -555,6 +607,7 @@ def test_ltx_matches_official(case: LTXAccuracyCase, accuracy_artifact_root: Pat
     env = os.environ.copy()
     env["VLLM_TEST_LTX_OFFICIAL_REVISION"] = official_revision
     env["PYTHONUNBUFFERED"] = "1"
+    _pin_rocm_audio_conv_solver(env)
     repository_root = Path(__file__).resolve().parents[4]
     existing_pythonpath = env.get("PYTHONPATH")
     env["PYTHONPATH"] = (
@@ -635,6 +688,7 @@ def test_ltx_matches_official(case: LTXAccuracyCase, accuracy_artifact_root: Pat
         "audio": audio_metrics,
     }
     (output_root / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+    _export_diagnostics(output_root, case.name)
     write_accuracy_result(
         model_id=f"ltx_{case.name}",
         dataset="video_audio_similarity",

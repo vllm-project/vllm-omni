@@ -82,6 +82,61 @@ curl http://localhost:8091/v1/images/generations \
   }'
 ```
 
+### Single-H100 Turbo performance profile
+
+The CUDA Turbo performance case measures 1024x1024 text-to-image and
+single-image editing at client concurrency 1 and 8. Start the corresponding
+single-slot BF16 server on Hopper with:
+
+```bash
+vllm serve Qwen/Qwen-Image-2.1-Turbo --omni \
+  --max-num-seqs 1 --no-enable-cuda-graph-decode \
+  --vae-fast-path channels_last \
+  --diffusion-attention-backend FLASH_ATTN --port 8091
+```
+
+This profile leaves VAE tiling and the diffusion pipeline profiler disabled,
+using their framework defaults. Whole-image VAE encoding and decoding avoid
+overlapping tile computation, but require more peak memory. Tiled and
+whole-image outputs are not pixel-identical: tile boundaries, attention
+context, and overlap blending change the computation. Validate editing quality
+and memory for your workload before adopting the profile on smaller GPUs or
+at higher resolutions. Add `--vae-use-tiling` when memory requires it.
+
+Add `--enable-diffusion-pipeline-profiler` to collect per-stage timings during
+diagnosis; its GPU synchronization adds overhead to the end-to-end measurement.
+The profile retains the default regional compilation with dynamic shapes.
+Disabling decode CUDA Graph capture does not disable `torch.compile`.
+
+For CUDA BF16 RGBA output, PIL conversion rounds the normalized pixels in
+FP32 on the GPU and transfers one byte per channel to the host.
+
+The decoder uses the existing `channels_last` VAE fast path; the encoder
+retains its default `lossless` fast path. Decoder convolution layout and
+fusion can change floating-point rounding, so compare image quality rather
+than requiring pixel equality with the `lossless` decoder. To retain the
+reference decoder rounding, use `--vae-fast-path lossless`.
+
+The CUDA CI image already installs `fa3-fwd==0.0.3` through the `[dev]` extra.
+For a local Hopper installation, install that same optional dependency:
+
+```bash
+uv pip install --no-deps 'fa3-fwd==0.0.3'
+```
+
+With compatible Hopper BF16 inputs, the existing `FLASH_ATTN` implementation
+prefers this package for unmasked dense attention. Masked, packed, and FP16
+paths retain their existing dispatch. Without the optional package, Hopper
+can still use FA3 through vLLM's dispatcher; pinning `FLASH_ATTN` alone does
+not prove which dense implementation ran. Keep the dependency environment
+identical in before/after comparisons. This profile does not introduce a new
+attention implementation or change the framework-wide backend defaults.
+
+The workload and existing H100 regression thresholds are in
+[`test_qwen_image_21_turbo_vllm_omni.json`](../../tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json).
+These settings apply to its single-H100 Turbo case; the base checkpoint and
+Ascend performance cases have separate configurations.
+
 ### Four-GPU BF16 eager inference
 
 Start a four-GPU server with the checkpoint's native eight-step schedule:
@@ -94,8 +149,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 vllm serve Qwen/Qwen-Image-2.1-Turbo \
   --diffusion-attention-backend FLASH_ATTN --port 8098
 ```
 
-The default communication backend remains the reference all-to-all. On a
-qualified CUDA installation, opt into symmetric-memory exchange with
+Qwen-Image-2.1 and Turbo default to NCCL for CUDA Ulysses at all image sizes.
+On a qualified CUDA installation, opt into symmetric-memory exchange with
 `--ulysses-a2a-backend copy_engine`. This requires a working CUDA compiler/toolkit and
 NCCL 2.28 or later with symmetric-memory device support, including the wheel
 library/header layout required by the current extension builder. Missing
@@ -103,14 +158,16 @@ requirements fail explicitly at initialization when opted in. No rank-local
 fallback is attempted after collectives have started.
 
 Eligible equal BF16 Q/K/V tensors then share one exchange; other layouts
-retain the separate exchanges. Backend selection uses the common parallel
-configuration; it does not depend on a model name or a hardware-name heuristic.
+retain the separate exchanges. Setting `--ulysses-overlap-chunks` above zero
+with `auto` keeps the shared transport selection so CUDA can use copy-engine overlap.
 
 Shared kernels live under `vllm_omni/diffusion/layers/`: pointwise fusion
-preserves BF16 intermediate roundings. Both standalone RoPE and full head128
-Q/K norm/RoPE require SM103 with CUDA/PyTorch 2.13, where the reduction and
-complex FMA order were validated. Other architectures, including SM90, retain
-the reference normalization and complex RoPE arithmetic. The channel-first VAE norm
+preserves BF16 intermediate roundings. The eager Triton kernels for standalone
+RoPE and head128 Q/K norm/RoPE require SM103 with CUDA/PyTorch 2.13, where
+the reduction and complex FMA order were validated. Other CUDA devices retain
+the complex reference in eager mode. During compiled CUDA BF16 inference,
+RoPE uses real FP32 arithmetic so Inductor can fuse it with Q/K normalization.
+Floating-point contraction can vary across compilers and GPUs. The channel-first VAE norm
 helper and epilogue are shared with Wan; Wan's channels-last policy stays in
 its own adapter.
 
@@ -274,8 +331,8 @@ Each captured graph owns its private memory pool, so dropping idle entries
 cannot leave later captures reusing a pool whose last graph was destroyed.
 Capture failures restore the caller's CUDA stream before falling back to
 eager decode, preserving output ordering across consecutive requests.
-By default, idle graph entries are dropped once their request finishes (the
-#8831 reclaim), so each request recaptures its key. Opt-in retention (#8586
+By default, idle graph entries are dropped once their request finishes (the #8831
+reclaim), so each request recaptures its key. Opt-in retention (#8586
 A2) keeps a finished request's graph and static buffers so the next request
 with a matching key re-adopts them and replays without paying a recapture:
 

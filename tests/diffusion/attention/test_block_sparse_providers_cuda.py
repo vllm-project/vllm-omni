@@ -29,6 +29,7 @@ def runtime(provider):
     torch.set_float32_matmul_precision(precision)
 
 
+@pytest.mark.nvidia_only
 @pytest.mark.parametrize(
     "provider,tolerance",
     [

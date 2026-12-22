@@ -4,7 +4,9 @@ import pytest
 
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     MiniCPMO45DuplexPolicy,
+    record_turn_sample,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -53,3 +55,16 @@ def test_seed_tts_initial_text_is_part_of_native_duplex_context():
     assert suffix == (
         "<|audio_end|><|im_end|>\n<|im_start|>user\nThe quick brown fox.<|im_end|>\n<|im_start|>assistant\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("flags", "latched"),
+    [({}, False), ({"keep_listen_on_speech": True}, True), ({"allow_speech_interruption": True}, True)],
+)
+def test_kept_listen_latches_the_turn_end_only_when_the_session_allows_yielding(flags, latched):
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="s0", current_turn_ended=False, pending_speech_response_open=True, **flags
+    )
+    record_turn_sample(state, 6, {"listen_token_id": 6}, {}, terminator=True)
+    assert state.current_turn_ended is latched
+    assert state.pending_speech_response_open is not latched

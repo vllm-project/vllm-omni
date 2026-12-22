@@ -67,6 +67,7 @@ async def test_audio_details_preserve_transport_reads_and_pcm_format(
 
     assert output.success
     assert output.audio_ttfp == pytest.approx(0.1)
+    assert output.audio_chunk_intervals_s == pytest.approx([0.2])
     assert output.latency == pytest.approx(0.8)
     assert output.audio_duration == pytest.approx(8 / (48_000 * 2 * 2))
     if not enabled:
@@ -79,6 +80,17 @@ async def test_audio_details_preserve_transport_reads_and_pcm_format(
     assert saved["chunk_sizes_bytes"] == [1, 7]
     assert saved["chunk_arrival_times_s"] == pytest.approx([0.1, 0.3])
     assert saved["response_end_s"] == pytest.approx(0.8)
+
+
+@pytest.mark.asyncio
+async def test_single_pcm_read_has_no_icl_samples(speech_request, response_session) -> None:
+    response, session = response_session
+    response.content.iter_any.return_value = _chunks([b"", b"\x00" * 8, b""])
+
+    output = await patch.async_request_openai_audio_speech(speech_request, session)
+
+    assert output.success
+    assert output.audio_chunk_intervals_s == []
 
 
 @pytest.mark.asyncio
@@ -104,6 +116,7 @@ async def test_invalid_pcm_is_not_a_successful_stream(
     finally:
         patch.CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
     assert not output.success
+    assert output.audio_chunk_intervals_s is None
     assert error in output.error
     assert f"Content-Type={content_type!r}" in output.error
 
@@ -111,17 +124,18 @@ async def test_invalid_pcm_is_not_a_successful_stream(
 @pytest.mark.asyncio
 async def test_failed_stream_keeps_partial_arrivals(speech_request, response_session) -> None:
     response, session = response_session
-    response.content.iter_any.return_value = _chunks([b"\x00" * 8], ConnectionResetError("stream reset"))
+    response.content.iter_any.return_value = _chunks([b"\x00" * 8, b"\x00" * 4], ConnectionResetError("stream reset"))
     token = patch.CAPTURE_AUDIO_STREAM_DETAILS.set(True)
     try:
         output = await patch.async_request_openai_audio_speech(speech_request, session)
     finally:
         patch.CAPTURE_AUDIO_STREAM_DETAILS.reset(token)
     assert not output.success
+    assert output.audio_chunk_intervals_s is None
     assert "stream reset" in output.error
     assert output.audio_stream_details is not None
-    assert output.audio_stream_details["chunk_sizes_bytes"] == [8]
-    assert len(output.audio_stream_details["chunk_arrival_times_s"]) == 1
+    assert output.audio_stream_details["chunk_sizes_bytes"] == [8, 4]
+    assert len(output.audio_stream_details["chunk_arrival_times_s"]) == 2
     assert output.audio_stream_details["response_end_s"] is None
 
 

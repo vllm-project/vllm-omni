@@ -21,9 +21,15 @@ from vllm.logger import init_logger
 
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
-from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig, apply_session_stats_capability
+from vllm_omni.engine.duplex.config import (
+    DuplexCapabilities,
+    DuplexSessionConfig,
+    apply_action_capture_capability,
+    apply_session_stats_capability,
+)
 from vllm_omni.engine.duplex.messages import (
     CloseDuplexSessionMessage,
+    CollectActionRecordsMessage,
     DuplexControlResultMessage,
     DuplexSessionCommandMessage,
     DuplexSessionError,
@@ -37,8 +43,10 @@ from vllm_omni.engine.duplex.plugin import (
     load_duplex_plugin,
     validate_duplex_replica_policy,
 )
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
 from vllm_omni.engine.messages import EngineQueueMessage
 from vllm_omni.engine.orchestrator import OrchestratorBase
+from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
 from vllm_omni.tracing import capture_trace_headers
 
 if TYPE_CHECKING:
@@ -66,6 +74,8 @@ class DuplexOmniEngine(AsyncOmniEngine):
     #: Local startup warmup uses the same ownership and budget as session admission.
     duplex_frontend_group_count: int
     duplex_frontend_max_sessions: int
+    #: The sessions' weight-sync fence, armed by the frontend around a weight update.
+    duplex_weight_sync_fence: DuplexWeightSyncFence
 
     # Any: **kwargs is forwarded verbatim to ``OmniEngineBase.__init__``.
     def __init__(self, model: str, *, duplex_audio_encoder: EncodeAudio, **kwargs: Any) -> None:
@@ -101,6 +111,13 @@ class DuplexOmniEngine(AsyncOmniEngine):
         self.plugin.configure_server(self.duplex_session_config)
         validate_duplex_replica_policy(self.plugin, self.duplex_session_config)
 
+    def _initialize_stages(self, stage_init_timeout: int) -> None:
+        assert self.plugin is not None, "_validate_deployment() must run before the stages are initialized"
+        self.plugin.configure_resolved_stages(
+            self.stage_configs, local_full_pipeline=not self.single_stage_mode and self._single_stage_id_filter is None
+        )
+        super()._initialize_stages(stage_init_timeout)
+
     # Any: signature of the ``OmniEngineBase._create_orchestrator`` seam it overrides.
     def _create_orchestrator(self, **orchestrator_kwargs: Any) -> OrchestratorBase:
         from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
@@ -127,6 +144,7 @@ class DuplexOmniEngine(AsyncOmniEngine):
             frontend_index=int(client_config.get("client_index", 0)),
             **orchestrator_kwargs,
         )
+        self.duplex_weight_sync_fence = orchestrator.session_manager.weight_sync_fence
         placement = orchestrator.replica_placement
         self.duplex_frontend_group_count = placement.live_group_count if placement is not None else 1
         self.duplex_frontend_max_sessions = orchestrator.session_manager.admission_limit
@@ -139,7 +157,10 @@ class DuplexOmniEngine(AsyncOmniEngine):
         if self.plugin is None:
             raise RuntimeError("duplex plugin is not loaded")
         return apply_session_stats_capability(
-            self.plugin.deployment_capabilities(max_sessions=self.duplex_session_config.max_sessions),
+            apply_action_capture_capability(
+                self.plugin.deployment_capabilities(max_sessions=self.duplex_session_config.max_sessions),
+                bool(getattr(self.duplex_session_config, "allow_action_capture", True)),
+            ),
             bool(getattr(self.duplex_session_config, "collect_stats", False)),
         )
 
@@ -258,6 +279,48 @@ class DuplexOmniEngine(AsyncOmniEngine):
             None,
             lambda: self._close_session(session_id, reason=reason, timeout=timeout),
         )
+
+    def collect_terminal_action_records(
+        self,
+        session_id: str,
+        response_id: str | None = None,
+        *,
+        timeout: float | None = _DEFAULT_CONTROL_TIMEOUT_S,
+    ) -> DuplexActionRecordSet:
+        """Collect a closed session's sealed records from the terminal cache.
+
+        Args:
+            session_id: The closed session.
+            response_id: Select one response's set; ``None`` takes the most recent.
+            timeout: Control-RPC timeout in seconds.
+
+        Returns:
+            The sealed ``DuplexActionRecordSet``.
+
+        Raises:
+            DuplexSessionError: ``action_capture_not_retained`` when already
+                collected or past the terminal cache's deadline.
+        """
+        control_id = uuid.uuid4().hex
+        result = self._execute_control(
+            CollectActionRecordsMessage(
+                control_id=control_id,
+                session_id=session_id,
+                response_id=response_id,
+            ),
+            control_id=control_id,
+            operation="collect_action_records",
+            session_id=session_id,
+            timeout=timeout,
+        )
+        records = result.action_records
+        if not isinstance(records, dict):
+            raise DuplexSessionError(
+                f"collect_action_records returned no records for {session_id}",
+                code="internal_error",
+                session_id=session_id,
+            )
+        return DuplexActionRecordSet.from_wire(records)
 
     def _resume_session(
         self,

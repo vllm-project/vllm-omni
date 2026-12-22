@@ -136,3 +136,19 @@ def test_auto_audio_decode_retains_pyav_when_other_decoders_are_unavailable(monk
 def test_auto_audio_decode_enforces_real_pcm_limits(ogg_bytes, limits):
     with pytest.raises(ValueError, match="duration|allocate"):
         audio_io.load_audio(BytesIO(ogg_bytes), sr=None, **limits)
+
+
+def test_canonical_pcm16_native_rate_matches_decoder_and_preserves_limits():
+    from vllm_omni.inputs.audio import load_audio_soundfile_first
+
+    values = np.arange(-32768, 32768, dtype=np.int16)
+    wav = BytesIO()
+    sf.write(wav, values, 24000, format="WAV", subtype="PCM_16")
+    raw = wav.getvalue()
+    actual, rate = load_audio_soundfile_first(BytesIO(raw), sr=None)
+    expected, expected_rate = audio_io.load_audio_soundfile(BytesIO(raw), sr=None)
+    assert rate == expected_rate
+    np.testing.assert_array_equal(actual, expected)
+    for limits in ({"max_decode_bytes": actual.nbytes - 1}, {"max_duration_s": 0.1}):
+        with pytest.raises(ValueError, match="duration|allocate"):
+            load_audio_soundfile_first(BytesIO(raw), sr=None, **limits)

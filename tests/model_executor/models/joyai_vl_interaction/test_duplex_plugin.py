@@ -504,11 +504,17 @@ def test_delegate_action_precedes_session_instructions_in_system_prompt():
         delegation_system_section,
         delegation_tool_definition,
     )
-    from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompts import SILENT_SYSTEM_PROMPT
 
-    runtime = {"instructions": "Answer delegated results aloud.", "realtime_tools": [delegation_tool_definition()]}
+    instructions = "Answer delegated results aloud."
+    runtime = {"instructions": instructions, "realtime_tools": [delegation_tool_definition()]}
+    prompt = JoyAIDuplexPlugin._system_prompt(runtime)
+    assert "Do NOT delegate" not in prompt
+    assert prompt.count("</delegation>") == 1
+    assert prompt.endswith(instructions)
+    assert "Do NOT delegate" in JoyAIDuplexPlugin._system_prompt({})
+    runtime["joyai_system_prompt"] = "Watch the camera."
     assert JoyAIDuplexPlugin._system_prompt(runtime) == "\n\n".join(
-        (SILENT_SYSTEM_PROMPT, delegation_system_section(), "Answer delegated results aloud.")
+        ("Watch the camera.", delegation_system_section(), instructions)
     )
 
 

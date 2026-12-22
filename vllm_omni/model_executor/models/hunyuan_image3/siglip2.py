@@ -56,6 +56,8 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
 
+from vllm_omni.platforms import current_omni_platform
+
 logger = init_logger(__name__)
 
 
@@ -358,6 +360,23 @@ class Siglip2VisionTransformer(nn.Module):
                 quant_config.get_name(),
             )
             quant_config = None
+
+        # ROCm's quantized GEMMs (hipBLASLt torch._scaled_mm, AITER) need both dims of
+        # each rank's weight to be multiples of 16, and unlike CUTLASS they do not pad.
+        # With TP2 the fc1/fc2 shards are 4304 / 2 = 2152 wide, so online FP8 fails at
+        # the first image. Keep the tower in the checkpoint dtype there too.
+        if quant_config is not None and current_omni_platform.is_rocm():
+            tp_size = 1 if is_vit_use_data_parallel() else get_tensor_model_parallel_world_size()
+            if any(size % (16 * tp_size) != 0 for size in (config.hidden_size, config.intermediate_size)):
+                logger.info_once(
+                    "SigLIP2 per-rank dims (hidden=%d, intermediate=%d, tp=%d) are not 16-element "
+                    "aligned for ROCm quantized GEMMs; running the vision tower unquantised instead of %s.",
+                    config.hidden_size,
+                    config.intermediate_size,
+                    tp_size,
+                    quant_config.get_name(),
+                )
+                quant_config = None
 
         self.embeddings = Siglip2VisionEmbeddings(config)
         self.encoder = Siglip2Encoder(

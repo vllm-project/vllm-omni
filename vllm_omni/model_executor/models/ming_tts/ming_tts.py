@@ -74,11 +74,7 @@ class MingTTSForConditionalGeneration(nn.Module, SupportsPP, CustomProcessMixin)
         if self.model_stage == "llm":
             from vllm_omni.utils.speaker_cache import get_speaker_cache
 
-            if (
-                getattr(self.ming_config, "model_variant", None) == "dense"
-                and bool(getattr(vllm_config.model_config, "use_v2_model_runner", False))
-                and current_omni_platform.is_cuda()
-            ):
+            if getattr(self.ming_config, "model_variant", None) == "dense" and current_omni_platform.is_cuda():
                 self._resident_feedback = True
                 self.gpu_resident_buffer_keys: set[str] = {KEY_LATENT_HISTORY, KEY_NEXT_EMBEDS}
                 self.preprocess_decode_batch_mrv2 = self._decode_feedback_batch

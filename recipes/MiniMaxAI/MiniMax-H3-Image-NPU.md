@@ -138,16 +138,19 @@ MiniMax-H3-Image/
 MiniMax-H3-Image is supported from vLLM-Omni 0.33 and later. Pick the image
 matching the platform from the
 [vLLM-Omni image repository](https://quay.io/repository/ascend/vllm-omni?tab=tags);
-0.33 or newer images contain the model support.
+0.33 or newer images contain the model support. The tags below are the
+current v0.34.0 release series:
 
 | Platform | Image |
 | --- | --- |
-| Atlas 800I A2 | `quay.io/ascend/vllm-omni:minimax-h3-image` |
-| Atlas 800T A3 | `quay.io/ascend/vllm-omni:minimax-h3-image-a3` |
-| Atlas 350 (A5) | `quay.io/ascend/vllm-omni:minimax-h3-image-a5` |
+| Atlas 800I A2 | `quay.io/ascend/vllm-omni:v0.34.0` |
+| Atlas 800T A3 | `quay.io/ascend/vllm-omni:v0.34.0-a3` |
+| Atlas 350 (A5) | `quay.io/ascend/vllm-omni:v0.34.0-a5` |
+
+These tags are deployment recommendations per platform. Only the Atlas 800T A3 performance table was re-measured on this series; the Atlas 350 (A5) and Atlas 800I A2 tables are historical and come from the v0.33.0rc1 images (`v0.33.0rc1-a5` and `v0.33.0rc1`).
 
 ```bash
-export IMAGE=quay.io/ascend/vllm-omni:minimax-h3-image-a3
+export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
 export CONTAINER_NAME=h3-image
 
 docker run -it -u root --name ${CONTAINER_NAME} \
@@ -357,8 +360,11 @@ decoding, the PNG must have exactly the requested `WIDTHxHEIGHT`.
 
 ## Performance
 
+Only the Atlas 800T A3 table is a measurement on the v0.34.0 images. The Atlas 350 (A5) and Atlas 800I A2 tables are historical results from the v0.33.0rc1 images, kept for reference: they are not measurements of the v0.34.0 tags and are not directly comparable with the A3 table.
+
 ### Atlas 350 (A5) performance
 
+Historical measurement from the v0.33 series; not re-measured on v0.34.0.
 Verified on Atlas 350 (Ascend 950PR, 112 GiB per NPU).
 
 Setup: one Atlas 350 node with an AMD EPYC 9575F host; all profiles used the
@@ -383,11 +389,10 @@ reference, structured prompt and CPU generator with seed 1234.
 
 ### Atlas 800T A3 performance
 
-Verified on Atlas 800T A3 (128 GiB per card as 2 × 64 GiB dies). The 1- and
-2-die profiles ran on one card, 4 dies on two cards, and 8 dies on four
-cards. The test case is the same as the Atlas 350 table: BF16, eager, six
-denoising steps, concurrency 1. Image:
-`quay.io/ascend/vllm-omni:minimax-h3-image-a3` (vLLM-Omni `eb8b991`).
+Verified on Atlas 800T A3 (128 GiB per card as 2 × 64 GiB dies) with
+`quay.io/ascend/vllm-omni:v0.34.0-a3`. The 1- and 2-die profiles ran on one
+card, 4 dies on two cards, and 8 dies on four cards. BF16, eager, six
+denoising steps, concurrency 1.
 
 The 8-die profile uses DiT TP8 and text-encoder TP8 with all weights
 resident. The 4-die profile uses Ulysses SP4, text-encoder TP4 and DiT
@@ -401,16 +406,36 @@ The 4- and 8-die runs shared their cards with idle neighbour processes that
 held up to 10 GiB per die at 0% AICore. The reported peak excludes that
 baseline, and the timings were taken while those processes stayed idle.
 
-| Profile | T2I 1024² | T2I 2048² | Edit 2048² | Edit 4096² | Peak HBM / die |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 8 dies (4 cards), DiT TP8, text encoder TP8, fully resident | 2.12 s | 2.10 s | 3.36 s | 9.65 s | 19.45 GiB |
-| 4 dies (2 cards), Ulysses SP4, text encoder TP4, DiT DLO with AllGather | 4.48 s | 4.47 s | 5.31 s | 14.87 s | 20.32 GiB |
-| 2 dies, Ulysses SP2, text encoder TP2, DiT DLO with AllGather | 6.30 s | 6.10 s | 8.71 s | 28.09 s | 36.20 GiB |
-| 1 die, DiT + text encoder layer offload | 10.86 s | 10.79 s | 14.87 s | 54.59 s | 12.26 GiB |
+The workload is a fixed corpus so that profiles and models stay comparable:
+text-to-image at 1024², 2048² and 4096²; single-reference edits at the same
+three sizes; and a four-reference edit at 2048². Every request reuses the same
+prompts and seeds (T2I seeds 42–61, single-reference edit seeds 1234–1238,
+four-reference edit seeds 2234–2236) with `generator_device=cpu`,
+`response_format=b64_json` and `output_format=png`, and leaves
+`min_generation_area` at its default, so the 1024² rows are generated on a
+2048² canvas and resized back as described above.
+
+Timing is client-side end to end, from sending the request to receiving the
+full HTTP response. Each column is the median of the measured requests for
+that workload after discarding warm-ups: 10 requests for T2I 1024²/2048²,
+5 for T2I 4096² and the 1024²/2048² single-reference edits, and 3 for the
+4096² single-reference edit and the four-reference edit. Peak HBM per die is
+the maximum of the per-chip total reported by `npu-smi` during the run,
+minus the per-chip total sampled just before the server started.
+
+| Profile | T2I 1024² | T2I 2048² | T2I 4096² | Edit 1024² | Edit 2048² | Edit4 2048² | Edit 4096² | Peak HBM / die |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 dies (4 cards), DiT TP8, text encoder TP8, fully resident | 2.09 s | 2.10 s | 7.71 s | 2.94 s | 3.05 s | 6.12 s | 9.04 s | 16.25 GiB |
+| 4 dies (2 cards), Ulysses SP4, text encoder TP4, DiT DLO with AllGather | 4.37 s | 4.44 s | 12.55 s | 5.01 s | 5.04 s | 9.28 s | 14.52 s | 20.32 GiB |
+| 2 dies, Ulysses SP2, text encoder TP2, DiT DLO with AllGather | 5.99 s | 5.97 s | 24.01 s | 8.30 s | 8.35 s | 16.82 s | 26.74 s | 33.08 GiB |
+| 1 die, DiT + text encoder layer offload | 11.03 s | 11.06 s | 46.66 s | 14.09 s | 14.08 s | 30.12 s | 53.44 s | 9.76 GiB |
+
+The 1024² rows are not cheaper than the 2048² rows: the canvas floor makes
+both generate at 2048², and the only difference is the final resize.
 
 ### Atlas 800I A2 performance
 
-The test case is the same as the Atlas 350 table.
+Historical measurement on `quay.io/ascend/vllm-omni:v0.33.0rc1`; not re-measured on v0.34.0. The test case is the same as the Atlas 350 table.
 
 | Profile | T2I 1024² | T2I 2048² | Edit 2048² | Edit 4096² | Peak HBM / NPU |
 | --- | ---: | ---: | ---: | ---: | ---: |

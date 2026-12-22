@@ -5,8 +5,9 @@
 
 ``_stream_prepare_video_tensor`` must be numerically identical to the
 checkpoint's whole-video numpy path (``convert_numpy_to_tensor`` →
-``transform_tensor`` → ``transpose``) while padding on the host, so the
-device-side copies never materialize.
+``transform_tensor`` → ``transpose``) while padding the uint8 frames where
+they live (host array or device tensor), so the checkpoint's device-side FP32
+copies never materialize.
 """
 
 import numpy as np
@@ -156,6 +157,7 @@ def test_stream_prep_aligned_input_needs_no_pad():
         np.zeros((5, 6, 8, 4), dtype=np.uint8),  # four channels
         np.zeros((5, 6, 8), dtype=np.uint8),  # missing channel axis
         np.zeros((0, 6, 8, 3), dtype=np.uint8),  # empty
+        torch.zeros(5, 6, 8, 3),
     ],
 )
 def test_stream_prep_rejects_unsupported_inputs(frames):
@@ -241,3 +243,26 @@ def test_encode_video_falls_back_when_preparation_unsupported(monkeypatch):
     frames = _video(10)
     vae.encode_video(frames)
     assert vae.model.received is frames
+
+
+def test_stream_prep_tensor_frames_match_host_path_bitwise():
+    vae = _vae()
+    frames = _video(10)
+    source = torch.from_numpy(frames.copy())
+    expected = vae._stream_prepare_video_tensor(frames, torch.device("cpu"))
+    assert torch.equal(vae._stream_prepare_video_tensor(source, torch.device("cpu")), expected)
+    assert torch.equal(source, torch.from_numpy(frames))
+
+
+@pytest.mark.parametrize("mode", ["stream", "legacy", "no_contract"])
+def test_encode_video_tensor_frames(monkeypatch, mode):
+    monkeypatch.setenv("VLLM_OMNI_VAE_ENCODE_LEGACY_PREP", "1" if mode == "legacy" else "0")
+    frames = _video(10)
+    vae = _vae_for_encode_video()
+    if mode == "no_contract":
+        vae.model.clip_length = None
+    vae.encode_video(torch.from_numpy(frames.copy()))
+    if mode == "stream":
+        assert torch.equal(vae.model.received[0], _vae()._stream_prepare_video_tensor(frames, torch.device("cpu")))
+    else:
+        assert isinstance(vae.model.received, np.ndarray) and np.array_equal(vae.model.received, frames)

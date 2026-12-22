@@ -8,6 +8,7 @@ from contextlib import closing
 from copy import copy
 from dataclasses import replace
 from itertools import count
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -71,6 +72,8 @@ def v2(runner, mocker):
     result.req_states.add_request.side_effect = add_request
     result.req_states.remove_request.side_effect = lambda req_id: slots.pop(req_id, None)
     state = object.__new__(DefaultModelState)
+    # Upstream DefaultModelState reads mm_prefix_ranges (None: disabled).
+    state.mm_prefix_ranges = None
     state.model, state.encoder_cache = model, result.encoder_cache
     state.rope_state = state.mm_pruner = state.prompt_embeds_state = None
     state.supports_mm_inputs = True
@@ -306,6 +309,10 @@ def test_real_scheduler_cache_subset_and_duplicate_images(v2, make_request):
     sched.encoder_cache_manager = cache
     sched.is_encoder_decoder = False
     sched.scheduler_config = SchedulerConfig(max_model_len=128, is_multimodal_model=True, is_encoder_decoder=False)
+    # Upstream _reject_on_missing_encoder_input reads
+    # vllm_config.model_config.multimodal_config; None is the disabled-feature
+    # default (the reject hook returns False without it).
+    sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(multimodal_config=None))
     sched.ec_connector = None
     warm = make_request("warm", refs[:1])
     admit(v2, warm)
