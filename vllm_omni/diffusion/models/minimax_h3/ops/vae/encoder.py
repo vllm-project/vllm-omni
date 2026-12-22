@@ -11,7 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from vllm.logger import init_logger
 
-from .dispatch import CausalReflectPadOp, resolve_h3_vae_operators
+from .dispatch import CausalReflectPadOp, resolve_h3_vae_encoder_pad
 
 logger = init_logger(__name__)
 
@@ -242,7 +242,7 @@ def _encoder_fusion_plan(encoder: nn.Module, pad_op: CausalReflectPadOp) -> _Pla
 def install_h3_vae_encoder_fusion(encoder: nn.Module, *, device: torch.device) -> bool:
     if getattr(encoder, "_omni_h3_vae_encoder_fusion_installed", False):
         return True
-    pad_op = getattr(resolve_h3_vae_operators(device), "causal_reflect_pad", None)
+    pad_op = resolve_h3_vae_encoder_pad(device)
     plan = None if pad_op is None else _encoder_fusion_plan(encoder, pad_op)
     if plan is None:
         return False

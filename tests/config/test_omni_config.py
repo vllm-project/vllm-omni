@@ -28,6 +28,7 @@ from vllm.config import ProfilerConfig as VllmProfilerConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
 
 from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni import platforms
 from vllm_omni.config import omni_config as omni_config_module
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import (
@@ -4125,3 +4126,66 @@ def test_native_034_defaults_and_explicit_v1_rejection():
     assert OmniEngineArgs.__dataclass_fields__["use_v2_model_runner"].default is True
     with pytest.raises(ValueError, match="Model Runner V1 is not supported"):
         OmniEngineArgs(model="unused", use_v2_model_runner=False)
+
+
+def create_tts_config(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, object] | None = None, path: str | None = None
+) -> VllmOmniConfig:
+    pipeline = _resolve_pipeline_or_skip("qwen3_tts")
+    monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **kwargs: pipeline)
+    config = StageConfigFactory.create_from_model(
+        "test-model", trust_remote_code=True, cli_overrides=overrides or {}, deploy_config_path=path
+    )
+    assert config is not None
+    return config
+
+
+@pytest.mark.parametrize("platform", ["npu", "cuda", "rocm"])
+def test_qwen3_tts_default_prefill_grid(monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
+    config = create_tts_config(monkeypatch)
+    talker = config.stage_by_id(0)
+    compilation = talker.compilation_config
+    if platform == "npu":
+        default = [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]
+        assert compilation.prefill_cudagraph_capture_token_sizes == [*default, 96, 128, 160]
+        assert compilation.decode_cudagraph_capture_request_sizes is None
+        assert compilation.cudagraph_capture_sizes is None
+        assert talker.scheduler_config.max_num_seqs == 64
+        assert talker.scheduler_config.max_num_batched_tokens == 512
+    else:
+        assert compilation is None or compilation.prefill_cudagraph_capture_token_sizes is None
+    decoder = config.stage_by_id(1).compilation_config
+    assert decoder is None or decoder.prefill_cudagraph_capture_token_sizes is None
+
+
+@pytest.mark.parametrize(
+    "overrides,expected_prefill,expected_limit,expected_sizes",
+    [
+        ({"stage_0_compilation_config": {"max_prefill_cudagraph_capture_tokens": 32}}, None, 32, None),
+        ({"stage_0_compilation_config": {"prefill_cudagraph_capture_token_sizes": [8, 16]}}, [8, 16], None, None),
+        ({"stage_0_compilation_config": {"cudagraph_capture_sizes": [1, 8]}}, None, None, [1, 8]),
+        ({"stage_0_max_num_seqs": 32}, None, None, None),
+        ({"stage_0_max_num_batched_tokens": 256}, None, None, None),
+        ({"stage_0_enforce_eager": True}, None, None, None),
+    ],
+)
+def test_qwen3_tts_prefill_grid_respects_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    expected_prefill: list[int] | None,
+    expected_limit: int | None,
+    expected_sizes: list[int] | None,
+) -> None:
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", "npu")
+    config = create_tts_config(monkeypatch, overrides)
+    compilation = config.stage_by_id(0).compilation_config
+    assert compilation.prefill_cudagraph_capture_token_sizes == expected_prefill
+    assert compilation.max_prefill_cudagraph_capture_tokens == expected_limit
+    assert compilation.cudagraph_capture_sizes == expected_sizes
+
+
+def test_qwen3_tts_explicit_deploy_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", "npu")
+    config = create_tts_config(monkeypatch, path=str(_DEPLOY_DIR / "qwen3_tts.yaml"))
+    assert config.stage_by_id(0).compilation_config.prefill_cudagraph_capture_token_sizes is None
