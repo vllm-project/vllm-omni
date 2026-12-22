@@ -4,12 +4,13 @@
 import json
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
 
 import vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 as wan22_module
-from vllm_omni.config.stage_config import DiffusionStageRole
+from vllm_omni.config.stage_config import DiffusionStageOperator, DiffusionStageRole
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     Wan22Pipeline,
     create_transformer_from_config,
@@ -197,7 +198,7 @@ def test_wan_diffuse_batches_transformer_once_per_denoise_step() -> None:
 
         def __init__(self) -> None:
             super().__init__()
-            self.calls = []
+            self.calls: list[dict[str, Any]] = []
 
         def forward(self, **kwargs):
             self.calls.append(kwargs)
@@ -251,7 +252,7 @@ def test_wan_decode_batch_consumes_latents_with_vae_only() -> None:
         config = SimpleNamespace(latents_mean=[0.0, 0.0], latents_std=[1.0, 1.0], z_dim=2)
 
         def __init__(self) -> None:
-            self.inputs = []
+            self.inputs: list[torch.Tensor] = []
 
         def decode(self, latents, return_dict=False):
             assert return_dict is False
@@ -281,7 +282,7 @@ def test_wan_decode_batch_fuses_requests_and_splits_outputs() -> None:
         config = SimpleNamespace(latents_mean=[0.0, 0.0], latents_std=[1.0, 1.0], z_dim=2)
 
         def __init__(self) -> None:
-            self.inputs = []
+            self.inputs: list[torch.Tensor] = []
 
         def decode(self, latents, return_dict=False):
             assert return_dict is False
@@ -330,10 +331,6 @@ def test_wan_denoise_dummy_run_synthesizes_prompt_embeds(stage_role: DiffusionSt
     pipeline.device = torch.device("cpu")
     pipeline.transformer = SimpleNamespace(dtype=torch.float32)
     pipeline.transformer_config = SimpleNamespace(text_dim=8)
-    pipeline.forward = lambda batch: (
-        batch.requests[0].prompt["prompt_embeds"],
-        batch.requests[0].prompt["negative_prompt_embeds"],
-    )
     request = SimpleNamespace(
         request_id=DUMMY_DIFFUSION_REQUEST_ID,
         is_dummy_run_request_id=lambda request_id: request_id == DUMMY_DIFFUSION_REQUEST_ID,
@@ -341,7 +338,10 @@ def test_wan_denoise_dummy_run_synthesizes_prompt_embeds(stage_role: DiffusionSt
         sampling_params=SimpleNamespace(max_sequence_length=4),
     )
 
-    prompt_embeds, negative_prompt_embeds = pipeline.run_stage(DiffusionRequestBatch(requests=[request]))
+    batch = DiffusionRequestBatch(requests=[request])
+    pipeline._prepare_dummy_stage_payload(batch, operator=DiffusionStageOperator.DIFFUSE)
+    prompt_embeds = batch.requests[0].prompt["prompt_embeds"]
+    negative_prompt_embeds = batch.requests[0].prompt["negative_prompt_embeds"]
 
     # Per-request payloads are unbatched; the batch dim is added by the
     # stack-based prompt collation in ``forward``.

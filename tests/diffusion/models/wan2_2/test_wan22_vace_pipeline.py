@@ -11,6 +11,7 @@ from PIL import Image
 from torch import nn
 
 from tests.diffusion.models.wan2_2.conftest import StubScheduler, StubTransformer, StubVAE, noop_progress_bar
+from vllm_omni.config.stage_config import DiffusionStageOperator, DiffusionStageRole
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import build_wan_scheduler
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_vace import (
     Wan22VACEPipeline,
@@ -77,6 +78,27 @@ def _make_vace_pipeline() -> Wan22VACEPipeline:
     pipeline.vae_scale_factor_spatial = 8
     pipeline.progress_bar = noop_progress_bar
     return pipeline
+
+
+@pytest.mark.parametrize(
+    "operator",
+    [DiffusionStageOperator.DIFFUSE, DiffusionStageOperator.DIFFUSE_DECODE],
+)
+def test_vace_rejects_generic_denoise_stage_operators(operator) -> None:
+    pipeline = _make_vace_pipeline()
+    pipeline.stage_role = DiffusionStageRole.FULL
+    batch = DiffusionRequestBatch(
+        requests=[
+            SimpleNamespace(
+                request_id="request",
+                prompt={"prompt": "prompt"},
+                sampling_params=_make_vace_sampling(),
+            )
+        ]
+    )
+
+    with pytest.raises(NotImplementedError, match="Wan22VACEPipeline"):
+        pipeline.run_stage(batch, operator=operator)
 
 
 def _make_vace_sampling(**overrides):

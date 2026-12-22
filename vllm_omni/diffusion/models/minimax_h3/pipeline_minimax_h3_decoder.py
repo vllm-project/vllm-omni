@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.interface import SupportAudioOutput, SupportsComponentDiscovery
+from vllm_omni.diffusion.models.stage_mixin import DiffusionStageMixin
 from vllm_omni.diffusion.offloader.config import offload_streams_blocks
 from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
@@ -59,7 +60,7 @@ def resolve_minimax_h3_decoder_model_path(
 
 
 class MiniMaxH3DecoderPipeline(
-    nn.Module, DiffusionPipelineProfilerMixin, SupportAudioOutput, SupportsComponentDiscovery
+    DiffusionStageMixin, nn.Module, DiffusionPipelineProfilerMixin, SupportAudioOutput, SupportsComponentDiscovery
 ):
     supports_step_execution: ClassVar[bool] = False
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
@@ -86,8 +87,7 @@ class MiniMaxH3DecoderPipeline(
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         del prefix
-        super().__init__()
-        self.od_config = od_config
+        super().__init__(od_config=od_config)
         self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
         model_path = Path(
@@ -130,6 +130,9 @@ class MiniMaxH3DecoderPipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
+
+    def decode_batch(self, request: DiffusionRequestBatch) -> list[DiffusionOutput]:
+        return [self.forward(request)]
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         # Both VAEs are loaded from native checkpoints in the constructor.

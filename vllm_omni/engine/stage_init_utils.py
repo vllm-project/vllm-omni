@@ -610,6 +610,7 @@ class StageMetadata:
     # Multi-replica: replica_id distinguishes replicas of the same stage.
     # For single-replica stages this defaults to 0.
     replica_id: int = 0
+    stage_output_payload_keys: tuple[str, ...] = ()
 
 
 def _apply_rocm_attention_backend(
@@ -718,6 +719,7 @@ def extract_legacy_stage_metadata(stage_config: Any) -> StageMetadata:
             prompt_transform_func=prompt_transform_func,
             cfg_kv_collect_func=cfg_kv_collect_func,
             mrv2_unsupported_sampling_params=mrv2_unsupported_sampling_params,
+            stage_output_payload_keys=tuple(engine_args.get("stage_output_payload_keys") or ()),
         )
 
     engine_output_type = engine_args.get("engine_output_type")
@@ -787,6 +789,7 @@ def extract_stage_metadata_from_omni_stage_config(
     custom_process_input_func = _resolve_omni_metadata_hook(stage_config.custom_process_input_func)
 
     if stage_type == "diffusion":
+        diffusion_config = cast(VllmOmniDiffusionStageConfig, stage_config).diffusion_config
         return StageMetadata(
             stage_id=stage_config.stage_id,
             stage_type="diffusion",
@@ -803,6 +806,7 @@ def extract_stage_metadata_from_omni_stage_config(
             prompt_transform_func=_resolve_omni_metadata_hook(stage_config.prompt_transform_func),
             cfg_kv_collect_func=_resolve_omni_metadata_hook(stage_config.cfg_kv_collect_func),
             mrv2_unsupported_sampling_params=tuple(stage_config.stage_pipeline_config.mrv2_unsupported_sampling_params),
+            stage_output_payload_keys=diffusion_config.stage_output_payload_keys,
         )
 
     return StageMetadata(

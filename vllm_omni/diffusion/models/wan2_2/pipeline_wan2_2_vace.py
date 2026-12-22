@@ -15,7 +15,7 @@ determined by which inputs are provided (no explicit mode flag):
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from copy import copy
 
 import PIL.Image
@@ -23,6 +23,7 @@ import torch
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+from vllm_omni.config.stage_config import DiffusionStageOperator, DiffusionStageRole, resolve_diffusion_stage_role
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.forward_context import (
     begin_scheduled_denoise,
@@ -210,6 +211,15 @@ class Wan22VACEPipeline(Wan22Pipeline, SupportImageInput):
         od_config: OmniDiffusionConfig,
         prefix: str = "",
     ):
+        stage_role = resolve_diffusion_stage_role(
+            getattr(od_config, "stage_role", None),
+            getattr(od_config, "model_stage", None),
+        )
+        if stage_role is not DiffusionStageRole.FULL:
+            raise ValueError(
+                "Wan22VACEPipeline currently supports only the FULL diffusion stage; "
+                f"role {stage_role.value!r} has no VACE stage adapter."
+            )
         # VACE defaults to flow_shift=3.0 for 480p (base WAN T2V uses 5.0 for 720p)
         if od_config.flow_shift is None:
             # Preserve runtime-only config provenance (including compact
@@ -218,6 +228,13 @@ class Wan22VACEPipeline(Wan22Pipeline, SupportImageInput):
             od_config.flow_shift = 3.0
 
         super().__init__(od_config=od_config, prefix=prefix)
+
+    def _stage_method(
+        self, operator: DiffusionStageOperator
+    ) -> Callable[[DiffusionRequestBatch], DiffusionOutput | list[DiffusionOutput]]:
+        if operator in (DiffusionStageOperator.DIFFUSE, DiffusionStageOperator.DIFFUSE_DECODE):
+            raise NotImplementedError(f"{type(self).__name__} does not implement {operator.value}.")
+        return super()._stage_method(operator)
 
     def _create_transformer(self, config: dict, component: str = "transformer") -> WanVACETransformer3DModel:
         """Build VACE transformer. Respects od_config.quantization_config."""

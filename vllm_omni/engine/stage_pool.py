@@ -288,6 +288,7 @@ class StagePool:
         watermarkers: Mapping[str, Watermarker] | None = None,
         strict_watermarking: bool = False,
         first_frame_codec_stage_id: int | None = None,
+        release_diffusion_stage_payloads: bool = False,
     ) -> None:
         self.stage_id = stage_id
         self.first_frame_codec_stage_id = first_frame_codec_stage_id
@@ -306,6 +307,7 @@ class StagePool:
         # that need the same release RPC. Reuse the scheduler's predicate so
         # the two gates cannot drift apart.
         self._has_native_mrv2_data_plane = uses_native_mrv2_data_plane(model_config)
+        self._release_diffusion_stage_payloads = release_diffusion_stage_payloads
         # Per-replica release batching: ids waiting for the replica's next RPC
         # and the task sending them (also the strong reference keeping it alive).
         self._pending_releases: dict[int, dict[str, None]] = {}
@@ -2315,10 +2317,13 @@ class StagePool:
 
         Each replica batches independently: ids of requests that finish while
         its release RPC is in flight go out together in its next RPC, and a
-        hung replica delays only its own batches (bounded by
-        ``RELEASE_RPC_TIMEOUT_S`` per RPC).
+        hung replica delays only its own batches.
         """
-        if not request_ids or not (self._has_chunk_transfer_adapter or self._has_native_mrv2_data_plane):
+        if not request_ids or not (
+            self._has_chunk_transfer_adapter
+            or self._has_native_mrv2_data_plane
+            or self._release_diffusion_stage_payloads
+        ):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -2345,13 +2350,20 @@ class StagePool:
                 pending.clear()
                 # Resolve the client per RPC: the replica may have been removed or replaced.
                 client = self.clients[replica_id] if replica_id < len(self.clients) else None
-                call = getattr(client, "call_utility_async", None)
-                if call is None:
+                if client is None:
                     return
                 try:
-                    await asyncio.wait_for(
-                        call("omni_release_request_resources", ids), timeout=self.RELEASE_RPC_TIMEOUT_S
-                    )
+                    if self._release_diffusion_stage_payloads:
+                        await cast(StagePoolDiffusionClient, client).collective_rpc_async(
+                            "release_stage_payloads", timeout=self.RELEASE_RPC_TIMEOUT_S, args=(ids,)
+                        )
+                    else:
+                        call = getattr(client, "call_utility_async", None)
+                        if call is None:
+                            return
+                        await asyncio.wait_for(
+                            call("omni_release_request_resources", ids), timeout=self.RELEASE_RPC_TIMEOUT_S
+                        )
                 except Exception as e:
                     logger.warning(
                         "[StagePool-%s] release_request_resources on replica %s failed: %r",

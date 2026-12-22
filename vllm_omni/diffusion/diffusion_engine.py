@@ -689,8 +689,6 @@ class DiffusionEngine:
             )
 
         if output.media is None and output.output is None:
-            # Encode-only stages carry forward prompt embeddings in custom_output
-            # even though they do not emit media.
             custom_output = output.custom_output or {}
             if not custom_output:
                 logger.warning("Output is None, returning empty OmniRequestOutput")
@@ -698,6 +696,8 @@ class DiffusionEngine:
                 request,
                 finished=output.finished,
                 custom_output=custom_output,
+                stage_durations=output.stage_durations,
+                peak_memory_mb=output.peak_memory_mb,
             )
 
         from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
@@ -1451,8 +1451,8 @@ class DiffusionEngine:
             # Detach output state before finalization permits request-id reuse.
             # Waiting on final packing must never pop a newly admitted stream.
             chunk_state = self._request_chunk_states.pop(request_id, None)
-        finished = self._finalize_finished_request(request_id, runner_output, missing_result_error)
-        out = self._finish_request_stream(chunk_state, finished)
+        final_output = self._finalize_finished_request(request_id, runner_output, missing_result_error)
+        out = self._finish_request_stream(chunk_state, final_output)
         if out is None:
             return
         self._put_stream_output(stream, out)
