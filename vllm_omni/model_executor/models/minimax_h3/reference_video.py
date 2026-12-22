@@ -29,7 +29,8 @@ logger = init_logger(__name__)
 
 MINIMAX_H3_PREPARED_REFERENCE_VIDEOS_KEY = "minimax_h3_prepared_reference_videos"
 MINIMAX_H3_REFERENCE_DECODE_WORKERS_ENV = "VLLM_OMNI_H3_REFERENCE_DECODE_WORKERS"
-_DIRECT_DECODE_FFMPEG_RELEASES = frozenset({(4, 2), (4, 3), (4, 4), (5, 1), (6, 0), (6, 1), (7, 0)})
+_PASSTHROUGH_FFMPEG_RELEASES = frozenset({(7, 1), (8, 0)})
+_DIRECT_DECODE_FFMPEG_RELEASES = _PASSTHROUGH_FFMPEG_RELEASES | {(4, 2), (4, 3), (4, 4), (5, 1), (6, 0), (6, 1), (7, 0)}
 _FFMPEG_LOG_LEVEL_TAG = re.compile(rb"\[(trace|debug|verbose|info|warning|error|fatal|panic)\] ")
 _FFMPEG_GRAPH_INPUT = re.compile(rb"w:\d+ h:\d+ pixfmt:")
 
@@ -426,7 +427,7 @@ def reference_frame_workers() -> int:
 
 
 @functools.cache
-def direct_reference_decode_supported() -> bool:
+def _ffmpeg_release() -> tuple[int, int] | None:
     try:
         banner = subprocess.run(
             ["ffmpeg", "-version"], check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30
@@ -434,10 +435,14 @@ def direct_reference_decode_supported() -> bool:
     except (OSError, subprocess.SubprocessError):
         banner = ""
     match = re.match(r"ffmpeg version n?(\d+)\.(\d+)", banner)
-    if match and (int(match[1]), int(match[2])) in _DIRECT_DECODE_FFMPEG_RELEASES:
-        return True
-    logger.warning("MiniMax H3 keeps prepared.mp4 reference videos for %s", match[0] if match else "this ffmpeg")
-    return False
+    release = (int(match[1]), int(match[2])) if match else None
+    if release not in _DIRECT_DECODE_FFMPEG_RELEASES:
+        logger.warning("MiniMax H3 keeps prepared.mp4 reference videos for %s", match[0] if match else "this ffmpeg")
+    return release
+
+
+def direct_reference_decode_supported() -> bool:
+    return _ffmpeg_release() in _DIRECT_DECODE_FFMPEG_RELEASES
 
 
 class _FrameProtocolError(RuntimeError): ...
@@ -466,7 +471,10 @@ class ReferenceVideoFrames:
             "duration_seconds": duration_seconds,
             "stream_count": stream_count,
         }
-        self._repeat_late_start = stream_count != 1
+        # On these releases the prepared MP4 preserves a late video start. Rawvideo
+        # would otherwise duplicate the first frame to fill the gap.
+        self._passthrough = _ffmpeg_release() in _PASSTHROUGH_FFMPEG_RELEASES
+        self._repeat_late_start = stream_count != 1 and not self._passthrough
         frame_limit = frame_count
         if self._repeat_late_start:
             micros = round(float(f"{duration_seconds:.6f}") * 1_000_000)
@@ -523,7 +531,7 @@ class ReferenceVideoFrames:
         if not (split and self._repeat_late_start):
             command += ["-t", duration]
         command += ["-frames:v", str(len(range(worker, self._frame_limit, self.workers)))]
-        if split:
+        if split or self._passthrough:
             command += ["-vsync", "0"]
         return [*command, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
 
@@ -818,30 +826,29 @@ def _decode_video_frames_ffmpeg(
     if indices is not None:
         select = "+".join(f"eq(n\\,{index})" for index in indices)
         command.extend(["-vf", f"select={select}"])
-    command.extend(
-        [
-            "-vsync",
-            "0",
-            "-frames:v",
-            str(output_frame_count),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "pipe:1",
-        ]
-    )
-    result = subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-    )
+
+    def decode(sync_option: str, sync_value: str) -> bytes:
+        output = ["-frames:v", str(output_frame_count), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+        return subprocess.run(
+            [*command, sync_option, sync_value, *output],
+            check=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+        ).stdout
+
+    try:
+        buffer = decode("-vsync", "0")
+    except subprocess.CalledProcessError as exc:
+        # FFmpeg 9 removed -vsync. Older releases do not understand -fps_mode.
+        if b"Unrecognized option 'vsync'" not in (exc.stderr or b""):
+            raise
+        buffer = decode("-fps_mode", "passthrough")
+
     frame_size = width * height * 3
     expected_size = output_frame_count * frame_size
-    if len(result.stdout) != expected_size:
-        raise OmniClientError(f"decoded {len(result.stdout)} bytes from {path}, expected {expected_size}")
-    return np.frombuffer(result.stdout, dtype=np.uint8).reshape(
+    if len(buffer) != expected_size:
+        raise OmniClientError(f"decoded {len(buffer)} bytes from {path}, expected {expected_size}")
+    return np.frombuffer(buffer, dtype=np.uint8).reshape(
         output_frame_count,
         height,
         width,

@@ -185,12 +185,13 @@ def _probe(source, start=0.0, duration=None) -> tuple[float, int]:
         ("s30_audio", 0.37, None, FRAMES, FRAMES),
         ("s30_audio", 0.0, 4.52, FRAMES, 108),
         ("s30_audio", 0.0, None, 5, 5),
-        ("s30_audio", 0.37, 4.52, FRAMES, 109),
+        ("s30_audio", 0.37, 4.52, FRAMES, (109, 108)),
         ("late_video", 0.0, None, FRAMES, FRAMES),
-        ("late_video", 0.0, 3.03, FRAMES, 73),
-        ("late_audio", 0.37, 4.52, FRAMES, 109),
+        ("late_video", 0.0, 3.03, FRAMES, (73, 71)),
+        ("late_video", 0.0, 5.2, FRAMES, (124, 123)),
+        ("late_audio", 0.37, 4.52, FRAMES, (109, 108)),
         ("bframes_no_editlist", 0.0, None, FRAMES, FRAMES),
-        ("bframes_no_editlist", 0.37, 4.52, FRAMES, 109),
+        ("bframes_no_editlist", 0.37, 4.52, FRAMES, (109, 108)),
         ("timecode_mov", 0.0, None, FRAMES, 120),
         ("timecode_mov", 0.0, 3.03, FRAMES, 73),
         ("s25_short", 0.37, None, FRAMES, None),
@@ -204,6 +205,8 @@ def test_direct_frames_match_prepared_video(
     duration, stream_count = _probe(sources[name], start, duration)
     options = {"frame_count": frame_count, "start": start, "duration": duration}
     legacy = _read_frames(_transcode(sources[name], tmp_path, **options))
+    if isinstance(expected, tuple):
+        expected = expected[1] if reference_video._ffmpeg_release() in {(7, 1), (8, 0)} else expected[0]
     assert legacy.shape[0] < frame_count if expected is None else legacy.shape[0] == expected
     for workers in (1, 3, 8):
         job = _job(sources[name], workers=workers, stream_count=stream_count, **options)
@@ -275,6 +278,43 @@ def test_prepare_reference_videos_splits_workers_and_matches_transcode(sources, 
     assert _ffmpeg_children() == []
 
 
+def test_ffmpeg_reader_preserves_selected_frames(tmp_path):
+    # This reader is also used on releases outside the direct decode allowlist.
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg is required")
+    path = str(tmp_path / "frames.nut")
+    _ffmpeg(*_testsrc("64x48", 24), "-frames:v", 6, "-c:v", "rawvideo", path)
+    frames = reference_video._decode_video_frames_ffmpeg(path, frame_count=6, width=64, height=48)
+    selected = reference_video._decode_video_frames_ffmpeg(path, frame_count=6, width=64, height=48, indices=[1, 4])
+    np.testing.assert_array_equal(selected, frames[[1, 4]])
+
+
+@pytest.mark.parametrize("unsupported", [True, False])
+def test_ffmpeg_reader_retries_only_removed_vsync(monkeypatch, unsupported):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            error = b"Unrecognized option 'vsync'.\n" if unsupported else b"Invalid data found when processing input"
+            raise subprocess.CalledProcessError(1, command, stderr=error)
+        return subprocess.CompletedProcess(command, 0, stdout=bytes(24))
+
+    monkeypatch.setattr(reference_video.subprocess, "run", run)
+    if unsupported:
+        frames = reference_video._decode_video_frames_ffmpeg("a.mp4", frame_count=6, width=2, height=2, indices=[1, 4])
+        assert frames.shape == (2, 2, 2, 3)
+        first, retry = calls
+        index = first.index("-vsync")
+        assert retry == [*first[:index], "-fps_mode", "passthrough", *first[index + 2 :]]
+        assert retry[retry.index("-vf") + 1] == r"select=eq(n\,1)+eq(n\,4)"
+        assert retry[retry.index("-frames:v") + 1] == "2"
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            reference_video._decode_video_frames_ffmpeg("a.mp4", frame_count=1, width=2, height=2)
+        assert len(calls) == 1
+
+
 def test_prepare_reference_videos_validates_every_video_before_decoding(monkeypatch, tmp_path, frame_jobs):
     durations = {"a.mp4": 10.0, "b.mp4": 5.02}
     monkeypatch.setattr(reference_video, "_probe_video", lambda path: {**META, "duration": durations[path]})
@@ -308,7 +348,10 @@ def test_unsupported_ffmpeg_keeps_the_prepared_video_path(monkeypatch, tmp_path,
     [
         ("ffmpeg version 4.4.2-0ubuntu0.22.04.1 Copyright (c) 2000-2021 the FFmpeg developers", True),
         ("ffmpeg version n7.0.2 Copyright (c) 2000-2024 the FFmpeg developers", True),
-        ("ffmpeg version 7.1.3-0+deb13u1 Copyright (c) 2000-2025 the FFmpeg developers", False),
+        ("ffmpeg version 7.1.3-0+deb13u1 Copyright (c) 2000-2025 the FFmpeg developers", True),
+        ("ffmpeg version 8.0 Copyright (c) 2000-2025 the FFmpeg developers", True),
+        ("ffmpeg version 8.1 Copyright (c) 2000-2026 the FFmpeg developers", False),
+        ("ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers", False),
         ("ffmpeg version 5.0.3 Copyright (c) 2000-2022 the FFmpeg developers", False),
         ("ffmpeg version N-113432-g0123456789 Copyright (c) 2000-2024 the FFmpeg developers", False),
         (None, False),
@@ -322,11 +365,11 @@ def test_direct_decode_is_limited_to_checked_ffmpeg_releases(monkeypatch, banner
         return subprocess.CompletedProcess(command, 0, stdout=f"{banner}\nbuilt with gcc\n", stderr="")
 
     monkeypatch.setattr(reference_video.subprocess, "run", run)
-    reference_video.direct_reference_decode_supported.cache_clear()
+    reference_video._ffmpeg_release.cache_clear()
     try:
         assert reference_video.direct_reference_decode_supported() is supported
     finally:
-        reference_video.direct_reference_decode_supported.cache_clear()
+        reference_video._ffmpeg_release.cache_clear()
 
 
 @pytest.mark.parametrize("workers", [1, 3])
@@ -405,7 +448,9 @@ def test_split_frame_counts_that_do_not_interleave_fall_back_to_one_process(monk
     _assert_reaped(*frame_jobs)
 
 
-def test_single_process_command_is_the_transcode_with_raw_output(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("release", "passthrough"), [((7, 0), False), ((7, 1), True), ((8, 0), True)])
+def test_single_process_command_is_the_transcode_with_raw_output(monkeypatch, tmp_path, release, passthrough):
+    monkeypatch.setattr(reference_video, "_ffmpeg_release", lambda: release)
     transcodes, direct = [], []
     monkeypatch.setattr(reference_video.subprocess, "run", lambda command, **kwargs: transcodes.append(command))
 
@@ -419,10 +464,13 @@ def test_single_process_command_is_the_transcode_with_raw_output(monkeypatch, tm
         with pytest.raises(OSError, match="not started"):
             _job("in.mp4", start=0.37, duration=4.52, workers=workers)
     expected = [arg for arg in transcodes[0][: transcodes[0].index("-metadata:s:v:0")] if arg != "-y"]
+    if passthrough:
+        expected += ["-vsync", "0"]
     assert direct[0] == ([*expected, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], None)
     split, split_stderr = direct[1]
     assert " ".join(split[:7]) == "ffmpeg -nostdin -loglevel level+verbose -filter_threads 1 -ss"
     assert split_stderr is subprocess.PIPE
+    assert ("fps=24:start_time=0" in split[split.index("-vf") + 1]) == (not passthrough)
 
 
 def test_start_failure_and_cancel_stop_every_process(monkeypatch, sources):
