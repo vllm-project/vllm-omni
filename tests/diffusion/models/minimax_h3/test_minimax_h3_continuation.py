@@ -337,6 +337,7 @@ def test_request_encodes_only_window_prompts_and_prepares_references_once(monkey
     pipeline = object.__new__(module.MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.load_text_encoder = True
+    pipeline.audio_vae = None
     pipeline.device = torch.device("cpu")
     pipeline.od_config = SimpleNamespace(step_execution=False)
     pipeline._active_turbo_spec = lambda sampling: None
@@ -354,7 +355,7 @@ def test_request_encodes_only_window_prompts_and_prepares_references_once(monkey
         encoded.append(prepared)
         return torch.full((3, 5120), len(encoded), dtype=torch.bfloat16), torch.zeros(3, dtype=torch.long)
 
-    def encode_media(media):
+    def encode_media(media, reference_audio=None):
         encoded_media.append(media)
         return MiniMaxH3EncoderMediaConditioning(
             task=media.task,
@@ -474,6 +475,7 @@ def _local_pipeline(monkeypatch, task, *, load_text_encoder=True):
     torch.nn.Module.__init__(pipeline)
     pipeline.load_text_encoder = load_text_encoder
     pipeline.load_vae_encoder = True
+    pipeline.audio_vae = None
     pipeline.device = torch.device("cpu")
     pipeline.od_config = SimpleNamespace(step_execution=False)
     pipeline._fasth3 = pipeline._vdn = None
@@ -489,7 +491,7 @@ def _local_pipeline(monkeypatch, task, *, load_text_encoder=True):
         encoded.append(prepared)
         return torch.full((3, 5120), len(encoded), dtype=torch.bfloat16), torch.zeros(3, dtype=torch.long)
 
-    def encode_media(media):
+    def encode_media(media, reference_audio=None):
         encoded_media.append(media)
         return MiniMaxH3EncoderMediaConditioning(
             task=media.task,

@@ -539,6 +539,8 @@ class OmniOpenAIServingVideo:
         guide_input = request._timeline_guide_input
         if guide_input is not None:
             multi_modal_data["timeline_guides"] = guide_input.guides
+        if request._minimax_h3_reference_order:
+            multi_modal_data["reference_order"] = list(request._minimax_h3_reference_order)
         if request._minimax_h3_control_media:
             # MINIMAX_H3_CONTROL_MEDIA_KEY: server-persisted control uploads, never request extras.
             multi_modal_data["minimax_h3_control"] = dict(request._minimax_h3_control_media)
@@ -704,7 +706,9 @@ class OmniOpenAIServingVideo:
         metadata = multimodal_output.get("metadata") if isinstance(multimodal_output, dict) else {}
         common_metadata = metadata.get("common") if isinstance(metadata, dict) else {}
         action_only = bool(isinstance(common_metadata, dict) and common_metadata.get("action_only_output"))
-        videos = [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        videos: list[DiffusionPayloadValue] = (
+            [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        )
         audios = self._extract_audio_outputs(result, expected_count=len(videos))
         actions = self._extract_action_outputs(result, expected_count=len(videos))
         audio_sample_rate = self._resolve_audio_sample_rate(result)
@@ -719,7 +723,7 @@ class OmniOpenAIServingVideo:
         lidar_metadata = metadata.get("lidar", {}) if isinstance(metadata, Mapping) else {}
         video_metadata = metadata.get("video") if isinstance(metadata, Mapping) else None
         frame_counts = video_metadata.get("frame_counts") if isinstance(video_metadata, Mapping) else None
-        if not valid_frame_counts(frame_counts, len(cast(list[DiffusionPayloadValue], videos))):
+        if not valid_frame_counts(frame_counts, len(videos)):
             frame_counts = None
         return VideoGenerationArtifacts(
             videos=videos,
@@ -909,7 +913,7 @@ class OmniOpenAIServingVideo:
             return
 
         gen_params.lora_request = lora_requests
-        gen_params.lora_scale = lora_scales
+        gen_params.lora_scale = cast("float | list[float]", lora_scales)
 
     async def _run_generation(
         self,
@@ -970,8 +974,9 @@ class OmniOpenAIServingVideo:
     def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
         if videos is None:
             return []
-        if hasattr(videos, "ndim") and videos.ndim == 5:
-            return [videos[i] for i in range(videos.shape[0])]
+        batch = cast(Any, videos)
+        if hasattr(batch, "ndim") and batch.ndim == 5:
+            return [batch[i] for i in range(batch.shape[0])]
         if isinstance(videos, list):
             if not videos:
                 return []
@@ -1130,14 +1135,14 @@ class OmniOpenAIServingVideo:
     @staticmethod
     def _index_action(action: DiffusionPayloadValue, index: int) -> DiffusionPayloadValue | None:
         try:
-            return action[index]
+            return cast(Any, action)[index]
         except (IndexError, KeyError, TypeError):
             return None
 
     @classmethod
     def _to_jsonable(cls, value: DiffusionPayloadValue) -> DiffusionPayloadValue:
         if hasattr(value, "detach"):
-            value = value.detach()
+            value = cast(Any, value).detach()
         if hasattr(value, "cpu"):
             value = value.cpu()
         if hasattr(value, "tolist"):
@@ -1176,7 +1181,7 @@ class OmniOpenAIServingVideo:
             return None
         try:
             value = value.item() if hasattr(value, "item") else value
-            return int(value)
+            return int(cast(Any, value))
         except (TypeError, ValueError):
             return None
 

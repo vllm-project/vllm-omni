@@ -108,9 +108,11 @@ from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
 )
 from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
     PreparedEncoderInputs,
+    ReferenceAudioEncodings,
     continuation_inherits_source_canvas,
     encode_media,
     prepare_encoder_inputs,
+    reference_order,
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
     check_continuation_conditions,
@@ -241,6 +243,7 @@ from .vae import (
     MiniMaxH3VideoVAE,
     _load_component_config,
     _VideoVAEPartProxy,
+    resolve_minimax_h3_vae_build_fp32,
     vae_compile_allowed,
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
@@ -1795,6 +1798,9 @@ class MiniMaxH3Pipeline(
         self.audio_vae = None
         if self.load_vae_decoder:
             lightvae_decoder_path = resolve_h3_lightvae_decoder_path(od_config.additional_config or {})
+            vae_build_fp32 = resolve_minimax_h3_vae_build_fp32(od_config.additional_config)
+            if vae_build_fp32:
+                logger.info("MiniMax H3 VAE numerics: build_fp32=True")
             video_vae_factory = partial(
                 MiniMaxH3VideoVAE,
                 os.path.join(vae_model_path, "video_vae"),
@@ -1816,6 +1822,7 @@ class MiniMaxH3Pipeline(
                     bool(od_config.enforce_eager),
                     current_omni_platform,
                 ),
+                build_fp32=vae_build_fp32,
             )
             audio_vae_factory = partial(
                 MiniMaxH3AudioVAE,
@@ -1825,6 +1832,7 @@ class MiniMaxH3Pipeline(
                 decode_only=not self.load_vae_encoder,
                 trust_remote_code=od_config.trust_remote_code,
                 additional_config=od_config.additional_config,
+                build_fp32=vae_build_fp32,
             )
             if file_backed:
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
@@ -2930,16 +2938,9 @@ class MiniMaxH3Pipeline(
         base_branch = None
         base_cond_rows = None
         if keep_steps is not None:
-            # CodeVideoModel-style early-only video conditioning: build the
-            # image-only packed layout used after the leading keep_steps steps.
-            # Every visual condition draws its own noise from the same seed
-            # (see condition_noise.py), so slicing the image-row prefix of the
-            # full anchor reproduces an image-only anchor bit for bit.
             if task != "ref2va":
                 raise ValueError("keep_steps requires task ref2va")
             if guide_blocks:
-                # Guide rows pack ahead of the reference rows, so the prefix
-                # slice below would not isolate the image rows.
                 raise ValueError("keep_steps does not support timeline guides")
             if control_rows is not None:
                 # Control rows ride the branch's static kwargs and are indexed
@@ -2950,15 +2951,18 @@ class MiniMaxH3Pipeline(
             kinds = [str(block.get("kind")) for block in (ref_blocks or [])]
             n_images = kinds.count("image")
             if (
-                kinds != ["image"] * n_images + ["video"]
+                sorted(kinds) != ["image"] * n_images + ["video"]
                 or not visual_condition_shapes
                 or len(visual_condition_shapes) != len(kinds)
             ):
                 raise ValueError("keep_steps expects image reference(s) plus exactly one silent video reference")
-            image_shapes = [tuple(int(v) for v in shape) for shape in visual_condition_shapes[:n_images]]
-            shape_image_rows = sum(
-                int(shape[0]) * (int(shape[1]) // 2) * (int(shape[2]) // 2) for shape in image_shapes
-            )
+            video_index = kinds.index("video")
+            shapes = [tuple(int(v) for v in shape) for shape in visual_condition_shapes]
+            condition_rows = [shape[0] * (shape[1] // 2) * (shape[2] // 2) for shape in shapes]
+            image_shapes = [shape for kind, shape in zip(kinds, shapes) if kind == "image"]
+            video_start = sum(condition_rows[:video_index])
+            video_stop = video_start + condition_rows[video_index]
+            shape_image_rows = sum(condition_rows) - condition_rows[video_index]
             if visual_anchor is None or int(visual_anchor.shape[0]) <= shape_image_rows:
                 raise ValueError("keep_steps found no video reference rows to drop")
             base_ref_blocks = [
@@ -2987,14 +2991,12 @@ class MiniMaxH3Pipeline(
                 raise ValueError("base branch target row count differs from the full branch")
             if int(base_branch.audio_pos.shape[0]) != int(branch.audio_pos.shape[0]):
                 raise ValueError("keep_steps branches must share the same audio row layout")
-            # The anchor prefix must cover exactly the base layout's condition
-            # rows; derive the count from the layout and cross-check it against
-            # the shape arithmetic so a future packing change fails loudly
-            # instead of slicing the wrong prefix.
             base_image_rows = int((~base_branch.update_mask).sum())
             if base_image_rows != shape_image_rows:
                 raise ValueError("keep_steps image row count disagrees with the packed layout; the packer changed")
-            base_cond_rows = visual_anchor[:base_image_rows].to(device=self.device, dtype=torch.float32)
+            base_cond_rows = torch.cat((visual_anchor[:video_start], visual_anchor[video_stop:])).to(
+                device=self.device, dtype=torch.float32
+            )
 
         if locked_audio_rows is not None:
             expected = (2 * audio_t, 32)
@@ -3891,7 +3893,11 @@ class MiniMaxH3Pipeline(
             tensors[name] = _broadcast_tensor(source, dtype=dtype, device=self.device) if dtype is not None else None
         return MiniMaxH3EncoderMediaConditioning(**metadata, **tensors)
 
-    def _encode_local_media(self, media: MiniMaxH3EncoderMediaInput | None) -> MiniMaxH3EncoderMediaConditioning:
+    def _encode_local_media(
+        self,
+        media: MiniMaxH3EncoderMediaInput | None,
+        reference_audio: ReferenceAudioEncodings | None = None,
+    ) -> MiniMaxH3EncoderMediaConditioning:
         # The error-status gather moves Python objects, so it has to travel
         # host-side over the gloo group like every other object collective
         # here (issue #10645). The tensor broadcasts keep the device group.
@@ -3910,6 +3916,7 @@ class MiniMaxH3Pipeline(
                     audio_vae=self.audio_vae,
                     emit_conditioning=rank == 0,
                     component_scope=self._component_on_device,
+                    reference_audio=reference_audio,
                 )
         except ValueError as exc:
             error = OmniClientError(str(exc))
@@ -3938,7 +3945,11 @@ class MiniMaxH3Pipeline(
         for video in media.videos:
             frames = np.asarray(video.detach().cpu().to(torch.uint8).contiguous().numpy())
             shapes.append(self.video_vae.predict_video_latent_shape(frames))
-        return tuple(shapes)
+        return tuple(
+            shapes[index if kind == "image" else len(media.images) + index]
+            for kind, index in reference_order(media)
+            if kind != "audio"
+        )
 
     def _normalize_keep_steps(
         self,
@@ -4063,7 +4074,7 @@ class MiniMaxH3Pipeline(
         """
         _, rank, _ = _dit_cpu_rank_world()
         prompts = (sampling.extra_args or {}).get("continuation_prompts")
-        prepared = text_conditioning = None
+        prepared = text_conditioning = reference_audio = None
         initial_noise_params = None
         visual_noise_params = None
         base_encode_needed = False
@@ -4101,12 +4112,16 @@ class MiniMaxH3Pipeline(
                     raise OmniClientError(
                         "MiniMax H3 diffusion stage requires text encoder conditioning when text_encoder is not loaded"
                     )
+                audio_vae = getattr(self, "audio_vae", None)
+                if audio_vae is not None and not audio_vae.decode_only:
+                    reference_audio = ReferenceAudioEncodings(audio_vae, component_scope=self._component_on_device)
                 prepared = prepare_encoder_inputs(
                     raw_prompt,
                     sampling,
                     task=task,
                     prepared_reference_videos=self._extract_prepared_reference_videos(raw_prompt),
                     refine_source_video=refine_source_video,
+                    reference_audio=reference_audio,
                 )
                 # CodeVideoModel keep_steps: validate and normalize before any
                 # encoder work, then encode the image-only presentation only
@@ -4288,7 +4303,7 @@ class MiniMaxH3Pipeline(
                 encode_only=True,
                 encode_audio=file_backed_vaes and self._media_requires_audio_encoder(media_input),
             ):
-                media = self._encode_local_media(media_input)
+                media = self._encode_local_media(media_input, reference_audio=reference_audio)
             if initial_noise is not None:
                 assert request_context is not None
                 request_context["precomputed_initial_noise"] = initial_noise.result()
@@ -4640,12 +4655,9 @@ class MiniMaxH3Pipeline(
             if conditioning.audio_condition is not None or extra.get("audio_mode", "native") == "lock_source":
                 raise OmniClientError("MiniMax H3 keep_steps does not support audio references in this revision")
             if conditioning.guide_blocks:
-                # Guide rows pack ahead of the reference rows, so the
-                # image-row prefix slice that builds the base branch anchor
-                # would not isolate the image rows.
                 raise OmniClientError("MiniMax H3 keep_steps does not support timeline guides")
             kinds = [str(block.get("kind")) for block in conditioning.ref_blocks]
-            if kinds != ["image"] * kinds.count("image") + ["video"]:
+            if sorted(kinds) != ["image"] * kinds.count("image") + ["video"]:
                 raise OmniClientError(
                     "MiniMax H3 keep_steps expects image reference(s) plus exactly one silent video reference"
                 )
