@@ -75,7 +75,6 @@ profiles and the 2048x2048 tier complete within 64 GB per die.
 | Runtime | CANN 9.3.0; torch_npu 2.10.0.post7; PyTorch 2.10.0+cpu; triton_ascend 3.6.0.post2 |
 | Driver | 25.5.0 |
 | Environment | PYTORCH_NPU_ALLOC_CONF=expandable_segments:True; VLLM_WORKER_MULTIPROC_METHOD=spawn |
-| Measured at | 20261221-131706 UTC |
 
 ## Command
 
