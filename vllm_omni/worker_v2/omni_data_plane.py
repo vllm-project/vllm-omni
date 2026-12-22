@@ -195,12 +195,10 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         the stage payload. Missing or malformed metadata keeps sending.
         """
         payload = state.additional_information
-        if payload is None or returns_stage_payload(payload):
-            return False
         final_stage_id = _final_stage_id_from_additional_information(payload)
-        if final_stage_id is None:
+        if final_stage_id is None or final_stage_id != getattr(self, "_stage_id", 0):
             return False
-        return final_stage_id == getattr(self, "_stage_id", 0)
+        return not returns_stage_payload(payload)
 
     def _connector_delivery_timeout(self) -> float:
         config = getattr(getattr(self, "_omni_connector", None), "config", None)
