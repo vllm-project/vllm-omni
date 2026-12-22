@@ -1896,12 +1896,13 @@ call book (#8758) validates each output and supplies the original `name` and
 
 Qwen3-Omni `parse_function_call` reads Hermes `<tool_call>` tags. A Thinker
 chunk can publish multiple calls. `note_published_function_call` records the
-history position for each call. With `incremental`, it also records the
-source ID from the submitted request. On a result,
+history position and source ID from the submitted request. On a result,
 `runtime_config_for_function_output` requires the original name and arguments
 and queues the pair at its originating position. Before a bare
 `response.create`, Qwen drops waiting results whose source ID has been
-deleted. Compression preserves that ID. A surviving result can open a
+deleted. When building a prompt, the source ID decides where the pair goes,
+so deleting or adding other items does not move it to another question.
+Compression preserves that ID. A surviving result can open a
 conversation request through `has_pending_tool_followup`. `plan_append`
 splices the pairs into the prompt, and `runtime_patch_for_submitted_prompt`
 assigns them to the accepted response. Qwen rejects `tool_choice: none`.
@@ -2673,12 +2674,17 @@ or emit another result event. History stays local to one session.
 | JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
 | Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
 
-For Qwen incremental, each request retains the last Session source ID in
-its input snapshot. If the request asks about Paris and a camera frame
+Under every Qwen history policy, each request retains the last Session source
+ID in its input snapshot. If the request asks about Paris and a camera frame
 arrives before the model calls a weather tool, the question still owns the
 call. Deleting that frame keeps the result. Deleting the question removes it.
-A summarized or clipped frame can still be a valid source. Qwen inserts the call and result
-before any later original messages, even when the frame itself is absent.
+If the submitted request already ended with a frame or an earlier answer, that
+message owns the call instead. Deleting it removes the result, and a bare
+`response.create` then needs other unanswered input. Deleting only the question
+keeps the result with that message.
+With `incremental`, a summarized or clipped frame can still be a valid source.
+Qwen inserts the call and result before any later original messages, even when
+the frame itself is absent.
 A pending result can supply the entire current input, even after compression
 covers every original message. In that case every earlier turn is optional
 when fitting the prompt. A capacity rejection leaves the result available for

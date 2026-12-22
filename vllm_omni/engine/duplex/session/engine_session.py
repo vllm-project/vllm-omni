@@ -535,7 +535,7 @@ class DuplexEngineSession:
         return tuple(message for message in self._conversation.messages if id(message) not in placeholders)
 
     def tool_history_anchor(self, request_id: str | None = None) -> tuple[int, int | None]:
-        """Use the submitted history for calls from a snapshot-backed request."""
+        """Use the submitted history for calls from a non-resumable request."""
         if request_id is not None:
             for resource in self.request_resources.values():
                 if resource.request_id == request_id and resource.tool_history_anchor is not None:
@@ -559,16 +559,20 @@ class DuplexEngineSession:
             source.tool_exchanges = tools
             self._track_history_message(answer, changed=True)
 
-    def history_for_prompt(self) -> tuple[tuple[dict[str, object], ...], tuple[str | None, ...]]:
-        """Capture aligned prompt history/IDs, preserving nested media identity.
+    def history_for_prompt(self) -> tuple[tuple[dict[str, object], ...], tuple[str | None, ...], tuple[int, ...]]:
+        """Capture aligned prompt history and item/source IDs, preserving nested media identity.
 
         Unlike ``history_snapshot``, only the top-level message dictionaries
         are copied. Callers must treat their shared nested contents as read-only.
         This runs synchronously on the owner loop, without yielding.
         """
         messages = self._visible_history_messages()
-        item_ids = tuple(self._history_source(message).item_id for message in messages)
-        return tuple(dict(message) for message in messages), item_ids
+        sources = tuple(self._history_source(message) for message in messages)
+        return (
+            tuple(dict(message) for message in messages),
+            tuple(source.item_id for source in sources),
+            tuple(source.source_id for source in sources),
+        )
 
     @property
     def history_revision(self) -> int:
