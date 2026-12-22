@@ -793,6 +793,11 @@ class ModelChannel:
                 update = session.commit_append(reservation)
                 self._reported_compacted_seq = compacted_seq
                 session.bind_stage_request(stage_id, request_id, fence=fence)
+                if snapshot is not None and not resumable:
+                    session.request_resources[(stage_id, request_id)].tool_history_anchor = (
+                        len(snapshot.source_ids),
+                        snapshot.source_ids[-1] if snapshot.source_ids else None,
+                    )
                 self._ctx.plugin.commit_append_plan(request_id)
                 if interruption:
                     self._ctx.run.submitted_unit_ledger.clear()
@@ -1641,7 +1646,7 @@ class ModelChannel:
         model_result: Mapping[str, object],
         function_call: Mapping[str, object],
         *,
-        data_plane_request_id: object,
+        data_plane_request_id: str | None,
     ) -> None:
         """Publish and free a non-resumable turn whose only output is a function call.
 
@@ -1660,7 +1665,9 @@ class ModelChannel:
         else:
             session.clear_request()
         model_turn_id = coerce_int(model_result.get("model_turn_id"))
-        await self._expose_function_call(function_call, response_id=response_id, model_turn_id=model_turn_id)
+        await self._expose_function_call(
+            function_call, response_id=response_id, model_turn_id=model_turn_id, request_id=data_plane_request_id
+        )
         if response_id is not None:
             self._out.emit(
                 {
@@ -1688,6 +1695,7 @@ class ModelChannel:
         *,
         response_id: str | None = None,
         model_turn_id: int | None = None,
+        request_id: str | None = None,
     ) -> None:
         """Register a recognized call before publishing it.
 
@@ -1729,10 +1737,12 @@ class ModelChannel:
                 await self._close_from_runtime("tool_call_lifecycle")
             return
         try:
+            history_len, source_id = session.tool_history_anchor(request_id)
             updated_runtime = self._ctx.plugin.note_published_function_call(
                 session.runtime_config,
                 call_id=call_id,
-                history_len=len(session.history),
+                history_len=history_len,
+                source_id=source_id,
             )
         except Exception:
             # The call is already in the ledger and the client has not seen it.
@@ -1861,6 +1871,7 @@ class ModelChannel:
             )
             return close_reason, True
         if isinstance(function_call, dict):
+            request_id = data_plane_request_id if isinstance(data_plane_request_id, str) else None
             if (
                 not session.capabilities.supports_core_resumable_request
                 and self._ctx.plugin.function_call_releases_turn(model_result)
@@ -1871,7 +1882,7 @@ class ModelChannel:
                 await self._finish_ephemeral_tool_call_turn(
                     model_result,
                     function_call,
-                    data_plane_request_id=data_plane_request_id,
+                    data_plane_request_id=request_id,
                 )
             else:
                 # A spoken prefix already owns this response. Publishing the
@@ -1881,6 +1892,7 @@ class ModelChannel:
                 speech_response_id = session.active_response_id
                 await self._expose_function_call(
                     function_call,
+                    request_id=request_id,
                     response_id=speech_response_id if isinstance(speech_response_id, str) else None,
                     model_turn_id=coerce_int(model_result.get("model_turn_id")),
                 )
@@ -2314,6 +2326,7 @@ class ModelChannel:
             committed=committed,
             awaiting_playback=awaiting_playback and not committed,
             response_id=response_id if isinstance(response_id, str) else None,
+            release_owner=should_commit and not committed and not awaiting_playback,
         )
         return committed
 
