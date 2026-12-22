@@ -1020,22 +1020,70 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 len(running),
             )
 
+    @staticmethod
+    def _kv_holding_request_may_prefill(
+        request: Request,
+        *,
+        num_spec: int = 0,
+        max_model_len: int | None = None,
+    ) -> bool:
+        """Whether a KV-holding request is runnable now and may add a non-uniform span."""
+        if getattr(request, "status", None) not in (
+            RequestStatus.WAITING,
+            RequestStatus.PREEMPTED,
+        ):
+            return False
+        computed = int(getattr(request, "num_computed_tokens", 0) or 0)
+        prompt_len = getattr(request, "num_prompt_tokens", None)
+        if prompt_len is None:
+            prompt_ids = getattr(request, "prompt_token_ids", None)
+            if prompt_ids is not None:
+                prompt_len = len(prompt_ids)
+        if prompt_len is not None:
+            if computed < int(prompt_len):
+                return True
+            total = getattr(request, "num_tokens", None)
+            if total is not None:
+                if int(total) - computed != 1:
+                    return True
+                if max_model_len is not None and num_spec > 0:
+                    return computed + 1 + num_spec + 1 > max_model_len
+                return False
+            return False
+        return True
+
     def _talker_waiting_prefill_may_run(self) -> bool:
-        """Check whether waiting input can join this step.
+        """Check whether waiting or resumed KV-holding input can join this step.
 
         Retain K-step drafts when running and streaming-input slots already
-        fill capacity. A waiting request then cannot introduce a prefill."""
-        if not self.waiting:
+        fill the active admission cap. A waiting request then cannot introduce
+        a prefill."""
+        kv_holding = getattr(self, "kv_holding_waiting", ())
+        if not self.waiting and not kv_holding:
             return False
-        max_running = getattr(self, "max_num_running_reqs", None)
-        if max_running is None:
-            # Unknown capacity: assume the waiting request joins (the
-            # pre-existing behaviour, which is the safe direction -- an
-            # uneven batch is dropped a step later instead of being fed to
-            # the runner as a mixed span).
+        max_active = getattr(self, "max_num_active_reqs", None)
+        if max_active is None:
+            max_active = getattr(self, "max_num_running_reqs", None)
+        if max_active is not None:
+            num_running = len(self.running) + int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
+            if num_running >= int(max_active):
+                return False
+        if self.waiting:
             return True
-        num_running = len(self.running) + int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
-        return num_running < int(max_running)
+        num_spec = int(getattr(self, "num_spec_tokens", 0) or 0)
+        max_len = getattr(self, "max_model_len", None)
+        try:
+            max_len = int(max_len) if max_len is not None else None
+        except (TypeError, ValueError):
+            max_len = None
+        return any(
+            OmniARScheduler._kv_holding_request_may_prefill(
+                req,
+                num_spec=num_spec,
+                max_model_len=max_len,
+            )
+            for req in kv_holding
+        )
 
     def _drop_talker_drafts_if_prefill_pending(self, *, prefill_admission_deferred: bool = False) -> None:
         """Clear batch drafts when the next step would have uneven query spans.
@@ -1574,8 +1622,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if coalesce_talker_refill:
             logger.info_once("MiniCPM-o Talker coalesced a refill for one K-step")
         self._last_talker_refill_deferred = coalesce_talker_refill
-        if not coalesce_talker_refill and not coalescing_enabled:
-            self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
 
         step = self._begin_seeded_isolation(
             coalesce_talker_refill=coalesce_talker_refill,
@@ -1615,7 +1661,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     defer_generation = self._should_defer_ar_generation(self._get_ar_coalescing_ready_request_ids())
                 if defer_generation:
                     self.max_num_scheduled_tokens = 0
-            if coalesce_talker_refill or (coalescing_enabled and not defer_generation):
+            if not defer_generation:
                 self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
             scheduler_output = super().schedule(throttle_prefills)
             scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
