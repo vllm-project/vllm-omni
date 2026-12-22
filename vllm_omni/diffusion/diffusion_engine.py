@@ -2370,6 +2370,11 @@ class DiffusionEngine:
             return
         self._put_queue_output(queue, output)
 
+    @property
+    def shutdown_complete(self) -> bool:
+        """Return whether executor and scheduler cleanup has finished."""
+        return self._shutdown_complete
+
     def close(self) -> None:
         pending_streams: list[asyncio.Queue[DiffusionOutput]] = []
         abandoned_ids: set[str] = set()
