@@ -13,6 +13,8 @@ import os
 import shutil
 import tempfile
 import time
+import uuid
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +57,7 @@ def prestage_in_subprocess(args: TrackingNamespace) -> None:
 def run_startup(
     args: TrackingNamespace,
     result_queue: multiprocessing.Queue,
-    startup_timing_dir: str,
+    startup_timing_dir: str | None,
 ) -> None:
     """Initialize an Omni instance from the passed args and put the end to end
     time in the result queue. This should be run in a subprocess for now.
@@ -66,7 +68,8 @@ def run_startup(
     the variable while stages are being launched.
     """
     previous_timing_dir = os.environ.get("VLLM_STARTUP_TIMING_DIR")
-    os.environ["VLLM_STARTUP_TIMING_DIR"] = startup_timing_dir
+    if startup_timing_dir is not None:
+        os.environ["VLLM_STARTUP_TIMING_DIR"] = startup_timing_dir
     try:
         # Measure total startup time independently from worker-local reports.
         start_time = time.perf_counter()
@@ -83,7 +86,7 @@ def run_startup(
             os.environ["VLLM_STARTUP_TIMING_DIR"] = previous_timing_dir
 
 
-def run_startup_in_subprocess(args: TrackingNamespace, startup_timing_dir: str) -> dict[str, Any]:
+def run_startup_in_subprocess(args: TrackingNamespace, startup_timing_dir: str | None) -> dict[str, Any]:
     """Create an Omni instance in a subprocess and collect its worker reports."""
     result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
     process = multiprocessing.Process(target=run_startup, args=(args, result_queue, startup_timing_dir))
@@ -92,19 +95,29 @@ def run_startup_in_subprocess(args: TrackingNamespace, startup_timing_dir: str) 
     if result_queue.empty():
         raise RuntimeError(f"Startup subprocess failed (exit code {process.exitcode}); see its traceback above")
     result = result_queue.get()
-    try:
-        from vllm.tracing import startup_timing
-    except ImportError as exc:
-        raise RuntimeError(
-            "Omni startup timing requires a vLLM build containing startup_timing from vLLM #74339"
-        ) from exc
-    result["startup_timing"] = _summarize_startup_timing(startup_timing_dir, startup_timing)
+    if startup_timing_dir is not None:
+        try:
+            from vllm.tracing import startup_timing
+        except ImportError as exc:
+            raise RuntimeError(
+                "Omni startup timing requires a vLLM build containing startup_timing from vLLM #74339"
+            ) from exc
+        result["startup_timing"] = _summarize_startup_timing(startup_timing_dir, startup_timing)
     return result
 
 
-def _iteration_timing_dir(root: str, phase: str, iteration: int) -> str:
+def _iteration_timing_dir(root: str | None, phase: str, iteration: int) -> str | None:
     """Return a unique timing root for one benchmark iteration."""
+    if root is None:
+        return None
     return str(Path(root) / phase / f"iteration-{iteration}")
+
+
+def _invocation_timing_root(configured_root: str | None) -> tuple[str, bool]:
+    """Return a fresh raw-report root and whether the caller owns cleanup."""
+    if configured_root is not None:
+        return str(Path(configured_root) / f"invocation-{uuid.uuid4().hex}"), False
+    return tempfile.mkdtemp(prefix="omni_startup_timing_"), True
 
 
 def _summarize_startup_timing(startup_timing_dir: str, startup_timing: Any) -> dict[str, float]:
@@ -122,15 +135,16 @@ def _summarize_startup_timing(startup_timing_dir: str, startup_timing: Any) -> d
     for report in root.rglob("*-rank*.json"):
         launch_dirs.setdefault(report.parent, []).append(report)
 
-    summary: dict[str, float] = {}
+    samples: defaultdict[str, list[float]] = defaultdict(list)
     for launch_dir, reports in sorted(launch_dirs.items()):
         relative_launch = launch_dir.relative_to(root).as_posix()
+        identity = "/".join(part for part in relative_launch.split("/") if not part.startswith("launch-"))
         ranks = sorted({report.stem.rsplit("-rank", 1)[-1] for report in reports})
         rank_label = "+".join(f"rank{rank}" for rank in ranks)
-        prefix = f"{relative_launch}/{rank_label}"
+        prefix = f"{identity}/{rank_label}"
         for name, seconds in startup_timing.summarize(launch_dir).items():
-            summary[f"{prefix}/{name}"] = seconds
-    return summary
+            samples[f"{prefix}/{name}"].append(seconds)
+    return {name: sum(values) / len(values) for name, values in samples.items()}
 
 
 def _print_startup_timing(phase: str, rows: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
@@ -139,12 +153,25 @@ def _print_startup_timing(phase: str, rows: list[dict[str, Any]]) -> dict[str, d
     if not names:
         return {}
 
+    values_by_name: defaultdict[str, list[float]] = defaultdict(list)
+    runs_by_name: defaultdict[str, set[int]] = defaultdict(set)
+    for run_index, row in enumerate(rows):
+        for name, value in row.get("startup_timing", {}).items():
+            values_by_name[name].append(value)
+            runs_by_name[name].add(run_index)
+
     stats: dict[str, dict[str, float]] = {}
     print(f"\n{phase} STARTUP WORKER TIMING (diagnostic; slowest metric per run):")
     for name in names:
-        values = [row.get("startup_timing", {}).get(name, 0.0) for row in rows]
-        stats[name] = {"avg": sum(values) / len(values), "max": max(values)}
-        print(f"  {name:<70} {stats[name]['avg']:9.2f} {stats[name]['max']:9.2f}")
+        values = values_by_name[name]
+        stats[name] = {
+            "avg": sum(values) / len(values),
+            "max": max(values),
+            "samples": float(len(values)),
+            "runs": float(len(runs_by_name[name])),
+            "total_runs": float(len(rows)),
+        }
+        print(f"  {name:<70} {stats[name]['avg']:9.2f} {stats[name]['max']:9.2f} samples={len(values)}/{len(rows)}")
     return stats
 
 
@@ -158,6 +185,11 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
     def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
         add_cli_args(parser)
         parser.add_argument("--deploy-config", type=str, default=None, help="Model specific deploy config override.")
+        parser.add_argument(
+            "--enable-startup-timing",
+            action="store_true",
+            help="Collect upstream vLLM #74339 worker-local startup timing diagnostics.",
+        )
 
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
@@ -176,8 +208,10 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
             prestage_in_subprocess(args)
 
         configured_timing_root = os.environ.get("VLLM_STARTUP_TIMING_DIR")
-        timing_root = configured_timing_root or tempfile.mkdtemp(prefix="omni_startup_timing_")
-        remove_timing_root = configured_timing_root is None
+        timing_enabled = bool(getattr(args, "enable_startup_timing", False) or configured_timing_root)
+        timing_root, remove_timing_root = (
+            _invocation_timing_root(configured_timing_root) if timing_enabled else (None, False)
+        )
 
         try:
             # Collect cold startup iterations
@@ -216,10 +250,12 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
             warm_timing: dict[str, dict[str, float]] = {}
             if cold_metrics:
                 _print_phase("COLD STARTUP", cold_metrics)
-                cold_timing = _print_startup_timing("COLD", cold_iterations)
+                if timing_enabled:
+                    cold_timing = _print_startup_timing("COLD", cold_iterations)
             if warm_metrics:
                 _print_phase("WARM STARTUP", warm_metrics)
-                warm_timing = _print_startup_timing("WARM", warm_iterations)
+                if timing_enabled:
+                    warm_timing = _print_startup_timing("WARM", warm_iterations)
             print("=" * 60)
 
             # Output E2E results and worker-local summaries separately.
@@ -227,12 +263,13 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
                 results: dict[str, Any] = {}
                 for m in all_metrics:
                     results.update(_metric_to_json(m))
-                if cold_iterations:
+                if timing_enabled and cold_iterations:
                     results["cold_startup_timing"] = cold_timing
-                if warm_iterations:
+                if timing_enabled and warm_iterations:
                     results["warm_startup_timing"] = warm_timing
                 with open(args.output_json, "w") as f:
                     json.dump(results, f, indent=4)
         finally:
             if remove_timing_root:
+                assert timing_root is not None
                 shutil.rmtree(timing_root, ignore_errors=True)
