@@ -444,7 +444,12 @@ class SimplePackedData:
         return _pad_cat(tensors, self.device, self.default_dtype)
 
     def local_tokens(self, start: int, length: int) -> dict[int, torch.Tensor]:
-        """Slice T2V segments in sequence order, grouping only local rows for each Linear."""
+        """Group the global T2V interval [start, start + length) by modality.
+
+        Omit absent modalities. Rows retain sequence order, matching the
+        nonzero indices of the local modality map even across CFG branches.
+        Raise ValueError if feature rows disagree with the packed length.
+        """
         groups: dict[int, list[torch.Tensor]] = {}
         offset = 0
         for item in self.items:
@@ -547,13 +552,14 @@ class PackedModelInput:
 
     @property
     def token_sequence(self) -> torch.Tensor:
+        """Materialize the full channel-padded sequence on each explicit access."""
         return self.output_layout.token_sequence
 
     @property
     def model_args(
         self,
     ) -> tuple[SimplePackedData | torch.Tensor, torch.Tensor, torch.Tensor, VarlenHandler, torch.Tensor]:
-        # Special tokens still need the original channel padding.
+        """Pass the T2V layout to the DiT, or dense tokens for reference images or extra time tokens."""
         special = any(item.num_ref_images or item.add_time_token for item in self.output_layout.items)
         return (
             self.token_sequence if special else self.output_layout,

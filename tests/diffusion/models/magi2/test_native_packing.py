@@ -8,15 +8,14 @@ from dataclasses import replace
 import pytest
 import torch
 
-from vllm_omni.diffusion.models.magi2 import preview_data_proxy
+from vllm_omni.diffusion.models.magi2 import parallel, preview_data_proxy
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import (
     Magi2MHCConfig,
     Magi2MoEConfig,
     Magi2PreviewConfig,
 )
 from vllm_omni.diffusion.models.magi2.layers import Magi2MultiHeadMoE, MultiModalityRMSNorm
-from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2PreAdapter, Magi2PreviewTransformer
-from vllm_omni.diffusion.models.magi2.parallel import balanced_split_sizes
+from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2PreviewTransformer
 from vllm_omni.diffusion.models.magi2.preview_data_proxy import (
     Magi2DataProxy,
     Magi2PreviewDataProxyConfig,
@@ -125,12 +124,13 @@ def test_pre_adapter_embeds_directly_in_checkpoint_dtype() -> None:
 @pytest.mark.parametrize("world_size", [1, 4, 8])
 @torch.no_grad()
 def test_local_features_match_padded_projection(world_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The second of four ranks contains both positive and negative video rows.
+    """Compare actual dispatch with dense slices, including uneven shards and a CFG crossing."""
+    generator = torch.Generator().manual_seed(42)
     data = ModelInput(
-        x_t=torch.randn(2, 2, 1, 1, 6, dtype=torch.bfloat16),
-        audio_x_t=torch.randn(2, 2, 3),
+        x_t=torch.randn(2, 2, 1, 1, 6, dtype=torch.bfloat16, generator=generator),
+        audio_x_t=torch.randn(2, 2, 3, generator=generator),
         audio_feat_len=[1, 2],
-        txt_feat=torch.randn(2, 3, 4),
+        txt_feat=torch.randn(2, 3, 4, generator=generator),
         txt_feat_len=[1, 2],
         t=torch.tensor([0.5, 0.5]),
     )
@@ -141,9 +141,14 @@ def test_local_features_match_padded_projection(world_size: int, monkeypatch: py
     layout, _, modalities, _, _ = packed.model_args
     assert layout is packed.output_layout
     config = replace(_tiny_config(torch.bfloat16), video_in_channels=2, audio_in_channels=3)
-    adapter = Magi2PreAdapter(config)
+    model = Magi2PreviewTransformer(config)
+    monkeypatch.setattr(model.block, "forward", lambda hidden, *_: hidden)
+    monkeypatch.setattr(model.post_adapter, "forward", lambda hidden, *_: hidden)
+    monkeypatch.setattr(parallel, "gather_sequence", lambda hidden, *_: hidden)
     start = 0
-    for size in balanced_split_sizes(len(reference), world_size):
+    for rank, size in enumerate(parallel.balanced_split_sizes(len(reference), world_size)):
+        group = parallel.Magi2ParallelGroup(None, world_size, rank)
+        monkeypatch.setattr(parallel, "get_magi2_ulysses_group", lambda group=group: group)
         local = layout.local_tokens(start, size)
         padded = reference[start : start + size]
         mapping = modalities[start : start + size]
@@ -153,7 +158,8 @@ def test_local_features_match_padded_projection(world_size: int, monkeypatch: py
                 torch.testing.assert_close(local[i], padded[rows, : 2 + i], rtol=0, atol=0)
             else:
                 assert i not in local
-        torch.testing.assert_close(adapter(local, *indices), adapter(padded, *indices), rtol=0, atol=0)
+        actual = model(*packed.model_args)
+        torch.testing.assert_close(actual, model.pre_adapter(padded, *indices), rtol=0, atol=0)
         start += size
 
 

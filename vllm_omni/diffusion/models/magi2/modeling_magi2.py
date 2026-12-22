@@ -366,9 +366,11 @@ class Magi2PreAdapter(nn.Module):
         audio_indices: torch.Tensor,
         text_indices: torch.Tensor,
     ) -> torch.Tensor:
-        # Every token belongs to exactly one modality, so the three copies
-        # below cover the whole buffer.  Embedding in fp32 and rounding each
-        # modality once matches the released cast at the block boundary.
+        """Project local dense or grouped rows in FP32 and return them in checkpoint dtype.
+
+        The three index tensors partition the local sequence. Each nonempty
+        group must already follow its index tensor's order.
+        """
         output = torch.empty(
             video_indices.numel() + audio_indices.numel() + text_indices.numel(),
             self.adapter_dim,
@@ -724,6 +726,11 @@ class Magi2PreviewTransformer(nn.Module):
         varlen_handler: VarlenHandler,
         time_token_sequence: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Run the DiT on native-width T2V features or a dense sequence and gather predictions.
+
+        Coordinates, modality IDs and optional time channels share the feature
+        sequence's global row order. Mismatched lengths raise ValueError.
+        """
         dispatcher = Magi2SequenceDispatcher()
         coords_mapping = dispatcher.dispatch(coords_mapping)
         modality_mapping = dispatcher.dispatch(modality_mapping)
