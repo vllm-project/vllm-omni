@@ -346,14 +346,11 @@ caching and external KV transfer. See the [YuE2 recipe](gh-file:recipes/m-a-p/Yu
 
 The default Drama 3 / Fish-Omni profile resolves both the AR and DAC stages
 to Model Runner V2. End-to-end speech generation on this profile is unvalidated.
+Its retired serving E2E tests covered speech generation, voice cloning,
+streaming, concurrency and request validation. Retained Fish AR component tests
+are not complete V2 serving replacements.
 
-LFM3-Omni and LFM3-Audio share a temporal stage whose
-per-request state cannot be initialized during V2 warmup. Configuration
-resolution rejects their speech and text profiles before loading weights.
-The retired Fish-Omni and LFM3-Omni serving E2E tests covered speech generation,
-voice cloning, streaming, concurrency and request validation across those
-workflows. Retained Fish AR and LFM3-Omni component tests are not complete V2
-serving replacements; LFM3-Audio uses a different checkpoint and profile.
+The LFM3-Omni and LFM3-Audio serving E2E tests run in the CUDA Merge matrix.
 Drama jobs are removed from CUDA Weekly and AMD CI. The Merge matrix also
 excludes VibeVoice, whose offline decoder depends on V1 post-sampling hooks.
 These exclusions do not count as passing V2 model tests.
@@ -454,7 +451,7 @@ Each entry under `stages:` accepts any `StageDeployConfig` field directly (no ne
 | `max_num_batched_tokens` | int \| null | optional | `null` | Per-stage prefill/token budget; also contributes to the native maximum in-flight token limit. |
 | `max_model_len` | int \| null | optional | `null` | Per-sequence context or KV length; `-1` enables native cache-capacity auto-fitting, while values above the HF default auto-set `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`. |
 | `async_scheduling` | bool \| null | optional | `null` | Per-stage async scheduling toggle. |
-| `devices` | str \| null | optional | `null` | Device list assigned to this stage. The number of device ids must equal this stage's local world size (`tensor_parallel_size` × local data-parallel size × `pipeline_parallel_size`, or `num_replicas` × that product for a replica pool); a mismatch fails early — see the note below. |
+| `devices` | str \| dict \| null | optional | `null` | Device list assigned to this stage. The number of device ids must equal this stage's local world size (`tensor_parallel_size` × local data-parallel size × `pipeline_parallel_size`, or `num_replicas` × that product for a replica pool); a mismatch fails early — see the note below. |
 | `output_connectors` | dict \| null | optional | `null` | Keyed by `to_stage_<n>`; values are names registered under top-level `connectors:`. |
 | `input_connectors` | dict \| null | optional | `null` | Keyed by `from_stage_<n>`; values are names registered under top-level `connectors:`. |
 | `default_sampling_params` | dict \| null | optional | `null` | Baseline sampling params. Merged with pipeline `sampling_constraints`; scalar constraints win, while required `stop_token_ids` are appended and deduplicated. |
@@ -676,10 +673,17 @@ Effective config per stage after the merge:
 | 1 | `max_model_len` | `16384` | per-stage CLI |
 | 2 | (all defaults) | — | base YAML (no overrides apply) |
 
-The CUDA Thinker default reserves room for the full 65,536-token KV cache
-after MoE warmup on a dedicated 80 GiB H100. A colocated deployment needs
-per-stage budgets for its shared device. The single-H200 profile explicitly
-sets its Thinker budget to `0.60`.
+The default CUDA deployment places the Thinker (0.92) and Code2Wav (0.06)
+on GPU 0. Budget for both stages when adjusting either fraction. The
+single-H200 profile sets its Thinker budget to `0.60`.
+
+Like memory fractions, stage `devices` and `compilation_config` can select
+platform defaults. A device map such as `{default: "1", cuda: "0"}` selects a
+device string. A compilation map such as
+`{default: null, cuda: {prefill_cudagraph_capture_token_sizes: [1, 2]}}`
+selects a complete compilation config. Both maps require a `default` key.
+A child stage's device string or ordinary compilation block replaces the
+corresponding map. Explicit platform overrides still win.
 
 A child stage can replace the inherited budget mapping with a scalar.
 An explicit `platforms.<platform>.stages` budget still takes precedence.

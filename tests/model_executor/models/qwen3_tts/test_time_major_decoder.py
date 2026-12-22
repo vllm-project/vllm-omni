@@ -83,3 +83,19 @@ def test_first_frame_single_key_attention_matches_codec_without_graphs():
     first._graphs = {}
     actual = first.decode(codes[:, :, 0])
     torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-5)
+
+
+@torch.inference_mode()
+def test_first_conv_trim_preserves_requested_waveform() -> None:
+    decoder = _make_decoder()
+    for m in decoder.modules():
+        if isinstance(m, (torch.nn.Conv1d, torch.nn.ConvTranspose1d)):
+            torch.nn.init.kaiming_uniform_(m.weight, a=1.5)
+    hidden = torch.randn(2, 78, decoder.config.latent_dim)[:, -73:, :]
+    keep = decoder.compute_first_frame_conv_lengths()
+    assert keep == (32, 64, 192, 672, 1936)
+    samples = int(decoder.total_upsample)
+    expected = decoder._conv_decode(hidden)[..., -samples:]
+    trimmed = decoder._conv_decode(hidden, keep=keep)
+    assert samples <= trimmed.shape[-1] < 73 * int(decoder.total_upsample)
+    torch.testing.assert_close(trimmed[..., -samples:], expected, rtol=1e-5, atol=1e-5)

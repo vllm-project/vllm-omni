@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Data types and protocols shared by the unified weight stack.
+"""Data types and protocols shared by the unified weight backend.
 
 This module is the contract between the startup driver (sub-RFC 01-5), the
 Loader (02), the host weight manager (03), the Offloader (04) and the
@@ -40,7 +40,22 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalManifest, Preflight
     from vllm_omni.diffusion.weight_management.offload import PlacementPlan, Unit
     from vllm_omni.diffusion.weight_management.policy import OffloadPolicy
-    from vllm_omni.diffusion.weight_management.startup import FaultPlan  # type: ignore[attr-defined]
+
+
+class WeightBackend(str, enum.Enum):
+    """Weight-management implementation selector (RFC 01 section 1)."""
+
+    LEGACY = "legacy"
+    UNIFIED = "unified"
+
+
+@dataclass(frozen=True)
+class ExecutionOffloadFacts:
+    """Engine and executor offload facts shared across backends (RFC 01 section 9.2)."""
+
+    weight_collectives: bool
+    text_encoder_allgather: bool
+    whole_component_offload: bool
 
 
 class LoadState(enum.Enum):
@@ -155,7 +170,6 @@ class StartupContext:
     memory_pools: MemoryPools
     policy: OffloadPolicy | None  # None means no offload
     compile_enabled: bool  # not enforce_eager, and the platform supports torch inductor
-    faults: FaultPlan | None  # only used by fault-injection tests
 
 
 class Loader(Protocol):
