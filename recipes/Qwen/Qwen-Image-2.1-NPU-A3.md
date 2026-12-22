@@ -17,6 +17,8 @@
 
 Use it to evaluate Qwen-Image-2.1 serving latency and scaling on one A3 node: base versus Turbo, TP1/TP2/SP2/SP4 (1/2/4-die tensor or sequence parallelism), and the effect of resolution and condition-image count.
 
+For profile selection, start with TP1 on a single 64 GB die for the simplest deployment. On 2 dies, prefer **TP2** over SP2—its latency matches or slightly beats SP2 while saving roughly 10–11 GB of HBM per die on multi-image edit (for example, `37.3 GB` vs `48.9 GB` on 4-image edit) because TP shards weights. On 4 dies, choose **SP4** for lower latency, keeping in mind that Ulysses sequence parallelism does not shard weights, so per-die HBM stays close to TP1. Avoid SP4 for small `512x512` workloads: on `512x512` Turbo, SP4 is slightly slower than TP1 (`0.78 s` vs `0.77 s`, `0.99x`) because of SP communication overhead.
+
 ## Quick start
 
 ### Start the container
@@ -144,7 +146,7 @@ vllm serve Qwen/Qwen-Image-2.1 \
 | Accelerator / physical cards | Ascend A3 / 16; HCCS interconnect |
 | Dies per card / HBM per die | 2 / 64 GB |
 | Visible dies per profile | 1 (TP1), 2 (TP2/SP2), 4 (SP4) |
-| Qualification scope | Single node; exclusive selected dies; align `npu-smi` before/after on shared hosts |
+| Qualification scope | Single node; exclusive selected dies (on shared hosts, `npu-smi` includes card/baseline overhead) |
 
 ## Software environment
 
@@ -313,7 +315,7 @@ For the 2048x2048 T2I probe, use `--width 2048 --height 2048 --num-prompts 5`. T
 
 - **TP2 observation**: on this A3 node TP2 is about 1.5× faster than TP1, which differs from the 910B1 recipe's historical "TP2 ≈ TP1" result; treat it as a hardware/version observation and re-measure on one machine before drawing a conclusion.
 - **Memory**: the NPU response does not provide `usage.peak_memory_mb`; memory is not taken from the response. Use the per-die `npu-smi` peak described above.
-- **Memory table**: `Peak HBM/die` is the mean per-die `npu-smi` maximum across the dies used by one test; `NPU dies` is the die count. On shared cards the peak includes baseline/neighbour memory.
+- **Memory table**: `Peak HBM/die` is the mean per-die `npu-smi` maximum across the selected dies used exclusively by one test; `NPU dies` is the die count. On shared hosts, `npu-smi` includes card and baseline overhead.
 - **Base vs Turbo memory**: measured peaks were close in most rows and can round to the same 0.1 GB. The checkpoints share the same architecture and input shapes, but this measurement does not isolate the inference schedule as the cause; for example, 2048x2048 TP1 reports 56.4 GB for base and 56.5 GB for Turbo, and SP4 reports 57.1 GB vs 57.2 GB.
 - **Memory vs parallelism**: Ulysses (SP) shards the sequence/tokens, not the weights; every rank still holds the full text encoder/DiT/VAE. At batch 1 the activation share is small, so SP4's per-die peak HBM is close to TP1, while TP2 is clearly lower because it shards weights. SP4 buys latency, not per-die memory.
 - **512x512 Turbo**: at 512x512 Turbo's SP4 median (0.78 s) is slightly above TP1 (0.77 s; `SP4 vs TP1 = 0.99x`), reflecting SP communication overhead on the smallest workload.
