@@ -13,7 +13,7 @@ import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 from urllib.parse import urlencode
 
 import uvicorn
@@ -90,12 +90,19 @@ def _admitted_frame_queue(state: dict[str, Any]) -> list[str]:
     return state.setdefault("admitted_frames", [])
 
 
-def _pending_client_commits(state: dict[str, Any]) -> list[tuple[str, str, str]]:
+class _PendingCommit(NamedTuple):
+    event_id: str
+    frame: str
+    speech_cut: str = ""
+    observation_id: str | None = None
+
+
+def _pending_client_commits(state: dict[str, Any]) -> list[_PendingCommit]:
     return state.setdefault("client_commit_ack_ids", [])
 
 
 def _consume_client_commit_ack(
-    state: dict[str, Any], event_id: str | None = None, *, input_id: str | None = None
+    state: dict[str, Any], event_id: str | None = None, *, input_id: str | None = None, admitted: bool = True
 ) -> str | None:
     """The snapshot stored with a retired client commit, or ``None``.
 
@@ -110,18 +117,22 @@ def _consume_client_commit_ack(
         return None
     index = 0
     if event_id is not None:
-        for index, (commit_id, _, _) in enumerate(pending):
-            if commit_id == event_id:
+        for index, commit in enumerate(pending):
+            if commit.event_id == event_id:
                 break
         else:
             return None
-    _, frame, cut = pending.pop(index)
+    _, frame, cut, observation_id = pending.pop(index)
+    newer_speech = any(later.observation_id is None for later in pending[index:])
     if cut and input_id and input_id in _speech_input_frames(state):
         accepted_frame = _retire_speech_cut(state, input_id)
-        if index == len(pending) and state.get("turn_frame") == frame:
+        if observation_id is None and not newer_speech and state.get("turn_frame") == frame:
             state["turn_frame"] = accepted_frame
-        return accepted_frame
-    _retire_speech_cut(state, cut)
+        frame = accepted_frame
+    elif cut:
+        _retire_speech_cut(state, cut)
+    if observation_id is not None and admitted and not newer_speech:
+        _reset_tool_turn(state, frame=frame)
     return frame
 
 
@@ -189,8 +200,8 @@ def _clear_speech_input_frames(state: dict[str, Any]) -> None:
     _sync_speech_turn_frame(state)
 
 
-def _assign_speech_append_event_id(state: dict[str, Any], event: dict[str, Any]) -> bool:
-    """Stamp a unique id on a speech append that the client omitted."""
+def _assign_append_event_id(state: dict[str, Any], event: dict[str, Any]) -> bool:
+    """Assign an ID to a frame-bearing append when the client omitted it."""
     event_id = event.get("event_id")
     if isinstance(event_id, str) and event_id:
         return False
@@ -201,32 +212,25 @@ def _assign_speech_append_event_id(state: dict[str, Any], event: dict[str, Any])
 
 
 def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> bool:
-    """Reset a follow-up on a user commit, and keep the newest camera frame.
+    """Track frames and return whether the forwarded append gained an ID.
 
-    Frames seen since the previous commit belong to the turn this commit closes:
-    they move to ``turn_frame`` and ``last_append`` starts empty, so a later
-    audio-only turn never reuses a frame from before the camera was turned off.
-    A commit the backend does not admit must not replace the frame of a
-    response that is already running, so the pending frame is copied onto a
-    response only when that response is created.
-
-    Returns True when ``event`` gained an ``event_id`` the caller must forward.
+    Speech interrupts a tool turn immediately. A camera commit must wait for
+    admission because its append may still be refused by the backend.
     """
     if event.get("type") == "input_audio_buffer.commit":
-        observation = state.pop("observation_frame", "")
-        if event.get("is_speech") is False or (observation and event.get("is_speech") is None):
-            frame = observation
+        event_id = event.get("event_id")
+        commit_id = event_id if isinstance(event_id, str) else ""
+        observation = state.pop("observation_frame", None)
+        pending = _pending_client_commits(state)
+        speech = event.get("is_speech")
+        cut = "" if speech is False else _last_speech_input_id(state)
+        if speech is False or (observation and speech is None):
+            append_id, frame = observation or ("", "")
+            pending.append(_PendingCommit(commit_id, frame, speech_cut=cut, observation_id=append_id))
         else:
             _, frame = state.pop("last_append", (None, ""))
-        _reset_tool_turn(state, frame=frame)
-        # Queue only after the backend admits this commit. An empty or aborted
-        # commit is rejected with no ``committed`` event; pushing here would
-        # leave that snapshot at the head for the next real turn.
-        event_id = event.get("event_id")
-        # Vision-follow (is_speech false) must not retire in-flight VAD keys.
-        cut = _last_speech_input_id(state) if event.get("is_speech") is not False else ""
-        pending = _pending_client_commits(state)
-        pending.append((event_id if isinstance(event_id, str) and event_id else "", frame, cut))
+            _reset_tool_turn(state, frame=frame)
+            pending.append(_PendingCommit(commit_id, frame, speech_cut=cut))
         return False
     if event.get("type") == "input_audio_buffer.clear":
         state.pop("last_append", None)
@@ -237,20 +241,25 @@ def _note_client_event(state: dict[str, Any], event: dict[str, Any]) -> bool:
         return False
     frames = event.get("video_frames")
     frame = next((f for f in reversed(frames) if isinstance(f, str) and f), "") if isinstance(frames, list) else ""
-    if event.get("is_speech") is False:
-        if frame:
-            state["observation_frame"] = frame
-        return False
     if not frame:
         event_id = event.get("event_id")
-        if event.get("audio") and isinstance(event_id, str) and event_id and _speech_input_frames(state):
+        if (
+            event.get("is_speech") is not False
+            and event.get("audio")
+            and isinstance(event_id, str)
+            and event_id
+            and _speech_input_frames(state)
+        ):
             _speech_input_frames(state)[event_id] = ""
         return False
-    mutated = _assign_speech_append_event_id(state, event)
-    speech_id = event["event_id"]
-    _speech_input_frames(state)[speech_id] = frame
-    state["speech_turn_frame"] = frame
-    state["last_append"] = (speech_id, frame)
+    mutated = _assign_append_event_id(state, event)
+    append_id = event["event_id"]
+    if event.get("is_speech") is False:
+        state["observation_frame"] = (append_id, frame)
+    else:
+        _speech_input_frames(state)[append_id] = frame
+        state["speech_turn_frame"] = frame
+        state["last_append"] = (append_id, frame)
     return mutated
 
 
@@ -340,7 +349,7 @@ def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = N
         frame = _retire_speech_cut(state, input_id)
     else:
         _, last_frame = state.pop("last_append", (None, ""))
-        frame = state.get("speech_turn_frame") or last_frame or state.pop("observation_frame", "")
+        frame = state.get("speech_turn_frame") or last_frame or state.pop("observation_frame", ("", ""))[1]
     _reset_tool_turn(state, frame=frame)
     _admitted_frame_queue(state).append(frame)
 
@@ -391,7 +400,7 @@ def _realtime_error_related_event_id(event: dict[str, Any]) -> str | None:
 
 def _reject_unadmitted_client_commit(state: dict[str, Any], event_id: str | None = None) -> None:
     """Forget a client commit the backend refused, so it cannot occupy the next response."""
-    _consume_client_commit_ack(state, event_id)
+    _consume_client_commit_ack(state, event_id, admitted=False)
     if event_id is not None and event_id in _speech_input_frames(state):
         _retire_speech_cut(state, event_id)
 
@@ -406,10 +415,17 @@ def _refuse_admitted_input(state: dict[str, Any], event_id: str | None) -> None:
     """
     if not event_id:
         return
+    observation = state.get("observation_frame")
+    if observation and observation[0] == event_id:
+        state.pop("observation_frame")
+        return
     pending = _pending_client_commits(state)
-    for index, (commit_id, _frame, _cut) in enumerate(pending):
-        if commit_id == event_id:
+    for index, commit in enumerate(pending):
+        if event_id == commit.event_id:
             pending.pop(index)
+            return
+        if event_id == commit.observation_id:
+            pending[index] = commit._replace(frame="")
             return
     _drop_discarded_speech_append(state, event_id)
 
@@ -481,7 +497,7 @@ def _event_response_id(event: dict[str, Any]) -> str | None:
 def _bind_admitted_frame(state: dict[str, Any], response_id: str | None) -> None:
     """Copy the frame of the latest commit onto a response the backend admitted.
 
-    Client commits rotate ``turn_frame`` before the backend decides whether
+    Speech commits rotate ``turn_frame`` before the backend decides whether
     to submit them. A video-only commit that stays unsubmitted therefore leaves
     the previous response's frame alone. Each pending commit stores its own
     snapshot, so a later commit cannot replace the item the model already saw.

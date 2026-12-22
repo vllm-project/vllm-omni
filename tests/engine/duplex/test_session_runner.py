@@ -4829,8 +4829,8 @@ async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refused", [False, True])
-async def test_empty_observation_does_not_commit_speech(refused: bool) -> None:
+@pytest.mark.parametrize("refusal", ["missing", "admission", "runner"])
+async def test_empty_observation_does_not_commit_speech(refusal: str) -> None:
     from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
 
     mic = replace(append_audio(samples=3200, event_id="mic"), video_frames=(_aura_frame("red"),))
@@ -4843,10 +4843,21 @@ async def test_empty_observation_does_not_commit_speech(refused: bool) -> None:
         runtime_config=DuplexSessionRuntimeConfig(max_pending_input_bytes_per_session=limit),
     )
     try:
+        observation = commands.AppendAudio(video_frames=(_aura_frame("blue"),), is_speech=False, event_id="frame")
+        if refusal == "runner":
+            h.runner.control._detector = _speech_then_stop()
         started = find(await h.run(mic), "input_audio_buffer.speech_started")
-        if refused:
-            observation = commands.AppendAudio(video_frames=(_aura_frame("blue"),), is_speech=False, event_id="frame")
-            assert find(await h.run(observation), "error").code == "input_backpressure"
+        if refusal != "missing":
+            config = h.manager.runtime_config
+            if refusal == "runner":
+                h.manager.runtime_config = replace(
+                    config, max_pending_input_bytes_per_session=limit + len(observation.video_frames[0])
+                )
+            h.submit(observation)
+            h.manager.runtime_config = replace(config, max_pending_input_bytes_per_session=limit - 1)
+            assert find(await h.settle(), "error").code == "input_backpressure"
+            h.manager.runtime_config = config
+            assert not h.runner._require_projector().input_audio_buffer_has_independent_video
 
         events = await h.run(commands.Commit(is_speech=False, create_response=True, event_id="camera"))
         assert types(events) == ["error"]

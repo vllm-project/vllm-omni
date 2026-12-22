@@ -1028,6 +1028,82 @@ async def test_no_response_vad_commit_drains_completed_speech_jpegs() -> None:
     assert state["speech_turn_frame"] == "frame-e3"
 
 
+@pytest.mark.parametrize("next_turn", ["client", "server", "newer"])
+def test_refused_observation_drops_only_its_own_frame(next_turn: str) -> None:
+    state = _proxy_state()
+    old = {"type": "input_audio_buffer.append", "is_speech": False, "video_frames": ["image"]}
+    assert server._note_client_event(state, old)
+    if next_turn == "newer":
+        server._note_client_event(state, {**old, "event_id": "new"})
+    server._refuse_admitted_input(state, old["event_id"])
+    if next_turn == "server":
+        server._admit_server_commit(state)
+    else:
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "next"})
+        server._admit_server_commit(state, {"event": {"realtime_event_id": "next"}})
+    assert state["admitted_frames"] == ["image" if next_turn == "newer" else ""]
+
+
+def test_generic_commit_uses_acknowledged_speech_instead_of_a_later_observation() -> None:
+    state = _proxy_state()
+    _note_speech_appends(state, [("mic", "speech")])
+    server._note_client_event(
+        state, {"type": "input_audio_buffer.append", "is_speech": False, "video_frames": ["camera"]}
+    )
+    server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "c"})
+    server._admit_server_commit(state, {"event": {"realtime_event_id": "c", "input_event_id": "mic"}})
+    assert state["admitted_frames"] == ["speech"]
+    assert state["turn_frame"] == "speech"
+    assert not state["speech_input_frames"] and not state["speech_turn_frame"]
+
+
+def test_admitted_observation_resets_tools_even_with_another_observation_pending() -> None:
+    state = _proxy_state()
+    state.update(count=server._MAX_TOOL_FOLLOWUPS, final_answer=True)
+    for frame in ("A", "B"):
+        server._note_client_event(
+            state, {"type": "input_audio_buffer.append", "video_frames": [frame], "is_speech": False}
+        )
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": frame, "is_speech": False})
+    server._admit_server_commit(state, {"event": {"realtime_event_id": "A"}})
+    server._reject_unadmitted_client_commit(state, "B")
+    assert state["gen"] == 1 and state["count"] == 0 and not state["final_answer"]
+    assert state["turn_frame"] == "A"
+
+
+def test_refused_camera_append_does_not_remove_a_later_admitted_commit() -> None:
+    state = _proxy_state()
+    state["turn_frame"] = "unrelated"
+    for frame in ("A", "B"):
+        server._note_client_event(
+            state, {"type": "input_audio_buffer.append", "video_frames": [frame], "event_id": frame, "is_speech": False}
+        )
+    server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "c", "is_speech": False})
+    server._refuse_admitted_input(state, "B")
+    server._admit_server_commit(state, {"event": {"realtime_event_id": "c"}})
+    server._bind_admitted_frame(state, "r")
+    assert server._frame_for_response(state, "r") == ""
+    assert state["gen"] == 1
+
+
+@pytest.mark.asyncio
+async def test_refusal_after_observation_commit_keeps_active_tool_turn() -> None:
+    async with _frame_proxy() as (backend, state, seen):
+        state.update(turn_frame="active", count=2)
+        server._note_client_event(
+            state, {"type": "input_audio_buffer.append", "is_speech": False, "video_frames": ["bad"], "event_id": "obs"}
+        )
+        server._note_client_event(state, {"type": "input_audio_buffer.commit", "is_speech": False, "event_id": "c"})
+        backend.push({"type": "error", "error": {"code": "input_backpressure", "event_id": "obs"}})
+        backend.push({"type": "error", "error": {"code": "input_audio_buffer_empty", "event_id": "c"}})
+        backend.push({"type": "response.created", "response_id": "still-active"})
+        backend.push(_call_event("call", "still-active"))
+        await _settle()
+        assert seen == ["active"]
+        assert state["gen"] == 0 and state["count"] == 3
+        assert not state["client_commit_ack_ids"]
+
+
 @pytest.mark.parametrize("after", ["", "B"])
 def test_clear_drops_only_the_pre_clear_observation(after: str) -> None:
     state = _proxy_state()
@@ -1038,7 +1114,8 @@ def test_clear_drops_only_the_pre_clear_observation(after: str) -> None:
         server._note_client_event(state, {**observation, "video_frames": [after]})
     server._clear_speech_input_frames(state)
     server._note_client_event(state, {"type": "input_audio_buffer.commit", "event_id": "next"})
-    assert state["turn_frame"] == after
+    server._admit_server_commit(state, {"event": {"realtime_event_id": "next"}})
+    assert state["admitted_frames"] == [after]
 
 
 @pytest.mark.parametrize("client_commit", [True, False])

@@ -297,6 +297,10 @@ def _is_vision_unit(payload: dict[str, object]) -> bool:
     return bool(payload.get("video_frames")) and not payload.get("audio")
 
 
+def _restore_buffer_flags(projector: RealtimeProjectionState, flags: tuple[bool, bool]) -> None:
+    projector.input_audio_buffer_has_audio, projector.input_audio_buffer_has_independent_video = flags
+
+
 class DuplexSessionRunner:
     """Owns one ``DuplexEngineSession`` on the orchestrator loop (see module docstring)."""
 
@@ -2354,10 +2358,7 @@ class DuplexSessionRunner:
             action = decision.get("action")
             if action == "drop":
                 if any(buffer_flags):
-                    (
-                        projector.input_audio_buffer_has_audio,
-                        projector.input_audio_buffer_has_independent_video,
-                    ) = buffer_flags
+                    _restore_buffer_flags(projector, buffer_flags)
                 else:
                     duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
                     self._emit_events(discard_pending_input_audio(projector, duration_ms))
@@ -2392,16 +2393,14 @@ class DuplexSessionRunner:
                 # Keep ``had_non_speech``: an audio-only silent append still
                 # marks a turn the following empty commit can ack. Roll back
                 # ``has_audio`` so a discarded VAD JPEG cannot become committable.
-                (
-                    projector.input_audio_buffer_has_audio,
-                    projector.input_audio_buffer_has_independent_video,
-                ) = buffer_flags
+                _restore_buffer_flags(projector, buffer_flags)
                 self._emit_silence_or_noise_listen(event)
                 await self._maybe_commit_vad_turn(vad_result)
                 return
         if overlap_policy.should_force_listen_for_auto_response_overlap(event, payload, auto_responds=auto_responds):
             payload["force_listen"] = True
         if self._input_clock is not None and video_frames and (defer_append or not auto_responds):
+            _restore_buffer_flags(projector, buffer_flags)
             self._refuse_append(
                 "invalid_input_modality", "Clocked video requires automatic streaming input", event, reset_detector=True
             )
@@ -2424,6 +2423,7 @@ class DuplexSessionRunner:
             release_queued_input()
         try:
             if not session.reserve_input_bytes(input_bytes, limit=limit):
+                _restore_buffer_flags(projector, buffer_flags)
                 self._refuse_append(
                     "input_backpressure",
                     "Duplex session pending input exceeds server limit",
@@ -2442,6 +2442,7 @@ class DuplexSessionRunner:
             )
         except ValueError as exc:
             session.release_input_bytes(input_bytes)
+            _restore_buffer_flags(projector, buffer_flags)
             self._refuse_append("bad_event", str(exc), event, reset_detector=True)
             return
         # Only audio the buffer actually took counts as input for the next commit.
@@ -2461,7 +2462,7 @@ class DuplexSessionRunner:
             if pending_delta > 0 and not session.reserve_input_bytes(pending_delta, limit=limit):
                 if pcm_reservation is not None:
                     pcm_reservation.rollback()
-                # The audio is already in the commit buffer: an error, not a refusal.
+                    _restore_buffer_flags(projector, buffer_flags)
                 self._emit_error(
                     "input_backpressure",
                     "Duplex session pending input exceeds server limit",
