@@ -14,25 +14,36 @@
 
 Use the duplex profile for continuous camera observations, session memory and
 client-side tool delegation. For one request at a time, use the
-[native multi-stage pipeline](#native-multi-stage-pipeline-experimental).
+[native multi-stage pipeline](#native-multi-stage-pipeline).
 
 Clients migrating from the retired JoyVL HTTP server should open one Realtime
 session per interaction and send the observation events below. Replace the
 per-frame `x-session-id` and `interaction` response handling with session and
-response events. The old persona and reset routes are unavailable.
+response events:
+
+- **Text-only output** (matching the retired HTTP server): request
+  `"modalities": ["text"]` in `session.update` (or `modalities=("text",)` in
+  `SessionConfig`) so JoyAI completes directly with text, skips Talker/Code2Wav,
+  and does not wait for audio playback acknowledgements before the next observation.
+- **Custom persona / system prompt**: pass standing tasks in `session.instructions`,
+  or override the default system prompt via `session.extra_body.joyai_system_prompt`.
+- **Reset**: close the current Realtime session (`session.close` or disconnect) and
+  open a new session.
 
 ## Environment
 
 - OS: Linux
 - Python: 3.10+
-- Hardware: The bundled profiles place all stages on one GPU. See the
-  [RTX PRO 6000 recipe](./JoyAI-VL-Interaction-RTX-PRO-6000.md) for a tested configuration.
+- Hardware: The bundled profiles place all stages on one GPU (80 GB+ recommended;
+  67.1 GiB peak measured for the 3-stage visual duplex profile on a 96 GB card). See
+  the [RTX PRO 6000 recipe](./JoyAI-VL-Interaction-RTX-PRO-6000.md) for a tested
+  configuration.
 - vLLM / vLLM-Omni: versions from your current checkout
 
 ## Unified Realtime Session (text/video)
 
-An opt-in profile connects JoyAI to the shared Session runtime and Realtime
-client. It uses the existing JoyAI → Qwen3-TTS CustomVoice → Code2Wav pipeline.
+The duplex profile connects JoyAI to the shared Session runtime and Realtime
+client, using the JoyAI → Qwen3-TTS CustomVoice → Code2Wav pipeline.
 
 The native turn and duplex profiles use Model Runner V2 for every stage on CUDA,
 including Qwen3-ASR in the speech-input profile. The visual duplex profile (`joyai_vl_interaction_duplex.yaml`)
@@ -53,8 +64,29 @@ vllm serve jdopensource/JoyAI-VL-Interaction-Preview --omni \
   --port 8099
 ```
 
-Connect to `ws://localhost:8099/v1/realtime?duplex=1`. Set the task with
-`session.update.instructions` or a user `conversation.item.create` text item.
+Connect to `ws://localhost:8099/v1/realtime?duplex=1` and open the session with
+`session.update` (set the task with `instructions` or a user `conversation.item.create`
+text item).
+
+For **text-only** observations (such as clients migrating from the retired HTTP server),
+request `["text"]` output modalities so responses finish at JoyAI without running
+Talker/Code2Wav or requiring audio playback acknowledgements:
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "modalities": ["text"],
+    "instructions": "Tell me when the pot starts smoking.",
+    "extra_body": {"auto_response": false}
+  }
+}
+```
+
+To enable **spoken audio + text** replies, set `"modalities": ["audio", "text"]`
+(or omit `"modalities"` to use the default). Optionally set
+`"joyai_system_prompt"` inside `extra_body` to replace the default system prompt.
+
 For each camera observation, send these events:
 
 ```json
@@ -62,13 +94,20 @@ For each camera observation, send these events:
 {"type":"input_audio_buffer.commit","final":true,"create_response":true}
 ```
 
-The shared Python `DuplexClient` supports the same flow with
-`SessionConfig(auto_response=False, instructions="Tell me when the pot starts smoking.")`,
-`append_audio(b"", video_frames=[frame])`, and `commit(create_response=True)`.
+The shared Python `DuplexClient` supports both modes with
+`append_audio(b"", video_frames=[frame])` and `commit(create_response=True)`:
+
+- **Text-only**: `SessionConfig(modalities=("text",), auto_response=False, instructions="Tell me when the pot starts smoking.")`
+- **Audio + text** (`SessionConfig` default): `SessionConfig(modalities=("audio", "text"), auto_response=False, instructions="Tell me when the pot starts smoking.")`
+
 The client controls observation cadence; each commit submits the latest pending
-camera frame. A silent decision completes the response with empty output. A spoken
-decision produces text and audio, followed by `response.done`. Playback acknowledgements,
-`response.cancel`, `session.close`, and reconnect use the shared Session lifecycle.
+camera frame. A silent decision completes the response with empty output. With
+`modalities=("text",)`, a spoken decision returns assistant text directly and
+completes with `response.done` without waiting for playback acknowledgements. With
+`modalities=("audio", "text")`, a spoken decision produces text and audio followed by
+`response.done`, and playback acknowledgement is required before the next camera
+commit. `response.cancel`, `session.close`, and reconnect use the shared Session
+lifecycle.
 
 The visual profile runs observations sequentially. Text streams as it is generated,
 and the Talker streams codec frames to Code2Wav during synthesis. Incoming frames
@@ -144,13 +183,15 @@ JoyAI prompts, so the model can answer it in a following observation.
 Two behaviours to plan for in a client:
 
 - A delegating observation publishes **two** terminal responses: the synthesised
-  function-call response and the spoken one. The note's audio belongs to the spoken
-  response, so its playback acknowledgement must name that `response_id`; acking the
-  function-call response is refused with `playback_item_not_found`.
+  function-call response and the note response. When `"audio"` output is enabled, the
+  note's audio belongs to that note response, so its playback acknowledgement must
+  name that `response_id`; acking the function-call response is refused with
+  `playback_item_not_found`.
 - The duplex profile is serial: the next camera commit is admitted only after the
-  note's playback is acknowledged in full. Ask the model to answer once the helper has
-  replied (a short user turn such as "Answer now with the result you received."), which
-  is what makes a delegated answer spoken.
+  note response completes (and, with `"audio"` output, its playback is acknowledged in
+  full). Ask the model to answer once the helper has replied (a short user turn such
+  as "Answer now with the result you received."), which is what makes a delegated
+  answer spoken.
 
 ### Browser client
 
@@ -174,7 +215,7 @@ in VAD mode. Starting speech clears queued reply audio immediately, including
 after reply generation has completed. Use push-to-talk for continuous camera
 observations between utterances.
 
-## Native multi-stage pipeline (experimental)
+## Native multi-stage pipeline
 
 The turn-based profile generates speech for a single request.
 
