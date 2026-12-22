@@ -740,6 +740,7 @@ def register_stage_with_omni_master(
     coordinator: DPCoordinator | None = None,
     replica_id: int | None = 0,
     replica_bind_address: str | None = None,
+    deadline: float | None = None,
 ) -> StageRegistrationResponse:
     """Register a stage with the omni master server.
 
@@ -774,10 +775,15 @@ def register_stage_with_omni_master(
                 replica_bind_address = _detect_local_bind_address(omni_master_address, omni_master_port)
             payload["replica_bind_address"] = replica_bind_address
 
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"Stage {omni_stage_id} initialization deadline expired before registration")
             reg_sock.send(msgspec.msgpack.encode(payload))
             timeout_ms = _DEFAULT_STARTUP_TIMEOUT_S * 1_000
+            if deadline is not None:
+                timeout_ms = max(0, int((deadline - time.monotonic()) * 1_000))
             if not reg_sock.poll(timeout=timeout_ms):
-                raise RuntimeError(
+                error = RuntimeError if deadline is None else TimeoutError
+                raise error(
                     f"Timed out waiting for registration "
                     f"response from OmniMasterServer "
                     f"({omni_master_address}:{omni_master_port}) "
@@ -1379,8 +1385,6 @@ def launch_headless_llm_replica(
     by_device = dict(zip(devices, fds))
     locks = stage_init_utils.HeadlessInitLocks([[by_device[d] for d in group] for group in slices])
     with contextlib.closing(locks):
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Stage {stage_id} initialization deadline expired before registration")
         response = register_stage_with_omni_master(
             omni_master_address=omni_master_address,
             omni_master_port=omni_master_port,
@@ -1389,10 +1393,13 @@ def launch_headless_llm_replica(
             coordinator=coordinator,
             replica_id=None,
             replica_bind_address=replica_bind_address,
+            deadline=deadline,
         )
         if expected_deployment_id is not None:
             ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
 
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Stage {stage_id} initialization deadline expired before engine spawn")
         manager = StageEngineCoreProcManager(
             local_engine_count=local_engine_count,
             start_index=dp_rank,

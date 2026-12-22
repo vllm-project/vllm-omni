@@ -558,7 +558,7 @@ class OmniServeCommand(CLISubcommand):
             default=300,
             help=(
                 "The timeout for initializing a single stage in seconds (default: 300). "
-                "Headless LLM stages share this budget between deployment ID lookup and device lock acquisition."
+                "Headless LLM stages share this budget across deployment ID lookup, device locks and registration."
             ),
         )
         omni_config_group.add_argument(

@@ -457,3 +457,59 @@ def test_local_lock_selection_uses_local_dp_width(launch_runtime, local_dp, expe
         assert len(fds) == len(expected)
     finally:
         stage_init_utils.release_device_locks(fds)
+
+
+@pytest.mark.parametrize("delay_reply", [True, False], ids=["waiting-for-master", "before-spawn"])
+def test_headless_registration_deadline_releases_devices(launch_runtime, monkeypatch, mocker, delay_reply):
+    from vllm_omni.engine import stage_engine_startup as startup
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setenv(current_omni_platform.device_control_env_var, "0")
+    manager = mocker.patch("vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager")
+    master = startup.OmniMasterServer("127.0.0.1", get_open_port(), [1])
+    release_reply = threading.Event()
+    received = threading.Event()
+    replied = threading.Event()
+    handle = master._handle_registration
+
+    def delay(socket):
+        received.set()
+        release_reply.wait(timeout=3)
+        replied.set()
+        return handle(socket)
+
+    if delay_reply:
+        monkeypatch.setattr(master, "_handle_registration", delay)
+    else:
+        clock = mocker.patch.object(startup, "time")
+        clock.monotonic.return_value = 0
+        register = startup.register_stage_with_omni_master
+
+        def late_return(**kwargs):
+            response = register(**kwargs)
+            clock.monotonic.return_value = 1
+            return response
+
+        monkeypatch.setattr(startup, "register_stage_with_omni_master", late_return)
+
+    master.start()
+    try:
+        with pytest.raises(TimeoutError, match="registration|spawn"):
+            startup.launch_headless_llm_replica(
+                vllm_config=VllmConfig(),
+                executor_class=object,
+                log_stats=False,
+                omni_master_address="127.0.0.1",
+                omni_master_port=master.port,
+                stage_id=1,
+                stage_config={"stage_id": 1},
+                stage_init_timeout=0.5,
+            )
+        manager.assert_not_called()
+        _assert_devices_unlocked("0")
+        if delay_reply:
+            assert received.is_set()
+            assert not replied.is_set()
+    finally:
+        release_reply.set()
+        master.stop()

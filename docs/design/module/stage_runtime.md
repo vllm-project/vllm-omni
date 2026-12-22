@@ -94,6 +94,9 @@ registering the replica. If either launcher cannot acquire the full set,
 it releases any partial acquisition and stops. A failed headless lock
 attempt leaves the replica slot available for retry. The head stays in
 its bounded registration wait without entering the EngineCore handshake.
+The launcher uses the same deadline for the registration reply and checks
+it again before spawning. If the reply times out, the launcher releases
+the locks. The master may already have recorded the registration.
 
 After registration, the headless launcher passes the locked file descriptors
 to the EngineCore children and closes its copies. Each child releases its
