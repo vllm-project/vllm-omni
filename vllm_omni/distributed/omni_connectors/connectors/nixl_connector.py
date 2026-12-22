@@ -258,6 +258,8 @@ class NixlConnector(OmniConnectorBase):
         if self._closed or getattr(self, "_closing", False):
             raise RuntimeError("Cannot put data: NixlConnector is closed")
 
+        registered_descs: list[Any] = []
+        committed = False
         try:
             self._cleanup_expired_pending()
             kind = _KIND_TENSORS
@@ -285,27 +287,19 @@ class NixlConnector(OmniConnectorBase):
                 grouped_tensors.setdefault(memory_type, []).append((tensor_index, tensor))
 
             descriptor_groups = []
-            registered_descs = []
-            try:
-                for memory_type, indexed_tensors in grouped_tensors.items():
-                    tensor_indices = [tensor_index for tensor_index, _ in indexed_tensors]
-                    regions = [self._tensor_region(tensor) for _, tensor in indexed_tensors]
-                    reg_descs = self._agent.get_reg_descs(regions, memory_type)
-                    self._agent.register_memory(reg_descs, backends=self._backends)
-                    registered_descs.append(reg_descs)
-                    descriptor_groups.append(
-                        {
-                            "memory_type": memory_type,
-                            "tensor_indices": tensor_indices,
-                            "regions": regions,
-                        }
-                    )
-            except Exception:
-                for reg_descs in registered_descs:
-                    self._safe_call(self._agent.deregister_memory, reg_descs)
-                raise
-            with self._state_lock:
-                self._registered_descs.extend(registered_descs)
+            for memory_type, indexed_tensors in grouped_tensors.items():
+                tensor_indices = [tensor_index for tensor_index, _ in indexed_tensors]
+                regions = [self._tensor_region(tensor) for _, tensor in indexed_tensors]
+                reg_descs = self._agent.get_reg_descs(regions, memory_type)
+                self._agent.register_memory(reg_descs, backends=self._backends)
+                registered_descs.append(reg_descs)
+                descriptor_groups.append(
+                    {
+                        "memory_type": memory_type,
+                        "tensor_indices": tensor_indices,
+                        "regions": regions,
+                    }
+                )
 
             size = sum(spec["size"] for spec in tensor_specs)
             metadata = {
@@ -322,9 +316,6 @@ class NixlConnector(OmniConnectorBase):
             with self._state_lock:
                 previous = self._pending.get(put_key)
                 if previous is not None and previous.claims:
-                    for descs in registered_descs:
-                        self._safe_call(self._agent.deregister_memory, descs)
-                        self._registered_descs.remove(descs)
                     raise RuntimeError(f"Cannot replace claimed NIXL payload {put_key}")
                 previous = self._take_pending(put_key)
                 if previous is not None:
@@ -336,6 +327,8 @@ class NixlConnector(OmniConnectorBase):
                 )
                 metadata["generation"] = pending.generation
                 self._pending[put_key] = pending
+                self._registered_descs.extend(registered_descs)
+                committed = True
                 if self._serving_handshake:
                     self._published[put_key] = metadata
             self._lease_wakeup.set()
@@ -344,6 +337,9 @@ class NixlConnector(OmniConnectorBase):
             logger.debug("NixlConnector put %s->%s key=%s size=%d", from_stage, to_stage, put_key, size)
             return True, size, metadata
         except Exception:
+            if not committed:
+                for reg_descs in registered_descs:
+                    self._safe_call(self._agent.deregister_memory, reg_descs)
             self._metrics["errors"] += 1
             logger.error("NixlConnector put failed for %s", put_key, exc_info=True)
             return False, 0, None

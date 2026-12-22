@@ -1200,6 +1200,44 @@ def test_partial_group_registration_failure_rolls_back(producer, monkeypatch):
     assert "req-partial" not in producer._pending
 
 
+@pytest.mark.parametrize("group_count", [1, 2])
+def test_agent_metadata_failure_rolls_back_registrations(producer, monkeypatch, group_count):
+    monkeypatch.setattr(
+        producer,
+        "_resolve_memory_type",
+        lambda tensor: "DRAM" if group_count == 1 or tensor.dtype == torch.uint8 else "VRAM",
+    )
+    registered = []
+    deregistered = []
+    original_deregister = producer._agent.deregister_memory
+
+    def fail_metadata():
+        registered.extend(producer._agent.registered)
+        raise RuntimeError("agent metadata failed")
+
+    def deregister(descs):
+        deregistered.append(descs)
+        original_deregister(descs)
+
+    monkeypatch.setattr(producer._agent, "get_agent_metadata", fail_metadata)
+    monkeypatch.setattr(producer._agent, "deregister_memory", deregister)
+
+    assert producer.put("0", "1", "req-metadata-failure", [torch.ones(2, dtype=torch.uint8), torch.ones(4)]) == (
+        False,
+        0,
+        None,
+    )
+    assert len(registered) == group_count
+    assert deregistered == registered
+    assert producer._agent.registered == []
+    assert producer._registered_descs == []
+    assert producer._pending == {}
+    assert producer._published == {}
+    producer.cleanup("req-metadata-failure")
+    producer.close()
+    assert deregistered == registered
+
+
 def test_reusing_put_key_releases_previous_registration(producer):
     producer.put("0", "1", "req-reuse", torch.zeros(2))
     previous_registration = producer._agent.registered[0]
