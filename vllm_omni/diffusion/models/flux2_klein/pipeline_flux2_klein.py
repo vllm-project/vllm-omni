@@ -649,50 +649,24 @@ class Flux2KleinPipeline(
     def prepare_mask_latents(
         self,
         mask,
-        masked_image,
         batch_size,
-        num_channels_latents,
-        num_images_per_prompt,
         height,
         width,
         dtype,
         device,
-        generator,
-    ):
+    ) -> torch.Tensor:
         height = 2 * (int(height) // (self.vae_scale_factor * 2))
         width = 2 * (int(width) // (self.vae_scale_factor * 2))
         mask = torch.nn.functional.interpolate(mask, size=(height, width))
         mask = mask.to(device=device, dtype=dtype)
 
-        batch_size = batch_size * num_images_per_prompt
-
-        if masked_image is not None:
-            masked_image = masked_image.to(device=device, dtype=dtype)
-            if masked_image.shape[1] != num_channels_latents:
-                masked_image_latents = self._encode_vae_image(image=masked_image, generator=generator)
-            else:
-                masked_image_latents = masked_image
-        else:
-            masked_image_latents = None
-
         if mask.shape[0] < batch_size:
             if not batch_size % mask.shape[0] == 0:
                 raise ValueError("The passed mask and the required batch size don't match.")
             mask = mask.repeat(batch_size // mask.shape[0], 1, 1, 1)
-        if masked_image_latents is not None and masked_image_latents.shape[0] < batch_size:
-            if not batch_size % masked_image_latents.shape[0] == 0:
-                raise ValueError("The passed mask and the required batch size don't match.")
-            masked_image_latents = masked_image_latents.repeat(batch_size // masked_image_latents.shape[0], 1, 1, 1)
-
-        if masked_image_latents is not None:
-            masked_image_latents = masked_image_latents.to(device=device, dtype=dtype)
-            masked_image_latents = self._pack_latents(masked_image_latents)
 
         mask = mask.repeat(1, self.latent_channels, 1, 1)
-        mask = self._patchify_latents(mask)
-        mask = self._pack_latents(mask)
-
-        return mask, masked_image_latents
+        return self._pack_latents(self._patchify_latents(mask))
 
     def check_inputs(
         self,
@@ -906,8 +880,6 @@ class Flux2KleinPipeline(
         if mask_image is not None and (image is None or (isinstance(image, list) and len(image) == 0)):
             raise ValueError("image must be provided when using mask_image for inpainting")
 
-        init_image = condition_images[0] if condition_images else None
-
         # 5. prepare latent variables
         num_channels_latents = self.transformer.config.in_channels // 4
         latents, latent_ids = self.prepare_latents(
@@ -983,21 +955,13 @@ class Flux2KleinPipeline(
             mask_condition = self.mask_processor.preprocess(
                 mask_image, height=height, width=width, resize_mode=resize_mode, crops_coords=crops_coords
             )
-            if init_image is not None:
-                masked_image = init_image * (mask_condition < 0.5).to(init_image.dtype)
-            else:
-                masked_image = None
-            mask, _ = self.prepare_mask_latents(
+            mask = self.prepare_mask_latents(
                 mask_condition,
-                masked_image,
-                batch_size,
-                self.latent_channels,
-                num_images_per_prompt,
+                batch_size * num_images_per_prompt,
                 height,
                 width,
                 prompt_embeds.dtype,
                 device,
-                generator,
             )
         # 6. Prepare timesteps
         sigmas = np.linspace(1.0, 1 / num_inference_steps, num_inference_steps) if sigmas is None else sigmas

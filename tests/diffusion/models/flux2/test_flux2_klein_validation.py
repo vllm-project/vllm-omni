@@ -3,11 +3,18 @@
 
 import pytest
 import torch
+from diffusers import FlowMatchEulerDiscreteScheduler
+from diffusers.image_processor import VaeImageProcessor
+from PIL import Image
 
 from vllm_omni.diffusion.models.flux2_klein.pipeline_flux2_klein import (
+    Flux2ImageProcessor,
     Flux2KleinPipeline,
 )
+from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -91,3 +98,44 @@ def test_check_inputs_rejects_empty_output_grid(height, width, dimension):
 @pytest.mark.parametrize(("height", "width"), [(16, 16), (205, 333), (None, None)])
 def test_check_inputs_accepts_nonempty_or_default_dimensions(height, width):
     _make_pipeline().check_inputs(prompt="valid prompt", height=height, width=width)
+
+
+@pytest.mark.parametrize("inpaint", [True, False])
+def test_edit_encodes_only_the_source_image(mocker, inpaint):
+    pipe = _make_pipeline()
+    torch.nn.Module.__init__(pipe)
+    pipe._execution_device = torch.device("cpu")
+    pipe.latent_channels = 2
+    pipe.image_processor = Flux2ImageProcessor(vae_scale_factor=16)
+    pipe.mask_processor = VaeImageProcessor(
+        vae_scale_factor=16, do_normalize=False, do_binarize=True, do_convert_grayscale=True
+    )
+    pipe.scheduler = FlowMatchEulerDiscreteScheduler()
+    pipe.transformer = mocker.Mock(dtype=torch.float32)
+    pipe.transformer.config.in_channels = 8
+    pipe.vae = mocker.Mock(dtype=torch.float32, bn=torch.nn.BatchNorm2d(8))
+    pipe.vae.config.batch_norm_eps = 0.0
+    pipe.encode_prompt = mocker.Mock(return_value=(torch.zeros(1, 1, 1), None))
+    pipe.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, 8)
+    pipe.predict_noise_maybe_with_cfg = mocker.Mock(return_value=torch.zeros(2, 16, 8))
+    pipe.scheduler_step_maybe_with_cfg = lambda noise, *_: noise
+
+    media = {"image": Image.new("RGB", (64, 64), "white")}
+    if inpaint:
+        mask = Image.new("L", (64, 64))
+        mask.paste(255, (0, 0, 32, 64))
+        media["mask_image"] = mask
+    params = OmniDiffusionSamplingParams(
+        height=64, width=64, num_inference_steps=1, num_outputs_per_prompt=2, output_type="latent", seed=42
+    )
+    req = OmniDiffusionRequest(
+        prompt={"prompt": "paint", "multi_modal_data": media}, sampling_params=params, request_id="edit"
+    )
+    output = pipe.forward(DiffusionRequestBatch([req])).output
+
+    pipe.vae.encode.assert_called_once()
+    torch.testing.assert_close(pipe.vae.encode.call_args.args[0], torch.ones(1, 3, 64, 64))
+    expected = torch.zeros(2, 2, 8, 8)
+    if inpaint:
+        expected[..., 4:] = 1
+    torch.testing.assert_close(output, expected)
