@@ -18,10 +18,7 @@ from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPi
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-from vllm_omni.model_executor.models.minimax_h3.checkpoint import (
-    require_minimax_h3_component_tree,
-    resolve_minimax_h3_partition,
-)
+from vllm_omni.model_executor.models.minimax_h3.checkpoint import resolve_minimax_h3_partition
 
 from .latent_cache import trim_decoded_overlap
 from .lightvae import resolve_h3_lightvae_decoder_path
@@ -40,7 +37,6 @@ def resolve_minimax_h3_decoder_model_path(
     revision: str | None,
     task_type: str | None,
 ) -> str:
-    require_minimax_h3_component_tree(model)
     partition = resolve_minimax_h3_partition(model, task_type, auto_partition="fl2va")
     subdir = "Ref2VA" if partition == "ref2va" else "FL2VA"
     path = Path(model)

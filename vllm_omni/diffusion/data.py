@@ -2024,7 +2024,7 @@ class OmniDiffusionConfig:
         """
         from vllm.transformers_utils.config import get_hf_file_to_dict
 
-        from vllm_omni.diffusion.registry import native_single_file_transformer_config, resolve_native_single_file
+        from vllm_omni.diffusion.registry import resolve_native_single_file, single_file_config
         from vllm_omni.diffusion.utils.hf_utils import (
             _looks_like_flux3,
             get_diffusion_model_index,
@@ -2035,22 +2035,13 @@ class OmniDiffusionConfig:
 
         native_single_file_model = resolve_native_single_file(self.model_class_name)
         if self.is_single_file and native_single_file_model is not None:
-            tf_config = native_single_file_transformer_config(native_single_file_model, self.model)
-            if tf_config is not None and (
-                self.diffusion_load_format != "default" or "pipeline_class" in (self.custom_pipeline_args or {})
-            ):
-                raise ValueError(
-                    f"a {native_single_file_model} single file needs the default load format "
-                    "and no pipeline_class override"
-                )
             self.diffusion_load_format = "default"
             self.model_class_name = native_single_file_model
             self.diffusers_pipeline_cls = None
-            if tf_config is None:
-                self.set_tf_model_config(TransformerConfig())
-            else:
-                self.set_tf_model_config(TransformerConfig.from_dict(tf_config))
-                self.update_multimodal_support()
+            self.set_tf_model_config(
+                TransformerConfig.from_dict(single_file_config(native_single_file_model, self.model))
+            )
+            self.update_multimodal_support()
             return
 
         try:

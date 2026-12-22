@@ -89,14 +89,12 @@ from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_fram
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError, client_error_from_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-from vllm_omni.lora.manager import LoRABackend
 from vllm_omni.lora.utils import filter_active_lora_adapters
 from vllm_omni.model_executor.model_loader.weight_utils import (
     download_weights_from_hf_specific,
 )
 from vllm_omni.model_executor.models.minimax_h3.checkpoint import (
     is_minimax_h3_modular,
-    require_minimax_h3_component_tree,
     resolve_minimax_h3_partition,
 )
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
@@ -232,7 +230,7 @@ from .regenerate import (
     resolve_regenerate_adapter,
 )
 from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
-from .single_file import resolve_minimax_h3_base_source
+from .single_file import base_source
 from .startup_lora import MiniMaxH3StartupLoRA, load_startup_peft_adapter
 from .time_request import (
     MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS,
@@ -328,18 +326,15 @@ def _resolve_minimax_h3_model_root(
 ) -> Path:
     path = Path(model)
     if path.is_dir():
-        if path.name in {"FL2VA", "Ref2VA"} and load_transformer:
+        if path.name in {"FL2VA", "Ref2VA"}:
             return path.parent
         return path
     if not load_transformer:
-        component_partition = "FL2VA"
         components = ["video_vae", "audio_vae"]
         if load_text_encoder:
             components += ["text_encoder", "tokenizer", "processor"]
-        allow_patterns = [f"{component_partition}/model_index.json"]
-        allow_patterns += [f"{component_partition}/{component}/**" for component in components]
-        if partition == "ref2va":
-            allow_patterns.append("Ref2VA/model_index.json")
+        allow_patterns = [f"{'Ref2VA' if partition == 'ref2va' else 'FL2VA'}/model_index.json"]
+        allow_patterns += [f"FL2VA/{component}/**" for component in components]
     elif is_minimax_h3_modular(model, revision):
         from vllm_omni.model_executor.models.minimax_h3.checkpoint import minimax_h3_transformer_subfolder
 
@@ -427,7 +422,6 @@ def resolve_minimax_h3_diffusion_model_path(
     task_type: str | None,
 ) -> str:
     """Resolve a repository root or Hub ID to its startup partition."""
-    require_minimax_h3_component_tree(model)
     partition = (
         "combined"
         if str(task_type or "").lower() == "combined"
@@ -934,7 +928,6 @@ class MiniMaxH3Pipeline(
     # Only distilled releases pin a schedule, so the default keeps the legacy
     # uniform path available to partially constructed pipelines.
     _base_schedule_by_partition: ClassVar[Mapping[str, DMD2SigmaSchedule | None]] = {}
-    _single_file: bool = False
     # Set from --lora-path during construction; absent means no FastH3 adapter.
     _fasth3: FastH3WeightFusion | None = None
     # Set from --lora-path when it names a VDN-H3 checkpoint directory.
@@ -999,8 +992,6 @@ class MiniMaxH3Pipeline(
 
     def _validate_diffusion_lora_load(self) -> None:
         """Reject adapters before file/tensor loading or adapter-state mutation."""
-        if self._single_file:
-            raise OmniClientError("a single-file MiniMax-H3 checkpoint does not support LoRA adapters")
         if getattr(self, "_transformer_checkpoint", None) is not None:
             raise OmniClientError("transformer_checkpoint contains merged adapters; remove runtime LoRA options")
         for name in ("transformer", "transformers_ref"):
@@ -1423,35 +1414,29 @@ class MiniMaxH3Pipeline(
             self._PROFILER_TARGETS.remove("encode_prompt")
         if not self.load_vae_encoder:
             self._PROFILER_TARGETS.remove("_encode_local_media")
-        single_file = self._single_file = Path(od_config.model).is_file()
+        checkpoint_path = Path(od_config.model)
+        single_file = checkpoint_path.is_file()
         modular = not single_file and is_minimax_h3_modular(od_config.model, od_config.revision)
         self.partition = _minimax_h3_partition_for_task(
             od_config.task_type,
             str(od_config.model),
         )
-        component_model = od_config.model
-        component_revision = od_config.revision
-        checkpoint_path = None
+        control_path = od_config.controlnet_model_path
+        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
         if single_file:
             incompatible = {
-                f"{type(self).__name__}": type(self) is not MiniMaxH3Pipeline,
                 "the combined partition (pass --task-type t2va, fl2va or ref2va)": self.partition == "combined",
-                "--controlnet-model-path": od_config.controlnet_model_path is not None,
-                "--revision (pass base_revision in --custom-pipeline-args)": od_config.revision is not None,
-                "--lora-path": od_config.lora_path is not None,
-                "--lora-backend distill": od_config.lora_backend == LoRABackend.DISTILL,
-                "transformer_checkpoint": additional_config.get("transformer_checkpoint") is not None,
-                "custom_pipeline_args.pipeline_class": "pipeline_class" in (od_config.custom_pipeline_args or {}),
+                "--controlnet-model-path": control_path,
+                "--lora-path": od_config.lora_path,
+                "transformer_checkpoint": additional_config.get("transformer_checkpoint"),
                 "minimax_h3_file_backed_offload": file_backed,
-                "minimax_h3_adaln_online": additional_config.get("minimax_h3_adaln_online", False) is not False,
-                "DiT quantization": _resolve_component_quant_config(od_config.quantization_config, "transformer"),
-                "hsdp_weight_load_strategy=pre_sharded": od_config.hsdp_weight_load_strategy == "pre_sharded",
+                "DiT quantization": requested_quant_config,
             }
             if rejected := [option for option, value in incompatible.items() if value]:
                 raise ValueError(f"a single-file MiniMax-H3 checkpoint does not support {', '.join(rejected)}")
-            checkpoint_path = Path(od_config.model).absolute()
-            component_model, component_revision = resolve_minimax_h3_base_source(od_config.custom_pipeline_args)
-        control_path = od_config.controlnet_model_path
+            component_model, component_revision = base_source(od_config.custom_pipeline_args)
+        else:
+            component_model, component_revision = od_config.model, od_config.revision
         if file_backed and (
             modular
             or self.partition != "fl2va"
@@ -1527,6 +1512,8 @@ class MiniMaxH3Pipeline(
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
             release = model_index.get("_minimax_h3") or {}
+            if single_file:
+                model_path = model_root / "FL2VA"
             vae_model_path = model_path
         partition = str(release.get("partition", "")).lower()
         expected_partition = "ref2va" if self.partition == "ref2va" else "fl2va"
@@ -1589,20 +1576,9 @@ class MiniMaxH3Pipeline(
         )
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
         if single_file:
-            model_path = model_root / "FL2VA"
-            if not model_path.is_dir():
-                raise ValueError(f"a single-file MiniMax-H3 checkpoint takes its shared components from {model_path}")
-            vae_model_path = model_path
-            encoder_model_path = model_path
-        transformer_path = (
-            self._transformer_checkpoint.path
-            if self._transformer_checkpoint is not None
-            else model_path / transformer_component
-        )
-        if checkpoint_path is not None:
             dit_source, dit_subfolder = checkpoint_path.parent, None
         elif self._transformer_checkpoint is not None:
-            dit_source, dit_subfolder = transformer_path, None
+            dit_source, dit_subfolder = self._transformer_checkpoint.path, None
         else:
             dit_source, dit_subfolder = model_path, transformer_component
         self.weights_sources = [
@@ -1612,7 +1588,7 @@ class MiniMaxH3Pipeline(
                 revision=None if dit_subfolder is None else od_config.revision,
                 prefix="transformer.",
                 fall_back_to_pt=False,
-                allow_patterns_overrides=[glob.escape(checkpoint_path.name)] if checkpoint_path is not None else None,
+                allow_patterns_overrides=[glob.escape(checkpoint_path.name)] if single_file else None,
             )
         ]
         if control_path:
@@ -1638,13 +1614,12 @@ class MiniMaxH3Pipeline(
                 )
             )
             self._dit_modules.append("transformers_ref")
-        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
         quantization_disabled = (
             isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
         )
         transformer_quant_config = resolve_h3_transformer_quant_config(
             requested_quant_config,
-            None if single_file else read_transformer_quant_metadata(transformer_path),
+            None if single_file else read_transformer_quant_metadata(dit_source / (dit_subfolder or "")),
             diffusers_weights=modular,
             runtime_lora=bool(od_config.lora_path),
             require_dense=bool(control_path),
@@ -1673,8 +1648,8 @@ class MiniMaxH3Pipeline(
             from .checkpoint_quantization import fasth3_fp8_config
 
             transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
-        packed_dit = None if single_file else model_path / transformer_component / "nvfp4_weights.safetensors"
-        if packed_dit is not None and packed_dit.is_file():
+        packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
+        if not single_file and packed_dit.is_file():
             from vllm.distributed import get_tensor_model_parallel_rank
 
             from .checkpoint_quantization import FastH3NVFP4Config
@@ -1698,13 +1673,11 @@ class MiniMaxH3Pipeline(
         if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
             raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        single_file_kwargs = {"grouped_qkv_weights": False} if single_file else {}
         with torch.device("meta") if file_backed else nullcontext():
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
                 diffusers_weights=modular,
-                **single_file_kwargs,
             )
         self.transformer._quantization_lora_error = h3_quantization_lora_error(transformer_quant_config)
         if self._fasth3_checkpoint is not None:
@@ -1863,7 +1836,6 @@ class MiniMaxH3Pipeline(
                     "video_vae_decoder",
                     str(model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors")
                     if lightvae_decoder_path is None
-                    and not single_file
                     and (model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors").is_file()
                     else None,
                 ),
@@ -1934,14 +1906,7 @@ class MiniMaxH3Pipeline(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
         )
 
-    @staticmethod
-    def _remap_ckpt_key(name: str) -> str | None:
-        """Expose curve keys to loader-owned host-weight binding plans."""
-        prefix, _, key = name.partition(".")
-        if prefix != "transformer":
-            return name
-        runtime_key = curve_runtime_key(key)
-        return None if runtime_key is None else f"{prefix}.{runtime_key}"
+    _remap_ckpt_key = staticmethod(curve_runtime_key)
 
     @staticmethod
     def _file_backed_offload_selection(

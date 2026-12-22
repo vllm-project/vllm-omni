@@ -40,21 +40,15 @@ def resolve_native_single_file(model_class_name: str | None) -> str | None:
     return None
 
 
-_NATIVE_SINGLE_FILE_TRANSFORMER_CONFIGS = {
-    "MiniMaxH3Pipeline": "vllm_omni.diffusion.models.minimax_h3.single_file.single_file_transformer_config",
+_SINGLE_FILE_CONFIGS = {
+    "MiniMaxH3Pipeline": "vllm_omni.diffusion.models.minimax_h3.single_file.transformer_config",
 }
 
 
-def header_configured_single_file(model_class_name: str | None) -> str | None:
-    """Return the canonical native pipeline when its single files carry their own DiT config."""
-    canonical = resolve_native_single_file(model_class_name)
-    return canonical if canonical in _NATIVE_SINGLE_FILE_TRANSFORMER_CONFIGS else None
-
-
-def native_single_file_transformer_config(canonical: str, path: str) -> dict[str, Any] | None:
-    """Return the DiT config a native single-file pipeline derives from its checkpoint, if it derives one."""
-    qualname = _NATIVE_SINGLE_FILE_TRANSFORMER_CONFIGS.get(canonical)
-    return None if qualname is None else resolve_obj_by_qualname(qualname)(path)
+def single_file_config(canonical: str, path: str) -> dict[str, Any]:
+    """Return the DiT config a native single-file pipeline derives from its checkpoint."""
+    qualname = _SINGLE_FILE_CONFIGS.get(canonical)
+    return {} if qualname is None else resolve_obj_by_qualname(qualname)(path)
 
 
 _DIFFUSION_MODELS = {

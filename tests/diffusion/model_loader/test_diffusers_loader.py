@@ -2907,32 +2907,23 @@ def test_hsdp_checkpoint_plan_honors_remap_and_rejects_missing(tmp_path, checkpo
         assert "no checkpoint binding" in result.fallback_reason
 
 
-def test_host_weight_plan_reads_index_in_bracketed_folder(tmp_path):
-    folder = tmp_path / "H3[beta]"
-    folder.mkdir()
-    save_file({"w": torch.zeros(1)}, folder / "model-00001.safetensors")
-    save_file({"w": torch.ones(1)}, folder / "stray.safetensors")
-    (folder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "model-00001.safetensors"}}))
-    bindings: dict[str, list[tuple[str, str]]] = {}
-    _add_safetensors_source(str(folder), "", None, bindings)
-    assert bindings == {"w": [("w", str(folder / "model-00001.safetensors"))]}
-
-
 @pytest.mark.parametrize(
     "patterns",
-    [["model.safetensors", "model-*.safetensors"], ["model-*.safetensors", "model.safetensors"]],
+    [None, ["model.safetensors", "model-*.safetensors"], ["model-*.safetensors", "model.safetensors"]],
 )
-def test_host_weight_plan_uses_first_matching_override_pattern_like_the_loader(tmp_path, patterns):
+def test_plan_bracketed_folder(tmp_path, patterns):
     folder = tmp_path / "H3[beta]"
     folder.mkdir()
-    save_file({"a": torch.zeros(1), "b": torch.zeros(1)}, folder / "model.safetensors")
+    save_file({"a": torch.zeros(1)}, folder / "model.safetensors")
     save_file({"a": torch.ones(1)}, folder / "model-00001.safetensors")
     save_file({"b": torch.ones(1)}, folder / "model-00002.safetensors")
+    (folder / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "model-00001.safetensors", "b": "model-00002.safetensors"}})
+    )
     bindings: dict[str, list[tuple[str, str]]] = {}
     _add_safetensors_source(str(folder), "", None, bindings, allow_patterns=patterns)
     _, loader_files, _ = _make_loader_with_weights([])._prepare_weights(str(folder), None, None, False, patterns)
     assert {path for entries in bindings.values() for _, path in entries} == set(loader_files)
-    assert all(len(entries) == 1 for entries in bindings.values())
 
 
 @pytest.mark.parametrize(

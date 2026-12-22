@@ -271,6 +271,7 @@ MINIMAX_H3_FP32_PARAM_NAMES = frozenset(
         "time_embedder.proj_in.bias",
         "time_embedder.proj_out.weight",
         "time_embedder.proj_out.bias",
+        "time_embedder.table",
         "final_layer.video_out.weight",
         "final_layer.video_out.bias",
         "final_layer.audio_out.weight",
@@ -806,8 +807,7 @@ class MiniMaxH3DiTModel(nn.Module):
         implementation_id="minimax-h3-dit",
         version="1",
     )
-    _grouped_qkv_weights: bool = True
-    _interpolated_time_embedding: bool = False
+    _comfy_layout: bool = False
 
     _cache_dit_adapter_config = CacheDiTAdapterConfig(
         block_forward_patterns={"blocks": ForwardPattern.Pattern_3},
@@ -944,7 +944,6 @@ class MiniMaxH3DiTModel(nn.Module):
         *,
         diffusers_weights: bool | None = None,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
-        grouped_qkv_weights: bool = True,
         attention_component: str = "transformer",
     ) -> None:
         super().__init__()
@@ -963,15 +962,14 @@ class MiniMaxH3DiTModel(nn.Module):
         from .checkpoint_quantization import FastH3NVFP4Config
 
         self._serialized_weight_map = quant_config.weight_map if isinstance(quant_config, FastH3NVFP4Config) else {}
-        self._grouped_qkv_weights = grouped_qkv_weights
         from .qat import is_serialized_mxfp4
 
         self._serialized_mxfp4 = is_serialized_mxfp4(quant_config)
         self._rope_theta = float(config_mapping.get("rope_theta", 10000.0))
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
-        self._interpolated_time_embedding = arch.adaln_curve_grid is not None
-        self._hsdp_preserve_parameter_dtypes = self._interpolated_time_embedding
+        self._comfy_layout = arch.adaln_curve_grid is not None
+        self._hsdp_preserve_parameter_dtypes = self._comfy_layout
         cache_config = getattr(od_config, "cache_config", {})
         enabled = (
             cache_config.get("minimax_h3_adaln_cache", True)
@@ -1339,10 +1337,10 @@ class MiniMaxH3DiTModel(nn.Module):
         return super()._apply(fn, recurse=recurse)
 
     def post_load_weights(self) -> None:
-        curve_weights = self._interpolated_time_embedding
         for name, param in self.named_parameters():
-            curve_fp32 = curve_weights and (name == "time_embedder.table" or ".adaln_proj.linear." in name)
-            if (name in MINIMAX_H3_FP32_PARAM_NAMES or curve_fp32) and param.dtype != _FP32_DTYPE:
+            if param.dtype != _FP32_DTYPE and (
+                name in MINIMAX_H3_FP32_PARAM_NAMES or (self._comfy_layout and ".adaln_proj.linear." in name)
+            ):
                 raise ValueError(f"{name} must stay fp32 after load, got {param.dtype}.")
         for name, buffer in self.named_buffers():
             if name in MINIMAX_H3_FP32_BUFFER_NAMES and buffer.dtype != _FP32_DTYPE:
@@ -1366,7 +1364,6 @@ class MiniMaxH3DiTModel(nn.Module):
         params.update(dict(self.named_buffers()))
         loaded: set[str] = set()
         diffusers_weights = getattr(self, "_diffusers_weights", False)
-        curve_weights = self._interpolated_time_embedding
         qkv_parts: dict[str, set[str]] = {}
         source_names: set[str] = set()
         skipped_adaln = (
@@ -1380,11 +1377,10 @@ class MiniMaxH3DiTModel(nn.Module):
             ):
                 raise ValueError("startup-merge requires original floating checkpoint weights")
             layout = "plain"
-            if curve_weights:
-                runtime_name = curve_runtime_key(name)
-                if runtime_name is None:
+            if self._comfy_layout:
+                name = curve_runtime_key(name)
+                if name is None:
                     continue
-                name = runtime_name
             if ".attn.sla_module." in name:
                 if name not in params:
                     raise ValueError(f"SLA weight has no model parameter (enable SLA_ATTN): {name}")
@@ -1416,8 +1412,6 @@ class MiniMaxH3DiTModel(nn.Module):
                 name, layout = f"{target[0]}.{kind}", target[1]
             param = params.get(name)
             if param is None:
-                if curve_weights:
-                    raise ValueError(f"unsupported H3 curve weight: {name}")
                 if diffusers_weights:
                     raise ValueError(f"Diffusers H3 weight has no model parameter: {name}")
                 if name in skipped_adaln:
@@ -1437,11 +1431,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 # parameter, including TP slicing and online quantization.
                 weight_loader(param, loaded_weight, layout)
                 qkv_parts.setdefault(name, set()).add(layout)
-            elif (
-                name.endswith(
-                    (".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale", ".attn.qkv_proj.weight_dual_scale")
-                )
-                and self._grouped_qkv_weights
+            elif not self._comfy_layout and name.endswith(
+                (".attn.qkv_proj.weight", ".attn.qkv_proj.weight_scale", ".attn.qkv_proj.weight_dual_scale")
             ):
                 # The native checkpoint groups Q/K/V per head for both the
                 # weight and its scale. Transform both before entering vLLM's

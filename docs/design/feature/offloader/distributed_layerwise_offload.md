@@ -150,9 +150,8 @@ strides. Loader-provided transforms may change strides; the result must have the
 runtime target's shape.
 A transform that changes dtype is applied when the plan is realized, so that
 tensor is a materialized host copy rather than an mmap view and costs host
-memory for its full size; transforms that keep the dtype stay deferred to
-bounded staging. Invalid transforms raise before the source weights are
-released.
+memory for its full size. Invalid transforms raise before the source weights
+are released.
 
 ```text
 Compute:    [Block N]             [Block N+1]          [Block N+2]

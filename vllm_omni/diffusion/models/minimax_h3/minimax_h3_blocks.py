@@ -814,18 +814,15 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._weight_stager = PinnedModuleStager(self.linear, device, cache_retention=BoundedAllocatorCache(device))
             self._host_signature = self._offload_signature()
 
-    def _projection_input(self, embedding: torch.Tensor) -> torch.Tensor:
-        """Return the projection input: the FP32 curve value, or SiLU of the time embedding in BF16."""
-        if self._use_adaln_curve:
-            return embedding.to(_FP32_DTYPE)
-        return nn.functional.silu(embedding).to(_BF16_DTYPE)
-
     def _project_many(self, embeddings: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         stager = self._weight_stager
         if stager is not None:
             stager.load()
         try:
-            return tuple(self.linear(self._projection_input(embedding))[0] for embedding in embeddings)
+            return tuple(
+                self.linear(embedding if self._use_adaln_curve else nn.functional.silu(embedding).to(_BF16_DTYPE))[0]
+                for embedding in embeddings
+            )
         finally:
             if stager is not None:
                 stager.offload()
@@ -834,8 +831,7 @@ class MiniMaxH3AdalnProj(nn.Module):
         if not embeddings or self._adaln_cache is None or not self._offload_weights:
             return
         self._prepare_weight_stager(next(iter(embeddings.values())).device)
-        output_dtype = _FP32_DTYPE if self._use_adaln_curve else _BF16_DTYPE
-        output_bytes_per_row = self.modality_num * self.expand_ratio * self.hidden_size * output_dtype.itemsize
+        output_bytes_per_row = self.modality_num * self.expand_ratio * self.hidden_size * _BF16_DTYPE.itemsize
         self._adaln_cache.prefill_projection(
             self._cache_name, self.linear, embeddings, self._project_many, output_bytes_per_row=output_bytes_per_row
         )

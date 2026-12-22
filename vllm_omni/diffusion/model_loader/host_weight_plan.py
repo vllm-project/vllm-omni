@@ -152,10 +152,9 @@ def _add_safetensors_source(
     indexed_keys = 0
     # Like the ordinary loader, explicit patterns replace index discovery so
     # a sidecar can be selected even when a checkpoint index is present.
+    escaped_dir = glob.escape(checkpoint_dir)
     index_files = (
-        sorted(glob.glob(os.path.join(glob.escape(checkpoint_dir), "*.safetensors.index.json")))
-        if allow_patterns is None
-        else []
+        sorted(glob.glob(os.path.join(escaped_dir, "*.safetensors.index.json"))) if allow_patterns is None else []
     )
     if index_files:
         for index_file in index_files:
@@ -177,7 +176,7 @@ def _add_safetensors_source(
     filenames: list[str] = []
     for pattern in ("*.safetensors",) if allow_patterns is None else allow_patterns:
         # Like the ordinary loader, the first pattern with matches wins.
-        filenames = sorted(glob.glob(os.path.join(glob.escape(checkpoint_dir), pattern)))
+        filenames = sorted(glob.glob(os.path.join(escaped_dir, pattern)))
         if filenames:
             break
     for filename in filenames:

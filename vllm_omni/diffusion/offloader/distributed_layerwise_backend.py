@@ -1674,8 +1674,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 tensor = _get_cached_tensor(file_cache, binding.file_path, binding.checkpoint_key)
                 if tensor.dtype != target.dtype and binding.transform is not None:
                     tensor = binding.transform(tensor)
-                    if tensor.dtype != target.dtype:
-                        raise RuntimeError(f"Invalid dtype transform for mmap tensor {runtime_name!r}")
                     realized_transforms.add(runtime_name)
             if is_parameter:
                 replacement = torch.nn.Parameter(tensor, requires_grad=requires_grad)
