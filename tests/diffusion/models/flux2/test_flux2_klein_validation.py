@@ -100,8 +100,8 @@ def test_check_inputs_accepts_nonempty_or_default_dimensions(height, width):
     _make_pipeline().check_inputs(prompt="valid prompt", height=height, width=width)
 
 
-@pytest.mark.parametrize("inpaint", [True, False])
-def test_edit_encodes_only_the_source_image(mocker, inpaint):
+@pytest.fixture
+def edit_pipeline(mocker):
     pipe = _make_pipeline()
     torch.nn.Module.__init__(pipe)
     pipe._execution_device = torch.device("cpu")
@@ -119,7 +119,12 @@ def test_edit_encodes_only_the_source_image(mocker, inpaint):
     pipe.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, 8)
     pipe.predict_noise_maybe_with_cfg = mocker.Mock(return_value=torch.zeros(2, 16, 8))
     pipe.scheduler_step_maybe_with_cfg = lambda noise, *_: noise
+    return pipe
 
+
+@pytest.mark.parametrize("inpaint", [True, False])
+def test_edit_encodes_only_the_source_image(edit_pipeline, inpaint):
+    pipe = edit_pipeline
     media = {"image": Image.new("RGB", (64, 64), "white")}
     if inpaint:
         mask = Image.new("L", (64, 64))
@@ -139,3 +144,19 @@ def test_edit_encodes_only_the_source_image(mocker, inpaint):
     if inpaint:
         expected[..., 4:] = 1
     torch.testing.assert_close(output, expected)
+
+
+def test_inpaint_rejects_swapped_source_and_output_dimensions(edit_pipeline):
+    edit_pipeline.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, 16)
+    edit_pipeline.predict_noise_maybe_with_cfg.return_value = torch.zeros(1, 32, 8)
+    media = {"image": Image.new("RGB", (128, 64)), "mask_image": Image.new("L", (128, 64))}
+    req = OmniDiffusionRequest(
+        prompt={"prompt": "paint", "multi_modal_data": media},
+        sampling_params=OmniDiffusionSamplingParams(
+            height=128, width=64, num_inference_steps=1, output_type="latent", seed=42
+        ),
+        request_id="swapped",
+    )
+
+    with pytest.raises(OmniClientError, match="inpainting"):
+        edit_pipeline.forward(DiffusionRequestBatch([req]))

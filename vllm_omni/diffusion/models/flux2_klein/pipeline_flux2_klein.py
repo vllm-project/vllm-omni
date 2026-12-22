@@ -955,6 +955,8 @@ class Flux2KleinPipeline(
             mask_condition = self.mask_processor.preprocess(
                 mask_image, height=height, width=width, resize_mode=resize_mode, crops_coords=crops_coords
             )
+            if condition_images and condition_images[0].shape[-2:] != mask_condition.shape[-2:]:
+                raise OmniClientError("The output size must match the preprocessed source image size for inpainting.")
             mask = self.prepare_mask_latents(
                 mask_condition,
                 batch_size * num_images_per_prompt,
