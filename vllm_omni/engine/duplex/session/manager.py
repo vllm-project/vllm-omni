@@ -70,6 +70,7 @@ from vllm_omni.engine.duplex.plugin import (
     validate_duplex_plugin_sampling,
     validate_session_tools,
 )
+from vllm_omni.engine.duplex.realtime_events import realtime_session_payload
 from vllm_omni.engine.duplex.session.action_ledger import SessionActionLedger
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, DuplexFenceMismatchError
 from vllm_omni.engine.duplex.session.input_clock import check_input_clock_supported
@@ -593,9 +594,14 @@ class DuplexSessionManager:
         error_code, error_message, error_retryable = (
             self._control_error(error) if error is not None else (None, None, False)
         )
-        public_session = session.as_public_dict() if session is not None and ok else None
-        if public_session is not None and input_index is not None:
-            public_session["input_index"] = input_index
+        public_session = None
+        if session is not None and ok:
+            public_session = session.as_public_dict()
+            # The serving layer constructs session.resumed directly from this result.
+            if operation == "resume" and session.projector is not None:
+                public_session = realtime_session_payload(session.projector, public_session)
+            if input_index is not None:
+                public_session["input_index"] = input_index
         result = DuplexControlResultMessage(
             control_id=message.control_id,
             operation=operation,
@@ -817,11 +823,13 @@ class DuplexSessionManager:
             except ValueError as exc:
                 raise DuplexRuntimeConfigError(str(exc)) from exc
             validate_session_tools(capabilities, config.extra_body)
+            created = self._clock()
             session = DuplexEngineSession(
                 session_id=session_id,
+                created_monotonic=created,
                 config=config,
                 capabilities=capabilities,
-                lease=DuplexLeaseState(config=self._lease_config, generation=0, last_activity=self._clock()),
+                lease=DuplexLeaseState(config=self._lease_config, generation=0, last_activity=created),
                 _clock=self._clock,
                 _runtime_config=dict(runtime_config),
                 num_stages=self.stage_port.stage_count,
