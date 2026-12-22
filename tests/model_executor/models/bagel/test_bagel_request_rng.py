@@ -11,6 +11,7 @@ latent (https://github.com/vllm-project/vllm-omni/issues/12068).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -334,6 +335,19 @@ def test_prefix_hit_admission_takes_the_seed_once_the_image_must_be_encoded():
     state.add_request("req", [feature])
 
     assert state.plans["req"].seed == 42 and list(state.plans["req"].specs) == [0]
+
+
+@pytest.mark.parametrize("strip_again", [False, True])
+def test_prefix_hit_readmission_rejects_a_different_image(strip_again):
+    state = MMRequestRNGState(_model())
+    feature = _feature(32, 48, 42)
+    state.add_request("req", _readmitted(feature))
+    previous = state.plans["req"]
+    replacement = replace(feature, identifier="another-image")
+
+    with pytest.raises(ValueError, match="plan changed"):
+        state.add_request("req", _readmitted(replacement) if strip_again else [replacement])
+    assert state.plans["req"] is previous
 
 
 def test_readmission_with_another_seed_is_still_rejected():

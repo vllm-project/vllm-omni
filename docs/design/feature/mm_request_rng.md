@@ -79,9 +79,13 @@ seed and size included, when a prefix-cache hit covers the image on admission or
 on resumption after preemption. No encoder run is then scheduled for that image.
 Admission therefore keeps the request's existing plan when the seed field was
 stripped with the inputs, and takes the seeded plan when a later admission
-carries the data again. A different seed or plan with data present is still rejected.
+carries the data again. In both cases the ordered image identifiers must match
+the original request. A different seed or plan with data present is still rejected.
 
-`/v1/chat/completions` and `/v1/images/edits` both set `vae_generator_seed` for img2img.
+For repeatable edits, pass a request-level `seed` to `/v1/chat/completions` or
+`/v1/images/edits`. Both endpoints forward it as `vae_generator_seed` for img2img.
+In Chat, a seed set only on the diffusion stage controls DiT noise and leaves
+source-image sampling unseeded.
 Hunyuan's AR stage drops `img2img` items before they become runner features, so the
 chat seed is validated there but does not draw anything.
 The `__cfg_text` and think-mode `__cfg_img` companions that carry the source image

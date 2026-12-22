@@ -47,8 +47,12 @@ class MMRequestRNGState:
             seed_released=seed is None and any(f.data is None for f in features),
         )
         previous = self.plans.get(req_id)
-        if previous is not None and plan.seed_released and previous.references == plan.references:
-            return
+        # A prefix hit can strip the seed, but the image identifiers must still match.
+        if previous is not None and (previous.seed_released or plan.seed_released):
+            if previous.references != plan.references:
+                raise ValueError("Multimodal RNG plan changed within a request")
+            if plan.seed_released:
+                return
         # These are internal invariants after processor admission validation.
         if (
             previous is not None
