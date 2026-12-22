@@ -107,8 +107,8 @@ scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
 configuration contract; they may still select native attention at execution.
 
 For ROCm `FLASH_ATTN`, explicit `fp8` selects the AITER per-tensor path for
-noncausal dense BSHD inputs. It uses separate scalar descales for Q, K and V
-and restores the caller's dtype before projection. Causal attention is not supported.
+dense BSHD inputs. It uses separate scalar descales for Q, K and V
+and restores the caller's dtype before projection. Causal attention is bottom-right aligned and requires at least as many keys as queries.
 D128 uses separate rotation and quantization so that the per-tensor scale
 comes from the stored BF16 or FP16 values supplied to the quantizer. AITER's
 `quantize_fp8_rotated` computes partial maxima during rotation. Before switching

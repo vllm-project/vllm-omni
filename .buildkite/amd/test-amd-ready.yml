@@ -549,7 +549,7 @@ steps:
       commands:
         - >-
           bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-          1 10 30m rocm-fp8-dispatch
+          1 18 30m rocm-fp8-dispatch
           tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py
           -m 'core_model and diffusion and rocm and MI325 and cards_1'
 
