@@ -218,6 +218,38 @@ def test_split_prefill_decode_leaves_failed_grammar_to_upstream():
     assert not s._pd_rotator.decode_next
 
 
+@pytest.mark.parametrize("decode_next", [True, False])
+def test_split_prefill_decode_failed_grammar_ahead_of_ready_prompt_keeps_phases_split(decode_next):
+    s = _rotation_scheduler()
+    assert s._pd_rotator is not None
+    decode, bad, ready = _request("decode", 8, 4), _request("bad", 8, 4), _request("ready", 8, 4)
+    decode.resumable = bad.resumable = ready.resumable = True
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+
+    grammar: Future[StructuredOutputGrammar] = Future()
+    grammar.set_exception(ValueError("invalid grammar"))
+    bad.structured_output_request = StructuredOutputRequest(StructuredOutputsParams(json_object=True))
+    bad.structured_output_request.grammar = grammar
+    bad.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    s.add_request(bad)
+    s.add_request(ready)
+    s._pd_rotator.decode_next = decode_next
+
+    first = s.schedule()
+    if decode_next:
+        assert first.num_scheduled_tokens == {"decode": 1}
+        s.update_from_output(first, _output(decode))
+        second = s.schedule()
+        assert second.num_scheduled_tokens == {"ready": 8}
+        assert "bad" in s.grammar_compile_error_reqs
+    else:
+        assert first.num_scheduled_tokens == {"ready": 8}
+        assert "bad" in s.grammar_compile_error_reqs
+        s.update_from_output(first, _output(ready))
+        assert s.schedule().num_scheduled_tokens == {"decode": 1, "ready": 1}
+
+
 @pytest.mark.parametrize("capacity_bound", [False, True])
 def test_split_prefill_decode_respects_upstream_prefill_throttle(capacity_bound):
     s = _mock_rotation_scheduler(enabled=True, decode_next=False)
@@ -501,12 +533,47 @@ def test_split_prefill_decode_accounts_for_pad_spec_decode_on_one_token_resume()
     assert s.schedule().num_scheduled_tokens == {"resumed": 8}
 
 
-def test_split_prefill_decode_adaptive_threshold_handles_zero_request_count(monkeypatch):
+def test_split_prefill_decode_adaptive_threshold_matches_upstream_counts(monkeypatch):
     s = _rotation_scheduler()
     assert s._pd_rotator is not None
     s.scheduler_config.enable_chunked_prefill = True
     s.scheduler_config.long_prefill_token_threshold = 4
+    s.scheduler_config.max_num_batched_tokens = 12
+    s.max_num_scheduled_tokens = 12
     s.adaptive_long_prefill_threshold = True
-    monkeypatch.setattr(s, "get_request_counts", lambda: (0, 0))
     prompt = _request("prompt", 12, 2)
-    assert s._pd_rotator._first_prefill_chunk_size(s, prompt) == 12
+
+    # Zero or one eligible request disables long_prefill_token_threshold (no cap, no division by zero).
+    for counts in ((0, 0), (0, 1)):
+        monkeypatch.setattr(s, "get_request_counts", lambda c=counts: c)
+        assert s._pd_rotator._first_prefill_chunk_size(s, prompt) == 12
+
+    # Multiple eligible requests apply max(threshold, max_num_batched_tokens // num_eligible_reqs).
+    monkeypatch.setattr(s, "get_request_counts", lambda: (1, 1))
+    assert s._pd_rotator._first_prefill_chunk_size(s, prompt) == 6
+    monkeypatch.setattr(s, "get_request_counts", lambda: (1, 3))
+    assert s._pd_rotator._first_prefill_chunk_size(s, prompt) == 4
+
+
+def test_split_prefill_decode_skips_zero_chunk_waiting_head_to_detect_ready_follower(monkeypatch):
+    s = _rotation_scheduler()
+    assert s._pd_rotator is not None
+    decode, skipped, ready = _request("decode", 8, 4), _request("skipped", 8, 4), _request("ready", 8, 4)
+    decode.resumable = skipped.resumable = ready.resumable = True
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+    s.add_request(skipped)
+    s.add_request(ready)
+    s._pd_rotator.decode_next = True
+
+    orig_reserve = s._reserve_prefill_lookahead
+    monkeypatch.setattr(
+        s,
+        "_reserve_prefill_lookahead",
+        lambda req, computed, num_new: 0 if req.request_id == "skipped" else orig_reserve(req, computed, num_new),
+    )
+    # Decode turn must still close admission because `ready` sits behind the zero-chunk head `skipped`.
+    first = s.schedule()
+    assert first.num_scheduled_tokens == {"decode": 1}
+    s.update_from_output(first, _output(decode))
+    assert s.schedule().num_scheduled_tokens == {"ready": 8}

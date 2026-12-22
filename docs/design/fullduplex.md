@@ -2739,16 +2739,19 @@ session ownership or language KV placement. Prepared frames remain keyed by
 session, epoch and append sequence. Pending or mismatched futures use the
 existing scheduled fallback, and the pending-work bound remains unchanged.
 Existing platform-specific prefetch activation remains available without the
-option. Turn mode does not register this duplex hook.
+option. Enabling the option in turn mode or on non-Thinker stages logs a
+warning once and leaves the duplex hook unbound.
 
 ## Local P/D phase rotation
 
 The boolean Stage 0 additional-config option
 `minicpmo_duplex_split_prefill_decode` defaults to `false`. It applies only
-to the MiniCPM-o 4.5 native-duplex Thinker. When enabled, ready prefill and
-decode requests run in separate local scheduler steps while all running and
-queued requests use native duplex. An ordinary chat request in either group
-suspends rotation for the step. Model weights, language KV and the audio/vision
+to the MiniCPM-o 4.5 native-duplex Thinker (enabling it on turn mode, Talker
+or other models logs a warning once and keeps normal scheduling). When
+enabled, ready prefill and decode requests run in separate local scheduler
+steps while all running and queued requests use native duplex. An ordinary
+chat request in either group, or an active seeded-isolation step, suspends
+rotation for the step. Model weights, language KV and the audio/vision
 encoders remain in the same Thinker worker.
 CPU frame preprocessing and local P/D rotation are independent options.
 

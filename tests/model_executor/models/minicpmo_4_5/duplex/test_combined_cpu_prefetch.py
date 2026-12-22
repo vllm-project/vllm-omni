@@ -32,7 +32,7 @@ def test_combined_prefetch_prepares_and_reuses_frames_on_a_cpu_thread(monkeypatc
         assert frames == ("frame",)
         return [prepared]
 
-    runtime._prepare_vision_payload = mocker.Mock(side_effect=prepare)
+    prepare_mock = mocker.patch.object(runtime, "_prepare_vision_payload", side_effect=prepare)
     with ThreadPoolExecutor(max_workers=4) as pool:
         monkeypatch.setattr(stage0, "_frame_preprocess_pool", lambda *args, **kwargs: pool)
         append = {
@@ -50,7 +50,7 @@ def test_combined_prefetch_prepares_and_reuses_frames_on_a_cpu_thread(monkeypatc
         assert future.result(timeout=5) == [prepared]
         assert runtime._take_early_vision_frames(("s", 0, 1), ("frame",)) is future
         assert runtime._take_early_vision_frames(("s", 0, 1), ("frame",)) is None
-    runtime._prepare_vision_payload.assert_called_once()
+    prepare_mock.assert_called_once()
     assert len(threads) == 1 and threads[0] != caller_thread
     assert not getattr(runtime.thinker, "uses_encoder_worker", False)
 
@@ -58,23 +58,23 @@ def test_combined_prefetch_prepares_and_reuses_frames_on_a_cpu_thread(monkeypatc
 def test_combined_prefetch_with_small_cpu_budget_keeps_scheduled_preparation(monkeypatch, mocker):
     monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: 3)
     runtime = MiniCPMO45Stage0DuplexRuntime(torch.nn.Module(), device="cpu", early_cpu_preprocessing=True)
-    runtime._prepare_vision_payload = mocker.Mock()
+    prepare_mock = mocker.patch.object(runtime, "_prepare_vision_payload")
     runtime.prefetch_vision_cpu(
         {"duplex": {"data_plane": True, "session_id": "s", "seq": 0, "payload": {"video_frames": ["frame"]}}}
     )
     assert not runtime._early_vision_frames
     assert runtime._vision_cpu_workers == 3
-    runtime._prepare_vision_payload.assert_not_called()
+    prepare_mock.assert_not_called()
 
 
 def test_combined_default_does_not_start_early_frame_work(mocker):
     runtime = MiniCPMO45Stage0DuplexRuntime(torch.nn.Module(), device="cpu")
-    runtime._prepare_vision_payload = mocker.Mock()
+    prepare_mock = mocker.patch.object(runtime, "_prepare_vision_payload")
     runtime.prefetch_vision_cpu(
         {"duplex": {"data_plane": True, "session_id": "s", "seq": 0, "payload": {"video_frames": ["frame"]}}}
     )
     assert not runtime._early_vision_frames
-    runtime._prepare_vision_payload.assert_not_called()
+    prepare_mock.assert_not_called()
 
 
 def _build_stage0_model(monkeypatch, mocker, *, backend="uni", budget=4, session_mode="duplex", enabled=True):
@@ -122,5 +122,7 @@ def test_combined_prefetch_requires_in_process_executor(
 def test_combined_prefetch_rejects_non_boolean_and_skips_turn_mode(monkeypatch, mocker):
     with pytest.raises(ValueError, match="minicpmo_duplex_early_cpu_preprocessing must be a boolean"):
         _build_stage0_model(monkeypatch, mocker, enabled="false")
+    warn = mocker.patch.object(minicpmo_4_5_omni.logger, "warning_once")
     turn_model = _build_stage0_model(monkeypatch, mocker, session_mode="turn", enabled=True)
     assert not hasattr(turn_model, "early_input_prefetch")
+    warn.assert_called_once()

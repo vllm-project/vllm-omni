@@ -259,9 +259,10 @@ The option defaults to `false` and accepts a boolean. It also works with the
 encoders inside the Thinker process. It changes CPU preparation timing, not
 encoder placement, model precision or the API protocol; turn mode is unchanged.
 Early preparation requires the in-process executor (`uni`, or a subclass of
-`UniProcExecutor`) and a CPU budget of at least four cores. Unsupported
-executors such as `mp` and CPU budgets below four cores log a warning once and
-leave the hook unbound, keeping scheduled preparation.
+`UniProcExecutor`) and a CPU budget of at least four cores. Enabling it on
+turn mode, non-Thinker stages, unsupported executors such as `mp`, or CPU
+budgets below four cores logs a warning once and leaves the hook unbound,
+keeping scheduled preparation.
 Unfinished, failed or mismatched work falls back to scheduled preparation.
 Existing deployment-specific prefetch behavior remains enabled.
 Measure first-audio latency, throughput, busyRTF and output quality for the

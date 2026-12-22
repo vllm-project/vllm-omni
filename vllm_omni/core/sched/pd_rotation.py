@@ -61,8 +61,13 @@ class LocalPDRotator:
             return None
         return cls()
 
-    def _first_prefill_chunk_size(self, scheduler: OmniARScheduler, request: Request) -> int:
-        """Match the upstream waiting budget when the running decodes are held."""
+    def _first_prefill_chunk_size(self, scheduler: OmniARScheduler, request: Request) -> int | None:
+        """Match the upstream waiting budget when the running decodes are held.
+
+        Returns ``None`` when upstream stops scanning the waiting queue (budget
+        exhausted or unchunked prompt too large), ``0`` when upstream skips this
+        request and continues to the next one, or the positive chunk size.
+        """
         config = scheduler.scheduler_config
         spec = scheduler.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
@@ -71,7 +76,7 @@ class LocalPDRotator:
             budget = scheduler.pp_microbatch_cap.apply(budget)
         budget = min(budget, config.max_num_batched_tokens - draft_slots)
         if budget <= 0:
-            return 0
+            return None
         computed = request.num_computed_tokens
         remaining = request.num_tokens - computed
         if remaining <= 0:
@@ -87,27 +92,22 @@ class LocalPDRotator:
             padded = 1 + scheduler.num_spec_tokens
             if computed + padded + scheduler.num_sampled_tokens_per_step <= scheduler.max_model_len:
                 if padded > budget:
-                    return 0
+                    return None
                 num_new_tokens = padded
-        threshold = config.long_prefill_token_threshold
-        if config.enable_chunked_prefill and threshold > 0:
+        num_eligible_reqs = sum(scheduler.get_request_counts())
+        threshold = (
+            config.long_prefill_token_threshold if config.enable_chunked_prefill and num_eligible_reqs > 1 else 0
+        )
+        if threshold > 0:
             if scheduler.adaptive_long_prefill_threshold:
-                num_requests = max(1, sum(scheduler.get_request_counts()))
-                threshold = max(threshold, config.max_num_batched_tokens // num_requests)
+                threshold = max(threshold, config.max_num_batched_tokens // num_eligible_reqs)
             num_new_tokens = min(num_new_tokens, threshold)
         if not config.enable_chunked_prefill and num_new_tokens > budget:
-            return 0
-        return scheduler._reserve_prefill_lookahead(request, computed, min(num_new_tokens, budget))
+            return None
+        return max(0, scheduler._reserve_prefill_lookahead(request, computed, min(num_new_tokens, budget)))
 
-    def _waiting_prefill_fits(self, scheduler: OmniARScheduler, request: Request) -> bool:
+    def _waiting_prefill_fits(self, scheduler: OmniARScheduler, request: Request, chunk: int) -> bool:
         """Probe local KV admission without allocating blocks or starting transfers."""
-        if scheduler.connector is not None:
-            return True
-
-        chunk = self._first_prefill_chunk_size(scheduler, request)
-        if chunk <= 0:
-            return False
-
         cache = scheduler.kv_cache_manager
         computed = request.num_computed_tokens
         total_computed = min(computed, scheduler.max_model_len)
@@ -142,11 +142,14 @@ class LocalPDRotator:
         watermark = cache.watermark_blocks if scheduler.running else 0
         return required + watermark <= cache.block_pool.get_num_free_blocks()
 
-    def _waiting_prefill_for_rotation(self, scheduler: OmniARScheduler) -> tuple[bool | None, bool]:
-        """Check admission, flagging failed grammars and pending-grammar races.
+    def _waiting_prefill_for_rotation(self, scheduler: OmniARScheduler) -> tuple[bool, bool]:
+        """Check admission, skipping blocked/failed heads and flagging pending-grammar races.
 
-        Returns ``(ready, has_pending_grammar)`` where ``ready is None`` means
-        upstream must handle a failed grammar compilation while decode runs.
+        Returns ``(ready, has_pending_grammar)``. Failed grammars are skipped
+        just like upstream ``_handle_blocked_waiting_request`` so a ready prompt
+        behind a failed grammar is still separated from decode, while a failed
+        grammar with no ready follower leaves admission open so upstream records
+        its compile error while decode runs.
         """
         queues = [scheduler.kv_holding_waiting]
         if scheduler._pause_state == PauseState.UNPAUSED:
@@ -161,7 +164,7 @@ class LocalPDRotator:
                         has_pending_grammar = True
                         continue
                     if isinstance(grammar, Exception):
-                        return None, has_pending_grammar
+                        continue
                 elif request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                     if request.request_id not in scheduler.finished_recving_kv_req_ids:
                         continue
@@ -169,7 +172,14 @@ class LocalPDRotator:
                     continue
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     continue
-                return self._waiting_prefill_fits(scheduler, request), has_pending_grammar
+                if scheduler.connector is not None:
+                    return True, has_pending_grammar
+                chunk = self._first_prefill_chunk_size(scheduler, request)
+                if chunk is None:
+                    return False, has_pending_grammar
+                if chunk == 0:
+                    continue
+                return self._waiting_prefill_fits(scheduler, request, chunk), has_pending_grammar
         return False, has_pending_grammar
 
     def select_phase(
@@ -212,7 +222,7 @@ class LocalPDRotator:
         if not decode:
             if prefill or (
                 len(scheduler.running) + scheduler.num_waiting_for_streaming_input < scheduler.max_num_active_reqs
-                and self._waiting_prefill_for_rotation(scheduler)[0] is True
+                and self._waiting_prefill_for_rotation(scheduler)[0]
             ):
                 return [], True, True
             return [], True, None
@@ -223,8 +233,6 @@ class LocalPDRotator:
             if not free_slot:
                 return [], True, False
             ready, has_pending_grammar = self._waiting_prefill_for_rotation(scheduler)
-            if ready is None:
-                return [], True, False
             if not ready:
                 return [], not has_pending_grammar, False
         prefill_throttled = throttle_prefills and not scheduler.prefill_capacity_bound

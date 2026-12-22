@@ -158,8 +158,10 @@ claim a prefill turn until its in-flight output drains. A decode step closes
 new admission when holding back a ready prefill or when a pending grammar
 future could resolve during booking, while leaving admission open on empty or
 non-grammar decode-only steps so upstream refreshes `prefill_capacity_bound`.
-A pending grammar cannot claim a prefill turn. If compilation fails, upstream
-can record the error while decode continues. Single-phase steps update the
+A pending or failed grammar cannot claim a prefill turn. A failed grammar is
+skipped during probing so any ready prefill behind it still stays separated
+from decode; when no ready prefill follows, upstream records the error while
+decode continues. Single-phase steps update the
 next-phase preference so newly arriving work is not delayed by a redundant
 same-phase turn. Pause state, upstream prefill throttling, context space for
 the sampled token and the output limit across all in-flight steps still
