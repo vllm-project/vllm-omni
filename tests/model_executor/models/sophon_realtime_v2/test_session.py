@@ -4,6 +4,7 @@
 reply stops it; the history keeps what was said."""
 
 import asyncio
+from typing import Any
 
 import numpy as np
 import pytest
@@ -26,7 +27,7 @@ class FakeBrain:
         self.reply = reply
         self.said_seconds = said_seconds
         self.questions: list[tuple[str, str, int]] = []
-        self.conversations = []
+        self.conversations: list[Any] = []
 
     async def turn_probabilities(self, samples, language, assistant_said, version):
         self.questions.append((language, assistant_said, version))

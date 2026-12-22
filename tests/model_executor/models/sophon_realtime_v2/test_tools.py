@@ -184,7 +184,8 @@ def run_confirmation(answer: str, silent_tools: frozenset[str] = frozenset()) ->
         spoken.append(text)
         yield np.zeros(240, np.float32)
 
-    brain.say = say
+    # The talker records what it is given to say.
+    setattr(brain, "say", say)
 
     async def call(name, arguments):
         await asyncio.sleep(0.2)
