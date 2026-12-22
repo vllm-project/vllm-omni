@@ -62,6 +62,8 @@ from .preprocess_utils import (
 
 logger = init_logger(__name__)
 
+_START_MEL_TOKEN_COUNT = 1
+
 
 @dataclass(frozen=True)
 class IndexTTSConditioningPolicy:
@@ -343,9 +345,7 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             if inputs_embeds is None:
                 logger.warning("[FORWARD] inputs_embeds=None — fallback decode path")
                 mel_start_offset = self._extract_mel_offsets(positions, kwargs)
-                # Reference decode positions are 2, 3, 4, ... for the
-                # generated tokens (start_mel takes position 0); see #11917.
-                mel_pos = positions - mel_start_offset + 1
+                mel_pos = positions - mel_start_offset + _START_MEL_TOKEN_COUNT
                 mel_pos = torch.clamp(mel_pos, min=0)
                 inputs_embeds = self.mel_embedding(input_ids) + self.mel_pos_embedding.emb(mel_pos)
             hidden_states = inputs_embeds
@@ -553,10 +553,7 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
         # Only keep the current token; no O(T) history accumulation.
         new_codes = input_ids.detach()
 
-        # Reference decode positions are 2, 3, 4, ... : the first generated
-        # token follows start_mel (position 0), so the position is one more
-        # than the generated-token count; see #11917.
-        mel_pos = input_ids.new_full((1,), decode_step + 1)
+        mel_pos = input_ids.new_full((1,), decode_step + _START_MEL_TOKEN_COUNT)
         embeds = self.mel_embedding(input_ids) + self.mel_pos_embedding.emb(mel_pos)
         meta_update: dict[str, Any] = {"mel_code_count": decode_step}
         prev_latent = meta.get("latent_acc")
@@ -590,7 +587,7 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
         if batch_size == 0:
             return input_ids, self.mel_embedding.weight.new_empty((0, self.model_dim)), []
 
-        decode_steps: list[int] = []
+        mel_positions: list[int] = []
         updates_by_req: list[dict[str, Any]] = []
         new_codes = ids_flat.detach()
 
@@ -602,8 +599,7 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             if not isinstance(prev_count, int):
                 prev_count = int(prev_count)
             decode_step = prev_count + 1
-            # Same +1 as _preprocess_decode: positions start at 2, not 1.
-            decode_steps.append(decode_step + 1)
+            mel_positions.append(decode_step + _START_MEL_TOKEN_COUNT)
 
             meta_update: dict[str, Any] = {"mel_code_count": decode_step}
             if self.use_gpt_latent:
@@ -619,8 +615,8 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             else:
                 updates_by_req.append({"meta": meta_update})
 
-        step_tensor = index_to_device(decode_steps, ids_flat.device)
-        embeds = self.mel_embedding(ids_flat) + self.mel_pos_embedding.emb(step_tensor)
+        mel_pos = index_to_device(mel_positions, ids_flat.device)
+        embeds = self.mel_embedding(ids_flat) + self.mel_pos_embedding.emb(mel_pos)
         return input_ids, embeds, updates_by_req
 
     def _preprocess_prefill(
