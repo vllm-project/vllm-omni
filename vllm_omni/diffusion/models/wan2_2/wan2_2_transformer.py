@@ -54,6 +54,7 @@ from vllm_omni.diffusion.layers.fused_add_norm_quant import (
     can_fuse_layernorm_quant,
     fused_add_layernorm_quant,
     fused_layernorm_quant,
+    has_fused_add_layernorm_consumer,
 )
 from vllm_omni.diffusion.layers.fused_gelu_quant import fused_gelu_quant
 from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
@@ -1192,8 +1193,9 @@ class WanTransformer3DModel(nn.Module):
     def _defer_ffn_residual(self) -> bool:
         """Fold each block's FFN residual into the next block's norm1 kernel (XPU MXFP8 path).
 
-        Only for plain WanTransformerBlocks run as one stage with no cache backend: cache hooks
-        may keep block inputs, which the deferred path updates in place.
+        Only when the fused kernel is installed and to_qkv takes MXFP8 input, for plain
+        WanTransformerBlocks run as one stage with no cache backend: cache hooks may keep block
+        inputs, which the deferred path updates in place. Otherwise the original block path runs.
         """
         if os.environ.get("VLLM_OMNI_WAN_DEFER_FFN_RESIDUAL", "1").strip().lower() in ("0", "false", "off"):
             return False
@@ -1208,7 +1210,11 @@ class WanTransformer3DModel(nn.Module):
         if cfg is None or getattr(cfg, "cache_backend", None) not in (None, "", "none"):
             return False
         first = blocks[0]
-        return first.attn1.to_gate_compress is None and isinstance(first.norm2, nn.LayerNorm)
+        return (
+            first.attn1.to_gate_compress is None
+            and isinstance(first.norm2, nn.LayerNorm)
+            and has_fused_add_layernorm_consumer(first.attn1.to_qkv)
+        )
 
     def forward(
         self,

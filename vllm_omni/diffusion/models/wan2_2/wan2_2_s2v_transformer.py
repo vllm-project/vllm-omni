@@ -1650,15 +1650,15 @@ class WanS2VTransformer3DModel(nn.Module):
     def _defer_ffn_residual(self) -> bool:
         """Fold each block's FFN residual into the next block's norm1 kernel (XPU MXFP8 path).
 
-        Only with the fused residual add + LayerNorm + MXFP8 kernel, plain WanS2VTransformerBlocks
+        Only with the fused residual add + LayerNorm + MXFP8 kernel and an MXFP8 to_qkv, plain WanS2VTransformerBlocks
         and no cache backend: cache hooks may keep block inputs, which the deferred path updates
         in place. VLLM_OMNI_WAN_DEFER_FFN_RESIDUAL=0 turns it off, as for Wan T2V / I2V.
         """
         if os.environ.get("VLLM_OMNI_WAN_DEFER_FFN_RESIDUAL", "1").strip().lower() in ("0", "false", "off"):
             return False
-        if not fused_add_norm_quant._FUSED_ADD_LN_MXFP8:
-            return False
         if len(self.blocks) == 0 or any(type(b) is not WanS2VTransformerBlock for b in self.blocks):
+            return False
+        if not fused_add_norm_quant.has_fused_add_layernorm_consumer(self.blocks[0].self_attn.to_qkv):
             return False
         from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 
