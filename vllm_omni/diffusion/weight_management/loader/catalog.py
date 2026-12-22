@@ -257,6 +257,9 @@ def build_catalog(
             )
         )
     for path, tensors in tensor_replacements.items():
+        if path in modules and canonical[id(modules[path])] != path:
+            ownership_violations.append(f"quantization outputs require a canonical module path: {path}")
+            continue
         output_owners = candidates.get(path, ())
         if len(output_owners) != 1:
             ownership_violations.append(f"quantization outputs have no unique ownership: {path}")

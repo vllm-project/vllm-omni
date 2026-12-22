@@ -693,3 +693,11 @@ def test_component_targets_cannot_cross_carved_roots(field):
     declare_components(model, [dit, ComponentDecl("text", "text_encoder", "transformer.language_model")])
     with pytest.raises(ConstructionError, match=field):
         build_catalog(model)
+
+
+def test_quantization_replacement_cannot_use_a_noncanonical_module_alias():
+    layer = linear()
+    model = pipeline(transformer=layer, alias=layer)
+    output = TensorDecl("transformer.q", (), "transformer", "quant_output", (2,), torch.float32, (1,), True, None)
+    with pytest.raises(PlanningError, match="canonical module path"):
+        expected_manifest(build_catalog(model, tensor_replacements={"alias": (output,)}))
