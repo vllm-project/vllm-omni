@@ -304,6 +304,18 @@ class VideoTokenSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageTokenSpan:
+    """Physical reference-image rows in the packed attention sequence."""
+
+    start: int
+    latent_grid: tuple[int, int]
+
+    @property
+    def length(self) -> int:
+        return self.latent_grid[0] * self.latent_grid[1]
+
+
+@dataclass(frozen=True, slots=True)
 class VideoTokenLayout:
     """Video-grid slices in a packed multimodal sequence.
 
@@ -325,6 +337,8 @@ class VideoTokenLayout:
     used_len: int | None = None
     video_spans: tuple[VideoTokenSpan, ...] = ()
     pre_rearranged: bool = False
+    rf_permutation: tuple[int, ...] = ()
+    image_spans: tuple[ImageTokenSpan, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,9 +395,6 @@ class AttentionMetadata:
     #     assertion used by capability planning. "none" means a present mask
     #     is semantically a no-op; absent means its contents are runtime-dependent.
     #   "npu_attn_varlen": bool — model opt-in for the NPU packed varlen path
-    #     (TND npu_fusion_attention driven by cu_seqlens, mask never read).
-    #     Requires the [real, pad] two-document packing contract; see
-    #     FlashAttentionImpl._forward_varlen_packed_npu.
     #   "laser_input_scale": float — model opt-in input pre-scale for the NPU
     #     ascend_laser_attention path. The kernel stores unscaled QK^T in an
     #     fp16 workspace, so outlier activations overflow 65504 into NaN rows;

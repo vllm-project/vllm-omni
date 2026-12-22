@@ -446,6 +446,27 @@ def resolve_tool_result_timeout_s(extra_body: Mapping[str, object] | None) -> fl
     return timeout
 
 
+SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY = "silence_continuation_max_lead_units"
+DEFAULT_SILENCE_CONTINUATION_MAX_LEAD_UNITS = 2
+
+
+def resolve_silence_continuation_max_lead_units(extra_body: Mapping[str, object] | None) -> int | None:
+    if not extra_body:
+        return None
+    value = extra_body.get(SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY)
+    if value is None:
+        return None
+    if value is False:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise DuplexConfigError(
+            f"{SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY} must be a non-negative integer or false, got {value!r}",
+            code="invalid_silence_continuation_max_lead_units",
+            param=SILENCE_CONTINUATION_MAX_LEAD_UNITS_KEY,
+        )
+    return int(value)
+
+
 #: ``extra_body`` keys of the tool-call policies. Like the deadline above, they
 #: are set when the session opens, because pending calls were made under them.
 FUNCTION_CALL_RETRY_POLICY_KEY = "function_call_retry_policy"
@@ -517,10 +538,19 @@ def apply_input_clock_capabilities(
     if capabilities.supports_concurrent_turn_requests:
         capabilities = replace(capabilities, supports_concurrent_turn_requests=False)
     if input_modalities is not None:
+        required = capabilities.required_input_modalities & input_modalities
+        optional = capabilities.optional_input_modalities & input_modalities
+        if "video" in optional and "audio" in optional:
+            if isinstance(extra_body, Mapping) and extra_body.get("auto_response") is True:
+                required = required | {"audio"}
+                optional = optional - {"audio"}
+            else:
+                # A manual commit can flush several units in one submission.
+                optional = optional - {"video"}
         capabilities = replace(
             capabilities,
-            required_input_modalities=capabilities.required_input_modalities & input_modalities,
-            optional_input_modalities=capabilities.optional_input_modalities & input_modalities,
+            required_input_modalities=required,
+            optional_input_modalities=optional,
         )
     return capabilities
 
@@ -563,6 +593,7 @@ class DuplexSessionConfig:
         # validated here; the Realtime path assigns ``extra_body`` after
         # construction and re-validates in ``from_event``.
         resolve_tool_result_timeout_s(self.extra_body)
+        resolve_silence_continuation_max_lead_units(self.extra_body)
         validate_function_call_policies(self.extra_body)
 
     def as_dict(self) -> dict[str, object]:
@@ -689,6 +720,7 @@ class DuplexSessionConfig:
             if isinstance(playback_commit_policy, str):
                 config.playback_commit_policy = cls._normalize_playback_commit_policy(playback_commit_policy)
         resolve_tool_result_timeout_s(config.extra_body)
+        resolve_silence_continuation_max_lead_units(config.extra_body)
         validate_function_call_policies(config.extra_body)
         return config
 
@@ -834,7 +866,9 @@ class DuplexSessionConfig:
             input_audio_transcription_config,
             json_safe_realtime_payload,
             parse_realtime_audio_format,
+            realtime_audio_format_object,
             realtime_max_output_tokens,
+            resolve_g711_switch,
         )
 
         # Any: the patch is read with ``isinstance(payload.get(...))`` guards and consumed
@@ -906,8 +940,20 @@ class DuplexSessionConfig:
         response_format = payload.get("output_audio_format") or payload.get("response_format")
         if response_format is None and isinstance(audio_output, dict):
             response_format = audio_output.get("format")
-        response_format, _ = parse_realtime_audio_format(response_format)
+        response_format, rate = parse_realtime_audio_format(response_format)
         if isinstance(response_format, str) and response_format.lower() in REALTIME_OUTPUT_AUDIO_FORMATS:
+            previous = self.extra_body.get("realtime_output_audio_format")
+            switched, rate = resolve_g711_switch(previous, response_format, rate)
+            audio = self.extra_body.get("realtime_audio") if "audio" not in payload else None
+            if switched and isinstance(audio, dict) and isinstance(audio.get("output"), dict):
+                output = dict(audio["output"])
+                output.pop("sample_rate_hz", None)
+                output.pop("sample_rate", None)
+                if "format" in output:
+                    output["format"] = realtime_audio_format_object(response_format, sample_rate_hz=rate)
+                elif rate is not None:
+                    output["sample_rate_hz"] = rate
+                self.extra_body["realtime_audio"] = {**audio, "output": output}
             self.response_format = duplex_response_format(response_format)
             self.extra_body["realtime_output_audio_format"] = response_format.lower()
         if isinstance(payload.get("temperature"), int | float):
@@ -984,6 +1030,7 @@ class DuplexSessionConfig:
                     param=TOOL_RESULT_TIMEOUT_KEY,
                 )
         if isinstance(extra_body_patch, dict):
+            resolve_silence_continuation_max_lead_units(extra_body_patch)
             for key in _FUNCTION_CALL_POLICIES:
                 if key in extra_body_patch and resolve_function_call_policy(
                     extra_body_patch, key
