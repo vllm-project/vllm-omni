@@ -355,7 +355,7 @@ def test_pipeline_refreshes_cache_from_resolved_timesteps_before_cfg(monkeypatch
     pipeline._max_length = 8
     pipeline._attention_kwargs = {}
     pipeline.transformer = SimpleNamespace()
-    events = []
+    events: list[object] = []
     timesteps = torch.arange(8, dtype=torch.float32)
     ctx = {
         "prompt_embeds": torch.zeros(1, 2, 8),
@@ -380,8 +380,17 @@ def test_pipeline_refreshes_cache_from_resolved_timesteps_before_cfg(monkeypatch
     pipeline._cache_dit_refresh_for_schedule = lambda _pipeline, steps, boundary: events.append(
         ("refresh", len(steps), boundary)
     )
-    pipeline.diffuse = lambda *args, **kwargs: (events.append("diffuse"), ctx["latents"])[1]
-    pipeline._decode_latents = lambda *args, **kwargs: (events.append("decode"), args[0])[1]
+
+    def diffuse(*args, **kwargs):
+        events.append("diffuse")
+        return ctx["latents"]
+
+    def decode(*args, **kwargs):
+        events.append("decode")
+        return args[0]
+
+    pipeline.diffuse = diffuse
+    pipeline._decode_latents = decode
     monkeypatch.setattr(
         pipeline_module,
         "set_separate_cfg",

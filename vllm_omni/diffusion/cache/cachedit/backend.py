@@ -401,7 +401,7 @@ class CacheDiTBackend(CacheBackend):
             if not self._refresh_funcs:
                 raise ValueError(f"Pipeline {pipeline_name} has no declared DiT modules for Cache-DiT")
 
-        pipeline._cache_dit_targets = tuple(self._cache_targets)
+        pipeline._cache_dit_targets = tuple(self._cache_targets)  # type: ignore[attr-defined]
         if getattr(pipeline, "_cache_dit_refresh_for_schedule", None) is None:
             # Pipelines such as Qwen-Image-2.1 can resolve a different schedule
             # than the runner refreshed from (sample_sigmas/request sigmas).
@@ -419,10 +419,10 @@ class CacheDiTBackend(CacheBackend):
                 for refresh_func in refresh_funcs:
                     refresh_func(pipeline, len(timesteps), verbose)
 
-            pipeline._cache_dit_refresh_for_schedule = _refresh_for_schedule
+            pipeline._cache_dit_refresh_for_schedule = _refresh_for_schedule  # type: ignore[attr-defined]
         # Under CFG parallel, Cache-DiT counts one transformer call per rank as one denoise step
         # (resolve_has_separate_cfg), so CFGParallelMixin must not run two branches on one rank.
-        pipeline._cache_dit_one_call_per_cfg_rank = _cfg_parallel_world_size() > 1
+        pipeline._cache_dit_one_call_per_cfg_rank = _cfg_parallel_world_size() > 1  # type: ignore[attr-defined]
 
         self.enabled = True
         logger.info("Cache-dit enabled successfully on %s", pipeline_name)
@@ -446,7 +446,7 @@ class CacheDiTBackend(CacheBackend):
             self._cache_targets = []
             if hasattr(pipeline, "_cache_dit_targets"):
                 del pipeline._cache_dit_targets
-            pipeline._cache_dit_one_call_per_cfg_rank = False
+            pipeline._cache_dit_one_call_per_cfg_rank = False  # type: ignore[attr-defined]
             if hasattr(pipeline, "_cache_dit_refresh_for_schedule"):
                 del pipeline._cache_dit_refresh_for_schedule
             self.enabled = False
