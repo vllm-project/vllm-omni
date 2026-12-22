@@ -435,7 +435,6 @@ _EXPECTED_ROUTER_ROUTES = {
     ("WEBSOCKET", "/v1/realtime/video"),
     ("WEBSOCKET", "/v1/realtime"),
     ("WEBSOCKET", "/v1/realtime/robot/openpi"),
-    ("WEBSOCKET", "/v1/duplex"),
     ("POST", "/v1/run"),
     ("WEBSOCKET", "/v1/live/sessions"),
     ("POST", "/v1/realtime/sessions"),
@@ -1294,7 +1293,6 @@ async def test_single_stage_server_rejects_routes_other_than_run(monkeypatch) ->
             "/v1/realtime/robot/openpi",
             {"type": "error", "error": "Robot policy not available", "code": "unsupported"},
         ),
-        ("/v1/duplex", {"type": "error", "error": "Duplex API is not available", "code": "unsupported"}),
     ],
 )
 def test_websocket_routes_emit_stable_unavailable_frames_and_close(path: str, payload: dict[str, str]) -> None:
@@ -1354,7 +1352,7 @@ async def test_realtime_route_defaults_to_configured_duplex_handler(
     assert calls == [expected_handler]
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime", "/v1/realtime?duplex=1"])
+@pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 @pytest.mark.parametrize(
     ("replica_policy", "resume_supported", "reason"),
     [
@@ -1397,7 +1395,7 @@ def test_multi_api_duplex_reconnect_rejected_on_each_worker(
             assert exc.value.code == 1008
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime", "/v1/realtime?duplex=1"])
+@pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 def test_multi_api_duplex_nonresumable_least_sessions_reaches_each_worker(path: str) -> None:
     class SessionHandler:
         async def handle_realtime_session(self, websocket) -> None:
@@ -1420,15 +1418,16 @@ def test_multi_api_duplex_nonresumable_least_sessions_reaches_each_worker(path: 
 
 
 @pytest.mark.parametrize("count", [0, -1, True, "2"])
-def test_multi_api_duplex_invalid_topology_rejected(count: object) -> None:
+def test_multi_api_duplex_invalid_topology_rejected(count: object, mocker) -> None:
     app = FastAPI()
+    app.state.openai_serving_duplex = mocker.Mock()
     app.state.api_server_count = count
     app.state.engine_client = SimpleNamespace(
         duplex_session_config=SimpleNamespace(replica_policy="least_sessions"),
         duplex_capabilities=SimpleNamespace(supports_session_resume=False),
     )
     app.include_router(api_server.router)
-    with TestClient(app) as client, client.websocket_connect("/v1/duplex") as websocket:
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime?duplex=1") as websocket:
         error = websocket.receive_json()
         assert error["code"] == "multi_api_duplex_unsupported"
         assert "initialized API worker topology" in error["error"]
@@ -1465,7 +1464,7 @@ async def test_multi_api_nonduplex_realtime_bypasses_duplex_guard(monkeypatch, d
     assert calls == ["turn_based"]
 
 
-@pytest.mark.parametrize("path", ["/v1/duplex", "/v1/realtime?duplex=1"])
+@pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 @pytest.mark.parametrize("replica_policy", ["legacy", "least_sessions"])
 @pytest.mark.parametrize("resume_supported", [False, True])
 def test_single_api_duplex_session_still_reaches_handler(
