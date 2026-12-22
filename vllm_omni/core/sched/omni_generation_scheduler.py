@@ -195,7 +195,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         }
 
     def _coalesces_on_tick(self) -> bool:
-        return self.input_coordinator is None or not self._retains_state_across_chunks
+        coordinator = self.input_coordinator
+        if coordinator is None or not (coordinator.receives_chunks or coordinator.receives_full_payload):
+            return True
+        return not self._retains_state_across_chunks
 
     def _process_pending_omni_inputs(self, model_mode: str) -> None:
         """Apply tick-based batch waiting after the coordinator updates readiness."""
@@ -789,7 +792,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         output = self._wrap_omni_scheduler_output(scheduler_output)
         if async_chunk_transport and getattr(self, "_supports_pending_generation", False):
             assert self.input_coordinator is not None
-            self.input_coordinator.requests_with_ready_chunks.update(num_scheduled_tokens)
+            self.input_coordinator.in_flight_pending_generation_req_ids.update(num_scheduled_tokens)
         return output
 
     def _continuations_have_slack(self) -> bool:
@@ -925,6 +928,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         # row index from req_ids like the pin's scheduler does.
         req_indices = {req_id: i for i, req_id in enumerate(model_runner_output.req_ids)}
         stopped_preempted_reqs: set[Request] = set()
+        async_chunk_transport = self._async_chunk_transport_enabled()
+        supports_pending_generation = async_chunk_transport and getattr(self, "_supports_pending_generation", False)
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -936,6 +941,9 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # max(0, computed - in_flight), so a leaked counter silently
                 # freezes sliding-window block freeing.
                 request.num_in_flight_tokens -= num_tokens_scheduled
+            if supports_pending_generation and (request is None or request.num_in_flight_tokens <= 0):
+                assert self.input_coordinator is not None
+                self.input_coordinator.in_flight_pending_generation_req_ids.discard(req_id)
             # vLLM 0.27 (a0c092ee72) removed the async_tokens_to_discard
             # handling from the upstream scheduler and replaced it with the
             # num_stale_output_tokens/is_stale mechanism. Omni's discard
@@ -954,12 +962,18 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             if request is None or request.is_finished():
                 # Request may already be finished (e.g., aborted during
                 # execution / pipeline parallelism / async scheduling).
+                pending_inputs = getattr(self, "_generation_pending_inputs", None)
+                if pending_inputs is not None:
+                    pending_inputs.discard(req_id)
                 continue
             if output_is_stale:
                 # Output of a step scheduled before the request's in-flight
                 # tokens were discarded (segment stop / session replacement).
                 # num_computed_tokens was rolled back at the discard site, so
                 # this output must not be appended or emitted.
+                pending_inputs = getattr(self, "_generation_pending_inputs", None)
+                if pending_inputs is not None:
+                    pending_inputs.discard(req_id)
                 continue
 
             req_index = req_indices[req_id]
@@ -1038,17 +1052,15 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # The model owns its AR/KV state and yielded an output chunk.
                 # Re-schedule this input unit without inventing output tokens.
                 request.num_computed_tokens -= num_tokens_scheduled
-            async_chunk_transport = self._async_chunk_transport_enabled()
             input_terminal = (
                 self._input_execution_is_terminal(request.request_id, scheduler_output)
                 if async_chunk_transport
                 else False
             )
-            if async_chunk_transport and getattr(self, "_supports_pending_generation", False):
+            if supports_pending_generation and generation_pending:
                 assert self.input_coordinator is not None
-                if not generation_pending:
-                    self.input_coordinator.requests_with_ready_chunks.discard(req_id)
-                elif input_terminal:
+                self.input_coordinator.requests_with_ready_chunks.add(req_id)
+                if input_terminal:
                     self.input_coordinator.input_terminal_req_ids.add(req_id)
             if (
                 request.status == RequestStatus.FINISHED_ERROR

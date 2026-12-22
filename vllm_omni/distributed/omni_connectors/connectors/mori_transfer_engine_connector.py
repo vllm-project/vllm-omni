@@ -508,7 +508,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
             resp = req_socket.recv()
             if resp == INFO_NOT_FOUND:
                 return None
-            qr = msgspec.msgpack.decode(resp, type=QueryResponse)
+            qr: QueryResponse = msgspec.msgpack.decode(resp, type=QueryResponse)
             return {
                 "source_host": self.sender_host,
                 "source_port": self.sender_zmq_port,
@@ -848,7 +848,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
                 )
                 return
 
-            pull = msgspec.msgpack.decode(payload, type=MoriPullRequest)
+            pull: MoriPullRequest = msgspec.msgpack.decode(payload, type=MoriPullRequest)
 
             with self._local_buffers_lock:
                 item = self._local_buffers.get(pull.request_id)
@@ -923,7 +923,7 @@ class MoriTransferEngineConnector(OmniConnectorBase):
         payload: bytes,
     ) -> None:
         try:
-            q = msgspec.msgpack.decode(payload, type=QueryRequest)
+            q: QueryRequest = msgspec.msgpack.decode(payload, type=QueryRequest)
             with self._local_buffers_lock:
                 item = self._local_buffers.get(q.request_id)
             if not item:

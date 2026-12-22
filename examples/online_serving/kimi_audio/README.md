@@ -63,7 +63,7 @@ the model task. Set both fields explicitly:
 `output_type: "text"` with audio in `modalities` is incompatible. The renderer
 does not receive top-level `modalities`. In batch mode the AR-to-decoder boundary
 rejects this combination after AR completes. In async-chunk mode the producer
-reports a request-level error at the end of AR generation. Other requests can
+rejects the request with a request-level error on the first AR step. Other requests can
 continue streaming. Use the compatible combinations above.
 For text-only requests, set `output_type: "text"` and
 `modalities: ["text"]` together. Do not put `modalities` inside

@@ -398,10 +398,18 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             else:
                 entry = getattr(info, "entries", {}).get("omni_final_stage_id")
                 final_stage = getattr(entry, "scalar_data", None)
+            stage_id = getattr(self, "_stage_id", 0)
+            ends_here = (
+                isinstance(final_stage, int)
+                and not isinstance(final_stage, bool)
+                and isinstance(stage_id, int)
+                and not isinstance(stage_id, bool)
+                and final_stage <= stage_id
+            )
             self._native_requests[req_id] = _NativeRequestState(
                 request_id=req_id,
                 external_req_id=external_req_id,
-                skip_chunk_send=self._async_chunk and final_stage == 0 and not returns_stage_payload(info),
+                skip_chunk_send=self._async_chunk and ends_here and not returns_stage_payload(info),
                 prompt_token_ids=list(getattr(request_data, "prompt_token_ids", None) or []),
                 additional_information=info,
                 model_intermediate_buffer=getattr(request_data, "model_intermediate_buffer", None),
@@ -410,6 +418,12 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 resumable=bool(getattr(request_data, "resumable", False)),
                 segment_generation=segment_generation,
             )
+
+    def _on_permanent_send_failure(self, req_id: str) -> None:
+        with self._native_output_lock:
+            state = self._native_requests.get(req_id)
+            if state is not None:
+                state.skip_chunk_send = True
 
     def reset_request_checkpoint(self, req_id: str, target_tokens: int) -> None:
         """Align native resumable tracking after a hybrid checkpoint rollback.

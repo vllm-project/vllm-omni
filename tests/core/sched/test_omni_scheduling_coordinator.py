@@ -105,8 +105,14 @@ class MockQueue:
 class TestNativeMRV2DataPlaneSelection(unittest.TestCase):
     def test_native_plane_requires_async_chunk_capability(self):
         native = SimpleNamespace(async_chunk=True, supports_native_mrv2_data_plane=True)
+        non_mrv2 = SimpleNamespace(
+            use_v2_model_runner=False,
+            async_chunk=True,
+            supports_native_mrv2_data_plane=True,
+        )
 
         self.assertTrue(uses_native_mrv2_data_plane(native))
+        self.assertFalse(uses_native_mrv2_data_plane(non_mrv2))
         self.assertFalse(uses_native_mrv2_data_plane(SimpleNamespace(async_chunk=False)))
 
 
@@ -675,3 +681,15 @@ def test_chunk_timeout_measures_each_stall_and_releases_the_window(monkeypatch):
     coord.restore_queues(waiting)
     coord.process_pending_chunks(waiting, [], set(), set())
     assert [handle.request_id for handle in coord.pending_chunk_registrations] == ["next"]
+
+
+def test_active_window_honors_default_max_seqs_and_nonpositive_bounds():
+    default_cap = OmniSchedulingCoordinator(stage_id=1, async_chunk=True, active_stream_window=2)
+    bounded = OmniSchedulingCoordinator(scheduler_max_num_seqs=3, stage_id=1, async_chunk=True, active_stream_window=5)
+    negative = OmniSchedulingCoordinator(
+        scheduler_max_num_seqs=3, stage_id=1, async_chunk=True, active_stream_window=-1
+    )
+
+    assert default_cap._active_window == 2
+    assert bounded._active_window == 3
+    assert negative._active_window == 0

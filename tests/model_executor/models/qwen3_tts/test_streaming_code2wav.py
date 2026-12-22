@@ -9,7 +9,10 @@ import torch
 
 from vllm_omni.model_executor.models.qwen3_tts import streaming_code2wav as module
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code2wav import Qwen3TTSCode2Wav
-from vllm_omni.model_executor.stage_input_processors.qwen3_tts import talker2code2wav_async_chunk
+from vllm_omni.model_executor.stage_input_processors.qwen3_tts import (
+    talker2code2wav_async_chunk,
+    talker2code2wav_async_chunk_batch,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -157,28 +160,31 @@ def test_icl_segment_boundary_resends_reference_and_reprimes(backend):
     manager._adaptive_states = {}
     manager.request_payload = {"icl": torch.full((2, 4), 2, dtype=torch.long)}
     manager._omni_connector = SimpleNamespace(
-        config={"extra": {"codec_chunk_frames": 25, "codec_left_context_frames": 72, "initial_codec_chunk_frames": 1}}
+        config={"extra": {"codec_chunk_frames": 25, "codec_left_context_frames": 72, "initial_codec_chunk_frames": 4}}
     )
+    manager._custom_process_func = talker2code2wav_async_chunk
+    manager._custom_process_batch_func = talker2code2wav_async_chunk_batch
+    manager._request_ids_mapping = {}
+    manager._return_stage_payload = lambda *args: False
     manager.register_request(_new_request("icl", "icl"))
     payloads = []
 
-    def send_chunks(entries, **kwargs):
-        for snapshot, output in entries:
-            payloads.append(
-                talker2code2wav_async_chunk(manager, output, snapshot, is_finished=snapshot.is_segment_finished)
-            )
-            manager.put_req_chunk["icl"] += 1
-        return len(entries)
+    def enqueue(snapshot, payload, **kwargs):
+        manager.put_req_chunk[snapshot.external_req_id] += 1
+        payloads.append(payload)
+        return True, None
 
-    manager.send_chunks = send_chunks
+    manager._enqueue_chunk_payload = enqueue
     for _ in range(2):
         manager._uncommitted_payloads["icl"].append({"codes.audio": torch.tensor([[1, 2, 3, 4]])})
         manager.commit_resumable_outputs([OmniChunkCommit("icl", [1], segment_finished=True)])
         payload = payloads.pop()
-        assert payload.meta.ref_context_included
-        assert payload.meta.ref_context_size == 2
-        assert payload.codes.audio.numel() == 4 * 3
-        codes = payload.codes.audio.reshape(1, 4, 3)
+        assert payload["meta"]["ref_context_included"]
+        assert payload["meta"]["ref_context_size"] == 2
+        assert payload["meta"]["is_segment_finished"] is True
+        assert payload["meta"]["finished"] is False
+        assert payload["codes"]["audio"].numel() == 4 * 3
+        codes = payload["codes"]["audio"].reshape(1, 4, 3)
         result = backend.decode(
             codes,
             [3],

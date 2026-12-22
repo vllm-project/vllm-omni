@@ -69,9 +69,9 @@ an undeclared key is a construction error rather than silent data loss::
     meta.req_id                list[str]   single-element external request id
     meta.finished              BoolTensor  terminal marker for the runner
 
-``codes.audio`` is rank 2 on purpose: the runner reroutes rank-1
-code tensors onto the token path (``.tolist()``), while rank-2 tensors ride the
-payload channel and leave a single ``[0]`` placeholder prompt token per chunk.
+``codes.audio`` keeps its ``[T, 8]`` shape in the payload channel for stage 1;
+the default scheduling metadata adapter flattens it into ``prompt_token_ids``
+for scheduler sizing unless ``meta.next_stage_prompt_ids`` overrides it.
 ``meta.finished`` is stripped before the payload reaches the stage-1 model, so
 ``meta.stream_finished`` and ``meta.last_chunk`` are what stage 1 reads.
 

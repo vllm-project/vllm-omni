@@ -1555,10 +1555,19 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self._resync_streaming_input_counter()
 
         pending_prewarms = getattr(self, "_pending_request_prewarms", None)
-        for request in finished:
-            self._free_input_coordinator_request(request.request_id)
+        cleaned_ids = [request.request_id for request in finished]
+        seen_cleaned_ids = set(cleaned_ids)
+        for req_id in target_request_ids:
+            if req_id in seen_cleaned_ids:
+                continue
+            req = self.requests.get(req_id)
+            if req is None or req.is_finished():
+                cleaned_ids.append(req_id)
+                seen_cleaned_ids.add(req_id)
+        for req_id in cleaned_ids:
+            self._free_input_coordinator_request(req_id)
             if pending_prewarms:
-                pending_prewarms.pop(request.request_id, None)
+                pending_prewarms.pop(req_id, None)
         return finished
 
     def make_stats(self, *args, **kwargs) -> SchedulerStats | None:

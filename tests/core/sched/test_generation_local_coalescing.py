@@ -14,6 +14,7 @@ from tests.core.sched.test_generation_scheduler_atomic_chunk import (
     _stage_waiting_chunk,
 )
 from vllm_omni.core.sched.omni_generation_scheduler import VLLMScheduler
+from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -139,3 +140,30 @@ def test_custom_readiness_fallback_restores_budget_and_queues_on_failure(monkeyp
     assert s.max_num_scheduled_tokens == 32
     restore.assert_called_once()
     assert list(s.waiting) == [s.requests["0"]]
+
+
+def test_stateful_stage_zero_async_chunk_coalesces_on_tick_without_blocking_inbox(monkeypatch):
+    import queue
+
+    s, clock = scheduler(monkeypatch)
+    s.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
+    s.input_coordinator = OmniSchedulingCoordinator(stage_id=0, async_chunk=True)
+    s._retains_state_across_chunks = True
+
+    class _ForbiddenInbox:
+        def get(self, *args, **kwargs):
+            raise AssertionError("stage 0 must never block on connector inbox")
+
+        def get_nowait(self):
+            raise queue.Empty
+
+    s._omni_connector_output_inbox = _ForbiddenInbox()
+    assert s._coalesces_on_tick() is True
+    assert s._drain_omni_connector_outputs() == []
+    s._coalesce_on_tick()
+    assert s._generation_defer_batch is True
+    assert s._generation_batch_deadline == pytest.approx(10.012)
+    clock[0] += 0.012
+    s._coalesce_on_tick()
+    assert s._generation_defer_batch is False
+    assert s._generation_batch_deadline is None

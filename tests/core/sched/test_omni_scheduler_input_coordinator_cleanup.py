@@ -287,3 +287,39 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
     assert scheduler.update_from_output(empty_step, runner_output) == {}
     kv_cache.free.assert_called_once_with(request)
     encoder_cache.free.assert_called_once_with(request)
+
+
+def test_finish_requests_defensively_cleans_coordinator_for_skipped_terminal_request(mocker):
+    from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
+
+    class _Base:
+        def finish_requests(self, request_ids, finished_status):
+            return []
+
+    class _Scheduler(OmniSchedulerMixin, _Base):
+        pass
+
+    coordinator = OmniSchedulingCoordinator(
+        scheduler_max_num_seqs=2, stage_id=1, async_chunk=True, active_stream_window=1
+    )
+    coordinator._active_streams.add("already-finished")
+    coordinator._active_streams.add("live")
+
+    done_req = Request("already-finished", [0], SamplingParams(max_tokens=1), pooling_params=None)
+    done_req.status = RequestStatus.FINISHED_ABORTED
+    live_req = Request("live", [0], SamplingParams(max_tokens=1), pooling_params=None)
+
+    sched = _Scheduler.__new__(_Scheduler)
+    sched.input_coordinator = coordinator
+    sched.requests = {"already-finished": done_req, "live": live_req}
+    sched.running = []
+    sched.waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched.kv_holding_waiting = create_request_queue(SchedulingPolicy.FCFS)
+    sched.deferred_waiting = set()
+    sched._outputs_awaiting_stage_payload = {}
+    sched._pending_request_prewarms = {"already-finished": {"k": 1}, "live": {"k": 2}}
+
+    sched.finish_requests(["already-finished", "missing", "live"], RequestStatus.FINISHED_ABORTED)
+
+    assert coordinator._active_streams == {"live"}
+    assert sched._pending_request_prewarms == {"live": {"k": 2}}

@@ -113,3 +113,27 @@ def test_invalid_codes_propagate_to_runner(audio_request):
     request = SimpleNamespace(external_req_id="invalid", model_intermediate_buffer=prompt["model_intermediate_buffer"])
     with pytest.raises(ValueError, match="one-dimensional integer tensor"):
         kimi_audio_to_decoder_async_chunk(transfer, {"codes": {"audio": torch.tensor([1.0])}}, request)
+
+
+def test_stream_transfer_rejects_text_only_output_type_once(prompt_builder):
+    from vllm_omni.errors import OmniClientError
+
+    prompt = prepare_kimi_audio_inputs(
+        [{"role": "user", "message_type": "text", "content": "Hi"}], prompt_builder, output_type="text"
+    )
+    transfer = SimpleNamespace(request_payload={}, code_prompt_token_ids=defaultdict(list))
+    request = SimpleNamespace(
+        request_id="text-only",
+        external_req_id="text-only-ext",
+        model_intermediate_buffer=prompt["model_intermediate_buffer"],
+        is_finished=lambda: False,
+    )
+    with pytest.raises(OmniClientError, match="output_type='both'"):
+        kimi_audio_to_decoder_async_chunk(transfer, {"codes": {"audio": torch.empty(0, dtype=torch.long)}}, request)
+    # Follow-up steps and terminal flush while abort propagates must not re-raise.
+    assert (
+        kimi_audio_to_decoder_async_chunk(
+            transfer, {"codes": {"audio": torch.empty(0, dtype=torch.long)}}, request, is_finished=True
+        )
+        is None
+    )

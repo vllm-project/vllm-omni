@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unit coverage for the two stage-input timeout hooks.
+"""Unit coverage for stage-input timeout handling.
 
-``_process_pending_input_timeouts`` covers the full-payload transport;
-``_process_pending_chunk_timeouts`` covers async-chunk. Both share
-``VLLM_OMNI_INPUT_WAIT_TIMEOUT_S``.
+``_process_pending_input_timeouts`` covers both full-payload and async-chunk
+input waits via ``VLLM_OMNI_INPUT_WAIT_TIMEOUT_S``.
 
 Verifies scheduler cleanup and explicit client-facing ERROR outputs. Upstream
 ``finish_requests`` frees requests but does not emit their terminal output.

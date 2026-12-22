@@ -187,11 +187,12 @@ def kimi_audio_to_decoder_async_chunk(
     """
     request_id = request.external_req_id
     state = transfer_manager.request_payload.setdefault(request_id, {})
+    if state.get("kimi_audio_rejected"):
+        return None
     if "kimi_audio" not in state:
         prepared = KimiAudioPreparedInput.from_wire(request.model_intermediate_buffer["kimi_audio_input"])
         if prepared.output_type != "both":
-            if not is_finished and not request.is_finished():
-                return None
+            state["kimi_audio_rejected"] = True
             raise OmniClientError("Kimi-Audio audio streaming requires output_type='both'")
         state["kimi_audio"] = {
             "offset": prepared.audio_token_offset,

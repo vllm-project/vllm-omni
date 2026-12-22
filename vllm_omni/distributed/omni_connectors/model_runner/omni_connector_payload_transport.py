@@ -1226,15 +1226,19 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             self._save_work_available.wait(timeout=0.01)
             self._save_work_available.clear()
 
+    def _on_permanent_send_failure(self, req_id: str) -> None:
+        """Hook for subclasses to suppress further sends for a failed request."""
+
     def _record_permanent_send_failure(self, req_id: str, client_index: int, reason: str) -> None:
-        with self._lock:
-            self._permanent_send_failure_map().setdefault(req_id, (client_index, reason))
         sink = getattr(self, "_omni_connector_output_sink", None)
         if sink is not None:
             try:
                 sink(OmniConnectorOutput(permanent_send_failures={req_id: (client_index, reason)}))
+                return
             except Exception:
                 logger.exception("Connector output sink failed for send give-up %s", req_id)
+        with self._lock:
+            self._permanent_send_failure_map().setdefault(req_id, (client_index, reason))
 
     def _permanent_send_failure_map(self) -> dict[str, tuple[int, str]]:
         failures = getattr(self, "_permanent_send_failures", None)
@@ -1716,6 +1720,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 kwargs["new_token_ids"] = request.sampled_token_ids
         try:
             return self._custom_process_func(**kwargs)
+        except OmniClientError as exc:
+            logger.warning("custom_process_stage_input_func rejected chunk %s: %s", request_id, exc)
+            if propagate_errors:
+                raise
+            return None
         except TypeError as exc:
             if "is_finished" not in kwargs or not self._is_unexpected_is_finished_kwarg_error(exc):
                 logger.exception("custom_process_stage_input_func failed for chunk %s", request_id)
@@ -1725,6 +1734,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             kwargs.pop("is_finished", None)
             try:
                 return self._custom_process_func(**kwargs)
+            except OmniClientError as exc:
+                logger.warning("custom_process_stage_input_func rejected chunk %s: %s", request_id, exc)
+                if propagate_errors:
+                    raise
+                return None
             except Exception:
                 logger.exception("custom_process_stage_input_func failed for chunk %s", request_id)
                 if propagate_errors:
@@ -2151,6 +2165,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 except OmniClientError as exc:
                     if raw_req_id is None:
                         raise
+                    self._on_permanent_send_failure(raw_req_id)
                     self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(exc))
                     continue
                 built.append((request, payload))
@@ -2161,7 +2176,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         is_finished: list[bool] = []
         for request in requests:
             finished_fn = getattr(request, "is_finished", None)
-            is_finished.append(bool(finished_fn()) if callable(finished_fn) else False)
+            req_finished = bool(finished_fn()) if callable(finished_fn) else False
+            is_finished.append(req_finished or bool(getattr(request, "is_segment_finished", False)))
 
         try:
             payloads = batch_func(

@@ -1668,6 +1668,41 @@ def test_stage_zero_final_request_skips_chunks_but_releases_state(plane, seriali
     assert not plane._native_requests
 
 
+def test_downstream_stage_final_request_skips_chunks_and_ignores_bool(plane):
+    plane._stage_id = 1
+    ends_here = _new_request("ends-here", "ends-here-ext")
+    ends_here.additional_information = {"omni_final_stage_id": 1}
+    continues = _new_request("continues", "continues-ext")
+    continues.additional_information = {"omni_final_stage_id": 2}
+    bool_tag = _new_request("bool-tag", "bool-tag-ext")
+    bool_tag.additional_information = {"omni_final_stage_id": False}
+
+    for req in (ends_here, continues, bool_tag):
+        plane.register_request(req)
+
+    assert plane._native_requests["ends-here"].skip_chunk_send is True
+    assert plane._native_requests["continues"].skip_chunk_send is False
+    assert plane._native_requests["bool-tag"].skip_chunk_send is False
+
+
+def test_record_permanent_send_failure_avoids_duplicate_and_falls_back_on_sink_error(raw_plane):
+    raw_plane._lock = threading.RLock()
+    sink_outputs: list[OmniConnectorOutput] = []
+    raw_plane._omni_connector_output_sink = sink_outputs.append
+
+    raw_plane._record_permanent_send_failure("r-sink", 2, "bad input")
+    assert len(sink_outputs) == 1
+    assert sink_outputs[0].permanent_send_failures == {"r-sink": (2, "bad input")}
+    assert not getattr(raw_plane, "_permanent_send_failures", None)
+
+    def broken_sink(_output: OmniConnectorOutput) -> None:
+        raise RuntimeError("sink down")
+
+    raw_plane._omni_connector_output_sink = broken_sink
+    raw_plane._record_permanent_send_failure("r-fallback", 5, "retry exhausted")
+    assert raw_plane._permanent_send_failures == {"r-fallback": (5, "retry exhausted")}
+
+
 @pytest.mark.parametrize("preceding_text_request", [False, True])
 def test_kimi_runner_preserves_audio_seed_and_flushes_held_block(raw_plane, preceding_text_request):
     from vllm_omni.data_entry_keys import to_dict
@@ -1715,12 +1750,13 @@ def test_kimi_runner_preserves_audio_seed_and_flushes_held_block(raw_plane, prec
         plane.register_request(text)
         plane.reserve_outputs([text.req_id])
         _complete(plane, [{"codes.audio": torch.empty(0, dtype=torch.long)}], req=text.req_id)
+        [failure] = failures
+        assert "output_type='both'" in failure.permanent_send_failures[text.req_id][1]
+        assert not getattr(plane, "_permanent_send_failures", None)
         plane.request_terminal({text.req_id})
+        assert len(failures) == 1
         assert not payloads
         assert not plane._native_requests
-        [failure] = failures
-        assert failure.permanent_send_failures == plane._permanent_send_failures
-        assert "output_type='both'" in failure.permanent_send_failures[text.req_id][1]
     plane.register_request(request)
     for offset in (0, 30):
         plane.reserve_outputs([request.req_id])

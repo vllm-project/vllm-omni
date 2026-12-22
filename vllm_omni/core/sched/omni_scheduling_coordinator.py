@@ -25,6 +25,8 @@ logger = init_logger(__name__)
 def uses_native_mrv2_data_plane(
     model_config: Any,
 ) -> bool:
+    if not getattr(model_config, "use_v2_model_runner", True):
+        return False
     return bool(
         getattr(model_config, "async_chunk", False) or getattr(model_config, "supports_native_mrv2_data_plane", False)
     )
@@ -72,11 +74,19 @@ class OmniSchedulingCoordinator:
         self._stage_id = stage_id
         self._scheduler_max_num_seqs = scheduler_max_num_seqs
         self._async_chunk = async_chunk
-        self._active_window = min(active_stream_window, scheduler_max_num_seqs)
+        if active_stream_window > 0:
+            self._active_window = (
+                min(active_stream_window, scheduler_max_num_seqs)
+                if scheduler_max_num_seqs > 0
+                else active_stream_window
+            )
+        else:
+            self._active_window = 0
         self._active_streams: set[str] = set()
 
         self.finished_requests: set[str] = set()
         self.requests_with_ready_chunks: set[str] = set()
+        self.in_flight_pending_generation_req_ids: set[str] = set()
         self.input_terminal_req_ids: set[str] = set()
         self.segment_finished_req_ids: set[str] = set()
         self._full_payload_input_received: set[str] = set()
@@ -252,6 +262,7 @@ class OmniSchedulingCoordinator:
         self._full_payload_input_received.discard(request_id)
         self.finished_requests.discard(request_id)
         self.requests_with_ready_chunks.discard(request_id)
+        self.in_flight_pending_generation_req_ids.discard(request_id)
         self.input_terminal_req_ids.discard(request_id)
         self.segment_finished_req_ids.discard(request_id)
         self._waiting_since.pop(request_id, None)
@@ -512,8 +523,13 @@ class OmniSchedulingCoordinator:
         chunk_ready_req_ids: set[str],
     ) -> bool:
         req_id = request.request_id
-        if req_id in self.finished_requests or req_id in self.segment_finished_req_ids:
-            # Admit the final payload or terminal marker for cleanup.
+        if (
+            req_id in self.finished_requests
+            or req_id in self.segment_finished_req_ids
+            or req_id in self.in_flight_pending_generation_req_ids
+        ):
+            # Admit the final payload, terminal marker, or in-flight pending
+            # generation without registering another chunk receive.
             return True
 
         return req_id in chunk_ready_req_ids or req_id in self.requests_with_ready_chunks

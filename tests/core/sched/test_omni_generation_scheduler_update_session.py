@@ -326,7 +326,6 @@ def test_rejected_grammar_finishes_and_frees_generation_request(prompt_complete:
     assert session.resumable is False
     sched._handle_stopped_request.assert_called_once_with(session)
     sched._free_request.assert_called_once_with(session)
-    sched._free_request.assert_called_once_with(session)
     assert session not in sched.running
 
 

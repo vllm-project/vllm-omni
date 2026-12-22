@@ -201,16 +201,19 @@ def test_implicit_runner_transport_rejects_invalid_values(construct_scheduler, e
         construct_scheduler(_config(native=False, extras=extras))
 
 
-def test_local_rejects_idle_inbox_waiting(construct_scheduler):
+@pytest.mark.parametrize("async_chunk", [False, True])
+@pytest.mark.parametrize("stateful", [False, True])
+def test_local_rejects_idle_inbox_waiting(construct_scheduler, async_chunk, stateful):
     config = _config(
         native=False,
+        stateful=stateful,
         extras={
             "generation_min_batch_size": 4,
             "generation_max_wait_ms": 10,
             "generation_coalescing_policy": "idle_wait",
         },
     )
-    config.model_config.async_chunk = False
+    config.model_config.async_chunk = async_chunk
     config.model_config.stage_id = 0
     with pytest.raises(ValueError, match="only the fixed"):
         construct_scheduler(config)

@@ -808,3 +808,62 @@ def test_pending_generation_holds_input_until_the_last_execution():
     assert not scheduler.schedule().num_scheduled_tokens
     [handle] = scheduler.input_coordinator.pending_chunk_registrations
     assert handle.request_id == "sentence"
+
+
+def test_pending_generation_completion_preserves_next_chunk_and_clears_stale_hold():
+    import queue
+    import threading
+
+    from vllm_omni.outputs import OmniConnectorOutput
+
+    scheduler = _make_scheduler()
+    scheduler._omni_connector_inbox_lock = threading.Lock()
+    scheduler._omni_connector_output_inbox = queue.Queue()
+    scheduler._supports_pending_generation = True
+    scheduler._generation_pending_inputs = set()
+    scheduler._retains_state_across_chunks = True
+    scheduler.grammar_compile_error_reqs = {}
+    scheduler.recompute_kv_load_failures = False
+    scheduler._first_chunk_express = False
+    scheduler._pooling_output_decoder = None
+    scheduler.kv_cache_manager.estimate_cached_tokens = lambda request: 0
+
+    request = _make_request("sentence", 1)
+    _stage_waiting_chunk(scheduler, request)
+    step = scheduler.schedule()
+    assert step.num_scheduled_tokens == {"sentence": 1}
+    assert scheduler.input_coordinator.in_flight_pending_generation_req_ids == {"sentence"}
+    assert "sentence" not in _ready_chunk_ids(scheduler)
+
+    # Simulate async scheduling: the next chunk arrives while step 1 is still in flight.
+    request.num_computed_tokens = request.num_in_flight_tokens = 1
+    scheduler.enqueue_omni_connector_output(OmniConnectorOutput(chunk_ready_req_ids={"sentence"}))
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert "sentence" in _ready_chunk_ids(scheduler)
+
+    # Completing step 1 without pending generation must clear the in-flight hold
+    # without clobbering the newly arrived chunk's readiness.
+    output = _make_runner_output()
+    output.req_ids = ["sentence"]
+    output.sampled_token_ids = [[]]
+    output.pending_generation_req_ids = set()
+    scheduler.update_from_output(step, output)
+    assert "sentence" not in scheduler.input_coordinator.in_flight_pending_generation_req_ids
+    assert "sentence" in _ready_chunk_ids(scheduler)
+
+    # Stale early-continue must still release the in-flight hold so the request
+    # does not stay permanently runnable without a chunk.
+    stale_req = _make_request("stale", 1)
+    _stage_waiting_chunk(scheduler, stale_req)
+    stale_step = scheduler.schedule()
+    assert stale_step.num_scheduled_tokens == {"stale": 1}
+    assert "stale" in scheduler.input_coordinator.in_flight_pending_generation_req_ids
+    stale_req.num_computed_tokens = stale_req.num_in_flight_tokens = 1
+    stale_req.num_stale_output_tokens = 1
+    stale_output = _make_runner_output()
+    stale_output.req_ids = ["stale"]
+    stale_output.sampled_token_ids = [[]]
+    scheduler.update_from_output(stale_step, stale_output)
+    assert "stale" not in scheduler.input_coordinator.in_flight_pending_generation_req_ids
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert any(h.request_id == "stale" for h in scheduler.input_coordinator.pending_chunk_registrations)
