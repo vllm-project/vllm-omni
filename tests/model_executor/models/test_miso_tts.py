@@ -128,9 +128,11 @@ def test_build_prompt_audio_segment_fills_codebook_columns() -> None:
         def encode(self, _text: str) -> list[int]:
             return [1]
 
+    codes = torch.arange(1, _Q * 3 + 1).reshape(_Q, 3)
+
     class _Mimi:
         def encode(self, _audio: torch.Tensor) -> list[torch.Tensor]:
-            return [torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.long)]
+            return [codes]
 
     model = SimpleNamespace(config=SimpleNamespace(audio_num_codebooks=_Q))
     seg = talker_module._Segment(speaker=0, text="", audio=torch.zeros(4))
@@ -144,13 +146,12 @@ def test_build_prompt_audio_segment_fills_codebook_columns() -> None:
         context=[seg],
         max_gen_frames=50,
     )
-    # context audio (3 frames) + target text (1 frame)
-    assert prompt.shape[1] == 4
-    assert prompt[0, 0, 0].item() == 10
-    assert prompt[0, 0, 1].item() == 20
-    assert prompt[0, 2, 0].item() == 12
-    assert mask[0, :3, :-1].all()
-    assert not mask[0, :3, -1].any()
+    assert prompt.shape == (1, 6, _Q + 1)
+    assert torch.equal(prompt[0, 1:4, :-1], codes.T)
+    assert prompt[0, 4, :-1].eq(0).all()
+    assert mask[0, 1:5, :-1].all()
+    assert not mask[0, 1:5, -1].any()
+    assert mask[0, :, -1].tolist() == [True, False, False, False, False, True]
 
 
 def test_talker_forward_dummy_emits_zero_codec_frames() -> None:
@@ -183,7 +184,8 @@ def test_talker_compute_logits_marks_eos_on_last_chunk_only() -> None:
     assert logits[0, 1] == pytest.approx(1e6)
     assert logits[0, 2] == pytest.approx(-1e9)
     assert logits[1, 2] == pytest.approx(1e6)
-    assert logits[1, 1] < 0
+    assert logits.argmax(dim=-1).tolist() == [1, 2]
+    assert MISO_TTS_PIPELINE.stages[0].sampling_constraints["stop_token_ids"] == [2]
 
 
 def test_talker_step_stops_on_all_zero_frame() -> None:
