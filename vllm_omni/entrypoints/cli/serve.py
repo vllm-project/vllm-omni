@@ -656,10 +656,11 @@ class OmniServeCommand(CLISubcommand):
             "--omni-lb-policy",
             type=str,
             default="random",
-            choices=["random", "round-robin", "least-queue-length"],
+            choices=["random", "round-robin", "least-queue-length", "least-work"],
             help=(
-                "Per-stage load-balancing policy used by the head's StagePool to "
-                "route requests across UP replicas. Only consulted on the head runtime."
+                "Per-stage load-balancing policy used by StagePool to route requests "
+                "across replicas. least-queue-length and least-work also apply to "
+                "single-runtime stage pools."
             ),
         )
         omni_config_group.add_argument(

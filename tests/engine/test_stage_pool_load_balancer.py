@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Single-runtime StagePool load-balancer selection."""
+
+from __future__ import annotations
+
+import pytest
+
+from vllm_omni.distributed.omni_coordinator.load_balancer import LeastWorkBalancer, Task
+from vllm_omni.engine.stage_pool import StagePool
+from vllm_omni.engine.stage_runtime import StageRuntime
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+class _Replica:
+    stage_type = "diffusion"
+    final_output = False
+
+
+def _pool(mocker, replicas: int = 2) -> StagePool:
+    config = mocker.Mock(model_config=mocker.Mock(async_chunk=False))
+    return StagePool(0, [_Replica() for _ in range(replicas)], stage_vllm_config=config)
+
+
+class _RuntimeStub:
+    def __init__(self, policy: str, stage_pools: list[StagePool]) -> None:
+        self._omni_lb_policy = policy
+        self.stage_pools = stage_pools
+
+
+def test_attached_least_work_balancer_balances_cost_and_releases(mocker) -> None:
+    pool = _pool(mocker, replicas=2)
+    pool.attach_load_balancer(LeastWorkBalancer())
+    mocker.patch(
+        "vllm_omni.distributed.omni_coordinator.load_balancer.random.choice",
+        side_effect=lambda candidates: candidates[0],
+    )
+
+    heavy = OmniDiffusionSamplingParams(num_inference_steps=20, height=768, width=768)
+    light = OmniDiffusionSamplingParams(num_inference_steps=10, height=512, width=512)
+
+    first = pool.select_replica_id("heavy", task=Task(request_id="heavy", sampling_params=heavy))
+    second = pool.select_replica_id("light", task=Task(request_id="light", sampling_params=light))
+
+    assert first == 0
+    assert second == 1
+
+    pool.release_binding("heavy")
+    third = pool.select_replica_id("next-light", task=Task(request_id="next-light", sampling_params=light))
+    assert third == 0
+
+
+def test_without_balancer_legacy_round_robin_is_unchanged(mocker) -> None:
+    pool = _pool(mocker, replicas=2)
+
+    assert pool.select_replica_id("a") == 0
+    assert pool.select_replica_id("b") == 1
+
+
+@pytest.mark.parametrize(
+    "policy,attached",
+    [
+        ("least-work", True),
+        ("least-queue-length", True),
+        ("random", False),
+        ("round-robin", False),
+    ],
+)
+def test_single_runtime_attach_gates_on_policy(mocker, policy, attached) -> None:
+    pool = mocker.Mock(spec=StagePool)
+    stub = _RuntimeStub(policy, [pool])
+
+    StageRuntime._attach_single_runtime_load_balancers(stub)
+
+    if attached:
+        pool.attach_load_balancer.assert_called_once()
+    else:
+        pool.attach_load_balancer.assert_not_called()
+
+
+def test_single_runtime_attach_rejects_unknown_policy(mocker) -> None:
+    pool = mocker.Mock(spec=StagePool)
+    stub = _RuntimeStub("not-a-policy", [pool])
+
+    with pytest.raises(ValueError, match="unknown --omni-lb-policy"):
+        StageRuntime._attach_single_runtime_load_balancers(stub)

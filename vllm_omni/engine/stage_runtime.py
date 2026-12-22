@@ -28,6 +28,7 @@ from vllm_omni.distributed.omni_connectors.utils.initialization import (
 )
 from vllm_omni.distributed.omni_coordinator import (
     LeastQueueLengthBalancer,
+    LeastWorkBalancer,
     LoadBalancer,
     LoadBalancingPolicy,
     RandomBalancer,
@@ -162,6 +163,8 @@ def _build_load_balancer_factory(policy: str) -> Callable[[], LoadBalancer]:
         return RoundRobinBalancer
     if normalized is LoadBalancingPolicy.LEAST_QUEUE_LENGTH:
         return LeastQueueLengthBalancer
+    if normalized is LoadBalancingPolicy.LEAST_WORK:
+        return LeastWorkBalancer
     raise ValueError(f"unhandled load balancing policy {normalized!r}")
 
 
@@ -215,6 +218,7 @@ class StageRuntime:
         log_stats: bool = False,
         client_config: OmniClientConfig | None = None,
         watermark_config: WatermarkConfig | None = None,
+        omni_lb_policy: str = "random",
     ) -> None:
         self._stage_configs = stage_configs
         self._model = model
@@ -231,6 +235,7 @@ class StageRuntime:
         self._parallel_stage_init = parallel_stage_init
         self._log_stats = log_stats
         self._watermark_config = watermark_config
+        self._omni_lb_policy = omni_lb_policy
         self._num_stages = len(stage_configs)
         self._client_count = int((client_config or {}).get("client_count", 1))
         self._client_index = int((client_config or {}).get("client_index", 0))
@@ -783,6 +788,25 @@ class StageRuntime:
         """Populate runtime fields after replica initialization succeeds."""
         self.stage_pools = self._assemble_stage_pools(stage_plans, initialized_clients)
         self.stage_metadata = [plan.metadata for plan in stage_plans]
+        self._attach_single_runtime_load_balancers()
+
+    def _attach_single_runtime_load_balancers(self) -> None:
+        """Attach a load balancer for cost/queue-aware single-runtime routing.
+
+        The default single-runtime path keeps its legacy round-robin routing.
+        Cost-aware policies opt in by attaching a per-pool balancer.
+        """
+        policy = str(self._omni_lb_policy or "random")
+        factory = _build_load_balancer_factory(policy)
+        if policy not in {"least-queue-length", "least-work"}:
+            return
+        for pool in self.stage_pools:
+            pool.attach_load_balancer(factory())
+        logger.info(
+            "[StageRuntime] Attached %s load balancer to %d stage pool(s) (single-runtime)",
+            policy,
+            len(self.stage_pools),
+        )
 
     def _before_initialize_stage_replicas(self, stage_plans: Sequence[LogicalStageInitPlan]) -> None:
         """Hook for runtimes that need infrastructure before replica init."""
@@ -1715,6 +1739,10 @@ class DistStageRuntime(StageRuntime):
         self._omni_dp_size_local = omni_dp_size_local
         self._stage_remote_factory_contexts: dict[int, StageRemoteFactoryContext] = {}
 
+    def _attach_single_runtime_load_balancers(self) -> None:
+        """Distributed runtimes attach balancers via the membership controller."""
+        return
+
     def create_membership_controller(self) -> Any | None:
         if self._coordinator_runtime is None:
             return None
@@ -2120,4 +2148,5 @@ def create_stage_runtime(
         log_stats=log_stats,
         client_config=client_config,
         watermark_config=watermark_config,
+        omni_lb_policy=omni_lb_policy,
     )

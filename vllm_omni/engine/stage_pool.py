@@ -482,7 +482,7 @@ class StagePool:
         self._hub = hub
 
     def attach_load_balancer(self, lb: LoadBalancer | None) -> None:
-        """Inject the per-pool :class:`LoadBalancer` for distributed-mode pick."""
+        """Inject the per-pool :class:`LoadBalancer` for replica selection."""
         self._lb = lb
 
     # ---- Dynamic membership (distributed mode) ----
@@ -603,7 +603,12 @@ class StagePool:
         :meth:`select_replica_id`.
         """
         if self._hub is None or self._lb is None:
-            return self.select_replica_id(request_id, affinity_request_id=affinity_request_id, session_id=session_id)
+            return self.select_replica_id(
+                request_id,
+                task=task,
+                affinity_request_id=affinity_request_id,
+                session_id=session_id,
+            )
 
         # 0. Sticky by session: its history lives on exactly one replica.
         if session_id is not None:
@@ -695,7 +700,12 @@ class StagePool:
                 return self._sync_session_route(request_id, holder)
 
         if self._hub is None or self._lb is None:
-            return self.select_replica_id(request_id, affinity_request_id=affinity_request_id, session_id=session_id)
+            return self.select_replica_id(
+                request_id,
+                task=task,
+                affinity_request_id=affinity_request_id,
+                session_id=session_id,
+            )
 
         bound_addr = self._affinity.get(request_id)
         if bound_addr is not None:
@@ -973,6 +983,8 @@ class StagePool:
 
     def release_binding(self, request_id: str) -> None:
         """Drop the route binding for *request_id* in this stage."""
+        if self._lb is not None:
+            self._lb.release(request_id)
         self.retire_worker_request_id(request_id)
         self._request_bindings.pop(request_id, None)
         self._affinity.pop(request_id, None)
@@ -1239,6 +1251,7 @@ class StagePool:
         *,
         affinity_request_id: str | None = None,
         session_id: str | None = None,
+        task: Task | None = None,
     ) -> int:
         """Pick a replica id for *request_id* and cache the choice (legacy path)."""
         if session_id is not None:
@@ -1268,6 +1281,10 @@ class StagePool:
             if chosen is None:
                 if len(live) == 1:
                     chosen = live[0]
+                elif self._lb is not None:
+                    selection_task = task if task is not None else Task(request_id=request_id)
+                    lb_index = self._lb.select(selection_task, self._local_replica_infos(live))
+                    chosen = live[lb_index]
                 else:
                     # Round-robin over live, available replicas only.
                     start = self._next_replica_id % len(live)
@@ -1278,6 +1295,26 @@ class StagePool:
         if session_id is not None:
             self._bind_session(session_id, chosen)
         return chosen
+
+    def _local_replica_infos(self, replica_ids: Sequence[int]) -> list[ReplicaInfo]:
+        """Build replica snapshots for single-runtime load balancing."""
+        load = self._replica_load()
+        now = _time.time()
+        infos: list[ReplicaInfo] = []
+        for replica_id in replica_ids:
+            address = self._replica_id_to_addr.get(replica_id) or f"local:{self.stage_id}:{replica_id}"
+            infos.append(
+                ReplicaInfo(
+                    input_addr=address,
+                    output_addr=address,
+                    stage_id=self.stage_id,
+                    status=ReplicaStatus.UP,
+                    queue_length=load.get(replica_id, 0),
+                    last_heartbeat=now,
+                    registered_at=now,
+                )
+            )
+        return infos
 
     def _llm_client(self, replica_id: int) -> StagePoolLLMClient:
         client = self.clients[replica_id]
@@ -1733,6 +1770,7 @@ class StagePool:
         # Direct engine callers may provide plain vLLM SamplingParams.
         if self.stage_type == "diffusion":
             params = OmniDiffusionSamplingParams.from_params(params)
+        selection_task = Task(request_id=request_id, engine_inputs=request, sampling_params=params)
         submit_kwargs = DiffusionSubmitKwargs() if submit_kwargs is None else submit_kwargs.copy()
         if self.stage_type == "diffusion":
             if isinstance(request, list):
@@ -1770,12 +1808,13 @@ class StagePool:
             elif pinned_replica_id is not None:
                 replica_id = self.bind_request_to_replica(request_id, pinned_replica_id)
             elif resetting and holder is not None:
-                replica_id = self.select_replica_id(request_id, session_id=session_id)
+                replica_id = self.select_replica_id(request_id, session_id=session_id, task=selection_task)
             else:
                 replica_id = await self._pick_or_select(
                     request_id,
                     affinity_request_id=affinity_request_id,
                     session_id=session_id,
+                    task=selection_task,
                 )
 
             if session_id is not None:
@@ -1797,6 +1836,7 @@ class StagePool:
             replica_id = await self._pick_or_select(
                 request_id,
                 affinity_request_id=affinity_request_id,
+                task=selection_task,
             )
         # A request whose multimodal cache keys name a replica must not move: that
         # replica's sender-cache entries may omit media the new one never received.
@@ -1896,6 +1936,7 @@ class StagePool:
         params = req_state.sampling_params_list[self.stage_id]
         if self.stage_type == "diffusion":
             params = OmniDiffusionSamplingParams.from_params(params)
+        selection_task = Task(request_id=request_id, engine_inputs=request, sampling_params=params)
         if requested_replica_id is not None:
             replica_id = self.bind_requested_replica(request_id, requested_replica_id)
         elif pinned_replica_id is not None:
@@ -1903,7 +1944,7 @@ class StagePool:
         else:
             bound_replica_id = self.get_bound_replica_id(request_id)
             if bound_replica_id is None or self.clients[bound_replica_id] is None:
-                replica_id = await self._pick_or_select(request_id)
+                replica_id = await self._pick_or_select(request_id, task=selection_task)
             else:
                 replica_id = bound_replica_id
 
@@ -1980,11 +2021,22 @@ class StagePool:
         *,
         affinity_request_id: str | None = None,
         session_id: str | None = None,
+        task: Task | None = None,
     ) -> int:
         """Bridge to ``pick`` in distributed mode or ``select_replica_id`` legacy."""
         if self.is_distributed:
-            return await self.pick(request_id, affinity_request_id=affinity_request_id, session_id=session_id)
-        return self.select_replica_id(request_id, affinity_request_id=affinity_request_id, session_id=session_id)
+            return await self.pick(
+                request_id,
+                task=task,
+                affinity_request_id=affinity_request_id,
+                session_id=session_id,
+            )
+        return self.select_replica_id(
+            request_id,
+            task=task,
+            affinity_request_id=affinity_request_id,
+            session_id=session_id,
+        )
 
     # ---- Stage-local polling ----
 

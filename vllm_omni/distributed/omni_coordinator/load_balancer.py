@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
+import math
 import random
 import threading
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from enum import Enum
 from typing import Any, TypedDict
 
@@ -34,6 +36,7 @@ class LoadBalancingPolicy(str, Enum):
     RANDOM = "random"
     ROUND_ROBIN = "round-robin"
     LEAST_QUEUE_LENGTH = "least-queue-length"
+    LEAST_WORK = "least-work"
 
 
 class LoadBalancer(ABC):
@@ -59,6 +62,10 @@ class LoadBalancer(ABC):
         """
 
         raise NotImplementedError
+
+    def release(self, request_id: str) -> None:  # noqa: ARG002
+        """Release any accounting for a completed or aborted request."""
+        return None
 
 
 class RandomBalancer(LoadBalancer):
@@ -121,6 +128,98 @@ class LeastQueueLengthBalancer(LoadBalancer):
         return random.choice(candidates)
 
 
+def estimate_task_cost(task: Task) -> float:
+    """Estimate relative work from task sampling parameters."""
+    params = task.get("sampling_params")
+    if params is None:
+        return 1.0
+    if isinstance(params, (list, tuple)):
+        if not params:
+            return 1.0
+        params = params[0]
+
+    steps = getattr(params, "num_inference_steps", None)
+    if steps is None:
+        steps = getattr(params, "steps", None)
+    height = getattr(params, "height", None)
+    width = getattr(params, "width", None)
+    resolution = getattr(params, "resolution", None)
+    height = height or resolution or 512
+    width = width or resolution or 512
+    outputs = getattr(params, "num_outputs_per_prompt", None)
+    if outputs is None:
+        outputs = getattr(params, "n", None)
+    outputs = outputs or 1
+    frames = getattr(params, "num_frames", None) or 1
+
+    if steps is not None:
+        return max(
+            float(steps) * float(height) * float(width) / (10.0 * 512.0 * 512.0) * float(outputs) * float(frames),
+            1e-6,
+        )
+
+    max_tokens = getattr(params, "max_tokens", None)
+    if max_tokens is not None:
+        return max(float(max_tokens) / 1024.0, 1e-6)
+    return 1.0
+
+
+class LeastWorkBalancer(LoadBalancer):
+    """Route to the replica with the smallest estimated outstanding work."""
+
+    def __init__(self) -> None:
+        self._pending_cost: defaultdict[str, float] = defaultdict(float)
+        self._pending_count: defaultdict[str, int] = defaultdict(int)
+        self._requests: dict[str, tuple[str, float]] = {}
+        self._lock = threading.Lock()
+
+    def _release_locked(self, request_id: str) -> None:
+        entry = self._requests.pop(request_id, None)
+        if entry is None:
+            return
+        address, cost = entry
+        self._pending_cost[address] -= cost
+        self._pending_count[address] -= 1
+        if self._pending_count[address] <= 0:
+            self._pending_cost.pop(address, None)
+            self._pending_count.pop(address, None)
+
+    def select(self, task: Task, replicas: list[ReplicaInfo]) -> int:
+        if not replicas:
+            raise ValueError("replicas must not be empty")
+        if any(rep.queue_length < 0 for rep in replicas):
+            raise ValueError("queue_length must be non-negative for all replicas")
+
+        request_id = task.get("request_id")
+        cost = estimate_task_cost(task)
+        with self._lock:
+            if request_id is not None and request_id in self._requests:
+                address, _ = self._requests[request_id]
+                for index, replica in enumerate(replicas):
+                    if replica.input_addr == address:
+                        return index
+                self._release_locked(request_id)
+
+            scores = [
+                self._pending_cost[replica.input_addr]
+                + max(0, replica.queue_length - self._pending_count[replica.input_addr])
+                for replica in replicas
+            ]
+            minimum = min(scores)
+            candidates = [index for index, score in enumerate(scores) if math.isclose(score, minimum)]
+            selected = random.choice(candidates)
+            replica = replicas[selected]
+            if request_id is not None:
+                self._requests[request_id] = (replica.input_addr, cost)
+                self._pending_cost[replica.input_addr] += cost
+                self._pending_count[replica.input_addr] += 1
+            return selected
+
+    def release(self, request_id: str) -> None:
+        with self._lock:
+            self._release_locked(request_id)
+
+
 __all__ = [
     "Task",
     "LoadBalancingPolicy",
@@ -128,4 +227,6 @@ __all__ = [
     "RandomBalancer",
     "RoundRobinBalancer",
     "LeastQueueLengthBalancer",
+    "LeastWorkBalancer",
+    "estimate_task_cost",
 ]

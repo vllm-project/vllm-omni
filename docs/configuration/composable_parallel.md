@@ -191,6 +191,18 @@ Overrides which layer owns request routing along this axis. `engine` means vLLM 
 
 Because `omni_lb_policy` is read once at `AsyncOmniEngine` construction — not from per-stage engine args — only one value is allowed across the whole pipeline. If two stages declare conflicting policies, application raises (see `apply_strategy_specs` in `vllm_omni/config/composable_parallel/apply.py`, lines 253–260). To set this knob manually instead, use `--omni-lb-policy` on the CLI; see [the model stage docs](stage_configs.md) for how stage replicas plug into the orchestrator at runtime.
 
+`--omni-lb-policy` supports `random`, `round-robin`, `least-queue-length`, and
+`least-work`. `least-work` estimates relative request cost from diffusion
+steps, resolution, output count, and frame count, then keeps per-replica
+outstanding work updated as requests are submitted and released. It is intended
+for heterogeneous request mixes where request count alone is a poor proxy for
+replica load. Set it directly with `--omni-lb-policy least-work`; strategy
+`routing:` values remain `random`, `round_robin`, and `least_queue`.
+
+In single-runtime serving, `least-queue-length` and `least-work` also attach a
+balancer to each `StagePool`. The default `random` and `round-robin` policies
+keep the legacy single-runtime round-robin behavior.
+
 ### `model_stage` keys
 
 Default: no default — required for every entry under `strategies:`.

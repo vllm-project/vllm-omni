@@ -581,6 +581,9 @@ class _RoundRobinLB:
         self._next += 1
         return idx
 
+    def release(self, request_id: str) -> None:  # noqa: ARG002
+        return None
+
 
 def _replica(input_addr: str) -> ReplicaInfo:
     return ReplicaInfo(
