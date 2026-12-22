@@ -123,12 +123,15 @@ class StructureContext:
             raise ConstructionError("Module.to_empty reallocates structure buffers")
 
         def phase_method(name: str, hook: Callable[..., Any]) -> Callable[..., Any]:
-            """Follow the live Module method even when a constructor retained this hook."""
+            """Apply construction behavior only during the active construction phase."""
+            original = getattr(nn.Module, name)
 
-            @wraps(getattr(nn.Module, name))
+            @wraps(original)
             def dispatch(*args: Any, **kwargs: Any) -> Any:
-                current = getattr(nn.Module, name)
-                return (hook if current is dispatch else current)(*args, **kwargs)
+                current = current_context()
+                if current is not None and current.phase == "CONSTRUCT":
+                    return hook(*args, **kwargs)
+                return original(*args, **kwargs)
 
             return dispatch
 

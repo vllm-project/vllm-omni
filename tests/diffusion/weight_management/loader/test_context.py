@@ -119,3 +119,11 @@ def test_saved_module_methods_follow_current_construction_phase():
         assert layer.again.is_meta
         with pytest.raises(ConstructionError):
             allocate(device="cpu")
+
+
+def test_registration_composes_with_vllm_meta_construction():
+    from vllm.model_executor.models.transformers.utils import init_on_device_without_buffers
+
+    with StructureContext(), init_on_device_without_buffers("meta"):
+        layer = nn.Linear(2, 2)
+        assert layer.weight.is_meta
