@@ -731,10 +731,13 @@ def test_legacy_lock_cannot_break_a_live_shared_holder(tmp_path, monkeypatch):
         path.write_text(f"{_dead_pid()}\n")  # peer SH holder exited after recording its PID
         inode_before = path.stat().st_ino
 
-        with pytest.raises(TimeoutError):
-            siu.acquire_device_locks(0, {"tensor_parallel_size": 1}, stage_init_timeout=0.05)
+        lock_fds = siu.acquire_device_locks(0, {"tensor_parallel_size": 1}, stage_init_timeout=1)
+
+        assert lock_fds == [], "legacy LOCK_EX must not be granted while a shared holder is live"
         assert path.exists(), "the lock path must never be unlinked"
         assert path.stat().st_ino == inode_before, "the lock inode must stay stable"
+
+    siu.release_device_locks(lock_fds)
 
 
 def test_phase_lock_reuses_the_existing_lock_inode(tmp_path):

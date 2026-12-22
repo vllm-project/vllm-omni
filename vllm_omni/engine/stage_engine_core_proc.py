@@ -39,7 +39,6 @@ from vllm_omni.distributed.omni_coordinator import create_stage_coord_client
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_init_utils import (
-    HeadlessInitLocks,
     maybe_apply_cfg_scheduler_patches,
     set_death_signal,
 )
@@ -322,22 +321,16 @@ class StageEngineCoreProc(EngineCoreProc):
     @staticmethod
     def run_stage_core(
         *args: Any,
-        local_client: bool,
         dp_rank: int = 0,
         local_dp_rank: int = 0,
         omni_coordinator_address: str | None = None,
         omni_stage_id: int | None = None,
         omni_replica_id: int = 0,
         omni_parallel_stage_init: bool = False,
-        omni_init_locks: HeadlessInitLocks | None = None,
         omni_handshake_timeout_s: float | None = None,
         **kwargs: Any,
     ) -> None:
         """Launch StageEngineCoreProc busy loop in background process.
-
-        For a local client, StageRuntime coordinates device initialization.
-        A headless child (local_client=False) owns its device locks through
-        engine construction and releases them before serving requests.
 
         Omni-specific kwargs:
           - ``omni_coordinator_address``: ROUTER address of the head-side
@@ -439,19 +432,14 @@ class StageEngineCoreProc(EngineCoreProc):
             # The wrapper must be installed here (in the engine-core child):
             # phase boundaries live inside EngineCore.__init__, invisible to the
             # orchestrator. See vllm_omni.engine.stage_phase_lock.
-            init_lock: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
             if omni_parallel_stage_init:
                 _install_phase_locks(kwargs, local_dp_rank)
-            elif omni_init_locks is not None:
-                init_lock = omni_init_locks.for_rank(local_dp_rank)
 
-            with init_lock:
-                engine_core = StageEngineCoreProc(
-                    *args,
-                    local_client=local_client,
-                    engine_index=dp_rank,
-                    **kwargs,
-                )
+            engine_core = StageEngineCoreProc(
+                *args,
+                engine_index=dp_rank,
+                **kwargs,
+            )
 
             # Each subprocess corresponds to exactly one omni replica with
             # its own OmniMasterServer allocation, so the heartbeat client

@@ -1811,18 +1811,9 @@ def _open_existing_lock_file(lock_file: str) -> tuple[int, bool] | None:
     except PermissionError as exc:
         raise PermissionError(
             f"Device init lock {lock_file} exists but is not readable by this user "
-            f"({exc}). Ask the owner or administrator to verify the lock file and grant "
-            f"read access in place (chmod a+r {lock_file}). Do not delete or replace it "
-            "while other processes may hold locks on its inode."
+            f"({exc}). It coordinates GPU initialization across users, so it must stay "
+            "readable by all of them; have its owner remove it or chmod it to 0644."
         ) from exc
-
-
-def check_device_lock_access(device_ids: Sequence[int]) -> None:
-    """Check existing init locks without creating files or waiting for a peer."""
-    for device_id in device_ids:
-        existing = _open_existing_lock_file(device_init_lock_path(device_id))
-        if existing is not None:
-            os.close(existing[0])
 
 
 def open_device_lock_file(lock_file: str) -> tuple[int, bool]:
@@ -1923,26 +1914,6 @@ def device_overlap_group_keys(device_sets: Sequence[frozenset[int] | None]) -> l
     return [key_of[next(iter(devices))] for devices in resolved]
 
 
-def resolve_lock_device_ids(visible_devices: str | None = None) -> list[int]:
-    """Resolve device aliases to physical lock IDs in visibility order, before DP slicing."""
-    from vllm.platforms import current_platform
-
-    if visible_devices is None:
-        env_var = current_omni_platform.device_control_env_var
-        visible_devices = os.environ.get(env_var) if env_var else None
-
-    physical = []
-    for entry in (visible_devices or "").split(","):
-        device = entry.strip()
-        if not device:
-            continue
-        if device.isdecimal():
-            physical.append(int(device))
-        else:
-            physical.append(current_platform.device_control_id_to_physical_device_id(device))
-    return physical or list(range(current_omni_platform.get_device_count()))
-
-
 def acquire_device_locks(
     stage_id: int,
     engine_args_dict: dict[str, Any],
@@ -1957,106 +1928,128 @@ def acquire_device_locks(
     environment while waiting. When omitted, use the device-control environment.
     Returns list of lock file descriptors that must be released after init.
     """
-    pc = engine_args_dict.get("parallel_config") or engine_args_dict
-    tensor_parallel_size, data_parallel_size, pipeline_parallel_size = _get_local_llm_parallel_sizes(None, pc)
-    if data_parallel_size == 0:
-        return []
-    physical_devices = resolve_lock_device_ids(visible_devices)
-    prefill_context_parallel_size = _get_attr_or_item(pc, "prefill_context_parallel_size", 1)
-    sequence_parallel_size = _get_attr_or_item(pc, "sequence_parallel_size", 1)
-    cfg_parallel_size = _get_attr_or_item(pc, "cfg_parallel_size", 1)
+    lock_fds: list[int] = []
+    try:
+        # Get parallel sizes
+        if "parallel_config" in engine_args_dict:
+            pc = engine_args_dict["parallel_config"]
+            tensor_parallel_size = pc.get("tensor_parallel_size", 1)
+            pipeline_parallel_size = pc.get("pipeline_parallel_size", 1)
+            data_parallel_size = pc.get("data_parallel_size", 1)
+            prefill_context_parallel_size = pc.get("prefill_context_parallel_size", 1)
+            sequence_parallel_size = pc.get("sequence_parallel_size", 1)
+            cfg_parallel_size = pc.get("cfg_parallel_size", 1)
+        else:
+            tensor_parallel_size = engine_args_dict.get("tensor_parallel_size", 1)
+            pipeline_parallel_size = engine_args_dict.get("pipeline_parallel_size", 1)
+            data_parallel_size = engine_args_dict.get("data_parallel_size", 1)
+            prefill_context_parallel_size = engine_args_dict.get("prefill_context_parallel_size", 1)
+            sequence_parallel_size = 1
+            cfg_parallel_size = 1
 
-    num_devices_per_stage = (
-        tensor_parallel_size
-        * pipeline_parallel_size
-        * data_parallel_size
-        * prefill_context_parallel_size
-        * sequence_parallel_size
-        * cfg_parallel_size
-    )
-
-    if len(physical_devices) < num_devices_per_stage:
-        raise RuntimeError(
-            f"Stage {stage_id} requires {num_devices_per_stage} device(s) based on parallel_config, "
-            f"but only {len(physical_devices)} device(s) are available: {physical_devices}"
+        num_devices_per_stage = (
+            tensor_parallel_size
+            * pipeline_parallel_size
+            * data_parallel_size
+            * prefill_context_parallel_size
+            * sequence_parallel_size
+            * cfg_parallel_size
         )
 
-    devices_to_lock = sorted(set(physical_devices[:num_devices_per_stage]) - (locked_devices or set()))
+        # Get physical device IDs
+        device_control_env = current_omni_platform.device_control_env_var
+        visible_devices_str = visible_devices if visible_devices is not None else os.environ.get(device_control_env)
+        physical_devices: list[int] = []
 
-    logger.debug(
-        "Parallel config: TP=%d, PP=%d, DP=%d, PCP=%d, SP=%d, CFG=%d; will lock %d devices: %s",
-        tensor_parallel_size,
-        pipeline_parallel_size,
-        data_parallel_size,
-        prefill_context_parallel_size,
-        sequence_parallel_size,
-        cfg_parallel_size,
-        len(devices_to_lock),
-        devices_to_lock,
-    )
+        if visible_devices_str:
+            try:
+                physical_devices = [int(x.strip()) for x in visible_devices_str.split(",") if x.strip()]
+            except (ValueError, IndexError):
+                pass
 
-    fds = acquire_init_lock_fds(devices_to_lock, time.monotonic() + stage_init_timeout)
-    if locked_devices is not None:
-        locked_devices.update(devices_to_lock)
-    return fds
+        if not physical_devices:
+            num_devices = current_omni_platform.get_device_count()
+            physical_devices = list(range(num_devices))
 
+        if len(physical_devices) < num_devices_per_stage:
+            raise RuntimeError(
+                f"Stage {stage_id} requires {num_devices_per_stage} device(s) based on parallel_config, "
+                f"but only {len(physical_devices)} device(s) are available: {physical_devices}"
+            )
 
-def acquire_init_lock_fds(devices: Sequence[int], deadline: float) -> list[int]:
-    """Acquire a sorted device set against one deadline or unwind the entire attempt."""
-    fds: list[int] = []
-    try:
-        for device in devices:
-            fd, writable = open_device_lock_file(device_init_lock_path(device))
-            fds.append(fd)
-            while True:
+        devices_to_lock = sorted(set(physical_devices[:num_devices_per_stage]) - (locked_devices or set()))
+
+        logger.debug(
+            "Parallel config: TP=%d, PP=%d, DP=%d, PCP=%d, SP=%d, CFG=%d; will lock %d devices: %s",
+            tensor_parallel_size,
+            pipeline_parallel_size,
+            data_parallel_size,
+            prefill_context_parallel_size,
+            sequence_parallel_size,
+            cfg_parallel_size,
+            len(devices_to_lock),
+            devices_to_lock,
+        )
+
+        # Acquire locks
+        wait_start = time.time()
+        for device_id in devices_to_lock:
+            lock_file = device_init_lock_path(device_id)
+            lock_acquired = False
+
+            while not lock_acquired:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_fd, lock_writable = open_device_lock_file(lock_file)
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        record_lock_holder_pid(lock_fd, lock_writable)
+                        lock_acquired = True
+                        lock_fds.append(lock_fd)
+                        if locked_devices is not None:
+                            locked_devices.add(device_id)
+                        logger.debug("Acquired exclusive lock for device %s", device_id)
+                    except BlockingIOError:
+                        os.close(lock_fd)
+                        # NOTE: no stale-lock cleanup here. ``flock`` is released
+                        # by the kernel when the holder exits (SIGKILL included),
+                        # so a dead holder never keeps this lock. Unlinking the
+                        # path on a dead *recorded* PID was actively unsafe: the
+                        # PID is written by every holder, and under the
+                        # parallel-stage-init SH/EX protocol several LOCK_SH
+                        # holders overwrite it. Unlinking while one still held the
+                        # old inode let a contender create a fresh file with the
+                        # same name and take LOCK_EX on it, which then conflicted
+                        # with nobody -- breaking the interoperability between the
+                        # legacy full-init lock and the phase locks.
+                        if time.time() - wait_start > stage_init_timeout:
+                            logger.warning(
+                                "Timeout waiting for device %s initialization lock, proceeding anyway",
+                                device_id,
+                            )
+                            break
+                        time.sleep(0.01)
+                except OSError as e:
+                    logger.warning(
+                        "Failed to acquire lock for device %s: %s. Continuing WITHOUT "
+                        "device-init serialization; concurrent initialization on this "
+                        "device may incorrectly measure available memory.",
+                        device_id,
+                        e,
+                    )
+                    try:
+                        os.close(lock_fd)
+                    except (OSError, NameError):
+                        pass
                     break
-                except BlockingIOError:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError(f"Timed out waiting for initialization lock on device {device}") from None
-                    time.sleep(min(0.01, remaining))
-            record_lock_holder_pid(fd, writable)
-        return fds
-    except BaseException:
-        release_device_locks(fds)
-        raise
 
+    except Exception as e:
+        logger.debug(
+            "[Stage-%s] Failed to set up sequential initialization lock: %s",
+            stage_id,
+            e,
+        )
 
-@dataclass
-class HeadlessInitLocks:
-    """Transfer already locked open file descriptions through fork or spawn.
-
-    The launcher closes its copies without LOCK_UN after spawn. Each child
-    drops sibling descriptors and explicitly unlocks its slice after init.
-    """
-
-    by_rank: list[list[int]]
-
-    def __reduce__(self):
-        from multiprocessing.reduction import DupFd
-
-        return _restore_init_locks, ([[DupFd(fd) for fd in group] for group in self.by_rank],)
-
-    def close(self) -> None:
-        for group in self.by_rank:
-            for fd in group:
-                os.close(fd)
-
-    @contextmanager
-    def for_rank(self, rank: int) -> Generator[None, None, None]:
-        owned = self.by_rank[rank]
-        self.by_rank[rank] = []
-        self.close()
-        try:
-            yield
-        finally:
-            release_device_locks(owned)
-
-
-def _restore_init_locks(groups: list[list[Any]]) -> HeadlessInitLocks:
-    return HeadlessInitLocks([[fd.detach() for fd in group] for group in groups])
+    return lock_fds
 
 
 def release_device_locks(lock_fds: list[int]) -> None:
@@ -2064,9 +2057,6 @@ def release_device_locks(lock_fds: list[int]) -> None:
     for lock_fd in lock_fds:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        except (OSError, ValueError):
-            pass
-        try:
             os.close(lock_fd)
             logger.debug("Released initialization lock (fd=%s)", lock_fd)
         except (OSError, ValueError):

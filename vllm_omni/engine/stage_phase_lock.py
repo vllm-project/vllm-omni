@@ -45,7 +45,6 @@ from vllm_omni.engine.stage_init_utils import (
     device_init_lock_path,
     open_device_lock_file,
     record_lock_holder_pid,
-    resolve_lock_device_ids,
 )
 
 logger = init_logger(__name__)
@@ -68,7 +67,29 @@ def resolve_driver_device_ids(vllm_config, local_dp_rank: int = 0) -> list[int]:
     driver). Visible ids come from the device-control env var the parent set on
     the child (e.g. ``CUDA_VISIBLE_DEVICES``); when unset, all devices are visible.
     """
-    physical = resolve_lock_device_ids()
+    from vllm_omni.platforms import current_omni_platform
+
+    env_var = current_omni_platform.device_control_env_var
+    visible = os.environ.get(env_var) if env_var else None
+    physical: list[int]
+    if visible:
+        physical = []
+        for tok in visible.split(","):
+            tok = tok.strip()
+            if not tok:
+                continue
+            try:
+                physical.append(int(tok))
+            except ValueError:
+                # Non-integer visibility (UUID / MIG) can't be mapped to a lock
+                # id; fall back to positional ordinals below.
+                physical = []
+                break
+    else:
+        physical = []
+    if not physical:
+        physical = list(range(current_omni_platform.get_device_count()))
+
     pc = vllm_config.parallel_config
     devices_per_dp = (
         int(getattr(pc, "tensor_parallel_size", 1))

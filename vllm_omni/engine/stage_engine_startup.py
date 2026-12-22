@@ -10,7 +10,6 @@ import dataclasses
 import os
 import socket
 import threading
-import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -48,7 +47,6 @@ from vllm_omni.engine.stage_init_utils import (
     initialize_diffusion_stage,
     release_device_locks,
 )
-from vllm_omni.engine.stage_phase_lock import resolve_driver_device_ids
 from vllm_omni.entrypoints.utils import inject_omni_kv_config
 from vllm_omni.platforms import current_omni_platform
 
@@ -126,6 +124,7 @@ class StageAllocation:
     # the replica host — this field preserves the replica's actual IP so the
     # orchestrator can advertise the correct KV sender endpoint.
     replica_host: str | None = None
+    init_gpu_uuids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -632,6 +631,8 @@ class OmniMasterServer:
                     new_bind_address,
                 )
 
+            alloc.init_gpu_uuids = tuple(msg.get("init_gpu_uuids", ()))
+
             # Mark the slot as filled *inside* the lock. Without this,
             # concurrent auto-assign registrations from a second headless
             # could call ``_next_free_replica_id`` between the lock
@@ -731,6 +732,25 @@ def _single_diffusion_parallel_config(*, local_client: bool) -> Any:
     )
 
 
+def init_gpu_uuids(devices: str | None, parallel_config: Any) -> tuple[str, ...]:
+    """Identify the local CUDA slice without creating a CUDA context."""
+    if not current_omni_platform.is_cuda():
+        return ()
+    from vllm_omni.engine.cuda_mps import physical_gpu_uuid
+
+    count = _engine_count(parallel_config)
+    for axis in (
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "prefill_context_parallel_size",
+        "sequence_parallel_size",
+        "cfg_parallel_size",
+    ):
+        count *= getattr(parallel_config, axis, 1)
+    visible = [d.strip() for d in devices.split(",")] if devices else [str(i) for i in range(count)]
+    return tuple(d if d.startswith("MIG-") else physical_gpu_uuid(d) for d in visible[:count])
+
+
 def register_stage_with_omni_master(
     *,
     omni_master_address: str,
@@ -740,7 +760,7 @@ def register_stage_with_omni_master(
     coordinator: DPCoordinator | None = None,
     replica_id: int | None = 0,
     replica_bind_address: str | None = None,
-    deadline: float | None = None,
+    gpu_uuids: tuple[str, ...] = (),
 ) -> StageRegistrationResponse:
     """Register a stage with the omni master server.
 
@@ -762,6 +782,7 @@ def register_stage_with_omni_master(
                 "stage_id": omni_stage_id,
                 "replica_id": wire_replica_id,
                 "stage_config": _serialize_stage_config(omni_stage_config),
+                "init_gpu_uuids": gpu_uuids,
             }
             if coordinator is not None:
                 coordinator_input, coordinator_output = coordinator.get_engine_socket_addresses()
@@ -775,15 +796,10 @@ def register_stage_with_omni_master(
                 replica_bind_address = _detect_local_bind_address(omni_master_address, omni_master_port)
             payload["replica_bind_address"] = replica_bind_address
 
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(f"Stage {omni_stage_id} initialization deadline expired before registration")
             reg_sock.send(msgspec.msgpack.encode(payload))
             timeout_ms = _DEFAULT_STARTUP_TIMEOUT_S * 1_000
-            if deadline is not None:
-                timeout_ms = max(0, int((deadline - time.monotonic()) * 1_000))
             if not reg_sock.poll(timeout=timeout_ms):
-                error = RuntimeError if deadline is None else TimeoutError
-                raise error(
+                raise RuntimeError(
                     f"Timed out waiting for registration "
                     f"response from OmniMasterServer "
                     f"({omni_master_address}:{omni_master_port}) "
@@ -1355,8 +1371,8 @@ def launch_headless_llm_replica(
     stage_config: Any,
     coordinator: DPCoordinator | None = None,
     replica_bind_address: str | None = None,
-    stage_init_timeout: float = _DEFAULT_STARTUP_TIMEOUT_S,
     expected_deployment_id: str | None = None,
+    stage_init_timeout: int = _DEFAULT_STARTUP_TIMEOUT_S,
 ) -> CoreEngineProcManager:
     """Register and launch one headless LLM replica.
 
@@ -1373,47 +1389,33 @@ def launch_headless_llm_replica(
         raise ValueError("data_parallel_size_local must be > 0 in headless mode")
     dp_rank = parallel_config.data_parallel_rank if parallel_config.data_parallel_rank is not None else 0
 
-    if stage_init_timeout <= 0:
-        raise TimeoutError(f"Stage {stage_id} initialization deadline expired before locking devices")
-    deadline = time.monotonic() + stage_init_timeout
-    slices = [resolve_driver_device_ids(vllm_config, rank) for rank in range(local_engine_count)]
-    devices = sorted(device for group in slices for device in group)
-    if len(set(devices)) != len(devices):
-        raise ValueError("Headless local DP ranks must use disjoint devices")
-    stage_init_utils.check_device_lock_access(devices)
-    fds = stage_init_utils.acquire_init_lock_fds(devices, deadline)
-    by_device = dict(zip(devices, fds))
-    locks = stage_init_utils.HeadlessInitLocks([[by_device[d] for d in group] for group in slices])
-    with contextlib.closing(locks):
-        response = register_stage_with_omni_master(
-            omni_master_address=omni_master_address,
-            omni_master_port=omni_master_port,
-            omni_stage_id=stage_id,
-            omni_stage_config=stage_config,
-            coordinator=coordinator,
-            replica_id=None,
-            replica_bind_address=replica_bind_address,
-            deadline=deadline,
-        )
-        if expected_deployment_id is not None:
-            ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
+    response = register_stage_with_omni_master(
+        omni_master_address=omni_master_address,
+        omni_master_port=omni_master_port,
+        omni_stage_id=stage_id,
+        omni_stage_config=stage_config,
+        coordinator=coordinator,
+        replica_id=None,
+        replica_bind_address=replica_bind_address,
+        gpu_uuids=init_gpu_uuids(os.environ.get(current_omni_platform.device_control_env_var), parallel_config),
+    )
+    if expected_deployment_id is not None:
+        ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
 
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Stage {stage_id} initialization deadline expired before engine spawn")
-        manager = StageEngineCoreProcManager(
-            local_engine_count=local_engine_count,
-            start_index=dp_rank,
-            local_start_index=0,
-            vllm_config=vllm_config,
-            local_client=False,
-            omni_init_locks=locks,
-            handshake_address=response.handshake_address,
-            executor_class=executor_class,
-            log_stats=log_stats,
-            omni_stage_id=stage_id,
-            omni_coordinator_address=response.coordinator_router_address,
-            omni_replica_base_id=response.replica_id,
-        )
+    manager = StageEngineCoreProcManager(
+        local_engine_count=local_engine_count,
+        start_index=dp_rank,
+        local_start_index=0,
+        vllm_config=vllm_config,
+        local_client=False,
+        handshake_address=response.handshake_address,
+        executor_class=executor_class,
+        log_stats=log_stats,
+        omni_stage_id=stage_id,
+        omni_coordinator_address=response.coordinator_router_address,
+        omni_replica_base_id=response.replica_id,
+        omni_handshake_timeout_s=stage_init_timeout,
+    )
     logger.info(
         "[Headless] Stage %d replica id=%d up (coord=%s)",
         stage_id,
@@ -1435,8 +1437,8 @@ def launch_headless_llm_replicas(
     omni_dp_size_local: int,
     per_replica_devices: list[str | None],
     replica_bind_address: str | None = None,
-    stage_init_deadline: float,
     expected_deployment_id: str | None = None,
+    stage_init_timeout: int = _DEFAULT_STARTUP_TIMEOUT_S,
 ) -> None:
     """Launch, monitor, and clean up all local headless LLM replicas."""
     parallel_config = vllm_config.parallel_config
@@ -1479,8 +1481,8 @@ def launch_headless_llm_replicas(
                 stage_id=stage_id,
                 stage_config=stage_config,
                 coordinator=coordinator,
+                stage_init_timeout=stage_init_timeout,
                 replica_bind_address=replica_bind_address,
-                stage_init_timeout=stage_init_deadline - time.monotonic(),
                 expected_deployment_id=expected_deployment_id,
             )
 

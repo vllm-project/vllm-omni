@@ -87,32 +87,13 @@ attach locally after readiness and take ownership of the engine resources;
 there is no additional API subprocess. Diffusion and remote attachment retain
 their backend-specific initialization.
 
-For serial EngineCore startup, the local launcher holds the device locks
-until the engine reports readiness. A `--headless` launcher acquires all
-local device locks within the remaining stage startup timeout **before**
-registering the replica. If either launcher cannot acquire the full set,
-it releases any partial acquisition and stops. A failed headless lock
-attempt leaves the replica slot available for retry. The head stays in
-its bounded registration wait without entering the EngineCore handshake.
-The launcher uses the same deadline for the registration reply and checks
-it again before spawning. If the reply times out, the launcher releases
-the locks. The master may already have recorded the registration.
-
-After registration, the headless launcher passes the locked file descriptors
-to the EngineCore children and closes its copies. Each child releases its
-rank's locks after construction, before serving requests. This keeps
-weight loading and warmup out of a
-co-located stage's KV profiling window. Stages on disjoint devices can
-still initialize concurrently. Both launchers resolve GPU UUIDs
-to physical device numbers before selecting each rank's devices, so
-ordinal and UUID views of the same GPU share one lock file.
-
-Before registering a headless replica, the launcher checks existing lock
-files for each local data-parallel rank. If an old lock is unreadable,
-ask its owner or administrator to verify the file and grant read access
-in place (for example, `chmod a+r /tmp/vllm_omni_device_0_init.lock` for
-GPU 0), then retry. Deleting or replacing a lock can let two processes
-lock different inodes for the same GPU.
+For Stage CLI deployments, headless CUDA EngineCores report their GPU UUIDs
+at registration. The head coordinates local launches and remote handshakes
+by reserving each replica's full set of GPUs during initialization. A remote
+EngineCore can send `HELLO` while a local stage profiles the same GPU, but
+the head waits for that stage to reach `READY` before sending `INIT`.
+Replicas on disjoint GPUs can initialize concurrently. Coordination is
+scoped to one head and does not prescribe which stage starts first.
 
 For local multi-API serving, the parent runtime owns and launches each stage
 engine once. It supplies a distinct input/output channel for every API

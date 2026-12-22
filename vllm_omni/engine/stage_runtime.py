@@ -53,6 +53,7 @@ from vllm_omni.engine.stage_engine_startup import (
     StageReplicaResources,
     connect_remote_diffusion_proc,
     connect_remote_engine_cores,
+    init_gpu_uuids,
     launch_diffusion_stage_replica,
     launch_stage_replica,
 )
@@ -1714,6 +1715,32 @@ class DistStageRuntime(StageRuntime):
         self._coordinator_runtime: Any | None = None
         self._omni_dp_size_local = omni_dp_size_local
         self._stage_remote_factory_contexts: dict[int, StageRemoteFactoryContext] = {}
+        self._init_condition = threading.Condition()
+        self._initializing_gpus: set[str] = set()
+
+    @contextmanager
+    def _reserve_init_gpus(self, devices: tuple[str, ...]) -> Iterator[None]:
+        """Delay INIT until all overlapping EngineCores have reported READY."""
+        with self._init_condition:
+            if not self._init_condition.wait_for(
+                lambda: self._initializing_gpus.isdisjoint(devices), timeout=self._stage_init_timeout
+            ):
+                raise TimeoutError(f"Timed out waiting for EngineCore initialization on {devices}")
+            self._initializing_gpus.update(devices)
+        try:
+            yield
+        finally:
+            with self._init_condition:
+                self._initializing_gpus.difference_update(devices)
+                self._init_condition.notify_all()
+
+    def _initialize_local_llm_replica(self, plan: ReplicaInitPlan, stage_init_timeout: int) -> StagePoolClient:
+        if plan.stage_vllm_config is None:
+            raise RuntimeError(f"LLM stage {plan.metadata.stage_id} is missing its engine configuration")
+        devices = self._resolve_replica_physical_devices(plan.metadata.stage_id, plan.metadata.runtime_cfg)
+        uuids = init_gpu_uuids(devices or self._init_visible_devices_baseline, plan.stage_vllm_config.parallel_config)
+        with self._reserve_init_gpus(uuids):
+            return super()._initialize_local_llm_replica(plan, stage_init_timeout)
 
     def create_membership_controller(self) -> Any | None:
         if self._coordinator_runtime is None:
@@ -2026,12 +2053,16 @@ class DistStageRuntime(StageRuntime):
         resources = None
         try:
             logger.info("[DistStageRuntime] Remote LLM handshake started stage=%d replica=%d", stage_id, replica_id)
-            with connect_remote_engine_cores(
-                vllm_config=vllm_config,
-                omni_master_server=self._omni_master_server,
-                stage_id=stage_id,
-                replica_id=replica_id,
-            ) as remote_resources:
+            alloc = self._omni_master_server.get_allocation(stage_id, replica_id)
+            with (
+                self._reserve_init_gpus(alloc.init_gpu_uuids),
+                connect_remote_engine_cores(
+                    vllm_config=vllm_config,
+                    omni_master_server=self._omni_master_server,
+                    stage_id=stage_id,
+                    replica_id=replica_id,
+                ) as remote_resources,
+            ):
                 resources = remote_resources
             if resources is None:
                 raise RuntimeError(f"Remote LLM stage {stage_id} returned no resources")
