@@ -302,7 +302,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.init_omni_connectors(od_config, payload_transfer_manager, synchronous=True)  # type: ignore[arg-type]
         connector_config = payload_transfer_manager.config.connector_config or {}
         if connector_config.get("type") == "SharedMemoryConnector" and self.is_data_transfer_rank():
-            _ = payload_transfer_manager.connector
+            connector = payload_transfer_manager.connector
+            if connector is None or connector.health()["status"] != "healthy":
+                payload_transfer_manager.close()
+                stage_id = connector_config.get("stage_id", od_config.stage_id)
+                raise RuntimeError(f"Failed to initialize SharedMemoryConnector for diffusion stage {stage_id}")
         self._kv_connector = None
         from vllm_omni.diffusion.diffusion_kv.kv_connector import KVReceiveProgress, native_prefetch_enabled
 

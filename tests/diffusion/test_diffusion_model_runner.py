@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import logging
+import multiprocessing
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -47,6 +48,22 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 pytestmark = [pytest.mark.diffusion]
 
 
+def _shm_runner(scope, runner_stage=1, **connector_options):
+    from vllm.config import VllmConfig
+
+    return DiffusionModelRunner(
+        Mock(spec=VllmConfig),
+        OmniDiffusionConfig(
+            stage_id=runner_stage,
+            omni_kv_config={
+                "stage_id": runner_stage,
+                "connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": scope, **connector_options},
+            },
+        ),
+        torch.device("cpu"),
+    )
+
+
 @pytest.mark.core_model
 @pytest.mark.cpu
 @pytest.mark.parametrize("stage_id", [1, 2])
@@ -57,8 +74,6 @@ pytestmark = [pytest.mark.diffusion]
 def test_synchronous_diffusion_shm_startup_by_rank(
     tmp_path, monkeypatch, stage_id, local_rank, sp_rank, visible_at_startup
 ):
-    from vllm.config import VllmConfig
-
     monkeypatch.setattr(
         "vllm_omni.distributed.omni_connectors.kv_transfer_manager.get_local_tp_rank", lambda: local_rank
     )
@@ -69,17 +84,7 @@ def test_synchronous_diffusion_shm_startup_by_rank(
     scope = str(tmp_path)
     key = f"{tmp_path.name}-conditioning"
     sender = SharedMemoryConnector({"stage_id": stage_id - 1, "wakeup_scope": scope})
-    runner = DiffusionModelRunner(
-        Mock(spec=VllmConfig),
-        OmniDiffusionConfig(
-            stage_id=stage_id,
-            omni_kv_config={
-                "stage_id": stage_id,
-                "connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": scope},
-            },
-        ),
-        torch.device("cpu"),
-    )
+    runner = _shm_runner(scope, stage_id)
     manager = runner.kv_transfer_manager
     assert manager is not None
     from_stage, to_stage = str(stage_id - 1), str(stage_id)
@@ -91,6 +96,76 @@ def test_synchronous_diffusion_shm_startup_by_rank(
         assert manager.connector.get(from_stage, to_stage, key)[0] == {"conditioning": 1}
     finally:
         manager.close()
+        sender.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("failure", ["factory", "visibility"])
+def test_synchronous_diffusion_shm_startup_failure(tmp_path, monkeypatch, failure):
+    from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
+
+    if failure == "factory":
+        monkeypatch.setattr(OmniConnectorFactory, "create_connector", Mock(side_effect=OSError("unavailable")))
+    else:
+        invalid_dir = tmp_path / "not-a-directory"
+        invalid_dir.touch()
+        monkeypatch.setattr(SharedMemoryConnector, "shm_directory", str(invalid_dir))
+
+    with pytest.raises(RuntimeError, match="SharedMemoryConnector.*stage 1"):
+        _shm_runner(str(tmp_path))
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_synchronous_diffusion_shm_explicit_stage_id(tmp_path):
+    scope = str(tmp_path)
+    manager = _shm_runner(scope, stage_id=2).kv_transfer_manager
+    sender = SharedMemoryConnector({"stage_id": 0, "wakeup_scope": scope})
+    key = f"{tmp_path.name}-conditioning"
+    try:
+        assert not sender.put("0", "1", key, {"conditioning": 1})[0]
+        assert sender.put("0", "2", key, {"conditioning": 2})[0]
+        assert manager.connector.get("0", "2", key)[0] == {"conditioning": 2}
+    finally:
+        manager.close()
+        sender.close()
+
+
+def _shm_receiver(scope, key, pipe):
+    manager = _shm_runner(scope).kv_transfer_manager
+    try:
+        pipe.send("ready")
+        assert pipe.poll(30) and pipe.recv() == "sent"
+        assert manager.connector.get("0", "1", key)[0] == {"conditioning": 1}
+    finally:
+        manager.close()
+        pipe.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_synchronous_diffusion_shm_process_lifecycle(tmp_path):
+    scope = str(tmp_path)
+    key = f"{tmp_path.name}-conditioning"
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe()
+    receiver = ctx.Process(target=_shm_receiver, args=(scope, key, child))
+    sender = SharedMemoryConnector({"stage_id": 0, "wakeup_scope": scope})
+    receiver.start()
+    child.close()
+    try:
+        assert parent.poll(120) and parent.recv() == "ready"
+        assert sender.put("0", "1", key, {"conditioning": 1})[0]
+        parent.send("sent")
+        receiver.join(30)
+        assert receiver.exitcode == 0
+        assert not sender.put("0", "1", key, {"conditioning": 2})[0]
+    finally:
+        parent.close()
+        if receiver.is_alive():
+            receiver.kill()
+            receiver.join(10)
         sender.close()
 
 
