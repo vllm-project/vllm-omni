@@ -36,30 +36,38 @@ def _assert_fp8(kernel):
 
 
 @hardware_test(res={"rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("dtype,causal", [(torch.float16, False), (torch.float16, True), (torch.bfloat16, True)])
 @pytest.mark.parametrize("q_heads,kv_heads", [(4, 4), (4, 2), (8, 2), (4, 1)])
 @torch.inference_mode()
-def test_fp8_per_tensor_hip(fp8_kernel, q_heads, kv_heads):
+def test_fp8_per_tensor_hip(fp8_kernel, q_heads, kv_heads, dtype, causal):
     torch.manual_seed(17)
-    dtype = torch.float16
     q = torch.randn(2, q_heads, 128, 128, device="cuda", dtype=dtype)
     q *= torch.linspace(0.25, 2.0, q_heads, device=q.device)[None, :, None, None]
     q = q.transpose(1, 2)
     k = torch.randn(2, 192, kv_heads, 128, device=q.device, dtype=dtype)
     v = torch.randn_like(k)
-    impl = FlashAttentionImpl(num_heads=q_heads, num_kv_heads=kv_heads, head_size=128, softmax_scale=128**-0.5)
+    impl = FlashAttentionImpl(
+        num_heads=q_heads, num_kv_heads=kv_heads, head_size=128, softmax_scale=128**-0.5, causal=causal
+    )
     out = impl.forward_hip(q, k, v, AttentionMetadata(extra={"kv_cache_dtype": "fp8"}))
     assert out.shape == q.shape and out.dtype == q.dtype and torch.isfinite(out).all()
     _assert_fp8(fp8_kernel)
-    assert fp8_kernel.call_args.kwargs["causal"] is False
+    assert fp8_kernel.call_args.kwargs["causal"] is causal
     repeat = q_heads // kv_heads
+    mask = None
+    if causal:
+        q_pos = torch.arange(q.shape[1], device=q.device)[:, None]
+        k_pos = torch.arange(k.shape[1], device=q.device)[None, :]
+        mask = k_pos <= q_pos + k.shape[1] - q.shape[1]
     ref = F.scaled_dot_product_attention(
         q.float().transpose(1, 2),
         k.float().repeat_interleave(repeat, dim=2).transpose(1, 2),
         v.float().repeat_interleave(repeat, dim=2).transpose(1, 2),
+        attn_mask=mask,
     ).transpose(1, 2)
     axes = (0, 1, 3)
     relative_l1 = (out.float() - ref).abs().mean(dim=axes) / ref.abs().mean(dim=axes)
-    print(f"heads={q_heads}/{kv_heads} relative_l1_per_head={relative_l1.tolist()}")
+    print(f"{causal=} {dtype=} heads={q_heads}/{kv_heads} relative_l1_per_head={relative_l1.tolist()}")
     assert (relative_l1 < 0.08).all(), relative_l1
 
 

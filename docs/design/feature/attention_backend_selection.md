@@ -107,8 +107,8 @@ scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
 configuration contract; they may still select native attention at execution.
 
 For ROCm `FLASH_ATTN`, explicit `fp8` selects the AITER per-tensor path for
-noncausal dense BSHD inputs. It uses separate scalar descales for Q, K and V
-and restores the caller's dtype before projection. Causal attention is not supported.
+dense BSHD inputs. It uses separate scalar descales for Q, K and V
+and restores the caller's dtype before projection. Causal attention is bottom-right aligned and requires at least as many keys as queries.
 Unsupported metadata must not silently switch a quantized call to SDPA.
 See the [attention precision limits](../../user_guide/diffusion/attention_backends.md).
 
