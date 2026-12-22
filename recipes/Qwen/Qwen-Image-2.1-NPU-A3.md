@@ -254,25 +254,17 @@ For Turbo, replace `--model` with `Qwen/Qwen-Image-2.1-Turbo` and omit `--num-in
 | Qwen-Image-2.1 | Multi-image edit | TP2 | 1024x1024, 4 img | 2 | 37.3 GB |
 | Qwen-Image-2.1 | Multi-image edit | SP2 | 1024x1024, 4 img | 2 | 48.9 GB |
 | Qwen-Image-2.1 | Multi-image edit | SP4 | 1024x1024, 4 img | 4 | 48.2 GB |
-| Qwen-Image-2.1 | Text-to-image | TP1 | 1024x1024 | 1 | 39.7 GB |
 | Qwen-Image-2.1 | Text-to-image | TP1 | 2048x2048 | 1 | 56.4 GB |
-| Qwen-Image-2.1 | Text-to-image | TP2 | 1024x1024 | 2 | 33.3 GB |
 | Qwen-Image-2.1 | Text-to-image | TP2 | 2048x2048 | 2 | 50.2 GB |
-| Qwen-Image-2.1 | Text-to-image | SP2 | 1024x1024 | 2 | 40.2 GB |
 | Qwen-Image-2.1 | Text-to-image | SP2 | 2048x2048 | 2 | 57.2 GB |
-| Qwen-Image-2.1 | Text-to-image | SP4 | 1024x1024 | 4 | 40.3 GB |
 | Qwen-Image-2.1 | Text-to-image | SP4 | 2048x2048 | 4 | 57.1 GB |
 | Qwen-Image-2.1-Turbo | Multi-image edit | TP1 | 1024x1024, 4 img | 1 | 47.4 GB |
 | Qwen-Image-2.1-Turbo | Multi-image edit | TP2 | 1024x1024, 4 img | 2 | 37.3 GB |
 | Qwen-Image-2.1-Turbo | Multi-image edit | SP2 | 1024x1024, 4 img | 2 | 48.9 GB |
 | Qwen-Image-2.1-Turbo | Multi-image edit | SP4 | 1024x1024, 4 img | 4 | 48.2 GB |
-| Qwen-Image-2.1-Turbo | Text-to-image | TP1 | 1024x1024 | 1 | 39.8 GB |
 | Qwen-Image-2.1-Turbo | Text-to-image | TP1 | 2048x2048 | 1 | 56.5 GB |
-| Qwen-Image-2.1-Turbo | Text-to-image | TP2 | 1024x1024 | 2 | 33.3 GB |
 | Qwen-Image-2.1-Turbo | Text-to-image | TP2 | 2048x2048 | 2 | 50.3 GB |
-| Qwen-Image-2.1-Turbo | Text-to-image | SP2 | 1024x1024 | 2 | 40.2 GB |
 | Qwen-Image-2.1-Turbo | Text-to-image | SP2 | 2048x2048 | 2 | 57.2 GB |
-| Qwen-Image-2.1-Turbo | Text-to-image | SP4 | 1024x1024 | 4 | 40.3 GB |
 | Qwen-Image-2.1-Turbo | Text-to-image | SP4 | 2048x2048 | 4 | 57.2 GB |
 
 ## Notes
