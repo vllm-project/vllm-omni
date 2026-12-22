@@ -171,6 +171,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._stage_sleeping_tags: dict[int, set[str]] = {}
         self._level2_sleeping: bool = False
         self._pending_level2_sleeps: set[asyncio.Task[list[OmniACK]]] = set()
+        # Incremented whenever sleep or pause closes admission. A wake that
+        # started earlier may finish after a newer pause and must not reopen
+        # generate() while that later transition still owns the gate.
+        self._admission_epoch: int = 0
         # Paced interaction ingress is stamped before ordered worker delivery.
         self._interaction_reservations: dict[tuple[str, str], float | None] = {}
 
@@ -299,7 +303,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         self._idle_timer = None
                         if self.request_states or self._admitting or self._pending_submits:
                             return
-                        self._paused = True
+                        self._begin_admission_pause()
                     await self.sleep(level=1, mode="wait")
             logger.info("Automatic idle %s completed in %.3fs", "wake" if wake else "sleep", time.monotonic() - started)
         except (Exception, asyncio.CancelledError) as exc:
@@ -613,9 +617,18 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             self._log_summary_and_cleanup(request_id)
             self._arm_idle_sleep()
 
+    def _begin_admission_pause(self) -> None:
+        """Close generate() admission and take ownership of the pause."""
+        self._paused = True
+        self._admission_epoch = getattr(self, "_admission_epoch", 0) + 1
+
     def _generation_admission_ready(self) -> bool:
         self._check_frontend_admission()
-        return not self._paused and not getattr(self, "_sleeping_tags", None)
+        return (
+            not self._paused
+            and not getattr(self, "_sleeping_tags", None)
+            and not getattr(self, "_pending_level2_sleeps", None)
+        )
 
     def _on_frontend_shutdown(self) -> None:
         loop = self._output_loop
@@ -1367,7 +1380,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         async with self._pause_cond:
             # Keep running EngineCore pause + cache clear even when frontend
             # admission is already paused (sleep or a prior pause_generation).
-            self._paused = True
+            self._begin_admission_pause()
             self._hold_admission_until_resume = True
             # Cancel under the lock, matching sleep(): with the gate closed,
             # a generate that has not passed it cannot register a submit the
@@ -1631,7 +1644,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # coroutines that already passed the pause check have submitted (or
         # failed) so EngineCore does not see ADD frames while sleeping.
         async with self._pause_cond:
-            self._paused = True
+            self._begin_admission_pause()
             # Cancel inside the lock, after the gate closed (matching
             # pause_generation's ordering): a generate that has not passed
             # the gate cannot register a submit this snapshot would miss.
@@ -1775,6 +1788,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """
         self._check_idle_lifecycle()
         self._final_output_handler()
+        admission_epoch = getattr(self, "_admission_epoch", 0)
 
         if self._pending_level2_sleeps:
             raise RuntimeError("wake_up() is blocked while sleep(level=2) is pending")
@@ -1846,8 +1860,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # pause_generation keep the trainer hold until resume_generation.
         if not getattr(self, "_hold_admission_until_resume", False):
             async with self._pause_cond:
-                self._paused = False
-                self._pause_cond.notify_all()
+                # A later sleep or pause owns the gate. Clearing it here would
+                # admit generate() while that transition is still in flight.
+                if getattr(self, "_admission_epoch", 0) == admission_epoch and not getattr(
+                    self, "_pending_level2_sleeps", None
+                ):
+                    self._paused = False
+                    self._pause_cond.notify_all()
         return final_acks
 
     async def _wake_diffusion(self, stage_ids: list[int], requested_tags: list[str]) -> list[OmniACK]:

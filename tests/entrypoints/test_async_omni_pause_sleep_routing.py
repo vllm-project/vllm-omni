@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -31,6 +32,9 @@ def _make_omni(*, stage_types: list[str]) -> AsyncOmni:
     omni._stage_sleeping_tags = {}
     omni._level2_sleeping = False
     omni._pending_level2_sleeps = set()
+    omni._admission_epoch = 0
+    omni._output_loop = None
+    omni._output_loop_lock = threading.Lock()
     omni.event_resolver = SimpleNamespace(watch_task=lambda *a, **k: None, resolve=AsyncMock())
     omni._final_output_handler = lambda: None
     omni._check_frontend_admission = lambda: None
@@ -1170,6 +1174,78 @@ def test_unknown_level2_sleep_outcome_blocks_wake(reply):
             await omni.wake_up()
         assert omni._paused
         omni.collective_rpc.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_level2_sleep_error_without_discard_flag_blocks_wake():
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion"])
+        ack = OmniACK(task_id="t", status="ERROR", error_msg="gather failed")
+        omni.collective_rpc = AsyncMock(return_value=[ack])
+        with pytest.raises(RuntimeError, match="gather failed"):
+            await omni.sleep(level=2)
+        with pytest.raises(NotImplementedError):
+            await omni.wake_up()
+        assert omni._paused
+        omni.collective_rpc.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_stale_wake_does_not_reopen_admission_during_level2_sleep(monkeypatch):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion"])
+        wake_waiting = asyncio.Event()
+        sleep_started = asyncio.Event()
+        release_sleep = asyncio.Event()
+        real_sleep = asyncio.sleep
+
+        async def gated_sleep(delay, *args, **kwargs):
+            if delay == 0.1:
+                wake_waiting.set()
+                await sleep_started.wait()
+                return
+            await real_sleep(delay, *args, **kwargs)
+
+        async def rpc(method, **kwargs):
+            if method == "handle_sleep_task":
+                level = kwargs["args"][0].level
+                if level == 2:
+                    sleep_started.set()
+                    await release_sleep.wait()
+                return [OmniACK(task_id="s", status="SUCCESS", stage_id=0, rank=0)]
+            return [OmniACK(task_id="w", status="SUCCESS", stage_id=0, rank=0)]
+
+        monkeypatch.setattr(asyncio, "sleep", gated_sleep)
+        omni.collective_rpc = AsyncMock(side_effect=rpc)
+        await omni.sleep(level=1)
+
+        wake_task = asyncio.create_task(omni.wake_up())
+        await asyncio.wait_for(wake_waiting.wait(), timeout=5)
+        sleep_task = asyncio.create_task(omni.sleep(level=2))
+        await asyncio.wait_for(sleep_started.wait(), timeout=5)
+        await asyncio.wait_for(wake_task, timeout=5)
+
+        # The earlier wake cleared the level-1 tags, and the level-2 sleep has
+        # not recorded new tags yet. Admission must stay closed anyway.
+        assert omni._paused
+        assert not omni._sleeping_tags
+        assert not omni._generation_admission_ready()
+        waiter = asyncio.create_task(omni._wait_for_admission())
+        await real_sleep(0)
+        assert not waiter.done()
+
+        release_sleep.set()
+        await asyncio.wait_for(sleep_task, timeout=5)
+        assert omni._paused
+        assert omni._sleeping_tags
+        assert not omni._generation_admission_ready()
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
 
     asyncio.run(run())
 

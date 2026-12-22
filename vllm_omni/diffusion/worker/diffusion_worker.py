@@ -1781,8 +1781,10 @@ class DiffusionWorker:
             discarded = self._sleep_discarded_weights
             error = f"{type(exc).__name__}: {exc}"
 
+        gathered_outcomes = False
         try:
             outcomes = _all_gather_rank_values((freed, discarded, error))
+            gathered_outcomes = True
             discarded = any(dropped for _, dropped, _ in outcomes)
             failures = [f"rank {rank}: {err}" for rank, (_, _, err) in enumerate(outcomes) if err]
             if failures:
@@ -1815,7 +1817,11 @@ class DiffusionWorker:
             return ack
         except Exception as e:
             logger.error(f"Sleep failed: {e}", exc_info=True)
-            return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e), metadata={"weights_discarded": discarded})
+            # An explicit False is valid only after every rank reported that it
+            # retained its weights. A failed gather leaves the outcome unknown,
+            # so omit the field and let the frontend block ordinary wake-up.
+            metadata = {"weights_discarded": discarded} if gathered_outcomes else {}
+            return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e), metadata=metadata)
 
     def handle_wake_task(self, task: OmniWakeTask | dict) -> OmniACK | None:
         task_id = task.get("task_id", "unknown") if isinstance(task, dict) else task.task_id

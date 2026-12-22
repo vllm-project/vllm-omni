@@ -245,6 +245,24 @@ def test_inline_shutdown(client, mock_engine):
     mock_engine.close.assert_called_once()
 
 
+def test_inline_shutdown_retries_after_engine_close_failure(client, mock_engine):
+    mock_engine.close.side_effect = [RuntimeError("graph retirement"), None]
+
+    with pytest.raises(RuntimeError, match="graph retirement"):
+        client.shutdown()
+
+    assert client._shutting_down
+    assert not client._shutdown_complete
+    mock_engine.close.assert_called_once()
+
+    client.shutdown()
+    assert client._shutdown_complete
+    assert mock_engine.close.call_count == 2
+
+    client.shutdown()
+    assert mock_engine.close.call_count == 2
+
+
 def test_inline_shutdown_runs_after_orchestrator_premark(client, mock_engine):
     # The orchestrator pre-marks clients to suppress false worker-death errors
     # before StagePool invokes the actual teardown.

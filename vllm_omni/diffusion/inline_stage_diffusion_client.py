@@ -76,6 +76,7 @@ class InlineStageDiffusionClient(StageClientBase):
         self._engine_dead = False
         self._shutting_down = False
         self._shutdown_complete = False
+        self._executor_stopped = False
         self._shutdown_lock = threading.Lock()
 
         self._engine.executor.register_failure_callback(self._mark_engine_dead)
@@ -380,16 +381,22 @@ class InlineStageDiffusionClient(StageClientBase):
             for task in self._tasks.values():
                 task.cancel()
 
+            close_error: Exception | None = None
             try:
                 # Stop the engine first so any control RPC running in the thread
                 # pool can observe shutdown instead of keeping stage teardown
                 # blocked while the executor waits for that RPC.
                 self._engine.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                close_error = exc
 
-            try:
-                self._executor.shutdown(wait=True, cancel_futures=True)
-            except Exception:
-                pass
+            if not self._executor_stopped:
+                try:
+                    self._executor.shutdown(wait=True, cancel_futures=True)
+                except Exception:
+                    logger.exception("Inline diffusion thread pool shutdown encountered an error")
+                self._executor_stopped = True
+
+            if close_error is not None:
+                raise close_error
             self._shutdown_complete = True

@@ -217,6 +217,19 @@ def _check_partial_discard(worker, _free):
     assert ack.metadata["weights_discarded"] is True
 
 
+def _check_gather_failure_omits_discard_flag(worker, _free):
+    # Rank 0 fails before discard; rank 1 completes the patched level-2 sleep.
+    # A gather exception must not let rank 0 report weights_discarded=False.
+    if worker.rank == 0:
+        worker.sleep = Mock(side_effect=RuntimeError("preflight failed"))
+    with patch.object(worker_module, "_all_gather_rank_values", side_effect=RuntimeError("gather failed")):
+        ack = worker.handle_sleep_task({"task_id": "gather", "level": 2})
+    assert ack.status == "ERROR" and "gather failed" in ack.error_msg
+    assert "weights_discarded" not in ack.metadata
+    if worker.rank == 1:
+        worker._sleep.assert_called_once()
+
+
 def _check_wake_retry(worker, _free):
     worker.od_config = SimpleNamespace(enable_sleep_mode=True, diffusion_kv_mode=DiffusionKVCacheMode.PAGED_SCHEDULER)
     worker.model_runner = Mock(kv_transfer_manager=None)
@@ -251,7 +264,9 @@ def _check_wake_retry(worker, _free):
 
 @pytest.mark.skipif(not torch.distributed.is_gloo_available(), reason="requires Gloo")
 @pytest.mark.parametrize(
-    "check", [_check_sleep_failure, _check_wake_retry, _check_partial_discard], ids=["sleep", "wake", "partial"]
+    "check",
+    [_check_sleep_failure, _check_wake_retry, _check_partial_discard, _check_gather_failure_omits_discard_flag],
+    ids=["sleep", "wake", "partial", "gather"],
 )
 def test_lifecycle_agrees_on_one_rank_failure(tmp_path, check):
     torch.multiprocessing.spawn(_lifecycle_rank, args=((tmp_path / "gloo").as_uri(), check), nprocs=2)
@@ -301,6 +316,17 @@ def test_level2_preflight_failure_keeps_wake_recoverable(mocker: MockerFixture):
     worker_module._get_mem_allocator_instance().sleep.assert_not_called()
     assert ack.status == "ERROR" and "preflight failed" in ack.error_msg
     assert ack.metadata["weights_discarded"] is False
+
+
+def test_level2_gather_failure_omits_discard_flag(mocker: MockerFixture):
+    worker, _ = _sleep_worker(mocker)
+    worker.model_runner.release_captured_graphs.side_effect = RuntimeError("preflight failed")
+    mocker.patch.object(worker_module, "_all_gather_rank_values", side_effect=RuntimeError("gather failed"))
+    ack = worker.handle_sleep_task({"task_id": "gather", "level": 2})
+
+    worker_module._get_mem_allocator_instance().sleep.assert_not_called()
+    assert ack.status == "ERROR" and "gather failed" in ack.error_msg
+    assert "weights_discarded" not in ack.metadata
 
 
 def test_level2_discard_survives_retirement_error(mocker):
@@ -552,6 +578,66 @@ def test_shutdown_preserves_weights_and_retries_retirement(mocker, inline):
     model.offload_backend.shutdown.assert_called_once()
     kv.close.assert_called_once()
     connector.assert_called_once()
+
+
+def test_inline_client_retries_shutdown_after_graph_retirement_failure(mocker):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vllm_omni.diffusion.inline_stage_diffusion_client import InlineStageDiffusionClient
+
+    worker = _worker(mocker)
+    worker._owns_sleep_pool = True
+    worker.lora_manager = lora = mocker.Mock()
+    worker.weight_transfer_engine = transfer = mocker.Mock()
+    model = worker.model_runner
+    mocker.patch.object(worker_module, "is_unified", return_value=True)
+    mocker.patch("vllm_omni.diffusion.weight_management.group.destroy_allgather_groups")
+    model.kv_transfer_manager = kv = mocker.Mock()
+    connector = mocker.patch.object(worker_module, "shutdown_kv_connector")
+    destroy = mocker.patch.object(worker_module, "destroy_distributed_env")
+    allocator = mocker.patch.object(worker_module, "_get_mem_allocator_instance")
+    runner = _runner()
+    worker.register_vae_tile_runner(runner, lambda: [_tiles()])
+    mocker.patch.object(runner.backend, "release", side_effect=[RuntimeError("graph retirement"), None])
+
+    executor = UniProcDiffusionExecutor.__new__(UniProcDiffusionExecutor)
+    executor._closed = False
+    executor._failure_callbacks = []
+    executor.driver_worker = wrapper = WorkerWrapperBase.__new__(WorkerWrapperBase)
+    wrapper.worker = worker
+
+    client = InlineStageDiffusionClient.__new__(InlineStageDiffusionClient)
+    client._tasks = {}
+    client._shutting_down = False
+    client._shutdown_complete = False
+    client._executor_stopped = False
+    client._shutdown_lock = threading.Lock()
+    client._executor = ThreadPoolExecutor(max_workers=1)
+    client._engine = mocker.Mock(close=executor.shutdown)
+
+    with pytest.raises(RuntimeError, match="graph retirement"):
+        client.shutdown()
+    assert not client._shutdown_complete
+    assert executor.driver_worker is wrapper
+    assert worker.model_runner is model
+    allocator.assert_not_called()
+    model.close_weight_runtime.assert_not_called()
+    destroy.assert_not_called()
+
+    worker._owns_sleep_pool = False
+    client.shutdown()
+    client.shutdown()
+    assert client._shutdown_complete
+    assert executor.driver_worker is None
+    assert worker.model_runner is None
+    destroy.assert_called_once()
+    model.close_weight_runtime.assert_called_once()
+    lora.close.assert_called_once()
+    transfer.shutdown.assert_called_once()
+    model.offload_backend.shutdown.assert_called_once()
+    kv.close.assert_called_once()
+    connector.assert_called_once()
+    assert client._executor._shutdown
 
 
 @pytest.mark.parametrize("failure", ["commit", "budget", "probe"])

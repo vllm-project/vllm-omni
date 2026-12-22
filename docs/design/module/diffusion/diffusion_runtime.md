@@ -495,7 +495,9 @@ streams with an error, closes scheduler state, and shuts down the executor.
   model reference, and empties the accelerator cache so a later engine can reuse
   the device. If shutdown fails, the executor rejects new requests and keeps
   the worker so a later shutdown can retry cleanup. It propagates the error
-  to the caller.
+  to the caller. The inline stage client finishes thread-pool cleanup once,
+  propagates an engine close error, and marks shutdown complete only after
+  engine cleanup succeeds so a later shutdown can retry the retained worker.
 
 !!! warning
 
