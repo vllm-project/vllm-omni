@@ -2199,6 +2199,9 @@ reused as they are.
 | `latent_refine` | unset | A default refine strength applied to every request. A request overrides it, and `false` opts out. |
 | `latent_cache_clips` | `16` | Finished clips whose latents each DiT worker keeps for `continue_from`. `0` disables continuation. |
 | `latent_cache_dir` | unset | Absolute directory that keeps `continue_from` sources across evictions and restarts. Rank 0 writes the clip of each `POST /v1/videos` job to `<dir>/<job id>.pt`, every DiT rank reloads a clip it no longer holds from there, and `DELETE` removes it, also after a restart. Not supported with rank-local data parallelism (`hsdp_data_parallel` or an allgather layerwise offload). |
+| `latent_cache_ttl` | `86400` | Seconds a completed clip in `latent_cache_dir` is kept after its last use (completion, or a request naming it as `continue_from`). The API server then removes it, and `continue_from` it returns 400. `0` or `null` keeps clips until `DELETE`. |
+| `latent_cache_sweep_interval` | `300` | Seconds between the API server's sweeps of `latent_cache_dir`, which also runs once at startup. |
+| `latent_cache_orphan_age` | `3600` | Seconds after which a sweep removes files no completed clip owns (`.pending`, a lone `.pt` or `.done`, a temporary `.pt`), such as those of a server killed mid-job. Set it above the longest job; the files of this server's queued and running jobs are never removed. |
 
 The `latent_upscale` request value is a multiplier (`2.0`), `false`, or an
 object naming one mode: `{"scale": 2.0}`, `{"width": …, "height": …}` or

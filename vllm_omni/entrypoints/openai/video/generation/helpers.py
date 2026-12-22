@@ -30,14 +30,15 @@ import math
 import os
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from http import HTTPStatus
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Literal, NoReturn, TypeVar, cast
 
+import regex as re
 from fastapi import File, Form, HTTPException, Request, UploadFile
 from PIL import Image
 from pydantic import TypeAdapter, ValidationError
@@ -94,6 +95,8 @@ logger = init_logger(__name__)
 
 _T = TypeVar("_T")
 _LATENT_FILES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="latent_files")
+_LATENT_TEMP_FILE = re.compile(r"\.(.+\.pt)\.\d+\.tmp")
+_LIVE_JOB_STATUSES = (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS)
 
 
 def _new_latent_files_after_fork() -> None:
@@ -649,21 +652,34 @@ async def validate_latent_continuation_source(
     if not await _latent_source_completed(handler, source):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=f"continue_from video {source!r} is unknown or has not completed.",
+            detail=f"continue_from video {source!r} is unknown, expired or has not completed.",
         )
     return source
 
 
 async def _latent_source_completed(handler: OmniOpenAIServingVideo, source: str) -> bool:
     job = await VIDEO_STORE.get(source)
-    if job is not None:
-        return job.status == VideoGenerationStatus.COMPLETED
-    return await asyncio.to_thread(_latent_source_persisted, handler.latent_cache_dir, source)
+    if job is not None and job.status != VideoGenerationStatus.COMPLETED:
+        return False
+    if handler.latent_cache_dir is None:
+        return job is not None
+    return await _on_latent_files(_renew_latent_source, handler, source)
 
 
-def _latent_source_persisted(directory: Path | None, source: str) -> bool:
-    paths = [persisted_clip_path(directory, source, suffix) for suffix in (".pt", LATENT_SOURCE_DONE)]
-    return all(path is not None and path.is_file() for path in paths)
+def _renew_latent_source(handler: OmniOpenAIServingVideo, source: str) -> bool:
+    directory, ttl = handler.latent_cache_dir, handler.latent_cache_retention.ttl
+    clip, done = (persisted_clip_path(directory, source, suffix) for suffix in (".pt", LATENT_SOURCE_DONE))
+    if clip is None or done is None or not clip.is_file() or not done.is_file():
+        return False
+    if ttl is None:
+        return True
+    try:
+        if done.stat().st_mtime + ttl <= time.time():
+            return False
+        os.utime(done)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _on_latent_files(function: Callable[..., _T], *args: Any, **kwargs: Any) -> asyncio.Future[_T]:
@@ -736,6 +752,74 @@ async def _delete_latent_source(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,
             detail="Could not remove the persisted latents of this video. Please try again.",
         ) from exc
+
+
+def _latent_file_key(directory: Path, name: str) -> str | None:
+    temp = _LATENT_TEMP_FILE.fullmatch(name)
+    stem = temp[1] if temp else name
+    for suffix in (LATENT_SOURCE_PENDING, ".pt", LATENT_SOURCE_DONE):
+        key = stem.removesuffix(suffix)
+        if key != stem and persisted_clip_path(directory, key, suffix) is not None:
+            return key
+    return None
+
+
+def _sweep_latent_files(handler: OmniOpenAIServingVideo, live: set[str]) -> None:
+    directory = _latent_directory(handler)
+    if directory is None:
+        return
+    root, retention, now = Path(os.path.realpath(directory)), handler.latent_cache_retention, time.time()
+    found: dict[str, dict[Path, float]] = {}
+    with os.scandir(root) as entries:
+        for entry in entries:
+            key = _latent_file_key(root, entry.name)
+            if key is None or key in live:
+                continue
+            with suppress(FileNotFoundError):
+                if entry.is_file(follow_symlinks=False):
+                    found.setdefault(key, {})[root / entry.name] = entry.stat(follow_symlinks=False).st_mtime
+    for key, files in found.items():
+        clip, done = root / f"{key}.pt", root / f"{key}{LATENT_SOURCE_DONE}"
+        completed = clip in files and done in files
+        try:
+            if completed and retention.ttl is not None and now - files[done] >= retention.ttl:
+                _forget_latent_source(handler, key)
+                continue
+            for path, mtime in files.items():
+                if not (completed and path in (clip, done)) and now - mtime >= retention.orphan_age:
+                    path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Could not remove the persisted latents of video %s: %s", key, exc)
+
+
+async def _sweep_latent_sources(handler: OmniOpenAIServingVideo) -> None:
+    jobs = await VIDEO_STORE.list_values()
+    live = {job.id for job in jobs if job.status in _LIVE_JOB_STATUSES}
+    live |= {job.remixed_from_video_id for job in jobs if job.id in live and job.remixed_from_video_id}
+    await _on_latent_files(_sweep_latent_files, handler, live)
+
+
+async def _sweep_latent_sources_every(handler: OmniOpenAIServingVideo, interval: float) -> None:
+    while True:
+        try:
+            await _sweep_latent_sources(handler)
+        except Exception:
+            logger.exception("Could not sweep the persisted latents of finished videos")
+        await asyncio.sleep(interval)
+
+
+@asynccontextmanager
+async def _latent_source_sweep(handler: OmniOpenAIServingVideo | None) -> AsyncIterator[None]:
+    if handler is None or _latent_directory(handler) is None:
+        yield
+        return
+    sweep = asyncio.create_task(_sweep_latent_sources_every(handler, handler.latent_cache_retention.sweep_interval))
+    try:
+        yield
+    finally:
+        sweep.cancel()
+        with suppress(asyncio.CancelledError):
+            await sweep
 
 
 def _video_expiry(handler: OmniOpenAIServingVideo | None) -> Callable[[list[str]], Awaitable[None]]:

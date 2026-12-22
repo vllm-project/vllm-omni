@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Cross-request continuation: a hidden latent prefix that every other request feature ignores."""
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -31,8 +32,10 @@ from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     ContinuationRequest,
+    LatentCacheRetention,
     continuation_output_frames,
     latent_cache_dir,
+    latent_cache_retention,
     persisted_clip_path,
     resolve_continuation_request,
     window_frame_index,
@@ -196,6 +199,19 @@ def test_latent_cache_dir_comes_from_additional_config(tmp_path):
     for value in ("relative/latents", 5):
         with pytest.raises(ValueError, match="latent_cache_dir must be an absolute path"):
             latent_cache_dir({"latent_cache_dir": value})
+
+
+def test_latent_cache_retention_comes_from_additional_config():
+    assert latent_cache_retention(None) == latent_cache_retention({}) == LatentCacheRetention(86400, 300, 3600)
+    options = {"latent_cache_ttl": 1.5, "latent_cache_sweep_interval": 15, "latent_cache_orphan_age": 60}
+    assert latent_cache_retention(options) == LatentCacheRetention(1.5, 15, 60)
+    for ttl in (0, 0.0, None):
+        assert latent_cache_retention({"latent_cache_ttl": ttl}).ttl is None
+    for key in ("latent_cache_ttl", "latent_cache_sweep_interval", "latent_cache_orphan_age"):
+        disabling = () if key == "latent_cache_ttl" else (0, None)
+        for value in (-1, False, True, "60", math.inf, math.nan, *disabling):
+            with pytest.raises(ValueError, match=f"{key} must be a positive number of seconds"):
+                latent_cache_retention({key: value})
 
 
 def test_request_contract():

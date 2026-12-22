@@ -235,6 +235,7 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     VideoRequestResources,
     _cleanup_video,
     _delete_latent_source,
+    _latent_source_sweep,
     _lidar_storage_key,
     _parse_video_form,
     _persist_uploaded_reference,
@@ -538,6 +539,9 @@ async def omni_run_server_worker(
         # Start background processes
         await STORAGE_MANAGER.start(on_expire=_video_expiry(getattr(app.state, "openai_serving_video", None)))
         server_lifecycle.push_async_callback(STORAGE_MANAGER.stop)
+        await server_lifecycle.enter_async_context(
+            _latent_source_sweep(getattr(app.state, "openai_serving_video", None))
+        )
 
         # Conditionally register profiler endpoints based on stage YAML configs
         stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None

@@ -52,6 +52,9 @@ from vllm_omni.metrics import count_video_frames
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     latent_cache_dir as resolve_latent_cache_dir,
 )
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    latent_cache_retention as resolve_latent_cache_retention,
+)
 from vllm_omni.model_extras import get_video_generation_defaults, should_preserve_reference_image_size
 from vllm_omni.model_extras.cosmos3_lidar import lidar_output_requested, serialize_lidar_output
 from vllm_omni.model_extras.video_generation import VideoGenerationDefaults
@@ -92,6 +95,7 @@ def _stage_diffusion_model_class_name(stage_config: Any) -> str | None:
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.model_executor.models.minimax_h3.continuation_request import LatentCacheRetention
 
 
 @dataclass
@@ -341,6 +345,13 @@ class OmniOpenAIServingVideo:
 
     @property
     def latent_cache_dir(self) -> Path | None:
+        return resolve_latent_cache_dir(self._latent_cache_options())
+
+    @property
+    def latent_cache_retention(self) -> LatentCacheRetention:
+        return resolve_latent_cache_retention(self._latent_cache_options())
+
+    def _latent_cache_options(self) -> Any:
         options = _config_value(self._resolve_diffusion_od_config(), "additional_config")
         if options is None:
             for stage in self.stage_configs or getattr(self._engine_client, "stage_configs", None) or ():
@@ -350,7 +361,7 @@ class OmniOpenAIServingVideo:
                         projection = _config_value(stage, "engine_args")
                     options = _config_value(projection, "additional_config")
                     break
-        return resolve_latent_cache_dir(options)
+        return options
 
     @property
     def preencode_mp4_default_fps(self) -> float | None:
