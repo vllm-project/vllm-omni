@@ -9,7 +9,7 @@ import math
 import torch
 
 from vllm_omni.diffusion.attention.backends.utils.fa import vllm_flash_attn_dense_with_lse
-from vllm_omni.utils.sycl_pure_owner import require_deepklox_pure_owner
+from vllm_omni.platforms.xpu.sycl_pure_owner import require_deepklox_pure_owner
 
 from .ring_globals import (
     HAS_AITER,

@@ -149,7 +149,7 @@ def require_deepklox_pure_owner(what: str) -> None:
             f"{what}: deep_symm was loaded after deepklox, so it owns the Sage V3 pure-MXFP4 kernel names and "
             "every deepklox pure launch fails (UR_RESULT_ERROR_INVALID_KERNEL_ARGUMENT_INDEX). Set "
             f"VLLM_OMNI_RING_ATTN_TYPE={_KLOX_PURE_RING} in the environment of the server so vllm_omni loads "
-            "deep_symm first; see vllm_omni/utils/sycl_pure_owner.py."
+            "deep_symm first; see vllm_omni/platforms/xpu/sycl_pure_owner.py."
         )
     if "deep_symm_cpp" in sys.modules:
         _deepklox_owner_checked = True

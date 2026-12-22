@@ -15,11 +15,26 @@ Architecture:
   processing
 """
 
-# Before vLLM or the attention backends can load deepklox: the deepklox Sage V3 pure ring needs deep_symm loaded
-# first (both ship the same pure-MXFP4 kernel names; see vllm_omni/utils/sycl_pure_owner.py).
-from .utils.sycl_pure_owner import preload_deep_symm_for_klox_pure_ring  # isort:skip
 
-preload_deep_symm_for_klox_pure_ring()
+# Before vLLM or the attention backends can load deepklox: the deepklox Sage V3 pure ring needs deep_symm loaded
+# first (both ship the same pure-MXFP4 kernel names; see vllm_omni/platforms/xpu/sycl_pure_owner.py).
+# The module needs only the standard library. Run its file directly, so this does not import vllm_omni.platforms
+# (torch, vLLM) before the version check and the patches below; it is not kept in sys.modules, so later imports load
+# it normally through its packages (the preload leaves no state behind except the deep_symm load itself).
+def _preload_deep_symm_for_klox_pure_ring() -> None:
+    import importlib.util
+    import os
+
+    path = os.path.join(os.path.dirname(__file__), "platforms", "xpu", "sycl_pure_owner.py")
+    spec = importlib.util.spec_from_file_location("vllm_omni.platforms.xpu.sycl_pure_owner", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.preload_deep_symm_for_klox_pure_ring()
+
+
+_preload_deep_symm_for_klox_pure_ring()
+del _preload_deep_symm_for_klox_pure_ring
 
 # We import version early, because it will warn if vLLM / vLLM Omni
 # are not using the same major + minor version (if vLLM is installed).

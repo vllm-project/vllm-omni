@@ -270,12 +270,13 @@ _pure_on_deep_symm: bool | None = None
 
 def _xpu_pure_on_deep_symm() -> bool:
     """deep_symm, loaded after deepklox (any ring but the deepklox pure ring), owns the pure-MXFP4 kernel names,
-    so a deepklox ``sageattn_v3`` launch would fail (vllm_omni/utils/sycl_pure_owner.py); run DeepSymm's copy."""
+    so a deepklox ``sageattn_v3`` launch would fail (vllm_omni/platforms/xpu/sycl_pure_owner.py); run DeepSymm's
+    copy."""
     global _pure_on_deep_symm
     if _pure_on_deep_symm is None:
         if "deep_symm_cpp" not in sys.modules:
             return False
-        from vllm_omni.utils.sycl_pure_owner import DEEP_SYMM, has_deep_symm_pure, pure_kernel_owner
+        from vllm_omni.platforms.xpu.sycl_pure_owner import DEEP_SYMM, has_deep_symm_pure, pure_kernel_owner
 
         _pure_on_deep_symm = pure_kernel_owner() == DEEP_SYMM and has_deep_symm_pure()
         if _pure_on_deep_symm:
