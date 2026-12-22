@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 import vllm.distributed.parallel_state as vllm_parallel_state
@@ -161,7 +161,7 @@ def _set_max_tokens(forward_context: Any, hidden_states: torch.Tensor) -> None:
     )
     if any(num_tokens is None for num_tokens in gathered_num_tokens):
         raise RuntimeError(f"Failed to gather MoE PCP token counts: {gathered_num_tokens}")
-    forward_context.max_tokens_across_pcp = max(gathered_num_tokens)
+    forward_context.max_tokens_across_pcp = max(cast(list[int], gathered_num_tokens))
 
 
 def fused_moe_forward_context_pre_hook(
@@ -179,3 +179,7 @@ def fused_moe_forward_context_pre_hook(
 
     forward_context.moe_comm_type = _select_moe_comm_method(vllm_config=omni_get_ctx().vllm_config)
     forward_context.moe_comm_method = _MoECommMethods.get(forward_context.moe_comm_type)
+
+    extras = forward_context.additional_kwargs
+    if extras.get("mc2_mask") is None and extras.get("moe_comm_type") in (MoECommType.MC2, MoECommType.FUSED_MC2):
+        extras["moe_comm_type"] = forward_context.moe_comm_type

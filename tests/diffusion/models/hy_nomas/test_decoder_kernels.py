@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CUDA parity for PixelUMM's fused split QK norm/MRoPE and packed local attention.
+"""CUDA/ROCm parity for PixelUMM's fused split QK norm/MRoPE and packed local attention.
 
 Every QK fusion tier (Triton, then exact torch.compile) must equal the callers' eager math bit for bit.
 """
@@ -19,7 +19,11 @@ from vllm_omni.diffusion.models.hy_nomas import decoder_attention as a
 from vllm_omni.diffusion.models.hy_nomas import decoder_kernels as k
 from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
+]
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
 
 
