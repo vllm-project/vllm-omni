@@ -534,6 +534,25 @@ steps:
       commands:
         - timeout 20m pytest -s -v tests/diffusion/test_diffusion_worker.py
 
+    - label: "ROCm FP8 - FlashAttention dispatch"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: NonBlocking
+      timeout_in_minutes: 45
+      source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, diffusion_distributed_attention]
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: core_model
+        VLLM_ROCM_USE_AITER: "1"
+      artifact_paths:
+        - artifacts/rocm-fp8-dispatch/**/*
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          1 10 30m rocm-fp8-dispatch
+          tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py
+          -m 'core_model and diffusion and rocm and MI325 and cards_1'
+
     # MI300 owner for the CUDA READY "Diffusion · Other Test" GPU scope:
     # AR-Diffusion KV, AdaLN and indexed-modulation layers, and the diffusion
     # runner/graph tests. test_paged_attention.py runs in the AR paged-attention

@@ -984,6 +984,25 @@ def test_migrated_amd_gpu_jobs_select_exact_rocm_collections() -> None:
             assert '$${BUILDKITE_PARALLEL_JOB:-0}" == "0"' in collect_commands[0]
 
 
+def test_rocm_fp8_dispatch_selection() -> None:
+    step = _find_step("ROCm FP8 - FlashAttention dispatch", AMD_READY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
+    assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "core_model"
+    assert split(step["commands"][-1]) == [
+        "bash",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        "1",
+        "10",
+        "30m",
+        "rocm-fp8-dispatch",
+        "tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py",
+        "-m",
+        "core_model and diffusion and rocm and MI325 and cards_1",
+    ]
+    assert step["artifact_paths"] == ["artifacts/rocm-fp8-dispatch/**/*"]
+
+
 def test_diffusion_model_ready_excludes_platform_only_collection() -> None:
     step = _find_step("Diffusion · Model Test", AMD_READY_PIPELINE)
     platform_only_paths = (
