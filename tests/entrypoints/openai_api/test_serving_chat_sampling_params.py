@@ -8,11 +8,11 @@ are correctly applied to the comprehension stage while preserving YAML defaults.
 """
 
 import asyncio
-import base64
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pybase64 as base64
 import pytest
 from PIL import Image
 from pytest_mock import MockerFixture
