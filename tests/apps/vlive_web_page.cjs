@@ -46,10 +46,10 @@ async function findBlue(page, url) {
   }, url);
 }
 
-async function open(t, { speech = true, answers = 100, refusal = null, silent = false, misses = [], missesAfter = Infinity, spoken = [[20, 40]], closes = false, clock = silent, capabilities = { tool_mode: 'declared', supports_image_input: true } } = {}) {
+async function open(t, { speech = true, answers = 100, refusal = null, silent = false, misses = [], waits = [], request = { kind: 'unclear' }, late = 0, missesAfter = Infinity, spoken = [[20, 40]], closes = false, clock = silent, capabilities = { tool_mode: 'declared', supports_image_input: true } } = {}) {
   const page = await browser.newPage();
   t.after(() => page.close());
-  const fake = { page, audio: 0, results: [], types: [], url: null, call: null, socket: null, sockets: [] };
+  const fake = { page, audio: 0, questions: [], notes: [], results: [], types: [], url: null, call: null, socket: null, sockets: [] };
   let screenshot = null;
   let responses = 0;
 
@@ -57,6 +57,7 @@ async function open(t, { speech = true, answers = 100, refusal = null, silent = 
     const id = `call_${++responses}`;
     const missed = misses.includes(responses) || (fake.sockets.length === 1 && fake.audio > missesAfter);
     const item = { type: 'function_call', name: 'click', call_id: id, arguments: JSON.stringify(missed ? { x: 0, y: 0 } : await findBlue(page, screenshot)) };
+    if (waits.includes(responses)) Object.assign(item, { name: 'wait', arguments: '{}' });
     fake.socket.send(JSON.stringify({ type: 'response.output_item.done', item }));
   };
   const respond = async () => {
@@ -67,6 +68,15 @@ async function open(t, { speech = true, answers = 100, refusal = null, silent = 
     send({ type: 'response.done', response: { status: 'completed' } });
   };
 
+  await page.route('**/v1/chat/completions', async (route) => {
+    fake.questions.push({ url: route.request().url(), body: route.request().postDataJSON() });
+    if (!request) return;
+    if (fake.questions.length <= late) await new Promise((resolve) => (fake.answerLate = resolve));
+    const content = `<tool_call>\n${JSON.stringify({ name: 'request', arguments: request })}\n</tool_call>`;
+    const headers = { 'Access-Control-Allow-Origin': origin };
+    const reply = request.status ? { status: request.status, headers } : { headers, json: { choices: [{ message: { content } }] } };
+    await route.fulfill(reply).catch(() => {});
+  });
   await page.routeWebSocket(/\/v1\/realtime/, (socket) => {
     fake.socket = socket;
     const heard = { socket, audio: [], closed: false };
@@ -93,8 +103,10 @@ async function open(t, { speech = true, answers = 100, refusal = null, silent = 
           await respond();
         }
       } else if (event.type === 'conversation.item.create') {
-        if (event.item.type === 'message') screenshot = event.item.content[0].image_url;
-        else fake.results.push(event.item.output);
+        if (event.item.type === 'message') {
+          screenshot = event.item.content[0].image_url;
+          fake.notes.push(event.item.content[1]?.text);
+        } else fake.results.push(event.item.output);
         send({ type: 'conversation.item.created', item: event.item });
       } else if (event.type === 'response.create') await respond();
       else if (event.type === 'session.close') {
@@ -245,6 +257,70 @@ test('the new conversation opens although the old one never confirms its end', {
   assert.equal(fake.sockets.length, 2);
   await fake.page.getByRole('button', { name: 'Stop' }).click();
   await fake.page.waitForTimeout(100);
+});
+
+test('a wait that nobody asked for goes on in a new conversation', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { waits: [4], request: { kind: 'no_end' }, closes: true });
+  const { page } = fake;
+  await log(page, 'blue square').nth(3).waitFor();
+  const [first] = fake.sockets;
+  assert.equal(fake.sockets.length, 2);
+  assert.match(fake.notes.filter(Boolean).join(), /^This conversation goes on .* clicked 3 squares for it: 3 blue\. That request still stands/);
+  assert.equal(fake.questions.length, 1);
+  const [{ url, body }] = fake.questions;
+  assert.equal(url, 'http://localhost:8091/v1/chat/completions');
+  assert.equal(body.model, 'Qwen/Qwen3-Omni-30B-A3B-Instruct');
+  const recording = Buffer.from(body.messages[1].content[0].input_audio.data, 'base64').subarray(44);
+  assert.deepEqual(recording, Buffer.concat(first.audio.slice(10, 28).map((audio) => Buffer.from(audio, 'base64'))));
+  await page.getByRole('button', { name: 'Stop' }).click();
+  const trace = await savedTrace(page);
+  const [row] = trace.filter(({ kind }) => kind === 'request');
+  assert.equal(row.asks, 'no_end');
+  assert.ok(row.ms >= 0);
+  assert.deepEqual(trace.filter(({ kind }) => kind === 'restart').map(({ after }) => after), ['wait']);
+});
+
+test('without an answer about the kind of request the page still clicks, and a wait is final', { timeout: 30_000 }, async (t) => {
+  for (const request of [null, { status: 500 }]) {
+    const fake = await open(t, { waits: [3], request });
+    await fake.page.getByRole('status').filter({ hasText: 'Waiting for you to speak' }).waitFor();
+    await fake.page.waitForTimeout(300);
+    assert.equal(await log(fake.page, 'clicked the blue square').count(), 2);
+    assert.equal(await log(fake.page, 'could not ask what kind of request that was: the server answered 500').count(), request ? 1 : 0);
+    assert.equal(fake.sockets.length, 1);
+  }
+});
+
+test('an answer about an older recording, or after Stop, is dropped', { timeout: 30_000 }, async (t) => {
+  const failed = [];
+  const fake = await open(t, { request: { kind: 'stop' }, late: 1, spoken: [[20, 40], [130, 150]], answers: 0 });
+  const { page } = fake;
+  page.on('requestfailed', (request) => failed.push(request.url()));
+  while (fake.questions.length < 2) await page.waitForTimeout(20);
+  fake.answerLate();
+  await page.waitForTimeout(300);
+  await page.getByRole('button', { name: 'Stop' }).click();
+  const rows = (await savedTrace(page)).filter(({ kind }) => kind === 'request');
+  assert.equal(rows.length, 1);
+  assert.equal(failed.length, 1);
+});
+
+test('Stop ends an open question', { timeout: 30_000 }, async (t) => {
+  const failed = [];
+  const { page, questions } = await open(t, { request: null });
+  page.on('requestfailed', (request) => failed.push(request.url()));
+  while (!questions.length) await page.waitForTimeout(20);
+  await page.getByRole('button', { name: 'Stop' }).click();
+  await page.waitForTimeout(200);
+  assert.equal(failed.length, 1);
+  assert.equal((await savedTrace(page)).at(-1).kind, 'stopped');
+});
+
+test('the page counts to the number the user asked for', { timeout: 30_000 }, async (t) => {
+  const { page } = await open(t, { request: { kind: 'number', times: 3 } });
+  await page.getByRole('status').filter({ hasText: 'Waiting for you to speak' }).waitFor();
+  await page.waitForTimeout(1500);
+  assert.equal(await log(page, 'clicked the blue square').count(), 3);
 });
 
 test('Stop between two conversations opens no new one', { timeout: 30_000 }, async (t) => {

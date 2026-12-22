@@ -13,8 +13,12 @@ Install vLLM-Omni with the `server-vad` extra, then start the model. The default
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
-  --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml --port 8091
+  --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml --port 8091 \
+  --allowed-origins '["http://localhost:7870"]'
 ```
+
+`--allowed-origins` lets the page ask the server [what kind of request you made](#when-the-clicking-ends). Without it
+the page still works, but it can't count for you, and an early stop of the model stays a stop.
 
 Serve the page on your own computer. It is plain JavaScript, so there is nothing to build.
 
@@ -37,9 +41,34 @@ square every time it moves." To switch, say "Now keep clicking the red square in
 3. After a hit the squares move. The page sends a new screenshot and asks for the next action.
 
 Step 3 is a loop in the page, because Qwen3-Omni only acts when it is asked. The loop pauses until you speak again when
-the model calls its `wait` tool, for example because you told it to stop, or after three answers in a row that hit no
-square. A new screenshot is sent only while no response is running, so that it never lands between a click call and its
-result.
+the model calls its `wait` tool, for example because you told it to stop, unless [you asked for clicks without an
+end](#when-the-clicking-ends). It also pauses after three answers in a row that hit no square. A new screenshot is sent
+only while no response is running, so that it never lands between a click call and its result.
+
+## When the clicking ends
+
+The model decides which colour to click and where. It is not reliable at knowing when to end: it sometimes calls `wait`
+in the middle of a request, and it loses count. So the page helps with that part.
+
+While the model starts on your request, the page sends the recording of it once more to the same server, to
+`/v1/chat/completions`, and asks only what kind of request it is. The first click does not wait for the answer, so the
+table below holds from the moment the answer is there. The question describes its tool in the prompt, in the form that
+Qwen's chat template uses, because the server finds no template for this model when a chat request has `tools`.
+
+| You asked for | What the page does |
+| --- | --- |
+| a stop | It applies no more clicks until you speak again. |
+| a number of clicks | It counts, and applies no more clicks once the number is reached. If the model calls `wait` earlier, the clicking ends there. |
+| clicks without an end, or a square and nothing about how many | If the model calls `wait`, the page opens a new conversation, sends your request again as audio, and tells the model what it has clicked so far. |
+| "a few" clicks, something else, or no answer came | The model's `wait` ends the clicking. |
+
+The page goes on after a `wait` only if the model has clicked at least two squares in the current conversation, and if
+more than 80% of the squares it clicked since you last spoke have the colour of the last one. A request that keeps
+switching between colours therefore stays in its conversation, because the model often gets the order wrong in a new
+one.
+
+The answer comes from the model too, so it can be wrong. If it takes "a few" for clicks without an end, the page goes on
+too long. Say "stop" or press **Stop** then.
 
 ## Which clicks are applied
 
@@ -47,6 +76,7 @@ result.
   arrives later is logged and not applied.
 - A click is applied only if the squares have not moved since the last screenshot the server had acknowledged when it
   started that response. If you click a square while the model is deciding, its old click is dropped.
+- No click is applied while the server hears you speak.
 - Each call runs at most once, and its coordinates must be inside the screen. Qwen3-Omni sometimes sends both
   coordinates inside `x`, as `{"x": [350, 95]}`. The page accepts that form too.
 
@@ -55,7 +85,9 @@ result.
 **Save trace** downloads the last session as JSON: screenshots sent, requests, responses, clicks and moves, all on the
 browser's clock. It holds no audio or images, but it does hold what the model wrote. `since_change_ms` on a click
 counts from the moment the squares moved, or from the moment the server reported the end of your speech. Speech rows
-with `replayed: true` are your last request, sent again by the page.
+with `replayed: true` are your last request, sent again by the page. A `request` row holds the kind of request in `asks`
+and the time until that answer came in `ms`. A `restart` row says why the page opened a new conversation: after a `wait`
+or after a `miss`.
 
 ## Limits
 

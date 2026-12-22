@@ -2,12 +2,14 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { Agent, errorOf, sessionUpdate } from './agent.mjs';
+import { parseRequest, requestQuestion } from './request.mjs';
 import { HEIGHT, Screen, WIDTH } from './screen.mjs';
 
 const SAMPLE_RATE = 16_000;
 const MAX_UNSENT_BYTES = 256 * 1024;
 const OPEN_TIMEOUT_MS = 30_000;
 const CLOSE_TIMEOUT_MS = 1000;
+const QUESTION_TIMEOUT_MS = 10_000;
 const CHUNK_MS = 32;
 const TRIM_CHUNKS = 12;
 const RECENT_CHUNKS = 32;
@@ -19,6 +21,8 @@ const OUTCOMES = {
   hit: (row) => `clicked the ${row.colour} square`,
   empty: () => 'clicked, but no square was there',
   stale: () => 'click not applied, the squares had moved',
+  speaking: () => 'click not applied, you were speaking',
+  finished: () => 'click not applied, your request was finished',
   waiting: () => 'click not applied, the model had chosen to wait',
   invalid: () => 'click not applied, no valid x and y',
   after_stop: () => 'click not applied, the session had stopped',
@@ -50,6 +54,7 @@ function note(kind, fields = {}) {
   } else if (kind === 'waiting') status('Waiting for you to speak');
   else if (kind === 'click') showClick(row);
   else if (kind === 'text') addLine('Model', `said “${row.text}”`);
+  else if (kind === 'request' && row.error) addLine('Page', `could not ask what kind of request that was: ${row.error}`);
   else if (kind === 'error') addLine('Server', row.message ?? row.code ?? 'unknown error');
 }
 
@@ -113,6 +118,7 @@ class Session {
   #until = -Infinity;
   #waiting = null;
   #burst = 0;
+  #question = null;
 
   constructor(model) {
     this.model = model;
@@ -120,8 +126,10 @@ class Session {
     this.agent = new Agent({
       screen,
       note: (kind, fields) => {
+        const said = this.#said;
         this.#remember(kind, fields);
         note(kind, fields);
+        if (this.#said !== said) this.#askKind(this.#said);
       },
       restart: () => this.#restart(),
       send: (event) => this.#send(event),
@@ -164,6 +172,29 @@ class Session {
     }
   }
 
+  async #askKind(said) {
+    this.#question?.abort();
+    const question = (this.#question = new AbortController());
+    const asked = performance.now();
+    let answer;
+    try {
+      const response = await fetch(new URL('/v1/chat/completions', this.#url.href.replace(/^ws/, 'http')), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(requestQuestion(this.model, said, SAMPLE_RATE)),
+        signal: AbortSignal.any([question.signal, AbortSignal.timeout(QUESTION_TIMEOUT_MS)]),
+      });
+      if (!response.ok) throw new Error(`the server answered ${response.status}`);
+      answer = parseRequest((await response.json()).choices?.[0]?.message?.content);
+    } catch (error) {
+      answer = { kind: 'unclear', error: error.message };
+    }
+    if (question.signal.aborted) return;
+    const { kind, ...rest } = answer;
+    note('request', { asks: kind, ...rest, ms: Math.round(performance.now() - asked) });
+    this.agent.understood(answer);
+  }
+
   #restart() {
     const old = this.#socket;
     this.#socket = null;
@@ -190,6 +221,7 @@ class Session {
     if (this.#ended) return;
     this.#ended = true;
     this.agent.stop();
+    this.#question?.abort();
     note('stopped', { reason });
     this.#closeMicrophone();
     const socket = this.#socket;

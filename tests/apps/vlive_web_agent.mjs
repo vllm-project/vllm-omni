@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
 
 import { Agent, errorOf, parsePoint } from '../../apps/vlive/web/agent.mjs';
+import { parseRequest, requestQuestion } from '../../apps/vlive/web/request.mjs';
 import { HEIGHT, HOLD_MS, Screen, WIDTH } from '../../apps/vlive/web/screen.mjs';
 
 let screen, agent, sent, notes, ended, calls, restarts;
@@ -414,4 +415,117 @@ test('the count goes on in a new conversation, until the user speaks again', () 
 test('of two clicks in one answer only the first is applied and counted', () => {
   speak(); created(); call(screen.squares.blue); call(screen.squares.blue); done(); mock.timers.tick(HOLD_MS); admit();
   created(); call(screen.squares.blue); assert.deepEqual(clicks(), ['hit', 'stale', 'hit']); assert.match(outputs().at(-1), /clicked 2 squares: 2 blue\.$/);
+});
+
+const understood = (kind, times) => agent.understood({ kind, times });
+const waits = () => { created(); wait(); done(); };
+const messages = () => sent.filter((event) => event.item?.type === 'message').map((event) => event.item.content);
+const paused = () => { mock.timers.tick(60_000); return notes.filter((row) => row.kind !== 'screenshot').at(-1).kind === 'waiting'; };
+function clickAll(colours) {
+  for (const colour of colours) { created(); call(screen.squares[colour]); done(); mock.timers.tick(HOLD_MS); admit(); }
+}
+
+test('a wait during a request without an end goes on in a new conversation that knows the clicks', () => {
+  speak(); understood('no_end'); clickRight(3); waits();
+  assert.equal(restarts, 1); assert.equal(notes.at(-1).after, 'wait');
+  sent.length = 0; heardAgain();
+  assert.deepEqual(kinds(), ['message', 'replayed']);
+  assert.deepEqual(messages()[0].map((part) => part.type), ['input_image', 'input_text']);
+  assert.match(messages()[0][1].text, /you have clicked 3 squares for it: 3 blue\. That request still stands, so go on with it\.$/);
+  agent.handle({ type: 'input_audio_buffer.speech_started', audio_start_ms: -1 }); agent.handle({ type: 'input_audio_buffer.speech_stopped' });
+  clickRight(1); assert.equal(clicks().at(-1), 'hit'); assert.match(outputs().at(-1), /clicked 4 squares: 4 blue\.$/);
+  clickRight(1); waits(); assert.equal(restarts, 2);
+});
+test('a new conversation that waits before its first right click stays paused', () => {
+  speak(); understood('no_end'); clickRight(3); waits(); heardAgain(); waits();
+  assert.equal(restarts, 1); assert.ok(paused());
+});
+for (const [name, kind, times] of [['stop', 'stop'], ['a few', 'a_few'], ['unclear', 'unclear'], ['a number not reached yet', 'number', 5], ['no answer', null]]) {
+  test(`a wait is final when the kind of request is ${name}`, () => {
+    speak(); clickRight(3); if (kind) understood(kind, times); waits();
+    assert.equal(restarts, 0); assert.ok(paused()); assert.equal(requests(), 3);
+  });
+}
+test('a stop is never undone, whatever the kind of request before or after it', () => {
+  for (const kind of ['no_end', 'stop', 'unclear', null]) {
+    speak(); understood('no_end'); clickRight(3);
+    agent.handle({ type: 'input_audio_buffer.speech_started' }); understood('no_end');
+    agent.handle({ type: 'input_audio_buffer.speech_stopped' });
+    const before = [clicks().length, requests()];
+    waits(); if (kind) understood(kind);
+    assert.ok(paused()); assert.deepEqual([clicks().length, requests(), restarts], [...before, 0], String(kind));
+  }
+});
+test('a model that clicks on after a stop is held back once the kind is known', () => {
+  speak(); created(); understood('stop'); call(screen.squares.blue); done();
+  assert.deepEqual(clicks(), ['finished']); assert.match(outputs()[0], /request of the user is finished/);
+  assert.ok(paused()); assert.equal(requests(), 0);
+});
+test('the page stops at the number of clicks the user asked for', () => {
+  speak(); understood('number', 3); clickRight(3);
+  assert.ok(paused()); assert.equal(requests(), 2); assert.deepEqual(clicks(), ['hit', 'hit', 'hit']);
+  speak(); clickRight(1); assert.equal(clicks().at(-1), 'hit');
+});
+test('a number that is known only after it was reached ends the clicking then', () => {
+  speak(); clickRight(2); created(); understood('number', 2); call(screen.squares.blue); done();
+  assert.deepEqual(clicks(), ['hit', 'hit', 'finished']); assert.ok(paused());
+});
+test('no click is applied while the server hears the user speak', () => {
+  speak(); created(); agent.handle({ type: 'input_audio_buffer.speech_started' }); call(screen.squares.blue); done();
+  assert.deepEqual(clicks(), ['speaking']); assert.deepEqual(outputs(), ['Not applied: the user is speaking.']); assert.equal(screen.layout, 0);
+});
+test('a wait while the user speaks, or after Stop, opens no new conversation', () => {
+  speak(); understood('no_end'); clickRight(3); created(); wait();
+  agent.handle({ type: 'input_audio_buffer.speech_started' }); done(); assert.equal(restarts, 0);
+  agent.handle({ type: 'input_audio_buffer.speech_stopped' }); understood('no_end'); clickRight(3);
+  agent.stop(); sent.length = 0; waits(); mock.timers.tick(60_000);
+  assert.equal(restarts, 0); assert.deepEqual(sent, []);
+});
+for (const [name, colours, expected] of [['two colours in a row', ['blue', 'red', 'blue', 'red'], 0], ['a single click', ['blue'], 0], ['a last click on another colour', ['blue', 'blue', 'blue', 'blue', 'blue', 'red'], 0], ['one wrong click in five', ['blue', 'blue', 'red', 'blue', 'blue'], 0], ['one wrong click in six', ['blue', 'blue', 'red', 'blue', 'blue', 'blue'], 1]]) {
+  test(`a wait after ${name} ${expected ? 'goes on' : 'stays in the same conversation'}`, () => {
+    speak(); understood('no_end'); clickAll(colours); waits(); assert.equal(restarts, expected);
+  });
+}
+test('a new conversation that waits after one right click stays paused', () => {
+  speak(); understood('no_end'); clickRight(3); waits(); heardAgain(); clickRight(1); waits();
+  assert.equal(restarts, 1); assert.ok(paused());
+});
+test('a click from before a short stop is not applied after it', () => {
+  speak(); understood('no_end'); clickRight(3); waits(); heardAgain(); speak(); created(); speak();
+  call(screen.squares.blue); assert.equal(clicks().at(-1), 'stale');
+});
+test('the kind of the last request does not hold for the next one', () => {
+  for (const [kind, times] of [['stop'], ['number', 1]]) {
+    speak(); clickRight(1); understood(kind, times); speak(); clickRight(1); assert.equal(clicks().at(-1), 'hit', kind);
+  }
+});
+test('a new conversation after two equal misses gets no note', () => {
+  speak(); understood('no_end'); clickRight(2); miss(); miss(); assert.equal(notes.at(-1).after, 'miss');
+  sent.length = 0; heardAgain(); assert.deepEqual(messages()[0].map((part) => part.type), ['input_image']);
+});
+
+const reply = (name, args) => `<tool_call>\n${JSON.stringify({ name, arguments: args })}\n</tool_call>`;
+test('only one complete answer names the kind of request', () => {
+  assert.deepEqual(parseRequest(reply('request', { kind: 'no_end' })), { kind: 'no_end' });
+  assert.deepEqual(parseRequest(reply('request', { kind: 'number', times: 3 })), { kind: 'number', times: 3 });
+  assert.deepEqual(parseRequest(reply('request', { kind: 'stop', times: 3 })), { kind: 'stop' });
+  for (const bad of [undefined, null, '', 'no_end', '<tool_call>{</tool_call>', '<tool_call>{}</tool_call>', '<tool_call>{"name": "request", "arguments": null}</tool_call>', reply('click', { kind: 'stop' }), reply('request', { kind: 'go' }), reply('request', { kind: 'number' }), reply('request', { kind: 'number', times: 0 }), reply('request', { kind: 'number', times: '3' }), reply('request', { kind: 'stop' }) + reply('request', { kind: 'no_end' })]) {
+    assert.deepEqual(parseRequest(bad), { kind: 'unclear' }, String(bad));
+  }
+});
+test('the question carries the recording as a WAV file', () => {
+  const chunks = [new Int16Array([1, 2]).buffer, new Int16Array([3, -4]).buffer];
+  const question = requestQuestion('model', chunks, 16_000);
+  const file = Buffer.from(question.messages[1].content[0].input_audio.data, 'base64');
+  assert.equal(file.toString('latin1', 0, 4) + file.toString('latin1', 8, 16), 'RIFFWAVEfmt ');
+  assert.deepEqual([4, 24, 28, 40].map((at) => file.readUInt32LE(at)), [44, 16_000, 32_000, 8]);
+  assert.deepEqual([20, 22, 32, 34].map((at) => file.readUInt16LE(at)), [1, 1, 2, 16]);
+  assert.deepEqual([44, 46, 48, 50].map((at) => file.readInt16LE(at)), [1, 2, 3, -4]);
+});
+test('the question names its tool in the prompt, because the server refuses tools for a template it has only in the processor', () => {
+  const question = requestQuestion('model', [], 16_000);
+  assert.ok(!('tools' in question) && !('tool_choice' in question));
+  const { function: tool } = JSON.parse(/<tools>\n(\{"type".*\})\n<\/tools>/.exec(question.messages[0].content)[1]);
+  assert.equal(tool.name, 'request'); assert.deepEqual(tool.parameters.required, ['kind']);
+  assert.deepEqual(tool.parameters.properties.kind.enum, ['stop', 'number', 'a_few', 'no_end', 'unclear']);
 });

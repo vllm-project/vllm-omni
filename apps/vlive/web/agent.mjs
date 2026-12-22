@@ -8,6 +8,7 @@ const REPROMPT_MS = 1000;
 const AFTER_SPEECH_MS = 2000;
 const UNANSWERED_MS = 3000;
 const MAX_FRUITLESS = 3;
+const ONE_COLOUR = 0.8;
 const SESSION_FULL = 'The server cannot take more input in this session. Press Start for a new one.';
 const FATAL_ERRORS = {
   input_backpressure: SESSION_FULL,
@@ -45,14 +46,28 @@ const WAIT_TOOL = {
 const RESULTS = {
   empty: 'No square is at this point. Look at the screenshot again and click the centre of the square.',
   stale: 'Not applied: the screen changed before this click.',
+  speaking: 'Not applied: the user is speaking.',
+  finished: 'Not applied: the request of the user is finished.',
   waiting: 'Not applied: you called wait.',
   invalid: `Not applied: click needs x and y as two numbers from 0 to ${RANGE}.`,
 };
 
+const count = (clicked, colour) => clicked.filter((hit) => hit === colour).length;
+const squares = (clicked) => `${clicked.length} square${clicked.length > 1 ? 's' : ''}`;
+const colours = (clicked) => [...new Set(clicked)].map((colour) => `${count(clicked, colour)} ${colour}`).join(', ');
+
 function hitResult(clicked) {
-  const counts = [...new Set(clicked)].map((colour) => `${clicked.filter((hit) => hit === colour).length} ${colour}`);
-  const squares = `${clicked.length} square${clicked.length > 1 ? 's' : ''}`;
-  return `You clicked the ${clicked.at(-1)} square. Since the user last spoke you have clicked ${squares}: ${counts.join(', ')}.`;
+  return (
+    `You clicked the ${clicked.at(-1)} square. ` +
+    `Since the user last spoke you have clicked ${squares(clicked)}: ${colours(clicked)}.`
+  );
+}
+
+function goOn(clicked) {
+  return (
+    'This conversation goes on from an earlier one. I said the first request you hear before, and since then ' +
+    `you have clicked ${squares(clicked)} for it: ${colours(clicked)}. That request still stands, so go on with it.`
+  );
 }
 
 export function sessionUpdate(model, sampleRate) {
@@ -106,6 +121,8 @@ export class Agent {
   #last = null;
   #hits = 0;
   #clicked = [];
+  #request = null;
+  #goesOn = false;
   #replayedMs = 0;
   #replayed = false;
   #restart = false;
@@ -132,7 +149,7 @@ export class Agent {
     this.#replay = null;
     this.#busy = false;
     this.#calls.clear();
-    this.#show();
+    this.#show(this.#goesOn ? goOn(this.#clicked) : null);
     this.#replayedMs = replay();
     this.note('restarted');
     this.#askIn(2 * AFTER_SPEECH_MS);
@@ -141,6 +158,10 @@ export class Agent {
   stop() {
     this.active = false;
     clearTimeout(this.#timer);
+  }
+
+  understood(request) {
+    this.#request = request;
   }
 
   screenMoved() {
@@ -165,6 +186,7 @@ export class Agent {
         break;
       case 'input_audio_buffer.speech_started':
         this.#speaking = true;
+        this.#responseLayout = null;
         this.#replayed = event.audio_start_ms < this.#replayedMs;
         this.#askWhenMoved = false;
         clearTimeout(this.#timer);
@@ -172,7 +194,10 @@ export class Agent {
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#speaking = false;
-        if (!this.#replayed) this.#clicked = [];
+        if (!this.#replayed) {
+          this.#clicked = [];
+          this.#request = null;
+        }
         this.#waited = false;
         this.#fruitless = 0;
         this.#restart = false;
@@ -219,6 +244,8 @@ export class Agent {
     let outcome;
     let colour = null;
     if (!this.active) outcome = 'after_stop';
+    else if (this.#speaking) outcome = 'speaking';
+    else if (this.#finished()) outcome = 'finished';
     else if (this.#waited) outcome = 'waiting';
     else if (!point) outcome = 'invalid';
     else if (this.#responseLayout !== this.screen.layout) outcome = 'stale';
@@ -231,7 +258,7 @@ export class Agent {
       this.#fruitless = 0;
       this.#hits += 1;
       this.#clicked.push(colour);
-    } else if (outcome !== 'stale') this.#fruitless += 1;
+    } else if (!['stale', 'speaking'].includes(outcome)) this.#fruitless += 1;
     if (outcome === 'empty' && item.arguments === this.#last && this.#hits > 0) this.#restart = true;
     this.#last = item.arguments;
     this.#answer(item, outcome === 'hit' ? hitResult(this.#clicked) : RESULTS[outcome]);
@@ -255,24 +282,41 @@ export class Agent {
     this.#asked = false;
     this.#busy = false;
     if (!this.#called) this.#fruitless += 1;
+    const goesOn = this.#waited && this.#stillStands();
     if (this.#speaking) this.#refresh();
-    else if (this.#restart && !this.#waited && this.#fruitless < MAX_FRUITLESS) {
+    else if (this.#finished() || this.#fruitless >= MAX_FRUITLESS) this.#pause();
+    else if (goesOn || (this.#restart && !this.#waited)) {
+      this.#goesOn = goesOn;
       this.#restart = false;
+      this.#waited = false;
       this.#hits = 0;
       this.#last = null;
-      this.note('restart');
+      this.note('restart', { after: goesOn ? 'wait' : 'miss' });
       clearTimeout(this.#timer);
       this.#askWhenMoved = false;
       this.#busy = true;
       this.restart();
-    } else if (this.#waited || this.#fruitless >= MAX_FRUITLESS) {
-      this.#refresh();
-      this.note('waiting');
-    } else if (this.#called) this.#askIn(0);
+    } else if (this.#waited) this.#pause();
+    else if (this.#called) this.#askIn(0);
     else {
       this.#refresh();
       this.#askIn(REPROMPT_MS);
     }
+  }
+
+  #finished() {
+    const { kind, times } = this.#request ?? {};
+    return kind === 'stop' || (kind === 'number' && this.#clicked.length >= times);
+  }
+
+  #stillStands() {
+    const same = count(this.#clicked, this.#clicked.at(-1));
+    return this.#request?.kind === 'no_end' && this.#hits > 1 && same / this.#clicked.length > ONE_COLOUR;
+  }
+
+  #pause() {
+    this.#refresh();
+    this.note('waiting');
   }
 
   #askIn(delay) {
@@ -283,6 +327,7 @@ export class Agent {
   #ask() {
     this.#askWhenMoved = this.screen.moving;
     if (this.#askWhenMoved || this.#busy) return;
+    if (this.#finished()) return this.#pause();
     this.#show();
     this.#asked = true;
     this.#called = false;
@@ -300,7 +345,7 @@ export class Agent {
     if (idle && this.#shownLayout !== this.screen.layout) this.#show();
   }
 
-  #show() {
+  #show(text = null) {
     const id = `screen_${this.#screenshots.size + 1}`;
     this.#shownLayout = this.screen.layout;
     this.#screenshots.set(id, this.#shownLayout);
@@ -310,7 +355,10 @@ export class Agent {
         id,
         type: 'message',
         role: 'user',
-        content: [{ type: 'input_image', image_url: this.screenshot() }],
+        content: [
+          { type: 'input_image', image_url: this.screenshot() },
+          ...(text ? [{ type: 'input_text', text }] : []),
+        ],
       },
     });
     this.note('screenshot', { id, layout: this.screen.layout });
