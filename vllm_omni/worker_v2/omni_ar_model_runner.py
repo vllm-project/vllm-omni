@@ -179,6 +179,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         super().__init__(*args, **kwargs)
         self.kv_transfer_manager: OmniKVTransferManager | None = None
         self._kv_extracted_req_ids: list[str] | None = None
+        self._kv_req_block_ids: dict[str, tuple[list[int], ...]] = {}
         self._async_mm_snapshot_slots: list[dict[tuple[Any, ...], torch.Tensor]] = [{} for _ in range(4)]
         self._async_mm_snapshot_events: list[torch.cuda.Event | None] = [None] * 4
         self._async_mm_snapshot_pending = [False] * 4
@@ -340,6 +341,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> Any:
+        self._receive_only_output = None
+        self._pd_mixed_ready = None
         flush_pending_metadata = getattr(self.model, "flush_pending_metadata", None)
         if callable(flush_pending_metadata):
             # Capture and unsuccessful forwards can leave unassigned metadata.
@@ -347,6 +350,40 @@ class OmniARModelRunner(OmniGPUModelRunner):
             flush_pending_metadata(())
         if not dummy_run:
             self._handle_kv_transfer_pre(scheduler_output)
+            self._handle_kv_receive_pre(scheduler_output)
+            receive_only = set(getattr(scheduler_output, "pd_receive_only_req_ids", ()) or ())
+            scheduled_ids = set(getattr(scheduler_output, "num_scheduled_tokens", {}) or {})
+            if (
+                receive_only
+                and receive_only == scheduled_ids
+                and not getattr(self.scheduler_config, "async_scheduling", False)
+            ):
+                received = receive_only.intersection(getattr(self, "_kv_recv_req_ids", ()) or ())
+                # A receive-only step can coincide with other requests
+                # finishing. Free those runner slots before admitting the
+                # receive-only rows, otherwise the runner's fixed-size
+                # free-index pool leaks and later high-concurrency steps hit
+                # "No free indices".
+                self.finish_requests(scheduler_output)
+                self.free_states(scheduler_output)
+                # Register the request in runner state without running a
+                # forward. The next (real decode) step arrives as a cached
+                # request and requires req_states/block tables to exist.
+                self.add_requests(scheduler_output)
+                self.update_requests(scheduler_output)
+                output = OmniModelRunnerOutput(
+                    req_ids=list(receive_only),
+                    sampled_token_ids=[[] for _ in receive_only],
+                    prompt_logprobs_dict={},
+                    kv_connector_output=None,
+                )
+                output.pd_kv_ready_req_ids = received
+                logger.debug("PD receive-only step reqs=%s ready=%s", sorted(receive_only), sorted(received))
+                # Async scheduling calls sample_tokens() after execute_model();
+                # stash the receive-only result for that call instead of running
+                # a sampler with no forward state.
+                self._receive_only_output = output
+                return output
         previous_state = self.execute_model_state if not dummy_run else None
         output = super().execute_model(
             scheduler_output,
@@ -368,6 +405,21 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 flush_pending_metadata(state.input_batch.req_ids)
         if not dummy_run and isinstance(output, (ModelRunnerOutput, AsyncModelRunnerOutput)):
             output = self._finalize_runner_output(output, idle=not scheduler_output.total_num_scheduled_tokens)
+        if (
+            not dummy_run
+            and receive_only
+            and receive_only != scheduled_ids
+            and not getattr(self.scheduler_config, "async_scheduling", False)
+        ):
+            forwarded = receive_only.intersection(getattr(self, "_kv_recv_req_ids", ()) or ())
+            if forwarded:
+                if output is None:
+                    # Sync execution returns None here and the engine follows
+                    # with sample_tokens(); attach the ack there.
+                    self._pd_mixed_ready = forwarded
+                else:
+                    output.pd_kv_ready_req_ids = forwarded
+                    output.pd_kv_forwarded_req_ids = forwarded
         return output
 
     @torch.inference_mode()
@@ -402,6 +454,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(self, grammar_output: GrammarOutput | None) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        receive_only = getattr(self, "_receive_only_output", None)
+        if receive_only is not None:
+            self._receive_only_output = None
+            return receive_only
         kv_extracted = self._kv_extracted_req_ids
         self._kv_extracted_req_ids = None
 
@@ -732,7 +788,13 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
         self._reserve_native_data_plane_outputs(model_runner_output)
         output = self._materialize_native_output(async_output) if materialize_native else async_output
-        return self._finalize_runner_output(output, idle=False)
+        output = self._finalize_runner_output(output, idle=False)
+        mixed_ready = getattr(self, "_pd_mixed_ready", None)
+        if mixed_ready:
+            self._pd_mixed_ready = None
+            output.pd_kv_ready_req_ids = mixed_ready
+            output.pd_kv_forwarded_req_ids = mixed_ready
+        return output
 
     def _uses_scheduler_speculative_payload(self) -> bool:
         if not getattr(self.model_config, "async_chunk", False):
@@ -1063,6 +1125,221 @@ class OmniARModelRunner(OmniGPUModelRunner):
     # ------------------------------------------------------------------
     # KV transfer
     # ------------------------------------------------------------------
+
+    def _cache_kv_block_ids(self, scheduler_output) -> None:
+        """Track the physical block table of requests that have a PD continuation."""
+        cache = getattr(self, "_kv_req_block_ids", None)
+        if cache is None:
+            cache = {}
+            self._kv_req_block_ids = cache
+        for rid in getattr(scheduler_output, "finished_req_ids", ()) or ():
+            cache.pop(rid, None)
+        for nr in getattr(scheduler_output, "scheduled_new_reqs", ()) or ():
+            bids = getattr(nr, "block_ids", None)
+            if bids:
+                cache[nr.req_id] = tuple([int(x) for x in g] for g in bids)
+        cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
+        if cached is not None:
+            rids = list(getattr(cached, "req_ids", []) or [])
+            new_bids = getattr(cached, "new_block_ids", None) or []
+            for idx, rid in enumerate(rids):
+                if idx >= len(new_bids) or not new_bids[idx]:
+                    continue
+                old = cache.get(rid)
+                if old is None:
+                    continue
+                merged = []
+                for gi, g in enumerate(old):
+                    add = new_bids[idx][gi] if gi < len(new_bids[idx]) and new_bids[idx][gi] else []
+                    merged.append(list(g) + [int(x) for x in add])
+                cache[rid] = tuple(merged)
+
+    def _write_received_kv_to_cache(self, rid: str, data: dict, prompt_block_ids=None) -> bool:
+        """Write flat per-layer KV ([seq, H, D]) from the store into this
+        worker's paged cache.
+
+        The sender stores each layer's flat key/value tensors; split them by
+        ``block_size`` and write them according to the target pool layout
+        (dim0, dim1, or tuple).
+        """
+        from vllm_omni.distributed.omni_connectors.utils.kv_utils import normalize_layer_kv
+
+        try:
+            layer_blocks = data["layer_blocks"]
+            meta = data.get("metadata") or {}
+            block_size = int(meta.get("block_size") or getattr(self.cache_config, "block_size", None) or 64)
+            seq_len = int(meta.get("seq_len") or 0)
+            if seq_len <= 0:
+                return False
+            n_blocks = (seq_len + block_size - 1) // block_size
+            kv_caches = getattr(self, "_omni_kv_caches_for_transfer", getattr(self, "kv_caches", None))
+            if kv_caches is None:
+                logger.warning("%s: no kv_caches to write into", rid)
+                return False
+            key_cache = layer_blocks.get("key_cache") or []
+            value_cache = layer_blocks.get("value_cache") or []
+            written = 0
+            for layer_idx in range(min(len(kv_caches), len(key_cache), len(value_cache))):
+                flat_k, flat_v = key_cache[layer_idx], value_cache[layer_idx]
+                if flat_k is None or flat_v is None:
+                    continue
+                layer_kv = kv_caches[layer_idx]
+                pair = normalize_layer_kv(layer_kv, req_id=rid, layer_idx=layer_idx, block_size=block_size)
+                if pair is None:
+                    continue
+                k_blocks_ref, v_blocks_ref = pair  # [nb, bs, H, D] or [nb, H, bs, D]
+                # Detect HND/LBHNC layout, where the head dimension precedes the block dimension.
+                k_hnd = (
+                    k_blocks_ref.ndim == 4
+                    and k_blocks_ref.shape[1] != block_size
+                    and k_blocks_ref.shape[2] == block_size
+                )
+                bs_ref = k_blocks_ref.shape[2] if k_hnd else k_blocks_ref.shape[1]
+                h_ref = k_blocks_ref.shape[1] if k_hnd else k_blocks_ref.shape[2]
+                # Derive the block count from seq_len; the final block may be partial.
+                n_blocks_k = (seq_len + block_size - 1) // block_size
+                n_blocks_v = (seq_len + block_size - 1) // block_size
+                # The flat block geometry must match the reference block (HND may have D = 2*head_dim).
+                if h_ref != flat_k.shape[1] or k_blocks_ref.shape[3] != flat_k.shape[2]:
+                    logger.warning(
+                        "layer %s geom mismatch: flat_k=%s ref_k=%s hnd=%s",
+                        layer_idx,
+                        tuple(flat_k.shape),
+                        tuple(k_blocks_ref.shape),
+                        k_hnd,
+                    )
+                    continue
+                # Flat tensors are [seq, H, D] in token order. For the default
+                # [nb, bs, H, D] layout a reshape suffices; for HND [nb, H, bs, D],
+                # reshape to [nb, bs, H, D] and permute(0, 2, 1, 3).
+                # The sender truncates flat tensors to seq_len, so pad to a full
+                # block multiple before reshaping.
+                _pad_k = n_blocks_k * bs_ref * h_ref * k_blocks_ref.shape[3] - flat_k.numel()
+                _pad_v = n_blocks_v * bs_ref * h_ref * v_blocks_ref.shape[3] - flat_v.numel()
+                if _pad_k > 0:
+                    flat_k = torch.nn.functional.pad(flat_k.reshape(-1), (0, _pad_k)).reshape(
+                        n_blocks_k, bs_ref, h_ref, k_blocks_ref.shape[3]
+                    )
+                else:
+                    flat_k = flat_k.reshape(-1, h_ref, k_blocks_ref.shape[3]).reshape(
+                        n_blocks_k, bs_ref, h_ref, k_blocks_ref.shape[3]
+                    )
+                if _pad_v > 0:
+                    flat_v = torch.nn.functional.pad(flat_v.reshape(-1), (0, _pad_v)).reshape(
+                        n_blocks_v, bs_ref, h_ref, v_blocks_ref.shape[3]
+                    )
+                else:
+                    flat_v = flat_v.reshape(-1, h_ref, v_blocks_ref.shape[3]).reshape(
+                        n_blocks_v, bs_ref, h_ref, v_blocks_ref.shape[3]
+                    )
+                kb = flat_k
+                vb = flat_v
+                if k_hnd:
+                    kb = kb.permute(0, 2, 1, 3).contiguous()
+                    vb = vb.permute(0, 2, 1, 3).contiguous()
+                nb = min(n_blocks_k, n_blocks_v, k_blocks_ref.shape[0], v_blocks_ref.shape[0])
+                # Use the D request's actual physical block table.  Hard-coding
+                # block 1 only worked for the very first request on a fresh pool;
+                # later requests are allocated different physical blocks.
+                target_block_ids = list(prompt_block_ids or [])
+                if target_block_ids:
+                    if len(target_block_ids) < nb:
+                        logger.warning(
+                            "prompt block table for %s is shorter than prompt blocks: ids=%s nb=%s",
+                            rid,
+                            target_block_ids,
+                            nb,
+                        )
+                    nb = min(nb, len(target_block_ids))
+                    write_ids = target_block_ids[:nb]
+                else:
+                    # Fallback for engines that do not expose block_ids: block 0
+                    # is vLLM's null block, data blocks start at 1.
+                    write_ids = list(range(1, nb + 1))
+                # Select the write surface according to the decode-side layout.
+                if isinstance(layer_kv, (tuple, list)):
+                    for _i, _bid in enumerate(write_ids):
+                        layer_kv[0][_bid] = kb[_i]
+                        layer_kv[1][_bid] = vb[_i]
+                elif layer_kv.dim() == 5 and layer_kv.shape[0] == 2:
+                    # stacked dim0 [2, nb, bs, H, D]
+                    for _i, _bid in enumerate(write_ids):
+                        layer_kv[0, _bid] = kb[_i]
+                        layer_kv[1, _bid] = vb[_i]
+                elif layer_kv.dim() == 5 and layer_kv.shape[1] == 2:
+                    # stacked dim1 [nb, 2, bs, H, D]
+                    for _i, _bid in enumerate(write_ids):
+                        layer_kv[_bid, 0] = kb[_i]
+                        layer_kv[_bid, 1] = vb[_i]
+                else:
+                    logger.warning(
+                        "layer %s layout unsupported: dim=%s shape=%s",
+                        layer_idx,
+                        layer_kv.dim(),
+                        tuple(layer_kv.shape),
+                    )
+                    continue
+                written += 1
+            logger.debug(
+                "wrote %s/%s received KV layers for %s (seq=%s blocks=%s target_blocks=%s)",
+                written,
+                len(key_cache),
+                rid,
+                seq_len,
+                n_blocks,
+                (write_ids[:3], write_ids[-3:]) if write_ids else [],
+            )
+            return written > 0
+        except Exception:
+            logger.exception("write received KV pool failed for %s", rid)
+            return False
+
+    def _handle_kv_receive_pre(self, scheduler_output) -> None:
+        """Pull prompt KV from the store for each decode request before its
+        first AR forward.
+
+        Requires a transfer manager with ``need_recv_cache=True`` (decode
+        stage). Only requests that have a PD continuation and have not been
+        received yet are processed. Successful IDs are cached so later steps
+        skip them instead of consuming the segment again; failures retry on
+        the next step.
+        """
+        try:
+            mgr = self._ensure_kv_transfer_manager()
+        except Exception:
+            return
+        if mgr is None or not getattr(getattr(mgr, "config", None), "need_recv_cache", False):
+            return
+        self._cache_kv_block_ids(scheduler_output)
+        recv = set(getattr(self, "_kv_recv_req_ids", set()))
+        pending = list(getattr(scheduler_output, "requests_needing_kv_recv", None) or [])
+        for rid in pending:
+            if rid in recv:
+                continue
+            try:
+                data, size = mgr.receive_kv_cache_for_request(rid)
+            except Exception:
+                logger.exception("receive failed for %s", rid)
+                continue
+            logger.debug(
+                "received KV cache rid=%s size=%s has_blocks=%s", rid, size, bool(data and "layer_blocks" in data)
+            )
+            if data and "layer_blocks" in data:
+                bids = (getattr(self, "_kv_req_block_ids", {}) or {}).get(rid)
+                if bids is None:
+                    logger.warning("no block table cached for KV receive rid=%s", rid)
+                else:
+                    logger.debug(
+                        "KV receive block table rid=%s groups=%s lens=%s prompt_ids=%s",
+                        rid,
+                        len(bids),
+                        [len(g) for g in bids],
+                        (bids[0][:3], bids[0][-3:]) if bids and bids[0] else [],
+                    )
+                prompt_bids = list(bids[0]) if bids and bids[0] else None
+                if self._write_received_kv_to_cache(rid, data, prompt_bids):
+                    recv.add(rid)
+        self._kv_recv_req_ids = recv
 
     def _handle_kv_transfer_pre(self, scheduler_output: SchedulerOutput) -> None:
         finished: dict = getattr(scheduler_output, "finished_requests_needing_kv_transfer", {})
@@ -1636,6 +1913,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         if self._need_pooler and (
             self._async_chunk or self._finalize_multimodal is not None or self._streaming_audio is not None
         ):
+            if self._query_start_loc_np is None or self._num_scheduled_tokens is None or num_output_rows is None:
+                raise RuntimeError("Pooler output requires query-start locations and scheduled tokens")
             if self._finalize_multimodal is not None:
                 self._mm_snapshot = self._finalize_multimodal(self._mm_snapshot, num_sampled_tokens)
             pooler_inter: list[dict[str, Any] | None] | None
@@ -1669,7 +1948,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 copy_payload = _ensure_tensor_values
             else:
 
-                def copy_payload(payload: dict[str, Any]) -> dict[str, torch.Tensor]:
+                def copy_payload(payload: dict[str, Any]) -> dict[str, Any]:
                     return _ensure_tensor_values(_async_copy_mm_value(payload))
 
             # Connector senders publish through inter_stage_outputs only.
@@ -1678,10 +1957,13 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             # output processor accumulate every latent row twice.
             self.model_runner_output.pooler_output = None if self._partition_async_payload else pooler_inter
             self.model_runner_output.inter_stage_outputs = pooler_inter
-            self.model_runner_output.multimodal_outputs = (
-                [copy_payload(p) if p else {} for p in pooler_client] if pooler_client else None
+            self.model_runner_output.multimodal_outputs = cast(
+                Any,
+                [copy_payload(p) if p else {} for p in pooler_client] if pooler_client else None,
             )
         elif self._need_pooler:
+            if self._query_start_loc_np is None or self._num_scheduled_tokens is None or num_output_rows is None:
+                raise RuntimeError("Pooler output requires query-start locations and scheduled tokens")
             pooler_output = OmniARModelRunner._build_pooler_output_from_cpu(
                 self._hidden_cpu,
                 self._mm_cpu,
@@ -1700,7 +1982,11 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.multimodal_outputs = (
                 None
                 if self._defer_full_payload_d2h
-                else ([_ensure_tensor_values(p) if p else {} for p in pooler_payload] if pooler_payload else None)
+                else (
+                    cast(Any, [_ensure_tensor_values(p) if p else {} for p in pooler_payload])
+                    if pooler_payload
+                    else None
+                )
             )
             token_ranges = self._full_payload_token_ranges(num_output_rows)
             if token_ranges is not None:

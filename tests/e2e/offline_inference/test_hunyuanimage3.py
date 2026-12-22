@@ -21,7 +21,7 @@ from transformers import CLIPModel, CLIPProcessor
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniRunner
-from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni import Omni
 from vllm_omni.config.omni_config import (
     VllmOmniARStageConfig,
@@ -36,15 +36,7 @@ from vllm_omni.platforms import current_omni_platform
 PROMPT = "A brown and white dog is running on the grass"
 MODEL_NAME = os.environ.get("HUNYUAN_IMAGE3_MODEL", "tencent/HunyuanImage-3.0-Instruct")
 LOCAL_CLIP_PATH = "openai/clip-vit-base-patch32"
-_PRODUCTION_DEPLOY_CONFIG_PATH = get_deploy_config_path("hunyuan_image_3_moe.yaml")
-# Keep the production Mooncake connector, but use its TCP transport for this
-# single-host test.  The shared server's RDMA device is not usable reliably;
-# TCP still exercises the Mooncake AR→DiT data plane without changing deploy
-# semantics in production.
-DEPLOY_CONFIG_PATH = modify_stage_config(
-    _PRODUCTION_DEPLOY_CONFIG_PATH,
-    updates={"connectors.rdma_connector.extra.protocol": "tcp"},
-)
+DEPLOY_CONFIG_PATH = get_deploy_config_path("hunyuan_image_3_moe.yaml")
 
 pytestmark = [
     pytest.mark.advanced_model,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Utility helpers for KV cache manipulation, TP routing, and merge/slice."""
 
 from __future__ import annotations
@@ -483,6 +483,11 @@ def normalize_layer_kv(
         elif layer_kv.ndim >= 3 and layer_kv.shape[1] == 2:
             key_blocks = layer_kv[:, 0]
             value_blocks = layer_kv[:, 1]
+        elif layer_kv.ndim >= 3 and layer_kv.shape[2] == 2:
+            # Ascend NPU paged KV cache: K/V interleaved on dim 2.
+            # (num_blocks, num_heads, 2, head_dim)
+            key_blocks = layer_kv[:, :, 0, :]
+            value_blocks = layer_kv[:, :, 1, :]
         else:
             logger.warning(
                 f"Layer {layer_idx} for request {req_id} has invalid stacked KV shape: "

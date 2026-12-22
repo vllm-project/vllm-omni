@@ -148,6 +148,28 @@ class TestBuildEngineArgsDictNoMutate:
             "inject_omni_kv_connector_config on the returned dict mutated stage_config.engine_args"
         )
 
+    def test_inject_preserves_explicit_edge_when_resolver_returns_none(self):
+        """A NULL resolved edge must not erase an explicit omni_from/to_stage."""
+        engine_args = {
+            "omni_kv_config": {
+                "need_send_cache": True,
+                "omni_from_stage": 0,
+                "omni_to_stage": 1,
+            },
+        }
+        stage_cfg = _make_stage_config(engine_args)
+
+        from vllm_omni.engine.stage_init_utils import (
+            build_engine_args_dict,
+            inject_omni_kv_connector_config,
+        )
+
+        result = build_engine_args_dict(stage_cfg, model="dummy-model")
+        inject_omni_kv_connector_config(result, ({"host": "localhost"}, None, None), stage_id=0)
+
+        assert result["omni_kv_config"]["omni_from_stage"] == 0
+        assert result["omni_kv_config"]["omni_to_stage"] == 1
+
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("timeout", [120, 30])
