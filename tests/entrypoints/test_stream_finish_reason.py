@@ -366,7 +366,7 @@ async def test_declared_modality_not_produced_text_finish_suppressed():
 
 
 @pytest.mark.asyncio
-async def test_audio_chunk_without_waveform_keeps_stream_alive():
+async def test_audio_chunk_without_waveform_keeps_stream_alive(mocker):
     """An audio message with no PCM must not break the stream.
 
     ``_create_audio_choice`` used to return an ErrorResponse here, which the
@@ -377,6 +377,11 @@ async def test_audio_chunk_without_waveform_keeps_stream_alive():
     serving_chat = build_serving_chat()
     request = make_request(modalities=["text", "audio"])
 
+    from vllm_omni.entrypoints.client_request_state import ClientRequestState
+
+    state = ClientRequestState(request_id="internal", external_request_id="test-req")
+    serving_chat.engine_client.request_states = {"internal": state}
+    observe = mocker.patch("vllm_omni.entrypoints.openai.serving_chat.observe_audio_first_packet")
     empty_audio = _make_audio_omni_output()
     empty_audio.outputs[0].multimodal_output = {"audio": []}
 
@@ -402,6 +407,8 @@ async def test_audio_chunk_without_waveform_keeps_stream_alive():
         )
     )
 
+    observe.assert_not_called()
+    assert state.first_audio_ts is None
     assert not any("Error in chat completion stream generator" in line for line in raw_lines)
     chunks = parse_sse_chunks(raw_lines)
     finish_reasons = [ch["finish_reason"] for c in chunks for ch in c.get("choices", [])]

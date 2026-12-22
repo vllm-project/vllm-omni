@@ -121,6 +121,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         ("meta", "is_segment_finished"),
         ("meta", "replace_streaming_prompt"),
         ("meta", "finished"),
+        ("meta", "skip_generation"),
         ("meta", "override_keys"),
         ("meta", "next_stage_prompt_len"),
         ("meta", "left_context_size"),

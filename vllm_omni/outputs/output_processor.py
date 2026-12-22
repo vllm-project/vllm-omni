@@ -829,6 +829,8 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
             if isinstance(req_state, OmniRequestState):
                 mm_type = getattr(eco, "output_type", None) or default_mm_type
 
+                if getattr(eco, "skip_generation", False) is True:
+                    req_state.mm_accumulated.metadata["skip_generation"] = True
                 mm_output = getattr(eco, "multimodal_output", None)
                 if mm_output is not None:
                     req_state.add_multimodal_tensor(mm_output, mm_type)

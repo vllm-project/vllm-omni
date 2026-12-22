@@ -749,7 +749,9 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             self._pending_data_plane_terminal_req_ids.add(req_id)
             self._pending_input_timeout_outputs[req_id] = (
                 request.client_index,
-                OmniEngineCoreOutput(request_id=req_id, new_token_ids=[], finish_reason=FinishReason.STOP),
+                OmniEngineCoreOutput(
+                    request_id=req_id, new_token_ids=[], finish_reason=FinishReason.STOP, skip_generation=True
+                ),
             )
             self.finish_requests(req_id, RequestStatus.FINISHED_STOPPED)
         max_model_len = getattr(self, "max_model_len", 0)

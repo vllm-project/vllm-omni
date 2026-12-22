@@ -614,6 +614,7 @@ def thinker2talker_async_chunk(
     request_id = request.external_req_id
     chunk_id = transfer_manager.put_req_chunk[request_id]
     if chunk_id == 0 and _starts_with_tool_call(transfer_manager, request):
+        transfer_manager.request_payload.pop(request_id, None)
         if not is_finished:
             return None
         return OmniPayloadStruct(meta=MetaStruct(finished=torch.tensor(True), skip_generation=True))

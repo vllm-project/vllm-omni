@@ -252,6 +252,7 @@ def test_native_tool_only_turn_skips_talker_prefill_until_terminal(publish):
     tokens = [TOOL_CALL_START_TOKEN_ID, 99, EOS]
     rows, chunks, _ = _run_turn(tokens, publish=publish, prefill_chunks=(5, 3), manager=manager)
     assert rows == [] and chunks == 0
+    assert "r" not in manager.request_payload
     terminal = manager.process({}, _request(tokens), is_finished=True)
     assert terminal.embed is None and terminal.meta.finished and terminal.meta.skip_generation
     full = q3.thinker2talker_full_payload(manager, {}, _request(tokens))
