@@ -428,8 +428,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         # per-ref-audio / resampler caches, so they don't leak onto the
         # talker class. Other talker variants can construct their own builder
         # with the same set of dependencies and reuse ``build_prompt_embeds``
-        # verbatim. The talker owns the builder, so the callbacks reach back
-        # through a weak proxy; bound methods would keep a dropped talker alive.
+        # verbatim.
         talker = weakref.proxy(self)
         self._prompt_builder = Qwen3TTSPromptEmbedsBuilder(
             config=self.config,

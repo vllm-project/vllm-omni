@@ -91,7 +91,6 @@ def test_dropped_talker_is_freed_without_gc(mocker):
 
     talker = Qwen3TTSTalkerForConditionalGeneration(vllm_config=config)
 
-    # The builder still reaches the live talker through each callback.
     builder = talker._prompt_builder
     ids = torch.tensor([1])
     assert builder._codec_embed(ids) is talker.model.embed_input_ids(ids)
