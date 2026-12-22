@@ -2521,6 +2521,7 @@ class OrchestratorBase:
             return False
 
         req_state.finished_stage_ids.add(stage_id)
+        self.stage_pools[stage_id].release_load_accounting(req_state.request_id)
         final_output_stage_ids = req_state.final_output_stage_ids or {req_state.final_stage_id}
         if stage_id not in final_output_stage_ids:
             return True
@@ -2744,6 +2745,7 @@ class OrchestratorBase:
 
         if finished and not segment_finished:
             req_state.finished_stage_ids.add(stage_id)
+            self.stage_pools[stage_id].release_load_accounting(req_id)
 
         request_finished = False
         if finished and self.stage_pools[stage_id].final_output and not segment_finished:

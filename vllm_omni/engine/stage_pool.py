@@ -354,6 +354,7 @@ class StagePool:
         self._code2wav_route_cursor = 0
         self._request_bindings: dict[str, int] = {}
         self._local_binding_counts: dict[int, int] = {}
+        self._finished_load_requests: set[str] = set()
         # Session -> replica. Round-robin would scatter a session's follow-up
         # requests across replicas that do not hold its state. This pool is the
         # single owner of the binding: the ordered map carries the live holder
@@ -906,21 +907,24 @@ class StagePool:
     def _set_request_binding(self, request_id: str, replica_id: int) -> None:
         """Set a local request binding and update per-replica counts incrementally."""
         previous = self._request_bindings.get(request_id)
-        if previous == replica_id:
+        load_finished = request_id in self._finished_load_requests
+        if previous == replica_id and not load_finished:
             return
-        if previous is not None:
+        if previous is not None and not load_finished:
             remaining = self._local_binding_counts.get(previous, 1) - 1
             if remaining:
                 self._local_binding_counts[previous] = remaining
             else:
                 self._local_binding_counts.pop(previous, None)
+        self._finished_load_requests.discard(request_id)
         self._request_bindings[request_id] = replica_id
         self._local_binding_counts[replica_id] = self._local_binding_counts.get(replica_id, 0) + 1
 
     def _pop_request_binding(self, request_id: str) -> None:
         """Drop a local request binding and update its replica count."""
+        load_finished = request_id in self._finished_load_requests
         previous = self._request_bindings.pop(request_id, None)
-        if previous is None:
+        if previous is None or load_finished:
             return
         remaining = self._local_binding_counts.get(previous, 1) - 1
         if remaining:
@@ -1013,6 +1017,7 @@ class StagePool:
             self._lb.release(request_id)
         self.retire_worker_request_id(request_id)
         self._pop_request_binding(request_id)
+        self._finished_load_requests.discard(request_id)
         self._affinity.pop(request_id, None)
         self._requested_replica_ids.pop(request_id, None)
         self._request_watermarking.pop(request_id, None)
@@ -1021,6 +1026,22 @@ class StagePool:
         self._audio_frames_by_request.pop(str(request_id), None)
         self._audio_sample_rate_by_request.pop(str(request_id), None)
         self._stage_payloads.pop(str(request_id), None)
+
+    def release_load_accounting(self, request_id: str) -> None:
+        """Stop charging *request_id* as active work after this stage finishes."""
+        if request_id in self._finished_load_requests:
+            return
+        self._finished_load_requests.add(request_id)
+        if self._lb is not None:
+            self._lb.release(request_id)
+        replica_id = self._request_bindings.get(request_id)
+        if replica_id is None:
+            return
+        remaining = self._local_binding_counts.get(replica_id, 1) - 1
+        if remaining:
+            self._local_binding_counts[replica_id] = remaining
+        else:
+            self._local_binding_counts.pop(replica_id, None)
 
     def get_payload_sender_info(self, request_id: str) -> PayloadSenderInfo | None:
         """Tell the next stage where to get this request's payload."""
@@ -1345,6 +1366,10 @@ class StagePool:
         """Record work for a request whose replica may have been chosen without the balancer."""
         if self._lb is None:
             return
+        if request_id in self._finished_load_requests:
+            self._finished_load_requests.discard(request_id)
+            if request_id in self._request_bindings:
+                self._local_binding_counts[replica_id] = self._local_binding_counts.get(replica_id, 0) + 1
         address = self._affinity.get(request_id) or self._replica_id_to_addr.get(replica_id)
         if address is None:
             address = f"local:{self.stage_id}:{replica_id}"

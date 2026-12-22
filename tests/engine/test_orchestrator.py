@@ -32,6 +32,7 @@ from tests.helpers.stage_metadata import make_stage_metadata, stage_metadata_for
 from vllm_omni.data_entry_keys import returns_stage_payload
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_COUNT_KEY
 from vllm_omni.distributed.omni_coordinator import (
+    LeastWorkBalancer,
     ReplicaInfo,
     ReplicaList,
     ReplicaStatus,
@@ -2212,6 +2213,61 @@ async def test_multi_replica_round_robin_distribution(orchestrator_factory) -> N
         assert output_msg.stage_id == 1
         assert output_msg.finished is True
         assert "req-0" not in orchestrator_fixture.orchestrator.request_states
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_intermediate_stage_finish_releases_load_accounting(orchestrator_factory) -> None:
+    stage0_r0 = FakeStageClient(stage_type="llm", final_output=False)
+    stage0_r1 = FakeStageClient(stage_type="llm", final_output=False)
+    stage1 = FakeStageClient(
+        stage_type="llm",
+        final_output=True,
+        next_inputs=[{"prompt_token_ids": [7, 8]}],
+    )
+    proc0 = FakeOutputProcessor(request_outputs=[_build_request_output("req-mid", token_ids=[3], finished=True)])
+    proc1 = FakeOutputProcessor(request_outputs=[_build_request_output("req-mid", token_ids=[10], finished=True)])
+    default_vllm_cfg = SimpleNamespace(model_config=SimpleNamespace(max_model_len=64))
+    stage_pools = _build_stage_pools(
+        [[stage0_r0, stage0_r1], [stage1]],
+        output_processors=[proc0, proc1],
+        stage_vllm_configs=[default_vllm_cfg, default_vllm_cfg],
+    )
+    balancer = LeastWorkBalancer()
+    stage_pools[0].attach_load_balancer(balancer)
+    orchestrator_fixture = orchestrator_factory([], stage_pools=stage_pools)
+
+    try:
+        params = [_sampling_params(2048), _sampling_params(2048)]
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id="req-mid",
+            prompt=SimpleNamespace(request_id="req-mid", prompt_token_ids=[1, 2]),
+            original_prompt={"prompt": "hello"},
+            sampling_params_list=params,
+            final_stage_id=1,
+        )
+        await _wait_for(lambda: len(stage0_r0.add_request_calls) + len(stage0_r1.add_request_calls) == 1)
+        selected = stage_pools[0].get_bound_replica_id("req-mid")
+        assert selected in {0, 1}
+        assert stage_pools[0]._local_binding_counts == {selected: 1}
+        assert balancer._pending_count == {f"local:0:{selected}": 1}
+
+        selected_client = stage0_r0 if selected == 0 else stage0_r1
+        selected_client.push_engine_core_outputs(_engine_core_outputs("s0-raw", 1.0))
+        await _wait_for(lambda: len(stage1.add_request_calls) == 1)
+
+        assert stage_pools[0].get_bound_replica_id("req-mid") == selected
+        assert stage_pools[0]._local_binding_counts == {}
+        assert balancer._requests == {}
+        assert balancer._pending_count == {}
+        assert balancer._pending_cost == {}
+
+        stage1.push_engine_core_outputs(_engine_core_outputs("s1-raw", 2.0))
+        output_msg = await _get_output_message(orchestrator_fixture)
+        assert output_msg.finished is True
+        assert stage_pools[0].get_bound_replica_id("req-mid") is None
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
 
