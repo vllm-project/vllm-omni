@@ -34,7 +34,7 @@ def without_owner(fn: Callable, owner: object) -> Callable:
             raise ReferenceError("The model that owns this hook was freed.")
         return bound(*args, **kwargs)
 
-    call.__signature__ = inspect.signature(fn)
+    call.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
     return call
 
 
