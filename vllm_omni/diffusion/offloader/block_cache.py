@@ -124,7 +124,8 @@ class BlockCache:
                 continue
             before = torch.accelerator.memory_allocated(self.device)
             weights = torch.empty(self.sizes[i] // 2, dtype=torch.bfloat16, device=self.device)
-            self.gpu_sizes[i] = torch.accelerator.memory_allocated(self.device) - before
+            allocated = torch.accelerator.memory_allocated(self.device) - before
+            self.gpu_sizes[i] = max(self.sizes[i], allocated)
             if self.gpu_sizes[i] <= gpu_budget:
                 self.gpu[i] = weights
                 gpu_budget -= self.gpu_sizes[i]
