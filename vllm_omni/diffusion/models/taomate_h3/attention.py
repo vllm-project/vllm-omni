@@ -48,6 +48,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSe
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.models.minimax_h3.npu.sp_input_exchange import InputExchange
     from vllm_omni.diffusion.models.minimax_h3.reference_isolation import MiniMaxH3ReferenceIsolation
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
@@ -237,6 +238,7 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
         reference_isolation: MiniMaxH3ReferenceIsolation | None = None,
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
+        input_exchange: InputExchange | None = None,
     ) -> torch.Tensor:
         context = _STREAM_CONTEXT.get()
         if context is None or self.layer_name is None:
@@ -256,7 +258,10 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
                 attention_layout=attention_layout,
+                input_exchange=input_exchange,
             )
+        if input_exchange is not None:
+            raise ValueError("TaoMate-H3 streaming attention does not support input exchange")
         if attention_layout is not None:
             raise ValueError("TaoMate-H3 streaming attention does not support attention strategies")
         if reference_isolation is not None:

@@ -72,12 +72,12 @@ def uses_native_mrv2_data_plane(model_config: Any) -> bool:
     return bool(getattr(model_config, "supports_native_mrv2_data_plane", False))
 
 
-def uses_native_qwen3_omni_resumable(model_config: Any) -> bool:
+def uses_native_resumable_speech(model_config: Any) -> bool:
     return (
         uses_native_mrv2_data_plane(model_config)
         and getattr(model_config, "async_chunk", False)
         and getattr(model_config, "session_mode", "turn") == "turn"
-        and getattr(getattr(model_config, "hf_config", None), "model_type", None) == "qwen3_omni_moe"
+        and getattr(model_config, "supports_resumable_speech", False)
     )
 
 
@@ -91,7 +91,7 @@ def load_streaming_input_rejection() -> Any:
     )
     namespace: dict[str, Any] = {
         "uses_native_mrv2_data_plane": uses_native_mrv2_data_plane,
-        "uses_native_qwen3_omni_resumable": uses_native_qwen3_omni_resumable,
+        "uses_native_resumable_speech": uses_native_resumable_speech,
     }
     module = ast.Module(body=[method], type_ignores=[])
     flags = __future__.annotations.compiler_flag
@@ -114,7 +114,7 @@ class FakePool:
         self.receives_chunks = rng.random() < 0.6
         self.bindings: dict[str, int] = {}
         model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(model_type=rng.choice(["qwen3_omni_moe", "qwen3_omni_moe", "other"])),
+            supports_resumable_speech=rng.choice([True, True, False]),
             supports_native_mrv2_data_plane=rng.random() < 0.4,
             async_chunk=rng.random() < 0.7,
             session_mode=rng.choice(["turn", "turn", "duplex"]),
@@ -354,7 +354,7 @@ def test_lifecycle_admission_matches_reference(policy: Any, seed: int) -> None:
 
 ADMISSION_RULES = {
     "Async chunking is not supported": "run_request",
-    "streaming (resumable) input is not supported with Qwen3-Omni DFlash": "dflash",
+    "streaming (resumable) input is not supported with DFlash": "dflash",
     "streaming (resumable) input is not supported: stage": "mrv2",
     "n > 1 is supported only on the entry stage": "later_n",
     "n > 1 is supported only when stage": "continues",
@@ -411,7 +411,7 @@ def qwen3_omni_speech(
         pool.receives_chunks = receives_chunks
         pool.stage_vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(
-                hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
+                supports_resumable_speech=True,
                 supports_native_mrv2_data_plane=native_mrv2[stage_id],
                 async_chunk=async_chunk,
                 session_mode="turn",
@@ -425,8 +425,9 @@ def qwen3_omni_speech(
 
 
 DFLASH_REASON = (
-    "streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage 0 in this configuration; "
-    "speech requires async_chunk, synchronous Thinker scheduling and disabled Thinker prefix caching"
+    "streaming (resumable) input is not supported with DFlash on stage 0 in this configuration. "
+    "Speech requires turn mode, async_chunk, synchronous entry-stage scheduling, disabled entry-stage prefix caching "
+    "and an async chunk receiver"
 )
 MRV2_REASON = (
     "streaming (resumable) input is not supported: stage 2 supports turn-based requests only. "

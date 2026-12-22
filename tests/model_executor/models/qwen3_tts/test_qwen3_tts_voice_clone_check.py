@@ -734,6 +734,7 @@ def _cached_voice_builder(mode):
     builder._text_tokenizer = lambda *_a, **_k: {"input_ids": torch.arange(8).reshape(1, -1)}
     builder._generate_icl_prompt = lambda **_kw: (torch.ones((1, 2, 4)), torch.ones((1, 4)))
     builder._speaker_cache = SpeakerEmbeddingCache()
+    builder.speaker_generation = object()
     icl = mode == "icl"
     key = builder._speaker_cache.make_cache_key("stored", model_type=f"qwen3_tts_{mode}", created_at=7)
     builder._speaker_cache.put(
