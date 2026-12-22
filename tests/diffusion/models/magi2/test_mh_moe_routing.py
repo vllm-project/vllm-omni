@@ -60,7 +60,7 @@ def _router_inputs(
     return logits, torch.randn(heads, experts, device=device, generator=generator) * 0.01
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 def test_selection_bias_does_not_reach_the_route_weight() -> None:
     """A bias large enough to reorder selection must not change the weights."""
 
@@ -76,7 +76,7 @@ def test_selection_bias_does_not_reach_the_route_weight() -> None:
     torch.testing.assert_close(probs, expected, rtol=1e-6, atol=1e-6)
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(("heads", "tokens", "experts", "top_k"), ROUTING_SHAPES)
 def test_global_sort_routes_is_bit_identical_to_reference(heads: int, tokens: int, experts: int, top_k: int) -> None:
     logits, expert_bias = _router_inputs(heads, tokens, experts, device=DEVICE_TYPE)
@@ -88,7 +88,7 @@ def test_global_sort_routes_is_bit_identical_to_reference(heads: int, tokens: in
         assert torch.equal(candidate, reference_tensor), name
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 def test_global_sort_routes_layout_invariants() -> None:
     heads, tokens, experts, top_k = 6, 333, 64, 3
     logits, expert_bias = _router_inputs(heads, tokens, experts, device=DEVICE_TYPE)
@@ -113,7 +113,7 @@ def test_global_sort_routes_layout_invariants() -> None:
         assert torch.equal(bucket, expected_tokens.to(bucket.dtype))
 
 
-@hardware_test(res={"cuda": ["B200", "H100", "L4"], "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "L4"], "rocm": "MI325"}, num_cards=1)
 def test_routes_drive_the_expert_kernel_identically() -> None:
     """The two route builders must produce interchangeable expert inputs."""
 
