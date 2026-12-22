@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import replace
 from itertools import groupby
 from math import sqrt
@@ -40,7 +40,7 @@ import torch
 import torch.nn as nn
 from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 
@@ -80,6 +80,13 @@ from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_cpu_rank_world, _dit_rank_world
 from .reference_isolation import reference_isolation_enabled
+from .striped_loader import (
+    DEFAULT_NUM_WORKERS,
+    build_read_plan,
+    discover_dit_dim0_targets,
+    discover_text_encoder_dim0_targets,
+    iter_striped_safetensors,
+)
 
 logger = init_logger(__name__)
 
@@ -412,6 +419,8 @@ class MiniMaxH3ImagePipeline(
         from vllm_omni.quantization import resolve_component_quant_config
 
         transformer_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
+        self._transformer_quant_config = transformer_quant_config
+        self._striped_pre_sliced: dict[str, dict[str, str]] = {}
         self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
@@ -630,6 +639,68 @@ class MiniMaxH3ImagePipeline(
         # milliseconds in spin-wait contention across the ranks.
         set_torch_threads_for_runtime()
 
+    def build_safetensors_weights_iterator(
+        self,
+        prefix: str,
+        weight_files: Sequence[str],
+        *,
+        num_threads: int | None = None,
+    ) -> Iterator[tuple[str, torch.Tensor]] | None:
+        if not hasattr(os, "pread") or not weight_files:
+            return None
+
+        workers = int(num_threads) if num_threads is not None and int(num_threads) >= 1 else DEFAULT_NUM_WORKERS
+        if prefix == "transformer.":
+            if self._transformer_quant_config is not None or self.transformer._diffusers_weights:
+                return None
+            tp_size = get_tensor_model_parallel_world_size()
+            tp_rank = get_tensor_model_parallel_rank() if tp_size > 1 else 0
+            dim0_names, halves_names, qkv_names, skip_names = discover_dit_dim0_targets(self.transformer)
+            plan, stats = build_read_plan(
+                weight_files,
+                component="transformer",
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                skip_names=skip_names,
+                dim0_names=dim0_names,
+                dim0_halves_names=halves_names,
+                grouped_qkv_names=qkv_names,
+            )
+            component = "transformer"
+        elif prefix == "text_encoder.":
+            if not self.text_encoder.is_loaded or self.text_encoder.quant_config is not None:
+                return None
+            tp_size = self.text_encoder_tp_size
+            tp_rank = self.text_encoder_group.rank_in_group if tp_size > 1 else 0
+            dim0_names = discover_text_encoder_dim0_targets(self.text_encoder)
+            plan, stats = build_read_plan(
+                weight_files,
+                component="text_encoder",
+                tp_rank=tp_rank,
+                tp_size=tp_size,
+                dim0_names=dim0_names,
+            )
+            component = "text_encoder"
+        else:
+            return None
+
+        logger.info(
+            "MiniMax-H3-Image striped loader (%s, tp_rank=%d/%d, workers=%d): "
+            "reading %.2f/%.2f GiB (saved %.1f%%, skipped %.2f GiB, %d/%d shards)",
+            component,
+            tp_rank,
+            tp_size,
+            workers,
+            stats.read_bytes / 1024**3,
+            stats.total_disk_bytes / 1024**3,
+            stats.reduction_ratio * 100.0,
+            stats.skipped_bytes / 1024**3,
+            stats.num_shards_read,
+            stats.num_shards_total,
+        )
+        self._striped_pre_sliced[component] = {spec.name: spec.kind for spec in plan if spec.kind != "full"}
+        return ((spec.name, tensor) for spec, tensor in iter_striped_safetensors(plan, num_workers=workers))
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def component_of(item: tuple[str, torch.Tensor]) -> str:
             component = item[0].partition(".")[0]
@@ -639,14 +710,22 @@ class MiniMaxH3ImagePipeline(
 
         loaded: set[str] = set()
         seen: set[str] = set()
-        for component, group in groupby(weights, key=component_of):
-            if component in seen:
-                raise ValueError(f"MiniMax-H3-Image weight source {component!r} is not contiguous")
-            seen.add(component)
-            names = getattr(self, component).load_weights(
-                (name[len(component) + 1 :], tensor) for name, tensor in group
-            )
-            loaded.update(f"{component}.{name}" for name in names)
+        pre_sliced_map = getattr(self, "_striped_pre_sliced", None)
+        try:
+            for component, group in groupby(weights, key=component_of):
+                if component in seen:
+                    raise ValueError(f"MiniMax-H3-Image weight source {component!r} is not contiguous")
+                seen.add(component)
+                pre_sliced = pre_sliced_map.pop(component, None) if pre_sliced_map is not None else None
+                stream = ((name[len(component) + 1 :], tensor) for name, tensor in group)
+                if pre_sliced:
+                    names = getattr(self, component).load_weights(stream, pre_sliced_dim0=pre_sliced)
+                else:
+                    names = getattr(self, component).load_weights(stream)
+                loaded.update(f"{component}.{name}" for name in names)
+        finally:
+            if pre_sliced_map is not None:
+                pre_sliced_map.clear()
         self.post_load_weights()
         loaded.update(f"vae.{name}" for name, _ in self.vae.named_parameters())
         return loaded

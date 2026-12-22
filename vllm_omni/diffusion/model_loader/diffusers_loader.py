@@ -500,7 +500,30 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             and self.od_config.enable_multithread_weight_load
             and self.load_config.safetensors_load_strategy != "torchao"
         )
-        if use_multithread:
+        custom_iterator = None
+        if (
+            use_safetensors
+            and source.weight_name_patterns is None
+            and self.load_config.safetensors_load_strategy in (None, "lazy")
+            and model is not None
+            and self._get_source_quant_config(source) is None
+            and self._get_checkpoint_adapter(model, source, use_safetensors) is None
+            and getattr(self.od_config, "lora_application", "runtime") != "startup-merge"
+        ):
+            builder = getattr(model, "build_safetensors_weights_iterator", None)
+            if callable(builder):
+                custom_iterator = builder(
+                    source.prefix,
+                    tuple(sorted(hf_weights_files, key=_natural_sort_key)),
+                    num_threads=(
+                        int(self.od_config.num_weight_load_threads)
+                        if self.od_config.enable_multithread_weight_load
+                        else 1
+                    ),
+                )
+        if custom_iterator is not None:
+            weights_iterator = custom_iterator
+        elif use_multithread:
             num_threads = self.od_config.num_weight_load_threads
             # Keep deterministic shard order before passing to vLLM helper.
             sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
