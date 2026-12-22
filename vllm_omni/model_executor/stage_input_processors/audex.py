@@ -20,6 +20,7 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniTokensPrompt
 from vllm_omni.model_executor.stage_input_processors.bagel import ExpandedPrompt
 
@@ -211,7 +212,9 @@ def thinker2code2wav_async_chunk(
 
     if finished and state["total_frames"] == 0:
         state["terminal_sent"] = True
-        raise ValueError(f"Audex thinker produced no codec tokens for request {request_id}")
+        if getattr(request, "aborted", False):
+            return None
+        raise OmniClientError(f"Audex thinker produced no codec tokens for request {request_id}")
 
     # Hold back at least one frame on non-terminal emissions so the terminal
     # chunk always carries codes: the generation scheduler never runs a final

@@ -64,8 +64,11 @@ def test_perf_chunk_is_read_from_the_duplex_envelope_and_validated() -> None:
     for invalid in (None, [1], [1, 2, 3], [True, 1], ["a", 1], "37"):
         assert parse_perf_chunk(invalid) is None
     assert perf_chunk_from_buffer({"duplex": {"perf_chunk": [0, 4]}}) == (0, 4)
+    assert perf_chunk_from_buffer({"meta": {"duplex_perf_chunk": [1, 5]}}) == (1, 5)
+    assert perf_chunk_from_buffer({"duplex": {"perf_chunk": [0, 4]}, "meta": {"duplex_perf_chunk": [1, 5]}}) == (0, 4)
     # The stage-0 envelope always has epoch/seq; without perf_chunk the request is not measured.
     assert perf_chunk_from_buffer({"duplex": {"epoch": 0, "seq": 4}}) is None
+    assert perf_chunk_from_buffer({"meta": {"duplex_perf_chunk": [1]}}) is None
     assert perf_chunk_from_buffer(None) is None
 
 

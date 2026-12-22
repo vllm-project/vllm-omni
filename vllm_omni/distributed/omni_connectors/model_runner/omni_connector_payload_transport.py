@@ -1426,7 +1426,13 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 staged_payload = self._local_stage_payload_cache.get(req_id)
                 metadata_in_flight = req_id in self._local_request_metadata
                 scheduler_wakeup_pending = req_id in self._finished_load_reqs
-            if self._payload_is_consumable(staged_payload) or metadata_in_flight or scheduler_wakeup_pending:
+                pending_generation_hold = req_id in getattr(self, "_pending_generation_recv_hold", ())
+            if (
+                self._payload_is_consumable(staged_payload)
+                or metadata_in_flight
+                or scheduler_wakeup_pending
+                or pending_generation_hold
+            ):
                 logger.debug(
                     "[Stage-%s] delaying recv for req=%s until staged async payload is handed to scheduler",
                     self._stage_id,
@@ -2129,6 +2135,54 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 requests=requests,
                 is_finished=is_finished,
             )
+        except OmniClientError as exc:
+            if len(entries) == 1:
+                request = requests[0]
+                raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
+                if raw_req_id is None:
+                    raise
+                self._on_permanent_send_failure(raw_req_id)
+                self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(exc))
+                return 0
+            built = []
+            for request, pooling_output, req_finished in zip(requests, pooling_outputs, is_finished):
+                raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
+                try:
+                    single_payloads = batch_func(
+                        transfer_manager=self,
+                        pooling_outputs=[pooling_output],
+                        requests=[request],
+                        is_finished=[req_finished],
+                    )
+                except OmniClientError as item_exc:
+                    if raw_req_id is None:
+                        raise
+                    self._on_permanent_send_failure(raw_req_id)
+                    self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(item_exc))
+                    continue
+                except Exception:
+                    logger.exception(
+                        "batch custom_process_stage_input_func failed for request %s",
+                        raw_req_id,
+                    )
+                    if propagate_errors:
+                        raise
+                    continue
+                if not isinstance(single_payloads, list) or len(single_payloads) != 1:
+                    returned_desc = (
+                        len(single_payloads) if isinstance(single_payloads, list) else type(single_payloads).__name__
+                    )
+                    message = f"batch custom process hook {batch_func} returned {returned_desc} payloads for 1 requests"
+                    logger.error(
+                        "batch custom process hook %s returned %s payloads for 1 requests",
+                        batch_func,
+                        returned_desc,
+                    )
+                    if propagate_errors:
+                        raise RuntimeError(message)
+                    continue
+                built.append((request, single_payloads[0]))
+            return self._publish_chunk_cohort(built, wait_for_delivery=wait_for_delivery)
         except Exception:
             logger.exception(
                 "batch custom_process_stage_input_func failed for %s requests",

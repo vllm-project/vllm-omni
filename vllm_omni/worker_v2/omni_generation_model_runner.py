@@ -11,6 +11,7 @@ buffer and lifecycle hooks.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
@@ -393,6 +394,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             if self.aux_output_connector is not None:
                 self.aux_output_connector.begin_step(scheduler_output.aux_output_connector_metadata)
             if scheduler_output.total_num_scheduled_tokens == 0:
+                self._update_pending_generation_recv_hold(
+                    getattr(scheduler_output, "num_scheduled_tokens", ()),
+                    set(),
+                )
                 if prev_step_idle:
                     self._call_optional_model_hook("run_idle_prefetch")
                 empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -420,6 +425,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         )
 
         if batch_desc.num_tokens == 0:
+            self._update_pending_generation_recv_hold(
+                getattr(scheduler_output, "num_scheduled_tokens", ()),
+                set(),
+            )
             empty_output = self.kv_connector.no_forward(scheduler_output)
             return self._attach_native_data_plane_signals(
                 self._merge_ec_connector_no_forward(scheduler_output, empty_output)
@@ -548,6 +557,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         # next scheduler step, so output metadata must not alias the batch.
         req_ids = list(input_batch.req_ids)
         pending = self._pending_generation_req_ids(req_ids)
+        self._update_pending_generation_recv_hold(req_ids, pending)
 
         # Mark all scheduled tokens as computed so the scheduler does
         # not re-schedule them.  Unlike AR stages we do NOT call
@@ -616,6 +626,16 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    def _update_pending_generation_recv_hold(
+        self,
+        req_ids: Iterable[str],
+        pending_req_ids: set[str],
+    ) -> None:
+        plane = getattr(self, "_omni_data_plane", None)
+        update = getattr(plane, "update_pending_generation_recv_hold", None)
+        if callable(update):
+            update(req_ids, pending_req_ids)
 
     def _apply_block_table_staged_writes_if_available(self) -> None:
         """Flush block-table writes only when this stage has a writer.

@@ -3,7 +3,7 @@
 
 """Regression tests for vllm-project/vllm-omni#5349 (P1): normal completion
 goes through _free_request(), not finish_requests() (the external
-abort/cancel entry point). Without a cleanup_receiver() call there,
+abort/cancel entry point). Without cleaning up input_coordinator there,
 _active_streams never releases on ordinary completion, so the bounded-K
 window fills with stale entries after K completions.
 """
@@ -70,11 +70,27 @@ def _make_finished_request(request_id: str = "req-1"):
 
 def test_free_request_is_safe_without_an_input_coordinator():
     sched = _make_scheduler()
+    del sched._free_input_coordinator_request  # exercise real mixin helper
     request = _make_finished_request("req-1")
 
     sched._free_request(request)  # must not raise
 
-    sched._free_input_coordinator_request.assert_called_once_with("req-1")
+
+def test_free_request_releases_input_coordinator_active_stream():
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+
+    sched = _make_scheduler()
+    del sched._free_input_coordinator_request  # exercise real mixin helper
+    coordinator = OmniSchedulingCoordinator(
+        scheduler_max_num_seqs=4, stage_id=1, async_chunk=True, active_stream_window=1
+    )
+    coordinator._active_streams.add("req-1")
+    sched.input_coordinator = coordinator
+    request = _make_finished_request("req-1")
+
+    sched._free_request(request)
+
+    assert "req-1" not in coordinator._active_streams
 
 
 @pytest.mark.parametrize("notify_client", [False, True])

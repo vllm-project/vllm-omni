@@ -6,6 +6,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from queue import Full, Queue
@@ -104,7 +105,7 @@ class _NativeRequestState:
             _omni_duplex_perf_chunk=perf_chunk,
             sampling_params=self.sampling_params,
             num_computed_tokens=self.num_computed_tokens,
-            resumable=self.resumable,
+            resumable=False if finished else self.resumable,
             aborted=self.aborted,
         )
         request.is_finished = lambda: finished
@@ -144,6 +145,10 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         # ``hf_config.talker_config.accept_hidden_layer``).
         self.vllm_config = vllm_config
         self.model_config = model_config
+        self.scheduler_max_num_seqs = int(
+            getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", 1) or 1
+        )
+        self._supports_pending_generation = bool(getattr(model_config, "supports_pending_generation", False))
         self.init_omni_connectors(model_config=model_config)
         self._delivery_manager = OmniDeliveryManager(
             delivery_timeout_s=self._connector_delivery_timeout(),
@@ -161,6 +166,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         self._paused_chunk_receivers: set[str] = set()
         self._chunk_receiver_handles: dict[str, Any] = {}
         self._uncommitted_payloads: dict[str, deque[Any]] = {}
+        self._uncommitted_perf_chunks: dict[str, deque[tuple[int, int] | None]] = {}
         self._start_output_worker(max_pending_batches=_NATIVE_OUTPUT_QUEUE_DEPTH)
 
     def _connector_delivery_timeout(self) -> float:
@@ -245,11 +251,16 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             # Materialization precedes scheduler consumption. Keep tensor
             # ownership here and publish only after the scheduler checks EOS.
             eligible = []
+            perf_chunks = getattr(output, "_duplex_perf_chunks", None) or {}
             with self._native_output_lock:
+                uncommitted_perf_chunks = getattr(self, "_uncommitted_perf_chunks", None)
+                if uncommitted_perf_chunks is None:
+                    uncommitted_perf_chunks = self._uncommitted_perf_chunks = {}
                 for index, req_id in enumerate(req_ids):
                     if req_id in self._uncommitted_payloads:
                         payload = inter_stage_outputs[index] if inter_stage_outputs is not None else None
                         self._uncommitted_payloads[req_id].append(payload)
+                        uncommitted_perf_chunks.setdefault(req_id, deque()).append(perf_chunks.get(req_id))
                     else:
                         eligible.append(index)
             req_ids = [req_ids[index] for index in eligible]
@@ -389,6 +400,10 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             ):
                 # Only the connector sender can commit materialized outputs.
                 self._uncommitted_payloads.setdefault(req_id, deque())
+                uncommitted_perf_chunks = getattr(self, "_uncommitted_perf_chunks", None)
+                if uncommitted_perf_chunks is None:
+                    uncommitted_perf_chunks = self._uncommitted_perf_chunks = {}
+                uncommitted_perf_chunks.setdefault(req_id, deque())
             if req_id not in self._uncommitted_payloads:
                 self._native_outputs_in_flight.pop(req_id, None)
             self._native_terminal_pending.discard(req_id)
@@ -438,6 +453,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 while pending:
                     pending.popleft()
                     self._release_output_reservation(req_id)
+            pending_perf = getattr(self, "_uncommitted_perf_chunks", {}).get(req_id)
+            if pending_perf is not None:
+                pending_perf.clear()
             self._native_terminal_pending.discard(req_id)
             state = self._native_requests.get(req_id)
             if state is not None:
@@ -456,12 +474,18 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 if not pending:
                     raise RuntimeError(f"Missing resumable output for {commit.request_id}")
                 payload = pending.popleft()
+                pending_perf = getattr(self, "_uncommitted_perf_chunks", {}).get(commit.request_id)
+                perf_chunk = pending_perf.popleft() if pending_perf else None
                 self._release_output_reservation(commit.request_id)
                 if commit.discard:
                     continue
                 state.accept_tokens(commit.token_ids)
                 state.finished = commit.request_finished
-                snapshot = state.snapshot(include_token_history=True, sampled_token_ids=commit.token_ids)
+                snapshot = state.snapshot(
+                    include_token_history=True,
+                    sampled_token_ids=commit.token_ids,
+                    perf_chunk=perf_chunk,
+                )
                 snapshot.is_segment_finished = commit.segment_finished
                 if not state.skip_chunk_send:
                     self._send_chunk_entries([(snapshot, unflatten_payload(payload) if payload is not None else None)])
@@ -711,6 +735,11 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             payload = self._local_stage_payload_cache.pop(req_id, None)
             if payload is None:
                 return None
+            if getattr(self, "_supports_pending_generation", False) and self._async_chunk and self._model_mode != "ar":
+                hold = getattr(self, "_pending_generation_recv_hold", None)
+                if hold is None:
+                    hold = self._pending_generation_recv_hold = set()
+                hold.add(req_id)
             delivered = self._copy_payload_structure(payload)
             external_req_id = self._request_ids_mapping.get(req_id, req_id)
             accumulated = self._send_side_request_payload.get(external_req_id)
@@ -728,6 +757,34 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 if isinstance(ids, dict):
                     ids.pop("output", None)
             return delivered
+
+    def update_pending_generation_recv_hold(
+        self,
+        req_ids: Iterable[str],
+        pending_req_ids: set[str],
+    ) -> None:
+        """Hold chunk recv while a multi-step generation request still owns its active chunk."""
+        if not (
+            getattr(self, "_supports_pending_generation", False)
+            and getattr(self, "_async_chunk", False)
+            and getattr(self, "_model_mode", None) != "ar"
+        ):
+            return
+        released = False
+        with self._lock:
+            hold = getattr(self, "_pending_generation_recv_hold", None)
+            if hold is None:
+                hold = self._pending_generation_recv_hold = set()
+            for req_id in req_ids:
+                if req_id in pending_req_ids:
+                    hold.add(req_id)
+                elif req_id in hold:
+                    hold.discard(req_id)
+                    released = True
+        if released:
+            work = getattr(self, "_work_available", None)
+            if work is not None:
+                work.set()
 
     def emit_chunks(
         self,
@@ -872,6 +929,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         for req_id in finished_req_ids:
             state = self._native_requests.pop(req_id, None)
             self._uncommitted_payloads.pop(req_id, None)
+            getattr(self, "_uncommitted_perf_chunks", {}).pop(req_id, None)
             self._paused_chunk_receivers.discard(req_id)
             self._chunk_receiver_handles.pop(req_id, None)
             self.cleanup_finished_request(req_id)

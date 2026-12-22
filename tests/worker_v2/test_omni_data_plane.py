@@ -1791,3 +1791,258 @@ def test_runner_isolates_client_error_and_preserves_meta_prompt_ids(raw_plane, p
     updates = [plane._extract_scheduling_metadata_update(to_dict(payload)) for payload in payloads]
     assert [update.prompt_token_ids for update in updates] == [(0,), (0,)]
     assert [update.input_terminal for update in updates] == [False, True]
+
+
+def test_supports_pending_generation_holds_next_chunk_until_pending_clears():
+    plane = object.__new__(OmniRunnerDataPlane)
+    model_config = SimpleNamespace(
+        stage_id=1,
+        async_chunk=True,
+        worker_type="generation",
+        stage_connector_config=None,
+        custom_process_next_stage_input_func=None,
+        supports_pending_generation=True,
+    )
+    plane.init_omni_connectors(model_config=model_config)
+    plane._supports_pending_generation = True
+    plane._stage_id = 1
+    plane._model_mode = "generation"
+    plane._async_chunk = True
+
+    store: dict[str, dict[str, Any]] = {
+        "ext_0_0": {"codes": {"audio": torch.tensor([1, 2], dtype=torch.long)}, "meta": {"finished": False}},
+        "ext_0_1": {"codes": {"audio": torch.tensor([3, 4], dtype=torch.long)}, "meta": {"finished": True}},
+    }
+
+    class _FakeConnector:
+        def get(self, from_stage, to_stage, get_key, metadata=None):
+            del from_stage, to_stage, metadata
+            data = store.pop(get_key, None)
+            return None if data is None else (data, 1)
+
+    plane._omni_connector = _FakeConnector()
+    plane.register_chunk_recv(OmniChunkRecvHandle(request_id="req-1", external_req_id="ext"))
+
+    # Chunk 0 arrives and is drained to the scheduler.
+    assert plane._poll_single_request("req-1") is True
+    assert plane.get_omni_connector_output() is not None
+
+    # Popping chunk 0 arms the recv hold atomically; chunk 1 must stay buffered in connector.
+    chunk0 = plane.pop_local_stage_payload("req-1")
+    assert chunk0 is not None
+    assert "req-1" in plane._pending_generation_recv_hold
+    assert plane._poll_single_request("req-1") is False
+    assert "ext_0_1" in store
+
+    # While model reports req-1 as pending_generation, recv remains held.
+    plane._work_available.clear()
+    plane.update_pending_generation_recv_hold(["req-1"], {"req-1"})
+    assert not plane._work_available.is_set()
+    assert plane._poll_single_request("req-1") is False
+    assert "ext_0_1" in store
+
+    # Once pending_generation clears, hold releases and wakes recv for chunk 1.
+    plane.update_pending_generation_recv_hold(["req-1"], set())
+    assert plane._work_available.is_set()
+    assert "req-1" not in plane._pending_generation_recv_hold
+    assert plane._poll_single_request("req-1") is True
+    assert "ext_0_1" not in store
+
+    # Re-pop chunk 1 to arm hold, then verify cleanup clears it.
+    assert plane.pop_local_stage_payload("req-1") is not None
+    assert "req-1" in plane._pending_generation_recv_hold
+    plane.cleanup_finished_request("req-1")
+    assert "req-1" not in plane._pending_generation_recv_hold
+
+
+def test_data_plane_exposes_scheduler_max_num_seqs():
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=24),
+        speculative_config=None,
+    )
+    model_config = SimpleNamespace(
+        stage_id=0,
+        async_chunk=True,
+        worker_type="ar",
+        stage_connector_config=None,
+        custom_process_next_stage_input_func=None,
+        supports_resumable_speech=False,
+        supports_pending_generation=False,
+    )
+    dp = OmniRunnerDataPlane(vllm_config, model_config)
+    try:
+        assert dp.scheduler_max_num_seqs == 24
+        assert dp._supports_pending_generation is False
+    finally:
+        dp._stop_output_worker()
+
+
+@pytest.mark.parametrize("method", ["request_terminal", "abort_requests"])
+def test_resumable_terminal_clears_resumable_flag_for_personaplex_flush(raw_plane, method):
+    from vllm_omni.model_executor.stage_input_processors.personaplex import talker2code2wav_async_chunk
+
+    raw_plane._custom_process_func = talker2code2wav_async_chunk
+    raw_plane._custom_process_batch_func = None
+    raw_plane._omni_connector = SimpleNamespace(config={"extra": {"codec_chunk_frames": 5}})
+    raw_plane._request_ids_mapping = {}
+    raw_plane.request_payload = {}
+    raw_plane._return_stage_payload = lambda *args: False
+    emitted: list[Any] = []
+    raw_plane._enqueue_chunk_payload = lambda snapshot, payload, **kw: emitted.append(payload) or (True, None)
+
+    req = _new_request()
+    req.resumable = True
+    raw_plane.register_request(req)
+    for base in (0, 8):
+        frame = torch.arange(base, base + 8, dtype=torch.long).reshape(1, 8)
+        _complete(raw_plane, [{"codes.audio": frame}])
+    assert len(emitted) == 2
+    assert all(not bool(p.meta.finished) for p in emitted)
+
+    getattr(raw_plane, method)({req.req_id})
+    assert bool(emitted[-1].meta.finished) is True
+    assert emitted[-1].codes is not None and emitted[-1].codes.audio.numel() == 8
+
+
+def test_commit_resumable_outputs_preserves_resumable_flag_and_perf_chunk(plane):
+    from vllm_omni.core.sched.output import OmniChunkCommit
+
+    plane._native_resumable = True
+    plane._code_prompt_token_ids = {}
+    plane.register_request(_new_request())
+
+    output = OmniModelRunnerOutput(
+        req_ids=["internal"],
+        sampled_token_ids=[[21]],
+        prompt_logprobs_dict={},
+        inter_stage_outputs=[{"codes.audio": torch.tensor([[21]])}],
+    )
+    output._duplex_perf_chunks = {"internal": (2, 7)}
+    plane.reserve_outputs(["internal"])
+    plane.publish_output(output)
+
+    plane.commit_resumable_outputs([OmniChunkCommit("internal", [21], segment_finished=True, request_finished=False)])
+    [(snapshot, _payload)] = plane.record.batches[-1]
+    assert snapshot.resumable is True
+    assert snapshot._omni_duplex_perf_chunk == (2, 7)
+
+    # Checkpoint rollback clears buffered perf_chunks alongside uncommitted payloads.
+    second = OmniModelRunnerOutput(
+        req_ids=["internal"],
+        sampled_token_ids=[[22]],
+        prompt_logprobs_dict={},
+        inter_stage_outputs=[{"codes.audio": torch.tensor([[22]])}],
+    )
+    second._duplex_perf_chunks = {"internal": (2, 8)}
+    plane.reserve_outputs(["internal"])
+    plane.publish_output(second)
+    plane.reset_request_checkpoint("internal", target_tokens=2)
+    assert list(plane._uncommitted_payloads["internal"]) == []
+    assert list(plane._uncommitted_perf_chunks["internal"]) == []
+
+
+def test_cleanup_finished_request_clears_ming3_chunk_state():
+    plane = object.__new__(OmniRunnerDataPlane)
+    model_config = SimpleNamespace(
+        stage_id=0,
+        async_chunk=True,
+        worker_type="ar",
+        stage_connector_config=None,
+        custom_process_next_stage_input_func=None,
+    )
+    plane.init_omni_connectors(model_config=model_config)
+    plane._request_ids_mapping["internal"] = "external"
+    plane._ming3_chunk_state = {"internal": object(), "external": object(), "other": object()}
+
+    plane.cleanup_finished_request("internal")
+
+    assert list(plane._ming3_chunk_state) == ["other"]
+
+
+def test_audex_async_chunk_zero_codes_client_error_and_abort_clean_finish(raw_plane):
+    from vllm_omni.errors import OmniClientError
+    from vllm_omni.model_executor.stage_input_processors.audex import thinker2code2wav_async_chunk
+
+    raw_plane._custom_process_func = thinker2code2wav_async_chunk
+    raw_plane._custom_process_batch_func = None
+    raw_plane._omni_connector = SimpleNamespace(config={"extra": {"codec_chunk_frames": 25}})
+    raw_plane._request_ids_mapping = {}
+    raw_plane.request_payload = {}
+    raw_plane._lock = threading.RLock()
+    raw_plane._return_stage_payload = lambda *args: False
+    failures: list[OmniConnectorOutput] = []
+    raw_plane._omni_connector_output_sink = failures.append
+    emitted: list[Any] = []
+    raw_plane._enqueue_chunk_payload = lambda snapshot, payload, **kw: emitted.append(payload) or (True, None)
+
+    # Normal finish with zero codec tokens raises OmniClientError (subclass of ValueError)
+    # and is recorded as a per-request permanent send failure instead of crashing the worker.
+    empty_req = _new_request("req-empty", "ext-empty")
+    empty_req.resumable = False
+    raw_plane.register_request(empty_req)
+    raw_plane.request_terminal({"req-empty"})
+    assert len(failures) == 1
+    assert "no codec tokens" in failures[0].permanent_send_failures["req-empty"][1]
+    assert emitted == []
+
+    # Direct invocation still satisfies ValueError and OmniClientError contracts.
+    direct_req = SimpleNamespace(
+        external_req_id="ext-direct",
+        prompt_token_ids=[1],
+        output_token_ids=[2],
+        all_token_ids=[1, 2],
+        aborted=False,
+        is_finished=lambda: True,
+    )
+    with pytest.raises(OmniClientError, match="no codec tokens"):
+        thinker2code2wav_async_chunk(raw_plane, None, direct_req, is_finished=True)
+
+    # An aborted request with zero codec tokens emits a clean finish marker without erroring.
+    aborted_req = _new_request("req-abort", "ext-abort")
+    aborted_req.resumable = False
+    raw_plane.register_request(aborted_req)
+    raw_plane.abort_requests({"req-abort"})
+    assert len(failures) == 1
+    assert len(emitted) == 1
+    assert bool(emitted[0]["meta"]["finished"]) is True
+
+
+def test_send_chunks_batch_func_isolates_omni_client_error_per_request(raw_plane):
+    from vllm_omni.errors import OmniClientError
+
+    def batch_builder(*, transfer_manager, pooling_outputs, requests, is_finished):
+        del transfer_manager, pooling_outputs, is_finished
+        out = []
+        for req in requests:
+            if req.request_id == "bad":
+                raise OmniClientError("bad batch item")
+            out.append({"codes": {"audio": torch.tensor([1])}, "meta": {"finished": False}})
+        return out
+
+    raw_plane._custom_process_batch_func = batch_builder
+    raw_plane._omni_connector = SimpleNamespace(config={})
+    raw_plane._request_ids_mapping = {}
+    raw_plane._lock = threading.RLock()
+    raw_plane._return_stage_payload = lambda *args: False
+    failures: list[OmniConnectorOutput] = []
+    raw_plane._omni_connector_output_sink = failures.append
+    published: list[str] = []
+    raw_plane._enqueue_chunk_payload = lambda snapshot, payload, **kw: published.append(snapshot.req_id) or (True, None)
+
+    bad_req = _new_request("bad", "ext-bad")
+    bad_req.resumable = False
+    good_req = _new_request("good", "ext-good")
+    good_req.resumable = False
+    raw_plane.register_request(bad_req)
+    raw_plane.register_request(good_req)
+
+    bad_snap = raw_plane._native_requests["bad"].snapshot(include_token_history=False)
+    good_snap = raw_plane._native_requests["good"].snapshot(include_token_history=False)
+    count = raw_plane.send_chunks([(bad_snap, None), (good_snap, None)], propagate_errors=True)
+
+    assert count == 1
+    assert published == ["good"]
+    assert raw_plane._native_requests["bad"].skip_chunk_send is True
+    assert raw_plane._native_requests["good"].skip_chunk_send is False
+    assert len(failures) == 1
+    assert "bad batch item" in failures[0].permanent_send_failures["bad"][1]

@@ -131,6 +131,10 @@ class OmniSchedulingCoordinator:
         """Whether this coordinator waits for one complete upstream payload."""
         return self._stage_id > 0 and not self._async_chunk
 
+    def is_held_by_active_window(self, request_id: str) -> bool:
+        """Whether ``request_id`` is currently parked outside the active stream window."""
+        return self._active_window > 0 and request_id not in self._active_streams
+
     # ------------------------------------------------------------------ #
     #  Core scheduling methods
     # ------------------------------------------------------------------ #
@@ -174,13 +178,14 @@ class OmniSchedulingCoordinator:
             RequestStatus.RUNNING,
             chunk_ready_req_ids,
         )
-        while len(running_queue) > self._scheduler_max_num_seqs:
-            request = running_queue.pop()
-            # Must reset status to WAITING so the scheduler treats it as
-            # schedulable work.  KV blocks are NOT freed here (unlike a
-            # real preemption), so PREEMPTED would be incorrect.
-            request.status = RequestStatus.WAITING
-            waiting_queue.prepend_requests([request])
+        if self._scheduler_max_num_seqs > 0:
+            while len(running_queue) > self._scheduler_max_num_seqs:
+                request = running_queue.pop()
+                # Must reset status to WAITING so the scheduler treats it as
+                # schedulable work.  KV blocks are NOT freed here (unlike a
+                # real preemption), so PREEMPTED would be incorrect.
+                request.status = RequestStatus.WAITING
+                waiting_queue.prepend_requests([request])
 
     def process_pending_full_payload_inputs(
         self,
@@ -323,6 +328,7 @@ class OmniSchedulingCoordinator:
             setattr(self, queue_attr, remaining)
 
         for req_id in timed_out_ids:
+            self._active_streams.discard(req_id)
             self._waiting_since.pop(req_id, None)
             logger.warning(
                 "[Coordinator stage-%s] Request %s timed out waiting for input (waited > %.0fs)",

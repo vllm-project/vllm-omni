@@ -348,3 +348,64 @@ def test_only_run_requests_wait_for_their_stage_payload():
 
     [output] = released_step[0].outputs
     assert (output.request_id, output.finish_reason, output.stage_payload) == ("run", FinishReason.STOP, b"payload")
+
+
+def test_init_omni_io_scheduling_state_wires_active_stream_window():
+    scheduler = _Scheduler()
+    model_config = object.__new__(OmniModelConfig)
+    model_config.stage_id = 1
+    model_config.async_chunk = True
+    model_config.requires_full_payload_input = False
+    model_config.supports_native_mrv2_data_plane = True
+    model_config.use_v2_model_runner = True
+    model_config.active_stream_window = 2
+    model_config.stage_connector_config = {"name": "SharedMemoryConnector", "extra": {"role": "receiver"}}
+    scheduler.vllm_config = object.__new__(VllmConfig)
+    scheduler.vllm_config.model_config = model_config
+    scheduler.vllm_config.scheduler_config = object.__new__(SchedulerConfig)
+    scheduler.vllm_config.scheduler_config.max_num_seqs = 8
+
+    scheduler._init_omni_io_scheduling_state()
+
+    assert scheduler.input_coordinator is not None
+    assert scheduler.input_coordinator._active_window == 2
+
+
+@pytest.mark.parametrize("stamped", [True, False])
+def test_add_request_closes_parked_joyai_finish_on_next_stop_session_with_terminal(monkeypatch, stamped):
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
+    from vllm_omni.core.sched.omni_scheduler_mixin import _FINISH_ON_NEXT_STOP_ATTR
+
+    upstream_added = []
+    monkeypatch.setattr(Scheduler, "add_request", lambda self, req: upstream_added.append(req))
+
+    scheduler = OmniGenerationScheduler.__new__(OmniGenerationScheduler)
+    scheduler._native_data_plane = True
+    scheduler._native_resumable = False
+    scheduler._pending_data_plane_terminal_req_ids = set()
+    scheduler._pending_request_prewarms = {}
+    scheduler._outputs_awaiting_stage_payload = {}
+    scheduler._omni_talker_kstep_cache = False
+    existing = _FreshRequest(request_id="req-parked", resumable=True)
+    existing.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    if stamped:
+        setattr(existing, _FINISH_ON_NEXT_STOP_ATTR, True)
+    scheduler.requests = {existing.request_id: existing}
+    finished_calls = []
+    scheduler.finish_requests = lambda rid, status: finished_calls.append((rid, status))
+
+    closing = _FreshRequest(request_id="req-parked", resumable=False)
+    scheduler.add_request(closing)
+
+    if stamped:
+        assert existing.resumable is False
+        assert scheduler._pending_data_plane_terminal_req_ids == {"req-parked"}
+        assert finished_calls == [("req-parked", RequestStatus.FINISHED_STOPPED)]
+        assert upstream_added == []
+    else:
+        assert scheduler._pending_data_plane_terminal_req_ids == set()
+        assert finished_calls == []
+        assert upstream_added == [closing]

@@ -72,6 +72,7 @@ def test_empty_terminal_still_completes_and_cleans_request_state(text):
     output = thinker2talker_async_chunk(manager, None, _request(text), is_finished=True)
     assert output is not None
     assert output.codes.audio.numel() == 0
+    assert output.meta is not None and bool(output.meta.finished) is True
     assert output.additional_information["ming_text_fragments"] == []
     assert manager._ming3_chunk_state == {}
 
@@ -81,11 +82,13 @@ def test_raw_prefix_state_survives_language_stripping_and_terminal_tail():
     first_text = "Chinese\t这里是一段超过十二个字的正常回答。"
     first = thinker2talker_async_chunk(manager, None, _request(first_text))
     assert first is not None
+    assert first.meta is not None and bool(first.meta.finished) is False
     assert first.additional_information["text"] == first_text.split("\t", 1)[1]
     assert len(manager._ming3_chunk_state["request"].token_ids) == len(first_text)
     assert thinker2talker_async_chunk(manager, None, _request(first_text)) is None
     final = thinker2talker_async_chunk(manager, None, _request(first_text + "剩余文字"), is_finished=True)
     assert final is not None
+    assert final.meta is not None and bool(final.meta.finished) is True
     assert final.additional_information["text"] == "剩余文字。"
     assert manager._ming3_chunk_state == {}
 

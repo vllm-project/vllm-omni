@@ -167,3 +167,90 @@ def test_stateful_stage_zero_async_chunk_coalesces_on_tick_without_blocking_inbo
     s._coalesce_on_tick()
     assert s._generation_defer_batch is False
     assert s._generation_batch_deadline is None
+
+
+def test_pending_generation_input_bypasses_coalescing_and_clears_on_free(monkeypatch):
+    s, _ = scheduler(monkeypatch)
+    s.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
+    s._generation_pending_inputs.add("0")
+    s._generation_batch_deadline = 10.012
+
+    s._coalesce_on_tick()
+    assert s._generation_defer_batch is False
+    assert s._generation_batch_deadline is None
+
+    monkeypatch.setattr(VLLMScheduler, "_free_request", lambda self, req, delay_free_blocks=False: (None, None))
+    s._free_request(s.requests["0"])
+    assert "0" not in s._generation_pending_inputs
+
+
+def test_paused_scheduler_and_cancellation_clear_generation_batch_deadline(monkeypatch):
+    from vllm.v1.core.sched.interface import PauseState
+    from vllm.v1.request import RequestStatus
+
+    s, _ = scheduler(monkeypatch)
+    s.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
+    s._coalesce_on_tick()
+    assert s._generation_defer_batch is True
+    assert s._generation_batch_deadline == pytest.approx(10.012)
+
+    s._pause_state = PauseState.PAUSED_ALL
+    s._coalesce_on_tick()
+    assert s._generation_defer_batch is False
+    assert s._generation_batch_deadline is None
+
+    s._pause_state = PauseState.UNPAUSED
+    s._coalesce_on_tick()
+    assert s._generation_batch_deadline == pytest.approx(10.012)
+
+    # Cancelling the only waiting request clears the tick deadline on the next cycle.
+    s.requests["0"].status = RequestStatus.FINISHED_ABORTED
+    s._coalesce_on_tick()
+    assert s._generation_defer_batch is False
+    assert s._generation_batch_deadline is None
+
+
+def test_idle_wait_blocks_when_non_active_requests_are_held_by_active_window(monkeypatch):
+    import queue
+
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.outputs import OmniConnectorOutput
+
+    s, clock = scheduler(monkeypatch)
+    s._retains_state_across_chunks = True
+    s._generation_coalescing_policy = "idle_wait"
+    s.input_coordinator = OmniSchedulingCoordinator(
+        scheduler_max_num_seqs=4, stage_id=1, async_chunk=True, active_stream_window=1
+    )
+    s.input_coordinator._active_streams.add("0")
+    s.requests["0"].status = RequestStatus.WAITING_FOR_CHUNK
+    for req_id in ("1", "2", "3"):
+        s.requests[req_id].status = RequestStatus.WAITING
+
+    delivered = OmniConnectorOutput(chunk_ready_req_ids={"0"})
+    get_timeouts: list[float] = []
+
+    class _WakeInbox:
+        def __init__(self) -> None:
+            self._items = [delivered]
+
+        def get_nowait(self):
+            raise queue.Empty
+
+        def get(self, timeout=None):
+            get_timeouts.append(timeout)
+            if self._items:
+                clock[0] += 0.002
+                return self._items.pop(0)
+            clock[0] += timeout
+            raise queue.Empty
+
+    s._omni_connector_output_inbox = _WakeInbox()
+    s._omni_connector_inbox_lock = None
+
+    outputs = s._drain_omni_connector_outputs()
+
+    assert outputs == [delivered]
+    assert len(get_timeouts) >= 1
+    assert get_timeouts[0] == pytest.approx(0.012)

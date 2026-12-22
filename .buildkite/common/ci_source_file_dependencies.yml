@@ -911,10 +911,13 @@ source_file_dependencies:
     - tests/helpers/runtime.py
     - tests/helpers/stage_config.py
     - vllm_omni/core/sched/omni_ar_scheduler.py
+    - vllm_omni/core/sched/omni_scheduler_mixin.py
+    - vllm_omni/core/sched/omni_scheduling_coordinator.py
     - vllm_omni/core/sched/preemption_reserve.py
     - vllm_omni/distributed/omni_connectors/connectors/shm_connector.py
     - vllm_omni/worker_v2/omni_data_plane.py
     - vllm_omni/distributed/omni_connectors/model_runner/omni_connector_payload_transport.py
+    - vllm_omni/distributed/omni_connectors/model_runner/omni_connector_runtime.py
     - vllm_omni/engine/orchestrator.py
     - vllm_omni/engine/stage_engine_core_proc.py
     - vllm_omni/engine/stage_pool.py

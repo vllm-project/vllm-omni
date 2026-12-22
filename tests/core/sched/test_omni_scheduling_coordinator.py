@@ -693,3 +693,69 @@ def test_active_window_honors_default_max_seqs_and_nonpositive_bounds():
     assert default_cap._active_window == 2
     assert bounded._active_window == 3
     assert negative._active_window == 0
+
+
+def test_active_window_preserves_running_requests_when_max_num_seqs_is_zero():
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=0, stage_id=1, async_chunk=True, active_stream_window=2)
+    running_req = _make_request("r-run", status=RequestStatus.RUNNING)
+    waiting_req = _make_request("r-wait", status=RequestStatus.WAITING)
+    held_req = _make_request("r-held", status=RequestStatus.WAITING)
+    waiting = MockQueue([waiting_req, held_req])
+    running = [running_req]
+
+    coord.process_pending_chunks(waiting, running, {"r-run", "r-wait"}, set())
+
+    assert running == [running_req]
+    assert running_req.status == RequestStatus.RUNNING
+    assert list(waiting) == [waiting_req]
+    assert coord.is_held_by_active_window("r-run") is False
+    assert coord.is_held_by_active_window("r-wait") is False
+    assert coord.is_held_by_active_window("r-held") is True
+
+
+def test_collect_timed_out_request_ids_releases_active_stream_slot(monkeypatch):
+    now = 1.0
+    monkeypatch.setattr(coord_mod.time, "monotonic", lambda: now)
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=2, stage_id=1, async_chunk=True, active_stream_window=1)
+    first = _make_request("first", status=RequestStatus.WAITING)
+    second = _make_request("second", status=RequestStatus.WAITING)
+    waiting = MockQueue([first, second])
+
+    coord.process_pending_chunks(waiting, [], set(), set())
+    coord.restore_queues(waiting)
+    assert coord._active_streams == {"first"}
+
+    now = 10.0
+    assert coord.collect_timed_out_request_ids(5.0) == {"first"}
+    assert "first" not in coord._active_streams
+
+    waiting.remove_request(first)
+    coord.process_pending_chunks(waiting, [], set(), set())
+    assert [handle.request_id for handle in coord.pending_chunk_registrations] == ["second"]
+    assert coord._active_streams == {"second"}
+
+
+def test_active_window_keeps_running_stream_after_upstream_finish_until_freed():
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True, active_stream_window=1)
+    active = _make_request("active", status=RequestStatus.RUNNING)
+    waiter = _make_request("waiter", status=RequestStatus.WAITING)
+    waiting = MockQueue([waiter])
+    running = [active]
+
+    coord.process_pending_chunks(waiting, running, {"active"}, {"active"})
+    assert running == [active]
+    assert list(waiting) == []
+    assert coord._active_streams == {"active"}
+
+    coord.restore_queues(waiting, running)
+    coord.process_pending_chunks(waiting, running, set(), set())
+    assert running == [active]
+    assert list(waiting) == []
+    assert coord.pending_chunk_registrations == []
+
+    running.remove(active)
+    coord.free_finished_request("active")
+    coord.restore_queues(waiting, running)
+    coord.process_pending_chunks(waiting, running, set(), set())
+    assert [handle.request_id for handle in coord.pending_chunk_registrations] == ["waiter"]
+    assert coord._active_streams == {"waiter"}

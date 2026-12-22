@@ -309,6 +309,9 @@ class _OmniConnectorRuntimeMixin:
         # -- persistent set of request IDs whose chunk stream is complete --
         # Prevents re-registration after the finish sentinel has been received.
         self._chunk_stream_completed: set[str] = set()
+        # Requests whose currently popped chunk is still executing in a
+        # multi-step pending-generation stage; holds prefetch of chunk N+1.
+        self._pending_generation_recv_hold: set[str] = set()
 
         # -- full_payload_mode: accumulate latest pooler_output per request,
         #    send only when the request finishes (next-cycle flush) --
@@ -417,6 +420,7 @@ class _OmniConnectorRuntimeMixin:
                 self._send_side_request_payload.pop(k, None)
                 self._code_prompt_token_ids.pop(k, None)
                 getattr(self, "_qwen3_tts_emitted_frames", {}).pop(k, None)
+                getattr(self, "_ming3_chunk_state", {}).pop(k, None)
                 self._cached_ic.pop(k, None)
                 self._ramp_chunk_count.pop(k, None)
                 self._adaptive_states.pop(k, None)
@@ -448,6 +452,7 @@ class _OmniConnectorRuntimeMixin:
         self._chunk_ready_req_ids.discard(req_id)
         self._chunk_finished_req_ids.discard(req_id)
         self._chunk_stream_completed.discard(req_id)
+        getattr(self, "_pending_generation_recv_hold", set()).discard(req_id)
         self._stage_recv_req_ids.discard(req_id)
         self._full_payload_pending_broadcast_req_ids.discard(req_id)
         self._async_chunk_updated_req_ids.discard(req_id)

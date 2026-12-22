@@ -133,7 +133,10 @@ def thinker2talker_async_chunk(
     return OmniPayloadStruct(
         codes=CodesStruct(audio=torch.tensor([0] if fragments else [], dtype=torch.long)),
         additional_information=info,
-        meta=MetaStruct(replace_runtime_additional_information=True),
+        meta=MetaStruct(
+            finished=torch.tensor(bool(is_finished), dtype=torch.bool),
+            replace_runtime_additional_information=True,
+        ),
     )
 
 

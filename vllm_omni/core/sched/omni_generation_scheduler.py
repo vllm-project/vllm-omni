@@ -77,7 +77,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             raise ValueError("generation_coalescing_policy must be fixed or idle_wait")
         if self._generation_max_wait_s and self._generation_min_batch_size > 1:
             parallel = self.vllm_config.parallel_config
-            if self.input_coordinator is None and self._get_coalescing_ready_request_ids() is None:
+            if self._get_coalescing_ready_request_ids() is None:
                 logger.warning(
                     "Generation batch waiting and regular-batch limit ignored: "
                     "requires a native MRV2 stage or input readiness support."
@@ -89,12 +89,6 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 raise ValueError("Generation batch waiting requires TP1/PP1")
             elif self._coalesces_on_tick() and self._generation_coalescing_policy != "fixed":
                 raise ValueError("Tick-based generation batch waiting supports only the fixed coalescing policy")
-            elif (
-                self.input_coordinator is not None
-                and not self._retains_state_across_chunks
-                and self.input_coordinator.receives_full_payload
-            ):
-                raise ValueError("Full-payload generation batch waiting requires a stateful stage")
             else:
                 logger.info(
                     "Generation input coalescing: target batch=%d, max wait=%.3f ms",
@@ -290,7 +284,16 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                             "_pending_input_timeout_outputs",
                         )
                     )
-                    and all(request.status == RequestStatus.WAITING_FOR_CHUNK for request in self.requests.values())
+                    and any(request.status == RequestStatus.WAITING_FOR_CHUNK for request in self.requests.values())
+                    and all(
+                        request.status == RequestStatus.WAITING_FOR_CHUNK
+                        or (
+                            coordinator is not None
+                            and request.status == RequestStatus.WAITING
+                            and coordinator.is_held_by_active_window(request.request_id)
+                        )
+                        for request in self.requests.values()
+                    )
                 )
                 if not can_wait_idle:
                     break
@@ -1161,7 +1164,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 continue
             request.status = RequestStatus.FINISHED_STOPPED
             if (
-                self._native_data_plane is True
+                getattr(self, "_native_data_plane", False)
                 and self.input_coordinator is not None
                 and (
                     request.request_id in self.input_coordinator.finished_requests
@@ -1174,6 +1177,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             is_segment_finished = not finished
             kv_transfer_params = None
             ec_transfer_params = None
+            if finished and getattr(self, "_native_data_plane", False):
+                pending_terminals = getattr(self, "_pending_data_plane_terminal_req_ids", None)
+                if pending_terminals is not None:
+                    pending_terminals.add(request.request_id)
             if finished:
                 kv_transfer_params, ec_transfer_params = self._free_request(request)
             OmniSchedulerMixin._append_request_output(

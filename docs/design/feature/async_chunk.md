@@ -397,6 +397,7 @@ stages:
 - `vllm_omni/core/sched/omni_ar_scheduler.py` schedules autoregressive stages.
 - `vllm_omni/core/sched/omni_generation_scheduler.py`: Generation scheduler with same async chunk pattern
 - `vllm_omni/worker_v2/omni_model_runner.py`: V2 model runner with chunk handling
+- `vllm_omni/worker_v2/omni_ar_model_runner.py`: V2 autoregressive model runner with native async-chunk output staging
 - `vllm_omni/worker_v2/omni_generation_model_runner.py`: V2 generation runner with batch output handling
 - `vllm_omni/model_executor/models/qwen3_omni/qwen3_omni.py`: Model implementation with code2wav batching
 - `vllm_omni/model_executor/models/qwen3_omni/qwen3_omni_code2wav.py`: Code2wav decoder with batch support

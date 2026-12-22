@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.fixture
-def construct_scheduler(monkeypatch, mocker):
+def construct_scheduler(monkeypatch):
     def upstream_init(self, config):
         self.vllm_config = config
         self.max_num_running_reqs = config.scheduler_config.max_num_seqs
@@ -219,13 +219,32 @@ def test_local_rejects_idle_inbox_waiting(construct_scheduler, async_chunk, stat
         construct_scheduler(config)
 
 
-def test_sender_only_stage_keeps_batch_waiting_disabled(construct_scheduler, mocker):
+def test_sender_only_stage_keeps_batch_waiting_disabled(construct_scheduler):
     config = _config(
         native=False, extras={"role": "sender", "generation_min_batch_size": 4, "generation_max_wait_ms": 10}
     )
     scheduler = construct_scheduler(config)
     assert scheduler._generation_min_batch_size == 1
     assert scheduler._generation_max_wait_s == 0
+
+
+@pytest.mark.parametrize("stateful", [False, True])
+def test_full_payload_stage_without_readiness_disables_batch_waiting(construct_scheduler, mocker, stateful):
+    config = _config(
+        native=True,
+        stateful=stateful,
+        extras={"generation_min_batch_size": 4, "generation_max_wait_ms": 10, "generation_max_regular_batch": 2},
+    )
+    config.model_config.async_chunk = False
+    config.model_config.requires_full_payload_input = True
+    warning = mocker.patch("vllm_omni.core.sched.omni_generation_scheduler.logger.warning")
+    scheduler = construct_scheduler(config)
+    assert scheduler.input_coordinator is not None
+    assert scheduler.input_coordinator.receives_full_payload is True
+    assert scheduler._generation_min_batch_size == 1
+    assert scheduler._generation_max_wait_s == 0.0
+    assert scheduler._generation_max_regular_batch == 0
+    warning.assert_called_once()
 
 
 @pytest.mark.parametrize("tp,pp", [(2, 1), (1, 2)])

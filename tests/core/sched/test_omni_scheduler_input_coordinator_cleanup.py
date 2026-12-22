@@ -289,7 +289,7 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
     encoder_cache.free.assert_called_once_with(request)
 
 
-def test_finish_requests_defensively_cleans_coordinator_for_skipped_terminal_request(mocker):
+def test_finish_requests_defensively_cleans_coordinator_for_skipped_terminal_request():
     from vllm_omni.core.sched.omni_scheduler_mixin import OmniSchedulerMixin
 
     class _Base:

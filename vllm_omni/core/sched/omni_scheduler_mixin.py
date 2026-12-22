@@ -1440,8 +1440,10 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         else:
             if finishes_on_next_stop:
                 setattr(existing, _FINISH_ON_NEXT_STOP_ATTR, True)
-            if existing.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-                if getattr(self, "_native_resumable", False) and not request.resumable:
+            if existing.status == RequestStatus.WAITING_FOR_STREAMING_REQ and not getattr(request, "resumable", False):
+                if getattr(self, "_native_resumable", False) or (
+                    getattr(self, "_native_data_plane", False) and _request_finishes_on_next_stop(existing)
+                ):
                     self._pending_data_plane_terminal_req_ids.add(existing.request_id)
                     existing.resumable = False
                     self.finish_requests(existing.request_id, RequestStatus.FINISHED_STOPPED)

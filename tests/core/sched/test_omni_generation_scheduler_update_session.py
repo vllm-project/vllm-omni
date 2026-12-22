@@ -809,6 +809,7 @@ def test_deferred_chunk_finish_releases_once(prompt, already_finished):
     session.resumable = True
     sched = _ActionCaptureSchedulerStub(session)
     sched._native_data_plane = True
+    sched._pending_data_plane_terminal_req_ids = set()
     sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
     sched.input_coordinator.finished_requests.add(session.request_id)
     sched._pending_finish_reqs = [session]
@@ -822,9 +823,11 @@ def test_deferred_chunk_finish_releases_once(prompt, already_finished):
     assert not sched._pending_finish_reqs
     if already_finished:
         sched._free_request.assert_not_called()
+        assert sched._pending_data_plane_terminal_req_ids == set()
         assert not result
     else:
         sched._free_request.assert_called_once_with(session)
+        assert sched._pending_data_plane_terminal_req_ids == {session.request_id}
         assert not session.resumable
         [item] = result[session.client_index].outputs
         assert item.finish_reason == FinishReason.STOP

@@ -53,7 +53,9 @@ class DefaultSchedulingMetadataAdapter:
         prompt_token_ids = None
         if model_mode != "ar":
             prompt = meta.get("next_stage_prompt_ids")
-            prompt_token_ids = tuple(prompt) if prompt is not None else self._extract_prompt_token_ids(payload)
+            prompt_token_ids = (
+                tuple(self._flatten(prompt)) if prompt is not None else self._extract_prompt_token_ids(payload)
+            )
         duplex_perf_chunk = parse_perf_chunk(meta.get("duplex_perf_chunk"))
         if resize_prompt_to is None and prompt_token_ids is None and duplex_perf_chunk is None:
             return None
