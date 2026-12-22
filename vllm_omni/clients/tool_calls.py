@@ -175,11 +175,12 @@ class DuplexToolRunner:
         task.add_done_callback(lambda done: self._forget(call_id, done))
 
     def _forget(self, call_id: str, task: asyncio.Task[None]) -> None:
+        if self._tasks.get(call_id) is not task:
+            return
         self._settled.discard(call_id)
         self._running_tools.discard(call_id)
+        del self._tasks[call_id]
         self._update_readiness()
-        if self._tasks.get(call_id) is task:
-            del self._tasks[call_id]
 
     async def _run_call(self, call_id: str, name: object, arguments: object) -> None:
         try:
