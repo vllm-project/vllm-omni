@@ -1229,6 +1229,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         is_final_update: bool,
         replica_id: int,
         req_state: OrchestratorRequestState,
+        submission: SubmissionIdentity | None = None,
     ) -> None:
         """Submit ``plan`` (and an optional close follow-up) from ``source_stage_id``.
 
@@ -1237,7 +1238,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         Steps after an await run only while ``req_state`` is still current, so a
         failed or rebound request is neither prewarmed nor submitted again.
         """
-        guard = self._capture_registration(req_state)
+        guard = submission if submission is not None else self._capture_registration(req_state)
         target_stage = self._resolve_next_stage_id(source_stage_id, plan.target_stage_id)
 
         def can_continue(chunk: PartialStageForward, target: int, final: bool) -> bool:
@@ -1352,6 +1353,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                     is_final_update=is_final_update,
                     replica_id=replica_id,
                     req_state=req_state,
+                    submission=guard,
                 )
                 if not self._registration_current(req_state, guard):
                     return
@@ -1368,7 +1370,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             await super()._route_output(stage_id, replica_id, output, req_state, stage_metrics)
         finally:
             req_state.skip_legacy_stage_forward = False
-        if deferred is not None and self._registration_current(req_state, guard):
+        if deferred is not None and guard.owns_registration(self, req_state):
             plan, source_stage_id, is_final_update = deferred
             await self._submit_partial_stage_forward(
                 plan,
@@ -1376,6 +1378,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 is_final_update=is_final_update,
                 replica_id=replica_id,
                 req_state=req_state,
+                submission=guard,
             )
 
     async def submit_turn_controller(

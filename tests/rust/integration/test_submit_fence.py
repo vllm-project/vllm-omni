@@ -436,9 +436,10 @@ async def test_session_advance_stops_new_partial_work(monkeypatch, backend, boun
         await orch.session_manager.shutdown()
 
 
-@pytest.mark.parametrize("entry", [False, True], ids=["restart", "entry"])
+@pytest.mark.parametrize("mode", ["restart", "entry", "abort-failed"])
 @pytest.mark.parametrize("receiver", [1, 2])
-async def test_turn_change_inside_prewarm_aborts_accepted_receiver(monkeypatch, backend, entry, receiver):
+async def test_turn_change_inside_prewarm_aborts_accepted_receiver(monkeypatch, backend, mode, receiver):
+    entry = mode != "restart"
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
     orch, clients, rpc, _ = duplex._build(stages=3)
     try:
@@ -457,6 +458,9 @@ async def test_turn_change_inside_prewarm_aborts_accepted_receiver(monkeypatch, 
             session.complete_model_turn(session.turn_id)
 
         monkeypatch.setattr(clients[receiver], "add_request_async", advance_after_send)
+        if mode == "abort-failed":
+            abort = AsyncMock(side_effect=RuntimeError("abort failed"))
+            monkeypatch.setattr(clients[receiver], "abort_requests_async", abort)
         state = orch.request_states[rid]
         if entry:
             await duplex._submit(orch, duplex._append_audio())
@@ -466,19 +470,36 @@ async def test_turn_change_inside_prewarm_aborts_accepted_receiver(monkeypatch, 
                 _partial_plan(rid, "OLD"), source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
             )
         assert len(clients[1].add_request_calls) == 1
+        if mode == "abort-failed":
+            abort.assert_awaited_once_with([rid])
+            assert session.stage_request_submitted(receiver, rid)
+            assert orch.stage_pools[receiver].get_bound_client(rid) is clients[receiver]
+            abort.side_effect = None
+            await orch.cleanup([rid], abort=True)
+            assert abort.await_count == 2
+            return
         assert clients[1].abort_calls == [[rid]]
         assert len(clients[2].add_request_calls) == int(receiver == 2)
         assert clients[2].abort_calls == ([[rid]] if receiver == 2 else [])
+        monkeypatch.setattr(clients[receiver], "add_request_async", send)
+        assert not session.stage_request_submitted(1, rid)
+        assert not session.stage_request_submitted(2, rid)
         if entry:
             assert clients[0].abort_calls == [[rid]]
             assert rid not in orch.request_states
-            return
-        for stage in (1, 2):
-            assert stage not in state.stage_submit_ts and stage not in state.stage_fences
-            assert not session.stage_request_submitted(stage, rid)
-        monkeypatch.setattr(clients[receiver], "add_request_async", send)
-        _refresh_request(orch, state, session.accepted_fence)
-        assert await orch._prewarm_async_chunk_stages(rid, SimpleNamespace(prompt_token_ids=[0]), state)
+            entry_calls: list[str] = []
+            pool = orch.stage_pools[0]
+            for name in ("submit_initial", "submit_update"):
+                monkeypatch.setattr(pool, name, _recording(entry_calls, name, getattr(pool, name)))
+            await duplex._submit(orch, duplex._append_audio())
+            state = orch.request_states[rid]
+            assert entry_calls == ["submit_initial", "submit_update"]
+            assert session.stage_request_submitted(0, rid)
+        else:
+            for stage in (1, 2):
+                assert stage not in state.stage_submit_ts and stage not in state.stage_fences
+            _refresh_request(orch, state, session.accepted_fence)
+            assert await orch._prewarm_async_chunk_stages(rid, SimpleNamespace(prompt_token_ids=[0]), state)
         assert len(clients[1].add_request_calls) == 2
         assert len(clients[2].add_request_calls) == receiver
         assert state.stage_fences[1] == state.stage_fences[2] == session.accepted_fence
@@ -486,8 +507,8 @@ async def test_turn_change_inside_prewarm_aborts_accepted_receiver(monkeypatch, 
         await orch.session_manager.shutdown()
 
 
-@pytest.mark.parametrize("deferred", [False, True], ids=["entry", "deferred"])
-async def test_stale_closing_plan_restarts_before_next_turn(monkeypatch, backend, deferred):
+@pytest.mark.parametrize("timing", ["entry", "deferred", "deferred-refreshed"])
+async def test_stale_closing_plan_restarts_before_next_turn(monkeypatch, backend, timing):
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
     orch, clients, rpc, _ = duplex._build(stages=2)
     try:
@@ -505,8 +526,10 @@ async def test_stale_closing_plan_restarts_before_next_turn(monkeypatch, backend
 
         async def advance(*args):
             session.complete_model_turn(state.fence.turn_id)
+            if timing == "deferred-refreshed":
+                _refresh_request(orch, state, session.accepted_fence)
 
-        if deferred:
+        if timing != "entry":
             monkeypatch.setattr(orch.plugin, "plan_partial_stage_output", lambda *args: plan)
             monkeypatch.setattr(orchestrator_module.Orchestrator, "_route_output", advance)
             await orch._route_output(1, 0, plan.output, state, None)

@@ -4486,38 +4486,35 @@ class OrchestratorBase:
         pool = self.stage_pools[stage_id]
         lock = self._streaming_forward_lock(state, stage_id)
         stage_guard: asyncio.Lock | nullcontext[None] = lock or nullcontext()
-        replica_id: int | None = None
+        committed = False
 
         async def send() -> None:
-            nonlocal replica_id
-            replica_id = await pool.submit_initial(identity.request_id, state, request, **kwargs)
+            nonlocal committed
+            async with stage_guard:
+                if lock is not None and (
+                    not self._forward_current(state, identity, stage_id, lock)
+                    or not self._forward_turn_current(state, identity)
+                ):
+                    return
+                replica_id = await pool.submit_initial(identity.request_id, state, request, **kwargs)
+                committed = self._commit_stage_submission(
+                    identity,
+                    stage_id,
+                    replica_id,
+                    state,
+                    pool,
+                    already_submitted=False,
+                    forward_lock=lock,
+                )
 
-        async with stage_guard:
-            if lock is not None and (
-                not self._forward_current(state, identity, stage_id, lock)
-                or not self._forward_turn_current(state, identity)
-            ):
-                return False
-            submitted = await self._dispatch_or_fail_request(
-                send,
-                stage_id=stage_id,
-                req_id=identity.request_id,
-                owner=(state, identity),
-                operation="async-chunk prewarm",
-            )
-            if not submitted and (lock is None or replica_id is None):
-                return False
-            if not self._commit_stage_submission(
-                identity,
-                stage_id,
-                replica_id if replica_id is not None else 0,
-                state,
-                pool,
-                already_submitted=False,
-                forward_lock=lock,
-            ):
-                return False
-            return self._forward_turn_current(state, identity)
+        submitted = await self._dispatch_or_fail_request(
+            send,
+            stage_id=stage_id,
+            req_id=identity.request_id,
+            owner=(state, identity),
+            operation="async-chunk prewarm",
+        )
+        return submitted and committed and self._forward_turn_current(state, identity)
 
     async def _prewarm_async_chunk_stages(
         self,

@@ -820,6 +820,10 @@ class ModelChannel:
                         session.session_id,
                         cleanup_exc,
                     )
+                else:
+                    for receiver, rid in tuple(session.request_resources):
+                        if rid == request_id:
+                            session.release_stage_request(receiver, rid, fence=fence)
                 raise
             session.touch_lease(DuplexLeaseActivity.APPEND)
             session.bind_request(request_id)
