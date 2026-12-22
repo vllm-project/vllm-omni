@@ -224,6 +224,47 @@ def test_mmap_pack_and_copy_handle_broadcast_stride_zero():
         assert torch.equal(reconstructed, expected)
 
 
+@pytest.mark.cuda
+def test_mmap_copy_pinned_stride_zero_sources_non_blocking():
+    if not dist_backend.current_omni_platform.is_available() or dist_backend.current_omni_platform.device_type == "cpu":
+        pytest.skip("accelerator device is required")
+
+    device = torch.device(dist_backend.current_omni_platform.device_type)
+    device_mod = torch.get_device_module(device)
+    expanded = torch.arange(4, dtype=torch.bfloat16).pin_memory().unsqueeze(0).expand(3, 4)
+    scalar_expanded = torch.tensor(3.5, dtype=torch.float32).pin_memory().expand(2, 2)
+    assert expanded.is_pinned()
+    assert scalar_expanded.is_pinned()
+
+    cpu_sources, metadata = dist_backend.DistributedLayerwiseOffloadHook._collect_mmap_sources(
+        {},
+        {"expanded": expanded, "scalar_expanded": scalar_expanded},
+        None,
+        None,
+    )
+    device_buffers = {
+        dtype: torch.zeros(sum(meta["numel"] for meta in metas), dtype=dtype, device=device)
+        for dtype, metas in metadata.items()
+    }
+    copy_stream = device_mod.Stream(device=device)
+    with device_mod.stream(copy_stream):
+        dist_backend.DistributedLayerwiseOffloadHook._copy_mmap_sources_to_device(
+            cpu_sources, metadata, device_buffers, non_blocking=True
+        )
+    copy_stream.synchronize()
+
+    for expected, dtype in ((expanded, torch.bfloat16), (scalar_expanded, torch.float32)):
+        meta = metadata[dtype][0]
+        reconstructed = torch.as_strided(
+            device_buffers[dtype][meta["offset"] : meta["offset"] + meta["numel"]],
+            size=meta["shape"],
+            stride=meta["stride"],
+        )
+        assert reconstructed.shape == expected.shape
+        assert reconstructed.stride() == expected.stride()
+        assert torch.equal(reconstructed.cpu(), expected)
+
+
 @pytest.mark.parametrize("kind", ["parameter", "buffer"])
 @pytest.mark.parametrize("change", ["dtype", "shape", "stride"])
 def test_chunked_hook_validates_transformed_metadata(monkeypatch, kind, change):
