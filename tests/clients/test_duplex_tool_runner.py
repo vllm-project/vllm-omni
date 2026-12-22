@@ -904,3 +904,141 @@ async def test_correlated_error_retries_when_previous_task_done_before_forget():
         assert creates[1]["event_id"] != first_id
         assert runner.pending_continuations == set()
         sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+async def test_response_created_before_correlated_error_still_retries_after_done():
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        return str(args["city"])
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        run_task = asyncio.create_task(runner.run())
+        try:
+            sock.feed(call_event("a", arguments='{"city":"Paris"}'))
+            await settle()
+            creates = sent(sock, "response.create")
+            assert len(creates) == 1
+            first_id = creates[0]["event_id"]
+
+            # Wire order: another turn's response.created arrives BEFORE the correlated rejection.
+            sock.feed({"type": "response.created", "response": {"id": "resp_other"}})
+            sock.feed(
+                {
+                    "type": "error",
+                    "error": {
+                        "event_id": first_id,
+                        "code": "response_already_active",
+                        "message": "Another response is already active",
+                    },
+                }
+            )
+            await settle()
+            assert len(sent(sock, "response.create")) == 1
+            assert runner.pending_continuations == {"a"}
+
+            sock.feed({"type": "response.done", "response": {"id": "resp_other"}})
+            await settle()
+            creates = sent(sock, "response.create")
+            assert len(creates) == 2
+            assert creates[1]["event_id"] != first_id
+            assert runner.pending_continuations == set()
+        finally:
+            sock.feed(SESSION_CLOSED)
+            await asyncio.wait_for(run_task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_non_retryable_correlated_error_does_not_loop_and_keeps_pending():
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        return str(args["city"])
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        runner.handle_event(wrap_event(call_event("a", arguments='{"city":"Paris"}')))
+        await settle()
+        first_id = sent(sock, "response.create")[0]["event_id"]
+
+        # Non-retryable error clears the reservation and restores pending_continuations without spinning.
+        runner.handle_event(
+            wrap_event(
+                {
+                    "type": "error",
+                    "error": {
+                        "event_id": first_id,
+                        "code": "invalid_request",
+                        "message": "Invalid response.create payload",
+                    },
+                }
+            )
+        )
+        await settle()
+        assert len(sent(sock, "response.create")) == 1
+        assert runner._pending_response_create_id is None
+        assert runner.pending_continuations == {"a"}
+
+        # Application can still explicitly retry later via retry_continuation().
+        assert await runner.retry_continuation("a") is True
+        creates = sent(sock, "response.create")
+        assert len(creates) == 2
+        assert creates[1]["event_id"] != first_id
+        assert runner.pending_continuations == set()
+        sock.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
+async def test_settling_one_restored_sibling_does_not_strand_other_retry():
+    sock = FakeSocket()
+    sock.feed(session_with("client_response_create"))
+    client, _ = make_client(sock)
+
+    async def lookup(args):
+        return str(args["city"])
+
+    async with client:
+        runner = DuplexToolRunner(client, {"get_weather": lookup})
+        runner.handle_event(wrap_event(call_event("a", arguments='{"city":"Paris"}')))
+        runner.handle_event(wrap_event(call_event("b", arguments='{"city":"Tokyo"}')))
+        await settle()
+        assert len(sent(sock, "response.create")) == 1
+        first_id = sent(sock, "response.create")[0]["event_id"]
+
+        runner.handle_event(wrap_event({"type": "response.created", "response": {"id": "resp_other"}}))
+        runner.handle_event(
+            wrap_event(
+                {
+                    "type": "error",
+                    "error": {
+                        "event_id": first_id,
+                        "code": "response_already_active",
+                        "message": "Active response in progress",
+                    },
+                }
+            )
+        )
+        await settle()
+        assert runner.pending_continuations == {"a", "b"}
+
+        # Settling "a" while waiting on resp_other must not strand "b".
+        runner.handle_event(
+            wrap_event({"type": "duplex.function_call.settled", "event": {"call_id": "a", "reason": "cancelled"}})
+        )
+        await settle()
+        assert runner.pending_continuations == {"b"}
+        assert len(sent(sock, "response.create")) == 1
+
+        runner.handle_event(wrap_event({"type": "response.done", "response": {"id": "resp_other"}}))
+        await settle()
+        creates = sent(sock, "response.create")
+        assert len(creates) == 2
+        assert creates[1]["event_id"] != first_id
+        assert runner.pending_continuations == set()
+        sock.feed(SESSION_CLOSED)

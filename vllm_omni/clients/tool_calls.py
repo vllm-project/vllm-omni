@@ -26,6 +26,10 @@ logger = init_logger(__name__)
 #: Takes the decoded call arguments and returns the output the model will see.
 ToolHandler = Callable[[dict[str, object]], Awaitable[str]]
 
+_RETRYABLE_CREATE_ERROR_CODES = frozenset({"response_already_active"})
+_MAX_AUTO_CREATE_RETRIES = 3
+_MAX_TRACKED_CREATE_IDS = 64
+
 
 def function_call_session_defaults() -> dict[str, object]:
     """``extra_body`` for a session whose pending tools survive an interruption.
@@ -59,9 +63,10 @@ class DuplexToolRunner:
         self._continuation_lock = asyncio.Lock()
         self._running_tools: set[str] = set()
         self._pending_response_create_id: str | None = None
-        self._pending_response_create_calls: set[str] = set()
+        self._sent_response_creates: dict[str, set[str]] = {}
         self._in_flight_send_id: str | None = None
-        self._last_rejected_create_id: str | None = None
+        self._retry_in_flight_create_id: str | None = None
+        self._continuation_retry_counts: dict[str, int] = {}
 
     async def run(self) -> None:
         """Handle calls until the session ends; running tools are then cancelled.
@@ -85,27 +90,43 @@ class DuplexToolRunner:
     def handle_event(self, event: DuplexEvent) -> None:
         """Start a tool for a new call, or stop one whose call has ended."""
         response_id = event.response_id
-        retry_call_id: str | None = None
+        retry_call_ids: list[str] = []
         if event.type == "response.created" and response_id:
             self._pending_response_create_id = None
-            self._pending_response_create_calls.clear()
             self._active_responses.add(response_id)
         elif event.type == "error":
             if isinstance(event, ErrorEvent):
                 err_event_id = event.related_event_id
+                err_code = event.code
             else:
                 error = event.raw.get("error")
                 raw_id = error.get("event_id") if isinstance(error, dict) else None
+                raw_code = error.get("code") if isinstance(error, dict) else None
                 err_event_id = raw_id if isinstance(raw_id, str) else None
-            if self._pending_response_create_id is not None and err_event_id == self._pending_response_create_id:
-                rejected_id = self._pending_response_create_id
-                self._pending_response_create_id = None
-                self._last_rejected_create_id = rejected_id
-                restored = self._pending_response_create_calls - self._settled
-                self._pending_response_create_calls.clear()
-                if restored and self._in_flight_send_id != rejected_id:
+                err_code = raw_code if isinstance(raw_code, str) else None
+            if err_event_id is not None and (
+                err_event_id == self._pending_response_create_id or err_event_id in self._sent_response_creates
+            ):
+                if err_event_id == self._pending_response_create_id:
+                    self._pending_response_create_id = None
+                covered = self._sent_response_creates.pop(err_event_id, set())
+                restored = covered - self._settled
+                retryable = err_code in _RETRYABLE_CREATE_ERROR_CODES
+                if restored:
                     self.pending_continuations.update(restored)
-                    retry_call_id = next(iter(restored))
+                    if retryable:
+                        eligible = [
+                            cid
+                            for cid in restored
+                            if self._continuation_retry_counts.get(cid, 0) < _MAX_AUTO_CREATE_RETRIES
+                        ]
+                        for cid in eligible:
+                            self._continuation_retry_counts[cid] = self._continuation_retry_counts.get(cid, 0) + 1
+                        if self._in_flight_send_id == err_event_id:
+                            if eligible:
+                                self._retry_in_flight_create_id = err_event_id
+                        else:
+                            retry_call_ids = eligible
         elif event.type == "response.done" and response_id:
             self._active_responses.discard(response_id)
             response = event.raw.get("response", {})
@@ -141,7 +162,10 @@ class DuplexToolRunner:
             self.undelivered_results.pop(call_id, None)
             self.delivery_errors.pop(call_id, None)
             self.pending_continuations.discard(call_id)
-            self._pending_response_create_calls.discard(call_id)
+            for tracked_calls in list(self._sent_response_creates.values()):
+                tracked_calls.discard(call_id)
+            self._sent_response_creates = {k: v for k, v in self._sent_response_creates.items() if v}
+            self._continuation_retry_counts.pop(call_id, None)
             self.continuation_errors.pop(call_id, None)
             self._running_tools.discard(call_id)
             self._update_readiness()
@@ -151,12 +175,12 @@ class DuplexToolRunner:
                 # then removes it.
                 self._settled.add(call_id)
                 task.cancel()
-        if retry_call_id is not None:
-            existing = self._tasks.get(retry_call_id)
+        for cid in retry_call_ids:
+            existing = self._tasks.get(cid)
             if existing is None or existing.done():
-                task = asyncio.create_task(self._continue(retry_call_id))
-                self._tasks[retry_call_id] = task
-                task.add_done_callback(lambda done, cid=retry_call_id: self._forget(cid, done))
+                task = asyncio.create_task(self._continue(cid))
+                self._tasks[cid] = task
+                task.add_done_callback(lambda done, call_id=cid: self._forget(call_id, done))
 
     def _start(self, item: Mapping[str, object]) -> None:
         call_id = item.get("call_id")
@@ -245,6 +269,7 @@ class DuplexToolRunner:
         """
         if call_id not in self.pending_continuations:
             raise KeyError(call_id)
+        self._continuation_retry_counts.pop(call_id, None)
         return await self._retry_update(call_id, lambda: self._continue(call_id))
 
     async def _retry_update(self, call_id: str, operation: Callable[[], Awaitable[bool]]) -> bool:
@@ -318,7 +343,9 @@ class DuplexToolRunner:
                 # the reservation even if it arrives before send() finishes.
                 create_event_id = f"evt_{uuid4().hex}"
                 self._pending_response_create_id = create_event_id
-                self._pending_response_create_calls = set(covered)
+                self._sent_response_creates[create_event_id] = set(covered)
+                while len(self._sent_response_creates) > _MAX_TRACKED_CREATE_IDS:
+                    self._sent_response_creates.pop(next(iter(self._sent_response_creates)))
                 self._in_flight_send_id = create_event_id
                 self._ready.clear()
                 written = False
@@ -337,13 +364,19 @@ class DuplexToolRunner:
                     if not written:
                         if self._pending_response_create_id == create_event_id:
                             self._pending_response_create_id = None
-                            self._pending_response_create_calls.clear()
+                        self._sent_response_creates.pop(create_event_id, None)
                         self._update_readiness()
-                if self._last_rejected_create_id == create_event_id:
-                    # A correlated rejection arrived before send() returned;
+                if self._retry_in_flight_create_id == create_event_id:
+                    # A retryable correlated rejection arrived before send() returned;
                     # keep covered calls queued and retry once ready again.
+                    self._retry_in_flight_create_id = None
                     self._update_readiness()
                     continue
+                if create_event_id not in self._sent_response_creates:
+                    # A non-retryable correlated rejection already arrived during send();
+                    # leave restored calls in pending_continuations without looping.
+                    self._update_readiness()
+                    return False
                 self.pending_continuations.difference_update(covered)
                 for pending in covered:
                     self.continuation_errors.pop(pending, None)
