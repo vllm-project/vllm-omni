@@ -206,6 +206,7 @@ Backend support for `fp8`:
 | Backend | Platform | Notes |
 | --- | --- | --- |
 | `FLASH_ATTN` | CUDA (SM90 Hopper) | FA3 FP8 |
+| `FLASH_ATTN` | ROCm (gfx942 and gfx950) | AITER per-tensor FP8 for noncausal dense attention at head dimension 128 |
 | `FLASH_ATTN` | Ascend NPU | MindIE-SD `quant_attention` with Hadamard Q/K rotation; also `mxfp8`, `mxfp4` |
 | `RAINFUSION_ATTN` | Ascend NPU | Block-sparse fp8/mxfp4 |
 
@@ -218,6 +219,15 @@ output when needed. This path currently accepts dense inputs without caller
 masks, packed-sequence metadata, or piecewise spans; incompatible requests fail explicitly.
 FP8 attention requires FA3 on SM90 and a head dimension divisible by 16 and at
 most 256; unsupported FA implementations are rejected.
+
+On ROCm, set `VLLM_ROCM_USE_AITER=1` and explicitly select `FLASH_ATTN` and
+`--diffusion-kv-cache-dtype fp8`. The AITER build must provide
+`flash_attn_fp8_pertensor_func`, `rotate_activation_hd128`, and `quantize_fp8`.
+Q/K/V must have matching BF16 or FP16 dtypes, with one, two, or four query heads
+per KV head. Q and K are rotated before quantization. The output keeps the
+input dtype. Causal attention is not supported.
+Masks, packed sequences, piecewise spans, paged KV and deterministic mode
+are not supported. Leave the precision unset to keep native attention.
 
 Dynamic quantization adds Q/K rotation, reductions, FP8 conversion, and kernel launches.
 FP8 attention can therefore be slower than BF16, especially for short
