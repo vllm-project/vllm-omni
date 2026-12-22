@@ -134,9 +134,10 @@ _MAX_PENDING_FUNCTION_RESPONSE_BATCHES = 8
 #: ``MAX_TOOL_TOKENS``. Past it the call finishes at the client frame rate again.
 _FAST_PATH_MAX_STEPS = 512
 
-#: Paced ACK frames are bounded independently of client input. The smallest ACK
-#: clip is BOS + phrase + 64 PAD, so 128 leaves headroom for longer
-#: phrases without letting a malformed queue spin forever.
+#: Paced ACK no-progress frames are bounded independently of client input.
+#: Spoken BOS/word frames do not consume this budget; only waiting PADs and
+#: publication fences do. The smallest ACK clip has 64 trailing PADs, so 128
+#: leaves headroom without letting a malformed queue spin forever.
 _ACK_PATH_MAX_STEPS = 128
 
 
@@ -535,7 +536,19 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
             active = int(flag) == 1
         except (TypeError, ValueError):
             active = False
-        return self.data_plane.advance_ack_path(request_id, active=active, max_steps=_ACK_PATH_MAX_STEPS)
+        progress_flag = output_metadata.get("nvc_ack_progress")
+        if isinstance(progress_flag, list | tuple):
+            progress_flag = progress_flag[-1] if progress_flag else 0
+        progress_item = getattr(progress_flag, "item", None)
+        if callable(progress_item):
+            progress_flag = progress_item()
+        try:
+            progress = active and int(progress_flag) == 1
+        except (TypeError, ValueError):
+            progress = False
+        return self.data_plane.advance_ack_path(
+            request_id, active=active, progress=progress, max_steps=_ACK_PATH_MAX_STEPS
+        )
 
     # ---- session policy ----
 
@@ -577,6 +590,11 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         _require_native_full_duplex(config)
         instructions = str(config.instructions or _DEFAULT_SYSTEM_PROMPT)
         tools, tools_signature = _normalized_tools(config)
+        if _tool_input_policy(config) == "buffer" and _tool_ack_phrases(tools):
+            raise NemotronVoiceChatClientRuntimeConfigError(
+                "Nemotron VoiceChat buffered tool input does not support ack_messages; "
+                "use tool_input_policy=realtime or omit ack_messages"
+            )
         rendered_prompt = _render_tool_prompt(instructions, _model_visible_tools(tools))
         special, tokenizer = await self._tokenizer_runtime(model_config)
         prompt_ids = await asyncio.to_thread(

@@ -2850,6 +2850,10 @@ while the phrase is still playing, the forced tool response takes priority and
 the answer continues in the same content part. Omitting `ack_messages` leaves
 the wait silent.
 
+`ack_messages` requires the default `extra_body.tool_input_policy: realtime`.
+Combining it with `tool_input_policy: buffer` is rejected at session creation
+because the buffered tool scheduler freezes Stage 0 while a result is pending.
+
 #### Playback
 
 `C→S playback.ack` / `S→C playback.acknowledged`

@@ -580,18 +580,22 @@ def test_sampler_drains_ack_pads_and_releases_the_paced_ack_path() -> None:
     request_id = duplex_resource_request_id(DuplexFence("session-a", epoch=1), "stage0")
     data_plane.begin_request(request_id)
 
-    expected = [(1, 101, 1), (1, 12, 2), (0, 12, 0)]
+    expected = [(1, 101, 0), (1, 12, 1), (0, 12, 0)]
     for expected_flag, expected_token, expected_steps in expected:
         output = model.make_omni_output(model_outputs, model_intermediate_buffer=[info])
         if expected_flag:
             assert "nvc_ack_continuation" in output.multimodal_outputs
             continuation = output.multimodal_outputs["nvc_ack_continuation"][0]
+            progress = output.multimodal_outputs["nvc_ack_progress"][0]
         else:
             assert "nvc_ack_continuation" not in output.multimodal_outputs
             continuation = torch.tensor([0], dtype=torch.int64)
+            progress = torch.tensor([0], dtype=torch.int64)
         assert int(continuation.item()) == expected_flag
 
-        active = plugin.ack_path_active(request_id, {"nvc_ack_continuation": continuation})
+        active = plugin.ack_path_active(
+            request_id, {"nvc_ack_continuation": continuation, "nvc_ack_progress": progress}
+        )
         assert active is bool(expected_flag)
         assert data_plane._requests[request_id].ack_path_steps == expected_steps
 
@@ -601,6 +605,52 @@ def test_sampler_drains_ack_pads_and_releases_the_paced_ack_path() -> None:
         assert int(sampled.sampled_token_ids[0, 0].item()) == expected_token
 
     assert session["nvc_tool_ack_queues"] == {"call_1": []}
+
+
+def test_ack_words_do_not_consume_the_no_progress_budget(monkeypatch) -> None:
+    from vllm_omni.model_executor.models.nemotron_voicechat.duplex import plugin as plugin_module
+
+    monkeypatch.setattr(plugin_module, "_ACK_PATH_MAX_STEPS", 2)
+    data_plane = NemotronVoiceChatDataPlaneSession(lambda *_args, **_kwargs: None)
+    plugin = _plugin()
+    plugin.data_plane = data_plane
+    request_id = duplex_resource_request_id(DuplexFence("session-budget", epoch=1), "stage0")
+    data_plane.begin_request(request_id)
+
+    for _ in range(10):
+        assert plugin.ack_path_active(request_id, {"nvc_ack_continuation": 1, "nvc_ack_progress": 1})
+        assert data_plane._requests[request_id].ack_path_steps == 0
+
+    assert plugin.ack_path_active(request_id, {"nvc_ack_continuation": 1, "nvc_ack_progress": 0})
+    assert data_plane._requests[request_id].ack_path_steps == 1
+    assert plugin.ack_path_active(request_id, {"nvc_ack_continuation": 1, "nvc_ack_progress": 0})
+    assert data_plane._requests[request_id].ack_path_steps == 2
+    assert not plugin.ack_path_active(request_id, {"nvc_ack_continuation": 1, "nvc_ack_progress": 0})
+    assert data_plane._requests[request_id].ack_path_steps == 2
+
+    # A newly admitted phrase is speech progress, so its waiting tail receives
+    # a fresh no-progress budget instead of inheriting the exhausted one.
+    assert plugin.ack_path_active(request_id, {"nvc_ack_continuation": 1, "nvc_ack_progress": 1})
+    assert data_plane._requests[request_id].ack_path_steps == 0
+
+
+def test_buffered_tool_input_rejects_ack_messages() -> None:
+    plugin = _plugin()
+    plugin.data_plane = SimpleNamespace(configure_runtime=lambda *_args, **_kwargs: None)
+    config = DuplexSessionConfig(
+        model="nemotron-voicechat",
+        extra_body={
+            "auto_response": True,
+            "tool_input_policy": "buffer",
+            "realtime_tools": [{"name": "lookup", "ack_messages": ["One moment."]}],
+        },
+    )
+
+    with pytest.raises(
+        NemotronVoiceChatClientRuntimeConfigError,
+        match="buffered tool input does not support ack_messages",
+    ):
+        asyncio.run(plugin.prepare_runtime_config(config, model_config=None))
 
 
 def test_awaiting_publication_keeps_one_ack_token_on_the_paced_path() -> None:
@@ -623,6 +673,7 @@ def test_awaiting_publication_keeps_one_ack_token_on_the_paced_path() -> None:
 
     output = model.make_omni_output(model_outputs, model_intermediate_buffer=[info])
     assert int(output.multimodal_outputs["nvc_ack_continuation"][0].item()) == 1
+    assert int(output.multimodal_outputs["nvc_ack_progress"][0].item()) == 0
 
     model._duplex_sampling_rows = {0: "req-1"}
     model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)

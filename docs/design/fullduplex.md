@@ -2325,7 +2325,11 @@ timeout settles the call. Publication starts one paced continuation frame when
 the microphone is paused, and a forced tool response takes priority over a
 phrase that is still playing. Calls are independent: one call's trailing
 silence does not block another call's phrase, and returning one call removes
-only that call's acknowledgement.
+only that call's acknowledgement. Spoken BOS/word frames do not consume the
+shared no-progress budget; only waiting PAD/publication-fence frames do. The
+default realtime tool-input policy is required with `ack_messages`. Buffered
+tool input is rejected with `ack_messages` because its wait mode freezes
+Stage 0 before the queued phrase can start.
 
 Nemotron's function-channel wire output is request-aligned. In runtime batches,the worker-provided spans select each request's last scheduled hidden row rather
 than CUDA-graph padding; the worker's payload split preserves that mapping for

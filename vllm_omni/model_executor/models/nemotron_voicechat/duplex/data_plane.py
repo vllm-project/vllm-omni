@@ -271,13 +271,18 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             if duplex_resource_request_belongs_to_session(request_id, session_id):
                 self._requests.pop(request_id, None)
 
-    def advance_ack_path(self, request_id: str, *, active: bool, max_steps: int) -> bool:
+    def advance_ack_path(self, request_id: str, *, active: bool, progress: bool, max_steps: int) -> bool:
         state = self._requests.get(request_id)
         if state is None:
             return False
         if not active:
             state.ack_path_steps = 0
             return False
+        if progress:
+            # Spoken BOS/word frames are bounded by the admitted phrases. The
+            # no-progress budget starts again when a new phrase becomes current.
+            state.ack_path_steps = 0
+            return True
         if state.ack_path_steps >= max_steps:
             return False
         state.ack_path_steps += 1

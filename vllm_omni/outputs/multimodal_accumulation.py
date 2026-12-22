@@ -92,6 +92,7 @@ _NEMOTRON_PER_FRAME_KEYS = frozenset(
         "nvc_function_response_consumed_generation",
         "nvc_function_fast_path",
         "nvc_ack_continuation",
+        "nvc_ack_progress",
     }
 )
 
