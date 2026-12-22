@@ -1737,8 +1737,13 @@ class DistStageRuntime(StageRuntime):
     def _initialize_local_llm_replica(self, plan: ReplicaInitPlan, stage_init_timeout: int) -> StagePoolClient:
         if plan.stage_vllm_config is None:
             raise RuntimeError(f"LLM stage {plan.metadata.stage_id} is missing its engine configuration")
-        devices = self._resolve_replica_physical_devices(plan.metadata.stage_id, plan.metadata.runtime_cfg)
-        uuids = init_gpu_uuids(devices or self._init_visible_devices_baseline, plan.stage_vllm_config.parallel_config)
+        cfg = plan.metadata.runtime_cfg
+        devices = self._resolve_replica_physical_devices(plan.metadata.stage_id, cfg)
+        if devices is None:
+            env = cfg.get("env") if isinstance(cfg, Mapping) else getattr(cfg, "env", None)
+            key = current_omni_platform.device_control_env_var
+            devices = str(env[key]) if isinstance(env, Mapping) and key in env else self._init_visible_devices_baseline
+        uuids = init_gpu_uuids(devices, plan.stage_vllm_config.parallel_config)
         with self._reserve_init_gpus(uuids):
             return super()._initialize_local_llm_replica(plan, stage_init_timeout)
 

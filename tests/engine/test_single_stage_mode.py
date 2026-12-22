@@ -1900,7 +1900,12 @@ def test_init_gpu_uuids_preserves_mig_instance(mocker):
     assert startup.init_gpu_uuids(f"{instance},1", pc) == (instance,)
 
 
-def test_shared_gpu_waits_for_ready_while_disjoint_gpu_starts(mocker, monkeypatch):
+@pytest.mark.parametrize(
+    ("devices", "env_device"),
+    [("1", None), (None, "4"), ("1", "7")],
+    ids=["devices", "env-only", "devices-override-env"],
+)
+def test_shared_gpu_waits_for_ready_while_disjoint_gpu_starts(mocker, monkeypatch, devices, env_device):
     """Exercise the registration payload and the upstream HELLO/INIT/READY protocol."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
@@ -1945,8 +1950,10 @@ def test_shared_gpu_waits_for_ready_while_disjoint_gpu_starts(mocker, monkeypatc
         assert release.wait(8)
 
     mocker.patch.object(StageRuntime, "_initialize_local_llm_replica", side_effect=local_init)
-    runtime._init_visible_devices_baseline = "4,7"
+    runtime._init_visible_devices_baseline = "7,4"
     local = _make_llm_plan(0, stage_id=0, launch_mode="local", vllm_config=config).replicas[0]
+    env = {startup.current_omni_platform.device_control_env_var: env_device} if env_device is not None else {}
+    local.metadata.runtime_cfg = SimpleNamespace(devices=devices, env=env)
     master.start()
     sockets = {}
     ctx = zmq.Context()
