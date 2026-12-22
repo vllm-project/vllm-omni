@@ -545,6 +545,32 @@ curl -s http://localhost:8091/v1/videos \
   loosely, so a Ref2VA continuation can start with a visible cut. Prefer T2VA
   or FL2VA continuations, which need the FL2VA partition (or a combined
   service).
+- `continuation_pin` (default `none`) also holds the hidden overlap rows of the
+  sampled window to the cached tail: at every denoising step their x0
+  prediction is replaced by the cached latents. `video` holds the video rows and
+  leaves the overlap audio to the guide; `all` holds the audio rows too, except
+  a last overlap audio latent that runs past the overlap's final frame, which
+  the window regenerates. It requires `continue_from` or
+  `long_video_mode=continuation`, cannot be combined with latent-mask editing
+  or `--kv-isolate`, and `all` cannot be combined with `audio_mode=lock_source`.
+- `continue_return_overlap: true` returns the hidden overlap instead of
+  trimming it: the clip starts with the `continue_overlap_frames` frames that
+  repeat the end of the previous clip, with their audio (`124` requests return
+  141 frames), so a client can cut from one clip to the next inside the
+  overlap. Those frames are decoded from the cached tail latents as part of
+  this clip, not copied from the previous clip. The cached latents do not
+  change, and frame-addressed inputs still count from the first new frame. It
+  requires `continue_from`; with long-video windows it returns the overlap in
+  front of the first window. The second request above, with the video overlap
+  held and returned (141 frames):
+
+  ```bash
+  curl -s http://localhost:8091/v1/videos \
+    -F 'prompt=At the top, the keeper lights the lamp and the beam sweeps the sea.' \
+    -F 'num_frames=124' \
+    -F "extra_params={\"continue_from\":\"$first\",\"continuation_pin\":\"video\",\"continue_return_overlap\":true}"
+  ```
+
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.
