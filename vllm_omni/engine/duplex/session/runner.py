@@ -2252,8 +2252,6 @@ class DuplexSessionRunner:
         projector = self._require_projector()
         buffer_flags = (
             projector.input_audio_buffer_has_audio,
-            projector.input_audio_buffer_had_non_speech,
-            projector.input_audio_buffer_has_video,
             projector.input_audio_buffer_has_independent_video,
         )
         self._emit_events(
@@ -2372,10 +2370,11 @@ class DuplexSessionRunner:
             # happens to carry a sticky JPEG is silence — otherwise TTS echo
             # accumulates until the next VAD commit.
             if not overlap_policy.is_vision_follow_observation(session, event, payload, video_only=video_only):
+                # Keep ``had_non_speech``: an audio-only silent append still
+                # marks a turn the following empty commit can ack. Roll back
+                # ``has_audio`` so a discarded VAD JPEG cannot become committable.
                 (
                     projector.input_audio_buffer_has_audio,
-                    projector.input_audio_buffer_had_non_speech,
-                    projector.input_audio_buffer_has_video,
                     projector.input_audio_buffer_has_independent_video,
                 ) = buffer_flags
                 self._emit_silence_or_noise_listen(event)

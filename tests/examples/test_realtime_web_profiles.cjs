@@ -1011,6 +1011,37 @@ test('AURA holds vision-follow from a tool call until its follow-up answers', as
   await app.ui.stopSession({ terminal: false });
 });
 
+test('AURA VAD holds vision-follow from a tool call through silence listen', async () => {
+  const app = shell('aura-ptt', 'vad');
+  app.elements.get('cameraPreview').videoWidth = 64;
+  app.elements.get('cameraPreview').videoHeight = 64;
+  await app.until(app.ui.startSession());
+  await app.ui.handleEvent({ type: 'response.created', response_id: 'r1' });
+  assert.equal(app.ui.state().visionTurnLocked, true);
+  await app.ui.handleEvent({
+    type: 'response.done',
+    response_id: 'r1',
+    response: { id: 'r1', output: [{ type: 'function_call', name: 'calculator', call_id: 'c1', arguments: '{}' }] },
+  });
+  assert.equal(app.ui.state().visionTurnLocked, true);
+  await app.ui.handleEvent({
+    type: 'response.listen',
+    response: { status: 'listening', metadata: { reason: 'silence_or_noise', input_event_id: 'append-sil' } },
+  });
+  assert.equal(app.ui.state().visionTurnLocked, true);
+  const before = app.sockets[0].sent.length;
+  app.ui.setPendingFrame('A');
+  app.ui.flushCapture();
+  app.ui.setPendingFrame('B');
+  app.ui.flushCapture();
+  assert.equal(app.sockets[0].sent.length, before, 'silence listen must not unlock idle vision-follow');
+  assert.equal(app.ui.state().visionTurnLocked, true);
+  await app.ui.handleEvent({ type: 'response.created', response_id: 'r2' });
+  await app.ui.handleEvent({ type: 'response.done', response_id: 'r2' });
+  assert.equal(app.ui.state().visionTurnLocked, false);
+  await app.ui.stopSession({ terminal: false });
+});
+
 function tonePcm(rate, hz = 200) {
   const pcm = new Int16Array(rate);
   for (let index = 0; index < pcm.length; index += 1) {

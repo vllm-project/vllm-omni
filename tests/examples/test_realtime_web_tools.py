@@ -789,6 +789,47 @@ async def test_unrelated_commit_aborted_does_not_retire_a_pending_client_commit(
     assert state["frames_by_response"]["resp_obs"] == "frame-a"
 
 
+@pytest.mark.asyncio
+async def test_refused_append_leaves_an_earlier_vad_frame_for_its_ack() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        _note_speech_appends(state, [("append-a", "frame-a"), ("append-b", "frame-b")])
+        backend.push(
+            {
+                "type": "error",
+                "error": {
+                    "type": "rate_limit_error",
+                    "code": "input_backpressure",
+                    "message": "Duplex session has too many pending input bytes",
+                    "event_id": "append-b",
+                },
+            }
+        )
+        await _settle()
+        assert state["speech_input_frames"] == {"append-a": "frame-a"}
+        backend.push({"type": "input_audio_buffer.committed", "event": {"input_event_id": "append-a"}})
+        backend.push({"type": "response.created", "response_id": "resp_a"})
+        backend.push(_call_event("call_a", "resp_a"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-a"]
+    assert state["frames_by_response"]["resp_a"] == "frame-a"
+    assert state["speech_input_frames"] == {}
+
+
 class _FeedClient:
     def __init__(self, events: list[dict]) -> None:
         self._messages = [{"type": "websocket.receive", "text": json.dumps(event)} for event in events]

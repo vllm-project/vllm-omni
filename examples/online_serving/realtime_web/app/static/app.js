@@ -308,6 +308,15 @@
     return event.response_id || (event.response && event.response.id) || null;
   }
 
+  function isSilenceOrNoiseListen(event) {
+    if (!event) return false;
+    if (event.reason === 'silence_or_noise') return true;
+    const metadata = event.response && event.response.metadata;
+    if (metadata && metadata.reason === 'silence_or_noise') return true;
+    const details = event.details;
+    return Boolean(details && details.reason === 'silence_or_noise');
+  }
+
   let videoHighlightBoxes = [];
 
   function drawVideoHighlights(boxes) {
@@ -898,6 +907,9 @@
         break;
       case 'listen':
         assistantActive = false;
+        // Mic-silence listen is not the end of the tool wait. Unlocking here
+        // lets idle camera frames commit and cancel the follow-up.
+        if (isSilenceOrNoiseListen(event) && visionTurnLocked) break;
         releaseVisionTurn(responseId);
         setModel(profile.waiting);
         break;

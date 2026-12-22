@@ -3691,6 +3691,16 @@ async def test_turn_mode_skips_silent_chunks() -> None:
         assert types(events) == ["response.listen"]
         assert events[0].details["reason"] == "silence_or_noise"
         assert h.port.submissions == []
+        projector = h.runner._require_projector()
+        assert projector.input_audio_buffer_had_non_speech is True
+        assert projector.input_audio_buffer_has_audio is False
+        commit_events = await h.run(commands.Commit(event_id="evt-silent"))
+        assert "error" not in types(commit_events), types(commit_events)
+        committed = find(commit_events, "input_audio_buffer.committed")
+        assert committed.details.get("empty") is True
+        assert committed.details.get("no_response") is True
+        assert committed.details.get("realtime_event_id") == "evt-silent"
+        assert h.port.submissions == []
     finally:
         await close_harness(h)
 

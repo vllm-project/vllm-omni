@@ -438,6 +438,25 @@ def _reject_unadmitted_client_commit(state: dict[str, Any], event_id: str | None
         _retire_speech_cut(state, event_id)
 
 
+def _refuse_admitted_input(state: dict[str, Any], event_id: str | None) -> None:
+    """Drop the snapshot for one append or commit refused before the runner.
+
+    ``error.event_id`` is the refused command. An append is an exact pop: a
+    prefix would delete earlier speech keys the following VAD ack still owns.
+    A commit snapshot is also exact; its recorded cut must not prefix-retire
+    those earlier keys.
+    """
+    if not event_id:
+        return
+    pending = _pending_client_commits(state)
+    for index, (commit_id, _frame, _cut) in enumerate(pending):
+        if commit_id == event_id:
+            pending.pop(index)
+            _set_client_commit_acks(state, pending)
+            return
+    _drop_discarded_speech_append(state, event_id)
+
+
 def _begin_tool_call(state: dict[str, Any]) -> None:
     """Count one in-flight call for this user turn. A new turn starts from zero."""
     if state.get("inflight_gen") != state["gen"]:
@@ -685,8 +704,13 @@ async def _pump_backend_to_client(
             discarded = _discarded_speech_append_id(event) if tool_followups is not None else None
             if discarded is not None:
                 _drop_discarded_speech_append(tool_followups, discarded)
-            if tool_followups is not None and _realtime_error_code(event) in _REJECTED_COMMIT_CODES:
-                _reject_unadmitted_client_commit(tool_followups, _realtime_error_related_event_id(event))
+            if tool_followups is not None:
+                related = _realtime_error_related_event_id(event)
+                code = _realtime_error_code(event)
+                if code in _REJECTED_COMMIT_CODES:
+                    _reject_unadmitted_client_commit(tool_followups, related)
+                elif code == "input_backpressure":
+                    _refuse_admitted_input(tool_followups, related)
             if tool_followups is not None and kind == "response.created":
                 _bind_admitted_frame(tool_followups, _event_response_id(event))
             if tool_followups is not None and kind == "response.done":
