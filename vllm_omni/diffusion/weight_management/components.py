@@ -355,13 +355,15 @@ def component_paths(pipeline: nn.Module, role: Role, *, legacy: Callable[[], Seq
 
 
 def lora_target_paths(pipeline: nn.Module, *, legacy: Callable[[], Sequence[str]]) -> tuple[str, ...]:
-    """Combine canonical DiT roots with owned extra LoRA modules, preserving order."""
+    """Combine canonical DiT roots with explicit LoRA modules, preserving order."""
     if not using_unified_weights():
         return tuple(legacy())
     registered = catalog(pipeline)
     paths = list(component_paths(pipeline, "dit", legacy=legacy))
     for path in getattr(pipeline, "_lora_components", ()) or ():
         if path not in registered._module_owners:
+            if any(not path or child.startswith(path + ".") for child in registered._module_owners):
+                paths.append(path)
             continue
         entry = registered.entries[registered.module_owner(path)]
         target = attrgetter(path)(pipeline) if path else pipeline

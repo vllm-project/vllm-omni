@@ -107,3 +107,20 @@ def test_execution_device_uses_distributed_resolver(monkeypatch):
     monkeypatch.setattr(utils, "get_local_device", resolver)
     assert queries.execution_device() == torch.device("cpu")
     resolver.assert_called_once_with()
+
+
+def test_explicit_lora_wrapper_spanning_multiple_owners(unified):
+    model = nn.Module()
+    model.bagel = nn.Module()
+    model.bagel.dit = nn.Linear(2, 2, device="meta")
+    model.bagel.connector = nn.Linear(2, 2, device="meta")
+    model._lora_components = ("bagel", "bagel", "bag")
+    declare_components(
+        model,
+        [
+            ComponentDecl("dit", "dit", "bagel.dit"),
+            ComponentDecl("connector", "other", "bagel.connector"),
+        ],
+    )
+    build_catalog(model).require_complete()
+    assert queries.lora_target_paths(model, legacy=forbidden) == ("bagel.dit", "bagel")

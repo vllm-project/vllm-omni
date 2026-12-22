@@ -18,7 +18,12 @@ from typing import Literal, NoReturn
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
+from vllm_omni.diffusion.models.interface import (
+    FALLBACK_DIT_ATTRS,
+    FALLBACK_ENCODER_ATTRS,
+    FALLBACK_VAE_ATTRS,
+    SupportsComponentDiscovery,
+)
 
 from ..components import (
     _CATALOGS,
@@ -36,16 +41,6 @@ from ..components import (
 )
 from ..errors import ConstructionError
 
-_FALLBACK_DIT_ATTRS = ("transformer", "transformer_2", "dit", "sr_dit", "language_model", "transformer_blocks", "model")
-_FALLBACK_ENCODER_ATTRS = (
-    "text_encoder",
-    "text_encoder_2",
-    "text_encoder_3",
-    "image_encoder",
-    "vision_encoder",
-    "mllm",
-)
-_FALLBACK_VAE_ATTRS = ("vae", "audio_vae", "sound_tokenizer")
 _IMAGE_ENCODERS = frozenset(
     ("image_encoder", "vision_encoder", "vision_model", "gen_image_condition_refiner", "conditioning")
 )
@@ -73,7 +68,7 @@ def _infer(pipeline: nn.Module) -> tuple[ComponentDecl, ...]:
             (pipeline._resident_modules, "other"),
         )
     else:
-        groups = ((_FALLBACK_DIT_ATTRS, "dit"), (_FALLBACK_ENCODER_ATTRS, "text_encoder"), (_FALLBACK_VAE_ATTRS, "vae"))
+        groups = ((FALLBACK_DIT_ATTRS, "dit"), (FALLBACK_ENCODER_ATTRS, "text_encoder"), (FALLBACK_VAE_ATTRS, "vae"))
     declarations = []
     for paths, default_role in groups:
         seen: set[int] = set()
@@ -156,9 +151,12 @@ def build_catalog(
     component_facts = component_facts or {}
     tensor_replacements = tensor_replacements or {}
     declarations = _declarations(pipeline)
-    source_tensor_ids = {
-        id(source_value) for path in sources if isinstance(source_value := _resolve(pipeline, path), torch.Tensor)
+    source_by_id = {
+        id(value): binding
+        for path, binding in sources.items()
+        if isinstance(value := _resolve(pipeline, path), torch.Tensor)
     }
+    targets: list[tuple[str, str, nn.Module]] = []
     present: dict[str, bool] = {}
     shard_groups: dict[str, ShardGroupSpec] = {}
     for decl in declarations:
@@ -166,7 +164,7 @@ def build_catalog(
             raise ConstructionError("declarations must be ComponentDecl values")
         if not isinstance(decl.name, str) or not decl.name or decl.name in present:
             raise ConstructionError("component names must be nonempty and unique")
-        present[decl.name] = _validate_fields(pipeline, decl, shard_groups, adapter_formats, source_tensor_ids)
+        present[decl.name] = _validate_fields(pipeline, decl, shard_groups, adapter_formats, source_by_id, targets)
     modules, resolved = _index_modules(pipeline, (decl for decl in declarations if present[decl.name]))
     canonical = _canonical(modules)
     roots = {
@@ -206,6 +204,10 @@ def build_catalog(
         for path, module in modules.items()
     }
     module_owners = {path: owners[0] for path, owners in candidates.items() if len(owners) == 1}
+    for component, field, target in targets:
+        path = canonical.get(id(target))
+        if path is None or module_owners.get(path) != component:
+            raise ConstructionError(f"{field} must belong to its declaring component", component=component)
     observed: dict[int, _Tensor] = {}
     for module_path, module in modules.items():
         canonical_module = canonical[id(module)]
@@ -223,16 +225,20 @@ def build_catalog(
 
     component_tensors: dict[str, list[TensorDecl]] = {name: [] for name in present}
     for record in observed.values():
-        if record.module in tensor_replacements:
-            continue
         paths = tuple(dict.fromkeys(record.paths))
-        source = next((sources[path] for path in paths if path in sources), None)
+        source = source_by_id.get(id(record.tensor))
         if not record.persistent and source is None:
             continue
-        owners = {owner for path in paths for owner in candidates[path.rpartition(".")[0]]}
+        module_paths = {path.rpartition(".")[0] for path in paths}
+        owners = {owner for path in module_paths for owner in candidates[path]}
         if len(owners) != 1:
             reason = "missing ownership" if not owners else f"multiple ownership {sorted(owners)}"
             ownership_violations.append(f"{reason}: {', '.join(paths)}")
+            continue
+        replaced = {canonical[id(modules[path])] in tensor_replacements for path in module_paths}
+        if True in replaced:
+            if False in replaced:
+                ownership_violations.append(f"partial tensor replacement: {', '.join(paths)}")
             continue
         owner = next(iter(owners))
         tensor = record.tensor
@@ -331,7 +337,8 @@ def _validate_fields(
     decl: ComponentDecl,
     shard_groups: dict[str, ShardGroupSpec],
     adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None,
-    source_tensor_ids: set[int],
+    source_tensor_ids: Mapping[int, str],
+    targets: list[tuple[str, str, nn.Module]],
 ) -> bool:
     """Check syntax for all roots, and subtree constraints only for populated ones."""
 
@@ -370,6 +377,7 @@ def _validate_fields(
                 fail(f"repeated_blocks {path} must resolve to nn.ModuleList or nn.Sequential")
             for container in containers:
                 if isinstance(container, (nn.ModuleList, nn.Sequential)):
+                    targets.append((decl.name, f"repeated_blocks {path}", container))
                     if len({type(child) for child in container}) > 1:
                         fail("repeated_blocks containers require equal element classes")
     if not isinstance(decl.unit_groups, Mapping):
@@ -426,6 +434,7 @@ def _validate_fields(
             ]
             if not matches:
                 fail(f"fixed adapter target {pattern} matches no layer")
+            targets.extend((decl.name, f"fixed adapter target {pattern}", module) for module in matches)
             supported = adapter_formats[adapter.source.format] if adapter_formats is not None else _linear_layer
             if any(not supported(module) for module in matches):
                 fail(f"fixed adapter target {pattern} must match a supported layer")

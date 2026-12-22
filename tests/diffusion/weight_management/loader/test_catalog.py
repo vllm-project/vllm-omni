@@ -9,6 +9,7 @@ from dataclasses import fields, replace
 from operator import setitem
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -28,6 +29,7 @@ from vllm_omni.diffusion.weight_management.components import (
 )
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PlanningError
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
+from vllm_omni.diffusion.weight_management.loader.manifest import expected_manifest
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
@@ -334,6 +336,8 @@ def test_catalog_writes_are_one_shot_and_overlay_shape_dtype_checked():
     model = pipeline(transformer=linear())
     slot = OverlaySlotDecl("transformer.lora_a.0", "transformer", (2, 2), torch.float16)
     result = build_catalog(model, overlay_slots=(slot,))
+    model.transformer.bind_lora_slot = Mock()
+    result.wrapped_layers = ("transformer",)
     result.set_discovered_blocks("transformer", ("transformer",))
     with pytest.raises(LifecycleError):
         result.set_discovered_blocks("transformer", ())
@@ -346,6 +350,7 @@ def test_catalog_writes_are_one_shot_and_overlay_shape_dtype_checked():
     assert result.bound_overlay_slots[slot.name] is tensor
     with pytest.raises(LifecycleError):
         result.bind_overlay_slot(slot.name, tensor)
+    model.transformer.bind_lora_slot.assert_called_once_with("lora_a", 0, tensor)
     result.set_fully_resident("transformer", False)
     assert result.entries["transformer"].fully_resident is False
     with pytest.raises(LifecycleError):
@@ -646,3 +651,45 @@ def test_quantization_output_cannot_shadow_a_tensor_or_alias(name):
     with pytest.raises(PlanningError, match="no unique component owner"):
         result.owner(name)
     assert result.owner("vae.bias") == "vae"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("same_owner", [False, True])
+def test_partial_replacement_cannot_hide_tied_weight(reverse, same_owner):
+    shared = nn.Parameter(torch.empty(2, device="meta"))
+    model = pipeline(left=pipeline(weight=shared), right=pipeline(weight=shared))
+    roots = ("right", "left") if reverse else ("left", "right")
+    declarations = (
+        [ComponentDecl("dit", "dit", roots)] if same_owner else [ComponentDecl(root, "dit", root) for root in roots]
+    )
+    declare_components(model, declarations)
+    output = TensorDecl("left.q", (), "left", "quant_output", (2,), torch.float32, (1,), True, None)
+    result = build_catalog(model, tensor_replacements={"left": (output,)})
+    with pytest.raises(PlanningError, match="partial tensor replacement|multiple ownership") as error:
+        expected_manifest(result)
+    assert "left.weight" in str(error.value) and "right.weight" in str(error.value)
+
+
+def test_source_reachable_only_through_an_ordinary_object_alias():
+    root = nn.Module()
+    root.register_buffer("data", torch.empty(2, device="meta"), persistent=False)
+    model = pipeline(original=root, policy=SimpleNamespace(model=root))
+    declare_components(model, [ComponentDecl("data", "other", "original")])
+    result = build_catalog(model, sources={"policy.model.data": "weights_sources:data"})
+    (entry,) = expected_manifest(result).entries
+    assert entry.name == "original.data"
+    assert result.entries["data"].tensors[0].source == "weights_sources:data"
+
+
+@pytest.mark.parametrize("field", ["fixed adapter target", "repeated_blocks"])
+def test_component_targets_cannot_cross_carved_roots(field):
+    text = pipeline(proj=linear(), blocks=nn.ModuleList([linear()]))
+    model = pipeline(transformer=pipeline(own=linear(), language_model=text))
+    dit = ComponentDecl("dit", "dit", "transformer")
+    if field == "repeated_blocks":
+        dit = replace(dit, repeated_blocks=("language_model.blocks",))
+    else:
+        dit = replace(dit, fixed_adapters=(adapter(target="language_model.proj"),))
+    declare_components(model, [dit, ComponentDecl("text", "text_encoder", "transformer.language_model")])
+    with pytest.raises(ConstructionError, match=field):
+        build_catalog(model)

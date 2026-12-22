@@ -152,6 +152,18 @@ class SupportsSkipLayerGuidance(Protocol):
         ...
 
 
+FALLBACK_DIT_ATTRS = ("transformer", "transformer_2", "dit", "sr_dit", "language_model", "transformer_blocks", "model")
+FALLBACK_ENCODER_ATTRS = (
+    "text_encoder",
+    "text_encoder_2",
+    "text_encoder_3",
+    "image_encoder",
+    "vision_encoder",
+    "mllm",
+)
+FALLBACK_VAE_ATTRS = ("vae", "audio_vae", "sound_tokenizer")
+
+
 @runtime_checkable
 class SupportsComponentDiscovery(Protocol):
     """Declares which submodules serve as pipeline components.

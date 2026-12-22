@@ -48,6 +48,11 @@ conventional module attributes. It walks parameters and buffers, carves nested
 roots out of their parents, and groups aliases of the same tensor. A rank with
 no local tensors for a component omits that component from its entries.
 
+Tensor sources follow object identity across aliases. Quantization must cover
+all bindings of a replaced tensor. Repeated blocks and fixed adapter targets
+belong to their declaring component after carving. An explicit LoRA scan
+root can span multiple owners without taking ownership of their weights.
+
 Call `require_complete()` before allocation to reject missing or ambiguous
 owners and incompatible dtypes together. `catalog(pipeline)` retrieves the
 registered catalog. In unified mode, component and repeated-block queries
