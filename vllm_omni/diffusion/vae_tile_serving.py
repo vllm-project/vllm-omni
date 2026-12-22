@@ -139,6 +139,8 @@ def _build_tile_bindings(worker: DiffusionWorker, vae: Any, pipeline: Any) -> di
         backend = create_vae_tile_backend(device, enable_graph=config.vae_tile_graph)
         if config.vae_tile_graph and not backend.enable_graph:
             logger.warning("VAE tile graphs unavailable for %s on %s", operation, device)
+            if not config.vae_tile_auto_batch:
+                continue
 
         runner = VaeTileRunner(
             runner_id=f"{name}-rank{rank}" if operation == "decode" else f"{name}-encode-rank{rank}",
@@ -153,7 +155,7 @@ def _build_tile_bindings(worker: DiffusionWorker, vae: Any, pipeline: Any) -> di
                 weight_generation=generation,
                 autocast_dtype=autocast_dtype,
             ),
-            limits=VaeTileLimits(batch_size="auto"),
+            limits=VaeTileLimits(batch_size="auto" if config.vae_tile_auto_batch else 1),
             backend=backend,
         )
         bindings[runner] = partial(

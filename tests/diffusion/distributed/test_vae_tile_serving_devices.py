@@ -47,19 +47,10 @@ def _tiny_hunyuan_vae(device: torch.device) -> _ComponentHunyuanVAE:
 
 
 @hardware_test(res={"cuda": "L4", "npu": "A2", "xpu": "B60"}, num_cards=1)
-@pytest.mark.parametrize(
-    "graph,mixed,step_execution",
-    [
-        (False, False, False),
-        (False, True, False),
-        (False, True, True),
-        (True, False, False),
-        (True, True, False),
-        (True, True, True),
-    ],
-)
+@pytest.mark.parametrize("auto_batch,graph", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("mixed,step_execution", [(False, False), (True, False), (True, True)])
 @torch.inference_mode()
-def test_image_tile_serving(graph: bool, mixed: bool, step_execution: bool):
+def test_image_tile_serving(auto_batch: bool, graph: bool, mixed: bool, step_execution: bool):
     device = current_omni_platform.get_torch_device(0)
     backend_cls = current_omni_platform.get_vae_tile_backend_cls()
     if graph and not getattr(backend_cls, "graph_supported", lambda: True)():
@@ -73,7 +64,7 @@ def test_image_tile_serving(graph: bool, mixed: bool, step_execution: bool):
     worker.device = device
     worker.od_config = SimpleNamespace(
         vae_use_tiling=True,
-        vae_tile_auto_batch=not graph,
+        vae_tile_auto_batch=auto_batch,
         vae_tile_graph=graph,
         step_execution=step_execution,
         additional_config={"diffusion_kv_profile_height": 16, "diffusion_kv_profile_width": 16},
@@ -109,7 +100,7 @@ def test_image_tile_serving(graph: bool, mixed: bool, step_execution: bool):
             else:
                 assert runner.last_run["graph_batches"] == 0
                 assert runner.last_run["eager_batches"] == runner.last_run["units"]
-            assert runner.last_run["units"] == 4
+            assert runner.last_run["units"] == (4 if auto_batch else 9)
             assert runner.last_run["full_batches"] > 0
     finally:
         _vae_tile_runtime_of(worker).close()

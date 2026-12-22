@@ -45,8 +45,10 @@ FP8/NVFP4 configuration:
 ## Automatic VAE tile batching
 
 `--vae-use-tiling` alone preserves native tiling. Add `--vae-tile-auto-batch`
-to batch compatible tiles for image encoding and decoding, or add
-`--vae-tile-graph` to enable batching with graph replay where supported.
+to batch compatible tiles for image encoding and decoding. Add
+`--vae-tile-graph` to replay graphs for one tile at a time, or set both flags
+to replay graphs for batches. On backends without graph support, only the
+auto-batch flag changes execution.
 Text-to-image requests use only the decoder. Small images that do not trigger
 tiling follow the usual path. Both options add startup work and can increase
 peak memory. Compare warm latency and memory with native tiling at your

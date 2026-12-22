@@ -1150,8 +1150,8 @@ class OmniServeCommand(CLISubcommand):
             action=argparse.BooleanOptionalAction,
             default=False,
             help=(
-                "Enable automatic tile batching and request graph replay on supported backends. "
-                "Requires --vae-use-tiling. Without graph support, batches run eagerly."
+                "Request graph replay for VAE tiles. Requires --vae-use-tiling. "
+                "Replay one tile at a time unless --vae-tile-auto-batch is also enabled."
             ),
         )
         omni_config_group.add_argument(

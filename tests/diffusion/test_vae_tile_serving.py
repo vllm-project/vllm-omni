@@ -65,11 +65,19 @@ class _HunyuanLike(DistributedAutoencoderKLHunyuan):  # type: ignore[misc]
 
 
 @pytest.mark.parametrize("auto_batch,graph", [(True, False), (False, True), (True, True)])
-def test_tile_batching_opt_in(image_vae, mocker, auto_batch, graph):
+def test_tile_batching_and_graph_are_independent(image_vae, mocker, auto_batch, graph):
     worker = _image_worker(image_vae, mocker, auto_batch=auto_batch)
     worker.od_config.vae_tile_graph = graph
+    mocker.patch.object(ControlledBackend, "enable_graph", graph)
     assert len(setup_vae_tile_runners(worker)["prepared"]) == 2
-    assert image_vae.vae_tile_runner.limits.batch_size == image_vae.vae_tile_encode_runner.limits.batch_size == "auto"
+
+    image_vae.encode(torch.randn(1, 3, 16, 16))
+    image_vae.decode(torch.randn(1, 16, 1, 8, 8))
+    for runner in (image_vae.vae_tile_encode_runner, image_vae.vae_tile_runner):
+        assert runner.limits.batch_size == ("auto" if auto_batch else 1)
+        assert runner.last_run["tiles"] == 9
+        assert runner.last_run["units"] == (4 if auto_batch else 9)
+        assert runner.last_run["graph_batches"] == (runner.last_run["units"] if graph else 0)
 
 
 @pytest.mark.parametrize("flag", ["vae_tile_auto_batch", "vae_tile_graph"])
@@ -216,8 +224,7 @@ def _setup_worker_with_fake_cuda_vae(mocker: MockerFixture, od_config: OmniDiffu
     return worker, vae
 
 
-def test_setup_rocm_auto_batch_with_or_without_graph(mocker: MockerFixture):
-    """ROCm returns EagerTileBackend; setup must not crash."""
+def test_setup_rocm_honors_batching_without_graph_support(mocker: MockerFixture):
     mocker.patch.object(EagerTileBackend, "synchronize")
     api = mocker.Mock()
     api.memory_allocated.return_value = 10
@@ -241,10 +248,10 @@ def test_setup_rocm_auto_batch_with_or_without_graph(mocker: MockerFixture):
     worker_graph, vae_graph = _setup_worker_with_fake_cuda_vae(
         mocker, OmniDiffusionConfig(model="x", vae_use_tiling=True, vae_tile_graph=True)
     )
-    mocker.patch.object(vae_graph.decoder, "forward", side_effect=lambda x: x)
-    assert setup_vae_tile_runners(worker_graph)["prepared"]
-    assert vae_graph.vae_tile_runner.limits.batch_size == "auto"
-    assert not vae_graph.vae_tile_runner.contract.capture_safe
+    prepare = mocker.spy(worker_graph, "prepare_vae_tile_runners")
+    assert setup_vae_tile_runners(worker_graph) is None
+    prepare.assert_not_called()
+    assert vae_graph.vae_tile_runner is None
 
 
 @pytest.mark.parametrize("free", [0, 2 * 1024**3])
