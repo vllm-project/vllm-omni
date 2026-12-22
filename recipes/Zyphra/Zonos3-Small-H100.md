@@ -1,8 +1,8 @@
-# ZONOS3-Small on NVIDIA H100
+# ZONOS3-Small
 
-> **Prerequisite** — This recipe requires a vLLM-Omni build with the ZONOS3-Small
-> pipeline and deployment files listed below. Upstream `main` at
-> `865b0c4` lacks those files. This recipe alone does not enable the model.
+Use the [ZONOS3-Small Docker image](https://hub.docker.com/r/vllm/vllm-omni/tags?name=zonos3-small)
+for the model pipeline and both H100 deployment files. The commands below
+run inside that image.
 
 ## Summary
 
@@ -50,16 +50,25 @@ them into 44.1 kHz mono audio.
 
 ## Software environment
 
-The development environment used Linux x86_64, Python 3.12, CUDA 13.0, PyTorch
-`2.14.0+cu130` and vLLM `0.35.0` with a development build of vLLM-Omni.
-The exact Omni revision was not recorded.
+The `vllm/vllm-omni:zonos3-small` image bundles vLLM `0.35.0` and is available
+for Linux amd64 and arm64. The host needs Docker and the NVIDIA Container
+Toolkit.
 
 ## Command
 
-Run one of the following commands from the root of a checkout that includes
-the selected deployment file. The server resolves `Zyphra/ZAC-1-hf` by
-default. To use a local codec directory, export `ZONOS3_CODEC_PATH=/path/to/zac1`
-before starting the server. Raw waveform inputs require the w2v-BERT teacher
+Start a shell in the image. The working directory below makes the relative
+deployment paths resolve to the files bundled in the image.
+
+```bash
+docker run --rm -it --gpus all --ipc=host -p 127.0.0.1:8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -w /app/vllm-omni vllm/vllm-omni:zonos3-small bash
+```
+
+Inside the container, choose one of the two profiles below. The server
+resolves `Zyphra/ZAC-1-hf` automatically. For a local copy, mount the codec
+directory into the container and set `ZONOS3_CODEC_PATH` to the mounted
+path. Raw waveform inputs require the w2v-BERT teacher
 (`teacher.safetensors`) and ZAC-1 encoder (`codec_encoder.safetensors`).
 
 ### One H100 with INT8 expert weights
@@ -67,7 +76,7 @@ before starting the server. Raw waveform inputs require the w2v-BERT teacher
 ```bash
 vllm serve Zyphra/ZONOS3-Small \
   --omni \
-  --served-model-name zonos3-small \
+  --host 0.0.0.0 \
   --deploy-config vllm_omni/deploy/zonos3_small_1gpu.yaml \
   --port 8000
 ```
@@ -77,12 +86,14 @@ vllm serve Zyphra/ZONOS3-Small \
 ```bash
 vllm serve Zyphra/ZONOS3-Small \
   --omni \
-  --served-model-name zonos3-small \
+  --host 0.0.0.0 \
   --deploy-config vllm_omni/deploy/zonos3_small.yaml \
   --port 8000
 ```
 
 ## Verification
+
+Run the following examples in a second terminal on the host.
 
 ### Stream speech to a WAV file
 
@@ -93,7 +104,7 @@ the server sends server-sent events. Keep `out.wav` for the next examples.
 curl -fsS http://localhost:8000/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "zonos3-small",
+    "model": "Zyphra/ZONOS3-Small",
     "input": "The quick brown fox jumps over the lazy dog.",
     "response_format": "wav",
     "stream": true,
@@ -109,7 +120,7 @@ curl -fsS http://localhost:8000/v1/audio/speech \
   -H "Content-Type: application/json" \
   -o cloned.wav --data-binary @- <<EOF
 {
-  "model": "zonos3-small",
+  "model": "Zyphra/ZONOS3-Small",
   "input": "Hello from a voice cloned directly from a raw waveform.",
   "ref_audio": "data:audio/wav;base64,$(base64 < out.wav | tr -d '\n')",
   "ref_text": "The quick brown fox jumps over the lazy dog.",
@@ -124,7 +135,7 @@ EOF
 curl -fsS http://localhost:8000/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "zonos3-small",
+    "model": "Zyphra/ZONOS3-Small",
     "input": "A loud thunderclap followed by heavy rain.",
     "response_format": "wav",
     "extra_params": {"task": "generate"}
@@ -142,7 +153,7 @@ curl -fsS http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   --data-binary @- <<EOF
 {
-  "model": "zonos3-small",
+  "model": "Zyphra/ZONOS3-Small",
   "messages": [{
     "role": "user",
     "content": [{
@@ -157,6 +168,23 @@ EOF
 ```
 
 ## Notes
+
+### Original H100 results
+
+The image includes the development team's measurements for both H100
+profiles, including burst and sustained throughput, latency, memory use
+and the speech-to-text round trip. To read the original report without
+starting the model, run this command on the host.
+
+```bash
+docker run --rm --entrypoint cat \
+  vllm/vllm-omni@sha256:62e55bf4cc6adb15c79b945f0252d46a21616de5ddf6efb0962e579f31d6f0ac \
+  /app/vllm-omni/recipes/Zyphra/Zonos3-Small-H100.md
+```
+
+Those runs used Python 3.12, CUDA 13.0, PyTorch `2.14.0+cu130` and vLLM
+`0.35.0`. The report does not identify the exact vLLM-Omni revision.
+Use the steps below to measure the build you deploy.
 
 ### Measure streaming performance
 
