@@ -1856,7 +1856,9 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             for _ in range(3):
                 _ = model(**call_kwargs)
 
-            with torch.cuda.graph(g.graph, pool=current_platform.get_global_graph_pool()):
+            with omni_platform.current_omni_platform.guarded_graph_capture(
+                g.graph, pool=current_platform.get_global_graph_pool()
+            ):
                 g.output = model(**call_kwargs)
 
         logger.info("CUDA Graph captured for %s (batch_size=%d)", label, batch_size)
@@ -1939,7 +1941,9 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 input_feat=input_feat,
                 output=output,
             )
-            with torch.cuda.graph(g.graph, pool=current_platform.get_global_graph_pool()):
+            with omni_platform.current_omni_platform.guarded_graph_capture(
+                g.graph, pool=current_platform.get_global_graph_pool()
+            ):
                 g.output = self.tts.audio_vae.decode(g.input_feat, sr_cond=sr_cond)
 
         logger.info("CUDA Graph captured for AudioVAE decode (batch_size=%d, frames=%d)", batch_size, num_frames)
@@ -2046,7 +2050,9 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 output=output,
                 buffers=graph_buffers,
             )
-            with torch.cuda.graph(graph.graph, pool=current_platform.get_global_graph_pool()):
+            with omni_platform.current_omni_platform.guarded_graph_capture(
+                graph.graph, pool=current_platform.get_global_graph_pool()
+            ):
                 graph.output = _optimized_solve_euler_with_noise(
                     self.tts.feat_decoder,
                     graph.mu,
@@ -2266,7 +2272,9 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                         unified_fwd()
 
                     g.cfm_noise.normal_()
-                    with torch.cuda.graph(g.graph, pool=current_platform.get_global_graph_pool()):
+                    with omni_platform.current_omni_platform.guarded_graph_capture(
+                        g.graph, pool=current_platform.get_global_graph_pool()
+                    ):
                         g.next_feat_embed, g.cfm_output, g.lm_hidden = unified_fwd()
         finally:
             tts.feat_decoder.estimator = original_estimator
