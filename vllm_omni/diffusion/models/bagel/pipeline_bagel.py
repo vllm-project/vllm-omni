@@ -777,8 +777,6 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                         image_shape[0],
                     )
 
-                    # Packing helpers take one image per sequence. References share a
-                    # sequence, so carry its cache and positions across image blocks.
                     for image in image_input:
                         self._append_reference_image(image, gen_context, vit_transforms, understanding)
 

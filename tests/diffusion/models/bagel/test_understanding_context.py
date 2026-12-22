@@ -204,8 +204,6 @@ def test_reference_packing_keeps_batch_boundaries(mocker: MockerFixture) -> None
     bagel.prepare_vae_images.side_effect = partial(Bagel.prepare_vae_images, bagel)
     bagel.prepare_vit_images.side_effect = partial(Bagel.prepare_vit_images, bagel)
 
-    # Keep the real packers and cache layout, substituting one pixel for each
-    # token's model projection so the originating image remains identifiable.
     def update(cache, pixels, packed_seqlens, **kwargs):
         tokens = pixels.flatten()[0].expand(int(packed_seqlens.item()), 1, 1)
         prev = cache.key_cache[0]
@@ -230,6 +228,5 @@ def test_reference_packing_keeps_batch_boundaries(mocker: MockerFixture) -> None
     black = Image.new("RGB", (32, 32), "black")
     white = Image.new("RGB", (48, 32), "white")
     batch = NaiveCache.merge([encode([black, white]), encode([white])])
-    # Each encoder contributes one token per patch plus two image delimiters.
     assert batch.key_values_lens == [28, 16]
     torch.testing.assert_close(batch.key_cache[0].flatten(), torch.tensor([-1.0] * 12 + [1.0] * 32))

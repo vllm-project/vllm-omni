@@ -1301,8 +1301,8 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
         assert stage_params is not default
 
 
-@pytest.mark.parametrize("count", [2, 4, 5])
-def test_bagel_chat_ordered_references(mock_engine_client, count):
+@pytest.mark.parametrize(("count", "invalid"), [(2, False), (4, False), (5, False), (3, True)])
+def test_bagel_chat_ordered_references(mock_engine_client, count, invalid):
     server = build_serving_chat(engine_client=mock_engine_client)
     server._diffusion_model_name = "test"
     received = []
@@ -1323,15 +1323,34 @@ def test_bagel_chat_ordered_references(mock_engine_client, count):
         buf = BytesIO()
         Image.new("RGB", (8, 8), (i, 0, 0)).save(buf, format="PNG")
         url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        if invalid and i == 1:
+            url = "data:image/png;base64,YmFk"
         content.append({"type": "image_url", "image_url": {"url": url}})
     content.append({"type": "text", "text": "edit"})
     request = ChatCompletionRequest(model="test", messages=[{"role": "user", "content": content}])
     result = asyncio.run(
         server._create_diffusion_chat_completion(request, normalized_extra_args={}, diffusion_request_args={})
     )
-    if count > 4:
+    if invalid:
+        assert not received
+        assert result.error.code == 400
+        assert "reference image 2" in result.error.message
+    elif count > 4:
         assert not received
         assert result.error.code == 400
         assert "at most 4" in result.error.message
     else:
         assert [image.getpixel((0, 0))[0] for image in received] == list(range(count))
+
+
+def test_edit_references_validate_order_and_configured_limit(mock_engine_client):
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_engine = SimpleNamespace(
+        od_config=SimpleNamespace(supports_multimodal_inputs=True, max_multimodal_image_inputs=2),
+        stage_configs=[None, None],
+    )
+    image = Image.new("RGB", (8, 8))
+    for middle, message in [("invalid", "reference image 2"), (image, "at most 2")]:
+        result = server._prepare_diffusion_image_request(prompt="edit", reference_images=[image, middle, image])
+        assert result.error.code == 400
+        assert message in result.error.message

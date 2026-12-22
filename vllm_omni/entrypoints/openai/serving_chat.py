@@ -3819,8 +3819,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if not images:
             return None
         config = getattr(engine, "od_config", None)
-        # AsyncOmni may not expose the diffusion config. In that case the
-        # pipeline validates the references.
         if len(images) > 1 and config is not None:
             if not getattr(config, "supports_multimodal_inputs", False):
                 return self._create_error_response(
@@ -3859,7 +3857,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         lora_body = extra_body.get("lora")
 
         pil_images: list[Image.Image] = []
-        for reference in reference_images:
+        for index, reference in enumerate(reference_images, start=1):
             if isinstance(reference, Image.Image):
                 pil_images.append(self._snapshot_edit_reference(reference))
                 continue
@@ -3867,6 +3865,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 img_bytes = base64.b64decode(reference)
                 pil_images.append(open_image(BytesIO(img_bytes)))
             except Exception as e:
+                if len(reference_images) > 1 and getattr(
+                    getattr(engine, "od_config", None), "supports_multimodal_inputs", False
+                ):
+                    return self._create_error_response(f"Could not decode reference image {index}.", status_code=400)
                 logger.warning("Failed to decode reference image: %s", e)
 
         stage_configs = getattr(engine, "stage_configs", None) or []
@@ -4240,11 +4242,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             # Decode reference images if provided
             pil_images: list[Image.Image] = []
-            for img_b64 in reference_images:
+            for index, img_b64 in enumerate(reference_images, start=1):
                 try:
                     img_bytes = base64.b64decode(img_b64)
                     pil_images.append(open_image(BytesIO(img_bytes)))
                 except Exception as e:
+                    if len(reference_images) > 1 and getattr(
+                        getattr(self._diffusion_engine, "od_config", None), "supports_multimodal_inputs", False
+                    ):
+                        return self._create_error_response(
+                            f"Could not decode reference image {index}.", status_code=400
+                        )
                     logger.warning("Failed to decode reference image: %s", e)
 
             # Build generation kwargs
