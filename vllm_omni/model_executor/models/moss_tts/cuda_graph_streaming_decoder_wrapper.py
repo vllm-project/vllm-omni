@@ -18,6 +18,8 @@ from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
+from vllm_omni.platforms import current_omni_platform
+
 from .audio_tokenizer_v2 import MossAudioTokenizerModel as MossAudioTokenizerV2Model
 
 logger = init_logger(__name__)
@@ -146,7 +148,7 @@ class CUDAGraphStreamingDecoderWrapper:
         if self._pool is None:
             self._pool = current_platform.get_global_graph_pool()
         graph = CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._pool, capture_error_mode="thread_local"):
+        with current_omni_platform.guarded_graph_capture(graph, pool=self._pool, capture_error_mode="thread_local"):
             audio, audio_lengths = decode(codes, lengths, scratch_slots, valid_rows)
 
         self.graphs[(batch_size, frame_size)] = _CapturedStreamingDecodeGraph(

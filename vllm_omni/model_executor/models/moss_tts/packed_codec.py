@@ -36,6 +36,8 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+from vllm_omni.platforms import current_omni_platform
+
 logger = init_logger(__name__)
 
 
@@ -246,7 +248,9 @@ class CUDAGraphPackedDecoderWrapper:
             torch.cuda.current_stream().wait_stream(self._stream)
             torch.accelerator.synchronize(device)
             graph = CUDAGraph()
-            with torch.cuda.graph(graph, pool=self._pool, stream=self._stream, capture_error_mode="thread_local"):
+            with current_omni_platform.guarded_graph_capture(
+                graph, pool=self._pool, stream=self._stream, capture_error_mode="thread_local"
+            ):
                 audio = self._decode(codes, meta)
             self.graphs[frames] = _PackedGraph(graph, codes, meta, audio)
         self.codec.reset_decoder_state_slots(
