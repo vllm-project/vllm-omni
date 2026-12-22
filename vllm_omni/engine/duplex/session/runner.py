@@ -146,6 +146,7 @@ from vllm_omni.engine.duplex.session.tool_calls import (
     ToolCallSettlement,
     ToolCallState,
 )
+from vllm_omni.engine.duplex.session.tool_input import BufferedAudioItem, NativeToolInput
 from vllm_omni.engine.duplex.turn_detection import (
     TurnDetectionResult,
 )
@@ -425,6 +426,7 @@ class DuplexSessionRunner:
         self._input_clock_timer: asyncio.TimerHandle | None = None
         self._input_clock_expire_queued = False
         self._input_clock_config: tuple[int, Mapping[str, object]] | None = None
+        self.tool_input = NativeToolInput(self)
 
     # ------------------------------------------------------------------ #
     # Public interface                                                   #
@@ -1149,6 +1151,7 @@ class DuplexSessionRunner:
         # runs inside it): its loop exits after the current item instead of
         # parking on the mailbox forever.
         self._worker_stopped = True
+        self.tool_input.cancel_timer()
         if self._input_clock_timer is not None:
             self._input_clock_timer.cancel()
             self._input_clock_timer = None
@@ -1186,6 +1189,7 @@ class DuplexSessionRunner:
                 await self.model.finish_input_transcription(item, abandon=True)
                 return
             remaining_input = await self.model.on_stage_output_item(item)
+            self.tool_input.output(item)
             if remaining_input is not None:
                 await self._start_append(
                     remaining_input.payload,
@@ -1221,7 +1225,10 @@ class DuplexSessionRunner:
 
     def _release_admission(self, command: DuplexCommand) -> None:
         """A command dropped unhandled (the session is closing) gives back what admission reserved for it."""
-        if isinstance(command, Commit):
+        if isinstance(command, BufferedAudioItem):
+            self.session.release_input_bytes(command.pending_bytes, queued=True)
+            self.session.release_pending_turn()
+        elif isinstance(command, Commit) or (isinstance(command, CreateResponse) and self.tool_input.enabled):
             self.session.release_pending_turn()
         elif isinstance(command, AppendAudio):
             self.session.release_input_bytes(
@@ -1235,6 +1242,12 @@ class DuplexSessionRunner:
             self._on_get_session_stats(command)
 
     async def _on_internal(self, item: _Internal) -> None:
+        if item.kind == "native_tool_input_tick":
+            await self.tool_input.tick(
+                cast(int, item.payload["generation"]),
+                failed=cast(AppendAttempt | None, item.payload.get("failed")),
+            )
+            return
         if item.kind == "interruption_submit_failed":
             # A rejected predecessor can prevent the control from reaching
             # Stage 0. Its LISTEN will never arrive; retire the stream before
@@ -1347,6 +1360,8 @@ class DuplexSessionRunner:
             return
         if item.kind == "tool_call_settlement":
             await self._on_tool_call_settlement(item.payload)
+            if self.tool_input.started:
+                self.tool_input.wake()
             return
         logger.warning("Unknown duplex runner internal item: %s", item.kind)
 
@@ -1409,7 +1424,18 @@ class DuplexSessionRunner:
     # Commands                                                           #
     # ------------------------------------------------------------------ #
 
-    async def _on_command(self, command: DuplexCommand) -> None:
+    def _enqueue_tool_input_tick(self, generation: int, *, failed: AppendAttempt | None = None) -> None:
+        self._mailbox.put_nowait(_Internal("native_tool_input_tick", {"generation": generation, "failed": failed}))
+
+    async def _on_command(self, command: DuplexCommand, *, tool_input_replay: bool = False) -> None:
+        if not tool_input_replay:
+            if isinstance(command, BufferedAudioItem):
+                resolved_item = self.tool_input.resolve_item(command)
+                if resolved_item is None:
+                    return
+                command = resolved_item
+            if self.tool_input.enqueue(command):
+                return
         session = self.session
         projector = self._require_projector()
         playback_signal = isinstance(command, SignalTurn) and command.event == "playback_ack"
@@ -1422,7 +1448,9 @@ class DuplexSessionRunner:
             except DuplexCommandError as exc:
                 self._emit_error(exc.code, str(exc), event_id=exc.event_id)
                 return
-        if isinstance(command, AppendAudio):
+        if isinstance(command, BufferedAudioItem):
+            await self.tool_input.replay_item_part(command)
+        elif isinstance(command, AppendAudio):
             # The manager charged the wire size (audio + video) at admission.
             # Keep it charged across decoding/VAD and release it once: at the
             # PCM handoff, or on an earlier return, error or cancellation.
@@ -1472,6 +1500,8 @@ class DuplexSessionRunner:
             if resolved.payload is not None:
                 await self._on_commit(resolved.payload)
         elif isinstance(command, CreateResponse):
+            if tool_input_replay:
+                session.release_pending_turn()
             await self._on_commit(command.payload())
         elif isinstance(command, ClearInput):
             self._on_clear_input()
@@ -1555,6 +1585,11 @@ class DuplexSessionRunner:
                 self.memory.note_user_item(command.payload(), str(command.item["id"]))
         elif isinstance(command, DeleteItem):
             deleted_user_source = bool(session.user_source_ids_for_items((command.item_id,)))
+            if not self.tool_input.allow_delete_item(command.item_id):
+                self._emit_error(
+                    "item_in_progress", "Cannot delete a partially replayed audio item", event_id=command.event_id
+                )
+                return
             control = resolve_delete_item(projector, command)
             self._emit_events(control.events)
             for payload in control.payloads:
@@ -1629,15 +1664,18 @@ class DuplexSessionRunner:
         self._emit_events([SessionHeartbeatAck()])
 
     def _on_clear_input(self) -> None:
+        self.tool_input.discard()
         session = self.session
         model_state = self.model_state
         model_state.audio_buffer.clear()
         session.release_buffered_input_bytes()
+        if self.tool_input.started:
+            self.tool_input.wake()
         model_state.input_since_commit = False
         model_state.speech_since_commit = False
         model_state.clear_committed_audio()
         self.memory.forget_committed_input()
-        session.cancel_pending_input()
+        session.turn_state = DuplexTurnState.IDLE
         # A clear starts a new turn: drop the detector's speech (and semantic
         # pause) state too, or a later stop would commit the cleared turn.
         self.control.reset_vad()
@@ -1903,6 +1941,7 @@ class DuplexSessionRunner:
     # ------------------------------------------------------------------ #
 
     def _begin_close(self, reason: str) -> None:
+        self.tool_input.clear()
         first_close = not self.run.closing
         if self.ctx.history_calibration is not None:
             self.ctx.history_calibration.close()
@@ -2396,6 +2435,8 @@ class DuplexSessionRunner:
             session.release_input_bytes(input_bytes)
             self._refuse_append("bad_event", str(exc), event, reset_detector=True)
             return
+        if self.tool_input.replaying_item:
+            self.tool_input.record_item_audio(raw_audio_bytes)
         # Only audio the buffer actually took counts as input for the next commit.
         model_state.input_since_commit = True
         model_state.speech_since_commit = speech_since_commit
@@ -2492,7 +2533,7 @@ class DuplexSessionRunner:
         ``extra_body.silence_continuation: false``, so the model only ever
         hears audio the client actually sent.
         """
-        if self._input_clock is not None:
+        if self._input_clock is not None or self.tool_input.enabled:
             # Input-clocked sessions: the model hears only what the client sends.
             return False
         return self.session.config.extra_body.get("silence_continuation") is not False
@@ -2648,6 +2689,12 @@ class DuplexSessionRunner:
             on_append_accepted=on_append_accepted,
             on_append_prepared=self.memory.preempt_for_submission if interactive else None,
             before_append=before_append,
+            on_item_refusal=(
+                self.tool_input.item_refusal_handler()
+                if self.tool_input.replaying_item
+                and (pcm_reservation is not None or retained_committed_payload is not None)
+                else None
+            ),
         )
 
         self._reset_failed_append_tail()
@@ -2666,6 +2713,16 @@ class DuplexSessionRunner:
                 # A deferred turn the end of a response submits belongs to no client input.
                 from_input=self._current_input_ack is not None,
             )
+        return await self._launch_append(attempt, clock_unit=clock_unit, silence_continuation=silence_continuation)
+
+    async def _launch_append(
+        self,
+        attempt: AppendAttempt,
+        *,
+        clock_unit: InputClockUnit | None = None,
+        silence_continuation: bool = False,
+    ) -> asyncio.Task[bool]:
+        """Start or resume a prepared append without repeating admission or commit side effects."""
         task = asyncio.create_task(attempt.run_in_wire_order(self.tasks.append_tail))
         task.add_done_callback(attempt.release_on_failure)
         if clock_unit is not None:
@@ -2674,13 +2731,15 @@ class DuplexSessionRunner:
         self.tasks.append_tail = task
         self.tasks.track_append_task(
             task,
-            epoch=append_epoch,
-            final=final,
-            response_bound=final or precreate_response,
+            epoch=attempt.epoch,
+            final=attempt.final,
+            response_bound=attempt.owns_request,
         )
         task.add_done_callback(self._wake_memory)
+        if self.tool_input.enabled and self.tool_input.started:
+            self.tool_input._watch_append(task, attempt)
         if silence_continuation:
-            model_state.pending_silence_task = task
+            self.model_state.pending_silence_task = task
             task.add_done_callback(attempt.clear_pending_silence)
         # Let this wire-order effect start before the next mailbox item can cancel it.
         await asyncio.sleep(0)
@@ -2741,6 +2800,8 @@ class DuplexSessionRunner:
         try:
             clock = self._input_clock
             if clock is not None and not await self._input_clock_wait_for_append(clock, predecessor):
+                return False
+            if self.tool_input.inflight and not await self.tool_input.wait_for_submission(predecessor):
                 return False
             return await predecessor
         except asyncio.CancelledError:
@@ -2861,6 +2922,8 @@ class DuplexSessionRunner:
         )
 
     def _maybe_rearm_playback_deferred_silence(self) -> None:
+        if self.tool_input.playback_paused and not self.model.silence_continuation_playback_backpressured():
+            self.tool_input.wake()
         deferred = self._active_deferred_silence()
         if deferred is None or not deferred.playback_backpressured:
             return
@@ -3168,6 +3231,7 @@ class DuplexSessionRunner:
         # Set only once the cancel is accepted: a rejected cancel seals nothing.
         if event_type == "response.cancel":
             session.capture_epoch_cause = "truncated_cancel"
+        self.tool_input.clear()
         if event_type != "input.cancel" and await self._interrupt_resident_response(reason=cancel_reason):
             return
         had_unbuffered_append = model_state.input_since_commit and not model_state.audio_buffer.has_pending()
