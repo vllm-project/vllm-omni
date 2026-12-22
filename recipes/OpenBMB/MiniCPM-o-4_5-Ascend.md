@@ -50,5 +50,7 @@ speculative_config:
   draft_tensor_parallel_size: 1
 ```
 
-DSpark can accelerate ordinary chat generation. Native duplex requests use
-their session sampler and skip drafts.
+DSpark can accelerate ordinary chat generation. For native duplex DSpark,
+use a dedicated endpoint with synchronous MRv2 Thinker scheduling
+(`async_scheduling: false`). The session sampler verifies deterministic
+drafts. Keep ordinary chat requests on a separate endpoint.
