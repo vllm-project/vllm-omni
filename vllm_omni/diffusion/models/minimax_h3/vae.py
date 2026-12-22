@@ -142,6 +142,20 @@ def _load_component_config(component_path: str) -> dict[str, Any]:
     return config
 
 
+MINIMAX_H3_VAE_BUILD_FP32_KEY = "minimax_h3_vae_build_fp32"
+
+
+def resolve_minimax_h3_vae_build_fp32(additional_config: Mapping[str, object] | None) -> bool:
+    value = (additional_config or {}).get(MINIMAX_H3_VAE_BUILD_FP32_KEY, False)
+    if type(value) is not bool:
+        raise ValueError(f"{MINIMAX_H3_VAE_BUILD_FP32_KEY} must be a boolean")
+    return value
+
+
+def _vae_build_dtype(build_fp32: bool) -> AbstractContextManager:
+    return set_default_torch_dtype(torch.float32) if build_fp32 else nullcontext()
+
+
 def _load_remote_component(
     component_path: str,
     config: dict[str, Any],
@@ -422,6 +436,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        build_fp32: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -451,7 +466,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if self.encode_only:
             self.remote = _load_video_vae_encoder(component_path, self.config_dict)
         else:
-            self.remote = _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
+            with _vae_build_dtype(build_fp32):
+                self.remote = _load_remote_component(
+                    component_path, self.config_dict, trust_remote_code=trust_remote_code
+                )
             if self.decode_only:
                 _remove_modules(self.remote.model, ("encoder", "quant_conv"))
             if lightvae_decoder_path is not None:
@@ -1563,6 +1581,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         pin_memory: bool = True,
         trust_remote_code: bool = False,
         additional_config: dict[str, Any] | None = None,
+        build_fp32: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -1575,7 +1594,10 @@ class MiniMaxH3AudioVAE(nn.Module):
         if self.encode_only:
             self.remote = _load_audio_vae_encoder(component_path, self.config_dict)
         else:
-            self.remote = _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
+            with _vae_build_dtype(build_fp32):
+                self.remote = _load_remote_component(
+                    component_path, self.config_dict, trust_remote_code=trust_remote_code
+                )
             if self.decode_only:
                 _remove_modules(self.remote.model, ("encoder", "pre_block", "mean_proj"))
         # The checkpoint's audio VAE contract is FP32 for both reference

@@ -110,6 +110,24 @@ outputs were byte-identical and full decode passed. This is evidence for host
 CPU response encoding. Actual gains depend on the CPU and runtime, and should
 not be interpreted as GPU, DiT, or stage 0 speedups.
 
+## FP32 VAE construction
+
+The loader constructs the pipeline under the engine's BF16 default dtype, so the
+video and audio VAEs, whose checkpoint contract is FP32, are first built in BF16
+and only then cast to FP32: their FP32 weights and construction-time constants,
+such as the audio VAE's BigVGAN anti-aliasing filters, are rounded on the way.
+`--additional-config '{"minimax_h3_vae_build_fp32": true}'` builds both VAEs
+under an FP32 default dtype instead, for reference encoding and for video and
+audio decoding. It is off by default, which keeps existing outputs unchanged.
+A separate encoder stage and file-backed VAE offload already encode references
+with encode-only VAEs built in FP32, so there the option only changes decoding.
+In the disaggregated pipelines it acts in the stage that builds the VAE
+decoders: stage 1 of `minimax_h3_disaggregated`, stage 2 of
+`minimax_h3_disaggregated_decode`. Video decoding does not use the native
+decoder weights when an NVFP4 decoder (`video_vae_decoder`, or
+`vae_decoder_nvfp4/decoder-nvfp4.safetensors` in the model directory) or
+`lightvae_decoder_path` replaces them.
+
 ## Start a server
 
 Pass the repository ID directly. The pipeline uses `FL2VA` for model discovery
