@@ -1,0 +1,505 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""CPU tests for benchmarks/duplex_computer_use: the scorer, and every path against a scripted server."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from PIL import Image
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks.duplex_computer_use import cli, paths, voice  # noqa: E402
+from benchmarks.duplex_computer_use.episode import CORRECTION, FIRST, FOLLOW_UP, Episode  # noqa: E402
+from benchmarks.duplex_computer_use.paths import PATHS, PathOptions, World  # noqa: E402
+from benchmarks.duplex_computer_use.report import aggregate, markdown  # noqa: E402
+from benchmarks.duplex_computer_use.screen import (  # noqa: E402
+    COLOURS,
+    HEIGHT,
+    WIDTH,
+    Screen,
+    is_unreadable_click,
+    parse_click_arguments,
+    parse_clicks,
+)
+from benchmarks.duplex_computer_use.voice import longest_pause_s  # noqa: E402
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+FOLLOW_UPS = (1, 1)
+SPEECH = {colour: 1000 * (index + 1) for index, colour in enumerate(COLOURS)}
+
+
+def test_click_parser_reads_complete_clicks_only():
+    assert parse_clicks("click(500, 1000) then Click( x=250.0 , y=0 )") == [(320.0, 480.0), (160.0, 0.0)]
+    assert parse_clicks("click(50") == parse_clicks("I would click the blue square") == []
+    assert parse_click_arguments('{"x": 1000, "y": 500}') == (640.0, 240.0)
+    for bad in ('{"x": 1}', "[1, 2]", "nonsense", None, '{"x": "left", "y": 2}'):
+        assert parse_click_arguments(bad) is None
+
+
+@pytest.mark.parametrize("text", ["click 5 00, 37 5", "click at 500, 300", "click(x: 500, y: 300)"])
+def test_a_click_in_another_format_is_unreadable(text):
+    assert is_unreadable_click(text)
+    assert not is_unreadable_click("I will click the blue square, then click(500, 300)")
+
+
+def test_every_square_moves_and_squares_never_overlap():
+    screen = Screen(3)
+    for _ in range(200):
+        before = dict(screen.centres)
+        screen.advance()
+        for colour, (x, y) in screen.centres.items():
+            assert screen.square_at(x, y) == colour
+            assert screen.square_at(*before[colour]) != colour
+            assert 0 < x < WIDTH and 0 < y < HEIGHT
+
+
+def _miss_point(episode: Episode) -> tuple[float, float]:
+    """An empty point of both the current and the previous layout."""
+    for x in range(1, WIDTH, 40):
+        for y in range(1, HEIGHT, 40):
+            if episode.screen.square_at(x, y) is None and episode.screen.square_at(x, y, previous=True) is None:
+                return x, y
+    raise AssertionError("no empty point")
+
+
+def test_episode_names_every_click_and_times_out():
+    episode = Episode(1, timeout_s=10.0, follow_ups=FOLLOW_UPS)
+    first, second = episode.first_colour, episode.second_colour
+    other = next(colour for colour in COLOURS if colour not in {first, second})
+    centre = lambda colour: episode.screen.centres[colour]  # noqa: E731
+
+    assert episode.wants_speech == first
+    assert episode.click(*centre(first), 1.0) == "before_instruction"
+    episode.speak(ends_at=5.0)
+    assert episode.click(*centre(other), 4.0) == episode.click(*centre(first), 4.5) == "during_speech"
+    assert episode.click(*centre(other), 6.0) == "wrong_square"
+    assert episode.click(*_miss_point(episode), 6.5) == "empty"
+    old = centre(first)
+    assert episode.click(*old, 7.0) == "hit"
+    assert episode.click(*old, 7.5) == ("stale_position" if episode.screen.square_at(*old) != first else "hit")
+    episode.tick(17.0)
+
+    assert episode.wants_speech == second
+    episode.speak(ends_at=20.0)
+    assert episode.click(*centre(first), 19.0) == "during_speech"
+    assert episode.click(*centre(first), 21.0) == "old_target"
+    assert episode.click(*centre(second), 22.0) == "hit"
+    assert episode.click(*centre(second), 25.0) == "hit"
+    assert episode.done
+    assert episode.click(1, 1, 26.0) == "after_end"
+
+    assert [(t.kind, t.opened_at, t.closed_at, t.hit) for t in episode.opportunities] == [
+        (FIRST, 5.0, 7.0, True),
+        (FOLLOW_UP, 7.0, 17.0, False),
+        (CORRECTION, 20.0, 22.0, True),
+        (FOLLOW_UP, 22.0, 25.0, True),
+    ]
+    assert [t.clicks for t in episode.opportunities] == [
+        ["wrong_square", "empty", "hit"],
+        ["stale_position"],
+        ["old_target", "hit"],
+        ["hit"],
+    ]
+
+
+def test_a_late_click_after_the_deadline_does_not_rescue_the_target():
+    episode = Episode(1, timeout_s=2.0, follow_ups=FOLLOW_UPS)
+    episode.speak(ends_at=0.0)
+    target = episode.screen.centres[episode.first_colour]
+    assert episode.click(*target, 2.5) == "stale_position"
+    assert not episode.opportunities[0].hit
+
+
+def _baseline(name: str, tmp_path: Path, trials: int) -> dict:
+    code = cli.main(["run", "--path", name, "--output-dir", str(tmp_path / name), "--trials", str(trials)])
+    assert code == 0
+    return json.loads((tmp_path / name / "result.json").read_text())
+
+
+def test_baselines_bound_the_score(tmp_path, capsys):
+    oracle, chance = _baseline("oracle", tmp_path, 20), _baseline("random", tmp_path, 150)
+    for kind, count in ((FIRST, 20), (FOLLOW_UP, 100), (CORRECTION, 20)):
+        row = oracle["summary"]["kinds"][kind]
+        assert (row["targets"], row["hits"], row["first_click_right"]) == (count, count, 1.0)
+        assert row["hit_latency_p50_s"] == pytest.approx(1.0)
+        row = chance["summary"]["kinds"][kind]
+        assert row["hits"] / row["targets"] > 0.8
+        assert row["first_click_right"] == pytest.approx(0.25, abs=0.08)
+
+    capsys.readouterr()
+    assert cli.main(["report", *(str(tmp_path / name / "result.json") for name in ("oracle", "random"))]) == 0
+    table = capsys.readouterr().out
+    assert "| oracle | a timer | first action | 20/20 | 100% (84% to 100%) | 1.0 | 1.00 s |" in table
+
+
+def test_targets_a_broken_session_never_reached_are_misses():
+    episode = Episode(1, follow_ups=FOLLOW_UPS)
+    episode.speak(ends_at=0.0)
+    episode.click(*episode.screen.centres[episode.first_colour], 2.0)
+    trial = {"failure": "closed", "opportunities": [t.as_dict() for t in episode.opportunities], "trace": []}
+    summary = aggregate([trial], follow_ups=FOLLOW_UPS)
+    assert summary["failed_trials"] == 1
+    assert [(row["hits"], row["misses"]) for row in summary["kinds"].values()] == [(1, 0), (0, 2), (0, 1)]
+    assert summary["kinds"][FOLLOW_UP]["time_to_hit_p50_s"] is None
+    result = {"config": {"path": "p", "follow_up_trigger": "t", "timeout_s": 10.0}, "summary": summary}
+    assert "> 10 s" in markdown([result])
+
+
+def test_longest_pause_counts_the_edges():
+    loud, quiet = np.full(1600, 5000, "<i2").tobytes(), bytes(2 * 4800)
+    assert longest_pause_s(loud + quiet + loud) == pytest.approx(0.3)
+    assert longest_pause_s(loud + quiet) == pytest.approx(0.3)
+
+
+def test_recordings_are_reused_and_a_foreign_one_has_no_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(voice, "_synthesize", lambda text: np.full(400 + len(text), 5000, "<i2").tobytes())
+    _, made = voice.load_voice(tmp_path)
+    assert made["correction-red.wav"]["text"] == "Now click the red square instead."
+    voice.write_pcm16_wav(tmp_path / "correction-red.wav", bytes([1, 60]) * 900, sample_rate_hz=paths.SAMPLE_RATE)
+    pcm, reused = voice.load_voice(tmp_path)
+    assert pcm["correction"]["red"] == bytes([1, 60]) * 900
+    assert reused["correction-red.wav"]["text"] is None
+    assert {**reused, "correction-red.wav": None} == {**made, "correction-red.wav": None}
+
+
+@pytest.mark.parametrize(("option", "count"), [("--trials", "0"), ("--trials", "-1"), ("--warmup", "-1")])
+def test_a_run_cannot_lose_its_scored_trials(option, count, tmp_path):
+    with pytest.raises(SystemExit):
+        cli.main(["run", "--path", "oracle", option, count, "--output-dir", str(tmp_path)])
+
+
+def _find(jpeg_base64: str, colour: str) -> tuple[int, int]:
+    pixels = np.asarray(Image.open(io.BytesIO(base64.b64decode(jpeg_base64.split(",", 1)[-1]))), dtype=int)
+    rows, columns = np.nonzero(np.abs(pixels - np.array(COLOURS[colour])).sum(axis=2) < 90)
+    return round(columns.mean() * 1000 / WIDTH), round(rows.mean() * 1000 / HEIGHT)
+
+
+class _ScriptedServer:
+    """Sees only what a model would: the frames, and speech whose loudness names the colour."""
+
+    def __init__(self) -> None:
+        self.events: asyncio.Queue[str] = asyncio.Queue()
+        self.sent: list[dict] = []
+        self.colour: str | None = None
+        self.loud = False
+        self.clicked: tuple[int, int] | None = None
+        self.audio_us = 0
+        self.responses = 0
+
+    async def connect(self, url: str) -> _ScriptedServer:
+        assert "duplex=1" in url
+        return self
+
+    async def recv(self) -> str:
+        return await self.events.get()
+
+    async def close(self) -> None:
+        pass
+
+    def emit(self, type_: str, **fields) -> None:
+        self.events.put_nowait(json.dumps({"type": type_, **fields}))
+
+    async def send(self, raw: str) -> None:
+        message = json.loads(raw)
+        self.sent.append(message)
+        if message["type"] == "session.update":
+            self.emit("session.created", session={"id": "s", **message["session"]})
+        elif message["type"] == "session.close":
+            self.emit("session.closed", reason="client")
+        else:
+            self.handle(message)
+
+    def hear(self, message: dict) -> None:
+        samples = np.frombuffer(base64.b64decode(message.get("audio") or ""), dtype="<i2")
+        if not samples.size:
+            return
+        self.audio_us += samples.size * 1_000_000 // 16_000
+        self.loud = bool(samples[-1])
+        if peak := int(samples.max()):
+            self.colour = next(colour for colour, level in SPEECH.items() if level == peak)
+
+    def next_click(self, frame: str) -> tuple[int, int] | None:
+        if self.colour is None or self.loud:
+            return None
+        point = _find(frame, self.colour)
+        if point == self.clicked:
+            return None
+        self.clicked = point
+        return point
+
+    def respond(self, *, text: str | None = None, call: tuple[str, dict] | None = None) -> None:
+        self.responses += 1
+        rid = f"r{self.responses}"
+        self.emit("response.created", response={"id": rid})
+        if text is not None:
+            half = len(text) // 2
+            for delta in (text[:half], text[half:]):
+                self.emit("response.output_text.delta", response_id=rid, delta=delta)
+        if call is not None:
+            item = {"type": "function_call", "call_id": f"c{rid}", "name": call[0], "arguments": json.dumps(call[1])}
+            self.emit("response.output_item.done", response_id=rid, item=item)
+        self.emit("response.done", response={"id": rid, "status": "completed"})
+
+    def handle(self, message: dict) -> None:
+        raise NotImplementedError
+
+
+class _NativeServer(_ScriptedServer):
+    def __init__(self, act) -> None:
+        super().__init__()
+        self.act = act
+
+    def handle(self, message: dict) -> None:
+        if message["type"] != "input_audio_buffer.append":
+            return
+        self.hear(message)
+        if not (frames := message.get("video_frames")):
+            return
+        decision = self.act(self, frames[0]) or "listen"
+        receipt = {"audio_end_us": self.audio_us, "decision": decision}
+        if not message.get("audio"):
+            receipt |= {"modality": "vision", "request_event_id": message["event_id"]}
+        self.emit("input_audio_buffer.unit_done", **receipt)
+
+
+def _click_in_text(server: _ScriptedServer, frame: str) -> str | None:
+    if (point := server.next_click(frame)) is None:
+        return None
+    server.respond(text=f"click({point[0]}, {point[1]})")
+    return "speak"
+
+
+def _click_in_delegate(server: _ScriptedServer, frame: str) -> str | None:
+    if (point := server.next_click(frame)) is None:
+        return None
+    server.respond(call=("delegate", {"query": f"click({point[0]}, {point[1]})"}))
+    return "delegate"
+
+
+class _TurnServer(_ScriptedServer):
+    """Server VAD and a tool loop. The first answer after each turn is words, to exercise the re-prompt."""
+
+    def __init__(self, drop_request: int = 0) -> None:
+        super().__init__()
+        self.images: dict[str, str] = {}
+        self.outputs_open = 0
+        self.requests = 0
+        self.drop_request = drop_request
+
+    def handle(self, message: dict) -> None:
+        if message["type"] == "input_audio_buffer.append":
+            was_loud = self.loud
+            self.hear(message)
+            if self.loud and not was_loud:
+                self.emit("input_audio_buffer.speech_started")
+            elif was_loud and not self.loud:
+                self.emit("input_audio_buffer.speech_stopped")
+                self.respond(text="On it.")
+        elif message["type"] == "conversation.item.create":
+            item = message["item"]
+            if item["type"] == "function_call_output":
+                self.outputs_open -= 1
+                return
+            assert self.outputs_open == 0, "an image landed between a call and its result"
+            self.images[item["id"]] = item["content"][0]["image_url"]
+        elif message["type"] == "response.create":
+            assert self.outputs_open == 0 and self.colour is not None
+            self.requests += 1
+            if self.requests == self.drop_request:
+                return
+            x, y = _find(list(self.images.values())[-1], self.colour)
+            self.outputs_open += 1
+            self.respond(call=("click", {"x": x, "y": y}))
+
+
+def _voice() -> dict[str, dict[str, bytes]]:
+    tone = {colour: np.full(4800, level, "<i2").tobytes() for colour, level in SPEECH.items()}
+    return {"first": tone, "correction": tone}
+
+
+def _play(path: str, server: _ScriptedServer, monkeypatch, *, timeout_s: float = 3.0, **kwargs) -> tuple[World, dict]:
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.2)
+    options = PathOptions(
+        url="ws://test/v1/realtime",
+        model="m",
+        frame_interval_ms=200,
+        reprompt_s=0.1,
+        frame_mode=kwargs.pop("frame_mode", "paired"),
+    )
+    world = World(Episode(7, timeout_s=timeout_s, follow_ups=FOLLOW_UPS))
+    session = PATHS[path](options, world, connect=server.connect, **kwargs)
+    asyncio.run(asyncio.wait_for(session.run(_voice()), 30))
+    trial = {"failure": None, "opportunities": [t.as_dict() for t in world.episode.opportunities], "trace": world.trace}
+    json.dumps(trial)
+    return world, aggregate([trial], follow_ups=FOLLOW_UPS)
+
+
+@pytest.mark.parametrize("frame_mode", ["paired", "standalone"])
+@pytest.mark.parametrize(("path", "act"), [("minicpmo", _click_in_text), ("sage", _click_in_delegate)])
+def test_native_paths_hit_every_target_and_name_the_frame(path, act, frame_mode, monkeypatch):
+    server = _NativeServer(act)
+    world, summary = _play(path, server, monkeypatch, frame_mode=frame_mode)
+    assert summary["clicks"]["outcomes"] == {"hit": 4, "during_speech": 1}
+    assert all(row["first_click_right"] == 1.0 for row in summary["kinds"].values())
+    clicks = [row for row in world.trace if row["kind"] == "click" and row["outcome"] == "hit"]
+    assert [click["unit_frame_layout"] for click in clicks] == [click["layout"] for click in clicks] == [0, 1, 2, 3]
+    assert all(0 <= click["unit_frame_age_s"] < 0.2 for click in clicks)
+    if path == "sage":
+        outputs = [m["item"]["output"] for m in server.sent if m["type"] == "conversation.item.create"]
+        assert set(outputs) == {"ok"}
+
+
+def test_silent_model_misses_everything_without_failing(monkeypatch):
+    _, summary = _play("minicpmo", _NativeServer(lambda server, frame: None), monkeypatch, timeout_s=0.3)
+    assert summary["failed_trials"] == 0
+    assert [row["misses"] for row in summary["kinds"].values()] == [1, 2, 1]
+
+
+def test_planner_clicks_on_its_own_frames_and_a_new_delegate_replaces_the_task(monkeypatch):
+    delegated: list[str] = []
+
+    def act(server: _ScriptedServer, frame: str) -> str | None:
+        if server.loud or server.colour is None or server.colour in delegated:
+            return None
+        delegated.append(server.colour)
+        server.respond(call=("delegate", {"query": f"click the {server.colour} square"}))
+        return "delegate"
+
+    async def create(*, model, messages, **kwargs):
+        image, text = messages[0]["content"]
+        await asyncio.sleep(0.05)
+        colour = next(colour for colour in COLOURS if f"the {colour} square" in text["text"])
+        x, y = _find(image["image_url"]["url"], colour)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=f"click({x}, {y})"))])
+
+    planner = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    server = _NativeServer(act)
+    world, summary = _play("sage-planner", server, monkeypatch, planner=planner)
+    assert [row["hits"] for row in summary["kinds"].values()] == [1, 2, 1]
+    assert [row["text"] for row in world.trace if row["kind"] == "delegated_task"] == [
+        f"click the {world.episode.first_colour} square",
+        f"click the {world.episode.second_colour} square",
+    ]
+    assert {row["source"] for row in world.trace if row["kind"] == "click"} == {"planner"}
+
+
+def test_qwen_path_loops_on_fresh_images_and_counts_reprompts(monkeypatch):
+    server = _TurnServer()
+    _, summary = _play("qwen-vad", server, monkeypatch)
+    assert [row["hits"] for row in summary["kinds"].values()] == [1, 2, 1]
+    assert summary["reprompts"] == 2
+    assert summary["errors"] == 0
+    assert "conversation.item.delete" not in {message["type"] for message in server.sent}
+
+
+def test_qwen_path_asks_again_when_the_server_drops_a_request(monkeypatch):
+    _, summary = _play("qwen-vad", _TurnServer(drop_request=2), monkeypatch)
+    assert [row["hits"] for row in summary["kinds"].values()] == [1, 2, 1]
+    assert summary["errors"] == 1
+
+
+def test_a_click_sage_says_aloud_is_not_an_action(monkeypatch):
+    world, summary = _play("sage", _NativeServer(_click_in_text), monkeypatch, timeout_s=0.3)
+    assert summary["clicks"]["outcomes"] == {}
+    assert "unusable_action" in {row["kind"] for row in world.trace}
+
+
+def test_a_click_in_the_wrong_format_is_counted(monkeypatch):
+    def act(server: _ScriptedServer, frame: str) -> str | None:
+        if (point := server.next_click(frame)) is None:
+            return None
+        server.respond(text=f"click {' '.join(str(point[0]))}, {' '.join(str(point[1]))}")
+        return "speak"
+
+    world, summary = _play("minicpmo", _NativeServer(act), monkeypatch, timeout_s=0.5)
+    assert summary["clicks"]["total"] == 0
+    assert summary["unusable_actions"] == sum(row["kind"] == "unusable_action" for row in world.trace) > 0
+
+
+def test_each_path_keeps_the_default_instructions_of_its_model():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexPolicy
+    from vllm_omni.model_executor.models.sage_interaction.duplex.delegation import SAGE_INTERACTION_DEFAULT_INSTRUCTIONS
+
+    default, _ = MiniCPMO45DuplexPolicy.session_context_texts(None, False)
+    prompt, _ = MiniCPMO45DuplexPolicy.session_context_texts(PATHS["minicpmo"].instructions, False)
+    assert prompt.startswith(default + "\n\n")
+    for path in ("sage", "sage-planner"):
+        assert PATHS[path].instructions.startswith(SAGE_INTERACTION_DEFAULT_INSTRUCTIONS + "\n\n")
+
+
+def test_a_dead_planner_fails_the_trial(monkeypatch):
+    async def create(**kwargs):
+        raise ConnectionError("no planner here")
+
+    monkeypatch.setattr(paths.SagePlannerPath, "idle_s", 0.01)
+    planner = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    with pytest.raises(ConnectionError, match="no planner here"):
+        _play("sage-planner", _NativeServer(_click_in_delegate), monkeypatch, planner=planner)
+
+
+def test_a_session_that_stops_taking_audio_times_out(monkeypatch):
+    async def stuck(self, *args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(paths.DuplexClient, "append_audio", stuck)
+    monkeypatch.setattr(paths, "_SESSION_MARGIN_S", 0.2)
+    with pytest.raises(TimeoutError):
+        _play("minicpmo", _NativeServer(lambda server, frame: None), monkeypatch, timeout_s=0.1)
+
+
+def test_a_dropped_session_is_reported_as_a_failed_trial(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "load_voice", lambda directory: (_voice(), {}))
+    monkeypatch.setattr(paths, "LEAD_IN_S", 0.0)
+    server = _NativeServer(lambda server, frame: server.emit("session.closed", reason="gone"))
+    monkeypatch.setattr(paths.DuplexClient, "_default_connect", lambda self, url: server.connect(url))
+    argv = [
+        "run",
+        "--path",
+        "minicpmo",
+        "--model",
+        "m",
+        "--output-dir",
+        str(tmp_path),
+        "--trials",
+        "1",
+        "--warmup",
+        "0",
+    ]
+    assert cli.main(argv) == 1
+    result = json.loads((tmp_path / "result.json").read_text())
+    assert result["summary"]["failed_trials"] == 1
+    assert result["config"]["instructions"] == PATHS["minicpmo"].instructions
+
+
+@pytest.mark.parametrize("path", sorted(PATHS))
+def test_the_real_plugins_accept_each_session(path):
+    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+    from vllm_omni.engine.duplex.plugin import validate_session_tools
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
+    from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
+    from vllm_omni.model_executor.models.sage_interaction.duplex.plugin import SageInteractionDuplexPlugin
+
+    plugin_type = {"minicpmo": MiniCPMO45DuplexPlugin, "qwen-vad": Qwen3OmniDuplexPlugin}.get(
+        path, SageInteractionDuplexPlugin
+    )
+    plugin = plugin_type(lambda audio, rate, fmt, speed: None)
+    options = PathOptions(url="ws://test", model="m", ref_audio="data:audio/wav;base64,AA==", planner_url="http://test")
+    session = PATHS[path](options, World(Episode(0)))
+    config = DuplexSessionConfig.from_realtime(session.client.config.to_session_payload(model="m"), model="m")
+    plugin.validate_client_extra_body(config.extra_body)
+    validate_session_tools(plugin.capabilities(max_sessions=1), config.extra_body)
+    assert config.instructions == PATHS[path].instructions
+    assert (config.extra_body.get("realtime_turn_detection") is not None) == (path == "qwen-vad")

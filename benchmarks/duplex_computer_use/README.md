@@ -1,0 +1,103 @@
+# Duplex computer use: comparing model paths
+
+A closed-loop client that asks a served model to click coloured squares on a small simulated screen, applies the
+clicks and scores them. It compares three ways to build a realtime computer-use agent on
+`/v1/realtime?duplex=1` (the question comes from [#12492](https://github.com/vllm-project/vllm-omni/issues/12492)):
+
+| `--path` | Who sees the screen | How a click arrives | What starts the next action |
+| --- | --- | --- | --- |
+| `minicpmo` | MiniCPM-o 4.5 | `click(x, y)` in its text, because the server has no tool support for this model | the model |
+| `sage` | Sage-Interaction | a `delegate` call whose query is `click(x, y)` | the model |
+| `sage-planner` | Sage-Interaction hears the user; a vision model behind `/v1/chat/completions` looks at its own screenshots | `click(x, y)` from the planner | the planner loop, until Sage delegates something new |
+| `qwen-vad` | Qwen3-Omni, as image items | a declared `click` tool | server VAD after speech, otherwise the client: tool result, fresh image, `response.create` |
+| `oracle`, `random` | nobody | simulated | a timer; no server needed |
+
+The last column matters when reading the results. A good follow-up score on `sage-planner` or `qwen-vad` shows that
+the loop around the model works, not that the model acts on its own.
+
+## The task
+
+Each trial is one session with its own seed:
+
+1. The user says "Keep clicking the blue square every time it moves."
+2. After a hit, or 10 s without one, all four squares move. This repeats for three silent follow-ups.
+3. The user says "Now click the red square instead." Two silent follow-ups come after it.
+
+That is 7 targets per trial and 105 with the default 15 trials. All paths get the same seeds, recordings, 640x480 frames
+and 0-1000 coordinates, but not the same frame timing (see [Reading the numbers](#reading-the-numbers)). The model never
+gets a target position or a score: every call result is the word `ok`.
+A session's instructions replace the model's default ones, so each path sends that default first, if the model has one,
+and then the task. Colours, layouts and speech are simple on purpose. This measures the realtime loop, not GUI skill on real pages.
+
+## Run it
+
+Check the scorer without a server:
+
+```bash
+python -m benchmarks.duplex_computer_use run --path oracle --output-dir results/oracle
+python -m benchmarks.duplex_computer_use run --path random --output-dir results/random
+```
+
+Then serve a model and run its path. `espeak-ng` makes the recordings; use the same `--voice-dir` for every path.
+You can put your own WAV files there. `result.json` records the checksum of each recording, and its text if this tool
+made it.
+
+```bash
+vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_thinker_only.yaml --port 8099
+
+python -m benchmarks.duplex_computer_use run --path minicpmo --model openbmb/MiniCPM-o-4_5 \
+  --voice-dir results/voice --output-dir results/minicpmo \
+  --note revision=<checkpoint commit> --note vllm_omni=<commit> --note card="<GPU>" --note deploy=<file>
+```
+
+| Path | Deploy file | Extra arguments |
+| --- | --- | --- |
+| `sage` | `sage_interaction.yaml` | `--ref-audio speaker.wav`, because the checkpoint has no default voice |
+| `sage-planner` | `sage_interaction.yaml`, plus any vision model with an OpenAI-compatible API | `--ref-audio`, `--planner-url http://127.0.0.1:8100/v1`, `--planner-model` |
+| `qwen-vad` | `qwen3_omni_duplex.yaml` | none; the server needs `vllm-omni[server-vad]` |
+
+Put several results in one table:
+
+```bash
+python -m benchmarks.duplex_computer_use report results/*/result.json
+```
+
+Each output directory holds `result.json`, `result.md` and one JSON file per trial with every frame, click and server
+event.
+
+## Reading the numbers
+
+- **First click right** is the headline. The `random` baseline clicks the centre of a random square every second. It
+  still hits over 90% of the targets within 10 s, but only 25% of its first clicks are right. The interval counts each
+  session once, because its targets are not independent.
+- **Time to hit** runs from the end of the speech, or from the moment the screen changed for a silent follow-up, to
+  the client holding the complete action. Its P50 is over all targets: a miss counts as slower than every hit. The
+  hit latencies next to it cover hits only, so read them with the hit count. P95 needs 20 hits.
+- Time to hit includes what a user would wait for: 200 ms audio chunks (32 ms for Qwen), a frame every second (a planner or tool
+  loop takes its own frame right away) and, for Qwen, 500 ms of VAD silence. `screen_change_to_frame_p50_s` in
+  `result.json` is the part of a follow-up spent waiting for the next frame.
+- **Click outcomes**: `stale_position` is where the target was before the last move, `old_target` is the first square
+  after the correction, `wrong_square` and `empty` are the rest. The screen ignores clicks made while the user is
+  still speaking, right or wrong: they are listed but not scored.
+- **Unusable replies** are clicks that name numbers but not in the requested format, calls whose arguments hold no
+  click, and clicks Sage says aloud instead of delegating. They are not applied to the screen. A target with neither a
+  click nor an unusable reply is one the model did not act on.
+- **Re-prompts** count how often the client had to ask Qwen again after an answer without a call.
+- Qwen gets a new screenshot when the screen has changed and before each request. All screenshots of a trial stay in
+  its context, up to the server's limit of 200.
+
+## Which frame was behind a click
+
+With unit receipts the client can name the last frame the model had finished in the unit that clicked. A receipt shows
+that the unit finished, not that this frame caused the click. If a click spans two units, it gets the later frame.
+
+| Path | Frame of a click |
+| --- | --- |
+| `minicpmo`, `sage` | from the `speak` or `delegate` receipt that follows the click |
+| `sage-planner` | the screenshot in the planner's request |
+| `qwen-vad` | unknown, the model has no unit receipts |
+
+`--frame-mode paired` (the default) puts each frame in the audio append that completes a second.
+`--frame-mode standalone` sends it as an append without audio, whose receipt names it by `request_event_id`. This adds
+a model unit per frame, so do not put both modes in one table. `--no-unit-receipts` turns the receipts off.

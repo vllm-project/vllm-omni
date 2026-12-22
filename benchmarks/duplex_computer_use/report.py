@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Aggregate trials into one result per path, and results into one table."""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from collections.abc import Mapping, Sequence
+
+from benchmarks.duplex_computer_use.episode import AFTER_END, CORRECTION, FIRST, FOLLOW_UP, HIT, KINDS
+
+_MIN_FOR_P95 = 20
+
+
+def percentile(values: Sequence[float], q: float) -> float | None:
+    ordered = sorted(values)
+    return ordered[math.ceil(q * len(ordered)) - 1] if ordered else None
+
+
+def aggregate(trials: Sequence[Mapping[str, object]], *, follow_ups: tuple[int, int]) -> dict[str, object]:
+    """Score finished and failed trials alike: a target a failed trial never reached is a miss."""
+    per_trial = {FIRST: 1, FOLLOW_UP: sum(follow_ups), CORRECTION: 1}
+    summary: dict[str, object] = {
+        "trials": len(trials),
+        "failed_trials": sum(bool(trial.get("failure")) for trial in trials),
+        "kinds": {
+            kind: _summarize_kind([_of_kind(trial, kind) for trial in trials], expected_per_trial=per_trial[kind])
+            for kind in KINDS
+        },
+    }
+    rows = [row for trial in trials for row in trial["trace"]]
+    clicks = [row for row in rows if row["kind"] == "click" and row["outcome"] != AFTER_END]
+    ages = [row["unit_frame_age_s"] for row in clicks if "unit_frame_age_s" in row]
+    summary["clicks"] = {
+        "total": len(clicks),
+        "outcomes": dict(sorted(Counter(row["outcome"] for row in clicks).items())),
+        "with_known_frame": len(ages),
+        "frame_age_p50_s": percentile(ages, 0.5),
+        "made_on_an_older_layout": sum(
+            "unit_frame_layout" in row and row["unit_frame_layout"] != row["layout"] for row in clicks
+        ),
+    }
+    summary["unusable_actions"] = sum(row["kind"] == "unusable_action" for row in rows)
+    summary["reprompts"] = sum(row["kind"] == "reprompt" for row in rows)
+    summary["errors"] = sum(
+        row["kind"] in {"client_error", "planner_error", "request_unanswered"}
+        or (row["kind"] == "server_event" and row["event"].get("type") == "error")
+        for row in rows
+    )
+    return summary
+
+
+def _of_kind(trial: Mapping[str, object], kind: str) -> list[Mapping[str, object]]:
+    return [target for target in trial["opportunities"] if target["kind"] == kind]
+
+
+def _summarize_kind(trials: Sequence[Sequence[Mapping[str, object]]], *, expected_per_trial: int) -> dict[str, object]:
+    targets = [target for trial in trials for target in trial]
+    expected = len(trials) * expected_per_trial
+    hits = [target for target in targets if target["hit"]]
+    latencies = [target["closed_at"] - target["opened_at"] for target in hits]
+    first_right = [sum(target["clicks"][:1] == [HIT] for target in trial) / expected_per_trial for trial in trials]
+    ranked = [*latencies, *[math.inf] * (expected - len(hits))]
+    frame_waits = [
+        target["first_frame_at"] - target["opened_at"]
+        for target in targets
+        if target["kind"] == FOLLOW_UP and target["first_frame_at"] is not None
+    ]
+    return {
+        "targets": expected,
+        "hits": len(hits),
+        "misses": expected - len(hits),
+        "first_click_right": sum(first_right) / len(trials) if trials else None,
+        "first_click_right_ci95": _interval(first_right),
+        "clicks_per_target": sum(len(target["clicks"]) for target in targets) / expected if expected else None,
+        "hit_latency_mean_s": sum(latencies) / len(latencies) if latencies else None,
+        "hit_latency_p50_s": percentile(latencies, 0.5),
+        "hit_latency_p95_s": percentile(latencies, 0.95) if len(latencies) >= _MIN_FOR_P95 else None,
+        "time_to_hit_p50_s": _finite(percentile(ranked, 0.5)),
+        "screen_change_to_frame_p50_s": percentile(frame_waits, 0.5),
+    }
+
+
+def _finite(value: float | None) -> float | None:
+    """JSON has no infinity; None means that at least half the targets were missed."""
+    return None if value is None or math.isinf(value) else value
+
+
+def _interval(per_trial: Sequence[float]) -> list[float] | None:
+    """95% Wilson interval. A session counts once, because its targets are not independent."""
+    count = len(per_trial)
+    if count < 2:
+        return None
+    z = 1.96
+    share = sum(per_trial) / count
+    middle = share + z * z / (2 * count)
+    spread = z * math.sqrt(share * (1 - share) / count + z * z / (4 * count * count))
+    return [max(0.0, (middle - spread) / (1 + z * z / count)), min(1.0, (middle + spread) / (1 + z * z / count))]
+
+
+def markdown(results: Sequence[Mapping[str, object]]) -> str:
+    """One row per path and kind of target. Every latency stands next to its hit count."""
+    lines = [
+        "| Path | Next action comes from | Target | Hit | First click right (95% CI) | Clicks per target "
+        "| Time to hit, P50 of all targets | Hit latency mean / P50 / P95 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for result in results:
+        config, summary = result["config"], result["summary"]
+        for kind, row in summary["kinds"].items():
+            interval = row["first_click_right_ci95"]
+            interval_text = f" ({interval[0]:.0%} to {interval[1]:.0%})" if interval else ""
+            p50 = row["time_to_hit_p50_s"]
+            lines.append(
+                f"| {config['path']} | {config['follow_up_trigger']} | {kind.replace('_', ' ')} "
+                f"| {row['hits']}/{row['targets']} | {row['first_click_right']:.0%}{interval_text} "
+                f"| {row['clicks_per_target']:.1f} "
+                f"| {f'{p50:.2f} s' if p50 is not None else '> ' + format(config['timeout_s'], 'g') + ' s'} "
+                f"| {' / '.join(_seconds(row[f'hit_latency_{name}_s']) for name in ('mean', 'p50', 'p95'))} |"
+            )
+    lines += [
+        "",
+        "| Path | Clicks | Outcomes | Unusable replies | Re-prompts | Errors | Failed trials "
+        "| Clicks tied to a frame | Frame age P50 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for result in results:
+        summary, clicks = result["summary"], result["summary"]["clicks"]
+        outcomes = ", ".join(f"{name.replace('_', ' ')} {count}" for name, count in clicks["outcomes"].items())
+        lines.append(
+            f"| {result['config']['path']} | {clicks['total']} | {outcomes or '-'} | {summary['unusable_actions']} "
+            f"| {summary['reprompts']} | {summary['errors']} | {summary['failed_trials']}/{summary['trials']} "
+            f"| {clicks['with_known_frame']} | {_seconds(clicks['frame_age_p50_s'])} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _seconds(value: float | None) -> str:
+    return "-" if value is None else f"{value:.2f} s"
