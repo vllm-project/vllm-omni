@@ -40,18 +40,18 @@ from tests.model_tests.model_builders.model_params import (
 )
 from tests.model_tests.model_settings import MODEL_TEST_SETTINGS
 from tests.model_tests.validators import (
-    get_offline_images,
-    get_offline_videos,
-    get_online_images,
-    get_online_omni_response,
-    get_online_videos,
+    extract_offline_diffusion_audio,
+    extract_offline_images,
+    extract_offline_omni_audio,
+    extract_offline_text,
+    extract_offline_videos,
+    extract_online_http_audio,
+    extract_online_images,
+    extract_online_omni_audio,
+    extract_online_text,
+    extract_online_videos,
     validate_audio_determinism,
     validate_image_gen_determinism,
-    validate_images,
-    validate_offline_speech,
-    validate_speech,
-    validate_text_choices,
-    validate_video_frames,
     validate_video_gen_determinism,
 )
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
@@ -63,7 +63,7 @@ PROMPT = "Dummy prompt"
 INPUT_IMAGE = Image.new("RGB", IMAGE_DIMS)
 
 OMNI_TEXT_PROMPT = "Hello, briefly describe yourself."
-OMNI_SPEECH_PROMPT = "Say: hello world"
+OMNI_AUDIO_PROMPT = "Say: hello world"
 
 
 @dataclass
@@ -157,12 +157,7 @@ def _build_online_image_edits_request(model: str, num_images: int) -> dict[str, 
 ### Offline task runners
 def _run_offline_text(inputs: OfflineTaskInputs, n: int = 1):
     outputs = _generate(inputs, {"prompt": OMNI_TEXT_PROMPT, "modalities": ["text"]})
-    assert len(outputs) == 1
-    choices = outputs[0].outputs
-    validate_text_choices(choices, n)
-    for choice in choices:
-        assert choice.text is not None and len(choice.token_ids) > 0
-    return [list(choice.token_ids) for choice in choices]
+    return extract_offline_text(outputs, n)
 
 
 def run_text_to_text(inputs: OfflineTaskInputs):
@@ -171,18 +166,17 @@ def run_text_to_text(inputs: OfflineTaskInputs):
 
 def run_text_to_image(inputs: OfflineTaskInputs):
     """Run and validate a text to image request."""
-    validate_images(get_offline_images(_run_offline_t2i(inputs)))
+    extract_offline_images(_run_offline_t2i(inputs))
 
 
 def run_image_to_image(inputs: OfflineTaskInputs):
     """Run and validate an image to image request."""
-    validate_images(get_offline_images(_run_offline_with_image(inputs)))
+    extract_offline_images(_run_offline_with_image(inputs))
 
 
 def run_text_to_video(inputs: OfflineTaskInputs):
     """Run and validate a text to video request."""
-    frames = get_offline_videos(_run_offline_t2v(inputs))
-    validate_video_frames(frames, inputs.sampling_params)
+    extract_offline_videos(_run_offline_t2v(inputs), inputs.sampling_params)
 
 
 def run_image_to_video(inputs: OfflineTaskInputs):
@@ -196,12 +190,10 @@ def run_image_to_video(inputs: OfflineTaskInputs):
     without one (SANA-Video I2V) set check_i2v_t2v_divergence=False: a dropped
     image raises instead of silently degrading, so the T2V comparison is moot.
     """
-    i2v_video = get_offline_videos(_run_offline_with_image(inputs))
-    validate_video_frames(i2v_video, inputs.sampling_params)[0]
+    i2v_video = extract_offline_videos(_run_offline_with_image(inputs), inputs.sampling_params)[0]
     if not inputs.check_i2v_t2v_divergence:
         return
-    t2v_video = get_offline_videos(_run_offline_t2v(inputs))
-    validate_video_frames(t2v_video, inputs.sampling_params)[0]
+    t2v_video = extract_offline_videos(_run_offline_t2v(inputs), inputs.sampling_params)[0]
 
     assert not np.array_equal(i2v_video, t2v_video), (
         "I2V output is identical to T2V output with the same seed and prompt; "
@@ -211,17 +203,11 @@ def run_image_to_video(inputs: OfflineTaskInputs):
 
 def _run_offline_audio(inputs: OfflineTaskInputs):
     if not isinstance(inputs.sampling_params[0], OmniDiffusionSamplingParams):
-        outputs = _generate(inputs, {"prompt": OMNI_SPEECH_PROMPT, "modalities": ["audio"]})
-        return validate_offline_speech(outputs)
+        outputs = _generate(inputs, {"prompt": OMNI_AUDIO_PROMPT, "modalities": ["audio"]})
+        return extract_offline_omni_audio(outputs)
 
     outputs = _generate(inputs, {"prompt": PROMPT})
-    assert len(outputs) == 1
-    audio = outputs[0].multimodal_output["audio"]
-    assert getattr(audio, "numel", lambda: len(audio))() > 0
-    sample_rate = outputs[0].multimodal_output.get("audio_sample_rate", outputs[0].multimodal_output.get("sr"))
-    assert sample_rate is not None
-    assert int(sample_rate) > 0
-    return audio
+    return extract_offline_diffusion_audio(outputs)
 
 
 def run_text_to_audio(inputs: OfflineTaskInputs):
@@ -238,11 +224,12 @@ def run_determinism(inputs: OfflineTaskInputs, task_type: ModelTasks):
         return
     if task_type in (ModelTasks.TEXT_TO_IMAGE, ModelTasks.IMAGE_TO_IMAGE):
         run = _run_offline_t2i if task_type == ModelTasks.TEXT_TO_IMAGE else _run_offline_with_image
-        validate_image_gen_determinism(get_offline_images(run(inputs)), get_offline_images(run(inputs)))
+        validate_image_gen_determinism(extract_offline_images(run(inputs)), extract_offline_images(run(inputs)))
     elif task_type in (ModelTasks.TEXT_TO_VIDEO, ModelTasks.IMAGE_TO_VIDEO):
         run = _run_offline_t2v if task_type == ModelTasks.TEXT_TO_VIDEO else _run_offline_with_image
         validate_video_gen_determinism(
-            inputs.sampling_params, get_offline_videos(run(inputs)), get_offline_videos(run(inputs))
+            extract_offline_videos(run(inputs), inputs.sampling_params),
+            extract_offline_videos(run(inputs), inputs.sampling_params),
         )
     else:
         raise ValueError(f"Task type {task_type} is not yet supported for determinism checks")
@@ -257,10 +244,10 @@ def run_multi_output(inputs: OfflineTaskInputs, task_type: ModelTasks):
         _run_offline_text(inputs, n=2)
     elif task_type in (ModelTasks.TEXT_TO_IMAGE, ModelTasks.IMAGE_TO_IMAGE):
         run = _run_offline_t2i if task_type == ModelTasks.TEXT_TO_IMAGE else _run_offline_with_image
-        validate_images(get_offline_images(run(inputs)), expected_n=2)
+        extract_offline_images(run(inputs), expected_n=2)
     elif task_type in (ModelTasks.TEXT_TO_VIDEO, ModelTasks.IMAGE_TO_VIDEO):
         run = _run_offline_t2v if task_type == ModelTasks.TEXT_TO_VIDEO else _run_offline_with_image
-        validate_video_frames(get_offline_videos(run(inputs)), inputs.sampling_params, expected_n=2)
+        extract_offline_videos(run(inputs), inputs.sampling_params, expected_n=2)
     else:
         raise ValueError(f"Task type {task_type} is not yet supported for multi-output checks")
 
@@ -289,23 +276,20 @@ def _run_online_audio(server: OmniServer, client: OnlineOmniClient, model_type: 
         responses = client.send_omni_request(
             {
                 "model": server.model,
-                "messages": dummy_messages_from_mix_data(content_text=OMNI_SPEECH_PROMPT),
+                "messages": dummy_messages_from_mix_data(content_text=OMNI_AUDIO_PROMPT),
                 "modalities": ["audio"],
                 "extra_body": QWEN3_OMNI_MOE_AUDIO_EXTRA_BODY,
             }
         )
-        return validate_speech(get_online_omni_response(responses))
+        return extract_online_omni_audio(responses)
 
     if model_type == ModelTypeMarker.TTS:
-        body = {"model": server.model, "input": OMNI_SPEECH_PROMPT, **TTS_AUDIO_PARAMS}
+        body = {"model": server.model, "input": OMNI_AUDIO_PROMPT, **TTS_AUDIO_PARAMS}
         results = client.send_audio_speech_http_request({"json": body})
     else:
         body = {"model": server.model, "input": PROMPT, **DIFFUSION_AUDIO_PARAMS}
         results = client.send_audio_generate_http_request({"json": body})
-    assert len(results) == 1
-    assert results[0].status_code == 200
-    assert results[0].content
-    return results[0].content
+    return extract_online_http_audio(results)
 
 
 def run_online_text_to_audio(server: OmniServer, client: OnlineOmniClient, model_name: str):
@@ -315,11 +299,11 @@ def run_online_text_to_audio(server: OmniServer, client: OnlineOmniClient, model
 ### Online task runners
 def run_online_text_to_image(server: OmniServer, client: OnlineOmniClient, _model_name: str):
     """Run and validate a text to image request through the server."""
-    validate_images(get_online_images(_run_online_t2i(server, client)))
+    extract_online_images(_run_online_t2i(server, client))
 
 
 def run_online_image_to_image(server: OmniServer, client: OnlineOmniClient, model_name: str):
-    validate_images(get_online_images(_run_online_i2i(server, client)))
+    extract_online_images(_run_online_i2i(server, client))
 
     # Every I2I pipeline gets a single-image edit. Only test rejection when
     # the server enforces a limit (see _get_max_edit_input_images).
@@ -381,13 +365,13 @@ def run_online_determinism(
         )
     elif task_type == ModelTasks.TEXT_TO_IMAGE:
         validate_image_gen_determinism(
-            get_online_images(_run_online_t2i(server, client)),
-            get_online_images(_run_online_t2i(server, client)),
+            extract_online_images(_run_online_t2i(server, client)),
+            extract_online_images(_run_online_t2i(server, client)),
         )
     elif task_type == ModelTasks.IMAGE_TO_IMAGE:
         validate_image_gen_determinism(
-            get_online_images(_run_online_i2i(server, client)),
-            get_online_images(_run_online_i2i(server, client)),
+            extract_online_images(_run_online_i2i(server, client)),
+            extract_online_images(_run_online_i2i(server, client)),
         )
     elif task_type in (ModelTasks.TEXT_TO_VIDEO, ModelTasks.IMAGE_TO_VIDEO):
         pytest.skip(f"Online determinism isn't supported for {task_type}.")
@@ -408,15 +392,9 @@ def run_online_multi_output(server: OmniServer, client: OnlineOmniClient, task_t
     elif task_type == ModelTasks.TEXT_TO_TEXT:
         _run_online_text(server, client, n=2)
     elif task_type == ModelTasks.TEXT_TO_IMAGE:
-        validate_images(
-            get_online_images(_run_online_t2i(server, client, extra_body=MULTI_IMAGE_GEN_EXTRA_BODY)),
-            expected_n=2,
-        )
+        extract_online_images(_run_online_t2i(server, client, extra_body=MULTI_IMAGE_GEN_EXTRA_BODY), expected_n=2)
     elif task_type == ModelTasks.IMAGE_TO_IMAGE:
-        validate_images(
-            get_online_images(_run_online_i2i(server, client, extra_body=MULTI_IMAGE_GEN_EXTRA_BODY)),
-            expected_n=2,
-        )
+        extract_online_images(_run_online_i2i(server, client, extra_body=MULTI_IMAGE_GEN_EXTRA_BODY), expected_n=2)
     elif task_type in (ModelTasks.TEXT_TO_VIDEO, ModelTasks.IMAGE_TO_VIDEO):
         pytest.skip(f"Online multi-output isn't supported for {task_type}.")
     else:
@@ -425,12 +403,12 @@ def run_online_multi_output(server: OmniServer, client: OnlineOmniClient, task_t
 
 def run_online_text_to_video(server: OmniServer, client: OnlineOmniClient, _model_name: str):
     """Run and validate a text to video request through the server."""
-    get_online_videos(_run_online_t2v(server, client))
+    extract_online_videos(_run_online_t2v(server, client))
 
 
 def run_online_image_to_video(server: OmniServer, client: OnlineOmniClient, _model_name: str):
     """Run and validate an image to video request through the server."""
-    get_online_videos(_run_online_i2v(server, client))
+    extract_online_videos(_run_online_i2v(server, client))
 
 
 def _run_online_text(server: OmniServer, client: OnlineOmniClient, n: int = 1):
@@ -444,11 +422,7 @@ def _run_online_text(server: OmniServer, client: OnlineOmniClient, n: int = 1):
         temperature=params.temperature,
         n=n,
     )
-    assert response.usage and response.usage.completion_tokens
-    validate_text_choices(response.choices, n)
-    texts = [choice.message.content for choice in response.choices]
-    assert all(text is not None for text in texts)
-    return texts
+    return extract_online_text(response, n)
 
 
 def run_online_text_to_text(server: OmniServer, client: OnlineOmniClient, _model_name: str):
