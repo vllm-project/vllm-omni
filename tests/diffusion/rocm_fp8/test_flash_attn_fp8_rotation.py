@@ -24,18 +24,36 @@ def _hadamard(width: int, device: torch.device) -> torch.Tensor:
 
 @hardware_test(res={"rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("seq", [1, 3, 5])
+@pytest.mark.parametrize(
+    "head_dim,dtype",
+    [
+        (128, torch.float16),
+        (96, torch.float16),
+        (96, torch.bfloat16),
+        (192, torch.float16),
+        (192, torch.bfloat16),
+        (256, torch.float16),
+        (256, torch.bfloat16),
+    ],
+)
 @torch.inference_mode()
-def test_fp8_hadamard_normalization_and_input_ownership_hip(mocker, seq: int) -> None:
+def test_fp8_hadamard_normalization_and_input_ownership_hip(
+    mocker, seq: int, head_dim: int, dtype: torch.dtype
+) -> None:
     from aiter import dtypes
     from aiter.ops import mha, mha_v4_quant
 
     torch.manual_seed(12)
-    head_dim, dtype = 128, torch.float16
     projected = torch.randn(1, seq, 3, 2, head_dim, device="cuda", dtype=dtype)
     original = projected.clone()
     query, key, value = projected.unbind(2)
     quantize = mocker.spy(mha_v4_quant, "quantize_fp8")
-    kernel = mocker.spy(mha, "flash_attn_fp8_pertensor_func")
+    if head_dim == 128:
+        kernel = mocker.spy(mha, "flash_attn_fp8_pertensor_func")
+    else:
+        from aiter.ops.triton.attention import mha_v3
+
+        kernel = mocker.spy(mha_v3, "flash_attn_func")
     impl = FlashAttentionImpl(num_heads=2, head_size=head_dim, softmax_scale=head_dim**-0.5)
     output = impl.forward_hip(query, key, value, AttentionMetadata(extra={"kv_cache_dtype": "fp8"}))
 
@@ -46,11 +64,14 @@ def test_fp8_hadamard_normalization_and_input_ownership_hip(mocker, seq: int) ->
     torch.testing.assert_close(projected, original, rtol=0, atol=0)
 
     assert quantize.call_count == 3
-    rotated_q, rotated_k, unrotated_v = (call.args[0] for call in quantize.call_args_list)
+    operands = [call.args[0] for call in quantize.call_args_list]
+    assert all(x.shape == query.shape for x in operands)
+    rotated_q, rotated_k, unrotated_v = operands
     torch.testing.assert_close(unrotated_v, value, rtol=0, atol=0)
-    matrix = _hadamard(head_dim, query.device)
+    block = {96: 32, 128: 128, 192: 64, 256: 256}[head_dim]
+    matrix = _hadamard(block, query.device)
     for rotated, source in ((rotated_q, query), (rotated_k, key)):
-        reference = source.float() @ matrix
+        reference = (source.float().reshape(-1, block) @ matrix).reshape_as(source)
         error = (rotated.float() - reference).norm(dim=-1)
         assert (error < 0.005 * source.float().norm(dim=-1)).all()
         torch.testing.assert_close(rotated.float().norm(dim=-1), source.float().norm(dim=-1), rtol=0.005, atol=0)
