@@ -141,6 +141,7 @@ def _make_scheduler_stub(requests: list[_Request]) -> SimpleNamespace:
     # generic logprob-behavior tests.
     scheduler = SimpleNamespace(
         _talker_kstep_armed=lambda: False,
+        collect_stats=False,
         perf_metrics=None,
         connector=None,
         aux_output_connector=None,

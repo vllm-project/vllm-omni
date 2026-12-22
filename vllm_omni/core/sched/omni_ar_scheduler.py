@@ -46,7 +46,7 @@ from vllm_omni.core.sched.utils import (
     streaming_update_replaces_prompt as _streaming_update_replaces_prompt,
 )
 from vllm_omni.core.sched.window_policy import SchedulerWindowPolicy
-from vllm_omni.distributed.omni_connectors.utils.config import stage_sends_async_output
+from vllm_omni.distributed.omni_connectors.utils.config import get_stage_connector_role, stage_sends_async_output
 from vllm_omni.engine import CONTEXT_LENGTH_EXCEEDED, AdditionalInformationPayload, OmniEngineCoreOutput
 from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
@@ -73,8 +73,11 @@ def _should_emit_engine_output(
     *,
     stopped: bool,
     has_control: bool,
+    collect_stats: bool = False,
 ) -> bool:
     if stopped or has_control:
+        return True
+    if collect_stats and get_stage_connector_role(model_config) == "receiver":
         return True
     return not (
         bool(getattr(model_config, "async_chunk", False))
@@ -1910,7 +1913,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         prefill_stats.finalize(self.kv_cache_manager.estimate_cached_tokens(request))
                     if emit_every_step is None:
                         emit_every_step = _should_emit_engine_output(
-                            self.vllm_config.model_config, stopped=False, has_control=False
+                            self.vllm_config.model_config,
+                            stopped=False,
+                            has_control=False,
+                            collect_stats=self.collect_stats,
                         )
                     capture_output = capture_outputs[req_index] if capture_outputs else None
                     capture_expected = bool(capture_expected_flags[req_index]) if capture_expected_flags else False
@@ -2248,7 +2254,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 has_stage_output = False
             if has_stage_output and emit_every_step is None and not stopped and kv_transfer_params is None:
                 emit_every_step = _should_emit_engine_output(
-                    self.vllm_config.model_config, stopped=False, has_control=False
+                    self.vllm_config.model_config, stopped=False, has_control=False, collect_stats=self.collect_stats
                 )
             if has_stage_output and (
                 stopped
