@@ -39,6 +39,7 @@ from vllm_omni.distributed.omni_coordinator import create_stage_coord_client
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.stage_init_utils import (
+    HeadlessInitLocks,
     maybe_apply_cfg_scheduler_patches,
     set_death_signal,
 )
@@ -328,6 +329,7 @@ class StageEngineCoreProc(EngineCoreProc):
         omni_stage_id: int | None = None,
         omni_replica_id: int = 0,
         omni_parallel_stage_init: bool = False,
+        omni_init_locks: HeadlessInitLocks | None = None,
         omni_handshake_timeout_s: float | None = None,
         **kwargs: Any,
     ) -> None:
@@ -440,10 +442,8 @@ class StageEngineCoreProc(EngineCoreProc):
             init_lock: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
             if omni_parallel_stage_init:
                 _install_phase_locks(kwargs, local_dp_rank)
-            elif not local_client:
-                from vllm_omni.engine.stage_phase_lock import DevicePhaseLock
-
-                init_lock = DevicePhaseLock.from_child(vllm_config, local_dp_rank).exclusive()
+            elif omni_init_locks is not None:
+                init_lock = omni_init_locks.for_rank(local_dp_rank)
 
             with init_lock:
                 engine_core = StageEngineCoreProc(

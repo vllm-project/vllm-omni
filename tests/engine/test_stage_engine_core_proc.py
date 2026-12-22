@@ -104,7 +104,7 @@ def test_headless_device_lock_covers_only_engine_initialization(
 ) -> None:
     """Only a headless child should lock its own DP slice, and only until READY."""
     from vllm_omni.engine import stage_engine_core_proc as module
-    from vllm_omni.engine import stage_phase_lock
+    from vllm_omni.engine import stage_init_utils, stage_phase_lock
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setenv(current_omni_platform.device_control_env_var, "4,7")
@@ -130,11 +130,22 @@ def test_headless_device_lock_covers_only_engine_initialization(
     mocker.patch.object(StageEngineCoreProc, "run_busy_loop", run)
     mocker.patch.object(StageEngineCoreProc, "shutdown")
     mocker.patch.object(module, "maybe_register_config_serialize_by_value")
+    monkeypatch.setattr(stage_init_utils, "device_init_lock_path", lambda device: str(tmp_path / str(device)))
+    locks = None
+    if not local_client:
+        locks = stage_init_utils.HeadlessInitLocks([[], stage_init_utils.acquire_init_lock_fds([7], float("inf"))])
     process = multiprocessing.get_context("fork").Process(
         target=StageEngineCoreProc.run_stage_core,
-        kwargs={"vllm_config": VllmConfig(), "local_client": local_client, "local_dp_rank": 1},
+        kwargs={
+            "vllm_config": VllmConfig(),
+            "local_client": local_client,
+            "local_dp_rank": 1,
+            "omni_init_locks": locks,
+        },
     )
     process.start()
+    if locks is not None:
+        locks.close()
     try:
         process.join(timeout=15)
         assert process.exitcode == 0

@@ -15,6 +15,7 @@ import json
 import math
 import os
 import signal
+import time
 from collections.abc import Mapping
 from types import FrameType
 from typing import TYPE_CHECKING, Any, cast
@@ -557,7 +558,7 @@ class OmniServeCommand(CLISubcommand):
             default=300,
             help=(
                 "The timeout for initializing a single stage in seconds (default: 300). "
-                "Headless stages also use a positive value to wait for the master's deployment ID."
+                "Headless LLM stages share this budget between deployment ID lookup and device lock acquisition."
             ),
         )
         omni_config_group.add_argument(
@@ -1808,6 +1809,7 @@ def run_headless(args: TrackingNamespace) -> None:
 
     from vllm_omni.engine.stage_engine_startup import fetch_deployment_id
 
+    stage_init_deadline = time.monotonic() + (args.stage_init_timeout if args.stage_init_timeout > 0 else 300)
     expected_deployment_id = fetch_deployment_id(
         omni_master_address=omni_master_address,
         omni_master_port=omni_master_port,
@@ -1884,6 +1886,7 @@ def run_headless(args: TrackingNamespace) -> None:
         log_stats = False
 
     launch_headless_llm_replicas(
+        stage_init_deadline=stage_init_deadline,
         vllm_config=vllm_config,
         executor_class=executor_class,
         log_stats=log_stats,

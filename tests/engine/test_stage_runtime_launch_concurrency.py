@@ -14,6 +14,7 @@ import pytest
 from pytest_mock import MockerFixture
 from vllm.config import VllmConfig
 from vllm.sampling_params import SamplingParams
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.engine.utils import CoreEngineProcManager, EngineZmqAddresses
 
 from vllm_omni.config.stage_config import StageConfig
@@ -377,3 +378,69 @@ def test_multi_api_caller_failure_unwinds_contexts_without_starting_readiness(
         resource.manager.shutdown.assert_called_once_with()
     assert os.environ["VLLM_OMNI_TEST_LAUNCH_ENV"] == "parent"
     _assert_devices_unlocked(*devices)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "io"])
+def test_contended_local_launch_never_spawns_unlocked(launch_runtime, monkeypatch, mocker, failure):
+    plan = _plan(0, "0,1")
+    plan.replicas[0].engine_args_dict = {"tensor_parallel_size": 2}
+    launch = mocker.patch.object(stage_runtime, "launch_stage_replica", side_effect=AssertionError("unlocked spawn"))
+    second = stage_init_utils.device_init_lock_path(1)
+    with open(second, "w") as peer:
+        fcntl.flock(peer, fcntl.LOCK_EX)
+        if failure == "io":
+            original = stage_init_utils.open_device_lock_file
+
+            def fail_second(path):
+                if path == second:
+                    raise PermissionError(path)
+                return original(path)
+
+            monkeypatch.setattr(stage_init_utils, "open_device_lock_file", fail_second)
+        with pytest.raises(TimeoutError if failure == "timeout" else PermissionError):
+            with launch_runtime.launch_stage_engines(stage_plans=[plan], stage_init_timeout=0.05):
+                pytest.fail("unexpected launch")
+        launch.assert_not_called()
+        _assert_devices_unlocked("0")
+
+
+def test_headless_lock_timeout_leaves_registration_slot_free(launch_runtime, monkeypatch, mocker):
+    from vllm_omni.engine import stage_engine_startup as startup
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setenv(current_omni_platform.device_control_env_var, "0")
+
+    master = startup.OmniMasterServer("127.0.0.1", get_open_port(), [1])
+    master.start()
+    register = mocker.spy(startup, "register_stage_with_omni_master")
+    manager = mocker.patch("vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager")
+    config = VllmConfig()
+
+    def start(timeout=1):
+        return startup.launch_headless_llm_replica(
+            vllm_config=config,
+            executor_class=object,
+            log_stats=False,
+            omni_master_address="127.0.0.1",
+            omni_master_port=master.port,
+            stage_id=1,
+            stage_config={"stage_id": 1},
+            stage_init_timeout=timeout,
+        )
+
+    try:
+        with open(stage_init_utils.device_init_lock_path(0), "w") as peer:
+            fcntl.flock(peer, fcntl.LOCK_EX)
+            with pytest.raises(TimeoutError):
+                start(timeout=0.05)
+            register.assert_not_called()
+            manager.assert_not_called()
+            with pytest.raises(TimeoutError):
+                master.get_stage_config(1, timeout_s=0.01)
+        start()
+        register.assert_called_once()
+        manager.assert_called_once()
+        assert manager.call_args.kwargs["omni_replica_base_id"] == 0
+        assert master.get_stage_config(1, timeout_s=1) is not None
+    finally:
+        master.stop()

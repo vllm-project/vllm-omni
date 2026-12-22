@@ -35,6 +35,7 @@ from vllm.v1.executor import Executor, UniProcExecutor
 from vllm.v1.utils import shutdown
 
 from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
+from vllm_omni.engine.stage_init_utils import HeadlessInitLocks
 
 logger = init_logger(__name__)
 
@@ -76,6 +77,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
         client_handshake_address: str | None = None,
         tensor_queue: Queue | None = None,
         omni_parallel_stage_init: bool = False,
+        omni_init_locks: HeadlessInitLocks | None = None,
         omni_handshake_timeout_s: float | None = None,
     ) -> None:
         # NOTE: we intentionally do not call ``super().__init__`` — the
@@ -103,6 +105,8 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
             "omni_coordinator_address": omni_coordinator_address,
             "omni_parallel_stage_init": bool(omni_parallel_stage_init),
         }
+        if omni_init_locks is not None:
+            common_kwargs["omni_init_locks"] = omni_init_locks
         if omni_handshake_timeout_s is not None:
             common_kwargs["omni_handshake_timeout_s"] = omni_handshake_timeout_s
 

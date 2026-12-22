@@ -10,6 +10,7 @@ import dataclasses
 import os
 import socket
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -1348,6 +1349,7 @@ def launch_headless_llm_replica(
     stage_config: Any,
     coordinator: DPCoordinator | None = None,
     replica_bind_address: str | None = None,
+    stage_init_timeout: float = _DEFAULT_STARTUP_TIMEOUT_S,
     expected_deployment_id: str | None = None,
 ) -> CoreEngineProcManager:
     """Register and launch one headless LLM replica.
@@ -1365,34 +1367,46 @@ def launch_headless_llm_replica(
         raise ValueError("data_parallel_size_local must be > 0 in headless mode")
     dp_rank = parallel_config.data_parallel_rank if parallel_config.data_parallel_rank is not None else 0
 
-    for local_dp_rank in range(local_engine_count):
-        stage_init_utils.check_device_lock_access(resolve_driver_device_ids(vllm_config, local_dp_rank))
+    if stage_init_timeout <= 0:
+        raise TimeoutError(f"Stage {stage_id} initialization deadline expired before locking devices")
+    deadline = time.monotonic() + stage_init_timeout
+    slices = [resolve_driver_device_ids(vllm_config, rank) for rank in range(local_engine_count)]
+    devices = sorted(device for group in slices for device in group)
+    if len(set(devices)) != len(devices):
+        raise ValueError("Headless local DP ranks must use disjoint devices")
+    stage_init_utils.check_device_lock_access(devices)
+    fds = stage_init_utils.acquire_init_lock_fds(devices, deadline)
+    by_device = dict(zip(devices, fds))
+    locks = stage_init_utils.HeadlessInitLocks([[by_device[d] for d in group] for group in slices])
+    with contextlib.closing(locks):
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Stage {stage_id} initialization deadline expired before registration")
+        response = register_stage_with_omni_master(
+            omni_master_address=omni_master_address,
+            omni_master_port=omni_master_port,
+            omni_stage_id=stage_id,
+            omni_stage_config=stage_config,
+            coordinator=coordinator,
+            replica_id=None,
+            replica_bind_address=replica_bind_address,
+        )
+        if expected_deployment_id is not None:
+            ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
 
-    response = register_stage_with_omni_master(
-        omni_master_address=omni_master_address,
-        omni_master_port=omni_master_port,
-        omni_stage_id=stage_id,
-        omni_stage_config=stage_config,
-        coordinator=coordinator,
-        replica_id=None,
-        replica_bind_address=replica_bind_address,
-    )
-    if expected_deployment_id is not None:
-        ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
-
-    manager = StageEngineCoreProcManager(
-        local_engine_count=local_engine_count,
-        start_index=dp_rank,
-        local_start_index=0,
-        vllm_config=vllm_config,
-        local_client=False,
-        handshake_address=response.handshake_address,
-        executor_class=executor_class,
-        log_stats=log_stats,
-        omni_stage_id=stage_id,
-        omni_coordinator_address=response.coordinator_router_address,
-        omni_replica_base_id=response.replica_id,
-    )
+        manager = StageEngineCoreProcManager(
+            local_engine_count=local_engine_count,
+            start_index=dp_rank,
+            local_start_index=0,
+            vllm_config=vllm_config,
+            local_client=False,
+            omni_init_locks=locks,
+            handshake_address=response.handshake_address,
+            executor_class=executor_class,
+            log_stats=log_stats,
+            omni_stage_id=stage_id,
+            omni_coordinator_address=response.coordinator_router_address,
+            omni_replica_base_id=response.replica_id,
+        )
     logger.info(
         "[Headless] Stage %d replica id=%d up (coord=%s)",
         stage_id,
@@ -1414,6 +1428,7 @@ def launch_headless_llm_replicas(
     omni_dp_size_local: int,
     per_replica_devices: list[str | None],
     replica_bind_address: str | None = None,
+    stage_init_deadline: float,
     expected_deployment_id: str | None = None,
 ) -> None:
     """Launch, monitor, and clean up all local headless LLM replicas."""
@@ -1458,6 +1473,7 @@ def launch_headless_llm_replicas(
                 stage_config=stage_config,
                 coordinator=coordinator,
                 replica_bind_address=replica_bind_address,
+                stage_init_timeout=stage_init_deadline - time.monotonic(),
                 expected_deployment_id=expected_deployment_id,
             )
 
