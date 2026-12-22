@@ -1228,8 +1228,6 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
     if dependency is not None and dependency != image["key"]:
         raise ValueError(f"step {selector!r} declares a dependency that does not match its CI image")
     job["depends_on"] = image["key"]
-    if platform == "npu" and job.get("key") == "lingbot-12225-ablation":
-        image["command"] = "bash .buildkite/npu/scripts/replay-11412.sh build"
     selected["steps"].insert(0, image)
     return yaml.safe_dump(selected, sort_keys=False, width=4096)
 

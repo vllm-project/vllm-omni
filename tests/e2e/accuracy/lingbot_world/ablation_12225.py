@@ -568,6 +568,10 @@ def run_stage(plan: dict, checkout: Path, args: argparse.Namespace) -> dict:
         from .head_probe import install_head
 
         install_head(source)
+        if stage == "sp1":
+            from .op_probe import install_ops
+
+            install_ops(source)
         trace = plan["trace"]
         record["trace"] = trace.as_posix()
         profile_path = source / PROFILE
@@ -736,6 +740,13 @@ def main() -> int:
                     f"{name}: trace set changed ({report['missing_count']} missing, "
                     f"{report['unexpected_count']} unexpected)"
                 )
+        from .op_probe import REQUIRED
+
+        ops = plans["sp1"]["trace"] / "ops"
+        manifest = ops / "manifest.json"
+        tensors = read_json(manifest)["tensors"] if manifest.is_file() else {}
+        if not REQUIRED.issubset(tensors) or any(not (ops / t["file"]).is_file() for t in tensors.values()):
+            failures.append("sp1: incomplete first-block activations")
         hashes = compare_hashes(plans)
         if not hashes["identical"]:
             failures.append(

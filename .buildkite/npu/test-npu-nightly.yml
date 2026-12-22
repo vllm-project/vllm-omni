@@ -647,13 +647,20 @@ steps:
           - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/results
           - buildkite-agent artifact download "tests/e2e/accuracy/results/lingbot_world/npu-capture/**" . --step lingbot-npu-nightly-accuracy-data || echo "Accuracy data download failed; each test will validate its required inputs"
           - pytest -sv tests/e2e/accuracy/lingbot_world/test_precision.py tests/e2e/accuracy/lingbot_world/test_wbench.py tests/e2e/accuracy/lingbot_world/test_vbench.py --lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/npu.json --lingbot-generation=tests/e2e/accuracy/results/lingbot_world/npu-capture --lingbot-output=tests/e2e/accuracy/results/lingbot_world/npu --run-level full_model
-      - label: ":microscope: LingBot World · replay #11412 · 910B3"
+      - label: ":microscope: LingBot World · #12225 SP1 first DiT block · Blossom and Street · 910B3"
         key: lingbot-12225-ablation
         source_file_dependencies: [lingbot_world_accuracy, ci_npu]
-        timeout_in_minutes: 120
+        timeout_in_minutes: 180
         depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_4
         artifact_paths:
-          - "lingbot-artifacts/npu-accuracy/**/*"
+          - "tests/e2e/accuracy/results/lingbot_world/npu-12225-ablation/**/*"
         commands:
-          - bash .buildkite/npu/scripts/replay-11412.sh
+          - |
+            status=0
+            for scene in blossom-42 street-42; do
+              python -m tests.e2e.accuracy.lingbot_world.ablation_12225 \
+                --output "tests/e2e/accuracy/results/lingbot_world/npu-12225-ablation/$$scene" \
+                --case "$$scene" || status=1
+            done
+            exit $$status
