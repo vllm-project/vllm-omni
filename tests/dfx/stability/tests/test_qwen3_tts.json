@@ -39,7 +39,7 @@
                     "language": "English"
                 },
                 "ignore_eos": true,
-                "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration"
+                "percentile-metrics": "e2el,audio_rtf,audio_ttfp,audio_duration,audio_underrun"
             }
         ]
     }
