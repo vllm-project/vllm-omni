@@ -204,8 +204,12 @@ transformer (DiT tensor parallel size 1) is row-tiled automatically for 4,256 an
 4,312 flattened rows. Pass `--additional-config '{"minimax_h3_npu_lora_expand": false}'`
 to `vllm serve` to restore the original single `addmm`. Passing `true` widens tiling to
 4,096-6,144 rows that are divisible by 8; every other row count still uses the single
-`addmm`. Other shapes, compiled execution, scaled adapters and fused adapters keep the
-existing path. Tiling can change BF16 rounding; verify output quality on your workload.
+`addmm`. Tiling also needs output slice widths of 5,376, 7,168 or 14,336 and a physical
+shrink buffer of 128 columns, which a smaller adapter can reach by occupying a slot
+allocated for a larger rank. Other shapes, compiled execution, epilogue-scaled
+projections and fused adapters keep the existing path; a request scale folded into B
+stays eligible, because MiniMax-H3 does not set `diffusion_lora_scale_in_epilogue`.
+Tiling can change BF16 rounding; verify output quality on your workload.
 
 ## Quick Start
 
