@@ -83,6 +83,8 @@ steps:
             tests/diffusion/layers/test_activation.py
             tests/diffusion/quantization/test_ascend_online_moe.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
+            tests/platforms/npu/test_minimax_h3_image_kernels.py
+            tests/platforms/npu/test_minimax_h3_tile_graph_lifetime.py
             tests/diffusion/models/vidu_s3/test_kernels.py
             -m 'core_model and npu and A2'
             --run-level 'core_model'
