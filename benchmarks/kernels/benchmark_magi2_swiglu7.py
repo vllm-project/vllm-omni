@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Compare native and fused MAGI-2 SwiGLU7 operators on NVIDIA CUDA.
+"""Compare native and fused MAGI-2 SwiGLU7 operators on CUDA or ROCm.
 
 Run from the checkout root::
 
@@ -12,7 +12,8 @@ are a synthetic sweep; pass per-rank sizes from the target trace for production
 comparisons. Input is contiguous interleaved gate/up [tokens, 2 * intermediate].
 Both paths evaluate FP32 arithmetic with one cast to the requested output dtype.
 This measures eager operator latency, not compiled serving performance.
-No NVIDIA CUDA device (or no PyTorch) produces a JSON skip record and exit status zero.
+The benchmark emits a JSON skip record and exits with status zero if PyTorch
+or a visible CUDA or ROCm device is unavailable.
 """
 
 import argparse

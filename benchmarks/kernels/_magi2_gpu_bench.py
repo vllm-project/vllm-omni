@@ -44,13 +44,13 @@ def load_cuda(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
         return None
     cuda = getattr(torch, "cuda")
     if not cuda.is_available():
-        emit(status="skip", reason="No visible NVIDIA CUDA device", torch=torch.__version__)
+        emit(status="skip", reason="No visible CUDA or ROCm device", torch=torch.__version__)
         return None
 
     from vllm_omni.platforms import current_omni_platform
 
-    if not current_omni_platform.is_cuda():
-        emit(status="skip", reason="Benchmark requires NVIDIA CUDA", torch=torch.__version__)
+    if not (current_omni_platform.is_cuda() or current_omni_platform.is_rocm()):
+        emit(status="skip", reason="Benchmark requires CUDA or ROCm", torch=torch.__version__)
         return None
     torch.manual_seed(args.seed)
     cuda.manual_seed_all(args.seed)

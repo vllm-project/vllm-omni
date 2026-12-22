@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Compare native and fused MAGI-2 mHC post-processing on NVIDIA CUDA.
+"""Compare native and fused MAGI-2 mHC post-processing on CUDA or ROCm.
 
 Run from the checkout root::
 
@@ -17,7 +17,8 @@ The three comparisons cover coefficient preparation, stream mixing, and their
 combined pipeline (including intermediate allocations, excluding projection,
 normalization and apply_pre). This is an eager operator diagnostic, without
 compile or graph capture. It does not measure full model performance.
-No NVIDIA CUDA device (or no PyTorch) produces a JSON skip record and exit status zero.
+The benchmark emits a JSON skip record and exits with status zero if PyTorch
+or a visible CUDA or ROCm device is unavailable.
 """
 
 import argparse
