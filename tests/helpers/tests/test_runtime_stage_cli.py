@@ -9,11 +9,13 @@ import threading
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
 from tests.helpers import runtime
 from tests.helpers.runtime import OmniServerParams, OmniServerStageCli
+from vllm_omni.engine import stage_engine_startup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -37,12 +39,63 @@ stages:
 def test_stage_cli_builds_headless_replica_cmd(tmp_path: Path) -> None:
     server = OmniServerStageCli("fake-model", _write_stage_config(tmp_path), ["--disable-log-stats"])
 
-    cmd = server._build_stage_cmd(1, headless=True, replica_id=2)
+    cmd = server._build_stage_cmd(1, headless=True)
 
     assert "--headless" in cmd
     assert cmd[cmd.index("--stage-id") + 1] == "1"
-    assert cmd[cmd.index("--replica-id") + 1] == "2"
+    # ``--replica-id`` is ignored by serve; one process must own all local
+    # replicas so ``devices: "1,2,3"`` is split one card per replica.
+    assert "--replica-id" not in cmd
+    assert cmd[cmd.index("--omni-dp-size-local") + 1] == "3"
     assert cmd[cmd.index("--deploy-config") + 1] == server.stage_config_path
+
+
+def test_stage_cli_omits_dp_size_local_for_single_replica_stage(tmp_path: Path) -> None:
+    server = OmniServerStageCli("fake-model", _write_stage_config(tmp_path), [])
+
+    cmd = server._build_stage_cmd(0, headless=False)
+
+    assert "--omni-dp-size-local" not in cmd
+    assert "--replica-id" not in cmd
+
+
+def test_stage_cli_launches_one_process_per_stage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = OmniServerStageCli("fake-model", _write_stage_config(tmp_path), [])
+    launched: list[tuple[int, bool]] = []
+    fetch = MagicMock(side_effect=[stage_engine_startup.DeploymentIdTimeoutError(), "ready"])
+    monkeypatch.setattr(stage_engine_startup, "fetch_deployment_id", fetch)
+
+    def _fake_launch(stage_id: int, *, headless: bool) -> None:
+        assert fetch.call_count == (2 if headless else 0)
+        launched.append((stage_id, headless))
+
+    sock = MagicMock()
+    sock.__enter__.return_value = sock
+    sock.connect_ex.return_value = 0
+    monkeypatch.setattr(server, "_launch_stage", _fake_launch)
+    monkeypatch.setattr(server, "_ensure_stage_processes_alive", lambda: None)
+    monkeypatch.setattr("tests.helpers.runtime.time.sleep", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime.socket, "socket", lambda *args, **kwargs: sock)
+
+    server._start_server()
+
+    assert launched == [(0, False), (1, True)]
+    fetch.assert_called_with(omni_master_address=server.host, omni_master_port=server.master_port, stage_init_timeout=1)
+
+
+def test_stage_cli_master_timeout_stops_before_headless(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = OmniServerStageCli("fake-model", _write_stage_config(tmp_path), startup_timeout=2)
+    launch = MagicMock()
+    monkeypatch.setattr(server, "_launch_stage", launch)
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=MagicMock(side_effect=[0, 0, 1, 2])))
+    fetch = MagicMock(side_effect=stage_engine_startup.DeploymentIdTimeoutError())
+    monkeypatch.setattr(stage_engine_startup, "fetch_deployment_id", fetch)
+
+    with pytest.raises(RuntimeError, match="OmniMasterServer failed to start within 2 seconds"):
+        server._start_server()
+
+    launch.assert_called_once_with(0, headless=False)
+    assert fetch.call_count == 2
 
 
 def test_stage_cli_loads_stage_ids_and_replica_counts(tmp_path: Path) -> None:
@@ -65,7 +118,8 @@ def test_stage_cli_fixture_leaves_deploy_config_to_server(tmp_path: Path, monkey
     monkeypatch.setattr(runtime, "OmniServerStageCli", fake_stage_cli)
     monkeypatch.setattr(runtime, "_whisper_device_free_around", nullcontext)
     monkeypatch.setattr(
-        "tests.helpers.stage_config.stage_config_path_for_run_level",
+        runtime,
+        "stage_config_path_for_run_level",
         lambda config_path, _run_level: config_path,
     )
     request = SimpleNamespace(
@@ -102,16 +156,15 @@ def test_stage_cli_enter_rolls_back_launched_stages_on_startup_failure(
     killed: list[int] = []
     monkeypatch.setattr(server, "_kill_process_tree", lambda pid: killed.append(pid))
 
-    def _fake_launch(stage_id: int, *, headless: bool, replica_id: int = 0) -> None:
-        stage_key = (stage_id, replica_id)
-        server.stage_procs[stage_key] = proc  # type: ignore[assignment]
-        server._stage_log_paths[stage_key] = log_path
-        server._stage_log_files[stage_key] = log_fh
-        if stage_id == 0 and replica_id == 0:
+    def _fake_launch(stage_id: int, *, headless: bool) -> None:
+        server.stage_procs[stage_id] = proc  # type: ignore[assignment]
+        server._stage_log_paths[stage_id] = log_path
+        server._stage_log_files[stage_id] = log_fh
+        if stage_id == 0:
             server.proc = proc  # type: ignore[assignment]
 
     def _fail_alive() -> None:
-        raise RuntimeError("Stage 0 replica 0 exited with code 1")
+        raise RuntimeError("Stage 0 exited with code 1")
 
     monkeypatch.setattr(server, "_launch_stage", _fake_launch)
     monkeypatch.setattr(server, "_ensure_stage_processes_alive", _fail_alive)

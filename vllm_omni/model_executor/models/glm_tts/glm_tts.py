@@ -9,10 +9,13 @@ Analogous to Fish Speech Slow AR and Qwen3-TTS Talker models.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from functools import partial
+from types import MethodType
+from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 import torch.nn as nn
 from transformers import AutoTokenizer
@@ -46,8 +49,7 @@ from vllm.multimodal.processing import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.v1.outputs import SamplerOutput
-from vllm.v1.sample.metadata import SamplingMetadata
-from vllm.v1.sample.sampler import Sampler
+from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
 
 from vllm_omni.inputs.mm_processor import OmniDummyInputsBuilder, OmniMultiModalProcessor
 from vllm_omni.model_executor.models.common.nucleus_ras_sampling import ras_sample_one as _ras_sample_one
@@ -64,18 +66,29 @@ from .voice_clone import (
     load_voice_clone_frontend,
 )
 
+if TYPE_CHECKING:
+    from vllm.v1.sample.metadata import SamplingMetadata
+
 logger = init_logger(__name__)
 
-_GLM_TTS_DEFAULT_REPO_ID = "zai-org/GLM-TTS"
 _GLM_TTS_TOKENIZER_SUBDIR = "vq32k-phoneme-tokenizer"
 _GLM_TTS_MAX_PROMPT_SPEECH_TOKENS = 1024
 
+_GLM_TTS_CONDITIONING_KEYS = ("prompt_speech_token", "prompt_feat", "embedding")
+_GLM_TTS_VOICE_CLONE_KEYS = (
+    *_GLM_TTS_CONDITIONING_KEYS,
+    "prompt_speech_token_len",
+    "glm_tts_prompt_text_token_len",
+    "glm_tts_text_token_len",
+)
 
-def _req_float(param: torch.Tensor | None, req_idx: int, default: float) -> float:
-    if param is None or param.numel() == 0:
-        return default
-    index = min(req_idx, int(param.numel()) - 1)
-    return float(param.reshape(-1)[index].item())
+
+def _glm_tts_missing_conditioning_error(missing: list[str]) -> str:
+    return (
+        "GLM-TTS prefill lost its voice-clone conditioning: stage 1 requires "
+        "prompt_speech_token/prompt_feat/embedding together, but these are not "
+        f"reachable: {', '.join(missing)}."
+    )
 
 
 def _tensor_param_values(
@@ -91,6 +104,229 @@ def _tensor_param_values(
     if len(values) < count:
         values.extend([values[-1]] * (count - len(values)))
     return [float(value) for value in values[:count]]
+
+
+def _glm_tts_allowed_token_ids(
+    ats: int,
+    ate: int,
+    eoa: int,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    """Compact MRv2 vocabulary: audio tokens followed by EOA when distinct."""
+    audio_ids = torch.arange(ats, ate + 1, dtype=torch.long, device=device)
+    if ats <= eoa <= ate:
+        return audio_ids
+    return torch.cat((audio_ids, audio_ids.new_tensor([eoa])))
+
+
+def _glm_tts_repeated_rows(
+    history: torch.Tensor,
+    sampled_token_ids: torch.Tensor,
+    output_mask: torch.Tensor,
+    row_temperature: torch.Tensor,
+    *,
+    win_size: int,
+    tau_r: float,
+    eps: float,
+) -> torch.Tensor:
+    """Return rows whose first RAS draw repeats generated output too often."""
+    repeats = ((history == sampled_token_ids.unsqueeze(1)) & output_mask).sum(dim=1)
+    return (repeats >= win_size * tau_r) & output_mask.any(dim=1) & (row_temperature >= eps)
+
+
+def _glm_tts_mrv2_ras_supported(
+    sampler: MRv2Sampler,
+    idx_mapping_np: np.ndarray,
+    return_logprobs: bool,
+) -> bool:
+    """Match the V1 cases that use RAS instead of the standard sampler."""
+    if return_logprobs or bool(getattr(sampler, "return_sampling_mask", False)):
+        return False
+    penalties = getattr(sampler, "penalties_state", None)
+    if penalties is not None:
+        if np.any(penalties.frequency_penalty.np[idx_mapping_np] != 0):
+            return False
+        if np.any(penalties.presence_penalty.np[idx_mapping_np] != 0):
+            return False
+    from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
+
+    for processor in getattr(sampler, "logits_processors", ()):  # pragma: no branch - fixed native list
+        if isinstance(processor, BadWordsState) and np.any(processor.num_bad_words.np[idx_mapping_np] != 0):
+            return False
+    return True
+
+
+def _glm_tts_mrv2_cutoffs(
+    states: Any,
+    expanded_idx_mapping: torch.Tensor,
+    idx_mapping_np: np.ndarray,
+    vocab_size: int,
+    *,
+    default_top_p: float,
+    default_top_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply GLM-TTS defaults to each request with a neutral cutoff."""
+    top_k, top_p, _ = states.get_top_k_top_p(
+        expanded_idx_mapping,
+        idx_mapping_np,
+        vocab_size,
+    )
+    num_rows = int(expanded_idx_mapping.shape[0])
+    if top_p is None:
+        top_p = states.top_p.gpu.new_full((num_rows,), default_top_p)
+    else:
+        top_p = torch.where(
+            top_p == 1.0,
+            top_p.new_full(top_p.shape, default_top_p),
+            top_p,
+        )
+    if top_k is None:
+        top_k = states.top_k.gpu.new_full((num_rows,), default_top_k)
+    else:
+        top_k = torch.where(
+            top_k == states.vocab_size,
+            top_k.new_full(top_k.shape, default_top_k),
+            top_k,
+        )
+    return top_k, top_p
+
+
+def _glm_tts_mrv2_sample(
+    sampler: MRv2Sampler,
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    idx_mapping_np: np.ndarray,
+    pos: torch.Tensor,
+    input_ids: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    seq_lens_upper_bound_np: np.ndarray | None = None,
+    return_logprobs: bool = False,
+    *,
+    fallback_sample: Callable[..., tuple[torch.Tensor, torch.Tensor]],
+    ats: int,
+    ate: int,
+    eoa: int,
+    default_top_p: float,
+    default_top_k: int,
+    win_size: int,
+    tau_r: float,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """GLM-TTS RAS on MRv2, excluding prompt tokens from repetition history."""
+    from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
+
+    allowed_key = (logits.device.type, logits.device.index, ats, ate, eoa)
+    allowed_ids = getattr(sampler, "_glm_tts_allowed_ids", None)
+    if not isinstance(allowed_ids, torch.Tensor) or getattr(sampler, "_glm_tts_allowed_key", None) != allowed_key:
+        allowed_ids = _glm_tts_allowed_token_ids(ats, ate, eoa, device=logits.device)
+        sampler._glm_tts_allowed_ids = allowed_ids
+        sampler._glm_tts_allowed_key = allowed_key
+
+    if not _glm_tts_mrv2_ras_supported(sampler, idx_mapping_np, return_logprobs):
+        allowed_logits = logits.index_select(1, allowed_ids)
+        logits = torch.full_like(logits, float("-inf"))
+        logits.index_copy_(1, allowed_ids, allowed_logits)
+        return fallback_sample(
+            logits,
+            expanded_idx_mapping,
+            idx_mapping,
+            idx_mapping_np,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            seq_lens_upper_bound_np,
+            return_logprobs=return_logprobs,
+        )
+
+    # Native logits processors mutate their input. Preserve the caller-owned
+    # logits while matching the upstream sampler's FP32 processing buffer.
+    logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+    logit_bias_state = getattr(sampler, "logit_bias_state", None)
+    if logit_bias_state is not None:
+        logit_bias_state.apply_logit_bias(logits, expanded_idx_mapping, idx_mapping_np, pos)
+    else:
+        from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsContext
+        from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
+
+        ctx = LogitsContext(
+            expanded_idx_mapping=expanded_idx_mapping,
+            idx_mapping=idx_mapping,
+            idx_mapping_np=idx_mapping_np,
+            expanded_local_pos=expanded_local_pos,
+            input_ids=input_ids,
+            pos=pos,
+            seq_lens_upper_bound_np=seq_lens_upper_bound_np,
+        )
+        # GLM-TTS RAS owns repetition handling. Preserve all other request
+        # constraints, including min-tokens masking of EOA.
+        for processor in sampler.logits_processors:
+            if not isinstance(processor, PenaltiesState):
+                logits = processor.apply(logits, ctx)
+
+    allowed_logits = logits.index_select(1, allowed_ids)
+    states = sampler.sampling_states
+    rows = expanded_idx_mapping.long()
+    temperature = states.temperature.gpu
+    row_temperature = temperature[rows]
+    weighted_scores = allowed_logits / row_temperature.clamp_min(eps).unsqueeze(1)
+    top_k, top_p = _glm_tts_mrv2_cutoffs(
+        states,
+        expanded_idx_mapping,
+        idx_mapping_np,
+        weighted_scores.shape[-1],
+        default_top_p=default_top_p,
+        default_top_k=default_top_k,
+    )
+    num_rows, vocab = weighted_scores.shape
+
+    sorted_scores, sorted_ids = weighted_scores.sort(dim=1, descending=True, stable=True)
+    ranks = torch.arange(vocab, device=weighted_scores.device).unsqueeze(0)
+    top_k_keep = (top_k.unsqueeze(1) <= 0) | (ranks < top_k.unsqueeze(1))
+    top_k_scores = sorted_scores.masked_fill(~top_k_keep, float("-inf"))
+    # Official GLM-TTS normalizes over the full eligible vocabulary, then
+    # applies top-p and caps the retained prefix at top-k. Normalizing the
+    # top-k subset would make it sum to one too early and narrow the sampler.
+    sorted_probs = (top_k_scores - torch.logsumexp(sorted_scores, dim=1, keepdim=True)).exp()
+    keep = (sorted_probs.cumsum(dim=1) - sorted_probs) < top_p.unsqueeze(1)
+    keep &= top_k_keep
+    nucleus = top_k_scores.masked_fill(~keep, float("-inf"))
+    seeds = states.seeds.gpu
+    draws = gumbel_sample(nucleus, expanded_idx_mapping, temperature, seeds, pos, False, False)
+    sampled_local = sorted_ids.gather(1, draws.unsqueeze(1)).squeeze(1)
+    sampled_token_ids = allowed_ids.index_select(0, sampled_local.long())
+    if win_size <= 0:
+        return sampled_token_ids, logits
+
+    req_states = sampler.req_states
+    total_len = req_states.total_len.gpu[rows].long()
+    prompt_len = req_states.prompt_len.gpu[rows].long()
+    offsets = total_len.unsqueeze(1) - 1 - torch.arange(win_size, device=weighted_scores.device).unsqueeze(0)
+    output_mask = offsets >= prompt_len.unsqueeze(1)
+    history = req_states.all_token_ids.gpu[rows.unsqueeze(1), offsets.clamp_min(0)]
+    rejected = _glm_tts_repeated_rows(
+        history,
+        sampled_token_ids,
+        output_mask,
+        row_temperature,
+        win_size=win_size,
+        tau_r=tau_r,
+        eps=eps,
+    )
+    # Official GLM-TTS RAS resamples from the original allowed distribution,
+    # rather than deleting the repeated draw as CosyVoice3 does.
+    replacement_local = gumbel_sample(
+        weighted_scores,
+        expanded_idx_mapping,
+        temperature,
+        seeds,
+        pos,
+        False,
+        True,
+    )
+    sampled_local = torch.where(rejected, replacement_local, sampled_local)
+    return allowed_ids.index_select(0, sampled_local.long()), logits
 
 
 def resolve_glm_tts_tokenizer_path(model_name_or_path: Any) -> str:
@@ -632,18 +868,7 @@ class GLMTTSMultiModalProcessor(OmniMultiModalProcessor[GLMTTSMultiModalProcessi
         hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
-        return {
-            key: MultiModalFieldConfig.batched("audio")
-            for key in (
-                "prompt_speech_token",
-                "prompt_speech_token_len",
-                "glm_tts_prompt_text_token_len",
-                "prompt_feat",
-                "embedding",
-                "glm_tts_text_token_len",
-            )
-            if key in hf_inputs
-        }
+        return {key: MultiModalFieldConfig.batched("audio") for key in _GLM_TTS_VOICE_CLONE_KEYS if key in hf_inputs}
 
     def _cached_apply_hf_processor(self, inputs: ProcessorInputs, timing_ctx: Any):
         # GLM-TTS builds the actual AR prompt from both the request text and
@@ -717,6 +942,7 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
     supports_multimodal_raw_input_only = True
     supports_multimodal = True
     requires_raw_input_tokens = True
+    preprocess_keeps_mm_inputs = True
     prefer_model_sampler = True
     _sampling_eps = 1e-5
     hf_to_vllm_mapper = WeightsMapper(
@@ -1130,6 +1356,8 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
         per-request nucleus+repetition-aware sampling; otherwise falls back
         to standard vLLM sampling.
         """
+        from vllm.v1.sample.sampler import Sampler
+
         if logits is None or logits.numel() == 0:
             return None
         if self.model_stage != "glm_tts":
@@ -1203,6 +1431,28 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
         sampled = torch.tensor(sampled_ids, device=logits.device, dtype=torch.int32)
         return SamplerOutput(sampled_token_ids=sampled.unsqueeze(-1), logprobs_tensors=None)
 
+    def mrv2_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
+        """Install GLM-TTS's official audio-only RAS policy on MRv2."""
+        if self.model_stage != "glm_tts":
+            return None
+        fallback_sample = sampler.sample
+        sampler.sample = MethodType(
+            partial(
+                _glm_tts_mrv2_sample,
+                fallback_sample=fallback_sample,
+                ats=self._ats,
+                ate=self._ate,
+                eoa=self._eoa,
+                default_top_p=self._ras_top_p,
+                default_top_k=self._ras_top_k,
+                win_size=self._ras_win_size,
+                tau_r=self._ras_tau_r,
+                eps=self._sampling_eps,
+            ),
+            sampler,
+        )
+        return sampler, None
+
     def make_omni_output(self, model_outputs: torch.Tensor | OmniOutput, **kwargs: Any) -> OmniOutput:
         """Package hidden states, speech tokens, and voice clone data into OmniOutput.
 
@@ -1220,42 +1470,29 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
 
         speech_tokens_list: list[torch.Tensor] = []
         multimodal_extras: dict[str, Any] = {}
-        mm_conditioning_keys = (
-            "prompt_speech_token",
-            "prompt_speech_token_len",
-            "glm_tts_prompt_text_token_len",
-            "prompt_feat",
-            "embedding",
-            "glm_tts_text_token_len",
-        )
-        info_for_flags = next((info for info in info_dicts if isinstance(info, dict)), None)
-        if info_for_flags is None or not info_for_flags.get("_voice_clone_emitted"):
-            copied_from_kwargs = False
-            for key in mm_conditioning_keys:
-                val = kwargs.get(key)
-                if val is not None:
-                    multimodal_extras[key] = val
-                    copied_from_kwargs = True
-            if copied_from_kwargs and info_for_flags is not None:
-                info_for_flags["_voice_clone_emitted"] = True
-
+        conditioning_rows: list[dict[str, Any]] = []
         for info in info_dicts:
             if not isinstance(info, dict):
+                conditioning_rows.append({})
                 continue
             tokens = info.get("speech_tokens")
             if isinstance(tokens, torch.Tensor) and tokens.numel() > 0:
                 speech_tokens_list.append(tokens)
-            # Propagate voice cloning features from preprocess info_update.
-            # IMPORTANT: Only emit once — the output processor accumulates
-            # every decode step and concatenates tensors, which would corrupt
-            # constant data (e.g. embedding [192] → [N*192]).
-            if not info.get("_voice_clone_emitted"):
-                for key in mm_conditioning_keys:
-                    val = info.get(key)
-                    if val is not None and key not in multimodal_extras:
-                        multimodal_extras[key] = val
-                if any(info.get(k) is not None for k in mm_conditioning_keys):
-                    info["_voice_clone_emitted"] = True
+            row: dict[str, Any] = {}
+            emitted = info.get("_voice_clone_emitted_keys", ())
+            if len(emitted) < len(_GLM_TTS_VOICE_CLONE_KEYS):
+                row = {
+                    key: info[key]
+                    for key in _GLM_TTS_VOICE_CLONE_KEYS
+                    if key not in emitted and info.get(key) is not None
+                }
+                if row:
+                    info["_voice_clone_emitted_keys"] = frozenset(row).union(emitted)
+            conditioning_rows.append(row)
+
+        for key in _GLM_TTS_VOICE_CLONE_KEYS:
+            if any(key in row for row in conditioning_rows):
+                multimodal_extras[key] = [row.get(key) for row in conditioning_rows]
 
         if not speech_tokens_list:
             return OmniOutput(text_hidden_states=hidden, multimodal_outputs=multimodal_extras)
@@ -1342,6 +1579,20 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
                         )
                 if prompt_speech_len is not None:
                     info_update["prompt_speech_token_len"] = prompt_speech_len
+                mm_features = info_dict.get("mm_features") or ()
+                audio = next((feature for feature in mm_features if feature.modality == "audio"), None)
+                if audio is not None:
+                    if audio.data is not None:
+                        for key in _GLM_TTS_VOICE_CLONE_KEYS:
+                            if key in audio.data and audio.data[key].data is not None:
+                                info_update[key] = audio.data[key].data
+                    missing = [
+                        key
+                        for key in _GLM_TTS_CONDITIONING_KEYS
+                        if info_update.get(key) is None and info_dict.get(key) is None
+                    ]
+                    if missing:
+                        info_update["request_error"] = _glm_tts_missing_conditioning_error(missing)
             return input_ids_out, input_embeds.to(dtype=self._model_dtype()), info_update
 
         # Decode: span_len == 1
@@ -1375,24 +1626,28 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
         update: dict[str, Any] = {"last_hidden": {"last": last}}
 
         multimodal_outputs = kwargs.get("multimodal_outputs")
-        if isinstance(multimodal_outputs, dict):
-            copied_conditioning = False
-            for key in ("prompt_speech_token", "prompt_speech_token_len", "prompt_feat", "embedding"):
-                val = multimodal_outputs.get(key)
-                if val is not None:
-                    update[key] = _first_glm_tts_value(val)
-                    copied_conditioning = True
+        if not isinstance(multimodal_outputs, dict):
+            return update
 
-            prompt_text_len = multimodal_outputs.get("glm_tts_prompt_text_token_len")
-            if prompt_text_len is not None:
-                update["glm_tts_prompt_text_token_len"] = _first_glm_tts_value(prompt_text_len)
+        batch_row = kwargs.get("_omni_batch_row")
+        for key in _GLM_TTS_VOICE_CLONE_KEYS:
+            value = multimodal_outputs.get(key)
+            if isinstance(value, list):
+                if batch_row is None and len(value) != 1:
+                    continue
+                value = value[0 if batch_row is None else batch_row]
+            if value is None:
+                continue
+            if key == "glm_tts_text_token_len":
+                length = _glm_tts_int_value(value)
+                if length is None:
+                    continue
+                value = torch.tensor([length], dtype=torch.long)
+            update[key] = value
 
-            text_token_len = _glm_tts_int_value(multimodal_outputs.get("glm_tts_text_token_len"))
-            if text_token_len is not None:
-                update["glm_tts_text_token_len"] = torch.tensor([int(text_token_len)], dtype=torch.long)
-
-            if copied_conditioning:
-                update["_voice_clone_emitted"] = True
+        emitted = update.keys() & _GLM_TTS_VOICE_CLONE_KEYS
+        if emitted:
+            update["_voice_clone_emitted_keys"] = frozenset(emitted).union(kwargs.get("_voice_clone_emitted_keys", ()))
 
         return update
 

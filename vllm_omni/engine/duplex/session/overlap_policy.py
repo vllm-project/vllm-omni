@@ -21,6 +21,7 @@ import pybase64 as base64
 
 from vllm_omni.engine.duplex.config import DuplexOverlapPolicy
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
+from vllm_omni.protocol.duplex import base64_decoded_size
 
 
 def decide(
@@ -34,6 +35,36 @@ def decide(
     is_speech = input_looks_like_speech(session, event, payload)
     if not session.capabilities.supports_barge_in and event_requests_barge_in(event):
         return defer_unsupported_barge_in(session, duration_ms=duration_ms, is_speech=is_speech)
+
+    # 3-level neural turn-controller overlap policy (Fish ATD / sidecar turn_controller):
+    # - backchannel / third_party -> continue output without contaminating user audio buffer
+    # - taken -> immediate barge-in with onset lookback recovery
+    tc_event = event.get("turn_controller_event") or payload.get("turn_controller_event")
+    if isinstance(tc_event, str):
+        tc_norm = tc_event.strip().lower()
+        if tc_norm in {"backchannel", "third_party"}:
+            session.reset_overlap_speech()
+            return {
+                "action": "continue_output",
+                "reason": f"turn_controller_{tc_norm}",
+                "duration_ms": duration_ms,
+                "overlap_speech_ms": session.overlap_speech_ms,
+                "buffer_audio": False,
+                "defer_runtime_append": True,
+            }
+        if tc_norm == "taken":
+            if not session.capabilities.supports_barge_in:
+                return defer_unsupported_barge_in(session, duration_ms=duration_ms, is_speech=True)
+            lookback_ms = event.get("onset_lookback_ms") or payload.get("onset_lookback_ms") or 640
+            return {
+                "action": "barge_in",
+                "reason": "turn_controller_taken",
+                "cancel_reason": "turn_detected",
+                "duration_ms": duration_ms,
+                "overlap_speech_ms": session.overlap_speech_ms,
+                "buffer_audio": True,
+                "onset_lookback_ms": int(lookback_ms) if isinstance(lookback_ms, int | float) else 640,
+            }
     explicit = event.get("overlap_action") or event.get("overlap")
     if isinstance(explicit, str):
         normalized = explicit.strip().lower()
@@ -297,15 +328,35 @@ def input_audio_duration_ms(event: dict[str, object], payload: dict[str, object]
     sample_rate_hz = payload.get("sample_rate_hz")
     audio = payload.get("audio")
     if fmt == "pcm_f32le" and isinstance(sample_rate_hz, int) and sample_rate_hz > 0 and isinstance(audio, str):
-        try:
-            raw = base64.b64decode(audio, validate=True)
-        except (binascii.Error, ValueError):
-            return 0
-        return int((len(raw) // 4) * 1000 / sample_rate_hz)
+        # Measured, not decoded: the runner's segments are base64 this process encoded.
+        size = base64_decoded_size(audio) or 0
+        raw_channels = payload.get("channels", 1)
+        channels = int(raw_channels) if isinstance(raw_channels, int | float) else 1
+        return int((size // 4) * 1000 / sample_rate_hz / max(1, channels))
     return 0
 
 
 def merge_audio_payloads(first: dict[str, object], second: dict[str, object]) -> dict[str, object]:
+    merged_frames = [
+        frame
+        for source in (first.get("video_frames"), second.get("video_frames"))
+        if isinstance(source, list)
+        for frame in source
+        if isinstance(frame, str) and frame
+    ]
+    if first.get("video_frames") and not first.get("audio"):
+        # Coalesce the response, not its committed visual history. A camera
+        # payload has no PCM format; the audio fallback below would drop it.
+        return {**second, "video_frames": merged_frames}
+    if (
+        first.get("format") == "pcm_f32le"
+        and first.get("audio")
+        and not second.get("audio")
+        and second.get("video_frames")
+    ):
+        # Keep retained speech and its transcript owner. Frames accumulate in
+        # capture order; each model applies its own visual-window policy.
+        return {**first, "video_frames": merged_frames}
     if first.get("format") != "pcm_f32le" or second.get("format") != "pcm_f32le":
         return second
     first_rate = first.get("sample_rate_hz")
@@ -324,13 +375,20 @@ def merge_audio_payloads(first: dict[str, object], second: dict[str, object]) ->
     merged = dict(second)
     merged["audio"] = base64.b64encode(first_raw + second_raw).decode("ascii")
     merged["sample_rate_hz"] = first_rate
-    merged_frames = [
-        frame
-        for source in (first.get("video_frames"), second.get("video_frames"))
-        if isinstance(source, list)
-        for frame in source
-        if isinstance(frame, str) and frame
-    ]
+    merged.pop("committed_audio_segments", None)
+    segments = []
+    for source, raw in ((first, first_raw), (second, second_raw)):
+        source_segments = source.get("committed_audio_segments")
+        if isinstance(source_segments, list):
+            segments.extend(source_segments)
+        elif isinstance(source.get("realtime_item_id"), str):
+            segments.append({"item_id": source["realtime_item_id"], "byte_count": len(raw)})
+        else:
+            break
+    else:
+        # Preserve API commit boundaries even when a model consumes the PCM as
+        # one buffer. ASR-backed plugins can transcribe each item independently.
+        merged["committed_audio_segments"] = segments
     if merged_frames:
         merged["video_frames"] = merged_frames
     else:

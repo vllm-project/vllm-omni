@@ -95,6 +95,7 @@ class ResBlock(torch.nn.Module):
     ):
         super().__init__()
         self.causal = causal
+        self.cuda_channels_last = False
         self.convs1 = nn.ModuleList()
         self.convs2 = nn.ModuleList()
 
@@ -126,6 +127,14 @@ class ResBlock(torch.nn.Module):
         self.activations2 = nn.ModuleList([Snake(channels, alpha_logscale=False) for _ in range(len(self.convs2))])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.cuda_channels_last and x.is_cuda and not self.training:
+            x = x.transpose(1, 2).contiguous().transpose(1, 2)
+            for activation1, conv1, activation2, conv2 in zip(
+                self.activations1, self.convs1, self.activations2, self.convs2, strict=True
+            ):
+                branch = self._channels_last_conv(activation1(x), conv1)
+                x = self._channels_last_conv(activation2(branch), conv2) + x
+            return x
         for idx in range(len(self.convs1)):
             xt = self.activations1[idx](x)
             xt = self.convs1[idx](xt)
@@ -133,6 +142,18 @@ class ResBlock(torch.nn.Module):
             xt = self.convs2[idx](xt)
             x = xt + x
         return x
+
+    @staticmethod
+    def _channels_last_conv(x: torch.Tensor, layer: nn.Conv1d) -> torch.Tensor:
+        return F.conv2d(
+            x.unsqueeze(2),
+            layer.weight.unsqueeze(2),
+            layer.bias,
+            (1, layer.stride[0]),
+            (0, layer.padding[0]),
+            (1, layer.dilation[0]),
+            layer.groups,
+        ).squeeze(2)
 
     def remove_weight_norm(self) -> int:
         """Fold this block's conv weight norms; returns the folded count."""
@@ -595,6 +616,7 @@ class HiFTGenerator(nn.Module):
         self.istft_params = istft_params
         self.lrelu_slope = lrelu_slope
         self.audio_limit = audio_limit
+        self.cuda_fp16_convolutions = False
 
         self.num_kernels = len(resblock_kernel_sizes)
         self.num_upsamples = len(upsample_rates)
@@ -667,9 +689,83 @@ class HiFTGenerator(nn.Module):
         )
         self.f0_predictor = f0_predictor
 
+    def enable_cuda_fp16_convolutions(self, *, channels_last_resblocks: bool = False) -> None:
+        for block in (
+            self.conv_pre,
+            self.ups,
+            self.source_downs,
+            self.source_resblocks,
+            self.resblocks,
+            self.conv_post,
+        ):
+            for layer in block.modules():
+                if isinstance(layer, (nn.Conv1d, nn.ConvTranspose1d)):
+                    layer.half()
+        self.cuda_fp16_convolutions = True
+        if channels_last_resblocks:
+            for block in (*self.source_resblocks, *self.resblocks):
+                layers = (*block.convs1, *block.convs2)
+                if block.causal or not all(
+                    type(layer) is nn.Conv1d and isinstance(layer.weight, nn.Parameter) for layer in layers
+                ):
+                    continue
+                with torch.no_grad():
+                    for layer in layers:
+                        weight = layer.weight
+                        weight.set_(weight.transpose(1, 2).contiguous().transpose(1, 2))
+                for activation in (*block.activations1, *block.activations2):
+                    activation.preserve_channels_last = True
+                block.cuda_channels_last = True
+
+    def enable_parallel_cuda_resblocks(self, device: torch.device) -> None:
+        """Create side streams before capturing MiniCPM's inference graphs."""
+        self._resblock_streams = tuple(torch.cuda.Stream(device=device) for _ in range(self.num_kernels - 1))
+
+    def _parallel_resblocks(self, stage: int, x: torch.Tensor, streams) -> torch.Tensor:
+        main = torch.cuda.current_stream(x.device)
+        offset = stage * self.num_kernels
+        branches = []
+        for j, stream in enumerate(streams, 1):
+            stream.wait_stream(main)
+            with torch.cuda.stream(stream):
+                branch = self.resblocks[offset + j](x)
+                x.record_stream(stream)
+            branch.record_stream(main)
+            branches.append(branch)
+        total = self.resblocks[offset](x)
+        for branch, stream in zip(branches, streams, strict=True):
+            main.wait_stream(stream)
+            total += branch
+        return total / self.num_kernels
+
     def enable_cached_istft(self) -> None:
         """Opt into CUDA ISTFT with a cached overlap envelope."""
         self._use_cached_istft = True
+
+    def enable_npu_graph_stft(self) -> None:
+        """Use a real-valued DFT projection in the captured HiFT body.
+
+        Ascend's complex STFT path currently offloads to CPU. The small HiFT
+        FFT (16 samples) is equivalent to these fixed, windowed filters.
+        Prepare both transforms before capture; the eager ISTFT finalizer
+        then stays on NPU instead of round-tripping every chunk through CPU.
+        """
+        n_fft = self.istft_params["n_fft"]
+        basis = torch.fft.rfft(torch.eye(n_fft, dtype=torch.float32, device="cpu"), dim=-1).T
+        basis = torch.cat((basis.real, basis.imag), dim=0) * self.stft_window.float().cpu()
+        parameter = next(self.parameters())
+        self.register_buffer("_npu_stft_basis", basis.T.contiguous().to(parameter.device), persistent=False)
+        # irfft restores the omitted negative frequencies. DC and (for an
+        # even FFT) Nyquist occur only once; every other bin occurs twice.
+        scale = torch.full((n_fft // 2 + 1,), 2.0 / n_fft, device="cpu")
+        scale[0] = 1.0 / n_fft
+        if n_fft % 2 == 0:
+            scale[-1] = 1.0 / n_fft
+        inverse = basis * scale.repeat(2).unsqueeze(1)
+        self.register_buffer("_npu_istft_basis", inverse.to(parameter.device), persistent=False)
+        self._npu_istft_window = self.stft_window.detach().float().cpu().clone()
+        self._npu_istft_envelopes: dict[tuple, torch.Tensor] = {}
+        self._npu_istft_envelope_accesses: set[tuple] | None = None
 
     def remove_weight_norm(self) -> int:
         """Fold the generator's frozen weight norms into plain weights.
@@ -692,6 +788,15 @@ class HiFTGenerator(nn.Module):
 
     def _stft(self, x):
         if x.device.type == "npu":
+            basis = getattr(self, "_npu_stft_basis", None)
+            if basis is not None:
+                n_fft = self.istft_params["n_fft"]
+                # Match the CPU FFT's FP32 accumulation even inside FP16 decode.
+                with torch.autocast("npu", enabled=False):
+                    padded = F.pad(x.float().unsqueeze(1), (n_fft // 2, n_fft // 2), mode="reflect").squeeze(1)
+                    frames = padded.unfold(-1, n_fft, self.istft_params["hop_len"])
+                    spec = (frames @ basis).transpose(1, 2).to(x.dtype)
+                return spec.split(n_fft // 2 + 1, dim=1)
             return self._stft_on_cpu(x)
 
         spec = torch.stft(
@@ -721,6 +826,8 @@ class HiFTGenerator(nn.Module):
 
     def _istft(self, magnitude, phase):
         if magnitude.device.type == "npu":
+            if getattr(self, "_npu_istft_basis", None) is not None:
+                return self._istft_on_npu(magnitude, phase)
             return self._istft_on_cpu(magnitude, phase)
 
         magnitude = torch.clip(magnitude, max=1e2)
@@ -750,6 +857,32 @@ class HiFTGenerator(nn.Module):
             envelopes,
         )
 
+    def _istft_on_npu(self, magnitude, phase):
+        """Small real inverse DFT and overlap-add, without per-chunk host copies."""
+        n_fft, hop = self.istft_params["n_fft"], self.istft_params["hop_len"]
+        batch, _, n_frames = magnitude.shape
+        expected_len = n_fft + hop * (n_frames - 1)
+        key = (n_frames, magnitude.device)
+        envelope = self._npu_istft_envelopes.get(key)
+        if envelope is None:
+            # Validate NOLA once on CPU. Window-only data is independent of
+            # the queued forward and is primed during HiFT graph warmup.
+            envelope = _istft_envelope(self._npu_istft_window, n_fft, hop, n_frames).to(magnitude.device)
+            # Bound arbitrary tail lengths in the eager cache. Captured graphs
+            # retain only the exact envelope keys they touched separately.
+            if len(self._npu_istft_envelopes) >= 64:
+                self._npu_istft_envelopes.pop(next(iter(self._npu_istft_envelopes)))
+            self._npu_istft_envelopes[key] = envelope
+        if self._npu_istft_envelope_accesses is not None:
+            self._npu_istft_envelope_accesses.add(key)
+        magnitude = magnitude.clamp(max=1e2)
+        real, imag = magnitude * phase.cos(), magnitude * phase.sin()
+        with torch.autocast("npu", enabled=False):
+            frames = torch.cat((real, imag), dim=1).float().transpose(1, 2) @ self._npu_istft_basis
+            signal = torch.ops.aten.unfold_backward(frames, [batch, expected_len], 1, n_fft, hop)
+            waveform = signal[:, n_fft // 2 : expected_len - n_fft // 2] / envelope
+        return waveform.to(magnitude.dtype)
+
     def _istft_on_cpu(self, magnitude, phase):
         target_device = magnitude.device
         target_dtype = magnitude.dtype
@@ -778,6 +911,17 @@ class HiFTGenerator(nn.Module):
         s_stft_real, s_stft_imag = self._stft(s.squeeze(1))
         s_stft = torch.cat([s_stft_real, s_stft_imag], dim=1)
 
+        if self.cuda_fp16_convolutions and x.is_cuda and not self.training:
+            with torch.autocast("cuda", dtype=torch.float16):
+                x = self._decode_convolutions(x, s_stft)
+            x = x.float()
+        else:
+            x = self._decode_convolutions(x, s_stft)
+        split = self.istft_params["n_fft"] // 2 + 1
+        return torch.exp(x[:, :split]), torch.sin(x[:, split:])
+
+    def _decode_convolutions(self, x: torch.Tensor, s_stft: torch.Tensor) -> torch.Tensor:
+        streams = getattr(self, "_resblock_streams", ()) if x.is_cuda and x.shape[0] <= 8 and not self.training else ()
         x = self.conv_pre(x)
         for i in range(self.num_upsamples):
             x = F.leaky_relu(x, self.lrelu_slope)
@@ -791,6 +935,9 @@ class HiFTGenerator(nn.Module):
             si = self.source_resblocks[i](si)
             x = x + si
 
+            if streams:
+                x = self._parallel_resblocks(i, x, streams)
+                continue
             xs = None
             for j in range(self.num_kernels):
                 if xs is None:
@@ -800,10 +947,7 @@ class HiFTGenerator(nn.Module):
             x = xs / self.num_kernels
 
         x = F.leaky_relu(x)
-        x = self.conv_post(x)
-        magnitude = torch.exp(x[:, : self.istft_params["n_fft"] // 2 + 1, :])
-        phase = torch.sin(x[:, self.istft_params["n_fft"] // 2 + 1 :, :])  # actually, sin is redundancy
-        return magnitude, phase
+        return self.conv_post(x)
 
     def _finalize_decode(self, magnitude, phase):
         x = self._istft(magnitude, phase)

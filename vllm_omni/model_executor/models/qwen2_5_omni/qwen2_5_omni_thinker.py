@@ -5,6 +5,7 @@
 
 import hashlib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -19,10 +20,12 @@ from transformers.models.qwen2_5_omni.configuration_qwen2_5_omni import (
 from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
     Qwen2_5OmniAudioEncoder,
 )
+from transformers.utils import is_flash_attn_2_available
 from vllm.config import VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.inputs import MultiModalHashes
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsLoRA,
@@ -34,7 +37,6 @@ from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen2_5_omni_thinker import (
     Qwen2_5OmniAudioFeatureInputs,
     Qwen2_5OmniThinkerDummyInputsBuilder,
-    check_interleaved_audio_video,
     create_qwen2_5_omni_thinker_field_factory,
     merge_interleaved_embeddings,
 )
@@ -88,14 +90,12 @@ from vllm.multimodal.processing.processor import (
 from vllm.sequence import IntermediateTensors
 from vllm.utils.collection_utils import is_list_of
 
+from vllm_omni.model_executor.models.common.audio_in_video import check_interleaved_audio_video
 from vllm_omni.quantization.component_config import (
+    ComponentQuantizationConfig,
     resolve_encoder_quant_config,
 )
 
-try:
-    import flash_attn
-except (ImportError, ModuleNotFoundError):
-    flash_attn = None
 logger = init_logger(__name__)
 
 _PER_VIDEO_USE_AUDIO_IN_VIDEO_KEY = "_vllm_omni_per_video_use_audio_in_video"
@@ -1050,7 +1050,12 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
 
         # force "use_flash_attention_2=True" to audio tower to align
         # the results.
-        if flash_attn is not None:
+        # NOTE: availability must match transformers' own dispatch decision.
+        # A bare `import flash_attn` succeeds spuriously when a namespace
+        # package (e.g. flashinfer's flash_attn/cute) is installed without
+        # the flash-attn distribution, and transformers would then raise
+        # ImportError while building the audio tower.
+        if is_flash_attn_2_available():
             audio_config = thinker_config.audio_config
             audio_config._attn_implementation_autoset = True
             audio_config._attn_implementation = "flash_attention_2"
@@ -1061,13 +1066,26 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                 "in the audio tower part."
             )
 
-        self.quant_config = quant_config
+        # Online quantization (e.g. --quantization fp8 on a BF16 checkpoint)
+        # only targets the Thinker LM. Serialized checkpoint configs are kept
+        # as they are: pre-quantized ones (modelopt NVFP4/FP8/MXFP8) leave the
+        # vision encoder in BF16 without scale tensors, so it gets None there.
+        visual_prefix = maybe_prefix(prefix, "visual")
+        language_prefix = maybe_prefix(prefix, "language_model")
+        if isinstance(quant_config, ComponentQuantizationConfig):
+            visual_quant_config = quant_config.resolve(visual_prefix)
+        elif isinstance(quant_config, OnlineQuantizationConfig):
+            quant_config = ComponentQuantizationConfig(
+                component_configs={language_prefix: quant_config},
+                default_config=None,
+            )
+            vllm_config = replace(vllm_config, quant_config=quant_config)
+            visual_quant_config = None
+        else:
+            visual_quant_config = resolve_encoder_quant_config(quant_config)
 
-        # Pre-quantized checkpoints (modelopt NVFP4/FP8/MXFP8) only quantize
-        # the Thinker LM. Vision encoder weights remain in BF16 with no FP8
-        # scale tensors; passing quant_config causes FP8 kernels to run on
-        # BF16 weights, producing garbage embeddings. Keep None for encoders.
-        visual_quant_config = resolve_encoder_quant_config(quant_config)
+        self.vllm_config = vllm_config
+        self.quant_config = quant_config
 
         with self._mark_tower_model(vllm_config, "audio"):
             if multimodal_config.get_limit_per_prompt("audio"):
@@ -1081,7 +1099,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                     vision_config=thinker_config.vision_config,
                     norm_eps=getattr(thinker_config.text_config, "rms_norm_eps", 1e-6),
                     quant_config=visual_quant_config,
-                    prefix=maybe_prefix(prefix, "visual"),
+                    prefix=visual_prefix,
                 )
             else:
                 self.visual = None
@@ -1089,7 +1107,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         with self._mark_language_model(vllm_config):
             self.language_model = init_vllm_registered_model(
                 vllm_config=vllm_config,
-                prefix=maybe_prefix(prefix, "language_model"),
+                prefix=language_prefix,
                 hf_config=thinker_config.text_config,
                 architectures=["Qwen2ForCausalLM"],
             )
@@ -1287,9 +1305,19 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                     llm_pos_ids_list.append(grid_indices.reshape(3, -1) + st_idx)
                     st = offset + grid_t * grid_h * grid_w
                 else:
-                    pos_ids, token_count = self._compute_interleaved_positions(st_idx, data)
+                    vision_start_id = getattr(self.config, "vision_start_token_id", None)
+                    vision_end_id = getattr(self.config, "vision_end_token_id", None)
+                    bos_pos = st_idx - 1 if offset > 0 and input_tokens[offset - 1] == vision_start_id else st_idx
+                    llm_pos_ids_list.append(np.full((3, 1), bos_pos, dtype=np.int64))
+                    pos_ids, token_count = self._compute_interleaved_positions(bos_pos + 1, data)
                     llm_pos_ids_list.append(pos_ids)
-                    st = offset + token_count
+                    after_audio_eos = offset + token_count + 2
+                    shares_vision_eos = (
+                        after_audio_eos < len(input_tokens) and input_tokens[after_audio_eos] == vision_end_id
+                    )
+                    eos_pos = int(pos_ids[:, -1].max()) + 1
+                    llm_pos_ids_list.append(np.full((3, 1 + shares_vision_eos), eos_pos, dtype=np.int64))
+                    st = after_audio_eos + shares_vision_eos
 
         if st < len(input_tokens):
             st_idx = int(llm_pos_ids_list[-1].max()) + 1 if llm_pos_ids_list else 0
@@ -1348,8 +1376,8 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         video_token_id = self.config.video_token_index
         audio_token_id = self.config.audio_token_index
 
-        # The interleaving check reads scalar positions in a Python loop.
-        # Keep its masks on CPU to avoid repeated CUDA synchronization.
+        # Keep the masks on CPU: the counts below and the per-modality counts
+        # in merge_interleaved_embeddings then read back without CUDA syncs.
         input_ids_cpu = input_ids.cpu()
         is_video = is_multimodal & (input_ids_cpu == video_token_id)
         is_audio = is_multimodal & (input_ids_cpu == audio_token_id)
