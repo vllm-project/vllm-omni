@@ -35,7 +35,6 @@ def talker_stream_decode_enabled(vllm_config: VllmConfig) -> bool:
     if not (
         current_omni_platform.is_cuda()
         and torch.device(vllm_config.device_config.device).type == "cuda"
-        and bool(getattr(model, "use_v2_model_runner", False))
         and bool(getattr(model, "async_chunk", False))
         and parallel.tensor_parallel_size == 1
         and parallel.pipeline_parallel_size == 1

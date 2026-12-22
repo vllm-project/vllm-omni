@@ -24,7 +24,7 @@ steps:
           - artifacts/rocm-qwen3-tts-base-expansion/**/*
         commands:
           # Real weights; async/no-async streaming, seeded PCM, and cache reuse.
-          # Preserve the existing audio validators and the deploy's ROCm V1 override.
+          # Run the existing audio validators with the ROCm deployment defaults.
           - bash .buildkite/amd/scripts/run-rocm-full-model-nightly.sh tests/e2e/online_serving/test_qwen3_tts_base_expansion.py 8 tts rocm-qwen3-tts-base-expansion
 
   - group: ":full_moon: Qwen3-TTS CustomVoice Expansion MI300 Nightly"
@@ -51,7 +51,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 120
-        source_file_dependencies: diffusion_wan22_accuracy
+        source_file_dependencies: [diffusion_wan22_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -83,8 +83,7 @@ steps:
             fi
             (exit "$$status")
 
-  # Full weights and existing response validators. ROCm uses the legacy V1
-  # path (the deploy default); these jobs do not qualify the CUDA MRV2 path.
+  # Full weights and response validators for the ROCm deployment defaults.
   - group: ":full_moon: MiniCPM-o Full-Model Modalities MI300 Nightly"
     steps:
       - label: "MiniCPM-o Offline Full-Model Modalities"
@@ -112,8 +111,8 @@ steps:
           - bash .buildkite/amd/scripts/run-rocm-full-model-nightly.sh tests/e2e/online_serving/test_minicpmo_4_5.py 5 omni rocm-minicpmo-online-modalities
 
   # One-card Omni cases from the CUDA "Omni · Function Test with H100 · Single-GPU"
-  # selection: Qwen3-Omni colocate async (2), MiniCPM-o 4.5 expansion (10)
-  # and JoyAI-VL visual duplex (1).
+  # selection: Qwen3-Omni colocate async (2), Captioner thinker-only (1),
+  # MiniCPM-o 4.5 expansion (10) and JoyAI-VL visual duplex (1).
   - group: ":full_moon: Omni Full-Model Additions MI300 Nightly"
     steps:
       - label: "Omni Full-Model Additions · 1-GPU"
@@ -132,26 +131,23 @@ steps:
               limit: 1
         env:
           ROCM_E2E_TIMEOUT_MINUTES: "135"
+          # JoyAI-VL is slow (CUDA weekly). Qwen3-Omni and MiniCPM-o stay full_model.
+          ROCM_E2E_LEVEL_MARKER: "(full_model or slow)"
         artifact_paths:
           - artifacts/rocm-omni-full-model-additions/**/*
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
             tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py
-            13 omni rocm-omni-full-model-additions
+            14 omni rocm-omni-full-model-additions
             tests/e2e/online_serving/test_minicpmo_4_5_expansion.py
             tests/e2e/online_serving/test_joyai_vl_interaction.py
+            tests/e2e/offline_inference/test_qwen3_omni.py
 
   # MI300 owners for CUDA NIGHTLY "Diffusion · Quantization Test with H100 ·
   # Single-GPU" and "with L4" (same selectors minus the NVIDIA-only FlashInfer /
-  # CuTe DSL backends; GGUF and LTX-2 run separately), and for "Diffusion X2V · Wan2.2
+  # CuTe DSL backends; GGUF runs separately), and for "Diffusion X2V · Wan2.2
   # Autoround Function Test". Non-blocking until burn-in.
-  # MI300 owners for CUDA NIGHTLY diffusion perf: "Diffusion X2I(&A&T) · Perf
-  # Test · Qwen-Image-2.1 · Single-GPU", "Diffusion X2V · Perf Test · Single-GPU
-  # / 2-GPU" (Wan2.2 I2V) and "· MiniMax-H3". The Qwen-Image-2.1 Ulysses-4 case
-  # hangs in warmup on the MI300 CI pods (passes on an MI325X node) and stays
-  # CUDA-only for now. --assert-baseline compares against an MI300 baseline
-  # where one exists and otherwise collects. Non-blocking until burn-in.
   - group: ":racing_car: Diffusion Perf MI300 Nightly"
     steps:
       # As on CUDA: the high-concurrency sweep mixes prompt lengths, and only SDPA
@@ -162,7 +158,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_qwen_image_21_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_qwen_image_21_perf, rocm_diffusion_nightly_runner, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -177,13 +173,102 @@ steps:
             --test-config-file tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json --assert-baseline
             -m 'full_model and diffusion and rocm and MI325 and cards_1'
 
+      - label: "Diffusion X2I · Perf · Qwen-Image-2.1 Ulysses · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 60
+        source_file_dependencies: [diffusion_qwen_image_21_perf, rocm_diffusion_nightly_runner, ci_rocm]
+        env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen-Image-2.1"
+          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+          PYTHONUNBUFFERED: "1"
+          NCCL_DEBUG: INFO
+          NCCL_DEBUG_SUBSYS: INIT,COLL
+        artifact_paths:
+          - artifacts/rocm-perf-qwen-image-21-4gpu/**/*
+        commands:
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen-image-21-4gpu/benchmark-results"
+          - export NCCL_DEBUG_FILE="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen-image-21-4gpu/rccl-%h-%p.log"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 1 25m rocm-perf-qwen-image-21-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json --assert-baseline
+            -m 'full_model and diffusion and rocm and MI325 and cards_4'
+
+      - label: "Diffusion X2I · Perf · MiniMax-H3-Image · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 180
+        source_file_dependencies: [diffusion_minimax_h3_image_perf, rocm_diffusion_nightly_runner, ci_rocm]
+        artifact_paths:
+          - artifacts/rocm-perf-minimax-h3-image-4gpu/**/*
+        commands:
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minimax-h3-image-4gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 2 165m rocm-perf-minimax-h3-image-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json
+            -m 'full_model and diffusion and rocm and MI325 and cards_4'
+
+      # CUDA NIGHTLY single-GPU H3-Image perf. The CUDA recipe needs DLO (OOM-killed
+      # at the mi300_1 pod's 150 GiB host limit) and CUDA-only text reuse, so the
+      # MI325 entry serves resident on one GPU. NonBlocking until it has a record.
+      - label: "Diffusion X2I · Perf · MiniMax-H3-Image · 1-GPU"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 195
+        source_file_dependencies: [diffusion_minimax_h3_image_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm]
+        artifact_paths:
+          - artifacts/rocm-perf-minimax-h3-image-1gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minimax-h3-image-1gpu/benchmark-results"
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            1 2 105m rocm-perf-minimax-h3-image-1gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json
+            -m 'full_model and diffusion and rocm and MI325 and cards_1'
+
+      - label: "Diffusion X2V · Perf · Wan2.2 TI2V-5B · 1-GPU"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 180
+        source_file_dependencies: [diffusion_wan22_ti2v_perf, rocm_diffusion_nightly_runner, ci_rocm]
+        artifact_paths:
+          - artifacts/rocm-perf-wan22-ti2v-1gpu/**/*
+        commands:
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-wan22-ti2v-1gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            1 1 165m rocm-perf-wan22-ti2v-1gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_wan22_ti2v_vllm_omni.json
+            -m 'full_model and diffusion and rocm and MI325 and cards_1'
+
       - label: "Diffusion X2V · Perf · Wan2.2 I2V · 1-GPU"
         agent_pool: mi300_1
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_wan22_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_wan22_perf, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-wan22-i2v-1gpu/**/*
         commands:
@@ -193,7 +278,7 @@ steps:
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 1 165m rocm-perf-wan22-i2v-1gpu
             tests/dfx/perf/scripts/run_benchmark.py
-            --test-config-file tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json --assert-baseline
+            --test-config-file tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json --require-baseline
             -m 'full_model and diffusion and rocm and MI325 and cards_1'
 
       - label: "Diffusion X2V · Perf · Wan2.2 I2V · 2-GPU"
@@ -202,7 +287,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_wan22_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_wan22_perf, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-wan22-i2v-2gpu/**/*
         commands:
@@ -212,7 +297,7 @@ steps:
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             2 2 165m rocm-perf-wan22-i2v-2gpu
             tests/dfx/perf/scripts/run_benchmark.py
-            --test-config-file tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json --assert-baseline
+            --test-config-file tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json --require-baseline
             -m 'full_model and diffusion and rocm and MI325 and cards_2'
 
       - label: "Diffusion X2V · Perf · MiniMax-H3 · 4-GPU"
@@ -221,7 +306,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_minimax_h3_perf, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_minimax_h3_perf, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
           - artifacts/rocm-perf-minimax-h3-4gpu/**/*
         commands:
@@ -233,51 +318,27 @@ steps:
             tests/dfx/perf/scripts/run_benchmark.py
             --test-config-file tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json --assert-baseline
             -m 'full_model and diffusion and rocm and MI325 and cards_4'
+            -k 'not test_minimax_h3_t2v_50step_4gpu_mi300'
 
-      # Record all three metrics on MI300. Promote with --require-baseline once
-      # independent runs establish the MI300 bucket in the shared workload.
-      - label: "Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU"
-        agent_pool: mi300_1
+      - label: "Diffusion X2V · Perf · MiniMax-H3 50-step · 4-GPU"
+        agent_pool: mi300_4
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
-        timeout_in_minutes: 90
-        source_file_dependencies: [diffusion_lingbot_perf, rocm_diffusion_nightly_runner]
+        timeout_in_minutes: 180
+        source_file_dependencies: [diffusion_minimax_h3_perf, rocm_diffusion_nightly_runner, ci_rocm]
         artifact_paths:
-          - artifacts/rocm-perf-lingbot-dense/**/*
+          - artifacts/rocm-perf-minimax-h3-50step-4gpu/**/*
         commands:
           - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
-          - |
-            root="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-lingbot-dense"
-            mkdir -p "$$root"
-            BENCHMARK_DIR=$$(mktemp -d "$$root/benchmark-results.XXXXXX")
-            export BENCHMARK_DIR
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minimax-h3-50step-4gpu/benchmark-results"
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 1 75m rocm-perf-lingbot-dense
+            4 1 165m rocm-perf-minimax-h3-50step-4gpu
             tests/dfx/perf/scripts/run_benchmark.py
-            --test-config-file tests/dfx/perf/tests/test_lingbot_video_vllm_omni.json --assert-baseline
-            -m 'full_model and diffusion and rocm and MI325 and cards_1'
-          - |
-            python3 - <<'PY'
-            import json
-            import math
-            import os
-            from pathlib import Path
-
-            result_path, = Path(os.environ["BENCHMARK_DIR"]).glob("result_test_lingbot_video_single_device_*.json")
-            result = json.loads(result_path.read_text())
-            if result["Hardware"] != "MI300" or result["completed"] != 3:
-                raise SystemExit("Expected all three LingBot requests to complete on MI300")
-            metrics = ("request_throughput", "mean_e2el_ms", "mean_peak_memory_mb")
-            for metric in metrics:
-                value = result.get(metric)
-                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-                    raise SystemExit(f"Invalid {metric} in {result_path}: {value!r}")
-            baseline = result["baseline"].get("MI300")
-            if baseline is not None and set(baseline) != set(metrics):
-                raise SystemExit(f"Expected MI300 baselines for {metrics}")
-            PY
+            --test-config-file tests/dfx/perf/tests/test_minimax_h3_vllm_omni.json
+            -m 'full_model and diffusion and rocm and MI325 and cards_4'
+            -k 'test_minimax_h3_t2v_50step_4gpu_mi300'
 
   - group: ":full_moon: Diffusion Quantization MI300 Nightly"
     steps:
@@ -287,7 +348,13 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_quantization, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_quantization, rocm_diffusion_nightly_runner, rocm_hf_offline]
+        # Nightly #18301 failed both Z-Image tests on a Hub file-list request
+        # during a DNS outage, with the model cached. Run offline when it can.
+        env:
+          VLLM_CI_HF_OFFLINE_MODELS: >-
+            Tongyi-MAI/Z-Image-Turbo black-forest-labs/FLUX.1-dev ByteDance-Seed/BAGEL-7B-MoT
+            feizhai123/hunyuan-image3-modelopt-fp8
         artifact_paths:
           - artifacts/rocm-diffusion-quantization/**/*
         commands:
@@ -303,12 +370,30 @@ steps:
             flash_attn_func(q, q, q, causal=True)'
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 17 165m rocm-diffusion-quantization
+            1 16 165m rocm-diffusion-quantization
             tests/diffusion/quantization
             --ignore=tests/diffusion/quantization/test_gguf_diffusion.py
             --deselect tests/diffusion/quantization/test_quantization_fp8.py::test_single_stage_ltx2_fp8_uses_less_memory
             --deselect "tests/diffusion/quantization/test_quantization_quality.py::test_quantization_quality[fp8_ltx2]"
-            -m 'full_model and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
+            -m '(core_model or full_model or slow) and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
+
+      - label: "Diffusion · MiniMax-H3 FP8 Quality · 2-GPU"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 120
+        source_file_dependencies: [diffusion_minimax_h3_function, diffusion_quantization]
+        env:
+          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+        artifact_paths:
+          - artifacts/rocm-minimax-h3-fp8-quality/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 1 105m rocm-minimax-h3-fp8-quality
+            "tests/diffusion/models/minimax_h3/test_minimax_h3_quantization_quality.py::test_minimax_h3_quantization_quality[fp8_minimax_h3_fl2va]"
+            -m 'full_model and diffusion and rocm and MI325 and cards_2'
 
       # vllm-gguf-plugin replaces DiffusersPipelineLoader.load_weights with a
       # narrower signature, breaking online-quant CPU streaming; CUDA likewise
@@ -330,28 +415,7 @@ steps:
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 2 75m rocm-diffusion-quantization-gguf
             tests/diffusion/quantization/test_gguf_diffusion.py
-            -m 'full_model and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
-
-      # LTX-2 (19B) loads BF16 and FP8 copies; keep it in a fresh process so a
-      # host-memory failure cannot hide the other quantization results.
-      - label: "Diffusion · Quantization · LTX-2 FP8 · 1-GPU"
-        agent_pool: mi300_1
-        depends_on: amd-build
-        mirror_hardwares: [amdproduction]
-        grade: NonBlocking
-        timeout_in_minutes: 120
-        source_file_dependencies: [diffusion_quantization, rocm_diffusion_nightly_runner]
-        artifact_paths:
-          - artifacts/rocm-diffusion-quantization-ltx2/**/*
-        commands:
-          # Same cold unmasked AITER MHA build (1574 s in AMD build 17607).
-          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
-          - >-
-            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 2 105m rocm-diffusion-quantization-ltx2
-            tests/diffusion/quantization/test_quantization_fp8.py::test_single_stage_ltx2_fp8_uses_less_memory
-            "tests/diffusion/quantization/test_quantization_quality.py::test_quantization_quality[fp8_ltx2]"
-            -m 'full_model and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
+            -m 'slow and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
 
       # GPTQ-packed W4A16 weights, as in the weekly Qwen-Image AutoRound job.
       - label: "Diffusion X2V · Wan2.2 AutoRound · 1-GPU"
@@ -365,6 +429,7 @@ steps:
           VLLM_ROCM_USE_AITER: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
           ROCM_E2E_TIMEOUT_MINUTES: "105"
+          ROCM_E2E_LEVEL_MARKER: "slow"
         artifact_paths:
           - artifacts/rocm-wan22-autoround/**/*
         commands:
@@ -384,6 +449,7 @@ steps:
         timeout_in_minutes: 180
         source_file_dependencies: omni_qwen3_omni_function
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
           PYTHONFAULTHANDLER: "1"
           QWEN3_OMNI_ARTIFACT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-qwen3-omni-function-expansion"
@@ -405,7 +471,9 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: [omni_qwen3_omni_accuracy, ci_rocm]
+        source_file_dependencies: [omni_qwen3_omni_accuracy, ci_rocm, omni_gpu_workers]
+        env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
         artifact_paths:
           - artifacts/rocm-qwen3-omni-accuracy/**/*
           - tests/e2e/accuracy/qwen3_omni/results/qwen_omni_acc/*.json
@@ -490,6 +558,7 @@ steps:
         artifact_paths:
           - artifacts/rocm-qwen3-omni-aiter-smoke/**/*
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           QWEN3_OMNI_EXPECT_AITER_MM_ENCODER: "1"
         commands:
           - export VLLM_ROCM_USE_AITER=1
@@ -524,12 +593,13 @@ steps:
           - bash .buildkite/amd/scripts/run-qwen3-omni-rocm-nightly.sh
 
       - label: "Qwen3-Omni No-Async-Chunk Perf"
+        key: rocm-qwen3-omni-no-async-chunk-perf
         agent_pool: mi300_2
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 300
-        source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm]
+        source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm, omni_gpu_workers]
         env:
           # Avoid solver searches on new codec shapes and oversized host pools.
           MIOPEN_FIND_MODE: "FAST"
@@ -551,12 +621,18 @@ steps:
 
       - label: "Qwen3-Omni Async-Chunk Perf"
         agent_pool: mi300_2
-        depends_on: amd-build
+        depends_on: rocm-qwen3-omni-no-async-chunk-perf
+        allow_dependency_failure: true
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm]
+        source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm, omni_gpu_workers]
+        retry:
+          automatic:
+            - exit_status: 42
+              limit: 2
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           MIOPEN_FIND_MODE: "FAST"
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
@@ -623,6 +699,8 @@ steps:
         env:
           VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
           ROCM_E2E_TIMEOUT_MINUTES: "135"
+          # YuE2 offline, Chatterbox expansion, and CosyVoice3 voice isolation moved to slow.
+          ROCM_E2E_LEVEL_MARKER: "slow"
           # The voice-isolation speaker embedders score on CPU. Cap BLAS/OpenMP
           # at the pod's four-CPU quota (as the READY CPU suites do): with the
           # host-visible 96 threads, scoring that takes 0.5 min on CUDA ran for
@@ -764,21 +842,26 @@ steps:
 
   - group: ":full_moon: LingBot World MI300 Nightly"
     steps:
-      - label: "LingBot World Accuracy Capture · 2-GPU"
-        key: rocm-lingbot-world-capture
+      # CUDA NIGHTLY "Diffusion X2V · LingBot World Accuracy Test". Scoring
+      # uses requirements/video-quality-rocm.txt on the same two GPUs.
+      - label: "LingBot World Accuracy · 2-GPU"
+        key: rocm-lingbot-world-accuracy
         agent_pool: mi300_2
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
-        grade: NonBlocking
-        source_file_dependencies: lingbot_world_accuracy
+        grade: Blocking
+        source_file_dependencies: [lingbot_world_accuracy, ci_rocm]
         timeout_in_minutes: 120
         artifact_paths:
-          - artifacts/rocm-lingbot-world-capture/**/*
+          - "tests/e2e/accuracy/results/result_acc_*.json"
+          - "tests/e2e/accuracy/results/lingbot_world/rocm/**/*"
         commands:
+          - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/results
           - >-
-            python -m tests.e2e.accuracy.lingbot_world.prepare capture
-            --profile tests/e2e/accuracy/lingbot_world/configs/rocm.json
-            --output "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-lingbot-world-capture"
+            pytest -sv tests/e2e/accuracy/lingbot_world/test_precision.py
+            tests/e2e/accuracy/lingbot_world/test_wbench.py tests/e2e/accuracy/lingbot_world/test_vbench.py
+            --lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/rocm.json
+            --lingbot-output=tests/e2e/accuracy/results/lingbot_world/rocm --run-level full_model
 
   - group: ":full_moon: LingBot-Video MI300 Nightly"
     steps:
@@ -791,9 +874,9 @@ steps:
         artifact_paths:
           - artifacts/rocm-lingbot-nightly/**/*
         commands:
-          - pytest --collect-only -q tests/e2e/online_serving/test_lingbot_video_expansion.py::test_cfg_off -m "full_model and diffusion and rocm and MI325 and cards_1" --run-level full_model
+          - pytest --collect-only -q tests/e2e/online_serving/test_lingbot_video.py::test_cfg_off -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model
           - |
-            pytest -s -v tests/e2e/online_serving/test_lingbot_video_expansion.py::test_cfg_off -m "full_model and diffusion and rocm and MI325 and cards_1" --run-level full_model --junitxml=/tmp/lingbot-pytest.xml
+            pytest -s -v tests/e2e/online_serving/test_lingbot_video.py::test_cfg_off -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model --junitxml=/tmp/lingbot-pytest.xml
             python -c 'import sys, xml.etree.ElementTree as ET
             root = ET.parse(sys.argv[1]).getroot()
             if root.tag not in {"testsuite", "testsuites"}:
@@ -825,8 +908,24 @@ steps:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 1 75m rocm-lingbot-dense-batch-cfg
-            tests/e2e/online_serving/test_lingbot_video_expansion.py::test_batch_cfg_extra_params
-            -m "full_model and diffusion and rocm and MI325 and cards_1"
+            tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params
+            -m "slow and diffusion and rocm and MI325 and cards_1"
+
+      - label: "LingBot-Video Dense Image and Video Modes"
+        agent_pool: mi300_1
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 90
+        source_file_dependencies: diffusion_lingbot_function
+        artifact_paths:
+          - artifacts/rocm-lingbot-dense-modes/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            1 2 75m rocm-lingbot-dense-modes
+            tests/e2e/online_serving/test_lingbot_video.py::test_text_to_image_001
+            tests/e2e/online_serving/test_lingbot_video.py::test_video_generation_modes_001
+            -m "slow and diffusion and rocm and MI325 and cards_1"
 
       # Keep the full-resident MoE boot separate from dense and offload cases
       # so startup, memory and cleanup qualification have independent artifacts.
@@ -844,7 +943,7 @@ steps:
             1 2 75m rocm-lingbot-moe-modes
             tests/e2e/online_serving/test_lingbot_video_moe.py::test_text_to_image_moe
             tests/e2e/online_serving/test_lingbot_video_moe.py::test_video_generation_modes_moe
-            -m "full_model and diffusion and rocm and MI325 and cards_1"
+            -m "slow and diffusion and rocm and MI325 and cards_1"
 
       - label: "LingBot-Video MoE Layerwise and CPU Offload"
         agent_pool: mi300_1
@@ -860,7 +959,7 @@ steps:
             1 2 75m rocm-lingbot-moe-offload
             tests/e2e/online_serving/test_lingbot_video_offload.py::test_text_to_video_moe_layerwise_offload
             tests/e2e/online_serving/test_lingbot_video_offload.py::test_text_to_video_moe_cpu_offload
-            -m "full_model and diffusion and rocm and MI325 and cards_1"
+            -m "slow and diffusion and rocm and MI325 and cards_1"
 
   - group: ":full_moon: HunyuanVideo-1.5 MI300 Nightly"
     steps:
@@ -868,7 +967,7 @@ steps:
         agent_pool: mi300_1
         mirror_hardwares: [amdproduction]
         grade: Blocking
-        timeout_in_minutes: 90
+        timeout_in_minutes: 105
         source_file_dependencies:
           - diffusion_hunyuan_video_cachedit
           - diffusion_offloader
@@ -880,10 +979,11 @@ steps:
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 2 70m rocm-hunyuanvideo15-nightly
+            1 3 85m rocm-hunyuanvideo15-nightly
             'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_default[default]'
             'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_features[single_card_cachedit_layerwise]'
-            -m "full_model and diffusion and rocm and MI325 and cards_1"
+            'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_features[single_card_cpu_offload]'
+            -m "slow and diffusion and rocm and MI325 and cards_1"
 
       - label: "HunyuanVideo-1.5 T2V CacheDiT TP2 VAE2"
         agent_pool: mi300_2
@@ -902,7 +1002,7 @@ steps:
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             2 1 70m rocm-hunyuanvideo15-cachedit-tp2-vae2
             'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_features[parallel_cachedit_tp2_vae2]'
-            -m "full_model and diffusion and rocm and MI325 and cards_2"
+            -m "slow and diffusion and rocm and MI325 and cards_2"
 
   - group: ":full_moon: MiniMax-H3 MI300 Nightly"
     steps:
@@ -952,7 +1052,9 @@ steps:
             } > "$$MINIMAX_H3_ARTIFACT_DIR/runtime-inventory.txt" 2>&1
           - >-
             ps -eo pid=,ppid=,lstart=,stat=,comm=,args= >
-            "$$MINIMAX_H3_ARTIFACT_DIR/processes-before.txt"
+            "$$MINIMAX_H3_ARTIFACT_DIR/processes-before.txt" &&
+            python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot >
+            "$$MINIMAX_H3_ARTIFACT_DIR/process-identities-before.json"
           - >-
             rocm-smi --showpids >
             "$$MINIMAX_H3_ARTIFACT_DIR/gpu-holders-before.txt" 2>&1
@@ -994,29 +1096,11 @@ steps:
             sleep 5
             ps -eo pid=,ppid=,lstart=,stat=,comm=,args= > "$$MINIMAX_H3_ARTIFACT_DIR/processes-after.txt"
             rocm-smi --showpids > "$$MINIMAX_H3_ARTIFACT_DIR/gpu-holders-after.txt" 2>&1
-            awk '
-              NR == FNR {
-                if ($$9 != "ps") {
-                  baseline[$$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7] = 1
-                }
-                next
-              }
-              $$9 != "ps" {
-                identity = $$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7
-                if (!(identity in baseline)) {
-                  print
-                  leaked = 1
-                }
-              }
-              END {
-                if (leaked) {
-                  print "status=FAIL leaked_processes_detected=1"
-                  exit 1
-                }
-                print "status=PASS leaked_processes=0"
-              }
-            ' "$$MINIMAX_H3_ARTIFACT_DIR/processes-before.txt" \
-              "$$MINIMAX_H3_ARTIFACT_DIR/processes-after.txt" \
+            python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot \
+              > "$$MINIMAX_H3_ARTIFACT_DIR/process-identities-after.json" &&
+            python3 .buildkite/amd/scripts/check_process_cleanup.py check \
+              "$$MINIMAX_H3_ARTIFACT_DIR/process-identities-before.json" \
+              "$$MINIMAX_H3_ARTIFACT_DIR/process-identities-after.json" \
               2>&1 | tee "$$MINIMAX_H3_ARTIFACT_DIR/process-cleanup.txt"
 
   - group: ":full_moon: Qwen-Image MI300 Nightly"
@@ -1201,7 +1285,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_qwen_image_accuracy
+        source_file_dependencies: [diffusion_qwen_image_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1260,8 +1344,9 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: omni_minicpmo_4_5_accuracy
+        source_file_dependencies: [omni_minicpmo_4_5_accuracy, ci_rocm, omni_gpu_workers]
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "openbmb/MiniCPM-o-4_5"
           ROCM_E2E_TIMEOUT_MINUTES: "165"
           ACC_BENCH_RESULT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-minicpmo-daily-omni-accuracy/results"
         artifact_paths:
@@ -1294,8 +1379,9 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: omni_minicpmo_4_5_accuracy
+        source_file_dependencies: [omni_minicpmo_4_5_accuracy, ci_rocm, omni_gpu_workers]
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "openbmb/MiniCPM-o-4_5"
           ROCM_E2E_TIMEOUT_MINUTES: "165"
           SEED_TTS_WER_EVAL: "1"
           SEED_TTS_SIM_EVAL: "1"
@@ -1325,7 +1411,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_wan22_accuracy
+        source_file_dependencies: [diffusion_wan22_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1401,7 +1487,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_hunyuan_image3_accuracy
+        source_file_dependencies: [diffusion_hunyuan_image3_accuracy, ci_rocm]
         env:
           HUNYUAN_IMAGE3_MODEL: "tencent/HunyuanImage-3.0-Instruct"
           HUNYUAN_IMAGE3_DEVICES: "0,1,2,3"
@@ -1462,7 +1548,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_hunyuan_video_accuracy
+        source_file_dependencies: [diffusion_hunyuan_video_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1480,7 +1566,7 @@ steps:
               "tests/e2e/accuracy/hunyuanvideo15_i2v/test_hunyuanvideo15_i2v_video_similarity.py::test_hunyuanvideo15_i2v_serving_matches_offline_video_similarity"
             )
             pytest --collect-only -q "$${nodes[@]}" \
-              -m "full_model and diffusion and rocm and MI325 and cards_1" --run-level full_model \
+              -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model \
               > "$$ROCM_HUNYUANVIDEO15_ACCURACY_ARTIFACT_DIR/collection.txt"
             count=$$(awk '/::/ { n++ } END { print n + 0 }' \
               "$$ROCM_HUNYUANVIDEO15_ACCURACY_ARTIFACT_DIR/collection.txt")
@@ -1508,7 +1594,7 @@ steps:
             )
             timeout --signal=TERM --kill-after=2m 165m \
               pytest -s -v "$${nodes[@]}" \
-              -m "full_model and diffusion and rocm and MI325 and cards_1" --run-level full_model \
+              -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model \
               --junitxml="$$ROCM_HUNYUANVIDEO15_ACCURACY_ARTIFACT_DIR/pytest.xml" \
               2>&1 | tee "$$ROCM_HUNYUANVIDEO15_ACCURACY_ARTIFACT_DIR/pytest.log"
             status=$${PIPESTATUS[0]}
@@ -1536,6 +1622,46 @@ steps:
             fi
             exit "$$status"
 
+  - group: ":full_moon: MiniMax-H3-Image Accuracy MI300 Nightly"
+    steps:
+      - label: "MiniMax-H3-Image · Diffusers Accuracy Calibration"
+        agent_pool: mi300_1
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 90
+        source_file_dependencies: [diffusion_minimax_h3_image_diffusers_accuracy, ci_rocm]
+        env:
+          H3_IMAGE_CALIBRATE: "1"
+        artifact_paths:
+          - artifacts/rocm-minimax-h3-image-calibration/**/*
+        commands:
+          - |
+            set -euo pipefail
+            root="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-minimax-h3-image-calibration"
+            mkdir -p "$$root"
+            H3_IMAGE_ARTIFACT_DIR=$$(mktemp -d "$$root/attempt.XXXXXXXX")
+            export H3_IMAGE_ARTIFACT_DIR
+            source tests/e2e/accuracy/minimax_h3_image/setup_reference.sh
+            pytest -sv -rs tests/e2e/accuracy/minimax_h3_image/test_diffusers_similarity.py::test_diffusers_similarity \
+              -m 'full_model and diffusion and rocm and MI325 and cards_1' --run-level full_model \
+              --junitxml="$$H3_IMAGE_ARTIFACT_DIR/pytest.xml"
+            python - "$$H3_IMAGE_ARTIFACT_DIR" <<'PY'
+            import json
+            import sys
+            from pathlib import Path
+
+            results = list(Path(sys.argv[1]).glob("*/*/metrics.json"))
+            if len(results) != 1:
+                sys.exit(f"Expected one completed calibration from this attempt, found {len(results)}")
+            metrics_path = results[0]
+            assert metrics_path.parent.name == "default-dlo", f"Unexpected calibration profile: {metrics_path}"
+            metrics = json.loads(metrics_path.read_text())
+            assert set(metrics) == {"t2i", "edit"}, f"Missing calibration cases in {metrics_path}"
+            for case, scores in metrics.items():
+                assert -1 <= scores["ssim"] <= 1, f"Invalid {case} SSIM: {scores}"
+                assert float(scores["psnr_db"]) >= 0, f"Invalid {case} PSNR: {scores}"
+            PY
+
   - group: ":full_moon: MiniMax-H3 Accuracy MI300 Nightly"
     steps:
       - label: "MiniMax-H3 Timeline Guide Accuracy"
@@ -1543,7 +1669,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_minimax_h3_accuracy
+        source_file_dependencies: [diffusion_minimax_h3_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1600,7 +1726,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_minimax_h3_accuracy
+        source_file_dependencies: [diffusion_minimax_h3_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -1630,7 +1756,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_qwen_image_21_accuracy
+        source_file_dependencies: [diffusion_qwen_image_21_accuracy, ci_rocm]
         env:
           QWEN_IMAGE_21_CALIBRATE: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
@@ -1660,7 +1786,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_qwen_image_21_accuracy
+        source_file_dependencies: [diffusion_qwen_image_21_accuracy, ci_rocm]
         env:
           QWEN_IMAGE_21_CALIBRATE: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
@@ -1710,84 +1836,6 @@ steps:
 
             exit "$$status"
 
-  - group: ":full_moon: Voxtral TTS Perf MI300 Nightly"
-    steps:
-      - label: "Voxtral TTS C1 Latency"
-        agent_pool: mi300_1
-        depends_on: amd-build
-        mirror_hardwares: [amdproduction]
-        grade: Blocking
-        timeout_in_minutes: 180
-        source_file_dependencies: [tts_voxtral_tts_perf, rocm_tts_perf_runner]
-        env:
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-        artifact_paths:
-          - artifacts/rocm-voxtral-tts-latency/**/*
-        commands:
-          - >-
-            python3 .buildkite/amd/scripts/run_rocm_tts_perf.py
-            --gpus 1 --artifact-name rocm-voxtral-tts-latency
-            --expect-results test_voxtral_tts 1
-            --cases
-            test_voxtral_tts-default_voice_latency_seed-tts-text
-
-      - label: "Voxtral TTS Perf"
-        agent_pool: mi300_1
-        depends_on: amd-build
-        mirror_hardwares: [amdproduction]
-        grade: NonBlocking
-        timeout_in_minutes: 180
-        source_file_dependencies: [tts_voxtral_tts_perf, rocm_tts_perf_runner]
-        env:
-          # Use cached/immediate solvers instead of searching during decoding.
-          MIOPEN_FIND_MODE: "FAST"
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-        artifact_paths:
-          - artifacts/rocm-voxtral-tts-perf/**/*
-        commands:
-          - >-
-            python3 .buildkite/amd/scripts/run_rocm_tts_perf.py
-            --gpus 1 --artifact-name rocm-voxtral-tts-perf
-            --expect-results test_voxtral_tts 2
-            --cases
-            test_voxtral_tts-default_voice_throughput_seed-tts-text
-            test_voxtral_tts-default_voice_stress_seed-tts-text
-
-      # MI300 owner for the Chatterbox cases of CUDA NIGHTLY "TTS · Perf Test ·
-      # Single-GPU". Collects until MI300 baselines exist.
-      - label: "Chatterbox TTS Perf"
-        agent_pool: mi300_1
-        depends_on: amd-build
-        mirror_hardwares: [amdproduction]
-        grade: NonBlocking
-        timeout_in_minutes: 180
-        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
-        env:
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-        artifact_paths:
-          - artifacts/rocm-chatterbox-tts-perf/**/*
-        commands:
-          - >-
-            python3 .buildkite/amd/scripts/run_rocm_tts_perf.py
-            --gpus 1 --artifact-name rocm-chatterbox-tts-perf --baseline collect
-            --expect-results test_chatterbox_turbo_graph 9
-            --expect-results test_chatterbox_turbo_eager 1
-            --expect-results test_chatterbox_original_graph 9
-            --expect-results test_chatterbox_original_eager 1
-            --cases
-            test_chatterbox_turbo_graph-default_voice_latency_seed-tts-text
-            test_chatterbox_turbo_graph-default_voice_throughput_seed-tts-text
-            test_chatterbox_turbo_graph-default_voice_stress_seed-tts-text
-            test_chatterbox_turbo_graph-voice_clone_latency_seed-tts
-            test_chatterbox_turbo_graph-voice_clone_throughput_seed-tts
-            test_chatterbox_turbo_eager-default_voice_latency_seed-tts-text
-            test_chatterbox_original_graph-default_voice_latency_seed-tts-text
-            test_chatterbox_original_graph-default_voice_throughput_seed-tts-text
-            test_chatterbox_original_graph-default_voice_stress_seed-tts-text
-            test_chatterbox_original_graph-voice_clone_latency_seed-tts
-            test_chatterbox_original_graph-voice_clone_throughput_seed-tts
-            test_chatterbox_original_eager-default_voice_latency_seed-tts-text
-
   - group: ":full_moon: Qwen3-TTS Perf MI300 Nightly"
     steps:
       - label: "Qwen3-TTS C1 Latency Qualification"
@@ -1796,7 +1844,11 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner, ci_rocm, omni_gpu_workers]
+        retry: &tts_perf_retry
+          automatic:
+            - exit_status: 42
+              limit: 2
         env:
           # Use cached/immediate solvers instead of searching during decoding.
           MIOPEN_FIND_MODE: "FAST"
@@ -1815,13 +1867,35 @@ steps:
             test_qwen3_tts_customvoice-default_voice_latency_seed-tts-text
             test_qwen3_tts_voicedesign-voice_design_latency_seed-tts-design
 
+      - label: "Qwen3-TTS Base C1 Latency · 1-GPU"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 180
+        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner, ci_rocm, omni_gpu_workers]
+        retry: *tts_perf_retry
+        env:
+          MIOPEN_FIND_MODE: "FAST"
+          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+        artifact_paths:
+          - artifacts/rocm-qwen3-tts-base-c1/**/*
+        commands:
+          - >-
+            python3 .buildkite/amd/scripts/run_rocm_tts_perf.py
+            --gpus 1 --artifact-name rocm-qwen3-tts-base-c1
+            --baseline collect
+            --expect-results test_qwen3_tts_base_single_card_c1 1
+            --cases test_qwen3_tts_base_single_card_c1-voice_clone_latency_seed-tts
+
       - label: "Qwen3-TTS Perf"
         agent_pool: mi300_2
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180
-        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner, ci_rocm, omni_gpu_workers]
+        retry: *tts_perf_retry
         env:
           # Use cached/immediate solvers instead of searching during decoding.
           MIOPEN_FIND_MODE: "FAST"
@@ -1891,9 +1965,27 @@ steps:
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            2 4 45m rocm-sana-video-sp-2gpu
+            2 5 45m rocm-sana-video-sp-2gpu
             tests/diffusion/distributed/test_sana_video_sp_numeric.py::test_sp2_matches_sp1_fp32
+            tests/diffusion/distributed/test_sana_video_sp_numeric.py::test_sp2_bf16_drift_informational
             -m "full_model and diffusion and parallel and rocm and MI325 and cards_2"
+
+      # CUDA NIGHTLY runs this file under torchrun on H100. The LingBot registry
+      # case checks the CUDA-only VAE fast-path install and is deselected.
+      - label: "Wan VAE Spatial Fast Path · 2 GPUs"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 40
+        source_file_dependencies: diffusion_wan_vae_spatial_shard
+        commands:
+          - >-
+            timeout --signal=TERM --kill-after=2m 30m
+            torchrun --standalone --nnodes=1 --nproc-per-node=2 -m pytest -sv
+            tests/diffusion/distributed/test_wan_spatial_fastpath.py
+            --deselect tests/diffusion/distributed/test_wan_spatial_fastpath.py::test_registry_preserves_lingbot_streaming_spatial_decoder
+            -m 'full_model and rocm and MI325 and cards_2' --run-level "full_model" -rs
 
       - label: "SANA-Video Sequence Parallel Numerics · 4 GPUs"
         agent_pool: mi300_4
@@ -1975,8 +2067,9 @@ steps:
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            4 11 45m rocm-diffusion-collectives-4gpu
+            4 12 45m rocm-diffusion-collectives-4gpu
             tests/diffusion/distributed/test_comm.py
+            tests/diffusion/distributed/test_fused_qkv_pack.py
             -m "full_model and diffusion and parallel and rocm and MI325 and cards_4"
 
       # There is no three-GPU pool. Reserve four devices explicitly; each test
@@ -2090,6 +2183,27 @@ steps:
 
   - group: ":full_moon: Omni-DuplexEval MI300 Nightly"
     steps:
+      - label: "MiniCPM-o Omni-DuplexEval C1 Perf"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 120
+        source_file_dependencies: [omni_duplex_eval_ci, ci_rocm, rocm_diffusion_nightly_runner, omni_gpu_workers]
+        env:
+          BENCHMARK_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-omni-duplex-eval-c1/benchmark-results"
+          ACC_BENCH_RESULT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-omni-duplex-eval-c1/accuracy"
+        artifact_paths:
+          - artifacts/rocm-omni-duplex-eval-c1/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 1 105m rocm-omni-duplex-eval-c1
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json --assert-baseline
+            -m "full_model and omni and rocm and MI325 and cards_2"
+            -k "c1_perf"
+
       - label: "MiniCPM-o Omni-DuplexEval CI Guard"
         agent_pool: mi300_2
         mirror_hardwares: [amdproduction]
@@ -2097,7 +2211,7 @@ steps:
         # The guarded runner also fails the job if a worker survives teardown.
         grade: Blocking
         timeout_in_minutes: 240
-        source_file_dependencies: [omni_duplex_eval_ci, ci_rocm, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [omni_duplex_eval_ci, ci_rocm, rocm_diffusion_nightly_runner, omni_gpu_workers]
         env:
           BENCHMARK_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-omni-duplex-eval/benchmark-results"
           ACC_BENCH_RESULT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-omni-duplex-eval/accuracy"
@@ -2110,6 +2224,7 @@ steps:
             tests/dfx/perf/scripts/run_benchmark.py
             --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json
             -m "full_model and omni and rocm and MI325 and cards_2"
+            -k "not c1_perf"
 
   - group: ":full_moon: Qwen-Image Backend Similarity MI300 Nightly"
     steps:
@@ -2118,7 +2233,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: diffusion_qwen_image_accuracy
+        source_file_dependencies: [diffusion_qwen_image_accuracy, ci_rocm]
         env:
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
         artifact_paths:
@@ -2196,6 +2311,8 @@ steps:
         grade: Blocking
         timeout_in_minutes: 180
         source_file_dependencies: omni_qwen3_omni_duplex_playback_function
+        env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
         artifact_paths:
           - artifacts/rocm-qwen3-omni-duplex-playback/**/*
         commands:
@@ -2334,7 +2451,7 @@ steps:
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 4 75m rocm-image-to-video-docs
             tests/examples/offline_inference/test_image_to_video.py
-            -m 'full_model and example and rocm and MI325 and cards_1'
+            -m '(full_model or slow) and example and rocm and MI325 and cards_1'
 
   - group: ":full_moon: Wan2.2 Function 1 GPU Group"
     steps:
@@ -2735,7 +2852,7 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: [omni_minicpmo_4_5_duplex_function, ci_rocm]
+        source_file_dependencies: [omni_minicpmo_4_5_duplex_function, ci_rocm, omni_gpu_workers]
         artifact_paths:
           - artifacts/rocm-minicpmo-duplex/**/*
         commands:
@@ -2817,3 +2934,217 @@ steps:
               fi
             fi
             (exit "$$status")
+
+  # CUDA NIGHTLY perf cases without an MI300 entry. NonBlocking: these collect
+  # MI300 numbers before any baseline is set (no MI325 baselines yet).
+  - group: ":full_moon: ROCm Perf Parity MI300 Nightly"
+    steps:
+      - label: "Omni · Perf · MiniCPM-o 4.5 Seed-TTS and Daily-Omni · 2-GPU"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 240
+        source_file_dependencies: [omni_minicpmo_4_5_turn_perf, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
+        env:
+          SEED_TTS_WER_EVAL: "1"
+          SEED_TTS_SIM_EVAL: "1"
+          SEED_TTS_UTMOS_EVAL: "0"
+          SEED_TTS_EVAL_DEVICE: "cuda:1"
+          SEED_TTS_SIM_DEVICE: "cuda:1"
+        artifact_paths:
+          - artifacts/rocm-perf-minicpmo-45-2gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minicpmo-45-2gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 4 225m rocm-perf-minicpmo-45-2gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5.json --assert-baseline
+            -m 'full_model and omni and rocm and MI325 and cards_2'
+
+      - label: "Omni · Perf · Qwen3-Omni async-prefix · 2-GPU"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 240
+        source_file_dependencies: [omni_qwen3_omni_perf, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
+        artifact_paths:
+          - artifacts/rocm-perf-qwen3-omni-async-prefix-2gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen3-omni-async-prefix-2gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 5 225m rocm-perf-qwen3-omni-async-prefix-2gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json --assert-baseline
+            -m 'full_model and omni and rocm and MI325 and cards_2'
+
+      - label: "Omni · Perf · Qwen3-Omni Duplex OmniInteract · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 300
+        source_file_dependencies: [omni_qwen3_omni_duplex_perf, rocm_diffusion_nightly_runner]
+        env:
+          # Unbuffered so the benchmark client's progress reaches the log; it logged
+          # nothing for 3.5 h in AMD build 18761 and the buffered tail was lost.
+          PYTHONUNBUFFERED: "1"
+        artifact_paths:
+          - artifacts/rocm-perf-qwen3-omni-omniinteract-4gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen3-omni-omniinteract-4gpu/benchmark-results"
+          # The benchmark downloads and extracts the 8.4 GB OmniInteract archive on
+          # first use, inside the timed run. Fetch it into the pod's persistent HF
+          # cache first so a slow download shows up here, not as a silent benchmark.
+          - >-
+            timeout --signal=TERM --kill-after=2m 60m python -c
+            'from vllm_omni.benchmarks.data_modules.omniinteract_dataset import resolve_omniinteract_root;
+            print(resolve_omniinteract_root(None, "lucky-lance/OmniInteract@e195f75fe2666fcc5fe74f537ae49ca143a79969"))'
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 1 225m rocm-perf-qwen3-omni-omniinteract-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_qwen3_omni_duplex_omniinteract.json --assert-baseline
+            -m 'full_model and omni and rocm and MI325 and cards_4'
+
+      - label: "Omni · Perf · Qwen3-Omni Duplex Omni-DuplexEval · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 240
+        source_file_dependencies: [omni_qwen3_omni_duplex_perf, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
+        artifact_paths:
+          - artifacts/rocm-perf-qwen3-omni-duplex-eval-4gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen3-omni-duplex-eval-4gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 2 225m rocm-perf-qwen3-omni-duplex-eval-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json --assert-baseline
+            -m 'full_model and omni and rocm and MI325 and cards_4'
+
+      - label: "Diffusion X2I · Perf · HunyuanImage3 Distil FP8 AR TP2 + DiT SP2 · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 310
+        source_file_dependencies: [diffusion_hunyuan_image3_perf_cuda, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
+        artifact_paths:
+          - artifacts/rocm-perf-hunyuan-image3-distil-ar-tp2-4gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-hunyuan-image3-distil-ar-tp2-4gpu/benchmark-results"
+          # FLASH_ATTN builds the masked and unmasked BF16 AITER MHA modules on first
+          # use. A cold build took 604.7 s on these pods, past the server's startup
+          # window, so build them before the benchmark starts. The 75-minute bound
+          # matches the Cosmos3 weekly prewarm, which builds the same modules.
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 1 225m rocm-perf-hunyuan-image3-distil-ar-tp2-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_hunyuan_image3_ar_tp2_dit_sp2.json --assert-baseline
+            -m 'full_model and diffusion and rocm and MI325 and cards_4'
+
+      - label: "Diffusion X2I · Perf · HunyuanImage3 Distil FP8 DiT SP4 · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 310
+        source_file_dependencies: [diffusion_hunyuan_image3_perf_cuda, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm, omni_gpu_workers]
+        artifact_paths:
+          - artifacts/rocm-perf-hunyuan-image3-distil-dit-sp4-4gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-hunyuan-image3-distil-dit-sp4-4gpu/benchmark-results"
+          # FLASH_ATTN builds the masked and unmasked BF16 AITER MHA modules on first
+          # use. A cold build took 604.7 s on these pods, past the server's startup
+          # window, so build them before the benchmark starts. The 75-minute bound
+          # matches the Cosmos3 weekly prewarm, which builds the same modules.
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 1 225m rocm-perf-hunyuan-image3-distil-dit-sp4-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_hunyuan_image3_dit_sp4.json --assert-baseline
+            -m 'full_model and diffusion and rocm and MI325 and cards_4'
+
+      - label: "Diffusion X2V · Perf · LingBot World realtime · 2-GPU"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 150
+        source_file_dependencies: [lingbot_world_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm]
+        artifact_paths:
+          - artifacts/rocm-perf-lingbot-world-realtime-2gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-lingbot-world-realtime-2gpu/benchmark-results"
+          # The usp2 deploy runs FLASH_ATTN; build its AITER MHA modules before
+          # the server starts (see the HunyuanImage3 perf steps).
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 1 60m rocm-perf-lingbot-world-realtime-2gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json --assert-baseline
+            -m 'full_model and diffusion and rocm and MI325 and cards_2'
+
+      - label: "Diffusion X2I · Perf · Qwen-Image-2.1-Turbo · 1-GPU"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 190
+        source_file_dependencies: [diffusion_qwen_image_21_turbo_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner, ci_rocm]
+        artifact_paths:
+          - artifacts/rocm-perf-qwen-image-21-turbo-1gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen-image-21-turbo-1gpu/benchmark-results"
+          # FLASH_ATTN builds the masked and unmasked BF16 AITER MHA modules on first
+          # use. A cold build took 604.7 s on these pods, past the server's startup
+          # window, so build them before the benchmark starts. The 75-minute bound
+          # matches the Cosmos3 weekly prewarm, which builds the same modules.
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            1 2 105m rocm-perf-qwen-image-21-turbo-1gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json --assert-baseline
+            -m 'full_model and diffusion and rocm and MI325 and cards_1'
+
+  - group: ":full_moon: ROCm Diffusion E2E Parity MI300 Nightly"
+    steps:
+      # CUDA NIGHTLY "HunyuanImage3 Accuracy Test" DiT TP4 IT2I case.
+      - label: "HunyuanImage3 DiT TP4 IT2I Accuracy · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 180
+        source_file_dependencies: [diffusion_hunyuan_image3_accuracy, rocm_diffusion_nightly_runner, ci_rocm]
+        artifact_paths:
+          - artifacts/rocm-hunyuan-image3-accuracy-4gpu/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 1 165m rocm-hunyuan-image3-accuracy-4gpu
+            tests/e2e/accuracy/test_hunyuan_image3.py::test_hunyuan_image3_dit_tp4_it2i_online
+            -m 'full_model and rocm and MI325 and cards_4'

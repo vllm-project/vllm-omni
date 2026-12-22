@@ -329,7 +329,8 @@ def fixture_env(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
     monkeypatch.setattr(runtime_mod, "resolve_tiny_model_path", lambda model: f"{model}-tiny")
     monkeypatch.setattr(runtime_mod, "release_audio_transcriber", lambda: released.append(True))
     monkeypatch.setattr(
-        "tests.helpers.stage_config.stage_config_path_for_run_level",
+        runtime_mod,
+        "stage_config_path_for_run_level",
         lambda path, level: None if path is None else f"{path}@{level}",
     )
     return released

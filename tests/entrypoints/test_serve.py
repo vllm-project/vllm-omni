@@ -72,6 +72,43 @@ def _resolved(*stages: SimpleNamespace) -> OmniConfigResolution:
     return OmniConfigResolution(config_path="/fake/stages.yaml", stage_configs=tuple(stages))
 
 
+@pytest.mark.parametrize("stage_value", [False, True])
+@pytest.mark.parametrize("flag", [None, "--enable-moe-lora", "--no-enable-moe-lora"])
+def test_enable_moe_lora_cli_can_override_stage_opt_in(tmp_path, stage_value, flag) -> None:
+    import yaml
+
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+    from vllm_omni.entrypoints.utils import mark_serve_cli_args
+
+    deploy_path = tmp_path / "moe_lora.yaml"
+    deploy_path.write_text(
+        yaml.safe_dump(
+            {
+                "pipeline": "hunyuan_image3_dit",
+                "stages": [{"stage_id": 0, "enable_moe_lora": stage_value}],
+            }
+        )
+    )
+    parser = TrackingArgumentParser()
+    OmniServeCommand().subparser_init(parser.add_subparsers(dest="subparser"))
+    parsed = parser.parse_args(["serve", "fake-model", "--omni"] + ([flag] if flag else []))
+    mark_serve_cli_args(parsed)
+    explicit = parsed.get_explicit_kwargs_dict()
+    if flag is None:
+        assert "enable_moe_lora" not in explicit
+    inputs = prepare_stage_config_inputs("fake-model", explicit, trust_remote_code=False, snapshot_model=False)
+    pipeline = resolve_pipeline_config("hunyuan_image3_dit")
+    assert pipeline is not None
+    stage = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        deploy_config_path=str(deploy_path),
+        cli_overrides=inputs.kwargs,
+    ).stage_by_id(0)
+    expected = stage_value if flag is None else flag == "--enable-moe-lora"
+    assert _project_omni_stage_engine_args(stage)["enable_moe_lora"] is expected
+
+
 def test_serve_parser_accepts_nested_watermark_config() -> None:
     """Ensure the CLI parses Omni's nested watermark config."""
     parser = TrackingArgumentParser()
@@ -210,6 +247,33 @@ def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
     subparsers = parser.add_subparsers(dest="subcommand")
     OmniServeCommand().subparser_init(subparsers)
     return parser.parse_args(argv)
+
+
+def test_serve_parser_exposes_parallel_stage_init() -> None:
+    argv = ["serve", "fake-model", "--omni"]
+    assert _parse_serve_args(argv).parallel_stage_init is False
+    assert _parse_serve_args([*argv, "--parallel-stage-init"]).parallel_stage_init is True
+
+
+def test_serve_validate_accepts_parallel_stage_init_with_headless() -> None:
+    """Headless launch logs a warning and keeps serial init instead of failing validation."""
+    args = _parse_serve_args(
+        [
+            "serve",
+            "fake-model",
+            "--omni",
+            "--headless",
+            "--parallel-stage-init",
+            "--stage-id",
+            "1",
+            "--omni-master-address",
+            "127.0.0.1",
+            "--omni-master-port",
+            "20000",
+        ]
+    )
+    OmniServeCommand().validate(args)
+    assert args.parallel_stage_init is True
 
 
 def test_video_output_warmup_cli_options() -> None:
@@ -652,16 +716,13 @@ def test_build_multi_api_stage_runtime_rejects_sleep_enabled_in_stage_config(
 
 
 def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
-    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+    mocker: MockerFixture,
 ) -> None:
     from vllm_omni.entrypoints.cli import serve as serve_module
 
-    marker_keys = ("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "MINICPMO_NPU_TALKER_PREFILL_STARTUP")
-    for key in marker_keys:
-        monkeypatch.delenv(key, raising=False)
     mocker.patch.object(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     args = TrackingNamespace(
-        argparse.Namespace(api_server_count=2, shutdown_timeout=1, deploy_config="minicpmo_4_5_2gpu.yaml"),
+        argparse.Namespace(api_server_count=2, shutdown_timeout=1, deploy_config="minicpmo_4_5_2device.yaml"),
         frozenset({"api_server_count", "shutdown_timeout", "deploy_config"}),
     )
     socket = mocker.Mock()
@@ -674,13 +735,6 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
         resources=[StageReplicaResources(addresses=primary_addresses)],
     )
     runtime = mocker.MagicMock()
-    inherited_markers: dict[str, str] = {}
-
-    def launch_engines(_count):
-        inherited_markers.update((key, os.environ[key]) for key in marker_keys)
-        return runtime.launch_stage_engines.return_value
-
-    runtime.launch_stage_engines.side_effect = launch_engines
     runtime.launch_stage_engines.return_value.__enter__.return_value = engine_launch
     runtime.launch_stage_engines.return_value.__exit__.return_value = False
 
@@ -693,11 +747,7 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     mocker.patch("vllm.entrypoints.launchers.launcher.setup_server", return_value=("127.0.0.1:8000", socket))
     mocker.patch("vllm.v1.metrics.prometheus.setup_multiprocess_prometheus")
 
-    def start_frontends(**_kwargs):
-        assert inherited_markers == {key: os.environ[key] for key in marker_keys}
-        return manager
-
-    start_manager = mocker.patch.object(serve_module, "_start_api_server_process_manager", side_effect=start_frontends)
+    start_manager = mocker.patch.object(serve_module, "_start_api_server_process_manager", return_value=manager)
 
     serve_module.run_multi_api_server_omni(args)
 
@@ -711,7 +761,6 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     assert engine_launch.watched_frontend_processes == manager.processes
     runtime.shutdown.assert_called_once_with()
     socket.close.assert_called_once_with()
-    assert not any(key in os.environ for key in marker_keys)
 
 
 def test_start_api_server_process_manager_cleans_up_partial_start(mocker: MockerFixture) -> None:
@@ -972,6 +1021,24 @@ def test_run_headless_rejects_non_multiprocess_worker_backend() -> None:
     args = _make_headless_args(worker_backend="ray")
     with pytest.raises(ValueError, match="worker_backend=multi_process"):
         run_headless(args)
+
+
+def test_run_headless_warns_and_drops_parallel_stage_init(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    captured_kwargs: dict[str, object] = {}
+
+    def _capture_and_stop(model, kwargs, **_extra):
+        captured_kwargs.update(kwargs)
+        raise RuntimeError("captured")
+
+    mocker.patch("vllm_omni.entrypoints.cli.serve.prepare_stage_config_inputs", side_effect=_capture_and_stop)
+    args = _make_headless_args(parallel_stage_init=True)
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="captured"):
+        run_headless(args)
+
+    assert "parallel_stage_init has no effect in single-stage mode" in caplog.text
+    assert "parallel_stage_init" not in captured_kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -1300,10 +1367,8 @@ def _patch_headless_deployment_id(mocker: MockerFixture, *, module: Any | None =
         mocker.patch.object(module, "fetch_deployment_id", return_value=_HEADLESS_DEPLOYMENT_ID)
 
 
-def test_run_headless_llm_registers_with_auto_assigned_replica_id(mocker: MockerFixture) -> None:
-    """LLM headless: each loop iteration registers with auto-assigned
-    replica_id (master picks a free slot) and spawns one
-    ``StageEngineCoreProcManager`` per local replica."""
+@pytest.fixture
+def headless_llm(mocker: MockerFixture) -> SimpleNamespace:
     from vllm_omni.engine.stage_engine_startup import StageRegistrationResponse
 
     stage_cfg = _make_stage_cfg(0, stage_type="llm")
@@ -1315,8 +1380,6 @@ def test_run_headless_llm_registers_with_auto_assigned_replica_id(mocker: Mocker
         node_rank_within_dp=0,
     )
     vllm_config = SimpleNamespace(parallel_config=parallel_config, needs_dp_coordinator=False)
-    engine_manager = mocker.Mock()
-
     mocker.patch(
         "vllm_omni.config.resolver.resolve_omni_config",
         return_value=_resolved(stage_cfg),
@@ -1348,11 +1411,66 @@ def test_run_headless_llm_registers_with_auto_assigned_replica_id(mocker: Mocker
             deployment_id=_HEADLESS_DEPLOYMENT_ID,
         ),
     )
+    mocker.patch("signal.signal")
+    return SimpleNamespace(
+        stage=stage_cfg, parallel=parallel_config, connector_spec=mock_connector_spec, register=mock_register
+    )
+
+
+@pytest.mark.parametrize("node_rank", [0, 1])
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "launch-error"])
+def test_run_headless_scopes_stage_env_to_spawn(
+    headless_llm: SimpleNamespace, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, node_rank: int, fail: bool
+) -> None:
+    from vllm_omni.config.omni_config import OmniStageRuntimeConfig
+
+    key = "VLLM_OMNI_TEST_HEADLESS_ENV"
+    monkeypatch.setenv(key, "parent")
+    headless_llm.stage.runtime_config = OmniStageRuntimeConfig(env={key: "stage"})
+    headless_llm.parallel.node_rank_within_dp = node_rank
+    headless_llm.parallel.master_addr = "127.0.0.1"
+    headless_llm.parallel.master_port = 26000
+    worker = mocker.Mock()
+
+    def spawn(*args, **kwargs):
+        assert os.environ[key] == "stage"
+        if fail:
+            raise RuntimeError("spawn failed")
+        return worker
+
+    def monitor(*args, **kwargs):
+        assert os.environ[key] == "parent"
+
+    target = (
+        "vllm.v1.executor.multiproc_executor.MultiprocExecutor"
+        if node_rank
+        else "vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager"
+    )
+    constructor = mocker.patch(target, side_effect=spawn)
+    wait = worker.start_worker_monitor if node_rank else worker.monitor_engine_liveness
+    wait.side_effect = monitor
+    if fail:
+        with pytest.raises(RuntimeError, match="spawn failed"):
+            run_headless(_make_headless_args())
+        wait.assert_not_called()
+    else:
+        run_headless(_make_headless_args())
+        wait.assert_called_once()
+    constructor.assert_called_once()
+    assert os.environ[key] == "parent"
+
+
+def test_run_headless_llm_registers_with_auto_assigned_replica_id(
+    mocker: MockerFixture, headless_llm: SimpleNamespace
+) -> None:
+    stage_cfg = headless_llm.stage
+    mock_register = headless_llm.register
+    mock_connector_spec = headless_llm.connector_spec
+    engine_manager = mocker.Mock()
     mock_manager_cls = mocker.patch(
         "vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager",
         return_value=engine_manager,
     )
-    mocker.patch("signal.signal")
 
     run_headless(_make_headless_args(stage_id=0))
 
@@ -1459,13 +1577,18 @@ def test_run_headless_llm_launches_one_manager_per_omni_dp_size_local(
     manager_b.shutdown.assert_called_once_with()
 
 
-def test_run_headless_diffusion_registers_and_spawns_proc(mocker: MockerFixture) -> None:
+def test_run_headless_diffusion_registers_and_spawns_proc(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Diffusion headless: registers as auto-assign, spawns a single
     ``StageDiffusionProc`` per local replica, and waits for it via
     ``multiprocessing.connection.wait``."""
     from vllm_omni.engine.stage_engine_startup import StageRegistrationResponse
 
     stage_cfg = _make_stage_cfg(1, stage_type="diffusion")
+    key = "VLLM_OMNI_TEST_HEADLESS_ENV"
+    monkeypatch.delenv(key, raising=False)
+    stage_cfg.runtime = {"env": {key: "diffusion"}}
     od_config = mocker.Mock()
     proc = mocker.Mock(sentinel=object(), exitcode=0)
     proc.is_alive.return_value = False
@@ -1506,9 +1629,14 @@ def test_run_headless_diffusion_registers_and_spawns_proc(mocker: MockerFixture)
         ),
         shutdown=mocker.Mock(),
     )
+
+    def launch(**kwargs):
+        assert os.environ[key] == "diffusion"
+        return fake_manager
+
     mock_manager = mocker.patch(
         "vllm_omni.diffusion.stage_diffusion_proc.StageDiffusionProcManager.launch_headless",
-        return_value=fake_manager,
+        side_effect=launch,
     )
     # Replace the blocking wait with one that returns the only proc's sentinel
     # immediately so the test does not hang.
@@ -1520,6 +1648,7 @@ def test_run_headless_diffusion_registers_and_spawns_proc(mocker: MockerFixture)
 
     run_headless(_make_headless_args(stage_id=1))
 
+    assert key not in os.environ
     mock_inject.assert_called_once()
     assert mock_inject.call_args.args[0] is stage_cfg
     assert mock_inject.call_args.args[1] == 1

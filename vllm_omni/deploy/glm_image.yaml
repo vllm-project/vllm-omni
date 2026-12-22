@@ -40,7 +40,7 @@ stages:
     enable_prefix_caching: false
     devices: "1"
     default_sampling_params:
-      seed: 42
+      # Leave the diffusion seed unset so image generation does not reuse generation noise.
       num_inference_steps: 50
       guidance_scale: 1.5
       height: 1024
