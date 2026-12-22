@@ -443,6 +443,23 @@ class SimplePackedData:
         tensors = list(chain.from_iterable(item.feat_to_cat for item in self.items))
         return _pad_cat(tensors, self.device, self.default_dtype)
 
+    def local_tokens(self, start: int, length: int) -> dict[int, torch.Tensor]:
+        """Slice T2V segments in sequence order, grouping only local rows for each Linear."""
+        groups: dict[int, list[torch.Tensor]] = {}
+        offset = 0
+        for item in self.items:
+            _, modalities = item.modality_map_seqlens
+            for modality, segment in zip(modalities, item.feat_to_cat, strict=True):
+                left = max(start - offset, 0)
+                right = min(start + length - offset, segment.shape[0])
+                if left < right:
+                    rows = segment[left:right].to(device=self.device, dtype=self.default_dtype)
+                    groups.setdefault(modality, []).append(rows)
+                offset += segment.shape[0]
+        if offset != self.total_token_num:
+            raise ValueError("MAGI-2 token lengths do not match the feature rows")
+        return {key: parts[0] if len(parts) == 1 else torch.cat(parts) for key, parts in groups.items()}
+
     @property
     def modality_mapping(self) -> torch.Tensor:
         seqlens: list[int] = []
@@ -522,7 +539,6 @@ class SimplePackedData:
 class PackedModelInput:
     """Request-owned packed transformer arguments and output layout."""
 
-    token_sequence: torch.Tensor
     coords_mapping: torch.Tensor
     modality_mapping: torch.Tensor
     varlen_handler: VarlenHandler
@@ -530,9 +546,17 @@ class PackedModelInput:
     output_layout: SimplePackedData
 
     @property
-    def model_args(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, VarlenHandler, torch.Tensor]:
+    def token_sequence(self) -> torch.Tensor:
+        return self.output_layout.token_sequence
+
+    @property
+    def model_args(
+        self,
+    ) -> tuple[SimplePackedData | torch.Tensor, torch.Tensor, torch.Tensor, VarlenHandler, torch.Tensor]:
+        # Special tokens still need the original channel padding.
+        special = any(item.num_ref_images or item.add_time_token for item in self.output_layout.items)
         return (
-            self.token_sequence,
+            self.token_sequence if special else self.output_layout,
             self.coords_mapping,
             self.modality_mapping,
             self.varlen_handler,
@@ -665,7 +689,6 @@ class Magi2DataProxy:
             max_seqlen_k=packed.max_seqlen,
         )
         return PackedModelInput(
-            token_sequence=packed.token_sequence,
             coords_mapping=packed.coords_mapping,
             modality_mapping=packed.modality_mapping,
             varlen_handler=varlen_handler,

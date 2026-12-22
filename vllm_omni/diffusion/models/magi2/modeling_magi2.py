@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable
-from enum import IntEnum
 from functools import partial
 from typing import Any
 
@@ -42,13 +41,7 @@ from .layers import (
     apply_rotary_emb,
 )
 from .parallel import Magi2SequenceDispatcher
-
-
-class Modality(IntEnum):
-    VIDEO = 0
-    AUDIO = 1
-    TEXT = 2
-    TIME = 3
+from .preview_data_proxy import Modality, SimplePackedData
 
 
 class Magi2Attention(nn.Module):
@@ -368,7 +361,7 @@ class Magi2PreAdapter(nn.Module):
 
     def forward(
         self,
-        packed: torch.Tensor,
+        packed: torch.Tensor | dict[int, torch.Tensor],
         video_indices: torch.Tensor,
         audio_indices: torch.Tensor,
         text_indices: torch.Tensor,
@@ -377,19 +370,22 @@ class Magi2PreAdapter(nn.Module):
         # below cover the whole buffer.  Embedding in fp32 and rounding each
         # modality once matches the released cast at the block boundary.
         output = torch.empty(
-            packed.shape[0],
+            video_indices.numel() + audio_indices.numel() + text_indices.numel(),
             self.adapter_dim,
             dtype=self.config.params_dtype,
-            device=packed.device,
+            device=video_indices.device,
         )
-        for indices, embedder, in_channels in (
-            (text_indices, self.text_embedder, self.config.text_in_channels),
-            (audio_indices, self.audio_embedder, self.config.audio_in_channels),
-            (video_indices, self.video_embedder, self.config.video_in_channels),
+        for modality, indices, embedder in (
+            (Modality.TEXT, text_indices, self.text_embedder),
+            (Modality.AUDIO, audio_indices, self.audio_embedder),
+            (Modality.VIDEO, video_indices, self.video_embedder),
         ):
             if indices.numel():
-                tokens = packed[:, :in_channels].index_select(0, indices).float()
-                output.index_copy_(0, indices, embedder(tokens).to(output.dtype))
+                if isinstance(packed, torch.Tensor):
+                    tokens = packed[:, : embedder.in_features].index_select(0, indices)
+                else:
+                    tokens = packed[modality]
+                output.index_copy_(0, indices, embedder(tokens.float()).to(output.dtype))
         return output
 
 
@@ -722,20 +718,27 @@ class Magi2PreviewTransformer(nn.Module):
 
     def forward(
         self,
-        x: torch.Tensor,
+        x: torch.Tensor | SimplePackedData,
         coords_mapping: torch.Tensor,
         modality_mapping: torch.Tensor,
         varlen_handler: VarlenHandler,
         time_token_sequence: torch.Tensor | None = None,
     ) -> torch.Tensor:
         dispatcher = Magi2SequenceDispatcher()
-        x = dispatcher.dispatch(x)
         coords_mapping = dispatcher.dispatch(coords_mapping)
         modality_mapping = dispatcher.dispatch(modality_mapping)
         if time_token_sequence is not None:
             time_token_sequence = dispatcher.dispatch(time_token_sequence)
         assert dispatcher.split_sizes is not None
         cp_split_sizes = dispatcher.split_sizes
+        local: torch.Tensor | dict[int, torch.Tensor]
+        if isinstance(x, SimplePackedData):
+            if x.total_token_num != sum(cp_split_sizes):
+                raise ValueError("MAGI-2 features and metadata must share a sequence length")
+            rank = dispatcher.group.rank
+            local = x.local_tokens(sum(cp_split_sizes[:rank]), cp_split_sizes[rank])
+        else:
+            local = dispatcher.dispatch(x)
 
         rope = self.pre_adapter.rope(coords_mapping)
         time_mask = modality_mapping == int(Modality.TIME)
@@ -745,7 +748,7 @@ class Magi2PreviewTransformer(nn.Module):
         audio_indices = torch.nonzero(modality_mapping == int(Modality.AUDIO)).flatten()
         text_indices = torch.nonzero(modality_mapping == int(Modality.TEXT)).flatten()
 
-        hidden_states = self.pre_adapter(x, video_indices, audio_indices, text_indices)
+        hidden_states = self.pre_adapter(local, video_indices, audio_indices, text_indices)
         if time_token_sequence is not None and time_token_sequence.shape[-1] > 0:
             hidden_states[:, : time_token_sequence.shape[-1]] = time_token_sequence.to(hidden_states.dtype)
         hidden_states = self.block(

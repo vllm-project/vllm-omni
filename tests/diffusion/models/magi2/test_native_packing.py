@@ -3,19 +3,24 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch
 
+from vllm_omni.diffusion.models.magi2 import preview_data_proxy
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import (
     Magi2MHCConfig,
     Magi2MoEConfig,
     Magi2PreviewConfig,
 )
 from vllm_omni.diffusion.models.magi2.layers import Magi2MultiHeadMoE, MultiModalityRMSNorm
-from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2PreviewTransformer
+from vllm_omni.diffusion.models.magi2.modeling_magi2 import Magi2PreAdapter, Magi2PreviewTransformer
+from vllm_omni.diffusion.models.magi2.parallel import balanced_split_sizes
 from vllm_omni.diffusion.models.magi2.preview_data_proxy import (
     Magi2DataProxy,
     Magi2PreviewDataProxyConfig,
+    ModelInput,
 )
 from vllm_omni.diffusion.models.magi2.sampler_magi2 import CFGConfig, Magi2PreviewSampler
 
@@ -115,3 +120,56 @@ def test_pre_adapter_embeds_directly_in_checkpoint_dtype() -> None:
 
     assert hidden.dtype == torch.bfloat16
     assert hidden.shape == (6, model.config.virtual_width)
+
+
+@pytest.mark.parametrize("world_size", [1, 4, 8])
+@torch.no_grad()
+def test_local_features_match_padded_projection(world_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The second of four ranks contains both positive and negative video rows.
+    data = ModelInput(
+        x_t=torch.randn(2, 2, 1, 1, 6, dtype=torch.bfloat16),
+        audio_x_t=torch.randn(2, 2, 3),
+        audio_feat_len=[1, 2],
+        txt_feat=torch.randn(2, 3, 4),
+        txt_feat_len=[1, 2],
+        t=torch.tensor([0.5, 0.5]),
+    )
+    proxy = Magi2DataProxy(Magi2PreviewDataProxyConfig(time_channel_dim=0))
+    reference = proxy.process_input(data).token_sequence
+    monkeypatch.setattr(preview_data_proxy, "_pad_cat", lambda *_: pytest.fail("unexpected padding"))
+    packed = proxy.process_input(data)
+    layout, _, modalities, _, _ = packed.model_args
+    assert layout is packed.output_layout
+    config = replace(_tiny_config(torch.bfloat16), video_in_channels=2, audio_in_channels=3)
+    adapter = Magi2PreAdapter(config)
+    start = 0
+    for size in balanced_split_sizes(len(reference), world_size):
+        local = layout.local_tokens(start, size)
+        padded = reference[start : start + size]
+        mapping = modalities[start : start + size]
+        indices = [(mapping == i).nonzero().flatten() for i in range(3)]
+        for i, rows in enumerate(indices):
+            if rows.numel():
+                torch.testing.assert_close(local[i], padded[rows, : 2 + i], rtol=0, atol=0)
+            else:
+                assert i not in local
+        torch.testing.assert_close(adapter(local, *indices), adapter(padded, *indices), rtol=0, atol=0)
+        start += size
+
+
+@pytest.mark.parametrize("image", [True, False])
+def test_special_tokens_keep_dense_input(image: bool) -> None:
+    proxy = Magi2DataProxy(Magi2PreviewDataProxyConfig(time_channel_dim=0, add_time_token=not image))
+    data = ModelInput(
+        x_t=torch.randn(1, 2, 1, 1, 2),
+        audio_x_t=torch.randn(1, 1, 3),
+        audio_feat_len=[1],
+        txt_feat=torch.randn(1, 1, 4),
+        txt_feat_len=[1],
+        t=torch.tensor([0.5]),
+        ref_image_feat=torch.randn(1, 1, 2, 1, 1, 1) if image else None,
+        ref_image_feat_len=torch.tensor([[[1, 1]]]) if image else None,
+        ref_image_special_token_embedding=torch.randn(1, 1, 4) if image else None,
+    )
+    packed = proxy.process_input(data)
+    torch.testing.assert_close(packed.model_args[0], packed.token_sequence, rtol=0, atol=0)
