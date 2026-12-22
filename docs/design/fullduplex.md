@@ -1054,9 +1054,9 @@ vllm_omni/
 │       │                            10 Tier-2 subclasses (session.created + resume_token, ...),
 │       │                            14 Tier-3 events (listen/speak, playback, resume, ...);
 │       │                            DuplexEvent = RealtimeEvent
-│       ├── commands.py              the whole 17-command vocabulary: 8 Tier-1 re-exports,
+│       ├── commands.py              the whole 20-command vocabulary: 8 Tier-1 re-exports,
 │       │                            2 Tier-2 subclasses (append + hints, commit + final),
-│       │                            7 Tier-3 commands (barge_in, playback.ack, ...)
+│       │                            10 Tier-3 commands (barge_in, playback.ack, ...)
 │       ├── av.py                    AVChunkClock: frames and samples of a delta's `video` chunk
 │       └── errors.py                our error-code vocabulary (Tier 3) + RealtimeProtocolError
 ├── engine/
@@ -1104,7 +1104,7 @@ vllm_omni/
 ├── model_executor/models/qwen3_omni/duplex/plugin.py   Qwen3OmniDuplexPlugin (+ input, session)
 ├── model_executor/models/aura_omni/duplex/plugin.py   AuraDuplexPlugin
 ├── model_executor/models/vidu_s3/duplex/plugin.py   ViduS3{Avatar,Editing}DuplexPlugin (+ data_plane, input, config, capabilities);
-│                                    units are rendered by diffusion/models/vidu_s3/duplex_stream.py
+│                                    units are rendered by diffusion/models/vidu_s3/unit_stream.py
 └── clients/
     ├── duplex.py                    DuplexClientBase (ABC), DuplexClient (websocket), client-side events
     ├── inline_duplex.py             InlineDuplexClient (in-process, over DuplexOmni)
@@ -1879,7 +1879,8 @@ config for the worker-side model hooks.
 
 A diffusion stage under step execution (`step_execution: true`,
 `streaming_output: true`) renders one duplex epoch with one streaming request.
-`submit` hands its appends to `DuplexDiffusionStreams`
+A plugin opts in with `uses_diffusion_stream = True`. `submit` then hands the
+stage's appends to `DuplexDiffusionStreams`
 (`engine/duplex/diffusion_stream.py`):
 
 - The first append opens the request. Every later append is an interaction on
@@ -1897,6 +1898,16 @@ A diffusion stage under step execution (`step_execution: true`,
   open. A stage error or a refused interaction closes the session.
 - Cleanup and abort of the session request stop its append sender and abort the
   streaming request once, and the runner frees its KV. A cancel starts a new epoch, which is a new request.
+- Control units change the open request without a new epoch. A plugin with
+  `prepares_conditions` plans them in `plan_condition_update` (new prompt or new
+  references) and `plan_kv_reset` (`session.kv.reset`). They travel in order with
+  the media units but consume no media and no input-clock credit, so the output
+  timeline goes on. The pipeline acknowledges one with `STREAM_UNIT_PREPARED_KEY`
+  and reports prepared conditions with `STREAM_UNIT_CONDITION_KEY`
+  (`diffusion/data.py`), which reach the plugin as `on_condition_result`.
+- The rendering side belongs to the model, not to the session:
+  `diffusion/models/vidu_s3/unit_stream.py` knows units, not duplex, and
+  imports nothing from the duplex packages.
 
 The KV belongs to one replica, so sessions need a fixed one: a plugin whose
 replica cannot hold two sessions refuses such a deployment in
@@ -1912,7 +1923,7 @@ policy that used to be two separately configured objects:
 | Half | Members |
 | --- | --- |
 | engine policy | `configure_sampling_params(runtime_config, defaults)`, `plan_append(...) -> DuplexAppendPlan` (the resumable Stage0 prompt for one unit), `decide_output(...) -> DuplexOutputDecision \| None` (e.g. the listen decision on a finished Stage0 segment) |
-| session policy | `capabilities(max_sessions)`, `validate_client_extra_body`, `image_history_limits` and `validate_image_item` (admit an `input_image` item; a refusal is an `error` event and the session goes on), `prepare_runtime_config(config, model_config)` (server-owned runtime keys, reference audio resolution), `runtime_config_for_update`, `parse_function_call` (recognize one call), `runtime_config_for_function_output` (feed an accepted result back into that model), `note_published_function_call` (plugin records the originating input), `has_pending_tool_followup` (plugin still has a tool result to answer), `extra_prompt_config`, `runtime_patch_for_submitted_prompt`, `runtime_config_after_response` (keep or drop a result after the response ends), `runtime_config_after_model_output` (consumption acknowledgement), `create_session_state() -> DuplexModelSessionState`, `data_plane: DuplexDataPlane` (projects raw stage outputs into internal events), `data_plane_context(...)` |
+| session policy | `capabilities(max_sessions)`, `validate_client_extra_body`, `image_history_limits` and `validate_image_item` (admit an `input_image` item; a refusal is an `error` event and the session goes on), `plan_condition_update` and `plan_kv_reset` (control units for a running diffusion rollout), `prepare_runtime_config(config, model_config)` (server-owned runtime keys, reference audio resolution), `runtime_config_for_update`, `parse_function_call` (recognize one call), `runtime_config_for_function_output` (feed an accepted result back into that model), `note_published_function_call` (plugin records the originating input), `has_pending_tool_followup` (plugin still has a tool result to answer), `extra_prompt_config`, `runtime_patch_for_submitted_prompt`, `runtime_config_after_response` (keep or drop a result after the response ends), `runtime_config_after_model_output` (consumption acknowledgement), `create_session_state() -> DuplexModelSessionState`, `data_plane: DuplexDataPlane` (projects raw stage outputs into internal events), `data_plane_context(...)` |
 
 Action capture is the one plugin hook aimed at trainers rather than
 serving: a model that declares `supports_action_capture` also overrides

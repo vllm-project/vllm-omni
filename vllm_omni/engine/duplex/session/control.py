@@ -504,7 +504,19 @@ class SessionControl:
         if self._ctx.plugin.prepares_conditions and (
             "instructions" in payload or previous_config.instructions != session.config.instructions
         ):
-            await self._model.prepare_conditions()
+            await self._model.prepare_conditions(references_updated=False)
+
+    async def on_kv_reset(self, *, event_id: str | None) -> bool:
+        """Reset the model history in place; return whether the reset was accepted."""
+        if not await self._wait_for_append_tail():
+            self._out.emit_error("kv_reset_aborted", "The preceding append failed", event_id=event_id)
+            return False
+        try:
+            await self._model.reset_kv()
+        except DuplexRuntimeConfigError as exc:
+            self._out.emit_error(exc.code, str(exc), event_id=event_id)
+            return False
+        return True
 
     async def _on_conversation_item_create(self, event: dict[str, object]) -> None:
         session = self._ctx.session
@@ -587,7 +599,7 @@ class SessionControl:
         )
 
         if images and message is not None and self._ctx.plugin.prepares_conditions:
-            await self._model.prepare_conditions()
+            await self._model.prepare_conditions(references_updated=True)
 
     async def _on_function_call_output(self, item: Mapping[str, object], *, event_id: object) -> None:
         """Admit one client tool result, or answer why it cannot be admitted.

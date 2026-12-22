@@ -23,6 +23,9 @@ def create_duplex_session_config(*, prompt: str, **overrides: Any) -> SessionCon
     Send the Avatar portrait before speech to prefill the silent head. Changes
     to instructions are asynchronous. Inspect ``video.updates`` on deltas for
     ``prompt.applied`` (revision and zero-based chunk_seq) or ``prompt.failed``.
+    A new Avatar portrait is an image item too: the rollout restarts from it in
+    place and reports ``reference.switched`` or ``reference.failed``.
+    ``DuplexClient.reset_kv`` clears the model history alone (``kv.reset``).
     Editing accepts new instructions and image items without a cancel. The
     next one-frame prefill reports ``editing.switched`` and resets model history
     while preserving the output clock. Subsequent groups contain four frames.

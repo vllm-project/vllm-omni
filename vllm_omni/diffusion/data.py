@@ -2310,6 +2310,11 @@ class OmniDiffusionConfig:
 DIFFUSION_REQUEST_LIFECYCLE_KEY = "_diffusion_request_lifecycle"
 DIFFUSION_REQUEST_STARTED = "started"
 
+#: ``custom_output`` keys of a streaming request that takes its input in units: an output that
+#: only acknowledges a control unit and carries no media, and the verdict on the conditions it prepared.
+STREAM_UNIT_PREPARED_KEY = "stream_unit_prepared"
+STREAM_UNIT_CONDITION_KEY = "stream_unit_condition"
+
 
 def is_diffusion_request_started_output(output: Any) -> bool:
     custom_output = getattr(output, "custom_output", None)

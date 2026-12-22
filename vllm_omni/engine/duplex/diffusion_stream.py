@@ -19,7 +19,7 @@ from typing import Any, cast
 
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.data import is_diffusion_request_started_output
+from vllm_omni.diffusion.data import STREAM_UNIT_PREPARED_KEY, is_diffusion_request_started_output
 from vllm_omni.engine.duplex.contracts import DuplexStageSubmission
 from vllm_omni.engine.orchestrator import OrchestratorRequestState, stamp_stage_submit
 from vllm_omni.engine.stage_pool import StagePool
@@ -123,7 +123,7 @@ class DuplexDiffusionStreams:
             self._send_pending(request_id, stream)
             custom = getattr(output, "custom_output", None)
             if is_diffusion_request_started_output(output) or (
-                isinstance(custom, dict) and custom.get("duplex_prepared") and not getattr(output, "error", None)
+                isinstance(custom, dict) and custom.get(STREAM_UNIT_PREPARED_KEY) and not getattr(output, "error", None)
             ):
                 continue
             if getattr(output, "error", None) is None:

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Chunk-boundary inputs of a stepwise Vidu S3 rollout: prompt updates and duplex units."""
+"""Chunk-boundary inputs of a stepwise Vidu S3 rollout: prompt updates and streamed units."""
 
 from collections import deque
 from collections.abc import Mapping
@@ -19,7 +19,8 @@ from vllm_omni.diffusion.interaction.types import (
     InteractionSession,
 )
 from vllm_omni.diffusion.worker.utils import StepRequestState
-from vllm_omni.model_executor.models.vidu_s3.duplex.config import UNIT_KEY
+
+from .rollout import UNIT_KEY
 
 
 class ViduS3PromptInteractionHandler(PromptInteractionHandler):
@@ -57,7 +58,7 @@ class ViduS3PromptInteractionHandler(PromptInteractionHandler):
 
 @dataclass
 class ViduS3UnitSession(InteractionSession):
-    """Units of a duplex rollout, one per chunk in arrival order."""
+    """Units of a unit-streamed rollout, one per chunk in arrival order."""
 
     #: Unit of the chunk being rendered; ``None`` holds the request at the chunk boundary.
     current: InteractionPayload | None = None
@@ -65,7 +66,7 @@ class ViduS3UnitSession(InteractionSession):
 
 
 class ViduS3UnitInteractionHandler(InteractionHandler):
-    """Queue duplex units and hand one to each chunk.
+    """Queue streamed units and hand one to each chunk.
 
     ``prepare_encode`` creates the session from the unit that opened the request,
     so a rollout with a planned length refuses units.

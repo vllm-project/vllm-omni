@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""State of one Vidu S3 rollout, shared by the offline, stepwise and duplex paths."""
+"""State of one Vidu S3 rollout, shared by the offline, stepwise and unit-streamed paths."""
 
 from __future__ import annotations
 
@@ -11,6 +11,20 @@ import torch
 VIDEO_FPS = 24
 AUDIO_SAMPLE_RATE = 48_000
 SAMPLES_PER_FRAME = AUDIO_SAMPLE_RATE // VIDEO_FPS
+
+#: Speech of one Avatar unit.
+AVATAR_CHUNK_SAMPLES = AUDIO_SAMPLE_RATE // 2
+#: Camera frames of one Editing unit: the causal VAE takes one head frame, then groups of four.
+EDITING_FIRST_UNIT_FRAMES = 1
+EDITING_UNIT_FRAMES = 4
+EDITING_MAX_REFERENCE_IMAGES = 2
+
+#: ``multi_modal_data`` key (and interaction modality) of one input unit, and the keys
+#: inside it. The caller that streams units writes them, the pipeline reads them.
+UNIT_KEY = "vidu_s3_unit"
+UNIT_AUDIO_KEY = "audio"  # float32 samples at AUDIO_SAMPLE_RATE
+UNIT_VIDEO_FRAMES_KEY = "video_frames"  # encoded JPEG/PNG bytes
+UNIT_REFERENCES_KEY = "reference_images"  # encoded JPEG/PNG bytes
 
 RESOLUTION_PRESETS: dict[str, int] = {
     "384": 384,

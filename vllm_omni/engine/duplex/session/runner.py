@@ -56,6 +56,7 @@ from vllm_omni.engine.duplex.commands import (
     DuplexCommandError,
     GetSessionStats,
     Heartbeat,
+    ResetKV,
     SignalTurn,
     TruncateItem,
     UpdateSession,
@@ -1512,6 +1513,10 @@ class DuplexSessionRunner:
             await self._on_cancel(command.payload())
         elif isinstance(command, CancelFunctionCall):
             self.control.on_function_call_cancel(command)
+        elif isinstance(command, ResetKV):
+            if await self.control.on_kv_reset(event_id=command.event_id):
+                # The new head can need less input than the unit it interrupts.
+                await self._submit_buffered_media()
         elif isinstance(command, SignalTurn):
             if command.event == "conversation.item.retrieve":
                 self._emit_events(

@@ -10,6 +10,12 @@ frame, the head of the causal VAE, and every later one is four.
 
 from __future__ import annotations
 
+from vllm_omni.diffusion.models.vidu_s3.rollout import (
+    AUDIO_SAMPLE_RATE,
+    AVATAR_CHUNK_SAMPLES,
+    EDITING_FIRST_UNIT_FRAMES,
+    EDITING_UNIT_FRAMES,
+)
 from vllm_omni.engine.duplex.plugin import PcmAppendBuffer, PcmAppendReservation
 from vllm_omni.model_executor.common.duplex.pcm_buffer import (
     FixedFramePcmAppendBuffer,
@@ -17,11 +23,7 @@ from vllm_omni.model_executor.common.duplex.pcm_buffer import (
 )
 from vllm_omni.model_executor.models.vidu_s3.duplex.config import (
     AVATAR_CHUNK_PERIOD_MS,
-    AVATAR_CHUNK_SAMPLES,
     EDITING_CHUNK_PERIOD_MS,
-    EDITING_FIRST_UNIT_FRAMES,
-    EDITING_UNIT_FRAMES,
-    SAMPLE_RATE,
 )
 
 
@@ -30,7 +32,7 @@ class ViduS3PcmAppendBuffer(FixedFramePcmAppendBuffer):
 
     def __init__(self) -> None:
         super().__init__(
-            sample_rate_hz=SAMPLE_RATE,
+            sample_rate_hz=AUDIO_SAMPLE_RATE,
             frame_samples=AVATAR_CHUNK_SAMPLES,
             chunk_period_ms=AVATAR_CHUNK_PERIOD_MS,
             model="Vidu S3 Avatar",
@@ -41,7 +43,7 @@ class ViduS3PcmAppendBuffer(FixedFramePcmAppendBuffer):
         self._require_chunk_period(chunk_period_ms)
         if self.pending_byte_count < self.frame_bytes:
             return None
-        template: dict[str, object] = {"type": "audio", "format": "pcm_f32le", "sample_rate_hz": SAMPLE_RATE}
+        template: dict[str, object] = {"type": "audio", "format": "pcm_f32le", "sample_rate_hz": AUDIO_SAMPLE_RATE}
         return self._reserve_frame(template, operation_id=operation_id, flush=False)
 
 
@@ -84,8 +86,10 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
     A flush pads a short tail by repeating its last frame, so every unit the
     model receives is a whole chunk.
 
-    Each new rollout starts with one frame. Clearing uncommitted input
-    within a running rollout must preserve its four-frame cadence.
+    Each new model history starts with one frame: when the rollout opens, and
+    after :meth:`open_head`. That unit says in ``head`` what it is opened for.
+    Clearing uncommitted input within a running rollout must preserve its
+    cadence.
     """
 
     model = "Vidu S3 Editing"
@@ -93,6 +97,7 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
     def __init__(self) -> None:
         self._frames: list[str] = []
         self._unit_frames = EDITING_FIRST_UNIT_FRAMES
+        self._head: dict[str, int] = {}
         self._reservations: list[ViduS3VideoAppendReservation] = []
 
     @property
@@ -111,15 +116,22 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
 
     def restart(self) -> None:
         self.clear()
+        self._head.clear()
         self._unit_frames = EDITING_FIRST_UNIT_FRAMES
 
-    def cancel_switch(self) -> None:
-        self._unit_frames = EDITING_UNIT_FRAMES
-
-    def switch(self) -> None:
+    def open_head(self, reason: str, revision: int) -> None:
+        """Cut the next unit as the one-frame head of a new history, opened for ``reason``."""
         # A partially buffered group is still in camera order. Its first frame
-        # opens the new rollout and the remaining frames feed its next unit.
+        # opens the new history and the remaining frames feed its next unit.
+        self._head[reason] = revision
         self._unit_frames = EDITING_FIRST_UNIT_FRAMES
+
+    def cancel_head(self, reason: str) -> None:
+        self._head.pop(reason, None)
+        self._unit_frames = self._next_unit_frames()
+
+    def _next_unit_frames(self) -> int:
+        return EDITING_FIRST_UNIT_FRAMES if self._head else EDITING_UNIT_FRAMES
 
     def clear_force_listen(self) -> None:
         return
@@ -185,7 +197,9 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
         payload: dict[str, object] = {"type": "video", "video_frames": unit}
         if flush:
             payload["final"] = True
-        self._unit_frames = EDITING_UNIT_FRAMES
+        if self._head and size == EDITING_FIRST_UNIT_FRAMES:
+            payload["head"], self._head = self._head, {}
+        self._unit_frames = self._next_unit_frames()
         reservation = ViduS3VideoAppendReservation(owner=self, operation_id=operation_id, payload=payload, frames=taken)
         self._reservations.append(reservation)
         return reservation
@@ -209,6 +223,9 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
         restored = [frame for item in rolled_back if item.active for frame in item._frames]
         if reservation.payload is not None:
             self._unit_frames = len(reservation.payload["video_frames"])
+        for item in rolled_back:
+            if item.active and item.payload is not None:
+                self._head = {**item.payload.get("head", {}), **self._head}
         self._frames[:0] = restored
         for item in rolled_back:
             item._active = False

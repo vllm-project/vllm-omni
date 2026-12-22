@@ -562,6 +562,8 @@ class DuplexModelPlugin(ABC):
     two halves is impossible by construction.
     """
 
+    #: Diffusion stages keep one streaming request open and take each append as an interaction on it.
+    uses_diffusion_stream = False
     prepares_conditions = False
     drain_audio_on_close = False
 
@@ -798,9 +800,23 @@ class DuplexModelPlugin(ABC):
         instructions: str | None,
         conversation: list,
         request_id: str,
+        references_updated: bool,
     ) -> dict[str, object] | None:
-        """Optional ordered stage input that consumes no media or input-clock credit."""
+        """Optional ordered stage input that consumes no media or input-clock credit.
+
+        ``references_updated`` tells a new reference image from a new prompt, so
+        that one never changes the other.
+        """
         return None
+
+    def plan_kv_reset(self, *, state: DuplexModelSessionState, fence: DuplexFence) -> dict[str, object] | None:
+        """Clear the model history of the running rollout without ending its epoch (``session.kv.reset``).
+
+        Return a control prompt for the stage, or ``None`` if the reset travels
+        with the next media unit. Raise ``DuplexRuntimeConfigError`` to refuse;
+        the session goes on.
+        """
+        raise DuplexRuntimeConfigError("This model does not support session.kv.reset", code="kv_reset_unsupported")
 
     def validate_instructions_update(self, *, state: DuplexModelSessionState, fence: DuplexFence) -> None:
         """Check a change of instructions before adopting the new session config."""

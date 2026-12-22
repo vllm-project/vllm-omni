@@ -937,6 +937,14 @@ class DuplexClientBase(ABC):
             event["response_id"] = response_id
         await self.send(event)
 
+    async def reset_kv(self) -> None:
+        """Clear the model history in place, on models that support it.
+
+        Unlike :meth:`cancel_response` this keeps the epoch, the conditions and
+        the output timeline; other models answer ``kv_reset_unsupported``.
+        """
+        await self.send({"type": "session.kv.reset"})
+
     async def clear_input(self) -> None:
         await self.send({"type": "input_audio_buffer.clear"})
 

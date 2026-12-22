@@ -350,25 +350,36 @@ class ModelChannel:
     # Submitting an append                                               #
     # ------------------------------------------------------------------ #
 
-    async def prepare_conditions(self) -> None:
+    async def prepare_conditions(self, *, references_updated: bool) -> None:
         """Queue model preparation in wire order without opening a media unit."""
         ctx = self._ctx
-        session = ctx.session
-        fence = session.fence
-        request_id = ctx.manager.stage_request_id(fence, stage_id=0)
+        fence = ctx.session.fence
         prompt = ctx.plugin.plan_condition_update(
             state=ctx.model_state,
             fence=fence,
-            instructions=session.config.instructions,
-            conversation=list(session.history),
-            request_id=request_id,
+            instructions=ctx.session.config.instructions,
+            conversation=list(ctx.session.history),
+            request_id=ctx.manager.stage_request_id(fence, stage_id=0),
+            references_updated=references_updated,
         )
-        if prompt is None:
-            return
+        if prompt is not None:
+            await self._submit_control(prompt, fence=fence)
+
+    async def reset_kv(self) -> None:
+        """Queue a KV reset in wire order. It keeps the epoch, so nothing already rendered is invalidated."""
+        fence = self._ctx.session.fence
+        prompt = self._ctx.plugin.plan_kv_reset(state=self._ctx.model_state, fence=fence)
+        if prompt is not None:
+            await self._submit_control(prompt, fence=fence)
+
+    async def _submit_control(self, prompt: dict[str, object], *, fence: DuplexFence) -> None:
+        ctx = self._ctx
+        session = ctx.session
+        request_id = ctx.manager.stage_request_id(fence, stage_id=0)
         try:
             context = ctx.manager.ensure_stage_request(session, stage_id=0, fence=fence)
             if context is None:
-                raise RuntimeError("No stage available for condition preparation")
+                raise RuntimeError("No stage available for a control unit")
             submission = DuplexStageSubmission(
                 context=context,
                 prompt=prompt,

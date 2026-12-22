@@ -18,14 +18,16 @@ import numpy as np
 import pybase64 as base64
 from PIL import Image
 
+from vllm_omni.diffusion.models.vidu_s3.rollout import (
+    AUDIO_SAMPLE_RATE,
+    SAMPLES_PER_FRAME,
+    VIDEO_FPS,
+)
 from vllm_omni.engine.duplex.contracts import duplex_resource_request_belongs_to_session
 from vllm_omni.engine.duplex.plugin import DuplexDataPlane, DuplexDataPlaneContext, EncodeAudio
 from vllm_omni.model_executor.common.request_outputs import audio_value, multimodal_output, unwrap_request_output
 from vllm_omni.model_executor.models.vidu_s3.duplex.config import (
     OUTPUT_JPEG_QUALITY,
-    SAMPLE_RATE,
-    SAMPLES_PER_FRAME,
-    VIDEO_FPS,
 )
 from vllm_omni.protocol.duplex.av import AVChunkClock
 
@@ -130,7 +132,7 @@ class ViduS3DataPlane(DuplexDataPlane):
             frame_start=state.frames,
             frame_stop=state.frames + frames.shape[0],
             fps=VIDEO_FPS,
-            sample_rate_hz=SAMPLE_RATE,
+            sample_rate_hz=AUDIO_SAMPLE_RATE,
         )
         state.chunk_index += 1
         state.frames = clock.frame_stop
@@ -138,7 +140,7 @@ class ViduS3DataPlane(DuplexDataPlane):
         audio = chunk_audio(media, frames.shape[0])
         metadata = media.get("metadata", {}) if media else {}
         outcomes = metadata.get("vidu_s3", {}).get("updates", [])
-        encoded = self._encode_audio(audio, SAMPLE_RATE, context.response_format, context.speed) or ""
+        encoded = self._encode_audio(audio, AUDIO_SAMPLE_RATE, context.response_format, context.speed) or ""
         return {
             "supported": True,
             "stage_role": "video",
@@ -147,8 +149,8 @@ class ViduS3DataPlane(DuplexDataPlane):
             "text": "",
             "audio_data": encoded,
             "audio_format": context.response_format,
-            "sample_rate_hz": SAMPLE_RATE,
-            "audio_duration_ms": round(audio.shape[0] * 1000 / SAMPLE_RATE),
+            "sample_rate_hz": AUDIO_SAMPLE_RATE,
+            "audio_duration_ms": round(audio.shape[0] * 1000 / AUDIO_SAMPLE_RATE),
             "video": {
                 "codec": "jpeg",
                 "width": int(frames.shape[2]),

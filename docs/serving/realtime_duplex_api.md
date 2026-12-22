@@ -644,7 +644,7 @@ vllm serve GensPI/Vidu-S3 --omni \
 | Output per unit | 13 frames for the first unit, then 12 | 1 frame for the first unit, then 4 |
 | Audio in the delta | The input speech, after one frame of silence | Silence |
 | Reference | One portrait | One or two images |
-| Changing it mid-session | Refused with `portrait_locked`, unless a cancel restarts the rollout | Prepare a replacement and switch on a one-frame head |
+| Changing it mid-session | Send a new `input_image` item; it takes over at a chunk boundary | Send a new `input_image` item; it is prepared first and takes over on a one-frame head |
 
 - The session must be input-clocked (`clock: "input"`, see
   [Input-clocked sessions](#input-clocked-sessions)); otherwise it is refused
@@ -708,6 +708,43 @@ asyncio.run(main())
 
 For Editing, send frames with `await client.append_audio(b"", video_frames=frames)`,
 where `frames` holds one or two base64 JPEG or PNG strings.
+
+### Change a running rollout
+
+Four operations change what a session renders. Each does one thing:
+
+| Operation | Send | Model history (KV) | Output timeline | Reported in `video.updates` |
+| --- | --- | --- | --- | --- |
+| Prompt update | `session.update` with `instructions` | Avatar keeps it. Editing restarts it when the new scene takes over | Continues | Avatar: `prompt.applied`, `prompt.failed`. Editing: `editing.switched`, `editing.failed` |
+| Reference update | `conversation.item.create` with `input_image` | Restarts from the new reference | Continues | Avatar: `reference.switched`, `reference.failed`. Editing: `editing.switched`, `editing.failed` |
+| KV reset | `session.kv.reset` | Restarts from the current prompt and reference | Continues | `kv.reset` |
+| Cancel | `response.cancel` | Ends with the rollout | Restarts from 0 in a new epoch | Nothing: the epoch changes |
+
+- The first three keep the epoch and are queued in the order they were sent,
+  behind the input units already submitted. Chunks rendered before them stay
+  valid. New text is encoded first, so a prompt update can show some chunks
+  later.
+- For Avatar, a prompt update never changes the portrait and a reference update
+  never changes the prompt. A KV reset does not drop a prompt that is still
+  being encoded.
+- The first Avatar chunk after a reference update or a KV reset opens a new
+  history, so it has 13 frames: the portrait over one frame of silence, then
+  the speech. Follow `frame_start` instead of assuming 12 frames per unit.
+- The frame size is fixed once the first chunk is rendered. A later portrait
+  with another aspect ratio is cropped around its center to fit.
+- A portrait that cannot be decoded is reported as `reference.failed`; the
+  session goes on with the old one.
+- An Editing KV reset opens on the next camera frame, so `kv.reset` is reported
+  with that one-frame chunk.
+- `session.kv.reset` before the rollout has opened fails with
+  `kv_reset_unavailable`. Models other than Vidu S3 answer
+  `kv_reset_unsupported`. The session goes on in both cases.
+
+`revision` in an update counts the prompt updates, reference updates and KV
+resets of the session, in the order they were accepted. The portrait that opens
+an Avatar session is revision 1. An update that changes nothing is not counted.
+`fallback_revision` in a failed update names the conditions still in use.
+`chunk_seq` is the zero-based chunk the change first shows in.
 
 To switch scenes in Editing, send new `instructions` through `session.update`
 or send a replacement reference set through `conversation.item.create`.
@@ -2158,6 +2195,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `session.heartbeat` | 3 | Keepalive; refreshes the engine session lease. |
 | `session.stats.get` | 3 | Ask for the session's server-side stage work and audio by turn (no fields; returns every retained turn, up to the last 256); answered with `session.stats`. Needs `capabilities.supports_session_stats` (deploy `duplex_session.collect_stats: true`, single-host deployments only), otherwise `error` `session_stats_disabled`. |
 | `session.event_ack` | 3 | Acknowledges received server events by `server_event_seq`; trims the resume replay journal. |
+| `session.kv.reset` | 3 | Clear the model history in place and keep the epoch, the conditions and the output timeline (no fields). Vidu S3 only, see [Change a running rollout](#change-a-running-rollout); otherwise `error` `kv_reset_unsupported`. |
 | `session.close` | 3 | Graceful close; answered with `session.closed`. |
 | `session.resume` | 3 | Re-attach a live session on a new socket (`session_id`, `resume_token`, `last_received_server_event_seq`). |
 | `input_audio_buffer.append` | 2 | Append one audio chunk. OpenAI name; extended with `is_speech`, `video_frames`, `duration_ms`, `audio_end_ms`, per-event `format`/`sample_rate_hz`. |

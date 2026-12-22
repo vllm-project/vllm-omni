@@ -18,10 +18,26 @@ from tests.engine.test_duplex_orchestrator import _drain_events, _encode_audio, 
 from tests.engine.test_orchestrator import FakeStageClient, _build_stage_pools
 from tests.helpers.stage_metadata import stage_metadata_for_client
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
-from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
+from vllm_omni.diffusion.data import (
+    DIFFUSION_REQUEST_LIFECYCLE_KEY,
+    DIFFUSION_REQUEST_STARTED,
+    STREAM_UNIT_CONDITION_KEY,
+    STREAM_UNIT_PREPARED_KEY,
+)
+from vllm_omni.diffusion.models.vidu_s3.rollout import (
+    UNIT_AUDIO_KEY,
+    UNIT_KEY,
+    UNIT_REFERENCES_KEY,
+    UNIT_VIDEO_FRAMES_KEY,
+)
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.config import DuplexConfigError, DuplexSessionConfig
-from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
+from vllm_omni.engine.duplex.contracts import (
+    DuplexFence,
+    DuplexStageRequestContext,
+    DuplexStageSubmission,
+    duplex_resource_request_id,
+)
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 from vllm_omni.engine.duplex.messages import (
     CloseDuplexSessionMessage,
@@ -34,10 +50,6 @@ from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
 from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio
 from vllm_omni.model_executor.models.vidu_s3.duplex.config import (
     EDITING_CHUNK_PERIOD_MS,
-    UNIT_AUDIO_KEY,
-    UNIT_KEY,
-    UNIT_REFERENCES_KEY,
-    UNIT_VIDEO_FRAMES_KEY,
 )
 from vllm_omni.model_executor.models.vidu_s3.duplex.input import ViduS3VideoAppendBuffer
 from vllm_omni.model_executor.models.vidu_s3.duplex.plugin import ViduS3AvatarDuplexPlugin, ViduS3EditingDuplexPlugin
@@ -192,6 +204,38 @@ def _field(event: object, name: str) -> object:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("uses_stream", [True, False])
+async def test_a_diffusion_stage_streams_only_for_a_plugin_that_asks(mocker, uses_stream: bool) -> None:
+    plugin = ViduS3AvatarDuplexPlugin(_encode_audio)
+    plugin.uses_diffusion_stream = uses_stream
+    orchestrator, *_ = _build(plugin)
+    stream_submit = mocker.patch.object(orchestrator, "_submit_diffusion_append")
+    claim_outputs = mocker.patch.object(orchestrator._diffusion_streams, "claim_outputs", return_value=[])
+    turn_submit = mocker.patch.object(orchestrator, "_stage_input_submission", side_effect=RuntimeError("turn path"))
+    context = DuplexStageRequestContext(
+        request_id=_request_id(),
+        session_id=SESSION_ID,
+        fence=DuplexFence(SESSION_ID),
+        stage_id=0,
+        final_stage_id=0,
+        config_generation=0,
+        sampling_params=orchestrator.sampling_defaults(),
+    )
+    submission = DuplexStageSubmission(context=context, prompt={}, already_submitted=False, resumable=False)
+
+    if uses_stream:
+        await orchestrator.submit(submission)
+    else:
+        with pytest.raises(RuntimeError, match="turn path"):
+            await orchestrator.submit(submission)
+    await orchestrator._handle_processed_outputs(0, 0, [_chunk_output(_request_id(), 1, audio=False)])
+
+    assert stream_submit.await_count == claim_outputs.call_count == int(uses_stream)
+    assert turn_submit.call_count == int(not uses_stream)
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_avatar_units_feed_one_request_and_deltas_carry_their_frames() -> None:
     orchestrator, client, rpc_q, output_q = _build(ViduS3AvatarDuplexPlugin(_encode_audio))
     buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
@@ -214,7 +258,7 @@ async def test_avatar_units_feed_one_request_and_deltas_carry_their_frames() -> 
     assert "prompt" not in event and UNIT_REFERENCES_KEY not in _unit(event)
 
     prepared = OmniRequestOutput.from_diffusion(request_id=request_id, images=[], finished=False)
-    prepared.custom_output = {"duplex_prepared": True}
+    prepared.custom_output = {STREAM_UNIT_PREPARED_KEY: True}
     await orchestrator._handle_processed_outputs(0, 0, [prepared])
     await _settle(orchestrator, session_id=SESSION_ID)
     events = await _drain_events(buffer, output_q)
@@ -298,7 +342,10 @@ async def test_editing_prepares_conditions_and_switches_in_order() -> None:
 
     async def acknowledge(revision, ready):
         output = OmniRequestOutput.from_diffusion(request_id=_request_id(), images=[], finished=False)
-        output.custom_output = {"duplex_prepared": True, "duplex_condition": {"revision": revision, "ready": ready}}
+        output.custom_output = {
+            STREAM_UNIT_PREPARED_KEY: True,
+            STREAM_UNIT_CONDITION_KEY: {"revision": revision, "ready": ready},
+        }
         await orchestrator._handle_processed_outputs(0, 0, [output])
         await _settle(orchestrator, session_id=SESSION_ID)
 
@@ -374,25 +421,143 @@ async def test_too_many_editing_references_are_refused_and_the_session_goes_on()
     await orchestrator.session_manager.shutdown()
 
 
-@pytest.mark.asyncio
-async def test_a_new_portrait_is_refused_once_speech_was_sent() -> None:
+async def _acknowledge(orchestrator: DuplexOrchestrator, revision: int, ready: bool) -> None:
+    output = OmniRequestOutput.from_diffusion(request_id=_request_id(), images=[], finished=False)
+    output.custom_output = {
+        STREAM_UNIT_PREPARED_KEY: True,
+        STREAM_UNIT_CONDITION_KEY: {"revision": revision, "ready": ready},
+    }
+    await orchestrator._handle_processed_outputs(0, 0, [output])
+    await _settle(orchestrator, session_id=SESSION_ID)
+
+
+async def _open_avatar_rollout():
+    """An Avatar session with its first chunk rendered."""
     orchestrator, client, rpc_q, output_q = _build(ViduS3AvatarDuplexPlugin(_encode_audio))
     buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
     await _open(orchestrator, rpc_q, buffer)
     await _send(orchestrator, _image_item((200, 100, 50)))
-    await _send(orchestrator, _image_item((0, 100, 50)))
-    await _send(orchestrator, _speech())
-    assert not _errors(await _drain_events(buffer, output_q))
-
-    await _send(orchestrator, _image_item((50, 50, 250)))
-    errors = _errors(await _drain_events(buffer, output_q))
-    assert len(errors) == 1 and "portrait is fixed" in str(errors[0])
     await _start(orchestrator)
-    await _send(orchestrator, commands.UpdateSession(patch={"instructions": "a person smiles"}))
     await _send(orchestrator, _speech())
-    assert _unit(client.prompts[-2])["prepare"] == "a person smiles"
-    assert UNIT_AUDIO_KEY in _unit(client.prompts[-1])
+    await _render(orchestrator, 13, audio=True)
+    return orchestrator, client, buffer, output_q
+
+
+@pytest.mark.asyncio
+async def test_avatar_updates_and_reset_stay_independent_within_one_request() -> None:
+    orchestrator, client, buffer, output_q = await _open_avatar_rollout()
+    client.interactions.clear()
+
+    await _send(orchestrator, commands.UpdateSession(patch={"instructions": "a person smiles"}))
+    await _send(orchestrator, _image_item((50, 50, 250)))
+    await _send(orchestrator, commands.ResetKV())
+    await _send(orchestrator, _speech())
+    prompt, reference, reset, speech = (_unit(event) for _, event in client.interactions)
+
+    assert prompt == {"prepare": "a person smiles", "revision": 2}
+    assert reference["revision"] == 3
+    assert reference[UNIT_REFERENCES_KEY] == [base64.b64decode(_jpeg((50, 50, 250)))]
+    assert reset == {"prepare": "", "reset_kv": 4}
+    assert set(speech) == {UNIT_AUDIO_KEY}
+
+    # None of them is a cancel: one request, and the output timeline goes on.
+    await _render(orchestrator, 13, audio=True)
+    events = await _drain_events(buffer, output_q)
+    assert not _errors(events)
+    spans = []
+    for delta in _deltas(events):
+        video = _field(delta, "video")
+        assert isinstance(video, dict)
+        spans.append((video["chunk_index"], video["frame_start"], video["frame_stop"]))
+    assert spans == [(0, 0, 13), (1, 13, 26)]
+    assert len(client.add_request_calls) == 1 and not client.abort_calls
     await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_update_never_moves_the_portrait() -> None:
+    orchestrator, client, *_ = await _open_avatar_rollout()
+    await _send(orchestrator, _image_item((0, 0, 250)))
+    await _acknowledge(orchestrator, 2, True)
+    # The older portrait is now the latest one left in the history.
+    await _send(orchestrator, commands.DeleteItem(item_id="img-250"))
+    await _send(orchestrator, commands.UpdateSession(patch={"instructions": "a person smiles"}))
+    assert _unit(client.prompts[-1]) == {"prepare": "a person smiles", "revision": 3}
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_portrait_the_stage_refused_can_be_sent_again() -> None:
+    orchestrator, client, *_ = await _open_avatar_rollout()
+    count = len(client.prompts)
+    await _send(orchestrator, _image_item((50, 50, 250)))
+    await _send(orchestrator, _image_item((50, 50, 250)))  # unanswered: nothing new to send
+    assert len(client.prompts) == count + 1
+    await _acknowledge(orchestrator, 2, False)
+    await _send(orchestrator, _image_item((200, 100, 50)))  # the portrait still on screen
+    assert len(client.prompts) == count + 1
+    await _send(orchestrator, _image_item((50, 50, 250)))
+    assert len(client.prompts) == count + 2 and _unit(client.prompts[-1])["revision"] == 3
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plugin_cls", [ViduS3AvatarDuplexPlugin, ViduS3EditingDuplexPlugin])
+async def test_a_kv_reset_without_a_rollout_is_refused_and_the_session_goes_on(plugin_cls) -> None:
+    orchestrator, client, rpc_q, output_q = _build(plugin_cls(_encode_audio))
+    buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
+    await _open(orchestrator, rpc_q, buffer)
+    await _send(orchestrator, commands.ResetKV(event_id="reset-1"))
+    (error,) = _errors(await _drain_events(buffer, output_q))
+    assert "kv_reset_unavailable" in str(error) and "reset-1" in str(error)
+    await _send(orchestrator, _image_item((200, 100, 50)))
+    await _send(orchestrator, _speech() if plugin_cls is ViduS3AvatarDuplexPlugin else _frames(1))
+    assert len(client.add_request_calls) == 1
+    assert not _errors(await _drain_events(buffer, output_q))
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_editing_kv_reset_takes_the_next_camera_frame_as_its_head() -> None:
+    orchestrator, client, rpc_q, output_q = _build(ViduS3EditingDuplexPlugin(_encode_audio))
+    buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
+    await _open(orchestrator, rpc_q, buffer)
+    await _send(orchestrator, _image_item((0, 200, 0)))
+    await _send(orchestrator, _frames(1))
+    await _start(orchestrator)
+
+    await _send(orchestrator, _frames(2))
+    assert not client.interactions
+    await _send(orchestrator, commands.ResetKV())  # a buffered frame is enough for the head
+    ((_, event),) = client.interactions
+    assert _unit(event)["reset_kv"] == 1 and len(_unit(event)[UNIT_VIDEO_FRAMES_KEY]) == 1
+
+    # Preparing a new prompt leaves a reset that still waits for its frame alone.
+    await _send(orchestrator, commands.ClearInput())
+    await _send(orchestrator, commands.ResetKV())
+    await _send(orchestrator, commands.UpdateSession(patch={"instructions": "make it snow"}))
+    await _acknowledge(orchestrator, 3, True)
+    await _send(orchestrator, _frames(5))
+    units = [_unit(event) for _, event in client.interactions[-2:]]
+    assert [len(unit[UNIT_VIDEO_FRAMES_KEY]) for unit in units] == [1, 4]
+    assert (units[0]["reset_kv"], units[0]["switch_revision"]) == (2, 3)
+    assert set(units[1]) == {UNIT_VIDEO_FRAMES_KEY}
+    assert not _errors(await _drain_events(buffer, output_q))
+    assert len(client.add_request_calls) == 1
+    await orchestrator.session_manager.shutdown()
+
+
+def test_video_buffer_rollback_restores_the_reason_for_a_head() -> None:
+    buffer = ViduS3VideoAppendBuffer()
+    buffer.open_head("reset_kv", 7)
+    append = buffer.prepare_append(
+        {"video_frames": list("ab")}, operation_id="1", chunk_period_ms=EDITING_CHUNK_PERIOD_MS, allow_emit=True
+    )
+    assert append is not None and append.payload["head"] == {"reset_kv": 7}
+    append.rollback()
+    retry = buffer.prepare_backlog(operation_id="2", chunk_period_ms=EDITING_CHUNK_PERIOD_MS)
+    assert retry is not None and retry.payload["head"] == {"reset_kv": 7} and retry.payload["video_frames"] == ["a"]
+    assert not buffer.has_ready_unit(chunk_period_ms=EDITING_CHUNK_PERIOD_MS)
 
 
 @pytest.mark.asyncio

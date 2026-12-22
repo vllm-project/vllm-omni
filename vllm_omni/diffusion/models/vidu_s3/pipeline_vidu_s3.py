@@ -107,9 +107,9 @@ from .conditioning import (
     pil_to_tensor,
     probe_editing_source,
 )
-from .duplex_stream import DUPLEX_ROLLOUT_KEY, UNBOUNDED, ViduS3DuplexMixin, ViduS3DuplexRollout, opening_unit
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
 from .rollout import AUDIO_SAMPLE_RATE, RESOLUTION_PRESETS, SAMPLES_PER_FRAME, VIDEO_FPS, ViduS3Rollout
+from .unit_stream import UNBOUNDED, UNIT_ROLLOUT_KEY, ViduS3UnitRollout, ViduS3UnitStreamMixin, opening_unit
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
@@ -179,7 +179,7 @@ def get_vidu_s3_post_process_func(od_config: OmniDiffusionConfig):
 
 
 class ViduS3Pipeline(
-    nn.Module, ViduS3DuplexMixin, InteractionMixin, SupportImageInput, SupportAudioInput, SupportAudioOutput
+    nn.Module, ViduS3UnitStreamMixin, InteractionMixin, SupportImageInput, SupportAudioInput, SupportAudioOutput
 ):
     """Vidu S3 Avatar / Editing pipeline.
 
@@ -1117,7 +1117,7 @@ class ViduS3Pipeline(
     ) -> torch.Tensor:
         """Denoise backbone window ``index``.
 
-        Duplex Editing replaces rollout.cond with each unit's source latent.
+        Unit-streamed Editing replaces rollout.cond with each unit's source latent.
         Avatar supplies a 0.5 s audio window and a silent head on prefill.
         """
         if self.task == "editing":
@@ -1231,7 +1231,7 @@ class ViduS3Pipeline(
         group = get_world_group()
         unit = opening_unit(state.prompt)
         if unit is not None:
-            rollout = self._open_duplex_rollout(state, unit, group)
+            rollout = self._open_stream_rollout(state, unit, group)
         else:
             rollout = self._prepare_planned_rollout(state, group)
         self._active_session = state.request_id
@@ -1254,7 +1254,7 @@ class ViduS3Pipeline(
 
     def peek_chunk_media(self, state: StepRequestState) -> ChunkMediaSpec:
         rollout: ViduS3Rollout = state.extra["vidu_s3"]
-        first = rollout.latent_start == 0 if DUPLEX_ROLLOUT_KEY in state.extra else state.chunk_index == 0
+        first = rollout.latent_start == 0 if UNIT_ROLLOUT_KEY in state.extra else state.chunk_index == 0
         latent_frames = BODY_FRAMES + int(first) if self.task == "avatar" else 1
         pixels = 4 * latent_frames - (3 if first else 0)
         return ChunkMediaSpec(
@@ -1265,7 +1265,7 @@ class ViduS3Pipeline(
 
     def prepare_next_chunk(self, state: StepRequestState) -> None:
         state.step_in_chunk = 0
-        if DUPLEX_ROLLOUT_KEY in state.extra:
+        if UNIT_ROLLOUT_KEY in state.extra:
             state.step_index = 0
         prompt = state.interaction_sessions.get("prompt")
         rollout: ViduS3Rollout = state.extra["vidu_s3"]
@@ -1289,7 +1289,7 @@ class ViduS3Pipeline(
         if self.stage_residency == "cpu_offload":
             self.refiner.to("cpu")
             self.backbone.to(self.device)
-        if DUPLEX_ROLLOUT_KEY in state.extra:
+        if UNIT_ROLLOUT_KEY in state.extra:
             rollout.pending_window = self._denoise_unit(state, rollout, live_prompt, get_world_group())
         else:
             rollout.pending_window = self._denoise_window(rollout, state.chunk_index, live_prompt)
@@ -1300,7 +1300,7 @@ class ViduS3Pipeline(
     def post_decode(self, state: StepRequestState, **_kwargs) -> DiffusionOutput:
         rollout: ViduS3Rollout = state.extra["vidu_s3"]
         lr = rollout.pending_window
-        if lr is None and DUPLEX_ROLLOUT_KEY in state.extra:
+        if lr is None and UNIT_ROLLOUT_KEY in state.extra:
             # Retire the control step without advancing the media cursor or
             # the input clock. The runner still applies the next queued unit.
             if "prepare" in self._current_unit(state):
@@ -1315,11 +1315,11 @@ class ViduS3Pipeline(
         frame_start = rollout.emitted_frames
         finished = index + 1 == state.total_chunks
         expected_frames = self.peek_chunk_media(state).num_media_frames
-        duplex: ViduS3DuplexRollout | None = state.extra.get(DUPLEX_ROLLOUT_KEY)
-        if duplex is None:
+        stream: ViduS3UnitRollout | None = state.extra.get(UNIT_ROLLOUT_KEY)
+        if stream is None:
             audio_ref, soundtrack, audio_start = None, rollout.soundtrack, frame_start * SAMPLES_PER_FRAME
         else:
-            audio_ref, soundtrack, audio_start = duplex.audio_ref, duplex.soundtrack, 0
+            audio_ref, soundtrack, audio_start = stream.audio_ref, stream.soundtrack, 0
         frames = self._refine_window(rollout, lr, index, last=finished, audio_ref=audio_ref)
         if frames.size(2) != expected_frames:
             raise RuntimeError(f"Vidu S3 decoded {frames.size(2)} frames; expected {expected_frames}")
@@ -1336,9 +1336,9 @@ class ViduS3Pipeline(
                 "num_frames": n,
             },
         }
-        if duplex is not None and duplex.updates:
-            metadata["vidu_s3"]["updates"] = duplex.updates
-            duplex.updates = []
+        if stream is not None and stream.updates:
+            metadata["vidu_s3"]["updates"] = stream.updates
+            stream.updates = []
         if soundtrack is not None:
             audio = soundtrack[:, audio_start : audio_start + n * SAMPLES_PER_FRAME].T.contiguous().numpy()
             payload["audio"] = audio

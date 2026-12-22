@@ -1,56 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Constants of the Vidu S3 full-duplex integration.
+"""Session-side constants of the Vidu S3 full-duplex integration.
 
-Vidu S3 renders 24 FPS video in fixed chunks. Avatar is driven by 0.5 s of
-48 kHz speech per chunk (13 frames for the first chunk, 12 after); Editing
-restyles a client camera stream, one source frame for the first chunk and four
-for each later one. The values are fixed by the checkpoint.
+The unit layout belongs to the model (:mod:`vllm_omni.diffusion.models.vidu_s3.rollout`);
+this module adds what only a duplex session needs.
 """
 
 from __future__ import annotations
 
-SAMPLE_RATE = 48_000
-VIDEO_FPS = 24
-SAMPLES_PER_FRAME = SAMPLE_RATE // VIDEO_FPS
+from vllm_omni.diffusion.models.vidu_s3.rollout import EDITING_UNIT_FRAMES, VIDEO_FPS
 
-AVATAR_CHUNK_SAMPLES = SAMPLE_RATE // 2
 AVATAR_CHUNK_PERIOD_MS = 500
-
-#: Editing: source frames per unit (the causal VAE takes one head frame, then groups of four).
-EDITING_FIRST_UNIT_FRAMES = 1
-EDITING_UNIT_FRAMES = 4
 EDITING_CHUNK_PERIOD_MS = round(1000 * EDITING_UNIT_FRAMES / VIDEO_FPS)
-
-EDITING_MAX_REFERENCE_IMAGES = 2
 
 IMAGE_HISTORY_MAX_ITEMS = 64
 IMAGE_HISTORY_MAX_BYTES = 64 * 1024 * 1024
-
-#: ``multi_modal_data`` key (and interaction modality) of one unit, and the keys
-#: inside it. The plugin writes them, the pipeline reads them.
-UNIT_KEY = "vidu_s3_unit"
-UNIT_AUDIO_KEY = "audio"  # float32 samples at SAMPLE_RATE
-UNIT_VIDEO_FRAMES_KEY = "video_frames"  # encoded JPEG/PNG bytes
-UNIT_REFERENCES_KEY = "reference_images"  # encoded JPEG/PNG bytes
 
 OUTPUT_JPEG_QUALITY = 90
 
 __all__ = [
     "AVATAR_CHUNK_PERIOD_MS",
-    "AVATAR_CHUNK_SAMPLES",
     "EDITING_CHUNK_PERIOD_MS",
-    "EDITING_FIRST_UNIT_FRAMES",
-    "EDITING_MAX_REFERENCE_IMAGES",
-    "EDITING_UNIT_FRAMES",
     "IMAGE_HISTORY_MAX_BYTES",
     "IMAGE_HISTORY_MAX_ITEMS",
     "OUTPUT_JPEG_QUALITY",
-    "SAMPLES_PER_FRAME",
-    "SAMPLE_RATE",
-    "UNIT_AUDIO_KEY",
-    "UNIT_KEY",
-    "UNIT_REFERENCES_KEY",
-    "UNIT_VIDEO_FRAMES_KEY",
-    "VIDEO_FPS",
 ]

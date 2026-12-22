@@ -30,6 +30,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.core.sched.duplex_stage_work import stage_work_rows
 from vllm_omni.core.sched.window_policy import duplex_window_replay_enabled
+from vllm_omni.diffusion.data import STREAM_UNIT_CONDITION_KEY
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreRequest
 from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
@@ -858,7 +859,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     async def submit(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult:
         context = submission.context
-        if self.stage_pools[context.stage_id].stage_type == "diffusion":
+        if self.plugin.uses_diffusion_stream and self.stage_pools[context.stage_id].stage_type == "diffusion":
             return await self._submit_diffusion_append(submission)
         input_guard = nullcontext() if submission.resumable else self._stage_input_submission(context.stage_id)
         async with input_guard as mark_submitting:
@@ -1049,10 +1050,13 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         )
 
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
+        if not self.plugin.uses_diffusion_stream:
+            await super()._handle_processed_outputs(stage_id, replica_id, outputs)
+            return
         if self.plugin.prepares_conditions:
             for output in outputs:
                 custom = getattr(output, "custom_output", None)
-                result = custom.get("duplex_condition") if isinstance(custom, dict) else None
+                result = custom.get(STREAM_UNIT_CONDITION_KEY) if isinstance(custom, dict) else None
                 if isinstance(result, dict) and not getattr(output, "error", None):
                     runner = self.session_manager.runner_for_request_id(output.request_id)
                     if runner is not None:

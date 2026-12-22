@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Vidu S3 duplex sessions: one held step-execution request, one chunk per unit."""
+"""Vidu S3 unit streaming: one held step-execution request, one chunk per unit."""
 
 import io
 import time
@@ -17,11 +17,22 @@ from tests.diffusion.ar_diffusion.test_capability_runner import make_runner
 from tests.diffusion.models.vidu_s3.test_pipeline import _config_for
 from tests.diffusion.models.vidu_s3.test_vidu_s3_ar_realtime import _Codec
 from tests.diffusion.test_diffusion_step_pipeline import _make_vllm_config
-from vllm_omni.diffusion.data import DiffusionKVCacheMode, OmniDiffusionConfig
+from vllm_omni.diffusion.data import (
+    STREAM_UNIT_CONDITION_KEY,
+    STREAM_UNIT_PREPARED_KEY,
+    DiffusionKVCacheMode,
+    OmniDiffusionConfig,
+)
 from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
-from vllm_omni.diffusion.models.vidu_s3 import duplex_stream
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as vidu
+from vllm_omni.diffusion.models.vidu_s3 import unit_stream
 from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, BODY_FRAMES, HEAD_AUDIO, ViduS3PagedHistory
+from vllm_omni.diffusion.models.vidu_s3.rollout import (
+    UNIT_AUDIO_KEY,
+    UNIT_KEY,
+    UNIT_REFERENCES_KEY,
+    UNIT_VIDEO_FRAMES_KEY,
+)
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import DiffusionRequestStatus
 from vllm_omni.diffusion.sched.step_scheduler import StepScheduler
@@ -29,12 +40,6 @@ from vllm_omni.diffusion.stage_diffusion_client import OmniMsgpackDecoder, OmniM
 from vllm_omni.diffusion.worker.utils import StepRequestState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-from vllm_omni.model_executor.models.vidu_s3.duplex.config import (
-    UNIT_AUDIO_KEY,
-    UNIT_KEY,
-    UNIT_REFERENCES_KEY,
-    UNIT_VIDEO_FRAMES_KEY,
-)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -74,7 +79,7 @@ def _pipeline(tmp_path, monkeypatch, task):
     monkeypatch.setattr(
         vidu, "resolve_checkpoint", lambda *_: ({"num_attention_heads": 32, "hidden_size": 128, "num_layers": 2}, None)
     )
-    monkeypatch.setattr(duplex_stream, "StreamingAvatarAudioEncoder", _AudioEncoder)
+    monkeypatch.setattr(unit_stream, "StreamingAvatarAudioEncoder", _AudioEncoder)
     monkeypatch.setitem(vidu.RESOLUTION_PRESETS, "384", 16)
     monkeypatch.setattr(
         pipe,
@@ -144,6 +149,7 @@ class _Stage:
         self.runner._interaction_coordinator = InteractionCoordinator.build(pipe, config)
         pipe._interaction_coordinator = self.runner._interaction_coordinator
         self.scheduler = StepScheduler()
+        self.pages_after_head = 0
         self.scheduler.initialize(OmniDiffusionConfig(max_num_seqs=1, diffusion_attention_schedule=None))
 
     @property
@@ -184,9 +190,9 @@ class _Stage:
                 if result.error:
                     raise OmniClientError(result.error)
                 assert not result.finished
-                if (result.custom_output or {}).get("duplex_prepared"):
-                    if "duplex_condition" in result.custom_output:
-                        self.condition = result.custom_output["duplex_condition"]
+                if (result.custom_output or {}).get(STREAM_UNIT_PREPARED_KEY):
+                    if STREAM_UNIT_CONDITION_KEY in result.custom_output:
+                        self.condition = result.custom_output[STREAM_UNIT_CONDITION_KEY]
                     continue
                 self.metadata = result.output["metadata"]["vidu_s3"]
                 chunks.append(vidu.vidu_s3_post_process(result.output)["payload"])
@@ -263,7 +269,7 @@ def test_aborting_a_held_request_frees_its_kv_and_the_next_one_starts(tmp_path, 
     ("unit", "message"),
     [
         ({UNIT_AUDIO_KEY: np.zeros(16000, dtype=np.float32)}, "24000"),
-        (_speech_unit(**{UNIT_REFERENCES_KEY: [_png()]}), "portrait is fixed"),
+        (_speech_unit(**{UNIT_REFERENCES_KEY: [_png()]}), "cannot carry a portrait"),
     ],
 )
 def test_a_bad_avatar_unit_ends_the_request(tmp_path, monkeypatch, unit, message):
@@ -284,7 +290,7 @@ def test_editing_units_take_one_then_four_frames_with_fixed_conditions(tmp_path,
     frames = [_png((i * 20, 0, 0)) for i in range(4)]
 
     stage.open("s/epoch0", "a talk", {UNIT_VIDEO_FRAMES_KEY: frames[:1], UNIT_REFERENCES_KEY: [_png(), _png()]})
-    with patch.object(duplex_stream, "decode_images", wraps=duplex_stream.decode_images) as decode:
+    with patch.object(unit_stream, "decode_images", wraps=unit_stream.decode_images) as decode:
         (first,) = stage.run()
     assert decode.call_count == 2  # one reference set and one source unit
     assert first["video"].shape == (1, 32, 32, 3) and "audio" not in first
@@ -366,6 +372,7 @@ def test_new_portrait_and_superseded_prompts_before_first_speech(tmp_path, monke
     assert first["video"].shape[0] == 13
     assert [req.mode for req in calls] == ["prefill", "prefill", "decode"]
     assert stage.metadata["updates"] == [
+        {"type": "reference.switched", "revision": 2, "chunk_seq": 0},
         {"type": "prompt.failed", "revision": 3, "reason": "superseded"},
         {"type": "prompt.applied", "revision": 4, "chunk_seq": 0},
     ]
@@ -401,6 +408,177 @@ def test_editing_prepares_and_switches_without_an_extra_frame(tmp_path, monkeypa
     (next_chunk,) = stage.run()
     assert next_chunk["video"].shape[0] == 4
     assert [req.mode for req in calls] == ["prefill", "decode", "prefill", "decode"]
+    stage.abort("s")
+
+
+def _open_avatar(tmp_path, monkeypatch):
+    """An Avatar rollout two chunks in, with every refiner request recorded."""
+    pipe, calls = _pipeline(tmp_path, monkeypatch, "avatar")
+    monkeypatch.setattr(pipe, "_encode_update", lambda text: pipe._encode_text([text], None))
+    refined, refine = [], pipe.refiner.infer
+
+    def record(req):
+        refined.append(req)
+        return refine(req)
+
+    pipe.refiner.infer = record
+    stage = _Stage(pipe)
+    stage.open("s", "a person talks", {"prepare": "a person talks", "revision": 1, UNIT_REFERENCES_KEY: [_png()]})
+    assert stage.run() == []
+    stage.pages_after_head = stage.free_pages
+    for _ in range(2):
+        stage.send("s", _speech_unit())
+        stage.run()
+    return pipe, stage, calls, refined
+
+
+def test_avatar_kv_reset_restarts_the_history_and_keeps_the_timeline(tmp_path, monkeypatch):
+    pipe, stage, calls, refined = _open_avatar(tmp_path, monkeypatch)
+    assert stage.metadata["frame_start"] == 13 and stage.free_pages < stage.pages_after_head
+    opening_head, portrait = calls[0], refined[0].reference_latent
+    calls.clear()
+
+    stage.send("s", {"prepare": "", "reset_kv": 2})
+    assert stage.run() == []  # a control unit renders nothing
+    assert stage.free_pages == stage.pages_after_head
+    stage.send("s", _speech_unit())
+    (chunk,) = stage.run()
+
+    assert stage.metadata["updates"] == [{"type": "kv.reset", "revision": 2, "chunk_seq": 2}]
+    assert (stage.metadata["chunk_index"], stage.metadata["frame_start"]) == (2, 25)
+    # A new head, as at the start of the rollout: the portrait over one frame of silence.
+    assert chunk["video"].shape[0] == 13 and chunk["audio"].shape == (26000, 2)
+    assert not chunk["audio"][:2000].any() and chunk["audio"][2000:].all()
+    assert [req.mode for req in calls] == ["prefill", "decode"]
+    assert calls[0].cond_video_latent is opening_head.cond_video_latent and calls[0].prompt is opening_head.prompt
+    assert refined[-1].latent_start == 0 and refined[-1].reference_latent is portrait
+
+    stage.send("s", _speech_unit())
+    (chunk,) = stage.run()
+    assert chunk["video"].shape[0] == 12 and stage.metadata["frame_start"] == 38
+    assert "updates" not in stage.metadata
+    stage.abort("s")
+
+
+def test_avatar_kv_reset_does_not_drop_a_prompt_that_is_still_encoding(tmp_path, monkeypatch):
+    pipe, stage, calls, _ = _open_avatar(tmp_path, monkeypatch)
+    stage.send("s", {"prepare": "new words", "revision": 2})
+    stage.send("s", {"prepare": "", "reset_kv": 3})
+    assert stage.run() == []
+    assert calls[-1].prompt.size(-2) == 3  # the head still opens on the active prompt
+    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.send("s", _speech_unit())
+    stage.run()
+    assert [update["type"] for update in stage.metadata["updates"]] == ["kv.reset", "prompt.applied"]
+    assert calls[-1].prompt.size(-2) == 2
+
+    stage.send("s", {"prepare": "", "reset_kv": 4})
+    stage.run()
+    assert calls[-1].mode == "prefill" and calls[-1].prompt.size(-2) == 2
+    stage.abort("s")
+
+
+def test_avatar_reference_update_switches_the_portrait_and_keeps_the_frame_size(tmp_path, monkeypatch):
+    pipe, stage, calls, refined = _open_avatar(tmp_path, monkeypatch)
+    encoded, encode = [], pipe.vae.encode
+
+    def record(pixels, **kwargs):
+        encoded.append(pixels)
+        return encode(pixels, **kwargs)
+
+    pipe.vae.encode = record
+    # Black bars above and below a white square: cropping keeps white only, stretching would mix the bars in.
+    tall = Image.new("RGB", (32, 128), (0, 0, 0))
+    tall.paste((255, 255, 255), (0, 44, 32, 84))
+    buffer = io.BytesIO()
+    tall.save(buffer, format="PNG")
+
+    stage.send("s", {"prepare": "a person talks", "revision": 2, UNIT_REFERENCES_KEY: [buffer.getvalue()]})
+    assert stage.run() == []
+    assert [tuple(pixels.shape[-2:]) for pixels in encoded] == [(16, 16), (32, 32)]
+    assert all((pixels > 0.99).all() for pixels in encoded)
+    assert stage.condition == {"revision": 2, "ready": True}
+    assert stage.free_pages == stage.pages_after_head and calls[-1].mode == "prefill"
+
+    stage.send("s", _speech_unit())
+    (chunk,) = stage.run()
+    assert chunk["video"].shape == (13, 32, 32, 3) and stage.metadata["frame_start"] == 25
+    assert stage.metadata["updates"] == [{"type": "reference.switched", "revision": 2, "chunk_seq": 2}]
+
+    # A later reset opens on the new portrait, not on the first one.
+    switched = refined[-1].reference_latent
+    stage.send("s", {"prepare": "", "reset_kv": 3})
+    stage.send("s", _speech_unit())
+    stage.run()
+    assert refined[-1].reference_latent is switched
+    stage.abort("s")
+
+
+def test_avatar_reference_update_that_fails_leaves_the_rollout_running(tmp_path, monkeypatch):
+    _, stage, calls, _ = _open_avatar(tmp_path, monkeypatch)
+    before = stage.free_pages, len(calls)
+    stage.send("s", {"prepare": "a person talks", "revision": 2, UNIT_REFERENCES_KEY: [b"not an image"]})
+    assert stage.run() == []
+    assert stage.condition == {"revision": 2, "ready": False}
+    assert (stage.free_pages, len(calls)) == before
+    stage.send("s", _speech_unit())
+    (chunk,) = stage.run()
+    assert chunk["video"].shape[0] == 12 and calls[-1].mode == "decode"
+    assert stage.metadata["updates"] == [
+        {
+            "type": "reference.failed",
+            "revision": 2,
+            "fallback_revision": 1,
+            "reason": "reference_encoding_failed",
+        }
+    ]
+    stage.abort("s")
+
+
+def test_avatar_prompt_and_portrait_fall_back_to_their_own_revision(tmp_path, monkeypatch):
+    pipe, stage, _, _ = _open_avatar(tmp_path, monkeypatch)
+    stage.send("s", {"prepare": "new words", "revision": 2})
+    stage.run()
+    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.send("s", _speech_unit())
+    stage.run()
+    assert stage.metadata["updates"][0]["type"] == "prompt.applied"
+    stage.send("s", {"prepare": "new words", "revision": 3, UNIT_REFERENCES_KEY: [b"not an image"]})
+    stage.send("s", _speech_unit())
+    stage.run()
+    (update,) = stage.metadata["updates"]
+    assert (update["type"], update["fallback_revision"]) == ("reference.failed", 1)
+    stage.abort("s")
+
+
+def test_editing_kv_reset_opens_on_one_frame_with_the_same_conditions(tmp_path, monkeypatch):
+    pipe, calls = _pipeline(tmp_path, monkeypatch, "editing")
+    monkeypatch.setattr(pipe, "_encode_update", lambda text: pipe._encode_text([text], None))
+    stage = _Stage(pipe)
+    head, body = {UNIT_VIDEO_FRAMES_KEY: [_png()]}, {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4}
+    stage.open("s", "a talk", {**head, UNIT_REFERENCES_KEY: [_png()]})
+    stage.run()
+    after_head = stage.free_pages
+    stage.send("s", body)
+    stage.run()
+    stage.send("s", {**head, "reset_kv": 1})
+    (chunk,) = stage.run()
+    assert chunk["video"].shape[0] == 1 and stage.free_pages == after_head
+    assert (stage.metadata["chunk_index"], stage.metadata["frame_start"]) == (2, 5)
+    assert stage.metadata["updates"] == [{"type": "kv.reset", "revision": 1, "chunk_seq": 2}]
+    assert calls[-1].mode == "prefill" and calls[-1].prompt is calls[0].prompt
+    assert calls[-1].reference_latents is calls[0].reference_latents
+
+    # A replacement that became ready meanwhile can share the head frame.
+    stage.send("s", {"prepare": "make it snow", "revision": 2})
+    stage.run()
+    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    with patch("vllm_omni.diffusion.sched.step_scheduler.time", monotonic=lambda: time.monotonic() + 1):
+        stage.run()
+    stage.send("s", {**head, "reset_kv": 3, "switch_revision": 2})
+    stage.run()
+    assert {update["type"] for update in stage.metadata["updates"]} == {"editing.switched", "kv.reset"}
+    assert calls[-1].prompt.size(-2) == 3
     stage.abort("s")
 
 
@@ -456,11 +634,11 @@ def test_unit_audio_runs_the_dac_on_the_pipeline_device(tmp_path, monkeypatch):
             seen.append((pipe.audio_vae.device, device))
             raise RuntimeError("stop")
 
-    monkeypatch.setattr(duplex_stream, "StreamingAvatarAudioEncoder", Encoder)
-    monkeypatch.setattr(duplex_stream, "run_on_rank_zero", stop_after_encode)
-    duplex = duplex_stream.ViduS3DuplexRollout(canvas=(16, 16))
+    monkeypatch.setattr(unit_stream, "StreamingAvatarAudioEncoder", Encoder)
+    monkeypatch.setattr(unit_stream, "run_on_rank_zero", stop_after_encode)
+    stream = unit_stream.ViduS3UnitRollout(canvas=(16, 16))
     with pytest.raises(OmniClientError, match="done"):
-        pipe._encode_unit_audio(_speech_unit(), duplex, 0, None)
+        pipe._encode_unit_audio(_speech_unit(), stream, True, None)
     assert seen == [(gpu, gpu)]
     assert moves == [gpu, cpu] and pipe.audio_vae.device == cpu
 
@@ -478,7 +656,7 @@ def test_streaming_audio_encoder_keeps_its_tails_when_a_chunk_fails():
         return torch.zeros(1, round(wave.shape[-1] / 960), 768)
 
     cpu = torch.device("cpu")
-    encoder = duplex_stream.StreamingAvatarAudioEncoder(SimpleNamespace(downsampling_ratio=960, encode=encode), speech)
+    encoder = unit_stream.StreamingAvatarAudioEncoder(SimpleNamespace(downsampling_ratio=960, encode=encode), speech)
     encoder.encode_head(cpu)
     encoder.encode_chunk(torch.full((1, 1, 24000), 0.1), cpu)
     dac_tail, w2v_tail = encoder._dac_tail, encoder._w2v_tail
@@ -500,7 +678,7 @@ def test_streaming_audio_encoder_keeps_the_token_grid_and_a_bounded_tail():
         return torch.zeros(1, round(wave.shape[-1] / 960), 768)
 
     cpu = torch.device("cpu")
-    encoder = duplex_stream.StreamingAvatarAudioEncoder(SimpleNamespace(downsampling_ratio=960, encode=encode), speech)
+    encoder = unit_stream.StreamingAvatarAudioEncoder(SimpleNamespace(downsampling_ratio=960, encode=encode), speech)
     encoder.encode_head(cpu)
     for index in range(5):
         audio_ref, speech_cond, stereo = encoder.encode_chunk(torch.full((1, 1, 24000), index / 10), cpu)
