@@ -495,6 +495,24 @@ def test_preview_option_combinations_and_precedence(monkeypatch):
     assert not options.mhc_pre and options.mhc_post
 
 
+def test_allgather_dlo_rejects_only_effective_pre(monkeypatch):
+    group = Magi2ParallelGroup(None, 1, 0)
+    monkeypatch.setenv("MAGI2_NPU_MHC_PRE", "1")
+    config = _settings(mhc_post=True)
+    assert _npu_options(config, group, "cpu").mhc_pre
+    with pytest.raises(ValueError, match="AllGather DLO.*MAGI2_NPU_MHC_PRE=0"):
+        _npu_options(config, group, "cpu", mmap_dlo=True)
+    config.additional_config = {"mhc_pre": "off"}
+    options = _npu_options(config, group, "cpu", mmap_dlo=True)
+    assert not options.mhc_pre and options.mhc_post
+    config.custom_pipeline_args["mhc_pre"] = True
+    with pytest.raises(ValueError, match="AllGather DLO"):
+        _npu_options(config, group, "cpu", mmap_dlo=True)
+    config.custom_pipeline_args["mhc_pre"] = "invalid"
+    with pytest.raises(ValueError, match="Invalid MAGI-2 boolean setting: mhc_pre"):
+        _npu_options(config, group, "cpu", mmap_dlo=True)
+
+
 def test_npu_settings_are_fixed_at_startup(monkeypatch):
     group = Magi2ParallelGroup(None, 1, 0)
     monkeypatch.setenv("MAGI2_NPU_RMS_NORM_BF16", "1")
@@ -552,6 +570,11 @@ def _partial_worker(rank, rendezvous, cached, submitted, second_sent):
         _npu_options(_settings(mhc_pre="invalid" if rank else True), group, "cpu")
     with pytest.raises(ValueError, match="agree"):
         _npu_options(_settings(ulysses_overlap=True, ulysses_degree=rank + 1), group, "cpu")
+    with pytest.raises(ValueError, match="agree"):
+        _npu_options(_settings(mhc_pre=bool(rank)), group, "cpu", mmap_dlo=True)
+    with pytest.raises(ValueError, match="AllGather DLO"):
+        _npu_options(_settings(mhc_pre=True), group, "cpu", mmap_dlo=True)
+    assert not _npu_options(_settings(mhc_pre=False), group, "cpu", mmap_dlo=True).mhc_pre
     opts = _npu_options(_settings(ulysses_overlap=True, sinkhorn=False), group, "cpu")
     q = torch.ones(1, 4, 2)
     cat = torch.cat

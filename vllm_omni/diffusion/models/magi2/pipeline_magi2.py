@@ -166,7 +166,9 @@ def _config_value(
     return os.environ.get(env_key, default)
 
 
-def _npu_options(config: OmniDiffusionConfig, group: Magi2ParallelGroup, device: str) -> Magi2NpuOptions:
+def _npu_options(
+    config: OmniDiffusionConfig, group: Magi2ParallelGroup, device: str, *, mmap_dlo: bool = False
+) -> Magi2NpuOptions:
     """Resolve the same configuration on every participating rank before model construction."""
 
     def flag(key: str, env: str) -> int:
@@ -178,6 +180,8 @@ def _npu_options(config: OmniDiffusionConfig, group: Magi2ParallelGroup, device:
         return -1
 
     flags = {f.name: flag(f.name, f.metadata["env"]) for f in fields(Magi2NpuOptions)}
+    if mmap_dlo and flags["mhc_pre"] == 1:
+        flags["mhc_pre"] = -2
     if flags["ulysses_overlap"] == 1 and config.parallel_config.ulysses_degree < 2:
         flags["ulysses_overlap"] = -2
     if group.world_size > 1:
@@ -186,6 +190,11 @@ def _npu_options(config: OmniDiffusionConfig, group: Magi2ParallelGroup, device:
         dist.all_gather(gathered, local, group=group.group)
         if not torch.stack(gathered).eq(local).all().item():
             raise ValueError("MAGI-2 NPU settings must agree across ranks")
+    if flags["mhc_pre"] == -2:
+        raise ValueError(
+            "MAGI-2 AllGather DLO cannot evict the mHC PRE projection cache. "
+            "Disable mhc_pre (MAGI2_NPU_MHC_PRE=0) or use resident weights."
+        )
     if flags["ulysses_overlap"] == -2:
         raise ValueError("MAGI-2 overlap requires ulysses_degree > 1")
     for key, value in flags.items():
@@ -627,7 +636,9 @@ class Magi2Pipeline(
         )
         replica = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
         options = (
-            _npu_options(od_config, replica, self.device_str) if current_omni_platform.is_npu() else Magi2NpuOptions()
+            _npu_options(od_config, replica, self.device_str, mmap_dlo=mmap_dlo)
+            if current_omni_platform.is_npu()
+            else Magi2NpuOptions()
         )
         model_config = replace(MAGI2_PREVIEW_CONFIG, npu=options)
         if mmap_dlo:

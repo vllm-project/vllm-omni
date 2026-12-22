@@ -104,6 +104,12 @@ HCCL error or turn off overlap before restarting the replica.
 The optional paths above are scoped to this
 resident profile. DP4 and DP2/SP2 AllGather offload are tested with flags off.
 
+At startup, MAGI-2 on NPU rejects mHC PRE with AllGather distributed layer-wise
+offload (DLO). The FP32 projection cache lives outside the offloaded parameters
+and can remain on device after layer eviction. Set `mhc_pre` to false in the
+pipeline configuration or unset `MAGI2_NPU_MHC_PRE` if using environment
+variables. Use resident weights to enable PRE.
+
 ## References
 
 - [Official model card](https://huggingface.co/sand-ai/MAGI-2-preview)
