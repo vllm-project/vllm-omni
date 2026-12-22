@@ -62,7 +62,6 @@ STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
     },
     "ViduS3Pipeline": {
         "prompt": ViduS3PromptInteractionHandler,
-        # Duplex sessions: one unit of speech or camera frames per chunk.
         ViduS3UnitInteractionHandler.modality: ViduS3UnitInteractionHandler,
     },
 }

@@ -279,10 +279,10 @@ async def test_editing_prepares_conditions_and_switches_in_order() -> None:
     await _send(orchestrator, _image_item((0, 200, 0), (0, 0, 200)))
 
     await _send(orchestrator, _frames(1))
-    assert len(client.prompts) == 1  # the head frame renders at once
+    assert len(client.prompts) == 1
     await _start(orchestrator)
     await _send(orchestrator, _frames(2))
-    assert len(client.prompts) == 1  # then four frames make a unit
+    assert len(client.prompts) == 1
     await _send(orchestrator, _frames(2))
     opening, second = client.prompts
     assert len(_unit(opening)[UNIT_VIDEO_FRAMES_KEY]) == 1 and len(_unit(second)[UNIT_VIDEO_FRAMES_KEY]) == 4
@@ -379,7 +379,7 @@ async def test_a_new_portrait_is_refused_once_speech_was_sent() -> None:
     buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
     await _open(orchestrator, rpc_q, buffer)
     await _send(orchestrator, _image_item((200, 100, 50)))
-    await _send(orchestrator, _image_item((0, 100, 50)))  # still free to change
+    await _send(orchestrator, _image_item((0, 100, 50)))
     await _send(orchestrator, _speech())
     assert not _errors(await _drain_events(buffer, output_q))
 
@@ -388,7 +388,7 @@ async def test_a_new_portrait_is_refused_once_speech_was_sent() -> None:
     assert len(errors) == 1 and "portrait is fixed" in str(errors[0])
     await _start(orchestrator)
     await _send(orchestrator, commands.UpdateSession(patch={"instructions": "a person smiles"}))
-    await _send(orchestrator, _speech())  # the rollout goes on
+    await _send(orchestrator, _speech())
     assert _unit(client.prompts[-2])["prepare"] == "a person smiles"
     assert UNIT_AUDIO_KEY in _unit(client.prompts[-1])
     await orchestrator.session_manager.shutdown()

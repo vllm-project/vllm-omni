@@ -100,7 +100,6 @@ class Session:
             with Image.open(io.BytesIO(data)) as image:
                 assert image.format == "JPEG" and image.size == (video["width"], video["height"])
                 image.load()
-        # Save one sample per chunk for visual review, including every switch head.
         (self.output / f"{self.epoch}-{self.chunk:04}.jpg").write_bytes(data)
         audio = np.frombuffer(base64.b64decode(event["delta"], validate=True), dtype="<i2")
         target = np.zeros(count * 2000, dtype=np.float32)

@@ -1,16 +1,10 @@
 # Vidu S3 Pro Editing over the full-duplex Realtime endpoint (/v1/realtime).
-#
-# A session is one streaming AR-Diffusion request under step execution. Each
-# client unit is an interaction that renders one chunk, and the request waits at
-# the chunk boundary for the next one, so a session runs as long as the client streams.
 # Sessions must be input-clocked (extra_body.clock = "input"); see
 # vllm_omni.clients.vidu_s3.create_duplex_session_config.
-# Pro shards one session over four GPUs with tensor parallelism.
 pipeline: vidu_s3_editing_duplex
 session_mode: duplex
 duplex_session:
   max_sessions: 1
-  # One chunk of JPEG frames per delta.
   max_pending_output_bytes_per_session: 16777216
   # The generic startup probe is not an input-clocked session with references,
   # so it cannot open here; the first chunk of each session encodes its prompt.

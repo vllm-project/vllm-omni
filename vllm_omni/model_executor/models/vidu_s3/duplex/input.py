@@ -38,7 +38,6 @@ class ViduS3PcmAppendBuffer(FixedFramePcmAppendBuffer):
         )
 
     def prepare_backlog(self, *, operation_id: str, chunk_period_ms: int) -> FixedFramePcmAppendReservation | None:
-        # An append longer than 0.5 s submits every whole unit it completed.
         self._require_chunk_period(chunk_period_ms)
         if self.pending_byte_count < self.frame_bytes:
             return None

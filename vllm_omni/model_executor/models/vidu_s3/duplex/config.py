@@ -10,24 +10,20 @@ for each later one. The values are fixed by the checkpoint.
 
 from __future__ import annotations
 
-#: Client audio (Avatar input) and model audio (output) sample rate.
 SAMPLE_RATE = 48_000
 VIDEO_FPS = 24
-SAMPLES_PER_FRAME = SAMPLE_RATE // VIDEO_FPS  # 2000
+SAMPLES_PER_FRAME = SAMPLE_RATE // VIDEO_FPS
 
-#: Avatar: one unit is 0.5 s of mono ``pcm_f32le``.
-AVATAR_CHUNK_SAMPLES = SAMPLE_RATE // 2  # 24000
+AVATAR_CHUNK_SAMPLES = SAMPLE_RATE // 2
 AVATAR_CHUNK_PERIOD_MS = 500
 
 #: Editing: source frames per unit (the causal VAE takes one head frame, then groups of four).
 EDITING_FIRST_UNIT_FRAMES = 1
 EDITING_UNIT_FRAMES = 4
-EDITING_CHUNK_PERIOD_MS = round(1000 * EDITING_UNIT_FRAMES / VIDEO_FPS)  # 167
+EDITING_CHUNK_PERIOD_MS = round(1000 * EDITING_UNIT_FRAMES / VIDEO_FPS)
 
-#: Editing references a conversation image item may carry.
 EDITING_MAX_REFERENCE_IMAGES = 2
 
-#: A session can accumulate reference items across multiple rollouts.
 IMAGE_HISTORY_MAX_ITEMS = 64
 IMAGE_HISTORY_MAX_BYTES = 64 * 1024 * 1024
 
@@ -38,7 +34,6 @@ UNIT_AUDIO_KEY = "audio"  # float32 samples at SAMPLE_RATE
 UNIT_VIDEO_FRAMES_KEY = "video_frames"  # encoded JPEG/PNG bytes
 UNIT_REFERENCES_KEY = "reference_images"  # encoded JPEG/PNG bytes
 
-#: JPEG quality of the frames sent on ``response.output_audio.delta.video``.
 OUTPUT_JPEG_QUALITY = 90
 
 __all__ = [

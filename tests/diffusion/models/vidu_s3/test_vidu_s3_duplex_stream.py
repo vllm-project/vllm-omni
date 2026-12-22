@@ -207,14 +207,14 @@ def test_avatar_request_waits_for_each_unit_and_has_no_planned_end(tmp_path, mon
     stage = _Stage(pipe)
     stage.open("s/epoch0", "a person talks", _speech_unit(**{UNIT_REFERENCES_KEY: [_png()]}))
 
-    (first,) = stage.run()  # one unit renders one chunk, then the request is held
+    (first,) = stage.run()
     assert first["video"].shape == (13, 32, 32, 3)
     assert first["audio"].shape == (26000, 2)
     assert not first["audio"][:2000].any() and first["audio"][2000:].all()
     assert calls[0].mode == "prefill" and calls[0].audio_ref.size(-1) == HEAD_AUDIO
     assert calls[1].audio_ref.size(-1) == BODY_AUDIO
     assert stage.run() == []
-    assert stage.scheduler.get_execution_wait_timeout(0.0) is None  # held with no deadline
+    assert stage.scheduler.get_execution_wait_timeout(0.0) is None
 
     # Far past the 1441 frames a planned request may have.
     for index in range(1, 130):
@@ -251,7 +251,7 @@ def test_aborting_a_held_request_frees_its_kv_and_the_next_one_starts(tmp_path, 
     stage.abort("s/epoch0")
     stage.open("s/epoch1", "a person talks", unit)
     (chunk,) = stage.run()
-    assert chunk["video"].shape[0] == 13  # a fresh rollout, with its head frame
+    assert chunk["video"].shape[0] == 13
     assert pipe._active_session == "s/epoch1" and list(stage.runner.state_cache) == ["s/epoch1"]
 
     stage.abort("s/epoch1")

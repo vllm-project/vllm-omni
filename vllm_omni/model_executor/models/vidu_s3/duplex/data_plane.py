@@ -120,7 +120,6 @@ class ViduS3DataPlane(DuplexDataPlane):
         output, completion = unwrap_request_output(output)
         frames = chunk_frames(output)
         if frames is None:
-            # Not a rendered chunk: nothing to send.
             return None
         request_id = getattr(output, "request_id", None)
         if not isinstance(request_id, str) or not request_id:

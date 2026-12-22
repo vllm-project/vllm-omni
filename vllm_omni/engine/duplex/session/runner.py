@@ -1250,7 +1250,6 @@ class DuplexSessionRunner:
             if item.payload["request_id"] == self.manager.stage_request_id(self.session.fence, stage_id=0):
                 result = item.payload["result"]
                 if isinstance(result, dict) and self.plugin.on_condition_result(self.model_state, result):
-                    # A single buffered frame may now be enough for a new head.
                     await self._submit_buffered_media()
             return
         if item.kind == "interruption_submit_failed":

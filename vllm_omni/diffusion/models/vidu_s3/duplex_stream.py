@@ -124,7 +124,6 @@ class ViduS3DuplexRollout:
 
     canvas: tuple[int, int]
     audio_encoder: StreamingAvatarAudioEncoder | None = None
-    #: Conditions and soundtrack of the Avatar chunk being rendered.
     audio_ref: torch.Tensor | None = None
     soundtrack: torch.Tensor | None = None
     head: torch.Tensor | None = None
@@ -396,7 +395,6 @@ class ViduS3DuplexMixin:
                     raise OmniClientError("The Avatar portrait is fixed once speech was sent")
                 if duplex.head is not None:
                     self._reset_duplex_history()
-                    # A new portrait before speech replaces only the warm head.
                     if duplex.pending_text is not None:
                         duplex.pending_text.cancel()
                     rollout = self._open_duplex_rollout(state, unit, group)

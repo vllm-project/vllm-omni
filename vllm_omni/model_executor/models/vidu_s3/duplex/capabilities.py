@@ -50,7 +50,6 @@ def vidu_s3_capabilities(*, task: str, max_sessions: int = 1) -> DuplexCapabilit
         supports_chat_completions=False,
         requires_model_runner_kv=True,
         requires_native_stage_role=False,
-        # Avatar is driven by speech only; Editing by camera frames only.
         required_input_modalities=frozenset({"audio"}) if avatar else frozenset({"video"}),
         optional_input_modalities=frozenset(),
         supports_image_input=True,

@@ -64,9 +64,7 @@ if TYPE_CHECKING:
     from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 
 PROMPT_KEY = "vidu_s3_prompt"
-#: Runtime-config keys the server derives from the session fields.
 PRIVATE_RUNTIME_CONFIG_KEYS = frozenset({PROMPT_KEY})
-#: Prompt-config keys ``prepare_prompt_config`` adds for ``plan_append``.
 STATE_KEY = "vidu_s3_state"
 
 
@@ -153,8 +151,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         super().__init__(encode_audio)
         self.data_plane = ViduS3DataPlane(encode_audio)
         self._pending_conditions: dict[str, _PendingConditions] = {}
-
-    # ---- engine policy ----
 
     def configure_server(self, runtime_config: DuplexSessionRuntimeConfig) -> None:
         super().configure_server(runtime_config)
@@ -258,7 +254,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         return state.sent if state.sent is not None and state.sent.rollout == rollout else None
 
     def validate_instructions_update(self, *, state: DuplexModelSessionState, fence: DuplexFence) -> None:
-        # Both variants accept instructions while the stage request is active.
         return
 
     def restart_input(self, state: DuplexModelSessionState) -> bool:
@@ -363,11 +358,8 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         output: object,
         streaming_context: object | None = None,
     ) -> DuplexOutputDecision | None:
-        # Every unit renders: output always comes from the data plane.
         del stage_id, final_stage_id, segment_finished, segment_token_ids, segment_output_metadata, output
         return None
-
-    # ---- session policy ----
 
     def create_session_state(self) -> ViduS3SessionState:
         if self.task == "avatar":
