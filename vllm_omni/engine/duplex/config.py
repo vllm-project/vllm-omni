@@ -187,6 +187,7 @@ class DuplexCapabilities:
     supports_session_resume: bool = False
     session_admission_mode: str = "serving_managed"
     supports_audio_truncate: bool = False
+    supports_output_speed: bool = True
     #: ``none`` refuses ``tools``; ``declared`` takes client tools; ``delegate_only``
     #: takes only the model's own delegate function.
     tool_mode: str = "none"
@@ -263,6 +264,7 @@ class DuplexCapabilities:
             "supports_session_resume": self.supports_session_resume,
             "session_admission_mode": self.session_admission_mode,
             "supports_audio_truncate": self.supports_audio_truncate,
+            "supports_output_speed": self.supports_output_speed,
             "tool_mode": self.tool_mode,
             "function_call_output_continuation": self.function_call_output_continuation,
             "max_tools": self.max_tools,
@@ -643,6 +645,10 @@ class DuplexSessionConfig:
             ):
                 if unsupported:
                     raise DuplexConfigError(f"{name} requires audio output", code="unsupported_parameter", param=name)
+        if not capabilities.supports_output_speed and self.speed not in (None, 1):
+            raise DuplexConfigError(
+                "This deployment only supports speed 1", code="unsupported_parameter", param="speed"
+            )
         return replace(self, modalities=modalities)
 
     @classmethod

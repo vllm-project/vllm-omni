@@ -572,7 +572,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if not request_ids:
             return []
         cleanup_ids = list(dict.fromkeys(request_ids))
-        await self._diffusion_streams.release(cleanup_ids)
+        detached = self._diffusion_streams.detach(cleanup_ids)
+        if detached and not abort:
+            # A stream held at a chunk boundary never finishes, so its KV is freed only by an abort.
+            await self._abort_request_ids(detached)
         closing_session_ids: list[str] = []
         if release_owners:
             closed_sessions = self.session_manager.close_sessions_for_request_ids(
@@ -1381,7 +1384,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     async def abort_requests(self, request_ids: list[str]) -> None:
         data_plane_ids = [rid for rid in dict.fromkeys(request_ids) if not duplex_is_turn_controller_request(rid)]
         if data_plane_ids:
-            await self._diffusion_streams.release(data_plane_ids)
+            self._diffusion_streams.detach(data_plane_ids)
             await self._abort_request_ids(data_plane_ids)
 
 

@@ -47,6 +47,7 @@ def vidu_s3_capabilities(*, task: str, max_sessions: int = 1) -> DuplexCapabilit
         supports_session_resume=False,
         session_admission_mode="engine_managed",
         supports_audio_truncate=False,
+        supports_output_speed=False,
         supports_chat_completions=False,
         requires_model_runner_kv=True,
         requires_native_stage_role=False,

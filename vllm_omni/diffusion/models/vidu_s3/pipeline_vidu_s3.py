@@ -839,6 +839,22 @@ class ViduS3Pipeline(
                 return encode_prompts(self.tokenizer, self.text_encoder, [text])
         return encode_prompts(self.tokenizer, self.text_encoder, [text])
 
+    def _encode_sharded_update(self, text: str, group):
+        """Encode on every TP rank, or return ``False`` on all of them when rank 0 cannot tokenize.
+
+        A failed sharded forward still raises: its collectives may have left the ranks out of step.
+        """
+
+        def tokenize():
+            try:
+                return tokenize_prompts(self.tokenizer, [text])
+            except Exception:
+                logger.warning("Vidu S3 could not tokenize a prompt update", exc_info=True)
+                return False
+
+        tokens = run_on_rank_zero(group, tokenize)
+        return tokens if tokens is False else encode_tokens(self.text_encoder, tokens)
+
     def _encode_text(self, prompts: list[str], group) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if self.text_encoder_sharded:
             return encode_prompts(self.tokenizer, self.text_encoder, prompts)
@@ -1680,13 +1696,25 @@ def encode_prompts(
     prompts: list[str],
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Tokenise and T5Gemma-encode *prompts*; returns per-prompt (embed, mask)."""
-    tokens = tokenizer(
-        prompts,
-        padding=len(prompts) > 1,
-        truncation=True,
-        max_length=MAX_TEXT_TOKENS,
-        return_tensors="pt",
+    return encode_tokens(text_encoder, tokenize_prompts(tokenizer, prompts))
+
+
+def tokenize_prompts(tokenizer, prompts: list[str]) -> dict[str, torch.Tensor]:
+    return dict(
+        tokenizer(
+            prompts,
+            padding=len(prompts) > 1,
+            truncation=True,
+            max_length=MAX_TEXT_TOKENS,
+            return_tensors="pt",
+        )
     )
+
+
+@torch.inference_mode()
+def encode_tokens(
+    text_encoder: nn.Module, tokens: dict[str, torch.Tensor]
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     device = next(text_encoder.parameters()).device
     tokens = {k: v.to(device) for k, v in tokens.items()}
     hidden = text_encoder(

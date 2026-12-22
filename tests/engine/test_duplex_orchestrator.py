@@ -721,7 +721,7 @@ async def test_session_update_refreshes_the_next_append_sampling_params() -> Non
 @pytest.mark.asyncio
 async def test_abort_releases_diffusion_streams_and_skips_turn_controllers(mocker) -> None:
     orchestrator, *_ = _build()
-    release = mocker.patch.object(orchestrator._diffusion_streams, "release")
+    detach = mocker.patch.object(orchestrator._diffusion_streams, "detach")
     abort = mocker.patch.object(orchestrator, "_abort_request_ids")
     controller = duplex_turn_controller_request_id(SESSION_ID)
     request_id = _stage0_request_id()
@@ -729,7 +729,7 @@ async def test_abort_releases_diffusion_streams_and_skips_turn_controllers(mocke
     await orchestrator.abort_requests([controller, request_id, request_id])
     await orchestrator.abort_requests([controller])
 
-    release.assert_awaited_once_with([request_id])
+    detach.assert_called_once_with([request_id])
     abort.assert_awaited_once_with([request_id])
     await orchestrator.session_manager.shutdown()
 

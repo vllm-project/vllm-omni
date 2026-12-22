@@ -577,3 +577,79 @@ def test_editing_invalid_replacement_preserves_active_history(tmp_path, monkeypa
     assert stage.metadata["updates"][0]["reason"] == "reference_encoding_failed"
     assert [req.mode for req in calls] == ["prefill", "decode"]
     stage.abort("s")
+
+
+@pytest.mark.parametrize("task", ["avatar", "editing"])
+def test_sharded_prepare_keeps_decoding_when_the_prompt_cannot_be_tokenized(tmp_path, monkeypatch, task):
+    pipe, _ = _pipeline(tmp_path, monkeypatch, task)
+    pipe.text_encoder_sharded = True
+    pipe.text_encoder = lambda **_: pytest.fail("no rank may enter the sharded encoder")
+
+    def tokenizer(*_args, **_kwargs):
+        raise ValueError("bad prompt")
+
+    pipe.tokenizer = tokenizer
+    if task == "avatar":
+        opening, body = _speech_unit(**{UNIT_REFERENCES_KEY: [_png()]}), _speech_unit()
+    else:
+        opening = {UNIT_VIDEO_FRAMES_KEY: [_png()], UNIT_REFERENCES_KEY: [_png()]}
+        body = {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4}
+    stage = _Stage(pipe)
+    stage.open("s", "a", opening)
+    stage.run()
+    active = stage.runner.state_cache["s"].extra["vidu_s3"].prompt_embeds
+
+    stage.send("s", {"prepare": "replacement", "revision": 1})
+    assert stage.run() == []
+    stage.send("s", body)
+    assert len(stage.run()) == 1
+    assert stage.metadata["updates"] == [
+        {
+            "type": "prompt.failed" if task == "avatar" else "editing.failed",
+            "revision": 1,
+            "fallback_revision": 0,
+            "reason": "prompt_encoding_failed",
+        }
+    ]
+    assert stage.runner.state_cache["s"].extra["vidu_s3"].prompt_embeds is active
+    stage.abort("s")
+
+
+def test_sharded_prepare_propagates_a_failed_forward(tmp_path, monkeypatch):
+    pipe, _ = _pipeline(tmp_path, monkeypatch, "editing")
+    pipe.text_encoder_sharded = True
+    pipe.tokenizer = lambda *_args, **_kwargs: {
+        "input_ids": torch.ones(1, 2, dtype=torch.long),
+        "attention_mask": torch.ones(1, 2, dtype=torch.long),
+    }
+
+    class FailingEncoder(torch.nn.Linear):
+        def forward(self, input_ids, attention_mask):
+            raise RuntimeError("collective failed")
+
+    pipe.text_encoder = FailingEncoder(1, 1)
+    stage = _Stage(pipe)
+    stage.open("s", "a", {UNIT_VIDEO_FRAMES_KEY: [_png()], UNIT_REFERENCES_KEY: [_png()]})
+    stage.run()
+    stage.send("s", {"prepare": "replacement", "revision": 1})
+    with pytest.raises(RuntimeError, match="collective failed"):
+        stage.run()
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_every_rank_gets_the_tokenizer_verdict_of_rank_zero(tmp_path, monkeypatch, rank):
+    pipe, _ = _pipeline(tmp_path, monkeypatch, "editing")
+    tokenized = []
+
+    def tokenizer(prompts, **_kwargs):
+        tokenized.append(prompts)
+        raise ValueError("bad prompt")
+
+    pipe.tokenizer = tokenizer
+    group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=rank,
+        broadcast_object=lambda value, src: (False, None),
+    )
+    assert pipe._encode_sharded_update("text", group) is False
+    assert tokenized == ([["text"]] if rank == 0 else [])

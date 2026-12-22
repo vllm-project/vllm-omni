@@ -655,6 +655,8 @@ vllm serve GensPI/Vidu-S3 --omni \
   until the new embeddings are ready. Check `video.updates` for
   `prompt.applied` or `prompt.failed`. An applied update includes the
   revision and zero-based `chunk_seq`. A session caches four prompts.
+- Output `speed` must stay at 1, because the audio is the clock the frames play
+  on. Any other value fails with `unsupported_parameter`.
 - For Avatar, `input_audio_buffer.clear` discards buffered speech and unsent
   audio units while retaining model history. Already submitted units can still
   render. Send `session.close` and continue reading until `session.closed`
@@ -713,7 +715,9 @@ The active scene keeps rendering four-frame groups during preparation.
 After preparation succeeds, the first available camera frame opens the new
 scene. A frame already buffered can serve as this head. Check `video.updates`
 for `editing.switched` or `editing.failed`. A successful switch keeps the
-output clock running. A failed prompt encode leaves the old scene active.
+output clock running. A failed prompt encode leaves the old scene active. With
+a sharded text encoder (Pro) this covers a prompt that cannot be tokenized; an
+error inside the sharded forward closes the session.
 
 ### Run the Mini duplex checks
 
@@ -1575,6 +1579,7 @@ plugin contract:
 | `supports_session_resume` | yes | no | yes | no | `session.resume`, `session.resumed`, `session.replaced`, replay after a transport drop |
 | `supports_barge_in` | yes | no | no | no | `barge_in`, `turn.signal{event:"barge_in"}`, `overlap_policy=barge_in_on_speech`, `turn_detection.server_vad` |
 | `supports_audio_truncate` | yes | no | no | no | `conversation.item.truncate` and truncating `playback.ack` adjusting the stored assistant item |
+| `supports_output_speed` | yes | yes | yes | no | an output `speed` other than 1 |
 | video input (`video_frames` on append) | consumed by Stage 0 | ignored | ignored | refused (Avatar), required (Editing) | omni camera track |
 | text input (`input.text.append`) | incremental prefill | unsupported | unsupported | unsupported | `text` in `optional_input_modalities`; `auto_response: true` |
 | tool calls | no | no | yes | no | `response.function_call_arguments.*`, `function_call` items |

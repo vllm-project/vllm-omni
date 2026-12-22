@@ -285,7 +285,7 @@ class ViduS3DuplexMixin:
             # TP uses the same collectives as denoising. Keep them ordered on
             # the step thread, still ahead of the next media unit.
             duplex.pending_text = Future()
-            duplex.pending_text.set_result(self._encode_text([text], group))
+            duplex.pending_text.set_result(self._encode_sharded_update(text, group))
         elif group.rank_in_group == 0:
             if self._condition_executor is None:
                 self._condition_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vidu-text")

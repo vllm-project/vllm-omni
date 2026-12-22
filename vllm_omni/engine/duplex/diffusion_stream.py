@@ -139,15 +139,17 @@ class DuplexDiffusionStreams:
         stream.pending = deque(item for item in stream.pending if item[0])
         return count - len(stream.pending)
 
-    async def release(self, request_ids: list[str]) -> None:
-        """Abort the open streams among ``request_ids``; the runner then frees their KV."""
+    def detach(self, request_ids: list[str]) -> list[str]:
+        """Stop feeding the open streams among ``request_ids`` and return them; the caller aborts them."""
+        detached = []
         for request_id in request_ids:
             stream = self._streams.pop(request_id, None)
             if stream is None:
                 continue
             if stream.sender is not None and stream.sender is not asyncio.current_task():
                 stream.sender.cancel()
-            await self._stage_pools[stream.stage_id].abort_requests([request_id])
+            detached.append(request_id)
+        return detached
 
     def _send_pending(self, request_id: str, stream: _Stream) -> None:
         if not stream.started or not stream.pending:

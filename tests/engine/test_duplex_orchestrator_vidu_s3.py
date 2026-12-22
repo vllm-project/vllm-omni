@@ -20,7 +20,7 @@ from tests.helpers.stage_metadata import stage_metadata_for_client
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.diffusion.data import DIFFUSION_REQUEST_LIFECYCLE_KEY, DIFFUSION_REQUEST_STARTED
 from vllm_omni.engine.duplex import commands
-from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.config import DuplexConfigError, DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 from vllm_omni.engine.duplex.messages import (
@@ -29,8 +29,9 @@ from vllm_omni.engine.duplex.messages import (
     DuplexSessionCommandMessage,
     OpenDuplexSessionMessage,
 )
-from vllm_omni.engine.duplex.plugin import validate_duplex_replica_policy
+from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, validate_duplex_replica_policy
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
+from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio
 from vllm_omni.model_executor.models.vidu_s3.duplex.config import (
     EDITING_CHUNK_PERIOD_MS,
     UNIT_AUDIO_KEY,
@@ -242,7 +243,7 @@ async def test_avatar_units_feed_one_request_and_deltas_carry_their_frames() -> 
     )
     await asyncio.wait_for(rpc_q.get(), timeout=2.0)
     await _settle(orchestrator, session_id=SESSION_ID)
-    assert [request_id] in client.abort_calls
+    assert client.abort_calls == [[request_id]]
     assert not orchestrator._diffusion_streams.open_request_ids
 
 
@@ -438,7 +439,7 @@ async def test_a_refused_interaction_ends_the_session_and_aborts_the_request(mon
     await _send(orchestrator, _speech())
     for _ in range(20):
         await asyncio.sleep(0.01)
-    assert [_request_id()] in client.abort_calls
+    assert client.abort_calls == [[_request_id()]]
     assert not orchestrator._diffusion_streams.open_request_ids
     assert orchestrator.session_manager.get(SESSION_ID) is None
     await orchestrator.session_manager.shutdown()
@@ -603,3 +604,57 @@ async def test_avatar_close_drains_last_unit(samples):
     assert not _errors(events) and len(_deltas(events)) == 1
     assert _type(events[-1]) == "session.closed"
     await orch.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("teardown", ["abort", "cleanup", "cleanup_abort"])
+async def test_each_teardown_aborts_an_open_stream_once(teardown) -> None:
+    orchestrator, client, rpc_q, _ = _build(ViduS3AvatarDuplexPlugin(_encode_audio))
+    buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
+    await _open(orchestrator, rpc_q, buffer)
+    await _send(orchestrator, _image_item((200, 100, 50)))
+    await _send(orchestrator, _speech())
+    await _start(orchestrator)
+
+    if teardown == "abort":
+        await orchestrator.abort_requests([_request_id()])
+    else:
+        await orchestrator.cleanup([_request_id()], abort=teardown == "cleanup_abort")
+
+    assert client.abort_calls == [[_request_id()]]
+    assert not orchestrator._diffusion_streams.open_request_ids
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.parametrize("plugin_cls", [ViduS3AvatarDuplexPlugin, ViduS3EditingDuplexPlugin])
+def test_a_session_cannot_open_at_another_speed(plugin_cls) -> None:
+    capabilities = plugin_cls(encode_audio).capabilities(max_sessions=1)
+    for speed in (0.5, 2.0):
+        with pytest.raises(DuplexConfigError) as refused:
+            DuplexSessionConfig(modalities=["audio"], speed=speed).with_output_capabilities(capabilities)
+        assert (refused.value.code, refused.value.param) == ("unsupported_parameter", "speed")
+    for speed in (None, 1.0):
+        DuplexSessionConfig(modalities=["audio"], speed=speed).with_output_capabilities(capabilities)
+
+
+@pytest.mark.asyncio
+async def test_a_speed_update_is_refused_and_the_pcm_stays_on_the_video_clock() -> None:
+    plugin = ViduS3AvatarDuplexPlugin(encode_audio)
+    orchestrator, _, rpc_q, output_q = _build(plugin)
+    buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
+    await _open(orchestrator, rpc_q, buffer)
+    await _drain_events(buffer, output_q)
+    await _send(orchestrator, commands.UpdateSession(patch={"audio": {"output": {"speed": 2.0}}}))
+    (error,) = _errors(await _drain_events(buffer, output_q))
+    assert _field(error, "code") == "unsupported_parameter"
+    session = orchestrator.session_manager.get(SESSION_ID)
+    assert session.config.speed is None
+
+    context = DuplexDataPlaneContext(response_format="pcm", modalities=("audio",), speed=session.config.speed)
+    output = _chunk_output(_request_id(), 12, audio=True)
+    (delta,) = plugin.data_plane.project({"data_plane_outputs": [output]}, context=context)
+    samples = len(base64.b64decode(delta["audio_data"])) // 2
+    video = delta["video"]
+    assert samples == video["audio_stop_sample"] - video["audio_start_sample"] == 24000
+    assert delta["audio_duration_ms"] == 500
+    await orchestrator.session_manager.shutdown()

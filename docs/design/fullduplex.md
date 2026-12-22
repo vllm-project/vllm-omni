@@ -1895,8 +1895,8 @@ A diffusion stage under step execution (`step_execution: true`,
   length.
 - Each rendered chunk is one finished segment, so the session request stays
   open. A stage error or a refused interaction closes the session.
-- Cleanup and abort of the session request abort the streaming request, and the
-  runner frees its KV. A cancel starts a new epoch, which is a new request.
+- Cleanup and abort of the session request stop its append sender and abort the
+  streaming request once, and the runner frees its KV. A cancel starts a new epoch, which is a new request.
 
 The KV belongs to one replica, so sessions need a fixed one: a plugin whose
 replica cannot hold two sessions refuses such a deployment in
