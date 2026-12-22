@@ -48,6 +48,8 @@ from .image_transforms import resize_for_vae, resize_for_vit, to_tensor, vae_siz
 
 logger = init_logger(__name__)
 
+_VAE_SEED_MASK = int.from_bytes(b"VAE", "big")
+
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
     from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -552,7 +554,12 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         return self._forward_single(req.prompts[0], req.sampling_params)
 
     def _append_reference_image(
-        self, image: Image.Image, gen_context: dict[str, Any], vit_transforms, understanding: bool
+        self,
+        image: Image.Image,
+        gen_context: dict[str, Any],
+        vit_transforms,
+        understanding: bool,
+        vae_seed: int | None = None,
     ) -> None:
         """Append one reference to the request's visual prefix before text prefill."""
         if not understanding:
@@ -571,6 +578,8 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                 enabled=self.device.type != "cpu",
                 dtype=self.od_config.dtype,
             ):
+                if vae_seed is not None:
+                    gen_input_vae["vae_seed"] = vae_seed
                 gen_context["past_key_values"] = self.bagel.forward_cache_update_vae(
                     self.vae, gen_context["past_key_values"], **gen_input_vae
                 )
@@ -777,8 +786,11 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                         image_shape[0],
                     )
 
-                    for image in image_input:
-                        self._append_reference_image(image, gen_context, vit_transforms, understanding)
+                    for index, image in enumerate(image_input):
+                        vae_seed = None
+                        if isinstance(self.vae, AutoEncoder) and sampling.seed is not None:
+                            vae_seed = sampling.seed ^ _VAE_SEED_MASK ^ (index << 16)
+                        self._append_reference_image(image, gen_context, vit_transforms, understanding, vae_seed)
 
                     cfg_text_context = deepcopy(gen_context)
 

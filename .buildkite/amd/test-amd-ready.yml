@@ -43,26 +43,6 @@ steps:
           tests/model_executor/models/test_omni_processing.py::test_rocm_processor_snapshot_smoke
           -m 'core_model and cpu and omni' --durations=0
 
-    # The model-executor CPU shards exclude omni-marked tests. Kimi-Audio's
-    # CPU input, processor, renderer and sampling tests run in CUDA READY
-    # "Simple Test" and need no GPU.
-    - label: "Simple · Kimi-Audio Omni CPU Test"
-      agent_pool: mi300_1
-      depends_on: amd-build
-      mirror_hardwares: [amdproduction]
-      grade: Blocking
-      timeout_in_minutes: 15
-      commands:
-        - export VLLM_ROCM_USE_AITER=0
-        - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 38
-          tests/model_executor/models/kimi_audio
-          -m 'core_model and cpu and omni'
-        - >-
-          timeout --signal=TERM --kill-after=1m 10m
-          pytest -sv tests/model_executor/models/kimi_audio
-          -m 'core_model and cpu and omni' --durations=0
-
     - label: "Simple · Diffusion Test · Shard %N/%t"
       agent_pool: mi300_1
       parallelism: 5
@@ -185,7 +165,7 @@ steps:
     - pytest -s -v tests/e2e/features/custom_pipeline/ -m "core_model"
 
 
-# CUDA READY "TTS · Chatterbox Turbo and Original Test".
+# CUDA READY "TTS · Chatterbox Original Test".
 - label: "ROCm · TTS Chatterbox GPU Test"
   agent_pool: mi300_1
   depends_on: amd-build
@@ -199,11 +179,11 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      1 2 30m rocm-tts-chatterbox
+      1 1 30m rocm-tts-chatterbox
       tests/e2e/online_serving/test_chatterbox.py
       -m 'core_model and rocm and MI325 and cards_1 and not nvidia_only'
 
-# CUDA READY "TTS · Chatterbox Turbo and Original Test" also runs the model GPU
+# CUDA READY "TTS · Chatterbox Original Test" also runs the model GPU
 # cases at advanced_model.
 - label: "ROCm · TTS Chatterbox Model GPU Test"
   agent_pool: mi300_1
@@ -218,7 +198,7 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      1 8 30m rocm-tts-chatterbox-model
+      1 6 30m rocm-tts-chatterbox-model
       tests/model_executor/models/chatterbox/test_chatterbox_gpu.py
       -m 'advanced_model and rocm and MI325 and cards_1 and not nvidia_only'
 
@@ -553,6 +533,25 @@ steps:
       grade: Blocking
       commands:
         - timeout 20m pytest -s -v tests/diffusion/test_diffusion_worker.py
+
+    - label: "ROCm FP8 - FlashAttention dispatch"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: NonBlocking
+      timeout_in_minutes: 45
+      source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, diffusion_distributed_attention]
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: core_model
+        VLLM_ROCM_USE_AITER: "1"
+      artifact_paths:
+        - artifacts/rocm-fp8-dispatch/**/*
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          1 18 30m rocm-fp8-dispatch
+          tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py
+          -m 'core_model and diffusion and rocm and MI325 and cards_1'
 
     # MI300 owner for the CUDA READY "Diffusion · Other Test" GPU scope:
     # AR-Diffusion KV, AdaLN and indexed-modulation layers, and the diffusion

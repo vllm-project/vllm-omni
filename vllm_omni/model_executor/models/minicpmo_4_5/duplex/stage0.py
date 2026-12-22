@@ -334,6 +334,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         model_path: str | None = None,
         device: str = "cuda",
         colocated_npu_duplex: bool = False,
+        early_cpu_preprocessing: bool = False,
     ) -> None:
         self.stage_model = stage_model
         self.model_path = model_path
@@ -367,9 +368,18 @@ class MiniCPMO45Stage0DuplexRuntime:
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
+        if colocated_npu_duplex or early_cpu_preprocessing:
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
+            # Keep the scheduled pool bounded by the visible CPU quota even when
+            # early prefetch falls back below the 4-core threshold.
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
+            if early_cpu_preprocessing and self._vision_prefetch_workers == 0:
+                logger.warning_once(
+                    "minicpmo_duplex_early_cpu_preprocessing requires a CPU budget of at least 4 cores "
+                    "(detected %d). Using scheduled CPU frame preparation instead.",
+                    total_workers,
+                )
         self._early_vision_slots = BoundedSemaphore(_MAX_EARLY_FRAME_BATCHES)
         self._early_vision_frames_lock = Lock()
         self._early_vision_frames: dict[
