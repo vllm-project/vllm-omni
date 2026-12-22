@@ -1166,6 +1166,28 @@ def test_rope_shim_propagates_type_error():
         _make_safe_get_rope(broken_get_rope)(SimpleNamespace(uses_mrope=False), object())
 
 
+def test_rope_shim_fallback_does_not_keep_the_model_alive(monkeypatch):
+    from vllm.v1.worker.gpu.mm.rope import RopeState
+
+    def no_rope(*_args, **_kwargs):
+        raise AssertionError
+
+    monkeypatch.setattr(RopeState, "__init__", lambda self, **_kwargs: None)
+    model = torch.nn.Module()
+    _make_safe_get_rope(no_rope)(SimpleNamespace(uses_mrope=True), model)
+    assert model.get_mrope_input_positions([11, 22], [])[1] == 0
+
+    dropped = weakref.ref(model)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del model
+        assert dropped() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 def test_precomputed_rope_resume_builds_grid_from_original_prompt():
     from vllm.v1.core.sched.output import NewRequestData
 

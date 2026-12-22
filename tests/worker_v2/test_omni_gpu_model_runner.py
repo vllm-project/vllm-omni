@@ -3,6 +3,8 @@
 
 """MRV2 admission, capture, dispatch and request lifecycle contracts."""
 
+import gc
+import weakref
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -553,6 +555,34 @@ def test_duplex_kv_reanchor_runs_after_block_table_writes():
 
     assert runner.execute_model(scheduler_output) is output
     assert order == ["block_tables", ("reanchor", runner, scheduler_output)]
+
+
+def test_capture_model_leaves_no_bound_forward_on_the_model(monkeypatch):
+    class Model(torch.nn.Module):
+        have_multimodal_outputs = True
+
+        def forward(self):
+            return OmniOutput(text_hidden_states=torch.ones(1, 2), multimodal_outputs={})
+
+    runner = object.__new__(OmniGPUModelRunner)
+    runner._staged_writes = staged_writes.StagedWrites()
+    runner.model = Model()
+    runner._configure_cudagraph_output_contract()
+    runner._exclude_full_graph = False
+    runner.use_aux_hidden_state_outputs = False
+    monkeypatch.setattr(GPUModelRunner, "capture_model", lambda _self, *, profile_only=False: 0)
+    runner.capture_model(profile_only=True)
+
+    assert isinstance(runner.model.forward(), OmniOutput)  # unwrapped again after capture
+    dropped = weakref.ref(runner.model)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del runner.model
+        assert dropped() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize("output_form", ["tuple", "omni"])
