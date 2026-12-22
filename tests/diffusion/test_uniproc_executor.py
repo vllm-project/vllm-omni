@@ -180,10 +180,10 @@ def test_failure_is_latched_and_callbacks_fire_once(executor, monkeypatch):
     died.assert_called_once_with()
 
 
-def _make_engine(executor, monkeypatch, *, step):
+def _make_engine(executor, monkeypatch, *, step, max_num_seqs=1):
     engine = DiffusionEngine.__new__(DiffusionEngine)
     engine.executor = executor
-    engine.od_config = OmniDiffusionConfig(max_num_seqs=1, diffusion_attention_schedule=None)
+    engine.od_config = OmniDiffusionConfig(max_num_seqs=max_num_seqs, diffusion_attention_schedule=None)
     engine.execution_mode = DiffusionExecutionMode.STEP_BATCH if step else DiffusionExecutionMode.REQUEST_BATCH
     engine.step_execution = step
     monkeypatch.setattr("vllm_omni.diffusion.diffusion_engine.supports_request_cancellation", lambda _: False)
@@ -409,6 +409,40 @@ def test_fatal_step_preserves_error_only_for_running_request(executor, monkeypat
     assert engine._shutdown_complete and not engine.scheduler.has_requests()
     assert engine.track_streaming_interaction("running", "late") is None
     assert not engine._streaming_playback
+
+
+def test_fatal_step_preserves_errors_for_scheduled_wave(executor, monkeypatch):
+    exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=True, max_num_seqs=2)
+    monkeypatch.setattr(exec_, "_device_is_usable", lambda: False)
+    exec_.register_failure_callback(engine.stop_event.set)
+    for rid in ("a", "b", "waiting"):
+        engine._add_prepared_request(
+            OmniDiffusionRequest(
+                prompt=rid,
+                request_id=rid,
+                sampling_params=OmniDiffusionSamplingParams(num_inference_steps=2),
+            )
+        )
+    pending = []
+
+    def fail_wave(method, wave=None):
+        if method == "synchronize_device" or not wave.scheduled_request_ids:
+            return None
+        assert method == "execute_stepwise" and wave.scheduled_request_ids == ["a", "b"]
+        pending.append(engine._submit_rpc("synchronize_device", None, (), None, 0))
+        raise RuntimeError("failed denoise step")
+
+    worker.execute_method.side_effect = fail_wave
+    engine._busy_loop()
+    assert engine._out_streams["a"].get_nowait().error == "failed denoise step"
+    assert engine._out_streams["b"].get_nowait().error == "failed denoise step"
+    assert engine._out_streams["waiting"].get_nowait().error == str(EngineDeadError())
+    (task,) = pending
+    assert isinstance(task.future.exception(timeout=0), EngineDeadError)
+    assert worker.execute_method.call_count == 1
+    worker.shutdown.assert_called_once_with()
+    assert engine._shutdown_complete
 
 
 def test_device_probe_is_skipped_when_cuda_was_never_initialized(executor):

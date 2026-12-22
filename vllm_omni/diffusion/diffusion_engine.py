@@ -2470,7 +2470,6 @@ class DiffusionEngine:
             self._loop_started = False
 
         if self._shutdown_complete:
-            # The busy loop may have completed fatal teardown while join() waited.
             return
 
         if getattr(self.scheduler, "_native_prefetch_enabled", False):
