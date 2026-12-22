@@ -344,7 +344,7 @@ class MiniMaxH3Attention(nn.Module):
         self.attention.add_schedule_candidate_check(_fasth3_requires_vsa_candidate)
 
     def _vsa_candidate_needs_gate(self, record: ScheduleCandidate) -> str | None:
-        """Schedule candidate check: MiniMaxH3VSAImpl routes by H3 segments only when a VSA gate exists.
+        """A VSA candidate needs a gate to run sparse attention.
 
         A gateless layer whose baseline is already FASTVIDEO_VSA runs the same dense fallback without
         a schedule, so the candidate changes nothing there. This covers transformers_ref in the
@@ -356,9 +356,8 @@ class MiniMaxH3Attention(nn.Module):
         if self.attention.attn_backend.get_name() == "FASTVIDEO_VSA":
             return None
         return (
-            "this attention has no VSA compression gate, so it never passes vsa_h3_prefix_segments and "
-            "FASTVIDEO_VSA would run dense SDPA at every scheduled step; serve a FastH3 VSA checkpoint or "
-            "select another backend for the profile"
+            "this attention has no VSA compression gate, so FASTVIDEO_VSA would run dense attention at every "
+            "scheduled step. Serve a FastH3 VSA checkpoint or select another backend for the profile"
         )
 
     def enable_vdn(self, config: VDNConfig) -> None:
@@ -513,6 +512,9 @@ class MiniMaxH3Attention(nn.Module):
         ascend_vsa = current_omni_platform.is_npu() and backend.get_name() == "FASTVIDEO_VSA"
         if (gate_compress is not None or ascend_vsa) and video_layout is not None and video_layout.video_spans:
             extra["vsa_h3_prefix_segments"] = vsa_prefix_segments
+            # Distinguish a native DiT without a gate from a lost FastH3 projection.
+            if gate_compress is None and self.to_gate_compress is None:
+                extra["vsa_h3_gateless"] = True
         if reference_isolation is not None and reference_isolation.reference_rows:
             extra[REFERENCE_ISOLATION] = (reference_isolation, reference_kv_compact)
         if vdn_window is not None:

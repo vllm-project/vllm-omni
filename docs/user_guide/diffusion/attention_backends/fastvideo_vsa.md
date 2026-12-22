@@ -105,7 +105,10 @@ FastH3 V2 and Omni require `FASTVIDEO_VSA` for DiT attention. Both checkpoints
 reject `RAINFUSION_ATTN`, even when you want to run BSA.
 
 To run MindIE SD VSA with the trained gate, set `block_sparse` as shown below.
-The only supported `block_sparse.sparse_type` is `vsa` (the default).
+For `FASTVIDEO_VSA`, the only supported `block_sparse.sparse_type` is `vsa`.
+JSON objects and Python dictionaries default to this value. For a typed Python configuration, use
+`AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=BlockSparseSpec(sparse_type="vsa"))`.
+Bare `BlockSparseSpec()` defaults to RainFusion's `rf_v2` and is rejected by `FASTVIDEO_VSA`.
 Leave `block_sparse.image_sparsity` at zero. Only RainFusion supports nonzero values.
 
 ```bash
@@ -116,6 +119,9 @@ On an eight-step run, this uses VSA on steps 1–5 (zero-based). The first step,
 the last two steps and layers in `skip_layers` use FlashAttention. Omit
 `sparsity` to use the checkpoint value. Sparse attention `precision` defaults
 to `mix` and also accepts `bf16` or `fp16`.
+
+Video DiTs without a trained compression gate, including native MiniMax-H3
+without a VSA adapter, use dense SDPA on steps that would otherwise use VSA.
 
 To run BSA or dense attention, keep `FASTVIDEO_VSA`, omit `block_sparse`, and
 use the startup settings below. An explicit `block_sparse` overrides all four

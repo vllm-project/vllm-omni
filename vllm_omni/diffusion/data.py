@@ -2789,6 +2789,13 @@ class BlockSparseSpec:
             self.sparsity = None if is_vsa else 0.8
         if self.precision is _BLOCK_SPARSE_UNSET:
             self.precision = "mix" if is_vsa else RainFusionPrecision.BF16.value
+        if is_vsa:
+            for name, value in (("sparsity", self.sparsity), ("image_sparsity", self.image_sparsity)):
+                if isinstance(value, bool):
+                    raise ValueError(f"block_sparse.{name} cannot be a boolean")
+            # Check before set conversion merges True with 1 and False with 0.
+            if isinstance(self.skip_layers, (list, tuple, set)) and any(isinstance(i, bool) for i in self.skip_layers):
+                raise ValueError("block_sparse.skip_layers cannot contain booleans")
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0)
         self.image_sparsity = _in_range(self.image_sparsity, "block_sparse.image_sparsity", 0.0, 1.0) or 0.0
         if is_vsa:

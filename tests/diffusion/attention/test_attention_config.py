@@ -275,13 +275,16 @@ class TestAttentionSpec:
             "precision": "bf16",
         }
 
-    @pytest.mark.parametrize("options", [{}, {"sparsity": 0.8, "precision": "bf16"}])
+    @pytest.mark.parametrize(
+        "options", [{}, {"sparsity": 0.8, "precision": "bf16"}, {"sparsity": 0.0, "skip_layers": [0, 1]}]
+    )
     def test_fasth3_block_sparse_options(self, options):
         typed = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=BlockSparseSpec(sparse_type="vsa", **options))
         mapped = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=options)
         kwargs = mapped.backend_kwargs()
         assert mapped.block_sparse.sparsity == options.get("sparsity")
         assert mapped.block_sparse.precision == options.get("precision", "mix")
+        assert kwargs["block_sparse"].get("skip_layers") == options.get("skip_layers")
         assert "sparse_type" not in kwargs["block_sparse"]
         assert typed.backend_kwargs() == kwargs == AttentionSpec(**asdict(mapped)).backend_kwargs()
 
@@ -292,6 +295,12 @@ class TestAttentionSpec:
             {"start_step": 1.5},
             {"end_step": 1.5},
             {"start_step": True},
+            {"end_step": False},
+            {"sparsity": False},
+            {"image_sparsity": False},
+            {"skip_layers": [True]},
+            {"skip_layers": [False]},
+            {"skip_layers": [1, True]},
             {"sparse_type": "bsa", "sparsity": 0.8},
             {"sparse_type": "dense"},
             {"sparse_type": "rf_v2"},
@@ -305,6 +314,8 @@ class TestAttentionSpec:
             AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=options)
 
     def test_block_sparse_backend_mismatch(self):
+        with pytest.raises(ValueError, match="rf_v2"):
+            AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=BlockSparseSpec())
         with pytest.raises(ValueError, match="block_sparse"):
             AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"sparse_type": "vsa"})
         with pytest.raises(ValueError, match="block_sparse"):

@@ -213,6 +213,8 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         if query.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError(f"VSA-H3 requires fp16/bf16 tensors, got {query.dtype}")
         gate = None if provider in ("bsa", "dense") else _get_gate_compress(attn_metadata)
+        if provider == "vsa" and gate is None:
+            raise ValueError("FastH3 VSA requires a projected compression gate")
         if gate is not None:
             # H3 pads the packed document to 64 rows, while VSA operates on
             # the valid prefix. Validate/slice before launching attention so a
@@ -431,6 +433,8 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             return super().forward_npu(query, key, value, attn_metadata)
         if mode == "flash":
             return self.dense_fallback.forward_npu(query, key, value, attn_metadata)
+        if mode == "vsa" and extra.get("vsa_h3_gateless"):
+            return super().forward_npu(query, key, value, attn_metadata)
         if extra.get("vsa_h3_tile_size", 64) not in (64, 128):
             raise ValueError(f"unsupported VSA-H3 tile size: {extra['vsa_h3_tile_size']}")
         return self._forward_h3_device(
