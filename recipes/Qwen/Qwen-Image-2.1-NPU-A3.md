@@ -68,7 +68,7 @@ vllm serve Qwen/Qwen-Image-2.1 \
   --num-gpus 1 --enforce-eager --trust-remote-code
 ```
 
-`vllm serve` resolves the public ID from the mounted HF cache or downloads it online; for pinned revisions or offline serving (`HF_HUB_OFFLINE=1`), see [Reproducibility](#reproducibility). This starts the 50-step base model. For the 8-step distilled Turbo variant, replace both `Qwen/Qwen-Image-2.1` arguments with `Qwen/Qwen-Image-2.1-Turbo`, keep `true_cfg_scale=1.0`, and omit `num_inference_steps` in requests so the checkpoint's `sample_sigmas` runs the fixed 8-step schedule.
+`vllm serve` resolves the public ID from the mounted HF cache or downloads it online. This starts the 50-step base model. For the 8-step distilled Turbo variant, replace both `Qwen/Qwen-Image-2.1` arguments with `Qwen/Qwen-Image-2.1-Turbo`, keep `true_cfg_scale=1.0`, and omit `num_inference_steps` in requests so the checkpoint's `sample_sigmas` runs the fixed 8-step schedule.
 
 ### Verification
 
@@ -102,7 +102,7 @@ For Turbo, change `model` to `Qwen/Qwen-Image-2.1-Turbo` and omit `num_inference
 | SP2 | `0,1` | 2 | `--ulysses-degree 2 --ulysses-mode strict` |
 | SP4 | `0,1,2,3` | 4 | `--ulysses-degree 4 --ulysses-mode strict` |
 
-Reuse the container started above (it already mounts `davinci0`–`davinci3`); inside it, launch the SP4 server:
+Stop the TP1 server with `Ctrl+C` first (both examples bind port 8091), then reuse the same container (it already mounts `davinci0`–`davinci3`) to launch the SP4 server:
 
 ```bash
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -283,13 +283,6 @@ The quick commands use `--num-prompts 1`; the measured tables used N=20 (T2I lad
   ```
 
   `RepoDigests` is the immutable registry digest, not Docker's local `.Id`.
-- **Pinned revisions / offline**: with `HF_HUB_OFFLINE=1` or for exact reproduction, pin `Qwen/Qwen-Image-2.1@b3179ad355be050328e483a9dfdd9e60cd62adfa` and `Qwen/Qwen-Image-2.1-Turbo@fc13ba1986fcb905854dc8de2f52eee395f49b5b`. Pre-cache on the host before starting the container (visible through the HF-cache mount), then add `--revision <sha>` to `vllm serve`:
-
-  ```bash
-  hf download Qwen/Qwen-Image-2.1 --revision b3179ad355be050328e483a9dfdd9e60cd62adfa
-  hf download Qwen/Qwen-Image-2.1-Turbo --revision fc13ba1986fcb905854dc8de2f52eee395f49b5b
-  ```
-
 - **Scope**: only A3 on `quay.io/ascend/vllm-omni:v0.34.0-a3` is measured; A2/A5 and the 910B1 / vLLM 0.32.0 numbers in [`Qwen-Image-2.1-NPU.md`](./Qwen-Image-2.1-NPU.md) are historical and out of scope.
 
 ## Notes
