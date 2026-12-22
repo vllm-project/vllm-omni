@@ -11,6 +11,8 @@ MagiCompiler and external Triton runtime dependencies.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -284,6 +286,13 @@ class ElementWiseFourierEmbed(nn.Module):
 
 
 MHCTensorTuple = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+class MHCWeights(NamedTuple):
+    """Already gated BF16 post coefficients and normalized residual matrix."""
+
+    post: torch.Tensor
+    residual: torch.Tensor
 
 
 __all__ = [
