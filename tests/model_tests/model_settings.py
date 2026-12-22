@@ -214,6 +214,7 @@ DIFFUSION_TEST_SETTINGS: dict[str, ModelTestOpts] = {
 }
 
 OMNI_MODEL_SETTINGS: dict[str, ModelTestOpts] = {
+    # TODO: For now we keep Bagel as base-only until we validate stage counts separately
     "bagel": ModelTestOpts(
         model="ByteDance-Seed/BAGEL-7B-MoT",
         builder=model_builders.tiny_bagel_builder,
@@ -247,6 +248,5 @@ OMNI_MODEL_SETTINGS: dict[str, ModelTestOpts] = {
     ),
 }
 
-# TODO: This is probably silly, as practically these are always disjoint,
-# But it's more convenient to compare against existing registries for now.
+# NOTE: We separate diffusion / omni here since it's easier to validate model coverage
 MODEL_TEST_SETTINGS = {**DIFFUSION_TEST_SETTINGS, **OMNI_MODEL_SETTINGS}

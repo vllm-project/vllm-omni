@@ -142,38 +142,49 @@ class ModelTestOpts(NamedTuple):
 
 ### Maps all descriptors to omni init settings
 ACC_DESCRIPTORS: dict[ModelAccs, AccelerationDescriptor] = {
-    # Things that apply to all model types
+    # Currently, accelerations can only be enabled for single-stage diffusion models.
+    # TODO: to generalize this, we need a few things.
+    # - For multistage, parallelism device counts need to be correct and should be
+    #   settable per stage to avoid compute waste.
+    # - For flags that are ambiguous, e.g., cpu offload, they need to be handled correctly
+    #   for the diffusion / non diffusion case, because semantics change.
+    # - Parallelism in the offline case needs to build the right config, since it's currently
+    #   always building the parallel config for diffusion
     ModelAccs.HSDP: AccelerationDescriptor(
         omni_kwargs={},
         omni_parallel_kwargs={"use_hsdp": True, "hsdp_shard_size": 2},
         device_count_key="hsdp_shard_size",
         cli_args=["--use-hsdp", "--hsdp-shard-size", "2"],
+        required_markers=ModelTypeMarker.DIFFUSION,
     ),
     ModelAccs.TENSOR_PARALLEL: AccelerationDescriptor(
         omni_kwargs={},
         omni_parallel_kwargs={"tensor_parallel_size": 2},
         device_count_key="tensor_parallel_size",
         cli_args=["--tensor-parallel-size", "2"],
+        required_markers=ModelTypeMarker.DIFFUSION,
     ),
     ModelAccs.PIPELINE_PARALLEL: AccelerationDescriptor(
         omni_kwargs={},
         omni_parallel_kwargs={"pipeline_parallel_size": 2},
         device_count_key="pipeline_parallel_size",
         cli_args=["--pipeline-parallel-size", "2"],
+        required_markers=ModelTypeMarker.DIFFUSION,
     ),
     ModelAccs.CPU_OFFLOAD: AccelerationDescriptor(
         omni_kwargs={"enable_cpu_offload": True},
         omni_parallel_kwargs={},
         device_count_key=None,
         cli_args=["--enable-cpu-offload"],
+        required_markers=ModelTypeMarker.DIFFUSION,
     ),
     ModelAccs.LAYERWISE_OFFLOAD: AccelerationDescriptor(
         omni_kwargs={"enable_layerwise_offload": True},
         omni_parallel_kwargs={},
         device_count_key=None,
         cli_args=["--enable-layerwise-offload"],
+        required_markers=ModelTypeMarker.DIFFUSION,
     ),
-    # Things that only apply to diffusion models
     ModelAccs.TEA_CACHE: AccelerationDescriptor(
         omni_kwargs={"cache_backend": "tea_cache"},
         omni_parallel_kwargs={},

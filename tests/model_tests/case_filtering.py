@@ -21,6 +21,7 @@ import pytest
 
 from tests.helpers.mark import hardware_marks
 from tests.model_tests.config_types import (
+    ACC_DESCRIPTORS,
     ModelAccs,
     ModelTestOpts,
     ModelTypeMarker,
@@ -53,6 +54,16 @@ def get_test_group_marks(
     would be skipped in the CI."""
     marks = list(model_marks) if model_marks is not None else []
     marks.append(getattr(pytest.mark, model_type_marker.value))
+
+    if test_group is not None:
+        # Ensure that we haven't requested model acceleration that are not compatible
+        # with the model type, or haven't been forwarded through properly
+        for acc in test_group:
+            required_marker = ACC_DESCRIPTORS[acc].required_markers
+            if required_marker is not None and required_marker != model_type_marker:
+                raise ValueError(
+                    f"{model_name} ({model_type_marker}) cannot use {acc}, which requires {required_marker}"
+                )
 
     required_devices = get_required_device_count(test_group)
     if required_devices > MAX_CI_DEVICES:

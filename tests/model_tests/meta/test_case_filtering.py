@@ -139,3 +139,18 @@ def test_unqualified_single_device_model_keeps_cuda_marks_without_rocm(monkeypat
 
     assert names >= {"core_model", "diffusion", "L4", "cuda", "cards_1"}
     assert names.isdisjoint({"MI325", "rocm", "full_model"})
+
+
+@pytest.mark.parametrize("model_type", [ModelTypeMarker.OMNI, ModelTypeMarker.TTS])
+def test_non_diffusion_models_reject_tea_cache(model_type):
+    acceleration = ModelAccs.TEA_CACHE
+    with pytest.raises(ValueError) as exc:
+        case_filtering.get_test_group_marks(
+            model_name="ProbeModel",
+            test_group=[acceleration],
+            model_marks=None,
+            model_type_marker=model_type,
+        )
+
+    message = str(exc.value)
+    assert "requires diffusion" in message and acceleration in message
