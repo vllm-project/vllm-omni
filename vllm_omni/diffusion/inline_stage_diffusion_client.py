@@ -371,6 +371,11 @@ class InlineStageDiffusionClient(StageClientBase):
             self._mark_engine_dead()
             raise
 
+    @property
+    def shutdown_complete(self) -> bool:
+        """Whether the engine released its resources; ``shutdown()`` can return before that."""
+        return self._shutdown_complete
+
     def shutdown(self) -> None:
         with self._shutdown_lock:
             if self._shutdown_complete:

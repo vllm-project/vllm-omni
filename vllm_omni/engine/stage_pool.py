@@ -295,6 +295,9 @@ class StagePool:
         # index reserved so routing and metrics use the original replica IDs.
         # Distributed heads can also start with no slots and add clients later.
         self.clients: list[StagePoolClient | None] = list(clients) if isinstance(clients, Sequence) else [clients]
+        # Set when a client raised during shutdown. A retry can no-op without
+        # raising, so the first failure has to be remembered.
+        self.shutdown_failed = False
         self._output_processor = output_processor
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
@@ -2492,6 +2495,7 @@ class StagePool:
                 replica_id,
             )
         except Exception as e:
+            self.shutdown_failed = True
             logger.warning(
                 "[StagePool] Failed to shutdown stage %d replica %d: %s",
                 self.stage_id,

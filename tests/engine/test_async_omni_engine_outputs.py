@@ -23,6 +23,8 @@ from vllm_omni.engine.messages import (
     OutputMessage,
 )
 from vllm_omni.engine.rpc_result_router import CorrelatedRpcClient
+from vllm_omni.engine.stage_pool import StagePool
+from vllm_omni.engine.stage_runtime import StageRuntime
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -250,6 +252,70 @@ def test_shutdown_defers_runtime_release_until_live_orchestrator_stops(mocker: M
         assert engine.orchestrator_thread.join_timeouts[-1] is None
     finally:
         orchestrator_stopped.set()
+
+
+def _make_engine_for_shutdown(mocker: MockerFixture, *, orchestrator_alive: list[bool]) -> AsyncOmniEngine:
+    engine = object.__new__(AsyncOmniEngine)
+    engine._shutdown_called = False
+    engine._weak_finalizer = None
+    engine.request_queue = mocker.MagicMock()
+    engine.output_queue = mocker.MagicMock()
+    engine.rpc_output_queue = mocker.MagicMock()
+    engine._correlated_rpc_client = mocker.MagicMock()
+    engine.orchestrator_thread = mocker.MagicMock()
+    engine.orchestrator_thread.is_alive.side_effect = orchestrator_alive
+    engine._runtime = mocker.MagicMock()
+    return engine
+
+
+@pytest.mark.parametrize(
+    ("orchestrator_alive", "runtime_shutdown", "expected"),
+    [
+        ([True, False], {"return_value": True}, "clean"),
+        ([True, False], {"return_value": False}, "failed"),
+        ([True, False], {"side_effect": RuntimeError("boom")}, "failed"),
+        # The trailing values serve the daemon thread that takes over the cleanup.
+        ([True, True, True], {"return_value": True}, "deferred"),
+    ],
+)
+def test_shutdown_records_cleanup_outcome(mocker: MockerFixture, orchestrator_alive, runtime_shutdown, expected):
+    engine = _make_engine_for_shutdown(mocker, orchestrator_alive=orchestrator_alive)
+    engine._runtime.shutdown.configure_mock(**runtime_shutdown)
+
+    engine.shutdown()
+
+    assert engine.shutdown_outcome == expected
+
+
+@pytest.mark.parametrize(
+    ("client_shutdown", "shutdown_complete", "expected"),
+    [
+        ([None, None], True, "clean"),
+        # Only the orchestrator's attempt raises; the runtime's retry must not hide it.
+        ([RuntimeError("boom"), None], True, "failed"),
+        # An inline diffusion client whose worker thread is still busy.
+        ([None, None], False, "failed"),
+    ],
+)
+def test_shutdown_outcome_covers_stage_clients(mocker: MockerFixture, client_shutdown, shutdown_complete, expected):
+    """The orchestrator shuts the clients down first, then the runtime retries.
+    Neither raises a client's failure, so it has to reach the outcome another way."""
+    client = mocker.MagicMock(shutdown_complete=shutdown_complete)
+    client.shutdown.side_effect = client_shutdown
+    pool = StagePool(0, client)
+    runtime = object.__new__(StageRuntime)
+    runtime._init_cancelled = threading.Event()
+    runtime._stage_init_executor = None
+    runtime._mps_servers = {}
+    runtime.stage_pools = [pool]
+    engine = _make_engine_for_shutdown(mocker, orchestrator_alive=[True, False])
+    engine._runtime = runtime
+
+    pool.shutdown_replica(0)
+    engine.shutdown()
+
+    assert client.shutdown.call_count == 2
+    assert engine.shutdown_outcome == expected
 
 
 def test_weak_shutdown_is_bounded_when_request_queue_is_full(mocker: MockerFixture):

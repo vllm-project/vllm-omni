@@ -14,7 +14,7 @@ import uuid
 import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import janus
 from vllm import envs as vllm_envs
@@ -77,6 +77,11 @@ _STARTUP_POLL_INTERVAL_S = 1.0
 _REQUEST_QUEUE_MAXSIZE = 256
 # Output messages one serving-loop wakeup takes before yielding the event loop.
 _OUTPUT_DRAIN_MAX_BATCH = 256
+# How stage cleanup ended by the time ``shutdown()`` returned:
+# - "clean": every stage client was shut down without error.
+# - "deferred": the orchestrator outlived its join timeout, so a daemon thread owns the cleanup.
+# - "failed": cleanup ran, but a stage client or the runtime reported an error.
+ShutdownOutcome = Literal["clean", "deferred", "failed"]
 _ConfigResolutionResult = OmniConfigResolution | tuple[str | None, list[Any], str | None]
 
 
@@ -383,6 +388,7 @@ class OmniEngineBase:
         self._output_sink = OutputQueueSink(self.output_queue.sync_q)
         self.rpc_output_queue: janus.Queue[EngineQueueMessage] = janus.Queue()
         self._shutdown_called = False
+        self.shutdown_outcome: ShutdownOutcome | None = None
         self._weak_finalizer: weakref.finalize | None = None
         self._correlated_rpc_client: CorrelatedRpcClient | None = None
         self._running_counter = OmniRequestCounter()
@@ -1068,10 +1074,13 @@ class OmniEngineBase:
             except Exception:
                 pass
 
+        self.shutdown_outcome = "clean" if orchestrator_stopped else "deferred"
         if hasattr(self, "_runtime") and self._runtime is not None and orchestrator_stopped:
             try:
-                self._runtime.shutdown()
+                if not self._runtime.shutdown():
+                    self.shutdown_outcome = "failed"
             except Exception:
+                self.shutdown_outcome = "failed"
                 logger.exception("[OmniEngine] Failed to shutdown StageRuntime")
         elif hasattr(self, "_runtime") and self._runtime is not None:
             logger.warning("[OmniEngine] Deferring StageRuntime shutdown until the Orchestrator exits")

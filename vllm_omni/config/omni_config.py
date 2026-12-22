@@ -125,6 +125,7 @@ _NON_STAGE_ENGINE_CLI_FIELDS = frozenset(
         "num_iters_cold",
         "num_iters_warm",
         "num_iters_warmup",
+        "measure_shutdown",
         "output_json",
     }
 )
