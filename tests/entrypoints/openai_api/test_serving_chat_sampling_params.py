@@ -354,7 +354,32 @@ def test_pure_consumer_preserves_defaults_and_separate_cfg_owners(mock_engine_cl
     assert response.error.message == "No output generated from AsyncOmni"
 
 
-def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_client, mocker: MockerFixture):
+@pytest.mark.parametrize(
+    ("seed_fields", "expected_seed"),
+    [
+        ({}, 52),
+        ({"seed": 0}, 0),
+        ({"seed": 42}, 42),
+        ({"extra_body": {"seed": 0, "extra_args": {"solver": "euler"}}}, 0),
+        ({"extra_body": {"seed": None, "extra_args": {"solver": "euler"}}}, 52),
+        ({"seed": 42, "sampling_params_list": [{}]}, 42),
+        ({"seed": 42, "sampling_params_list": [{}, {"num_inference_steps": 5}]}, 42),
+        ({"seed": 42, "sampling_params_list": [{}, {"seed": 0}]}, 0),
+    ],
+    ids=[
+        "omitted",
+        "zero",
+        "explicit",
+        "nested-zero",
+        "nested-null",
+        "omitted-stage",
+        "partial-stage",
+        "stage-override",
+    ],
+)
+def test_mixed_consumer_keeps_root_common_args_with_nested_extras(
+    mock_engine_client, mocker: MockerFixture, seed_fields, expected_seed
+):
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
     mock_engine_client.stage_configs = [
@@ -363,7 +388,7 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_cl
     ]
     mock_engine_client.default_sampling_params_list = [
         SamplingParams(),
-        OmniDiffusionSamplingParams(),
+        OmniDiffusionSamplingParams(seed=52),
     ]
     mock_engine_client.output_modalities = ["image"]
     mock_engine_client.errored = False
@@ -408,7 +433,7 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_cl
         num_inference_steps=7,
         size="768x512",
         negative_prompt="avoid blur",
-        extra_body={"extra_args": {"solver": "euler"}},
+        **{"extra_body": {"extra_args": {"solver": "euler"}}, **seed_fields},
     )
 
     assert asyncio.run(serving_chat._create_chat_completion(request)) == "done"
@@ -418,6 +443,8 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_cl
     diffusion_params = sampling_params_list[1]
     assert isinstance(diffusion_params, OmniDiffusionSamplingParams)
     assert diffusion_params.num_inference_steps == 7
+    assert diffusion_params.seed == expected_seed
+    assert mock_engine_client.default_sampling_params_list[1].seed == 52
     assert diffusion_params.quality is None
     assert (diffusion_params.height, diffusion_params.width) == (512, 768)
     assert diffusion_params.extra_args == {"solver": "euler"}
