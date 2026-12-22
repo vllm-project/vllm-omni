@@ -115,7 +115,6 @@ def test_non_final_call_returns_only_next_stage_id_and_stage_input():
 
 
 def test_call_that_ends_early_returns_only_output():
-    """Ensure a stage 0 call that ends the request returns its output and no next stage input."""
     completion = CompletionOutput(index=0, text="Hi ", token_ids=[], cumulative_logprob=None, logprobs=None)
     completion.multimodal_output = {"audio": torch.zeros(0), "sr": 24000, SPEECH_SKIPPED_KEY: True}
     terminal = RequestOutput("run", None, [], None, [completion], finished=True)

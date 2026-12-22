@@ -206,7 +206,6 @@ def test_aborted_full_payload_keeps_only_what_token_history_rebuilds(raw_plane, 
 
 @pytest.mark.parametrize("finished_first", [False, True], ids=["abort-first", "finish-first"])
 def test_full_payload_sent_before_an_abort_covers_text_after_the_stop_string(raw_plane, monkeypatch, finished_first):
-    """An abort that comes too late leaves a payload with every token the engine generated."""
     raw_plane._async_chunk = False
     raw_plane._full_payload_replace_keys_cached = frozenset()
     raw_plane._omni_connector = object()

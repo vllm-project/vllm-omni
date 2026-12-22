@@ -803,8 +803,6 @@ def _full_payload_stage_config(stage_id: int) -> VllmConfig:
 
 
 class _SpeechStageClient(FakeStageClient):
-    """Stage client whose engine can already have ``late_batch`` queued when an abort reaches it."""
-
     def __init__(self, *, late_batch: OmniEngineCoreOutputs | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self.late_batch = late_batch
@@ -822,8 +820,6 @@ class _SpeechStageClient(FakeStageClient):
 
 
 class _CountingOutputProcessor(MultimodalOutputProcessor):
-    """The real output processor, counting the batches it has handled."""
-
     handled_batches = 0
 
     def process_outputs(self, *args, **kwargs):
@@ -833,7 +829,6 @@ class _CountingOutputProcessor(MultimodalOutputProcessor):
 
 
 def _speech_batch(token_ids: tuple[int, ...], finish_reason: FinishReason | None = None) -> OmniEngineCoreOutputs:
-    """One engine step. As from the scheduler, an error is an output of its own without tokens."""
     failed = finish_reason == FinishReason.ERROR
     outputs = [
         OmniEngineCoreOutput(
@@ -857,11 +852,6 @@ async def _finish_at_stop_string(
     final_stage_id: int = 2,
     run: bool = False,
 ) -> tuple[OrchestratorFixture, list[_SpeechStageClient]]:
-    """Run a speech request through the real stage 0 output processor until its stop string matches.
-
-    ``finish_reason`` is the engine's own finish in the batch that completes the stop string.
-    ``late_finish`` is the engine's finish in the next batch, already queued when the abort is sent.
-    """
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "hello": 1, "assist": 2}, unk_token="<unk>")),
         unk_token="<unk>",
@@ -904,7 +894,6 @@ async def _finish_at_stop_string(
 async def _drain_after_terminal(
     orchestrator_fixture: OrchestratorFixture, clients: list[_SpeechStageClient], *, batches: int
 ) -> list[EngineQueueMessage]:
-    """Wait until stage 0 has handled ``batches`` and the request is released, then return what is still queued."""
     processor = orchestrator_fixture.orchestrator.stage_pools[0].output_processor
     await _wait_for(lambda: _CALL1_REQUEST_ID not in orchestrator_fixture.orchestrator.request_states)
     await _wait_for(lambda: all(client.released == [_CALL1_REQUEST_ID] for client in clients))
@@ -924,7 +913,6 @@ _LATE_FINISHES = pytest.mark.parametrize(
 @pytest.mark.asyncio
 @_LATE_FINISHES
 async def test_text_reply_is_complete_at_the_stop_string(orchestrator_factory, late_finish) -> None:
-    """What the engine reports after a stop string doesn't change a text reply."""
     orchestrator_fixture, clients = await _finish_at_stop_string(
         orchestrator_factory, qwen2_5_omni.thinker2talker_token_only, late_finish=late_finish, final_stage_id=0
     )
@@ -939,7 +927,6 @@ async def test_text_reply_is_complete_at_the_stop_string(orchestrator_factory, l
 @pytest.mark.parametrize("model", [qwen2_5_omni, qwen3_omni], ids=["qwen2.5", "qwen3"])
 @pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
 async def test_stop_string_skips_qwen_talker(orchestrator_factory, model, run, late_finish) -> None:
-    """The reply ends like a text reply, whatever the engine reports after the stop string."""
     orchestrator_fixture, clients = await _finish_at_stop_string(
         orchestrator_factory, model.thinker2talker_token_only, run=run, late_finish=late_finish
     )
@@ -984,7 +971,6 @@ async def test_error_in_the_stop_string_batch_fails_the_request(orchestrator_fac
 async def test_source_with_a_payload_reaches_next_stage(
     orchestrator_factory, bridge, codec_token_ids, finish_reason, prompt_len
 ) -> None:
-    """Covo-Audio's payload comes from token history, which an engine abort keeps."""
     orchestrator_fixture, clients = await _finish_at_stop_string(
         orchestrator_factory, bridge, codec_token_ids=codec_token_ids, finish_reason=finish_reason
     )
@@ -995,7 +981,6 @@ async def test_source_with_a_payload_reaches_next_stage(
 
 @pytest.mark.asyncio
 async def test_aborted_source_without_speech_codes_is_not_skipped_speech(orchestrator_factory) -> None:
-    """Step-Audio2 finds no speech codes in a text-only reply and keeps the unmarked empty output."""
     orchestrator_fixture, clients = await _finish_at_stop_string(orchestrator_factory, step_audio2.thinker2token2wav)
     assert (await _get_output_message(orchestrator_fixture)).stage_id == 0
     terminal = await _get_output_message(orchestrator_fixture)

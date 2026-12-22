@@ -208,7 +208,6 @@ def test_generation_stage_mm_delivered_only_with_terminal(streaming):
 
 @pytest.mark.asyncio
 async def test_stop_string_marks_only_the_output_it_aborts():
-    """A stop string found by the detokenizer aborts the engine request unless the engine already finished it."""
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "hello": 1, "assist": 2}, unk_token="<unk>")),
         unk_token="<unk>",
