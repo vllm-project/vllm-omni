@@ -1464,6 +1464,15 @@ class DuplexSessionRunner:
                 task.add_done_callback(lambda _done: release())
         elif isinstance(command, Commit):
             session.release_pending_turn()
+            if (
+                command.is_speech is False
+                and not self.model_state.audio_buffer.can_commit_observation()
+                and not (projector.input_audio_buffer_has_independent_video and self.control.vad_turn_in_progress())
+            ):
+                self._emit_error(
+                    "input_audio_buffer_empty", "No pending observation to commit.", event_id=command.event_id
+                )
+                return
             resolved = resolve_commit(projector, command)
             self._emit_events(resolved.events)
             if resolved.reset_vad:

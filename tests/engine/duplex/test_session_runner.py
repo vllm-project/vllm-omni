@@ -4829,6 +4829,45 @@ async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [False, True])
+async def test_empty_observation_does_not_commit_speech(refused: bool) -> None:
+    from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
+
+    mic = replace(append_audio(samples=3200, event_id="mic"), video_frames=(_aura_frame("red"),))
+    limit = len(mic.audio) + len(mic.video_frames[0])
+    h = await open_harness(
+        auto_response=False,
+        plugin=AuraDuplexPlugin(_fake_encode_audio),
+        model="aura",
+        stage_count=4,
+        runtime_config=DuplexSessionRuntimeConfig(max_pending_input_bytes_per_session=limit),
+    )
+    try:
+        started = find(await h.run(mic), "input_audio_buffer.speech_started")
+        if refused:
+            observation = commands.AppendAudio(video_frames=(_aura_frame("blue"),), is_speech=False, event_id="frame")
+            assert find(await h.run(observation), "error").code == "input_backpressure"
+
+        events = await h.run(commands.Commit(is_speech=False, create_response=True, event_id="camera"))
+        assert types(events) == ["error"]
+        assert events[0].code == "input_audio_buffer_empty" and events[0].related_event_id == "camera"
+        assert not h.port.submissions
+        assert h.session.pending_input_bytes == limit
+
+        spoken = await h.run(commands.Commit(create_response=True, event_id="speech"))
+        ack = find(spoken, "input_audio_buffer.committed")
+        assert ack.item_id == started.item_id
+        assert ack.details["input_event_id"] == "mic" and ack.details["realtime_event_id"] == "speech"
+        assert len(h.port.submissions) == 1
+        prompt = h.port.submissions[0].prompt
+        assert prompt["multi_modal_data"]["audio"][0].tobytes() == mic.audio
+        video = prompt["additional_information"]["deferred_multi_modal_data"]["video"][0][0]
+        assert [tuple(image[0, 0]) for image in video] == [(255, 0, 0)] * 2
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("create_response", [False, True])
 async def test_observation_commit_preserves_the_buffered_speech_id(create_response: bool) -> None:
     from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin

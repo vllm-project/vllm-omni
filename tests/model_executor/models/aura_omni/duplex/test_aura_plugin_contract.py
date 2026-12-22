@@ -191,6 +191,32 @@ def test_vision_only_commit_keeps_in_progress_speech_pcm(observation_first: bool
     assert not buf.has_pending()
 
 
+@pytest.mark.parametrize("speech", [True, False])
+def test_empty_observation_only_consumes_legacy_silent_camera_input(speech: bool) -> None:
+    buf = AuraPcmAppendBuffer()
+    payload = {
+        "audio": "AAAAAA==",
+        "format": "pcm_f32le",
+        "sample_rate_hz": 16000,
+        "is_speech": speech,
+        "video_frames": ["frame"],
+    }
+    buf.prepare_append(payload, operation_id="append", chunk_period_ms=200, allow_emit=False)
+    pending = buf.pending_byte_count
+    observation = buf.prepare_observation(operation_id="camera", chunk_period_ms=200)
+    observation.commit()
+    if speech:
+        assert observation.payload is None and observation.byte_count == 0
+        assert buf.pending_byte_count == pending
+        result = buf.flush(chunk_period_ms=200)
+    else:
+        assert observation.byte_count == pending
+        result = observation.payload
+    assert result and result["is_speech"] is speech
+    assert result["audio"] == payload["audio"] and result["video_frames"] == payload["video_frames"]
+    assert not buf.has_pending()
+
+
 def test_unmarked_video_can_precede_its_pcm() -> None:
     buf = AuraPcmAppendBuffer()
     buf.prepare_append({"video_frames": ["A"]}, operation_id="frame", chunk_period_ms=200, allow_emit=False)

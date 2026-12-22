@@ -132,8 +132,12 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         self._had_speech = self._had_speech or bool(payload.get("is_speech", True))
         return None
 
+    def can_commit_observation(self) -> bool:
+        """Accept independent frames or a legacy camera turn with silent PCM."""
+        return bool(self._observation_frames or (self._buffer and self._speech_frames and not self._had_speech))
+
     def prepare_observation(self, *, operation_id: str, chunk_period_ms: int) -> AuraPcmAppendReservation:
-        if not self._observation_frames:
+        if not self._observation_frames and self.can_commit_observation():
             return self.prepare_commit(operation_id=operation_id, chunk_period_ms=chunk_period_ms)
         frames, self._observation_frames = self._observation_frames, []
         return self._reserve(operation_id, b"", frames, is_speech=False, reserved_bytes=sum(map(len, frames)))
