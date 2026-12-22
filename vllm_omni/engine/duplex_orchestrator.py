@@ -1236,13 +1236,17 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         """
         guard = self._capture_registration(req_state)
         target_stage = self._resolve_next_stage_id(source_stage_id, plan.target_stage_id)
+        if not self._forward_turn_current(req_state, guard):
+            return
         if self._partial_forward_restarts(target_stage, req_state):
             # Resumable upstream stage (e.g. Fish Thinker) starting a new turn after
             # non-resumable downstream TTS/DAC stages finished or were cancelled on a
             # prior turn: abort any still-open downstream stage, clear stale markers,
             # and freshly prewarm downstream async-chunk stages.
             await self.abort_downstream_stages(req_state.request_id, from_stage_id=target_stage)
-            if self.async_chunk and self._registration_current(req_state, guard):
+            if not self._forward_turn_current(req_state, guard):
+                return
+            if self.async_chunk:
                 from types import SimpleNamespace as _SimpleNamespace
 
                 if self._isolates_draining_requests() and isinstance(req_state, DuplexOrchestratorRequestState):
@@ -1253,10 +1257,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                     req_state,
                     submission=guard,
                 )
-                if not prewarmed:
+                if not prewarmed or not self._forward_turn_current(req_state, guard):
                     return
-        if not self._registration_current(req_state, guard):
-            return
 
         async def submit(chunk: PartialStageForward, source: int, final: bool) -> bool:
             target = self._resolve_next_stage_id(source, chunk.target_stage_id)
@@ -1353,7 +1355,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             await super()._route_output(stage_id, replica_id, output, req_state, stage_metrics)
         finally:
             req_state.skip_legacy_stage_forward = False
-        if deferred is not None and self._registration_current(req_state, guard):
+        if deferred is not None and self._forward_turn_current(req_state, guard):
             plan, source_stage_id, is_final_update = deferred
             await self._submit_partial_stage_forward(
                 plan,

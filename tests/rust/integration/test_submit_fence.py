@@ -33,6 +33,7 @@ import asyncio
 import time
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from vllm.v1.engine.exceptions import EngineDeadError
@@ -387,6 +388,46 @@ async def test_session_turn_advances_before_request_refresh(monkeypatch, backend
         else:
             assert state.stage_fences[1] == session.request_resources[(1, rid)].fence == state.fence
             assert 1 in state.stage_submit_ts
+    finally:
+        await orch.session_manager.shutdown()
+
+
+@pytest.mark.parametrize("boundary", ["reset", "prewarm", "deferred"])
+async def test_session_advance_stops_new_partial_work(monkeypatch, backend, boundary):
+    monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
+    orch, _, rpc, _ = duplex._build(stages=2)
+    try:
+        await duplex._open(orch, rpc)
+        await duplex._submit(orch, duplex._append_audio())
+        rid = duplex._stage0_request_id()
+        state = orch.request_states[rid]
+        session = orch.session_manager.get(duplex.SESSION_ID)
+
+        async def advance(*args, **kwargs):
+            session.complete_model_turn(state.fence.turn_id)
+            return True
+
+        orch.async_chunk = True
+        forward = AsyncMock()
+        prewarm = AsyncMock(side_effect=advance if boundary == "prewarm" else None, return_value=True)
+        monkeypatch.setattr(orch, "_forward_to_next_stage", forward)
+        monkeypatch.setattr(orch, "_prewarm_async_chunk_stages", prewarm)
+        plan = _partial_plan(rid, "OLD")
+        if boundary == "deferred":
+            plan = replace(plan, source_stage_id=0)
+            monkeypatch.setattr(orch.plugin, "plan_partial_stage_output", lambda *args: plan)
+            monkeypatch.setattr(orchestrator_module.Orchestrator, "_route_output", advance)
+            await orch._route_output(1, 0, plan.output, state, None)
+        else:
+            state.finished_stage_ids.add(1)
+            if boundary == "reset":
+                monkeypatch.setattr(orch, "abort_downstream_stages", advance)
+            await orch._submit_partial_stage_forward(
+                plan, source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
+            )
+        assert session.accepted_fence.turn_id > state.fence.turn_id
+        assert prewarm.await_count == int(boundary == "prewarm")
+        forward.assert_not_awaited()
     finally:
         await orch.session_manager.shutdown()
 
