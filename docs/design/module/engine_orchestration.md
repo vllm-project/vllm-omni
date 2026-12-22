@@ -204,9 +204,10 @@ handoff.
 Nothing reads what the worker sent for a skipped stage. The same is true on the
 connector path when a text-only request never starts its Talker.
 `SharedMemoryConnector` unlinks such entries on a best-effort basis when the
-request is released. A connector that uses leases, such as NIXL, holds them until
-the lease expires. In a `/v1/run` call the stage returns its payload with its
-output instead of sending it through the connector.
+request is released. What happens to them on other connectors depends on the
+connector; NIXL, for example, holds them until the lease expires. In a `/v1/run`
+call the stage returns its payload with its output instead of sending it through
+the connector.
 
 Functions without the declaration run as usual. For example, Covo-Audio
 rebuilds its speech codes from the token history. See

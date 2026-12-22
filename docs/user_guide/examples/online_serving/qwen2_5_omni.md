@@ -109,7 +109,7 @@ curl http://localhost:8091/v1/chat/completions \
   -d '{
     "model": "Qwen/Qwen2.5-Omni-7B",
     "messages": [{"role": "user", "content": "Describe vLLM in brief."}],
-    "modalities": ["audio"]
+    "modalities": ["text", "audio"]
   }'
 ```
 
@@ -148,11 +148,13 @@ client = OpenAI(base_url="http://localhost:8091/v1", api_key="EMPTY")
 response = client.chat.completions.create(
     model="Qwen/Qwen2.5-Omni-7B",
     messages=[{"role": "user", "content": "Describe vLLM in brief."}],
-    modalities=["audio"]
+    modalities=["text", "audio"]
 )
-# Response contains two choices: one with text, one with audio
-print(response.choices[0].message.content)  # Text response
-print(response.choices[1].message.audio)    # Audio response
+# Text and audio are merged into a single choice
+message = response.choices[0].message
+print(message.content)  # Text response
+if message.audio is not None:
+    print(message.audio.id)  # The WAV data is in message.audio.data, base64-encoded
 ```
 
 ## Streaming Output
