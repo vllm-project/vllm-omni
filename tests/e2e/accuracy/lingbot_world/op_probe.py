@@ -13,8 +13,8 @@ saves it only inside the window ``begin()`` opens at ``_forward`` entry -- the f
 forward with ``lingbot_trace._TRACE.active`` at chunk 0 / step 0 on the writer rank --
 and ``end()`` closes when the first block returns. Later sessions capture nothing.
 
-THIS COPY ALSO CHANGES NUMERICS (mode ``fp32_residual_rope``, the only mode): the
-FP32 residual below, unchanged, plus an FP32 RoPE on Ascend (every block, every
+THIS COPY ALSO CHANGES NUMERICS (mode ``fp32_residual_rope_attention``, the only mode): the
+FP32 residual below, FP32 paged self-attention after the KV gather, and FP32 RoPE on Ascend (every block, every
 forward, leased or not; CUDA, CPU and every other device run their original code):
 
 * ``_rotary_embedding`` builds the Ascend tables as FP32 instead of the model dtype
@@ -66,6 +66,7 @@ cross K/V come from the cache when the text was projected outside this forward.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 from pathlib import Path
@@ -79,7 +80,7 @@ MARKER = "# --- temporary #12358 operator probe (op_probe), do not commit ---"
 TRACE_MARKER = "# --- temporary #12225 diagnostic (lingbot_trace), do not commit ---"
 TRANSFORMER = ("vllm_omni", "diffusion", "models", "lingbot_world", "transformer.py")
 OPTIONAL = frozenset({"text_proj"})  # absent when the request's text K/V is already cached
-MODE = "fp32_residual_rope"  # the only mode: FP32 running residual (eager) and FP32 RoPE on Ascend
+MODE = "fp32_residual_rope_attention"
 # Block-0 dtypes this mode must produce on Ascend; checked by end().
 ISOLATED = {
     **dict.fromkeys(("attn_res", "cam_res", "cross_res", "block0", "rope_cos", "rope_sin"), "float32"),
@@ -267,6 +268,60 @@ except ImportError:  # pragma: no cover - checkout root not on sys.path
 '''
 
 
+def _install_attention(source: Path) -> None:
+    """Keep the pinned gather and its actual lengths. Replace just the singleton NPU self-attention call."""
+    path = source / "vllm_omni/experimental/ar_diffusion/kv_cache/paged_attention.py"
+    if (
+        hashlib.sha256(path.read_bytes()).hexdigest()
+        != "a4e84e595d38c0ee406ac8cf1d2b772bb4dda5e3cdcfdf9d8e845a9cd99d6b36"
+    ):
+        raise RuntimeError(f"unexpected paged attention source: {path}")
+    text = path.read_text()
+    start = text.index("        out = torch_npu.npu_fusion_attention(")
+    stop = text.index("        if batched:", start)
+    call = """        from op_probe import explicit_attention
+
+        if causal or actual_seq_q != [len(query_flat)] or actual_seq_kv != [len(packed_k)]:
+            raise RuntimeError("expected one noncausal sequence over the visible KV window")
+        matmul = torch_npu.npu.matmul
+        previous_hf32 = matmul.allow_hf32
+        try:
+            if previous_hf32:
+                matmul.allow_hf32 = False
+            if matmul.allow_hf32:
+                raise RuntimeError("expected full precision matmul")
+            out = explicit_attention(query_flat, packed_k, packed_v, float(softmax_scale))
+        finally:
+            if previous_hf32:
+                matmul.allow_hf32 = previous_hf32
+"""
+    path.write_text(text[:start] + call + text[stop:])
+
+
+def explicit_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+    """FP32 chain from attention_probe, tiled only over queries. Return BF16 at the normal output boundary."""
+    import torch
+
+    if k.shape != v.shape or q.shape[1:] != k.shape[1:] or any(x.dtype != torch.bfloat16 for x in (q, k, v)):
+        raise RuntimeError("expected BF16 [tokens, heads, width] self-attention inputs")
+    with torch.autocast(q.device.type, enabled=False):
+        keys = k.float().permute(1, 2, 0).contiguous()
+        values = v.float().transpose(0, 1).contiguous()
+        outputs = []
+        for tile in q.split(128):
+            scores = torch.bmm(tile.float().transpose(0, 1).contiguous(), keys)
+            weights = torch.softmax(scores.mul_(scale), dim=-1)
+            del scores
+            result = torch.bmm(weights, values)
+            del weights
+            if result.dtype != torch.float32:
+                raise RuntimeError("unexpected self-attention dtype")
+            outputs.append(result.transpose(0, 1).bfloat16())
+    if _State.on:
+        _State.attention += 1
+    return torch.cat(outputs)
+
+
 def install_ops(source: Path) -> None:
     """Patch the isolated, already traced checkout at ``source`` in place."""
     source = source.resolve()
@@ -285,11 +340,12 @@ def install_ops(source: Path) -> None:
         if count != 1:
             raise RuntimeError(f"{path}: anchor occurs {count} times, expected exactly 1:\n{old}")
         text = text.replace(old, new)
+    _install_attention(source)
     shutil.copyfile(Path(__file__).resolve(), source / MODULE)
     path.write_text(text + _alias(len(path.parent.relative_to(source).parts)))
     print(
         f"operator probe installed in {path} ({len(TAGS)} boundaries, {len(REQUIRED)} required; mode "
-        f"{MODE}: NUMERICS CHANGED on npu, FP32 eager residual and FP32 RoPE) and copied {MODULE} to {source}",
+        f"{MODE}: NUMERICS CHANGED on npu, FP32 residual, RoPE and self-attention) and copied {MODULE} to {source}",
         flush=True,
     )
 
@@ -305,6 +361,7 @@ class _State:
     out: Path | None = None
     seen: ClassVar[dict[str, dict[str, Any]]] = {}
     blocks = 0  # isolated blocks entered since the current forward began
+    attention = 0
     rope = 0  # FP32 Ascend rotations completed inside the capture window
 
 
@@ -369,6 +426,7 @@ def begin() -> None:
         _State.out.mkdir(parents=True)  # a stale capture from an earlier process fails here
         _State.seen = {}
         _State.rope = 0
+        _State.attention = 0
 
 
 def boundary(tag: str, x: torch.Tensor | None) -> torch.Tensor | None:
@@ -406,12 +464,15 @@ def end() -> None:
         "mode": MODE,
         "missing": missing,
         "wrong_dtype": wrong,
+        "fp32_self_attention_calls": _State.attention,
         "rope_fp32_rotations": rotations,
         "tensors": _State.seen,
     }
     (_State.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if missing:
         raise RuntimeError(f"op_probe: block 0 finished without boundaries {missing}")
+    if _State.seen["q_rope"]["device"] == "npu" and _State.attention != 1:
+        raise RuntimeError(f"expected one FP32 self-attention call in block 0, got {_State.attention}")
     if _State.seen["q_rope"]["device"] == "npu" and rotations != ROPE_ROTATIONS:
         raise RuntimeError(f"op_probe: block 0 ran {rotations} FP32 rotations on npu, expected {ROPE_ROTATIONS}")
     if wrong:

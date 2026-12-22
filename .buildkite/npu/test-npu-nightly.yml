@@ -650,19 +650,17 @@ steps:
       - label: ":microscope: LingBot World · #12225 SP1 first DiT block · Blossom and Street · 910B3"
         key: lingbot-12225-ablation
         source_file_dependencies: [lingbot_world_accuracy, ci_npu]
-        timeout_in_minutes: 45
+        timeout_in_minutes: 540
         depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_4
         artifact_paths:
-          - "tests/e2e/accuracy/results/lingbot_world/npu-12225-ablation/*/attention/*"
+          - "tests/e2e/accuracy/results/lingbot_world/npu-12225-ablation/**/*"
         commands:
           - |
             status=0
             for scene in blossom-42 street-42; do
-              scene_dir="tests/e2e/accuracy/results/lingbot_world/npu-12225-ablation/$$scene"
-              python -m tests.e2e.accuracy.lingbot_world.fetch_attention \
-                --scene-dir "$$scene_dir" &&
-                python -m tests.e2e.accuracy.lingbot_world.attention_probe \
-                  --scene-dir "$$scene_dir" --device npu || status=1
+              python -m tests.e2e.accuracy.lingbot_world.ablation_12225 \
+                --output "tests/e2e/accuracy/results/lingbot_world/npu-12225-ablation/$$scene" \
+                --case "$$scene" || status=1
             done
             exit $$status
