@@ -43,8 +43,11 @@ def test_flow_graph_replay_matches_eager_solve(monkeypatch, streaming, backend, 
     config.flow["decoder"]["estimator"].update(dim=256, depth=2, heads=4, dim_head=64)
     model = module.CosyVoice3Code2Wav(config).cuda().bfloat16().eval()
     if streaming:
+        # Restoring a bound method on the instance would retain the model and its graphs until cyclic GC.
         monkeypatch.setattr(
-            model, "_stream_hift_from_feat", lambda mel, cache_state, finalize: (mel, None if finalize else cache_state)
+            module.CosyVoice3Code2Wav,
+            "_stream_hift_from_feat",
+            lambda self, mel, cache_state, finalize: (mel, None if finalize else cache_state),
         )
     else:
         model.hift.upsample_rates = [1]
@@ -123,8 +126,7 @@ def test_flow_graph_metadata_retains_loaded_buffers(monkeypatch, backend, stream
             transformer_blocks=[SimpleNamespace(attn=SimpleNamespace(heads=2, inner_dim=128))],
             static_chunk_size=50,
         ),
-        step_modulations=lambda *_args: None,
-        compiled_full_forward=None,
+        dtype=torch.bfloat16,
     )
     runner = packed_dit.FlowGraphRunner(estimator)
     noise = torch.zeros(1, 50, 80, device="cuda", dtype=torch.bfloat16)
@@ -135,13 +137,14 @@ def test_flow_graph_metadata_retains_loaded_buffers(monkeypatch, backend, stream
     runner._load(state, *layout, noise, noise, noise, spks, time_span)
     observed = []
 
-    def observe_metadata(forward, noise, time_span, mu, spks, cond, flow_time, rows, attention, modulations, cfg_rate):
+    def observe_metadata(model, noise, time_span, mu, spks, cond, flow_time, rows, attention, modulation_key, cfg_rate):
+        assert model is estimator
         observed.append(attention)
         return noise
 
     # Stop at the solver's consumer boundary, after real metadata construction.
     monkeypatch.setattr(packed_dit, "euler_steps", observe_metadata)
-    runner._solve(state, 0.7, key + ((),))
+    runner._solve(estimator, state, 0.7, key + ((),))
     attention = observed[0]
     snapshots = {}
     for name in ("cache_seqlens", "cu_seqlens_q", "page_table", "slot_frames"):

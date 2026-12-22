@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """HiFT graphs consume live inputs and return independently owned waveforms."""
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -9,6 +12,36 @@ from tests.helpers.mark import hardware_test
 from tests.model_executor.models.cosyvoice3.test_cosyvoice3_incremental_hift import _make_hift
 
 pytestmark = [pytest.mark.core_model]
+
+
+@pytest.mark.cpu
+@pytest.mark.usefixtures("single_threaded_cpu")
+@pytest.mark.parametrize("finalize", [False, True])
+@torch.inference_mode()
+def test_hift_graph_cpu_fallback_releases_without_cyclic_gc(finalize):
+    """The graph runner must not retain the generator through its bound decoder."""
+    hift = _make_hift()
+    hift.remove_weight_norm()
+    hift.f0_predictor.remove_weight_norm()
+    hift.enable_decode_graphs()
+    mel = torch.randn(1, 80, 30)
+    source = torch.randn(1, 1, 30 * 480)
+    expected = hift._decode_eager(mel, source, finalize=finalize)
+    actual = hift.decode(mel, source, finalize=finalize)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert not hift._decode_graphs.graphs
+
+    owner = weakref.ref(hift)
+    runner = weakref.ref(hift._decode_graphs)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del hift
+        assert owner() is None
+        assert runner() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
