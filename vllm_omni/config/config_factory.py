@@ -40,6 +40,7 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.io_support import get_diffusion_output_type
 from vllm_omni.diffusion.utils.hf_utils import _looks_like_dreamzero
+from vllm_omni.model_executor.models.qwen3_tts.prefill_grid import configure_talker_prefill_grid
 
 logger = init_logger(__name__)
 
@@ -500,6 +501,7 @@ class StageConfigFactory:
         strategy_specs: Mapping[Any, Any] | None = None,
     ) -> VllmOmniConfig | None:
         """Build the structured Omni config for a model/deploy pair."""
+        implicit_deploy = deploy_config_path is None
         user_deploy_config = cls._load_user_deploy_config(deploy_config_path)
         pipeline_cfg = cls.get_pipeline_config(
             model=model,
@@ -532,13 +534,16 @@ class StageConfigFactory:
             {**cli_overrides, "model": model},
             trust_remote_code,
         )
-        return VllmOmniConfig.from_pipeline_config(
+        config = VllmOmniConfig.from_pipeline_config(
             pipeline_cfg,
             user_deploy_config=user_deploy_config,
             deploy_config_path=deploy_config_path,
             cli_overrides=registry_cli_overrides,
             strategy_specs=strategy_specs,
         )
+        if implicit_deploy and not strategy_specs and pipeline_cfg.model_type == "qwen3_tts":
+            configure_talker_prefill_grid(pipeline_cfg, config)
+        return config
 
     @classmethod
     def create_legacy_stage_configs_from_model(

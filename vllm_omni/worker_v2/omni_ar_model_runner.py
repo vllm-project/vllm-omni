@@ -33,7 +33,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 from vllm.v1.worker.workspace import use_workspace_lane
 
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_qwen3_omni_resumable
+from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
@@ -747,7 +747,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return (
             (self._shares_drafter_aux_output() and spec is not None and spec.method == "dflash")
             or self._uses_draft_free_speculative_payload()
-        ) and (self._omni_data_plane is None or uses_native_qwen3_omni_resumable(self.model_config))
+        ) and (self._omni_data_plane is None or uses_native_resumable_speech(self.model_config))
 
     def _uses_draft_free_speculative_payload(self) -> bool:
         # The span is built from rejection-sampler output, so ngram_gpu needs

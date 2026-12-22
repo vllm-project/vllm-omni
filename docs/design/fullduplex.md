@@ -889,7 +889,7 @@ See [tool result retention](#tool-result-retention) for the lifetime of settled 
         │  InlineDuplexClient  │                    │      DuplexClient      │
         │  (DuplexClientBase)  │                    │   (DuplexClientBase)   │
         └──────────┬───────────┘                    └───────────┬────────────┘
-                   │   DuplexSessionHandle                      │ /v1/realtime?duplex=1 (alias /v1/duplex)
+                   │   DuplexSessionHandle                      │ /v1/realtime?duplex=1
                    │                                            ▼
                    │                          ┌──────────────────────────────────────┐
                    │                          │ OmniDuplexSessionHandler (thin)      │
@@ -966,11 +966,13 @@ plugin and the session runtime config to `DuplexOrchestrator` directly.
    `vllm-omni serve` constructs `DuplexOmni` when the pipeline declares
    `duplex_plugin` and the deploy configuration sets `session_mode: duplex`.
    An explicit `session_mode: turn` selects `AsyncOmni` instead, without
-   changing the pipeline's duplex capability. In duplex mode the server exposes `/v1/realtime?duplex=1` (alias
-   `/v1/duplex`), `POST /v1/chat/completions`, `/v1/models` and `/health`, and
-   every other turn-based route reports "not available". The chat route uses
-   the ordinary chat service on the duplex engine, without a session, when
-   the plugin declares `DuplexCapabilities.supports_chat_completions`.
+   changing the pipeline's duplex capability. In duplex mode, `/v1/realtime`
+   serves duplex sessions by default. Clients can explicitly request duplex
+   with `/v1/realtime?duplex=1`. The server also exposes `POST /v1/chat/completions`,
+   `/v1/models` and `/health`. Other turn-based routes report "not available".
+   When the plugin declares `DuplexCapabilities.supports_chat_completions`,
+   the chat route uses the ordinary chat service on the duplex engine
+   without opening a session.
    Turn-based deployments use the ordinary API initialization and retain
    model capability checks and endpoint restrictions.
 5. **Serving is transport only.** The websocket handler does socket I/O,

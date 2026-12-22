@@ -1323,6 +1323,7 @@ def test_connected_stages_create_native_data_plane(monkeypatch, producer, consum
             model_stage=stage.model_stage,
             async_chunk=async_chunk,
             supports_native_mrv2_data_plane=stage.supports_native_mrv2_data_plane,
+            supports_resumable_speech=stage.supports_resumable_speech,
             requires_full_payload_input=stage.requires_full_payload_input,
             custom_process_next_stage_input_func=processor,
         )
@@ -1338,6 +1339,7 @@ def test_connected_stages_create_native_data_plane(monkeypatch, producer, consum
             continue
         assert plane is not None, f"stage {stage.stage_id} has no payload transport owner"
         try:
+            assert plane._native_resumable is (async_chunk and stage.supports_resumable_speech)
             assert plane._can_send is (processor is not None)
             if stage is consumer and not async_chunk:
                 assert stage.requires_full_payload_input, "consumer can run before its full payload arrives"
