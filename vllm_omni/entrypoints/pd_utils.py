@@ -529,6 +529,11 @@ class PDDisaggregationMixin:
         if prefill_kv_params:
             decode_kv_params.update(prefill_kv_params)
 
+        from vllm_omni.engine.pd_continuation import PD_RNG_STATE_KEY
+
+        # RNG travels in the handoff envelope, not in Mooncake's parameters.
+        decode_kv_params.pop(PD_RNG_STATE_KEY, None)
+
         decode_kv_params["do_remote_prefill"] = True
         decode_kv_params["do_remote_decode"] = False
         if not decode_kv_params.get("transfer_id"):

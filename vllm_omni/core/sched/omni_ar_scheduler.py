@@ -2559,6 +2559,24 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         )
                         enqueued_finish_on_next_stop = True
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
+                    params = request.sampling_params
+                    if (
+                        params is not None
+                        and getattr(request, "pd_continuation", None) is None
+                        and is_pd_prefill_params(params)
+                        and needs_pd_rng_state(params)
+                    ):
+                        # v0.34 MRv2 samples random draws with a pure (seed, pos)
+                        # Philox stream, so no per-request generator state exists
+                        # to hand off: the D-side stream is position-continuous
+                        # with the P-side y1 anchor (seed shared by
+                        # validate_pd_sampling; positions = num_computed + i).
+                        # Carry an explicit state only when a runner produced one
+                        # (e.g. a V1-era or generator-based backend); absence must
+                        # not fail the handoff.
+                        rng_state = (getattr(model_runner_output, "pd_rng_states", None) or {}).get(req_id)
+                        if rng_state:
+                            kv_transfer_params = {**(kv_transfer_params or {}), PD_RNG_STATE_KEY: rng_state}
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
                 elif status_before_stop == RequestStatus.WAITING_FOR_CHUNK:

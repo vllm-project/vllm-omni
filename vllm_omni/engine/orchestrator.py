@@ -3402,8 +3402,11 @@ class OrchestratorBase:
         if self._pd_prefill_engine_id:
             decode_kv_params["remote_engine_id"] = self._pd_prefill_engine_id
 
-        # Overlay params from prefill side (includes remote_request_id set by monkey patch).
+        # Preserve all metadata returned by the prefill-side connector.
         decode_kv_params.update(kv_prefill_params)
+        from vllm_omni.engine.pd_continuation import PD_RNG_STATE_KEY
+
+        decode_kv_params.pop(PD_RNG_STATE_KEY, None)
 
         # Ensure these flags are set correctly after any overlay.
         decode_kv_params["do_remote_prefill"] = True
