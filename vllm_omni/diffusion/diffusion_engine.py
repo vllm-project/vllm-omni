@@ -1981,30 +1981,24 @@ class DiffusionEngine:
 
     def run_startup_warmup(self) -> None:
         try:
-            self._dummy_run()
-        except Exception as e:
-            logger.error(f"Dummy run failed: {e}")
-            self.close()
-            raise
-
-        additional_config = getattr(self.od_config, "additional_config", None) or {}
-        graph_profiles = additional_config.get("diffusion_graph_warmup_profiles")
-        if graph_profiles is not None:
-            try:
+            ran_warmup = self._dummy_run()
+            additional_config = getattr(self.od_config, "additional_config", None) or {}
+            graph_profiles = additional_config.get("diffusion_graph_warmup_profiles")
+            if graph_profiles is not None:
                 self._warmup_denoise_graph_profiles(graph_profiles)
-            except Exception:
-                self.close()
-                raise
-        profiles = additional_config.get("helios_vae_warmup_profiles")
-        if profiles is None or (
-            isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
-        ):
-            return
+                ran_warmup = True
 
-        try:
-            self.collective_rpc(method="run_helios_vae_warmup")
-        except Exception as e:
-            logger.error(f"Helios VAE warmup failed: {e}")
+            profiles = additional_config.get("helios_vae_warmup_profiles")
+            if profiles is not None and not (
+                isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
+            ):
+                self.collective_rpc(method="run_helios_vae_warmup")
+                ran_warmup = True
+
+            if ran_warmup:
+                self.collective_rpc(method="synchronize_device")
+        except Exception:
+            logger.exception("Diffusion startup warmup failed")
             self.close()
             raise
 
@@ -2195,8 +2189,8 @@ class DiffusionEngine:
         logger.info("Attention strategy warmup evidence: %s", status)
         return status
 
-    def _dummy_run(self):
-        """A dummy run to warm up the model."""
+    def _dummy_run(self) -> bool:
+        """Run the generic warmup and report whether a request was submitted."""
         req = self._make_dummy_request(
             height=512,
             width=512,
@@ -2209,7 +2203,7 @@ class DiffusionEngine:
         )
         if req is None:
             logger.info("Skipping dummy warmup run (num_frames=0)")
-            return
+            return False
         logger.info("dummy run to warm up the model")
         if getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None:
             self.warmup_attention_strategy([req])
@@ -2217,6 +2211,7 @@ class DiffusionEngine:
             output = self.add_req_and_wait_for_response(req)
             if output.error:
                 raise RuntimeError(f"Dummy run failed: {output.error}")
+        return True
 
     def _submit_rpc(
         self,
