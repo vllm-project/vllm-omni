@@ -329,6 +329,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
             from vllm_omni.platforms.npu._310p.patch.qwen_image_21 import apply_qwen_image_21_patches
 
             apply_qwen_image_21_patches(model, od_config)
+        if od_config.model_class_name in ("SanaVideoPipeline", "SanaVideoI2VPipeline") and is_310p():
+            from vllm_omni.platforms.npu._310p.patch.sana_video import apply_sana_video_patches
+
+            apply_sana_video_patches(model, od_config)
 
     @classmethod
     def init_diffusion_model_runner_runtime(cls, vllm_config: Any, od_config: Any, device: torch.device) -> None:
@@ -363,10 +367,19 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
 
             apply_distributed_vae_patch()
             # 310P matmul is FP16-only: BF16 falls back to the vector unit and
-            # runs ~100x slower. Serve the BF16 checkpoint in FP16 instead.
+            # runs ~100x slower. Serve BF16 checkpoints in FP16, except
+            # SANA-Video pipelines whose DiT activations saturate FP16 (>65504)
+            # across all 20 blocks and therefore require FP32 with row_l2 guard.
             if od_config.dtype == torch.bfloat16:
-                logger.info("310P: serving %s in float16 instead of bfloat16", od_config.model_class_name)
-                od_config.dtype = torch.float16
+                if od_config.model_class_name in ("SanaVideoPipeline", "SanaVideoI2VPipeline"):
+                    logger.info(
+                        "310P: serving %s in float32 instead of bfloat16 to avoid FP16 saturation",
+                        od_config.model_class_name,
+                    )
+                    od_config.dtype = torch.float32
+                else:
+                    logger.info("310P: serving %s in float16 instead of bfloat16", od_config.model_class_name)
+                    od_config.dtype = torch.float16
             logger.info("310P: %s runs with dtype=%s", od_config.model_class_name, od_config.dtype)
 
         # These patches import the MiniMax encoder package, whose __init__ loads
