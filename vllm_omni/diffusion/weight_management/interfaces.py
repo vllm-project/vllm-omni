@@ -37,9 +37,20 @@ if TYPE_CHECKING:
         MemoryRange,
         SharePlan,
     )
-    from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalManifest, Preflight
+    from vllm_omni.diffusion.weight_management.loader.manifest import ExpectedManifest, FinalManifest
+    from vllm_omni.diffusion.weight_management.loader.reader import Preflight
     from vllm_omni.diffusion.weight_management.offload import PlacementPlan, Unit
     from vllm_omni.diffusion.weight_management.policy import OffloadPolicy
+
+
+def valid_layout(shape: tuple[int, ...], stride: tuple[int, ...]) -> bool:
+    """Check the rank and nonnegative dimensions required by strided storage."""
+    return len(shape) == len(stride) and all(value >= 0 for value in (*shape, *stride))
+
+
+def storage_span(shape: tuple[int, ...], dtype: torch.dtype, stride: tuple[int, ...]) -> int:
+    """Calculate a nonnegative-strided tensor's storage span without allocating."""
+    return 0 if 0 in shape else (1 + sum((size - 1) * step for size, step in zip(shape, stride))) * dtype.itemsize
 
 
 class WeightBackend(str, enum.Enum):

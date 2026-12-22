@@ -40,6 +40,29 @@ until `close_weight_runtime()` releases the model, catalog and offload runtime.
 Startup errors derive from `WeightManagementError` and use the
 `[weight-management]` prefix. The existing rendezvous keys are unchanged.
 
+## Component ownership and tensor manifests
+
+`declare_components()` describes component roots on a pipeline. In the absence
+of declarations, `build_catalog()` uses the pipeline's discovery methods and
+conventional module attributes. It walks parameters and buffers, carves nested
+roots out of their parents, and groups aliases of the same tensor. A rank with
+no local tensors for a component omits that component from its entries.
+
+Call `require_complete()` before allocation to reject missing or ambiguous
+owners and incompatible dtypes together. `catalog(pipeline)` retrieves the
+registered catalog. In unified mode, component and repeated-block queries
+use that catalog. In legacy mode they evaluate the caller's original callback.
+The catalog registry uses weak keys so its lifetime follows the pipeline.
+
+`expected_manifest()` describes the layout before allocation. A strided
+tensor's storage span includes gaps and is zero for an empty dimension.
+Write groups describe which tensors must be written together. Digests compare
+metadata without reading tensor payloads. A `FinalManifest` also carries live
+tensor references and cannot be serialized.
+
+See `tests/diffusion/weight_management/loader/test_catalog.py`,
+`test_query_api.py` and `test_manifest.py` for ownership, lookup and layout cases.
+
 ## Candidate invariants
 
 ### WM-INV-001: Explicit ownership chain
