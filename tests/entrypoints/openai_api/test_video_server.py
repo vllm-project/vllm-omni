@@ -8,6 +8,7 @@ import asyncio
 import base64
 import io
 import json
+import multiprocessing
 import os
 import threading
 import time
@@ -5258,6 +5259,23 @@ def test_a_cancel_waits_for_a_stalled_latent_reservation_and_leaves_no_file(
     assert response.status_code == 200 and response.json()["deleted"] is True
     assert generated == [] and list(latents.iterdir()) == []
     assert asyncio.run(api_server.VIDEO_STORE.list_values()) == []
+
+
+def test_a_forked_child_runs_latent_file_operations_on_its_own_thread():
+    async def on_latent_files(value):
+        return await video_generation_helpers._on_latent_files(int, value)
+
+    assert asyncio.run(on_latent_files("1")) == 1
+    context = multiprocessing.get_context("fork")
+    results = context.Queue()
+    child = context.Process(target=lambda: results.put(asyncio.run(on_latent_files("2"))))
+    child.start()
+    child.join(30)
+    if child.is_alive():
+        child.kill()
+        child.join()
+    assert child.exitcode == 0
+    assert results.get(timeout=5) == 2
 
 
 @pytest.mark.parametrize("typed_stage", [False, True], ids=["legacy", "typed"])

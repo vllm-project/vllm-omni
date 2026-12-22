@@ -96,6 +96,14 @@ _T = TypeVar("_T")
 _LATENT_FILES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="latent_files")
 
 
+def _new_latent_files_after_fork() -> None:
+    global _LATENT_FILES
+    _LATENT_FILES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="latent_files")
+
+
+os.register_at_fork(after_in_child=_new_latent_files_after_fork)
+
+
 # These are model-specific upload limits and intentionally do not follow the
 # process-wide vLLM remote-media configuration.
 MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES = 30 * 1024 * 1024
