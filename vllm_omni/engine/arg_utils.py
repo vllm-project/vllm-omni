@@ -396,6 +396,7 @@ class OmniEngineArgs(EngineArgs):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     # WS-A: Stage-1 active stream slots. 0 = legacy preempt-everything.
     # Must be declared here so engine_args dict propagation does not silently
@@ -468,6 +469,8 @@ class OmniEngineArgs(EngineArgs):
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
     vae_stack_tiles: bool | None = None
+    vae_tile_auto_batch: bool | None = None
+    vae_tile_graph: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
     enable_multithread_weight_load: bool | None = None
@@ -734,6 +737,7 @@ class OmniEngineArgs(EngineArgs):
             use_v2_model_runner=self.use_v2_model_runner,
             supports_native_mrv2_data_plane=self.supports_native_mrv2_data_plane,
             supports_duplex_mrv2=self.supports_duplex_mrv2,
+            supports_resumable_speech=self.supports_resumable_speech,
             supports_live_sessions=self.supports_live_sessions,
             active_stream_window=self.active_stream_window,
             duplex_max_sessions=self.duplex_max_sessions,
@@ -922,6 +926,8 @@ class OrchestratorArgs:
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_tile_auto_batch: bool = False
+    vae_tile_graph: bool = False
     vae_fast_path: str = "lossless"
     vae_encode_fast_path: str = "lossless"
     vae_spatial_temporal_chunk_size: int | None = None
@@ -1012,6 +1018,8 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "vae_use_slicing",
         "vae_use_tiling",
         "vae_stack_tiles",
+        "vae_tile_auto_batch",
+        "vae_tile_graph",
         "vae_fast_path",
         "vae_encode_fast_path",
         "enable_multithread_weight_load",

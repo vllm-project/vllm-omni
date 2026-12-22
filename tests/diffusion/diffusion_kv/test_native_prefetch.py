@@ -505,9 +505,10 @@ def test_abort_timeout_keeps_target_pages(monkeypatch):
 def test_sleep_rejects_live_prefetch_before_touching_allocator():
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
-    worker = SimpleNamespace(model_runner=SimpleNamespace(_kv_receive_progress=KVReceiveProgress(submitted={"B/0"})))
+    worker = DiffusionWorker.__new__(DiffusionWorker)
+    worker.model_runner = SimpleNamespace(_kv_receive_progress=KVReceiveProgress(submitted={"B/0"}))
     with pytest.raises(RuntimeError, match="Cannot sleep"):
-        DiffusionWorker.sleep(worker)
+        worker.sleep()
 
 
 def test_registration_failure_retires_b_and_flushes_cancellation(monkeypatch):

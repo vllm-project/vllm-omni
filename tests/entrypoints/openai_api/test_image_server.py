@@ -2145,6 +2145,29 @@ def test_image_edit_parameter_pass(async_omni_test_client):
         assert data["size"] == "64x64"
 
 
+@pytest.mark.parametrize("n, steps, scale, seed", [(1, 1, 0.0, -(2**63)), (10, 200, 20.0, 2**63 - 1)])
+def test_image_edit_accepts_parameter_bounds(async_omni_test_client, n, steps, scale, seed):
+    response = async_omni_test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((16, 16)))],
+        data={
+            "prompt": "edit",
+            "n": n,
+            "num_inference_steps": steps,
+            "guidance_scale": scale,
+            "guidance_scale_2": scale,
+            "true_cfg_scale": scale,
+            "seed": seed,
+        },
+    )
+    assert response.status_code == 200, response.text
+    params = async_omni_test_client.app.state.engine_client.captured_sampling_params_list[-1]
+    assert params.num_outputs_per_prompt == n
+    assert params.num_inference_steps == steps
+    assert params.guidance_scale == params.guidance_scale_2 == params.true_cfg_scale == scale
+    assert params.seed == seed
+
+
 def test_image_edit_layers_and_resolution(async_omni_test_client):
     """Test layers and resolution parameters for layered models."""
     img_bytes = make_test_image_bytes((16, 16))
