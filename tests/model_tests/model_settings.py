@@ -8,6 +8,8 @@ from tests.model_tests.config_types import (
     ModelTestOpts,
     ModelTypeMarker,
 )
+from tests.model_tests.model_builders.model_params import BAGEL_IMAGE_PARAMS, QWEN_OMNI_PARAMS, QWEN_TTS_PARAMS
+from tests.model_tests.model_builders.model_prompts import format_qwen_omni_prompt, format_qwen_tts_prompt
 
 # This object defines the (tiny) model configurations for common tests.
 #
@@ -211,8 +213,47 @@ DIFFUSION_TEST_SETTINGS: dict[str, ModelTestOpts] = {
     ),
 }
 
-OMNI_MODEL_SETTINGS: dict[str, ModelTestOpts] = {}
+OMNI_MODEL_SETTINGS: dict[str, ModelTestOpts] = {
+    "bagel": ModelTestOpts(
+        model="ByteDance-Seed/BAGEL-7B-MoT",
+        builder=model_builders.tiny_bagel_builder,
+        sampling_params={ModelTasks.TEXT_TO_IMAGE: BAGEL_IMAGE_PARAMS},
+        supported_tasks=[ModelTasks.TEXT_TO_IMAGE],
+        check_determinism=False,
+        check_multi_output=False,
+        model_type_marker=ModelTypeMarker.DIFFUSION,
+    ),
+    "qwen3_omni_thinker": ModelTestOpts(
+        model="Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        builder=model_builders.tiny_qwen3_omni_thinker_builder,
+        prompt_formatter=format_qwen_omni_prompt,
+        supported_tasks=[ModelTasks.TEXT_TO_TEXT],
+        check_determinism=False,
+        check_multi_output=False,
+        model_type_marker=ModelTypeMarker.OMNI,
+    ),
+    "qwen3_omni_moe": ModelTestOpts(
+        model="Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        builder=model_builders.tiny_qwen3_omni_builder,
+        prompt_formatter=format_qwen_omni_prompt,
+        sampling_params={ModelTasks.TEXT_TO_TEXT: QWEN_OMNI_PARAMS, ModelTasks.TEXT_TO_AUDIO: QWEN_OMNI_PARAMS},
+        supported_tasks=[ModelTasks.TEXT_TO_TEXT, ModelTasks.TEXT_TO_AUDIO],
+        check_determinism=False,
+        check_multi_output=False,
+        model_type_marker=ModelTypeMarker.OMNI,
+    ),
+    "qwen3_tts": ModelTestOpts(
+        model="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+        builder=model_builders.tiny_qwen3_tts_builder,
+        prompt_formatter=format_qwen_tts_prompt,
+        sampling_params={ModelTasks.TEXT_TO_AUDIO: QWEN_TTS_PARAMS},
+        supported_tasks=[ModelTasks.TEXT_TO_AUDIO],
+        check_determinism=False,
+        check_multi_output=False,
+        model_type_marker=ModelTypeMarker.TTS,
+    ),
+}
 
 # TODO: This is probably silly, as practically these are always disjoint,
 # But it's more convenient to compare against existing registries for now.
-MODEL_SETTINGS = {**DIFFUSION_TEST_SETTINGS, **OMNI_MODEL_SETTINGS}
+MODEL_TEST_SETTINGS = {**DIFFUSION_TEST_SETTINGS, **OMNI_MODEL_SETTINGS}

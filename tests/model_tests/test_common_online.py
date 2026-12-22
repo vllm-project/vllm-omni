@@ -7,6 +7,7 @@ online serving stack (CLI arg parsing, subprocess, API routing, response
 encoding) using tiny models.
 """
 
+import json
 from pathlib import Path
 
 import pytest
@@ -17,20 +18,15 @@ from tests.model_tests.case_filtering import get_parametrized_options
 from tests.model_tests.config_types import (
     ModelAccs,
     ModelTasks,
+    ModelTestOpts,
 )
 from tests.model_tests.model_builders.utils import build_server_args_from_diff_accelerations
-from tests.model_tests.model_settings import DIFFUSION_TEST_SETTINGS
+from tests.model_tests.model_settings import MODEL_TEST_SETTINGS
 from tests.model_tests.task_runners import (
-    run_and_validate_online_determinism,
-    run_and_validate_online_image_edits,
-    run_and_validate_online_image_to_image_request,
-    run_and_validate_online_image_to_video_request,
-    run_and_validate_online_multi_output,
-    run_and_validate_online_text_to_audio_request,
-    run_and_validate_online_text_to_image_request,
-    run_and_validate_online_text_to_video_request,
+    TASK_RUNNERS,
+    run_online_determinism,
+    run_online_multi_output,
 )
-from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
 # NOTE: Hardware and model type marks are added dynamically based on test requirements and model type
 pytestmark = [pytest.mark.xdist, pytest.mark.usefixtures("diffusion_master_port")]
@@ -53,9 +49,33 @@ def _disable_global_gpu_cleanup_for_parallel_workers(
         monkeypatch.setattr("tests.helpers.runtime.cleanup_test_environment", lambda: None)
 
 
+def get_server_args(
+    model_name: str,
+    settings: ModelTestOpts,
+    supported_tasks: list[ModelTasks],
+    accelerations: list[ModelAccs] | None,
+) -> list[str]:
+    server_args = build_server_args_from_diff_accelerations(accelerations)
+    # Global --enforce-eager is ambiguous when multiple stages own it.
+    presets = settings.sampling_params or {}
+    stage_counts = {len(presets[task]) if task in presets else 1 for task in supported_tasks}
+    assert len(stage_counts) == 1 and 0 not in stage_counts, (
+        f"Inconsistent stage counts for {model_name}: {stage_counts}"
+    )
+    num_stages = stage_counts.pop()
+    if num_stages > 1:
+        overrides = {i: {"enforce_eager": True} for i in range(num_stages)}
+        server_args.extend(["--stage-overrides", json.dumps(overrides)])
+    else:
+        server_args.append("--enforce-eager")
+    if settings.checkpoint_filename is not None:
+        server_args.extend(["--model-class-name", model_name])
+    return server_args
+
+
 @pytest.mark.parametrize(
     "model_name,accelerations,supported_tasks,check_multioutput,check_determinism",
-    get_parametrized_options(DIFFUSION_TEST_SETTINGS, online=True),
+    get_parametrized_options(MODEL_TEST_SETTINGS, online=True),
 )
 def test_online_on_supported_tasks(
     model_name: str,
@@ -68,13 +88,12 @@ def test_online_on_supported_tasks(
     subtests,
 ):
     """Smoke test: start a tiny model server and run each supported task via the API."""
+    settings = MODEL_TEST_SETTINGS[model_name]
     model_path = tiny_model_paths[model_name]
-    server_args = build_server_args_from_diff_accelerations(accelerations)
-    server_args.append("--enforce-eager")
-    settings = DIFFUSION_TEST_SETTINGS[model_name]
     if settings.checkpoint_filename is not None:
         model_path = str(Path(model_path) / settings.checkpoint_filename)
-        server_args.extend(["--model-class-name", model_name])
+
+    server_args = get_server_args(model_name, settings, supported_tasks, accelerations)
 
     with OmniServer(model_path, server_args) as server:
         # TODO: We may want to revisit run_level validation here,
@@ -89,33 +108,7 @@ def test_online_on_supported_tasks(
         )
         for task_type in supported_tasks:
             with subtests.test(msg=task_type.value):
-                if task_type == ModelTasks.TEXT_TO_IMAGE:
-                    run_and_validate_online_text_to_image_request(server, client)
-                elif task_type == ModelTasks.IMAGE_TO_IMAGE:
-                    run_and_validate_online_image_to_image_request(server, client)
-                    max_multimodal_image_inputs = (
-                        get_diffusion_model_metadata(model_name).max_multimodal_image_inputs or 1
-                    )
-                    image_counts = [1]
-                    if max_multimodal_image_inputs != 1:
-                        image_counts.append(max_multimodal_image_inputs)
-                    image_counts.append(max_multimodal_image_inputs + 1)
-                    for num_images in image_counts:
-                        with subtests.test(api="/v1/images/edits", num_images=num_images):
-                            run_and_validate_online_image_edits(
-                                server,
-                                client,
-                                num_images=num_images,
-                                max_multimodal_image_inputs=max_multimodal_image_inputs,
-                            )
-                elif task_type == ModelTasks.TEXT_TO_VIDEO:
-                    run_and_validate_online_text_to_video_request(server, client)
-                elif task_type == ModelTasks.IMAGE_TO_VIDEO:
-                    run_and_validate_online_image_to_video_request(server, client)
-                elif task_type == ModelTasks.TEXT_TO_AUDIO:
-                    run_and_validate_online_text_to_audio_request(server, client)
-                else:
-                    raise ValueError(f"Task type {task_type} is not yet supported")
+                TASK_RUNNERS[task_type].online(server, client, model_name)
 
         # NOTE: For now, we only check determinism + multi output for the base case,
         # since checking it on every extra acceleration configuration is redundant
@@ -123,8 +116,8 @@ def test_online_on_supported_tasks(
         if check_determinism:
             for task_type in supported_tasks:
                 with subtests.test(msg=f"determinism[{task_type}]"):
-                    run_and_validate_online_determinism(server, client, task_type)
+                    run_online_determinism(server, client, task_type)
         if check_multioutput:
             for task_type in supported_tasks:
                 with subtests.test(msg=f"multi_output[{task_type}]"):
-                    run_and_validate_online_multi_output(server, client, task_type)
+                    run_online_multi_output(server, client, task_type)

@@ -100,8 +100,8 @@ def tiny_bagel_builder() -> str:
     # Save the ema tensors; the easiest way to create this is
     # through the vLLM module, so we need to stub the parallel
     # state and create a vllm config context.
-    stub_vllm_parallel_state()
-    ema_state_dict = build_bagel_ema_state_dict(model_dir)
+    with stub_vllm_parallel_state():
+        ema_state_dict = build_bagel_ema_state_dict(model_dir)
     save_file(ema_state_dict, model_dir_path / "ema.safetensors")
     torch.set_default_dtype(prev_dtype)
     return model_dir
@@ -119,7 +119,7 @@ def _build_tiny_qwen3_omni(*, enable_audio_output: bool) -> str:
     model.save_pretrained(model_dir)
     snapshot_download(
         model_id,
-        allow_patterns=["tokenizer*", "merges.txt", "vocab.json", "preprocessor_config.json"],
+        allow_patterns=["tokenizer*", "merges.txt", "vocab.json", "preprocessor_config.json", "chat_template*"],
         local_dir=model_dir,
     )
     return model_dir
@@ -164,20 +164,20 @@ def tiny_qwen3_tts_builder() -> str:
         "Qwen3TTSForConditionalGeneration",
         Qwen3TTSTalkerForConditionalGeneration,
     )
-    stub_vllm_parallel_state()
-    vllm_config = get_vllm_config(model_dir, trust_remote_code=True)
-    with set_current_vllm_config(vllm_config):
-        model = Qwen3TTSTalkerForConditionalGeneration(vllm_config=vllm_config, prefix="")
-    sd = model.state_dict()
-    talker_state_dict = unfuse_packed_state_dict(sd, Qwen3ForCausalLM.packed_modules_mapping)
-    # We need to reverse map the vLLM module mapping to get the original dict format back
-    talker_state_dict = map_vllm_weights_to_hf(
-        talker_state_dict,
-        Qwen3TTSTalkerForConditionalGeneration,
-    )
+    with stub_vllm_parallel_state():
+        vllm_config = get_vllm_config(model_dir, trust_remote_code=True)
+        with set_current_vllm_config(vllm_config):
+            model = Qwen3TTSTalkerForConditionalGeneration(vllm_config=vllm_config, prefix="")
+        sd = model.state_dict()
+        talker_state_dict = unfuse_packed_state_dict(sd, Qwen3ForCausalLM.packed_modules_mapping)
+        # We need to reverse map the vLLM module mapping to get the original dict format back
+        talker_state_dict = map_vllm_weights_to_hf(
+            talker_state_dict,
+            Qwen3TTSTalkerForConditionalGeneration,
+        )
 
-    # Ensure that the checkpoint is valid by making sure it's reloadable
-    model.load_weights(talker_state_dict.items())
+        # Ensure that the checkpoint is valid by making sure it's reloadable
+        model.load_weights(talker_state_dict.items())
     save_file(talker_state_dict, model_dir_path / "model.safetensors")
 
     torch.set_default_dtype(prev_dtype)

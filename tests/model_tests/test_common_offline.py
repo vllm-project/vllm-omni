@@ -10,16 +10,14 @@ from tests.model_tests.config_types import (
     ModelAccs,
     ModelTasks,
 )
+from tests.model_tests.model_builders.model_params import get_sampling_params
 from tests.model_tests.model_builders.utils import build_omni_from_diff_accelerations
-from tests.model_tests.model_settings import DIFFUSION_TEST_SETTINGS
+from tests.model_tests.model_settings import MODEL_TEST_SETTINGS
 from tests.model_tests.task_runners import (
-    run_and_validate_determinism,
-    run_and_validate_image_to_image_request,
-    run_and_validate_image_to_video_request,
-    run_and_validate_multi_output,
-    run_and_validate_text_to_audio_request,
-    run_and_validate_text_to_image_request,
-    run_and_validate_text_to_video_request,
+    TASK_RUNNERS,
+    OfflineTaskInputs,
+    run_determinism,
+    run_multi_output,
 )
 
 # NOTE: Hardware and model type marks are added dynamically based on test requirements and model type
@@ -28,7 +26,7 @@ pytestmark = [pytest.mark.xdist, pytest.mark.usefixtures("diffusion_master_port"
 
 @pytest.mark.parametrize(
     "model_name,accelerations,supported_tasks,check_multioutput,check_determinism,check_i2v_t2v_divergence",
-    get_parametrized_options(DIFFUSION_TEST_SETTINGS),
+    get_parametrized_options(MODEL_TEST_SETTINGS),
 )
 def test_pipeline_on_supported_tasks(
     model_name,
@@ -50,7 +48,7 @@ def test_pipeline_on_supported_tasks(
     # since starting the server can take 10+ seconds, even for tiny models.
     #
     # NOTE: Be sure to install pytest-subtests if you're running on pytest < 9
-    settings = DIFFUSION_TEST_SETTINGS[model_name]
+    settings = MODEL_TEST_SETTINGS[model_name]
     model_path = tiny_model_paths[model_name]
     model_kwargs = {}
     if settings.checkpoint_filename is not None:
@@ -64,32 +62,23 @@ def test_pipeline_on_supported_tasks(
         enforce_eager=True,
         **model_kwargs,
     )
+
     try:
         for task_type in supported_tasks:
+            inputs = OfflineTaskInputs(
+                omni=omni,
+                sampling_params=get_sampling_params(settings, task_type, omni.num_stages),
+                prompt_formatter=settings.prompt_formatter,
+                check_i2v_t2v_divergence=check_i2v_t2v_divergence,
+            )
             with subtests.test(msg=task_type.value):
-                if task_type == ModelTasks.TEXT_TO_IMAGE:
-                    run_and_validate_text_to_image_request(omni)
-                elif task_type == ModelTasks.IMAGE_TO_IMAGE:
-                    run_and_validate_image_to_image_request(omni)
-                elif task_type == ModelTasks.TEXT_TO_VIDEO:
-                    run_and_validate_text_to_video_request(omni)
-                elif task_type == ModelTasks.IMAGE_TO_VIDEO:
-                    run_and_validate_image_to_video_request(omni, check_t2v_divergence=check_i2v_t2v_divergence)
-                elif task_type == ModelTasks.TEXT_TO_AUDIO:
-                    run_and_validate_text_to_audio_request(omni)
-                else:
-                    raise ValueError(f"Task type {task_type} is not yet supported")
+                TASK_RUNNERS[task_type].offline(inputs)
 
-        # NOTE: For now, we only check determinism + multi output for the base case,
-        # since checking it on every extra acceleration configuration is redundant
-        # (see case_filtering).
-        if check_determinism:
-            for task_type in supported_tasks:
+            if check_determinism:
                 with subtests.test(msg=f"determinism[{task_type}]"):
-                    run_and_validate_determinism(omni, task_type)
-        if check_multioutput:
-            for task_type in supported_tasks:
+                    run_determinism(inputs, task_type)
+            if check_multioutput:
                 with subtests.test(msg=f"multi_output[{task_type}]"):
-                    run_and_validate_multi_output(omni, task_type)
+                    run_multi_output(inputs, task_type)
     finally:
         omni.close()

@@ -270,7 +270,7 @@ def stub_vllm_parallel_state():
         is_first_rank=True,
         is_last_rank=True,
     )
-    ps._TP = ps._PP = fake
+    return patch.multiple(ps, _TP=fake, _PP=fake)
 
 
 def unfuse_packed_state_dict(

@@ -14,6 +14,10 @@ from typing import Any, NamedTuple, TypeAlias
 
 from pytest import MarkDecorator
 
+from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams, OmniTextPrompt
+
+PromptFormatter: TypeAlias = Callable[[OmniTextPrompt, str], OmniPromptType]
+
 # All builder funcs take no params and return a path
 TinyDiffusionBuilder: TypeAlias = Callable[[], str]
 
@@ -48,7 +52,7 @@ class ModelTasks(StrEnum):
     TEXT_TO_TEXT = auto()
     MM_TO_TEXT = auto()  # Text + Other Modalities
     TEXT_TO_IMAGE = auto()
-    IMAGE_TO_IMAGE = auto()
+    IMAGE_TO_IMAGE = auto()  # Online coverage includes chat completions and /v1/images/edits
     IMAGE_TO_VIDEO = auto()
     TEXT_TO_VIDEO = auto()
     TEXT_TO_AUDIO = auto()
@@ -128,6 +132,12 @@ class ModelTestOpts(NamedTuple):
     # Optional engine startup deadline for offline tests whose cold initialization
     # is known to exceed the default on supported hardware.
     offline_init_timeout_s: int | None = None
+
+    prompt_formatter: PromptFormatter | None = None
+
+    # Overrides for model tasks to sampling params, since multistage models
+    # should be able to customized these in a way that makes sense.
+    sampling_params: dict[ModelTasks, list[OmniSamplingParams]] | None = None
 
 
 ### Maps all descriptors to omni init settings
