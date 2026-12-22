@@ -5463,7 +5463,6 @@ class MiniMaxH3Pipeline(
                 to_cpu=True,
                 stage_durations=stage_durations,
             )
-        # Retain the standalone model_loaded.vae_decoder=false latent output.
         return DiffusionOutput(
             output={
                 "payload": {"trajectory": {"latents": {"video": video_latents, "audio": audio_latents}}},

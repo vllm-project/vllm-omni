@@ -689,8 +689,6 @@ class DiffusionEngine:
             )
 
         if output.media is None and output.output is None:
-            # Intermediate diffusion stages can publish conditioning or
-            # latents in custom_output without emitting media.
             custom_output = output.custom_output or {}
             if not custom_output:
                 logger.warning("Output is None, returning empty OmniRequestOutput")

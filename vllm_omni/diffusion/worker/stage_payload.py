@@ -81,7 +81,6 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         payload_keys = expected_keys or (handle.get("payload_keys", ()) if handle is not None else ())
         optional_keys = set(self.od_config.stage_input_optional_payload_keys or ())
         required_keys = tuple(name for name in payload_keys if name not in optional_keys)
-        # The generic handoff forwards inline outputs at the top level.
         inline = {name: prompt.pop(name) for name in payload_keys if prompt.get(name) is not None}
         complete_inline = handle is None and bool(inline) and all(name in inline for name in required_keys)
 

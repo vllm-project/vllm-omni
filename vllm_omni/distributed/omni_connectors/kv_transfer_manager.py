@@ -510,8 +510,6 @@ class OmniKVTransferManager:
             }
         manager = cls._create(omni_kv, async_prefetch=async_prefetch)
         if receives_shm_payloads:
-            # The producer checks peer visibility before the first request
-            # reaches this synchronous receiver.
             _ = manager.connector
         return manager
 

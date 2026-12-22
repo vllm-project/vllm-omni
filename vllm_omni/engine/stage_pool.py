@@ -2354,8 +2354,6 @@ class StagePool:
                     return
                 try:
                     if self._release_diffusion_stage_payloads:
-                        # The release is queued behind the current DiT execution,
-                        # which can outlast the utility RPC timeout.
                         await cast(StagePoolDiffusionClient, client).collective_rpc_async(
                             "release_stage_payloads", args=(ids,)
                         )

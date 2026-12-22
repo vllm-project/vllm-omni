@@ -320,6 +320,13 @@ components. For example, `DIFFUSE` returns latents on a `FULL` stage.
 generation and decode path, including worker-side MP4 encoding.
 MiniMax H3 runs its encoder in the LLM-AR engine. Its diffusion stages
 use the shared operators for DiT generation and video/audio VAE decoding.
+Wan VACE keeps its native `FORWARD` path because generic `DIFFUSE` operators
+do not provide its VACE-specific conditioning.
+
+Diffusion stages pass conditioning and latents inline or through connector
+handles. The receiver initializes shared-memory endpoints before processing
+requests so the sender can resolve its peer. The producer reclaims unread
+payloads when a request terminates, after queued DiT work completes.
 
 ## Request state and identity
 

@@ -379,7 +379,6 @@ def test_synchronous_shm_receiver_is_visible_before_first_request():
     from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
 
     scope = uuid4().hex
-    # Stage 1 receives stage 0's payload while configured as the sender for stage 2.
     config = SimpleNamespace(
         stage_id=1,
         stage_input_payload_keys=("encoder_output",),
