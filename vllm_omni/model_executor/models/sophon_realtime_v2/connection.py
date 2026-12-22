@@ -89,10 +89,19 @@ def deployment_of(engine: Any) -> Deployment:
     return Deployment(engine)
 
 
+def mapping(value: object) -> Mapping[str, Any]:
+    """A field a client sent as an object, or an empty one when it sent something else."""
+    return value if isinstance(value, Mapping) else {}
+
+
 def decode_image(value: object) -> bytes:
     if not isinstance(value, str) or not value:
         raise ValueError("image must be base64 text or a data URL")
-    data = base64.b64decode(value.split(",", 1)[1] if value.startswith("data:") else value, validate=True)
+    if value.startswith("data:"):
+        header, comma, value = value.partition(",")
+        if not comma:
+            raise ValueError("an image data URL needs a comma before its data")
+    data = base64.b64decode(value, validate=True)
     if len(data) > MAX_IMAGE_BYTES:
         raise ValueError("image is too large")
     return data
@@ -154,13 +163,19 @@ class SophonRealtimeV2Connection(RealtimeConnection):
         if kind == "input_audio_buffer.append":
             await self.hear(event.get("audio"))
         elif kind == "session.update":
-            self.update(event.get("session") or {})
+            values = event.get("session") or {}
+            if not isinstance(values, Mapping):
+                raise ValueError("session.update needs a session object")
+            self.update(values)
             await self.send_json({"type": "session.updated", "session": self.config})
         elif kind == "input_image_buffer.append":
             self.session.show(decode_image(event.get("image")))
         elif kind == "input_image_buffer.clear":
             self.session.image = None
         elif kind == "input_audio_buffer.clear":
+            await self.session.clear()
+            # The resampler's history is audio that was cleared too.
+            self.resampler = None
             await self.send_json({"type": "input_audio_buffer.cleared"})
         elif kind == "conversation.item.create":
             item = event.get("item") or {}
@@ -192,15 +207,15 @@ class SophonRealtimeV2Connection(RealtimeConnection):
         """Applies a session.update; the session's own engine options come in extra_body (or sglang) as engine."""
         extra = values.get("extra_body") or values.get("sglang") or {}
         extra = extra if isinstance(extra, Mapping) else {}
-        audio = values.get("audio") if isinstance(values.get("audio"), Mapping) else {}
-        rate = ((audio.get("input") or {}).get("format") or {}).get("rate")
+        audio = mapping(values.get("audio"))
+        rate = mapping(mapping(audio.get("input")).get("format")).get("rate")
         if rate is not None:
             if rate not in INPUT_RATES_HZ:
                 raise ValueError(f"input rate must be one of {INPUT_RATES_HZ}")
             if rate != self.input_rate:
                 self.input_rate, self.resampler = int(rate), None
             self.config["audio"]["input"]["format"]["rate"] = self.input_rate
-        voice = extra.get("voice") or values.get("voice") or ((audio.get("output") or {}).get("voice"))
+        voice = extra.get("voice") or values.get("voice") or mapping(audio.get("output")).get("voice")
         if isinstance(voice, str) and voice:
             voice = self.voices.voice(voice, self.session.voice)
             self.config["voice"] = voice

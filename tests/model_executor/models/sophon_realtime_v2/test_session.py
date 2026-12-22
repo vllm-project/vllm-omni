@@ -185,3 +185,45 @@ def test_a_short_sound_does_not_stop_a_say() -> None:
     events = asyncio.run(run())
     # A cough is shorter than barge_ms: the say goes on.
     assert of(events, "response.done")[0]["response"]["status"] == "completed"
+
+
+def test_a_cleared_input_buffer_drops_the_audio_whose_turn_was_not_taken() -> None:
+    brain = FakeBrain("Hello there.")
+
+    async def run():
+        events: list[dict] = []
+        session = make_session(brain, events, "You are Ada.")
+        # Append, clear, append: the first utterance and a partial frame are dropped before the turn is taken.
+        # The cleared audio is louder, so the reply's audio shows whether any of it got through.
+        await stream(session, np.concatenate([quiet(0.3), 3 * voice(0.4)]))
+        await session.hear(3 * voice(0.005))
+        await session.clear()
+        assert len(session.pending) == 0
+        await stream(session, np.concatenate([quiet(0.3), voice(1.0), quiet(0.8)]))
+        await asyncio.sleep(0.3)
+        await session.close()
+        return events
+
+    events = asyncio.run(run())
+    assert len(of(events, "response.done")) == 1
+    # The reply heard only the audio sent after the clear.
+    heard = brain.conversations[0].user
+    assert 1.0 <= len(heard) / 16000 < 1.7
+    assert np.abs(heard).max() < 0.2
+
+
+def test_a_clear_after_the_last_append_leaves_no_turn() -> None:
+    brain = FakeBrain("Hello there.")
+
+    async def run():
+        events: list[dict] = []
+        session = make_session(brain, events)
+        await stream(session, np.concatenate([quiet(0.3), voice(1.0)]))
+        await session.clear()
+        await stream(session, quiet(2.5))
+        await session.close()
+        return events
+
+    events = asyncio.run(run())
+    assert of(events, "response.created") == []
+    assert brain.conversations == []

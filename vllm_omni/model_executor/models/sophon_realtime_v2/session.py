@@ -566,6 +566,12 @@ class SophonV2Session:
         for action in self.policy.cancel("client_cancelled"):
             await self.carry_out([action])
 
+    async def clear(self) -> None:
+        """input_audio_buffer.clear: the audio not yet in a taken turn is discarded (the part of a frame not yet
+        heard, the utterance and its pre-roll), with the reply begun on it."""
+        self.pending = np.zeros(0, np.float32)
+        await self.carry_out(self.policy.clear())
+
     async def close(self) -> None:
         self.is_closed = True
         tasks = list(self.tasks)
