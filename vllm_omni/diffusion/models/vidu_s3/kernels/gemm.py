@@ -6,6 +6,7 @@
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
@@ -692,11 +693,15 @@ def _w4a8_quantize_rows_kernel(
     K: tl.constexpr,
     PADDED_K: tl.constexpr,
     BLOCK: tl.constexpr,
+    APPLY_GELU: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK)
     values = tl.load(X + row.to(tl.int64) * K + columns, columns < K, other=0).to(tl.float32)
-    inverse = tl.load(INV_SMOOTH + columns, columns < K, other=0)
+    if APPLY_GELU:
+        gelu_f32 = 0.5 * values * (1.0 + libdevice.erf(values * 0.7071067811865476))
+        values = gelu_f32.to(X.dtype.element_ty).to(tl.float32)
+    inverse = tl.load(INV_SMOOTH + columns, columns < K, other=0.0)
     values = values * inverse
     scale = tl.maximum(tl.max(tl.abs(values), axis=0), 1.0e-8) * (1.0 / 127.0)
     quantized = libdevice.nearbyint(tl.div_rn(values, scale))
@@ -895,7 +900,7 @@ if not current_omni_platform.is_musa():
     )(_packed_matmul)
 
 
-def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
+def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor, *, apply_gelu: bool = False) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
     padded_k = inv_smooth.shape[0]
     quantized = torch.empty((m, padded_k), device=flat.device, dtype=torch.int8)
@@ -910,6 +915,7 @@ def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tenso
             k,
             padded_k,
             block,
+            apply_gelu,
             num_warps=8 if block >= 8192 else 4,
             enable_fp_fusion=False,
         )
@@ -1049,8 +1055,10 @@ def w4a8_linear(
     group_scale: Tensor,
     channel_scale: Tensor,
     inv_smooth: Tensor,
+    *,
+    apply_gelu: bool = False,
 ) -> Tensor:
-    """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
+    """Optionally apply GELU before inverse smoothing and rowwise A8 quantization."""
     if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
@@ -1083,10 +1091,12 @@ def w4a8_linear(
     if x.device.type == "npu" and m:
         from vllm_omni.platforms.npu.models.vidu_s3 import w4a8_linear as npu_w4a8_linear
 
+        if apply_gelu:
+            flat = F.gelu(flat)
         return npu_w4a8_linear(flat, weight, group_scale, channel_scale, inv_smooth).reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):
-            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
+            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth, apply_gelu=apply_gelu)
             _packed_matmul_into(quantized, row_scale, weight, group_scale, channel_scale, output)
     return output.reshape(*x.shape[:-1], n)

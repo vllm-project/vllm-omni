@@ -246,6 +246,50 @@ def offload_model_config(monkeypatch):
     return config
 
 
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, True),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, True),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"]}}, False),
+        (
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["dit"],
+                    "layer_options": {"dit": {"weight_transfer": "allgather"}},
+                }
+            },
+            False,
+        ),
+        ({"additional_config": {"minimax_h3_file_backed_offload": True}}, False),
+        ({"use_hsdp": True}, False),
+    ],
+    ids=["resident", "text-only", "dit-and-text", "dit-allgather", "file-backed", "hsdp"],
+)
+def test_input_exchange_requires_resident_dit(offload_model_config, monkeypatch, options, expected):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig
+
+    config = offload_model_config
+    config.model_class_name = "MiniMaxH3Pipeline"
+    config.cache_config = {}
+    config.lora_path = None
+    config.additional_config = options.get("additional_config", {})
+    config.diffusion_offload_config = options.get("diffusion_offload_config")
+    config.parallel_config = DiffusionParallelConfig(ulysses_degree=2, data_parallel_size=1)
+    config.parallel_config.use_hsdp = options.get("use_hsdp", False)
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(h3.current_omni_platform, "is_npu", lambda: True)
+    device = Mock()
+    device.get_device_name.return_value = "Ascend910_9392"
+    monkeypatch.setattr(torch, "npu", device, raising=False)
+    model = h3.MiniMaxH3DiTModel(config, quant_config=SimpleNamespace(get_name=lambda: "int8"))
+    assert model._use_input_exchange is expected
+    assert device.current_device.called is expected
+
+
 @pytest.fixture
 def image_dlo_adaln_config(offload_model_config, monkeypatch):
     config = offload_model_config

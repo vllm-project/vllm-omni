@@ -1,14 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Transactional PCM buffering for committed Qwen speech turns."""
+"""Qwen duplex image normalization and transactional PCM buffering."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from io import BytesIO
 
 import pybase64 as base64
+from PIL import Image
+from vllm.multimodal.image import open_image
 
 from vllm_omni.engine.duplex.plugin import PcmAppendBuffer, PcmAppendReservation
+
+
+def decode_image(url: str) -> Image.Image:
+    """Normalize a local input_image for both answering and summarization."""
+    header, separator, encoded = url.partition(",")
+    if not separator or not header.startswith("data:image/") or not header.endswith(";base64"):
+        raise ValueError("Qwen visual history requires base64 image data URLs")
+    with open_image(BytesIO(base64.b64decode(encoded, validate=True))) as image:
+        image.thumbnail((448, 448))
+        return image.convert("RGB")
 
 
 @dataclass
