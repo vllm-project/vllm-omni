@@ -438,3 +438,34 @@ def test_runtime_entry_failure_restores_preceding_settings(graph_runtime, monkey
     assert npu.config.allow_internal_format
     assert torch.are_deterministic_algorithms_enabled() == initial
     assert torch.is_deterministic_algorithms_warn_only_enabled() == initial_warn
+
+
+def test_vit_fused_ops_flag_requires_boolean():
+    model = _model()
+    original_forward = model.forward
+    with pytest.raises(ValueError, match="npu_vae_vit_fused_ops must be a bool"):
+        adapter.apply_minimax_h3_image_graphs(_model(), _config(npu_vae_vit_fused_ops="true"))
+    assert model.forward == original_forward
+
+
+def test_default_does_not_install_vit_fused_ops(graph_runtime, monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.ops.vae import image_vit_npu
+
+    calls = []
+    monkeypatch.setattr(image_vit_npu, "install_h3_image_vae_npu_ops", lambda vae: calls.append(vae) or True)
+    adapter.apply_minimax_h3_image_graphs(_model(), _config())
+    assert calls == []
+
+
+@pytest.mark.parametrize("graphs", [False, True])
+def test_vit_fused_ops_flag_installs_in_eager_and_graph_modes(graph_runtime, monkeypatch, graphs):
+    from vllm_omni.diffusion.models.minimax_h3.ops.vae import image_vit_npu
+
+    calls = []
+    monkeypatch.setattr(image_vit_npu, "install_h3_image_vae_npu_ops", lambda vae: calls.append(vae) or True)
+    model = _model()
+    adapter.apply_minimax_h3_image_graphs(
+        model,
+        _config(npu_vae_tile_graph=graphs, npu_vae_vit_fused_ops=True),
+    )
+    assert calls == [model.vae]

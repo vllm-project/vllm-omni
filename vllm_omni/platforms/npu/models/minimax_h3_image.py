@@ -71,6 +71,9 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     disable_jit_compile = additional.get("npu_disable_jit_compile", False)
     if type(disable_jit_compile) is not bool:
         raise ValueError("npu_disable_jit_compile must be a bool")
+    vit_fused_ops = additional.get("npu_vae_vit_fused_ops", False)
+    if type(vit_fused_ops) is not bool:
+        raise ValueError("npu_vae_vit_fused_ops must be a bool")
     enabled = enabled and not od_config.enforce_eager and od_config.enable_cuda_graph_decode
     if enabled:
         reason = None
@@ -124,6 +127,12 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     return original_forward(request)
 
         model.forward = MethodType(runtime_forward, model)
+    if vit_fused_ops:
+        from vllm_omni.diffusion.models.minimax_h3.ops.vae.image_vit_npu import (
+            install_h3_image_vae_npu_ops,
+        )
+
+        install_h3_image_vae_npu_ops(model.vae)
     if not enabled:
         return
     vae = model.vae

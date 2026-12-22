@@ -54,6 +54,18 @@ The A5 kernels can differ from the reference in floating-point rounding.
 Before enabling them by default, validate the full decoded output and agree
 with maintainers on the quality criteria.
 
+For the `MiniMax-H3-Image` 2D ViT VAE decoder (`image_vae.py`), Ascend NPU
+deployments may opt into fused Triton RMSNorm, QKV split + QK-RMSNorm +
+32-dim 2D RoPE + contiguous `BNSD` layout, scaled-residual + RMSNorm, and
+persistent-grid SwiGLU (`triton_vae_swiglu`, falling back to
+`torch_npu.npu_swiglu`) via `--additional-config '{"npu_vae_vit_fused_ops": true}'`
+(implemented in `ops/vae/image_vit_npu.py`, off by default). The installer
+validates every transformer block before patching, preserves FP32 norm/RoPE
+reductions and exact intermediate BF16 rounding boundaries, caches 2D RoPE bases
+and FP32 norm weights with version-checked invalidation, and falls back to the
+reference forward outside its contract. Validated bit-exact (`0 / 50,331,648`
+pixel-value diffs vs `B=32` baseline) on `Ascend910_9362`.
+
 ## Extending platform support
 
 Validation and improvements for other platforms are welcome. A contribution
