@@ -40,7 +40,7 @@
   },
   "latent_patch_size": 2,
   "max_latent_size": 32,
-  "vit_max_num_patch_per_side": 70,
+  "vit_max_num_patch_per_side": 4,
   "connector_act": "gelu_pytorch_tanh",
   "interpolate_pos": false,
   "timestep_shift": 1.0
