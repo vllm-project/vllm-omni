@@ -22,7 +22,7 @@ def silero_factory(model_path: str | None = None):
     from vllm_omni.engine.duplex.vad import SileroStreamingVAD, SileroVADBackendProvider, SileroVADConfig
 
     provider = SileroVADBackendProvider(model_path=model_path)
-    provider.get()  # Fail before accepting sockets if the requested backend is unavailable.
+    provider.get()
     config = SileroVADConfig(prefix_padding_ms=LOOKBACK * PACKET_MS, silence_duration_ms=END_QUIET * PACKET_MS)
 
     def create():
@@ -106,7 +106,6 @@ class Utterance:
     transcript_offset: int = 0
     asr_prefix: asyncio.Task | None = None
 
-    # A rolling model window must never silently replace the beginning of a command.
     segments: list[bytes] = field(default_factory=list)
     tail_voice: int = 0
     overflow: bool = False
@@ -150,7 +149,6 @@ class Utterance:
             if not self.audio:
                 self.audio.extend(b"".join(self.pre))
                 self.pre.clear()
-            # Silero already confirmed the onset. Do not add a second MIN_VOICE delay.
             self.voice = MIN_VOICE if vad and vad.started else self.voice + 1
             self.quiet = 0
         elif not self.audio:

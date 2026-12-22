@@ -70,7 +70,6 @@ class TaskState:
 
     def reviewed(self, result: Review, frame: str) -> "TaskState":
         fact = Observation(self.revision, frame, self.last_device_result, result.text, result.completed)
-        # A review is a fresh snapshot. An empty list explicitly withdraws old claims.
         return replace(
             self,
             evidence=result.text,

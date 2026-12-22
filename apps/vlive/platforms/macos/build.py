@@ -27,7 +27,6 @@ def stage_sources(stage: Path):
     (clients / "__init__.py").touch()
     for name in ("duplex.py", "tool_calls.py", "utils.py"):
         shutil.copyfile(ROOT / "vllm_omni/clients" / name, clients / name)
-    # Preserve nested packages while keeping the server outside the client bundle.
     for package in ("client", "core", "platforms/macos"):
         for file in (LIVE / package).rglob("*.py"):
             if file.name == "build.py" or "__pycache__" in file.parts:

@@ -19,7 +19,6 @@ def effect_key(fn: dict, ui: DesktopState | None = None) -> bytes:
         parsed = dict(window=ui.window_token, focus=ui.focus_token, arguments=parsed)
         arguments = json.dumps(parsed)
     if ui and fn["name"] in OPERATIONS:
-        # Frame-local IDs change even when the requested effect is identical.
         control = ui.target(parsed)
         parsed = dict(app=ui.app, role=control["role"], label=control["label"], path=control.get("path"))
         arguments = json.dumps(parsed)
@@ -34,7 +33,6 @@ def effect_key(fn: dict, ui: DesktopState | None = None) -> bytes:
             "vllm_omni.engine.duplex.session.tool_calls",
         }:
             raise
-        # The isolated Mac bundle omits the engine. Match upstream byte for byte.
         canonical = json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         fingerprint = fn["name"] + "\0" + canonical
     else:

@@ -395,8 +395,6 @@ def test_silero_stream_keeps_prefixes_and_interrupts_only_after_confirmed_speech
 
     async def run():
         events, requests = [], []
-        # Negative loud samples represent noise. Quiet positive speech below
-        # the Mac threshold deliberately separates the two packet clocks.
         detector = vad.SileroStreamingVAD(
             vad.SileroVADConfig(silence_duration_ms=320), frame_scorer=lambda frame: float(frame.mean() > 0)
         )
@@ -438,7 +436,7 @@ def test_silero_stream_keeps_prefixes_and_interrupts_only_after_confirmed_speech
         await feed(8, 0)
         assert session.waiting == "op"
         assert [e["voice_packet"] for e in events if e["type"] == "response.created"] == [88]
-        assert session.last_voice == 97  # The next packet holds an incomplete scoring frame.
+        assert session.last_voice == 97
         await feed(8, -900)
         assert session.waiting == "op" and session.grant_packet == 88
         await feed(4, 800)

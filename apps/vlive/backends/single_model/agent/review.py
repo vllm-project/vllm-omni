@@ -76,7 +76,6 @@ async def observe(s: "AgentSession", pending: AwaitFrame, action: ActionEvidence
                     "unconfirmed", "Paused because the screen kept changing after the action. Outcome unconfirmed."
                 )
                 return
-            # A posted insertion is not safe to replay, even on screenshot-only clients.
             if (
                 action.name == "type_text"
                 or s.ui

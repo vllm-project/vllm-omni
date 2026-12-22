@@ -54,8 +54,6 @@ async def plan(infer, task):
         return Plan.apply(task, result)
     except MissingQuoteError:
         pass
-    # One read-only correction within the original planning timeout. The
-    # application validates the replacement from scratch, including all quotes.
     sources = facts["amendments"] if task.plan else (task.goal, *task.amendments)
     spans = list(
         dict.fromkeys(

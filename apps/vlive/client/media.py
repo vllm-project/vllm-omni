@@ -64,8 +64,6 @@ class Media:
                     async with asyncio.timeout(0.35):
                         stamp, image = await screen.sample(True)
                 except TimeoutError:
-                    # An idle display may produce no complete stream callbacks.
-                    # A new grant or posted action cannot reuse cached pixels.
                     latest = self.gate.latest
                     if (
                         not self.force
@@ -118,7 +116,6 @@ class Media:
                 self.interrupt(False)
             trace("speech_started", packet=index)
         elif not g.voice:
-            # Manual takeover revoked this utterance. Never re-arm on its tail.
             return "."
         if mark in "sv":
             g.voice = index
@@ -134,7 +131,6 @@ class Media:
             trace("audio_ready", packet=index)
 
     async def detect(self, detector, get, packets):
-        # Keep revocation independent of WebSocket backpressure.
         while self.gate.active:
             stamp, chunk = await get()
             if stamp <= self.gate.barrier and not self.gate.voice:

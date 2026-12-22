@@ -328,7 +328,6 @@ def test_manual_stop_for_sensitive_click(monkeypatch, panel):
 
 
 def test_takeover_with_quartz_events(monkeypatch):
-    # Construct real macOS event objects without sending input to other applications.
     appkit = desktop.AppKit
     quartz = desktop.Quartz
     make_event = appkit.NSEvent.eventWithCGEvent_

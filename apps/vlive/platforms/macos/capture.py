@@ -204,8 +204,6 @@ class Screen:
             self.output.latest = None
 
     async def capture_still(self):
-        # Timestamp the request, never the callback. A grant revoked during
-        # capture must invalidate this sample even if the callback arrives later.
         stamp = time.monotonic_ns()
         image = await completion(
             lambda done: ScreenCaptureKit.SCScreenshotManager.captureImageWithFilter_configuration_completionHandler_(

@@ -46,7 +46,6 @@ def test_omni_silero_packet_grid_and_reset():
     vad = pytest.importorskip("vllm_omni.engine.duplex.vad")
 
     def stream():
-        # Three 32 ms frames confirm speech. A 20 ms packet alone never fills a frame.
         config = vad.SileroVADConfig(silence_duration_ms=320)
         return SileroInput(vad.SileroStreamingVAD(config, frame_scorer=lambda frame: float(frame.mean() > 0)))
 

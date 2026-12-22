@@ -25,7 +25,6 @@ from apps.vlive.core.device import UnavailableError
 _WINDOW_KEY = os.urandom(16)
 
 
-# AX hashes alone need not distinguish two fields in the same process.
 _recent_nodes = deque(maxlen=64)
 _node_lock = Lock()
 
@@ -146,8 +145,6 @@ def snapshot(target: Target) -> dict | None:
         if not app:
             return None
         state = Snapshot(app=str(app.localizedName()), controls=[])
-        # A window can be readable while the focused element is still transitioning.
-        # Do not export native handles or reuse an identifier across app restarts.
         current = attr(root, "FocusedUIElement")
         identity = f"{pid}/{node_token(win)}".encode()
         state["window_token"] = hashlib.blake2s(identity, key=_WINDOW_KEY, digest_size=12).hexdigest()

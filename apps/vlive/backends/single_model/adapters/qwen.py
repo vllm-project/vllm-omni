@@ -255,7 +255,6 @@ class QwenAdapter:
         return await qwen_tasks.plan(self.infer, task)
 
     async def classify_segments(self, text: str) -> Transcript:
-        # Keep the original words. The classifier may only return an intent.
         prompt = (
             "Classify this single continuous utterance. Do not act or answer. "
             + qwen_speech.INTENTS
@@ -275,7 +274,6 @@ class QwenAdapter:
         return qwen_speech.decode(dict(text=text, intent=parse_object(msg["content"])["intent"]), True)
 
     async def transcribe_initial(self, pcm: bytes) -> Transcript:
-        # Subclasses may supply their own speech recognizer with the original adapter API.
         if (
             type(self).transcribe is not QwenAdapter.transcribe
             or type(self).transcribe_context is not QwenAdapter.transcribe_context
@@ -313,8 +311,6 @@ class QwenAdapter:
         if choice.get("finish_reason") != "stop" or msg.get("tool_calls"):
             raise ValueError("invalid transcript")
         result = qwen_speech.decode(parse_object(msg["content"]), classify, previous)
-        # A long compound command sometimes comes back as a single action.
-        # Recheck routing without retranscribing or granting a non-request tools.
         if (
             classify
             and result.intent == "action"
@@ -423,7 +419,6 @@ class QwenAdapter:
         body = dict(messages=messages, temperature=0, max_tokens=384)
         tools = request.tools
         if not ui or not ui.frame:
-            # Element operations require IDs from a live accessibility snapshot.
             tools = [tool for tool in tools if tool["function"]["name"] not in OPERATIONS]
         if tools:
             body.update(tools=tools, tool_choice="auto")

@@ -42,7 +42,6 @@ class ActionContract:
         if args.pop("mode", None) != mode or not isinstance(args.get("text"), str) or not args["text"]:
             raise ValueError("edit mode mismatch")
         size = len(args["text"].encode("utf-16-le")) // 2
-        # The device only accepts its original, strictly declared wire arguments.
         bound = dict(call, function=dict(fn, arguments=json.dumps(args)))
         return bound, cls(
             ui.window_token, ui.focus_token, mode, ui.length - ui.selection + size, ui.selection_start + size, 0

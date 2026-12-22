@@ -116,7 +116,6 @@ class SessionModel:
         names = {tool["function"]["name"] for tool in snapshot.tools}
         if ui and "click" in names:
             snapshot.tools.extend(tool for tool in ui.tools() if tool["function"]["name"] not in names)
-        # Resolve read-only paging against the same model input, never as a device effect.
         paging = ui and len(ui.controls) > PAGE_SIZE and "activate_element" in names and "inspect_ui" not in names
         if paging:
             snapshot.tools.append(dict(type="function", function=inspect_tool()))
@@ -142,7 +141,6 @@ class SessionModel:
         audit = getattr(self._adapter, "audit_plan", None)
         if not audit or not task.plan or task.needs_revision:
             return Review("unconfirmed", "Missing the current task requirements or independent review.")
-        # Do not give the verifier the actor's claims, tool history or previous verdicts.
         clean = TaskState(
             task.origin, task.packet, task.goal, revision=task.revision, amendments=task.amendments, plan=task.plan
         )

@@ -65,8 +65,6 @@ class Session:
         if self.media:
             self.media.force = True
         self.results.pending_continuations.clear()
-        # A native task cancelled before its first instruction never enters
-        # batch's cancellation handler. Let it notice the revoked epoch.
         if self.worker and (self.endpoint.gateway or self.current is not None) and not self.worker.cancelling():
             self.worker.cancel()
         if manual:

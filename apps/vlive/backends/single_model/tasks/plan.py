@@ -47,7 +47,6 @@ class Plan:
                 raise ValueError("invalid outcome")
             source = quote(change["quote"])
             if index == 0 and source in limits:
-                # A restriction cannot also authorize a new positive result.
                 continue
             item = Requirement(source, outcome.strip())
             if index == 0:
@@ -58,8 +57,6 @@ class Plan:
             else:
                 raise ValueError("unknown or repeated requirement")
         for value in limits:
-            # Repeating an already grounded constraint adds no authority. Only
-            # new limits need a quote in the current patch.
             if value not in constraints:
                 limit = quote(value)
                 if limit not in constraints:

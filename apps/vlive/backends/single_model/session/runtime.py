@@ -196,8 +196,6 @@ class AgentSession:
             self.tasks.commit(epoch, packet, event["transcript"], event["intent"], event.get("needs_plan", False))
             self.trace_task("turn_committed")
         try:
-            # Capture the source packet before ASR starts. A delayed transcript
-            # must never inherit a newer turn's local desktop grant.
             wire = dict(event, voice_packet=wire_packet, item_id=f"a{wire_packet}")
             wire.pop("needs_plan", None)
             await self.send(wire)
@@ -320,7 +318,6 @@ class AgentSession:
 
     async def publish(self):
         if self.vad_job and self.vad_job is not asyncio.current_task() and self.pending_pcm:
-            # A queued onset may cancel this job. Never cancel the scorer with it.
             await asyncio.shield(self.vad_job)
             if not self.result:
                 return
@@ -347,7 +344,6 @@ class AgentSession:
         await self.emit_text(uuid.uuid4().hex, frame, "No action taken." + message, meta)
 
     def linked(self, frame: str | None) -> bool:
-        # Legacy screenshot clients lack this extension. Once negotiated, never downgrade.
         return not self.linked_frames or bool(
             frame and self.execution.action and self.frame_actions.get(frame) == self.execution.action.response
         )
@@ -531,7 +527,6 @@ class AgentSession:
             self.vad_job.result()
             self.vad_job = None
         self.pending_pcm.append((first, pcm, previous_frame))
-        # Never lose an audio edge or run an unbounded stale detector.
         if (self.packet - self.pending_pcm[0][0]) * PACKET_BYTES > 2 * BYTES_PER_SECOND:
             raise ValueError("VAD backlog exceeded two seconds")
         self.preview_audio()
@@ -557,7 +552,6 @@ class AgentSession:
         self.preview = self.schedule(self.predict_prefix(request, frame, self.packet))
 
     async def predict_prefix(self, request: ModelInput, frame: str, packet: int) -> None:
-        # Speculation never writes a decision, publishes a call or consumes a receipt.
         try:
             with model_scope("decide", packet, frame, speculative=True):
                 decision = await self.model.decide(request)
@@ -573,7 +567,7 @@ class AgentSession:
             first, pcm, previous_frame = self.pending_pcm[0]
             scores = await asyncio.to_thread(self.vad.score, pcm, first)
             if not self.pending_pcm:
-                return  # Cleared or detached while the CPU was scoring.
+                return
             self.pending_pcm.popleft()
             await self.advance_turn(first, pcm, previous_frame, scores)
 
@@ -586,8 +580,6 @@ class AgentSession:
             if activity and (activity.started or activity.stopped) and self.journal:
                 self.journal.record("vad_start" if activity.started else "vad_stop", packet=packet)
             if active:
-                # finish()/blocked() may already have reset the utterance. The
-                # client still clears Gate.sent at every new speech boundary.
                 if self.client_turns and self.tools and activity.started and self.frame_index == previous_frame:
                     self.image = self.ui = None
                 if self.utterance.ended:
@@ -622,8 +614,6 @@ class AgentSession:
             if not self.utterance.consume(chunk, active, self.AUDIO_WINDOW, activity):
                 continue
             if activity and self.vad:
-                # During the trailing pause a new local speech epoch cannot
-                # authorize the previous command, even if Silero is still quiet.
                 if active or (self.grant_packet and 0 < activity.grant_packet - self.grant_packet <= END_QUIET):
                     self.grant_packet = activity.grant_packet
             if self.memory:

@@ -47,7 +47,6 @@ def trace_mode():
 
 
 def metrics(row):
-    # Drop unrecognized fields, including nested payloads, before queueing.
     safe = {key: row[key] for key in ("session_id", "event", "seq", "time_ns")}
     for key in ("generation", "voice_packet", "packet", "status", "epoch"):
         if type(row.get(key)) is int:

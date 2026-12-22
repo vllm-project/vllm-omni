@@ -140,7 +140,6 @@ def test_ws_trace_matches_http_and_device(tmp_path, monkeypatch, mode, silero):
                 from apps.vlive.backends.single_model.session.audio_input import SileroInput
                 from vllm_omni.engine.duplex.vad import SileroStreamingVAD, SileroVADConfig
 
-                # Keep the upstream frame clock and endpoint rules, without requiring model weights in CI.
                 app["make_vad"] = lambda: SileroInput(
                     SileroStreamingVAD(
                         SileroVADConfig(silence_duration_ms=320), frame_scorer=lambda f: float(f.min() > 0)
