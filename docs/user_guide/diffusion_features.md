@@ -38,6 +38,12 @@ Cache methods trade minimal quality for significant speedup. Quality loss is typ
 MiniMax-H3 decode latency. It preserves the video encoder and audio VAE but
 can change generated pixels. Enable it with `additional_config.lightvae_decoder_path`.
 
+#### MiniMax-H3 VAE Encoder Fast Path
+
+The [encoder fast path](diffusion/minimax_h3_vae_encoder_fast_path.md) speeds up
+the Ref2VA / I2VA reference encode on CUDA, ROCm and XPU. It is on by default in
+FP32; `VLLM_OMNI_H3_VAE_ENCODE_BF16=1` adds a faster, lossy bf16 encode.
+
 #### Experimental MiniMax-H3 Reference Isolation
 
 `--kv-isolate` changes MiniMax-H3's bidirectional attention: visual-reference
@@ -220,10 +226,11 @@ The following tables show which models support each feature:
 | Model                        | ⚡TeaCache | ⚡Cache-DiT | 🔀SP (Ulysses & Ring) | 🔀CFG-Parallel | 🔀Tensor-Parallel | Pipeline-Parallel | 🔀HSDP | 💾CPU Offload (Layerwise) | 💾VAE-Patch-Parallel | 💾Quantization | 🔄Step Execution |
 |------------------------------|:---------:|:----------:|:---------------------:|:--------------:|:-----------------:|:-----------------:|:------:|:-------------------------:|:--------------------:|:--------------:|:----------------:|
 | **Wan2.2**                   |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ✅         |   ✅    |             ✅             |  ✅ (encode/decode)   |       ❌        |        ❌         |
-| **Vidu S3 (Mini/Pro)**      |     ❌     |     ❌      | ✅ (Mini, Ulysses only) |       ❌        | ✅ (Pro, TP4)      |         ❌         |   ❌    |             ❌             |       ❌        |       ❌        | ✅ (AR Diffusion) |
+| **Vidu S3 (Mini/Pro)**      |     ❌     |     ❌      | ✅ (Mini, Ulysses only) |       ❌        | ✅ (Pro, TP4)      |         ❌         |   ❌    |             ❌             |  ✅ (Mini, encode/decode)   |       ❌        | ✅ (AR Diffusion) |
 | **ABot-World**               |     ❌     |     ❌      |           ❌           |       ❌        |         ✅         |         ❌         |   ❌    |             ❓             |          ❌           |       ❌        |   ✅ (one request) |
 | **ABot-World 0.5 Iris**      |     ❌     |     ❌      |           ❌           |       ❌        |         ❓         |         ❌         |   ❌    |             ❓             |          ❌           |       ❌        |   ✅ (one request) |
 | **Praxis-1**                 |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
+| **Invoker-Render 1.0**       | ❌ | ❌ | ❓ (Ulysses only) | ❌ | ✅* (TP4) | ❓ | ❓ | ❓ | ❓ | ✅* (FP8) | ✅* (one request) |
 | **Wan2.2-S2V**               |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |  ✅ (encode/decode)   |       ❌        |        ❌         |
 | **Wan2.1-VACE**              |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |      ✅ (decode)      |       ❌        |        ❌         |
 | **LTX-2**                    |     ❌     |     ✅      | ✅ (Ulysses only) |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |      ✅ (decode)      |       ❌        |        ❌         |
@@ -271,8 +278,11 @@ The following tables show which models support each feature:
 > together with distributed layerwise offload, so use one or the other.
 >
 > 7\. Vidu S3 supports one topology per variant: Mini uses Ulysses only
-> (`ulysses_degree` 1, 2 or 4, no ring or allgather), Pro uses TP4 over four
-> GPUs, and any other parallel axis is rejected at construction. Both variants
+> (`ulysses_degree` 1, 2, 4 or 8, no ring or allgather), Pro uses TP4 over four
+> GPUs, and any other parallel axis is rejected at construction. Multi-GPU Mini
+> shards VAE encode and decode spatially when `vae_patch_parallel_size` equals
+> `ulysses_degree`; Pro always shards its VAE over its four TP ranks and requires
+> `vae_patch_parallel_size` to stay at 1. Both variants
 > ship pre-quantized checkpoints (Mini INT8 W8A8, Pro W4A8), so the Quantization
 > column is ❌: vLLM-Omni's online quantization knobs do not apply. The realtime
 > profiles run one active session with AR-Diffusion paged KV and stream each
@@ -280,18 +290,26 @@ The following tables show which models support each feature:
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
 
+> 8\. Invoker-Render uses full forwards for files and step execution for live proxy frames.
+> Earlier H200 runs covered BF16 TP4 file generation and FP8 streaming. The current streaming
+> profiles still need real-weight validation with standard diffusion TP. See the
+> [H200 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/inclusionAI/Invoker-Render-H200.md).
+
 > **Step execution note:** Helios supports single-request step execution only;
 > use `max_num_seqs=1`.
 **Frame Interpolation Support**
 
 - **Supported**: Wan2.2 text-to-video, image-to-video, and TI2V pipelines; SANA-Video-2B native text-to-video and image-to-video pipelines
-- **Not supported**: Wan2.1-VACE, LTX-2, LTX-2.3, LTX-2.5, Helios, HunyuanVideo-1.5, DreamID-Omni, SANA-WM; SANA-Video-2B Diffusers-adapter text-to-video and image-to-video pipelines
+- **Not supported**: Wan2.1-VACE, LTX-2, LTX-2.3, LTX-2.5, Helios, HunyuanVideo-1.5, DreamID-Omni, SANA-WM, Invoker-Render; SANA-Video-2B Diffusers-adapter text-to-video and image-to-video pipelines
 
 ### AudioGen
 
 | Model                 | ⚡TeaCache | ⚡Cache-DiT | 🔀SP (Ulysses & Ring) | 🔀CFG-Parallel | 🔀Tensor-Parallel | 🔀Pipeline-Parallel | 🔀HSDP | 💾CPU Offload (Layerwise) | 💾VAE-Patch-Parallel | 💾Quantization | 🔄Step Execution |
 |-----------------------|:---------:|:----------:|:---------------------:|:--------------:|:-----------------:|:-------------------:|:------:|:-------------------------:|:--------------------:|:--------------:|:----------------:|
+| **LongCat-AudioDiT2-AR-2.5B** | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❓ | ❌ | ❌ | ❌ |
 | **Stable-Audio-Open** |     ✅     |     ❌      |           ❓           |       ❓        |         ❌         |          ❌          |   ✅    |             ✅             |          ❌           |       ✅        |        ❌         |
+
+LongCat-AudioDiT2 uses eager FP32 on A3 for non-streaming speech synthesis and voice cloning. [A3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/meituan-longcat/LongCat-AudioDiT2-AR-2.5B-Ascend-A3.md)
 
 ## Feature Compatibility
 
@@ -352,6 +370,7 @@ The Diffusion Acceleration navigation groups the remaining guides as follows:
 | Compilation | [Regional Compilation](diffusion/regional_compilation.md) |
 | Device graphs | [Denoise Step Graphs](diffusion/denoise_graph.md) |
 | VAE decode | [Wan VAE Decoder Fast Path](diffusion/vae_fast_path.md) |
+| VAE encode | [MiniMax-H3 VAE Encoder Fast Path](diffusion/minimax_h3_vae_encoder_fast_path.md) |
 | Video extension | [Frame Interpolation](diffusion/frame_interpolation.md) |
 | Startup | [Startup and Loading](diffusion/startup_and_loading.md) |
 | Adapters | [LoRA](diffusion/lora.md) |
