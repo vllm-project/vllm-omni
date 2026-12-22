@@ -444,3 +444,16 @@ def test_headless_lock_timeout_leaves_registration_slot_free(launch_runtime, mon
         assert master.get_stage_config(1, timeout_s=1) is not None
     finally:
         master.stop()
+
+
+@pytest.mark.parametrize(("local_dp", "expected"), [(0, set()), (1, {4}), (None, {4, 7})])
+def test_local_lock_selection_uses_local_dp_width(launch_runtime, local_dp, expected):
+    args = {"data_parallel_size": 2, "data_parallel_size_local": local_dp}
+    locked: set[int] = set()
+    visible = "4,7" if local_dp is None else "4"
+    fds = stage_init_utils.acquire_device_locks(0, args, 1, locked, visible_devices=visible)
+    try:
+        assert locked == expected
+        assert len(fds) == len(expected)
+    finally:
+        stage_init_utils.release_device_locks(fds)

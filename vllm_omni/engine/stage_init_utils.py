@@ -1957,22 +1957,14 @@ def acquire_device_locks(
     environment while waiting. When omitted, use the device-control environment.
     Returns list of lock file descriptors that must be released after init.
     """
+    pc = engine_args_dict.get("parallel_config") or engine_args_dict
+    tensor_parallel_size, data_parallel_size, pipeline_parallel_size = _get_local_llm_parallel_sizes(None, pc)
+    if data_parallel_size == 0:
+        return []
     physical_devices = resolve_lock_device_ids(visible_devices)
-    if "parallel_config" in engine_args_dict:
-        pc = engine_args_dict["parallel_config"]
-        tensor_parallel_size = pc.get("tensor_parallel_size", 1)
-        pipeline_parallel_size = pc.get("pipeline_parallel_size", 1)
-        data_parallel_size = pc.get("data_parallel_size", 1)
-        prefill_context_parallel_size = pc.get("prefill_context_parallel_size", 1)
-        sequence_parallel_size = pc.get("sequence_parallel_size", 1)
-        cfg_parallel_size = pc.get("cfg_parallel_size", 1)
-    else:
-        tensor_parallel_size = engine_args_dict.get("tensor_parallel_size", 1)
-        pipeline_parallel_size = engine_args_dict.get("pipeline_parallel_size", 1)
-        data_parallel_size = engine_args_dict.get("data_parallel_size", 1)
-        prefill_context_parallel_size = engine_args_dict.get("prefill_context_parallel_size", 1)
-        sequence_parallel_size = 1
-        cfg_parallel_size = 1
+    prefill_context_parallel_size = _get_attr_or_item(pc, "prefill_context_parallel_size", 1)
+    sequence_parallel_size = _get_attr_or_item(pc, "sequence_parallel_size", 1)
+    cfg_parallel_size = _get_attr_or_item(pc, "cfg_parallel_size", 1)
 
     num_devices_per_stage = (
         tensor_parallel_size
