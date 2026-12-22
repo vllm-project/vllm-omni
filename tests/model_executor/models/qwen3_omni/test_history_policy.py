@@ -48,10 +48,11 @@ class Processor:
         return {"input_ids": [list(range(count))]}
 
 
-def runtime(name="incremental", **limits):
-    result = QwenHistoryRuntime(name, limits)
+def runtime(name="incremental", *, max_model_len=4096, camera_timestamps=False, **limits):
+    limits.setdefault("max_visual_summary_tokens", limits.get("max_dialogue_summary_tokens", 512))
+    result = QwenHistoryRuntime(name, limits, camera_timestamps=camera_timestamps)
     media = MultiModalConfig(limit_per_prompt={"audio": 4, "image": 8})
-    result.bind(Processor(), Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=media))
+    result.bind(Processor(), Mock(spec=ModelConfig, max_model_len=max_model_len, multimodal_config=media))
     return result
 
 
@@ -92,12 +93,11 @@ def seed_summary(state, text):
     state.summary_node_id = node.node_id
 
 
-@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
 @pytest.mark.parametrize("deleted", ["earlier", "question"])
 @pytest.mark.parametrize("owned", [False, True])
-def test_tool_source_survives_history_renumbering(policy, deleted, owned):
+def test_tool_source_survives_history_renumbering(deleted, owned):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
-    owner = plugin._history_runtime = runtime(policy)
+    owner = plugin._history_runtime = runtime()
     config = DuplexSessionConfig(model="test")
     session = DuplexEngineSession(session_id="tool-source", config=config)
     session.register_history_item("earlier", {"role": "user", "content": "Earlier"})
@@ -132,13 +132,12 @@ def test_tool_source_survives_history_renumbering(policy, deleted, owned):
         assert [turn.get("response_id") for turn in inflight] == (["old"] if owned else [])
 
 
-@pytest.mark.parametrize("policy", ["incremental", "bounded_recent"])
 @pytest.mark.parametrize("clipped,late", [(False, False), (True, False), (True, True)])
-def test_active_tool_history_order(policy, clipped, late):
+def test_active_tool_history_order(clipped, late):
     from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn
 
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
-    owner = plugin._history_runtime = runtime(policy)
+    owner = plugin._history_runtime = runtime()
     history = [{"role": "user", "content": "Taipei"}]
     if clipped:
         history.append({"role": "assistant", "content": "x" * 4096})
@@ -182,10 +181,13 @@ def test_active_tool_history_order(policy, clipped, late):
     bound = plugin.bind_inflight_response(submitted, response_id="second")
     if late:
         settled = plugin.runtime_config_after_response(bound, committed=True, response_id="second")
-        assert [turn["messages"] for turn in settled["qwen_completed_tools"]] == [second["messages"]]
+        (exchange,) = settled.tool_exchanges
+        assert (exchange.call.call_id, exchange.output) == ("b", "rain")
+        assert not settled.runtime_config.get("qwen_tool_turns_inflight")
         return
     settled = plugin.runtime_config_after_response(bound, committed=True, response_id="first")
-    assert settled["qwen_tool_turns_inflight"] == [dict(second, response_id="second")]
+    assert settled.runtime_config["qwen_tool_turns_inflight"] == [dict(second, response_id="second")]
+    assert [step.call.call_id for step in settled.tool_exchanges] == ["a"]
 
 
 def text_history(n=20):
@@ -224,7 +226,7 @@ class IdleHistoryPolicy(IncrementalHistoryPolicy):
 
 @pytest.mark.parametrize("system_update", [False, True])
 def test_unavailable_current_audio_cannot_silently_fall_back_to_old_question(system_update):
-    owner = runtime("bounded_recent")
+    owner = runtime()
     state = owner.create_state()
     missing, _ = audio_message(0)
     history = [*text_history(2), missing, {"role": "user", "content": "current budget is 5000"}]
@@ -238,7 +240,7 @@ def test_unavailable_current_audio_cannot_silently_fall_back_to_old_question(sys
 @pytest.mark.parametrize("system_update", [False, True])
 def test_current_mixed_input_survives_too_small_history_media_pool(system_update):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
-    plugin._history_runtime = runtime("bounded_recent", max_audio_bytes=100)
+    plugin._history_runtime = runtime(max_audio_bytes=100)
     message, payload = audio_message(0)
     message["content"].append({"type": "text", "text": "current budget is 5000"})
     state = plugin.create_session_state()
@@ -263,7 +265,7 @@ async def test_configured_media_capacity_triggers_before_sources_are_lost(limit,
     if limit == "bytes_between_item_sizes":
         limits["max_audio_bytes"] = 3 * len(payload["audio"]) // 2
     if tokens:
-        limits.update(recent_tokens=1000000, chunk_tokens=1000)
+        limits.update(compression_trigger_tokens=1000000, dialogue_input_tokens_per_summary=1000)
     plugin._history_runtime = runtime(recent_messages=100, **limits)
     state, history = plugin.create_session_state(), []
     planned = []
@@ -348,6 +350,7 @@ async def test_unchanged_revision_skips_history_work_but_edits_and_progress_reco
         assert plugin.auxiliary_policy(state=state, history_revision=1, history=history) == initial
     assert reconcile.call_count == validate.call_count == work.call_count == 0
     request = await owner.prepare(state.history_policy_state)
+    assert work.call_count == 0
     assert owner.apply(state.history_policy_state, request, completion())
     bind_history(state.history_policy_state, history)
     following = plugin.auxiliary_policy(state=state, history_revision=1, history=history)
@@ -376,6 +379,22 @@ def test_no_pending_work_is_cached_and_new_runtime_revalidates(mocker):
     assert reconcile.call_count == 1
 
 
+def test_equal_audio_item_replacement_does_not_reuse_old_pcm():
+    owner = runtime()
+    state = owner.create_state()
+    first, payload = audio_message(0)
+    sync_history(state, [first])
+    state.retain([((first["content"],), payload)], owner.limits)
+    assert state.audio_for(first) is not None
+    revision = state.snapshot.history_revision
+    replacement, _ = audio_message(0)
+    sync_history(state, [replacement])
+    assert state.snapshot.history_revision == revision
+    assert not state.audio
+    state.retain([((replacement["content"],), payload)], owner.limits)
+    assert owner.foreground(state, {}).current.audio == (payload["audio"],)
+
+
 def test_unchanged_history_reconsiders_new_media_pressure():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     _, payload = audio_message(0)
@@ -391,12 +410,12 @@ def test_unchanged_history_reconsiders_new_media_pressure():
 
 
 def test_foreground_clipping_records_one_degradation_event(caplog):
-    owner = runtime(summary_tokens=32)
+    owner = runtime(max_dialogue_summary_tokens=32)
     state = owner.create_state()
     sync_history(state, text_history(20))
     context = owner.foreground(state, {})
     # Fit the latest turn, but not its predecessor or the summary.
-    latest = replace(context, groups=context.groups[-1:], summary="")
+    latest = replace(context, history=(), summary="")
     rendered = owner.build_foreground(latest, {}, 128)
     owner.max_model_len = len(owner.processor.tokenizer(text=[rendered["prompt"]])["input_ids"][0]) + 128
     context = replace(context, summary="budget 3000 " * 20)
@@ -515,7 +534,7 @@ def test_policy_accepts_images_and_tools_but_rejects_video_files():
 
 @pytest.mark.asyncio
 async def test_expanded_audio_context_limit_and_oversize_batch_progress():
-    owner = runtime(summary_tokens=64, recent_messages=2)
+    owner = runtime(max_dialogue_summary_tokens=64, recent_messages=2)
     state = owner.create_state()
     owner.max_model_len = 400
     owner.processor.audio_tokens = 500
@@ -533,7 +552,12 @@ async def test_expanded_audio_context_limit_and_oversize_batch_progress():
 
 def test_configuration_rejects_nonintegral_and_unbounded_values():
     for value in (0, -1, True, 0.5):
-        for name in ("max_audio_bytes", "audio_summary_trigger_bytes", "recent_tokens", "chunk_tokens"):
+        for name in (
+            "max_audio_bytes",
+            "audio_summary_trigger_bytes",
+            "compression_trigger_tokens",
+            "dialogue_input_tokens_per_summary",
+        ):
             with pytest.raises(ValueError):
                 replace(HistoryLimits(), **{name: value})
 
@@ -565,7 +589,9 @@ async def test_cancelled_preparation_keeps_media_charged_until_cpu_worker_finish
     import threading
 
     owner = runtime(
-        recent_messages=2, max_audio_items=1, **({"recent_tokens": 1, "chunk_tokens": 128} if tokens else {})
+        recent_messages=2,
+        max_audio_items=1,
+        **({"compression_trigger_tokens": 1, "dialogue_input_tokens_per_summary": 128} if tokens else {}),
     )
     state = owner.create_state()
     owner.policy = IdleHistoryPolicy()
@@ -577,10 +603,10 @@ async def test_cancelled_preparation_keeps_media_charged_until_cpu_worker_finish
     entered, release = threading.Event(), threading.Event()
     render = owner._render
 
-    def delayed(*args):
+    def delayed(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return render(*args)
+        return render(*args, **kwargs)
 
     owner._render = delayed
     task = asyncio.create_task(owner.prepare(state, lambda: cache))
@@ -733,7 +759,7 @@ def test_byte_trigger_is_independent_of_legacy_cache(trigger_bytes, pool_bytes, 
     ("policy", "commits", "system_update"),
     [
         *(("incremental", commits, system) for commits, system in [(5, False), (8, False), (10, False), (2, True)]),
-        *((policy, 2, True) for policy in ["recent", "bounded_recent", "full_history"]),
+        *((policy, 2, True) for policy in ["recent", "full_history"]),
     ],
 )
 async def test_consecutive_commits_share_one_source_in_foreground_and_summary(commits, system_update, policy):
@@ -798,7 +824,7 @@ async def test_consecutive_commits_share_one_source_in_foreground_and_summary(co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("policy", ["recent", "bounded_recent", "incremental", "full_history"])
+@pytest.mark.parametrize("policy", ["recent", "incremental", "full_history"])
 @pytest.mark.parametrize("system_update", [False, True])
 async def test_deleted_reply_does_not_rebind_old_audio_to_new_commit(policy, system_update):
     from tests.engine.duplex.test_session_runner import append_audio, tts_output
@@ -918,3 +944,35 @@ async def test_over_limit_audio_turn_preserves_sources_until_history_is_repaired
         assert not memory.omissions
     finally:
         await h.manager.shutdown()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_summary_during_audio_requires_explicit_server_option(enabled):
+    owner = runtime(recent_messages=2)
+    owner.summary_during_audio = enabled
+    state = owner.create_state()
+    history = [{"role": role, "content": "Past event."} for role in ("user", "assistant", "user", "assistant", "user")]
+    sync_history(state, history)
+    first = owner.policy_for(state, history, history_revision=1)
+    cached = owner.policy_for(state, history, history_revision=1)
+    assert first is not None and cached == first
+    assert first.allow_during_response is enabled
+    assert first.after_interaction_stage == (0 if enabled else None)
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    plugin.configure_server(
+        DuplexSessionRuntimeConfig(
+            model_custom_options={
+                "history_policy": "incremental",
+                "history_summary_during_audio": enabled,
+            }
+        )
+    )
+    assert plugin._history_runtime.summary_during_audio is enabled
+    with pytest.raises(DuplexRuntimeConfigError, match="model_custom_options"):
+        plugin.configure_server(
+            DuplexSessionRuntimeConfig(
+                model_custom_options={
+                    "history_summary_during_audio": "true",
+                }
+            )
+        )

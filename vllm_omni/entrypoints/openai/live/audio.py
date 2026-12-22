@@ -18,6 +18,7 @@ import pybase64 as base64
 
 from vllm_omni.entrypoints.openai.live.protocol import LiveProtocolError, unsupported_session_config
 from vllm_omni.protocol.realtime.audio import (
+    G711_RATE_HZ,
     decode_g711_alaw,
     decode_g711_ulaw,
     encode_g711_alaw,
@@ -25,7 +26,6 @@ from vllm_omni.protocol.realtime.audio import (
 )
 from vllm_omni.utils.audio_resample import StreamingAudioResampler
 
-G711_RATE_HZ = 8_000
 PCM_RATES_HZ = (16_000, 24_000)
 DEFAULT_FORMAT: dict[str, Any] = {"type": "audio/pcm", "rate": 24_000}
 # Hard cap on one append; 10 s at 24 kHz PCM16 is 480 KB.

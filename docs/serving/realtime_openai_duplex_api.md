@@ -1,10 +1,10 @@
 # Realtime Audio WebSocket API
 
 This page documents the OpenAI-compatible, turn-based `/v1/realtime` handler.
-It is used on deployments without a native duplex runtime and is selected with
-`duplex=0` on a duplex server. It is distinct from the vLLM-Omni full-duplex
-protocol at `/v1/realtime?duplex=1` and `/v1/duplex`; see
-[Full-Duplex WebSocket API](full_duplex_api.md).
+Turn-based deployments use this handler by default. On a duplex deployment
+with chat enabled, connect to `/v1/realtime?duplex=0` to select it explicitly.
+Session-only deployments return `Realtime API is not available` for this request.
+To require native duplex, use [`/v1/realtime?duplex=1`](full_duplex_api.md).
 
 The handler supports a subset of the OpenAI Realtime GA API, including streamed
 audio input, manual or server VAD turns, text and audio output, and function
@@ -12,9 +12,7 @@ calling.
 
 ## Quick Start
 
-The endpoint is currently only supported for Qwen3-Omni. To start:
-
-Start vLLM-Omni with port `8000` bound to an address reachable from Docker:
+Start Qwen3-Omni with port `8000` bound to an address reachable from Docker:
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8000 --host 0.0.0.0
