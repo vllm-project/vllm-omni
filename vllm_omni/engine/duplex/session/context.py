@@ -115,8 +115,8 @@ class DuplexRunState:
     submitted_unit_ledger_generation: int = 0
     #: Plugin signaled that an ACK clip needs another paced silence frame.
     ack_path_active: bool = False
-    #: Invalidate queued ACK appends across session updates.
-    ack_path_config_generation: int | None = None
+    #: Invalidate queued ACK appends across user session updates.
+    ack_path_config_revision: int | None = None
 
     @property
     def interruption_pending(self) -> bool:

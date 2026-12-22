@@ -135,7 +135,7 @@ _MAX_PENDING_FUNCTION_RESPONSE_BATCHES = 8
 _FAST_PATH_MAX_STEPS = 512
 
 #: Paced ACK frames are bounded independently of client input. The smallest ACK
-#: clip is BOS + phrase + 64 PAD + EOS, so 128 leaves headroom for longer
+#: clip is BOS + phrase + 64 PAD, so 128 leaves headroom for longer
 #: phrases without letting a malformed queue spin forever.
 _ACK_PATH_MAX_STEPS = 128
 

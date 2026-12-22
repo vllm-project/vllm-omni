@@ -581,11 +581,16 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                     )
                 # This metadata is assembled immediately before sample() consumes
                 # one token. More than one token means the ACK needs another
-                # paced frame even if the client's microphone is paused. A
-                # function fast-path frame cannot consume that ACK token, so it
-                # must not charge the ACK budget or request a paced continuation.
+                # paced frame even if the client's microphone is paused. While
+                # publication is pending, sample() cannot consume the final ACK
+                # token yet, so a single remaining token also needs a paced
+                # frame. A function fast-path frame cannot consume that ACK
+                # token, so it must not charge the ACK budget or request a paced
+                # continuation.
+                awaiting_publication = bool(session.get("nvc_awaiting_publication", False))
+                needs_more = remaining > 0 if awaiting_publication else remaining > 1
                 owns_frame = bool(fast_flag.item())
-                ack_continuations.append(torch.tensor([int(remaining > 1 and not owns_frame)], dtype=torch.int64))
+                ack_continuations.append(torch.tensor([int(needs_more and not owns_frame)], dtype=torch.int64))
             if any(bool(flag.item()) for flag in ack_continuations):
                 multimodal_outputs["nvc_ack_continuation"] = ack_continuations
             if len(info_dicts) == 1:

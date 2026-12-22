@@ -603,6 +603,38 @@ def test_sampler_drains_ack_pads_and_releases_the_paced_ack_path() -> None:
     assert session["nvc_tool_ack_queues"] == {"call_1": []}
 
 
+def test_awaiting_publication_keeps_one_ack_token_on_the_paced_path() -> None:
+    import torch
+
+    session = _sampler_session({"call_1": [101]})
+    session["nvc_awaiting_publication"] = True
+    model = _sampler_model(session)
+    model._dtype = torch.float32
+
+    class FunctionHead:
+        def __call__(self, _hidden: object) -> torch.Tensor:
+            return torch.tensor([[12]], dtype=torch.int64)
+
+    model.function_head = FunctionHead()
+    model_outputs = torch.zeros(1, 1, dtype=torch.float32)
+    info = {"request_id": "req-1"}
+    logits = torch.zeros(1, 1000)
+    logits[0, 999] = 10.0
+
+    output = model.make_omni_output(model_outputs, model_intermediate_buffer=[info])
+    assert int(output.multimodal_outputs["nvc_ack_continuation"][0].item()) == 1
+
+    model._duplex_sampling_rows = {0: "req-1"}
+    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
+    sampled = model.sample(logits, None)
+    assert int(sampled.sampled_token_ids[0, 0].item()) == 12
+    assert session["nvc_tool_ack_queues"]["call_1"] == [101]
+
+    session["nvc_awaiting_publication"] = False
+    output = model.make_omni_output(model_outputs, model_intermediate_buffer=[info])
+    assert "nvc_ack_continuation" not in output.multimodal_outputs
+
+
 def test_next_ack_starts_after_a_completed_phrase_leaves_only_pads() -> None:
     import torch
 

@@ -2627,7 +2627,7 @@ class ModelChannel:
             and (session.active_response_id is not None or (self._out.auto_responds() and session.turn_id == turn_id))
         )
         self._ctx.run.ack_path_active = active
-        self._ctx.run.ack_path_config_generation = self._ctx.session.config_generation if active else None
+        self._ctx.run.ack_path_config_revision = self._ctx.session.config_revision if active else None
         return active
 
     def _bootstrap_ack_path(
@@ -2651,7 +2651,7 @@ class ModelChannel:
         ):
             return
         self._ctx.run.ack_path_active = True
-        self._ctx.run.ack_path_config_generation = session.config_generation
+        self._ctx.run.ack_path_config_revision = session.config_revision
         turn_id = model_turn_id if model_turn_id is not None else session.turn_id
         self._ctx.services.spawn(
             self._continue_ack_path(
@@ -2677,7 +2677,12 @@ class ModelChannel:
             return
         if session.active_request_id != request_id or not self._ctx.run.ack_path_active:
             return
-        if self._ctx.run.ack_path_config_generation != session.config_generation:
+        has_pending_ack = getattr(self._ctx.plugin, "has_pending_tool_ack", None)
+        pending = callable(has_pending_ack) and bool(has_pending_ack(session.runtime_config))
+        if not pending:
+            self._ctx.run.ack_path_active = False
+            return
+        if self._ctx.run.ack_path_config_revision != session.config_revision:
             self._ctx.run.ack_path_active = False
             return
         response_id = session.active_response_id

@@ -1564,6 +1564,94 @@ async def test_publication_bootstraps_one_ack_frame_for_calls_in_one_toolcall(mo
 
 
 @pytest.mark.asyncio
+async def test_second_tool_span_does_not_invalidate_ack_pacing(monkeypatch):
+    paced: list[dict[str, object]] = []
+
+    def immediate_deadline(**kwargs):
+        paced.append(kwargs)
+        return 0.0, 0.0
+
+    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        call_a, _ = await expose_function_call(h)
+        assert h.runner.run.ack_path_active is True
+        before = len(h.port.submissions)
+        revision = h.session.config_revision
+
+        decode_a_different_call(h)
+        events: list = []
+        for token_id in (20, 7, 21):
+            metadata = {"nvc_ack_continuation": 1} if token_id == 21 else {}
+            events.extend(await deliver(h, nvc_function_token=[token_id], **metadata))
+        done_calls = [event for event in events if event.type == "response.function_call_arguments.done"]
+        call_b = done_calls[0].call_id
+        assert call_b != call_a
+
+        # B's EOTC notes the ACK continuation before publication bumps the
+        # model-owned config generation. A user-config revision did not change,
+        # so the already-spawned continuation must still schedule its frame.
+        assert h.session.config_revision == revision
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        assert not any(decode_pcm_f32le(submitted_payloads(h)[-1]))
+        assert paced
+        assert set(h.session.runtime_config["nvc_outstanding_tool_calls"]) == {call_a, call_b}
+
+
+@pytest.mark.asyncio
+async def test_abandoning_one_call_preserves_paced_ack_for_the_other(monkeypatch):
+    paced: list[dict[str, object]] = []
+
+    def immediate_deadline(**kwargs):
+        paced.append(kwargs)
+        return 0.0, 0.0
+
+    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_timed_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        real_decode = h.tokenizer.decode
+
+        def two_calls(ids, **kwargs):
+            if list(ids) == [7]:
+                return json.dumps(
+                    [
+                        {"name": "lookup", "arguments": {"x": 1}},
+                        {"name": "lookup", "arguments": {"x": 2}},
+                    ]
+                )
+            return real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = two_calls
+        call_a, events = await expose_function_call(h)
+        done_calls = [event for event in events if event.type == "response.function_call_arguments.done"]
+        call_b = done_calls[1].call_id
+        assert call_a != call_b
+        assert h.runner.run.ack_path_active is True
+
+        h.clock.advance(TIMEOUT_S)
+        h.scheduler.timers[0][2]()
+        expired = await h.settle()
+        assert error_codes(expired) == ["tool_result_timeout"]
+        assert h.runner.tool_calls.record(call_a).state is ToolCallState.TIMED_OUT
+        assert h.runner.tool_calls.record(call_b).state is ToolCallState.PENDING
+        assert h.runner.run.ack_path_active is True
+
+        before = len(h.port.submissions)
+        await h.runner.model._continue_ack_path(
+            request_id=h.stage0_request_id(),
+            expected_epoch=h.session.epoch,
+            model_turn_id=h.session.turn_id,
+        )
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        assert not any(decode_pcm_f32le(submitted_payloads(h)[-1]))
+        assert paced
+
+
+@pytest.mark.asyncio
 async def test_a_forced_result_does_not_exhaust_another_call_ack_budget(monkeypatch):
     paced: list[dict[str, object]] = []
 
