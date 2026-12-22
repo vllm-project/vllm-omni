@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 
 from vllm_omni.config.endpoint_policy import EndpointRestriction
+from vllm_omni.config.live_session import LiveSessionConfig, LiveSessionDeployConfig
 from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.weight_sharing import WeightSharingConfig, parse_weight_sharing
 from vllm_omni.config.yaml_util import create_config, load_yaml_config, to_dict
@@ -41,7 +42,13 @@ _RUNTIME_ONLY_OVERRIDE_FIELDS = frozenset(
     }
 )
 
-_STAGE_RUNNER_FIELDS = ("use_v2_model_runner", "supports_native_mrv2_data_plane")
+_STAGE_RUNNER_FIELDS = (
+    "use_v2_model_runner",
+    "supports_native_mrv2_data_plane",
+    "supports_duplex_mrv2",
+    "supports_resumable_speech",
+    "supports_live_sessions",
+)
 
 _TOPOLOGY_OWNED_ENGINE_FIELDS = frozenset(
     {
@@ -200,7 +207,47 @@ def normalize_pipeline_cli_overrides(
 ) -> dict[str, Any]:
     """Translate pipeline-owned global CLI aliases into stage-scoped overrides."""
     normalized = dict(cli_overrides)
+    if pipeline.deploy_config_key_aliases or pipeline.stage_deploy_config_key_aliases:
+        for key, value in normalized.items():
+            match = _STAGE_OVERRIDE_PATTERN.fullmatch(key)
+            override_name = match[2] if match else key
+            if override_name == "additional_config" and isinstance(value, Mapping):
+                scoped_stage = int(match[1]) if match else None
+                normalized[key] = _normalize_stage_deploy_options(dict(value), pipeline, scoped_stage)
+        global_options = normalized.get("additional_config")
+        if isinstance(global_options, dict):
+            stage_options = {
+                stage_id: {legacy: global_options.pop(legacy) for legacy in aliases if legacy in global_options}
+                for stage_id, aliases in pipeline.stage_deploy_config_key_aliases.items()
+            }
+            for stage_id, options in stage_options.items():
+                if not options:
+                    continue
+                stage_key = f"stage_{stage_id}_additional_config"
+                explicit = normalized.get(stage_key)
+                if explicit is None or isinstance(explicit, Mapping):
+                    combined = {**options, **(global_options if explicit is None else explicit)}
+                    normalized[stage_key] = _normalize_stage_deploy_options(combined, pipeline, stage_id)
     selected_stage_id = normalized.get("stage_id") if normalized.get(SERVE_CLI_SCOPE_KEY) else None
+    startup_merge = normalized.get("lora_application") == "startup-merge"
+    if startup_merge and isinstance(selected_stage_id, int) and selected_stage_id < 0:
+        raise ValueError(
+            "--lora-application startup-merge cannot be used with --stage-id none. "
+            "Use the LoRA flags on the DiT process or configure them in its stage's deploy YAML or --stage-overrides."
+        )
+    startup_lora_stage_id = pipeline.startup_lora_stage_id
+    if startup_merge and startup_lora_stage_id is not None:
+        if isinstance(selected_stage_id, int) and selected_stage_id != startup_lora_stage_id:
+            raise ValueError(
+                f"--lora-application startup-merge is not used by stage {selected_stage_id} of "
+                f"pipeline {pipeline.model_type!r}. Use the LoRA flags on stage {startup_lora_stage_id} "
+                "or configure them in that stage's deploy YAML or --stage-overrides."
+            )
+        for name in ("lora_application", "lora_backend", "lora_path", "lora_scale"):
+            value = normalized.pop(name, None)
+            stage_key = f"stage_{startup_lora_stage_id}_{name}"
+            if value is not None and normalized.get(stage_key) is None:
+                normalized[stage_key] = value
     for source, (stage_id, target) in pipeline.stage_cli_aliases.items():
         invalid_stage_keys = [
             key
@@ -418,6 +465,10 @@ class StagePipelineConfig:
     # only meaningful when ``execution_type == DIFFUSION``. ``None`` falls back
     # to ``model_stage`` (legacy) and ultimately to ``FULL``.
     stage_role: DiffusionStageRole | None = None
+    # Control-plane vs data-plane role for duplex pipelines:
+    # ``"turn_controller"`` marks a GPU sidecar stage (e.g. Fish ATD) whose
+    # session state survives across data-plane ``DuplexFence.epoch`` resets.
+    duplex_plane_role: Literal["data", "turn_controller"] = "data"
     input_sources: tuple[int, ...] = ()
     final_output: bool = False
     final_output_type: str | None = None
@@ -449,6 +500,7 @@ class StagePipelineConfig:
     sync_process_input_func: str | None = None
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    supports_resumable_speech: bool = False
     # Sampling keys this stage's V2 runner does not
     # support. Checked against ``default_sampling_params`` at deploy-merge time
     # and request sampling at the frontend admission boundary. An unsupported
@@ -515,9 +567,17 @@ class StagePipelineConfig:
     scheduling_metadata_adapter: str | None = None
     # Optional scheduler-side streaming window policy, owned by this stage.
     scheduler_window_policy: str | None = None
+    worker_cls_by_platform: dict[str, str] = field(default_factory=dict)
     extras: dict[str, Any] = field(default_factory=dict)
     # Set by a model whose stage cannot start on the current runner.
     unsupported_runner_reason: str | None = None
+
+    def default_worker_cls(self) -> str | None:
+        if not self.worker_cls_by_platform:
+            return None
+        from vllm_omni.platforms import current_omni_platform
+
+        return self.worker_cls_by_platform.get(current_omni_platform.device_name)
 
 
 @dataclass(frozen=True)
@@ -567,12 +627,18 @@ class PipelineConfig:
     duplex_runtime_extension: str | None = None
     duplex_serving_adapter: str | None = None
     duplex_control_enabled: bool = False
+    # OpenAI Live (``/v1/live/sessions``) capabilities. Served only when the
+    # deploy config also carries a ``live_session_config`` object.
+    live_session_config: LiveSessionConfig | None = None
     # Bundled deploy defaults for this concrete pipeline topology. The file is
     # loaded from vllm_omni/deploy; None uses DeployConfig defaults.
     default_deploy_config_name: str | None = None
     chat_template: str | None = None
     # Global CLI spelling -> (stage id, stage-local spelling).
     stage_cli_aliases: dict[str, tuple[int, str]] = field(default_factory=dict)
+    deploy_config_key_aliases: dict[str, str] = field(default_factory=dict)
+    stage_deploy_config_key_aliases: dict[int, dict[str, str]] = field(default_factory=dict)
+    startup_lora_stage_id: int | None = None
 
     def __post_init__(self) -> None:
         errors = self.get_validation_errors()
@@ -598,6 +664,10 @@ class PipelineConfig:
         if not self.stages:
             errors.append("Pipeline has no stages defined")
             return errors
+        if self.startup_lora_stage_id is not None:
+            owner = self.get_stage(self.startup_lora_stage_id)
+            if owner is None or owner.execution_type != StageExecutionType.DIFFUSION:
+                errors.append("startup_lora_stage_id must identify a diffusion stage")
         stage_ids = [s.stage_id for s in self.stages]
         if len(stage_ids) != len(set(stage_ids)):
             errors.append("Duplicate stage IDs found")
@@ -615,6 +685,11 @@ class PipelineConfig:
         # pipeline without one can never emit a result, so every request hangs.
         if not any(s.final_output for s in self.stages):
             errors.append("No terminal stage (stage with final_output=True)")
+        if self.live_session_config is not None:
+            errors.extend(self.live_session_config.get_validation_errors())
+            for stage_id in self.live_session_config.logits_processor:
+                if stage_id not in stage_id_set:
+                    errors.append(f"live_session_config.logits_processor references non-existent stage {stage_id}")
         return errors
 
 
@@ -633,7 +708,7 @@ class StageDeployConfig:
     # === Omni stage wrapper fields ===
     # Stage identity and Omni runtime placement.
     stage_id: int
-    devices: str | None = None
+    devices: str | dict[str, str] | None = None
     num_replicas: int = 1
     env: dict[str, Any] | None = None
 
@@ -714,6 +789,7 @@ class StageDeployConfig:
     lora_backend: str | None = None
     lora_application: str | None = None
     lora_scale: float | None = None
+    enable_moe_lora: bool | None = None
     diffusers_load_kwargs: dict[str, Any] | None = None
     diffusers_call_kwargs: dict[str, Any] | None = None
     diffusion_quantization_config: str | None = None
@@ -746,6 +822,8 @@ class StageDeployConfig:
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
     vae_stack_tiles: bool | None = None
+    vae_tile_auto_batch: bool | None = None
+    vae_tile_graph: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
     vae_spatial_temporal_chunk_size: int | None = None
@@ -756,6 +834,7 @@ class StageDeployConfig:
     diffusion_kv_cache_skip_layers: str | None = None
 
     # Runtime optimizations used by diffusion loading/execution.
+    weight_backend: str | None = None
     hsdp_weight_load_strategy: str | None = None
     enable_multithread_weight_load: bool | None = None
     enable_broadcast_weight_load: bool | None = None
@@ -1006,6 +1085,8 @@ class DeployConfig:
     cuda_mps: bool = False
     duplex_session: DuplexSessionRuntimeConfig = field(default_factory=DuplexSessionRuntimeConfig)
     speech_cache: SpeechCacheConfig = field(default_factory=SpeechCacheConfig)
+    # Enables /v1/live/sessions when present.
+    live_session_config: LiveSessionDeployConfig | None = None
     connectors: dict[str, Any] | None = None
     edges: list[dict[str, Any]] | None = None
     stages: list[StageDeployConfig] = field(default_factory=list)
@@ -1024,6 +1105,7 @@ class DeployConfig:
     pipeline_parallel_size: int | None = None
     custom_voice_dir: str | None = None
     weight_transfer_config: dict[str, Any] | None = None
+    lingbot_explicit_topology: bool = False
 
 
 _STAGE_RESERVED_KEYS = frozenset(
@@ -1104,8 +1186,10 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
     if "engine_args" in stage_data:
         for k, v in stage_data["engine_args"].items():
             existing = flat_args.get(k)
-            # If we have multiple dictionaries, merge recursively.
-            if isinstance(v, dict) and isinstance(existing, dict):
+            # An explicit engine config replaces a platform selector wholesale.
+            if k == "compilation_config" and isinstance(existing, dict) and "default" in existing:
+                flat_args[k] = v
+            elif isinstance(v, dict) and isinstance(existing, dict):
                 flat_args[k] = _get_recursively_merged_dict(existing, v)
             else:
                 flat_args[k] = v
@@ -1199,6 +1283,54 @@ def _get_recursively_merged_dict(original: dict, update: dict) -> dict:
     return merged
 
 
+_LEGACY_REPLICA_ROUTE_KEY = "minicpmo_vocoder_replica_route"
+_REPLICA_ROUTE_KEY = "replica_routing_policy"
+
+
+def _normalize_replica_route_aliases(settings: dict | None) -> dict | None:
+    """Fold the legacy vocoder route key into its canonical spelling.
+
+    Each layer is normalized on its own, *before* any merge, so a child
+    ``minicpmo_vocoder_replica_route: null`` still clears an inherited
+    ``adaptive_secondary`` instead of hiding behind the other key. Within one
+    layer a populated canonical value wins; an absent or null canonical value
+    defers to the legacy key, matching StagePool's raw lookup order.
+    """
+    if not isinstance(settings, dict) or _LEGACY_REPLICA_ROUTE_KEY not in settings:
+        return settings
+    normalized = dict(settings)
+    legacy = normalized.pop(_LEGACY_REPLICA_ROUTE_KEY)
+    if normalized.get(_REPLICA_ROUTE_KEY) is None:
+        normalized[_REPLICA_ROUTE_KEY] = legacy
+    return normalized
+
+
+_ROUTE_ALIAS_SETTINGS_KEYS = ("additional_config", "additional_config_defaults")
+_ROUTE_ALIAS_NESTED_KEYS = ("engine_extras", "engine_args")
+
+
+def _normalize_stage_route_aliases(stage: dict) -> dict:
+    """Normalize both spellings of a stage's additional_config in place-copy.
+
+    Every ``additional_config`` / ``additional_config_defaults`` layer -- the
+    stage top level and the same keys nested in ``engine_extras`` or
+    ``engine_args`` -- is normalized on its own, so each layer is clean before
+    inheritance merges it into another.
+    """
+    stage = dict(stage)
+    for settings_key in _ROUTE_ALIAS_SETTINGS_KEYS:
+        if settings_key in stage:
+            stage[settings_key] = _normalize_replica_route_aliases(stage[settings_key])
+        for key in _ROUTE_ALIAS_NESTED_KEYS:
+            nested = stage.get(key)
+            if isinstance(nested, dict) and settings_key in nested:
+                stage[key] = {
+                    **nested,
+                    settings_key: _normalize_replica_route_aliases(nested[settings_key]),
+                }
+    return stage
+
+
 def _merge_stage_lists(
     base_stages: list[dict[str, Any]] | None,
     overlay_stages: list[dict[str, Any]] | None,
@@ -1206,8 +1338,9 @@ def _merge_stage_lists(
     merge_stage: Callable[[dict, dict], dict] = _deep_merge_stage,
 ) -> list[dict[str, Any]]:
     """Merge two ``stages:`` lists by ``stage_id`` (overlay wins per field)."""
-    by_id: dict[int, dict[str, Any]] = {s["stage_id"]: s for s in (base_stages or [])}
+    by_id: dict[int, dict[str, Any]] = {s["stage_id"]: _normalize_stage_route_aliases(s) for s in (base_stages or [])}
     for overlay_stage in overlay_stages or []:
+        overlay_stage = _normalize_stage_route_aliases(overlay_stage)
         sid = overlay_stage["stage_id"]
         if sid in by_id:
             by_id[sid] = merge_stage(by_id[sid], overlay_stage)
@@ -1252,17 +1385,67 @@ def _merge_connectors(
     return _get_recursively_merged_dict(base or {}, overlay or {})
 
 
+def _normalize_deploy_option_keys(options: dict[str, Any], aliases: Mapping[str, str]) -> dict[str, Any]:
+    for legacy, current in aliases.items():
+        if legacy in options:
+            value = options.pop(legacy)
+            if options.get(current) is None:
+                options[current] = value
+    return options
+
+
+def _normalize_stage_deploy_options(
+    options: dict[str, Any], pipeline: PipelineConfig, stage_id: int | None
+) -> dict[str, Any]:
+    stage_aliases = pipeline.stage_deploy_config_key_aliases.get(stage_id, {}) if stage_id is not None else {}
+    return _normalize_deploy_option_keys(options, {**pipeline.deploy_config_key_aliases, **stage_aliases})
+
+
+def _normalize_deploy_overlay(raw: dict[str, Any], pipeline_name: Any) -> None:
+    if not isinstance(pipeline_name, str):
+        return
+    from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+
+    pipeline = OMNI_PIPELINES.get(pipeline_name)
+    if not isinstance(pipeline, PipelineConfig) or not (
+        pipeline.deploy_config_key_aliases or pipeline.stage_deploy_config_key_aliases
+    ):
+        return
+    platforms = raw.get("platforms")
+    for section in (raw, *(platforms.values() if isinstance(platforms, dict) else ())):
+        if not isinstance(section, dict):
+            continue
+        for stage in section.get("stages") or ():
+            if not isinstance(stage, dict):
+                continue
+            for block in (stage, stage.get("engine_args"), stage.get("engine_extras")):
+                if isinstance(block, dict) and isinstance(options := block.get("additional_config"), dict):
+                    _normalize_stage_deploy_options(options, pipeline, stage.get("stage_id"))
+        connectors = section.get("connectors")
+        if isinstance(connectors, dict):
+            for connector in connectors.values():
+                if isinstance(connector, dict) and isinstance(options := connector.get("extra"), dict):
+                    _normalize_deploy_option_keys(options, pipeline.deploy_config_key_aliases)
+
+
 def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     """Load a deploy YAML with optional ``base_config`` inheritance."""
     raw_dict = to_dict(load_yaml_config(path))
 
     base_path = raw_dict.pop("base_config", None)
     if base_path is None:
+        _normalize_deploy_overlay(raw_dict, raw_dict.get("pipeline"))
+        if raw_dict.get("pipeline") == "lingbot_world" and _DEPLOY_DIR not in Path(path).resolve().parents:
+            from vllm_omni.config.lingbot_world import declares_topology
+
+            if declares_topology([raw_dict, *(raw_dict.get("stages") or ())]):
+                raw_dict["lingbot_explicit_topology"] = True
         return raw_dict
 
     # Resolve relative to the overlay file's directory
     base_path = Path(path).parent / base_path
     base_dict = resolve_deploy_yaml(base_path)
+    _normalize_deploy_overlay(raw_dict, raw_dict.get("pipeline", base_dict.get("pipeline")))
 
     # Merge top-level scalars: overlay wins. Structured sections are merged
     # below so a thin overlay does not discard inherited runtime contracts.
@@ -1278,6 +1461,11 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     merged_platforms = _merge_platforms(base_dict.get("platforms"), raw_dict.get("platforms"))
     if merged_platforms is not None:
         merged["platforms"] = merged_platforms
+    if merged.get("pipeline") == "lingbot_world":
+        from vllm_omni.config.lingbot_world import declares_topology
+
+        if declares_topology([raw_dict, *(raw_dict.get("stages") or ())]):
+            merged["lingbot_explicit_topology"] = True
 
     return merged
 
@@ -1309,11 +1497,17 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
         "async_chunk": raw_dict.get("async_chunk"),
         "session_mode": raw_dict.get("session_mode", "turn"),
         "duplex_session": DuplexSessionRuntimeConfig(**(raw_dict.get("duplex_session") or {})),
+        "live_session_config": (
+            LiveSessionDeployConfig.from_dict(raw_dict["live_session_config"])
+            if raw_dict.get("live_session_config") is not None
+            else None
+        ),
         "connectors": raw_dict.get("connectors", None),
         "edges": raw_dict.get("edges", None),
         "stages": stages,
         "platforms": raw_dict.get("platforms", None),
         "pipeline": raw_dict.get("pipeline", None),
+        "lingbot_explicit_topology": bool(raw_dict.get("lingbot_explicit_topology", False)),
     }
     # Pipeline-wide engine settings: only set if explicitly present in YAML
     # so the DeployConfig dataclass defaults take effect otherwise.
@@ -1394,6 +1588,8 @@ def get_unsupported_mrv2_sampling_params(
 
 def _overlay_platform_settings(inherited: dict | None, explicit: dict | None) -> dict | None:
     """A populated scheduler map overrides individual settings. An empty map clears them."""
+    inherited = _normalize_replica_route_aliases(inherited)
+    explicit = _normalize_replica_route_aliases(explicit)
     if isinstance(inherited, dict) and explicit:
         return _get_recursively_merged_dict(inherited, explicit)
     return explicit
@@ -1424,7 +1620,10 @@ def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
         or "additional_config" in duplicate_keys
         or any(layer.get("additional_config") == {} for layer in layers)
     ):
-        settings: dict | None = _get_recursively_merged_dict(defaults or {}, shared.get("additional_config") or {})
+        settings: dict | None = _get_recursively_merged_dict(
+            _normalize_replica_route_aliases(defaults) or {},
+            _normalize_replica_route_aliases(shared.get("additional_config")) or {},
+        )
         for layer in layers:
             if "additional_config" in layer:
                 settings = _overlay_platform_settings(settings, layer["additional_config"])
@@ -1435,6 +1634,9 @@ def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
 def _apply_platform_overrides(
     deploy: DeployConfig,
     platform: str | None = None,
+    *,
+    cli_overrides: dict[str, Any] | None = None,
+    allow_auto_lingbot_profile: bool = True,
 ) -> DeployConfig:
     """Merge platform-specific overrides into deploy config."""
     if platform is None:
@@ -1461,13 +1663,32 @@ def _apply_platform_overrides(
     if platform_section is not None and "model_runner" in platform_section:
         _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
+    lingbot_profile_start = len(platform_stages)
+    if deploy.pipeline == "lingbot_world" and deploy.platforms:
+        from vllm_omni.config.lingbot_world import declares_topology, rejects_fast_path, select_profile
+
+        stage_0_overrides = [_extract_platform_overrides(ps).overrides for ps in platform_stages if ps["stage_id"] == 0]
+        allow_auto = allow_auto_lingbot_profile and not (
+            deploy.lingbot_explicit_topology
+            or declares_topology(platform_stages)
+            or rejects_fast_path(deploy, stage_0_overrides, cli_overrides, platform)
+        )
+        platform_stages = [
+            *platform_stages,
+            *select_profile(deploy.platforms, platform, cli_overrides, allow_auto=allow_auto),
+        ]
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
-    for ps in platform_stages:
+    for index, ps in enumerate(platform_stages):
         base = base_by_id.get(ps["stage_id"])
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        if index >= lingbot_profile_start:
+            inherited_model = base.engine_extras.get("model_config")
+            profile_model = po.overrides.get("model_config")
+            if isinstance(inherited_model, dict) and isinstance(profile_model, dict):
+                po.overrides["model_config"] = _get_recursively_merged_dict(inherited_model, profile_model)
         _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
         resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
         if po.devices is not None:
@@ -1507,8 +1728,20 @@ def _apply_platform_overrides(
         # backend extras. Reapply normalization and first-class precedence.
         _normalize_stage_engine_fields(base)
 
-    # Resolve per-platform memory defaults after explicit platform overrides.
+    # Resolve defaults only after child stages and explicit platform overrides.
+    # A regular compilation_config is itself a dict, so require the default
+    # key to distinguish a platform map from vLLM compilation options.
     for stage in deploy.stages:
+        devices = stage.devices
+        if isinstance(devices, dict):
+            if "default" not in devices or not all(isinstance(v, str) for v in devices.values()):
+                raise ValueError(f"stage {stage.stage_id}: devices mapping requires a default and string values")
+            stage.devices = devices.get(platform or "default", devices["default"])
+        compilation = stage.compilation_config
+        if isinstance(compilation, dict) and "default" in compilation:
+            if not all(v is None or isinstance(v, dict) for v in compilation.values()):
+                raise ValueError(f"stage {stage.stage_id}: compilation_config mapping requires dict or null values")
+            stage.compilation_config = compilation.get(platform or "default", compilation["default"])
         utilization = stage.gpu_memory_utilization
         if isinstance(utilization, dict):
             stage.gpu_memory_utilization = utilization.get(platform or "default", utilization.get("default"))
@@ -1547,6 +1780,7 @@ def resolve_stage_runner_args(deploy: DeployConfig, ps: StagePipelineConfig) -> 
     return {
         "use_v2_model_runner": ps.execution_type is not StageExecutionType.DIFFUSION,
         "supports_native_mrv2_data_plane": ps.supports_native_mrv2_data_plane,
+        "supports_resumable_speech": ps.supports_resumable_speech,
     }
 
 
@@ -1582,6 +1816,43 @@ def _select_processor_funcs(
     return input_proc, next_stage_proc
 
 
+def live_session_capacity(deploy: DeployConfig) -> int | None:
+    """A Live deployment's ``max_sessions``; None when Live is off."""
+    live = deploy.live_session_config
+    return live.max_sessions if live is not None else None
+
+
+def streaming_session_capacity(deploy: DeployConfig) -> int:
+    """Capacity of model-owned per-session streaming state (codec rows)."""
+    if deploy.session_mode == "duplex":
+        return deploy.duplex_session.worker_max_sessions
+    live = live_session_capacity(deploy)
+    return live if live is not None else 1
+
+
+def add_live_session_logits_processor(
+    engine_args: dict[str, Any],
+    stage_id: int,
+    pipeline: PipelineConfig,
+    deploy: DeployConfig,
+) -> None:
+    """Fold the model's Live logits processor into the stage's engine args.
+
+    Only on Live deployments, so chat deployments of the same model keep their
+    sampling untouched.
+    """
+    live = pipeline.live_session_config
+    if deploy.live_session_config is None or live is None:
+        return
+    fqcn = live.logits_processor.get(stage_id)
+    if not fqcn:
+        return
+    processors = list(engine_args.get("logits_processors") or [])
+    if fqcn not in processors:
+        processors.append(fqcn)
+    engine_args["logits_processors"] = processors
+
+
 def _build_engine_args(
     ps: StagePipelineConfig,
     ds: StageDeployConfig | None,
@@ -1597,6 +1868,7 @@ def _build_engine_args(
     """
     engine_args: dict[str, Any] = {"model_arch": ps.model_arch or pipeline.model_arch or None}
     engine_args["retains_state_across_chunks"] = ps.retains_state_across_chunks
+    engine_args["has_downstream_stages"] = any(ps.stage_id in other.input_sources for other in pipeline.stages)
     if ps.supports_pending_generation:
         engine_args["supports_pending_generation"] = True
     if ps.execution_type == StageExecutionType.DIFFUSION and ps.model_arch:
@@ -1635,15 +1907,25 @@ def _build_engine_args(
                 continue
             engine_args[k] = v
         engine_args.update(ds.engine_extras)
+    if engine_args.get("worker_cls") in (None, "auto") and (worker_cls := ps.default_worker_cls()):
+        engine_args["worker_cls"] = worker_cls
+    add_live_session_logits_processor(engine_args, ps.stage_id, pipeline, deploy)
     engine_args["async_chunk"] = resolve_stage_async_chunk(deploy, ds)
     engine_args["session_mode"] = deploy.session_mode
-    if deploy.session_mode == "duplex":
-        # Session placement caps model-owned state per replica. Legacy deploys
-        # retain the global admission limit as their worker capacity.
-        engine_args["duplex_max_sessions"] = deploy.duplex_session.worker_max_sessions
+    if deploy.session_mode == "duplex" or live_session_capacity(deploy) is not None:
+        # Session placement caps model-owned state per replica, and the engine
+        # admission limit is also the authoritative capacity for model-owned
+        # streaming state. Propagate it to every stage instead of making
+        # individual models duplicate the value in connector extras.
+        engine_args["duplex_max_sessions"] = streaming_session_capacity(deploy)
+    # The runner selection is a deploy-topology decision owned by the
+    # ``model_runner`` field; do not let an opaque ``engine_extras`` entry
+    # silently veto or force it per stage.
     if ds is not None:
         validate_stage_runner_overrides(ps.stage_id, ds.engine_extras)
     engine_args.update(resolve_stage_runner_args(deploy, ps))
+    engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
+    engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
     if engine_args["use_v2_model_runner"] and not ps.supports_native_mrv2_data_plane:
         logger.warning(
             "Stage %s (%s) uses Model Runner V2 without declaring "
@@ -1843,9 +2125,14 @@ def validate_stage_async_chunk_edges(pipeline: PipelineConfig, deploy: DeployCon
 def merge_pipeline_deploy(
     pipeline: PipelineConfig,
     deploy: DeployConfig,
+    *,
+    cli_overrides: dict[str, Any] | None = None,
+    allow_auto_lingbot_profile: bool = True,
 ) -> list[StageConfig]:
     """Merge pipeline + deploy + platform overrides → list[StageConfig]."""
-    deploy = _apply_platform_overrides(deploy)
+    deploy = _apply_platform_overrides(
+        deploy, cli_overrides=cli_overrides, allow_auto_lingbot_profile=allow_auto_lingbot_profile
+    )
     deploy_by_id = {s.stage_id: s for s in deploy.stages}
 
     # NOTE: The CLI override is applied to the Deployconfig for async chunk prior
