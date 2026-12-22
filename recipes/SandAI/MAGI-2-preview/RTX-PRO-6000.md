@@ -10,3 +10,5 @@ vllm serve "$MAGI2_CKPT" --omni --model-class-name Magi2Pipeline \
   --num-gpus 4 --tensor-parallel-size 1 --ulysses-degree 4 \
   --host 127.0.0.1 --port 8091
 ```
+
+[Verify serving](README.md#verify-serving) from another terminal.

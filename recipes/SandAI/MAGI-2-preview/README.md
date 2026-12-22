@@ -68,3 +68,23 @@ and one supported GPU visible.
 ```bash
 python -m pytest -sv tests/diffusion/models/magi2/test_flashinfer_moe.py
 ```
+
+## Verify serving
+
+Once the server is ready, run this one-step smoke test in a second
+terminal. Use 100 steps for a full Preview request.
+
+```bash
+curl -fsS http://127.0.0.1:8091/health
+curl --fail-with-body -sS http://127.0.0.1:8091/v1/videos/sync \
+  -F 'prompt=A red fox walks through fresh snow.' -F seed=42 \
+  -F size=896x512 -F seconds=10 -F num_frames=125 -F fps=12.5 \
+  -F num_inference_steps=1 -F 'extra_params={"resolution":"540p"}' \
+  -o magi2-preview.mp4
+ffprobe -v error -count_frames -of json \
+  -show_entries stream=codec_type,width,height,avg_frame_rate,nb_read_frames,duration,sample_rate,channels \
+  magi2-preview.mp4
+```
+
+Expect 125 video frames at 896 × 512 and 12.5 fps, plus 44.1 kHz stereo
+audio. Both tracks should last 10 seconds.
