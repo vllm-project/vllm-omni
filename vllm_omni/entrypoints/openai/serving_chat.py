@@ -3854,11 +3854,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             gen_params = OmniDiffusionSamplingParams()
         else:
             gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine))
-        # Re-run the dataclass constructor through dataclasses.replace so
-        # __post_init__ rejects an unsupported quality value here, before any
-        # stage runs; setting the attribute directly, or routing it through
-        # _set_if_supported below, would skip that check.
-        gen_params = dataclasses.replace(gen_params, quality=extra_body.get("quality"))
+        quality = extra_body.get("quality")
+        if quality is not None:
+            # Re-run the dataclass constructor through dataclasses.replace so
+            # __post_init__ rejects an unsupported quality value here, before any
+            # stage runs; setting the attribute directly, or routing it through
+            # _set_if_supported below, would skip that check.
+            gen_params = dataclasses.replace(gen_params, quality=quality)
         self._set_if_supported(
             gen_params,
             height=height,
