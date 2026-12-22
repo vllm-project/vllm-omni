@@ -900,8 +900,8 @@ def test_a_session_cannot_open_at_another_speed(plugin_cls) -> None:
         with pytest.raises(DuplexConfigError) as refused:
             DuplexSessionConfig(modalities=["audio"], speed=speed).with_output_capabilities(capabilities)
         assert (refused.value.code, refused.value.param) == ("unsupported_parameter", "speed")
-    for speed in (None, 1.0):
-        DuplexSessionConfig(modalities=["audio"], speed=speed).with_output_capabilities(capabilities)
+    for accepted in (None, 1.0):
+        DuplexSessionConfig(modalities=["audio"], speed=accepted).with_output_capabilities(capabilities)
 
 
 @pytest.mark.asyncio
