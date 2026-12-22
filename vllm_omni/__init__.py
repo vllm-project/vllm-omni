@@ -15,11 +15,17 @@ Architecture:
   processing
 """
 
+# Before vLLM or the attention backends can load deepklox: the deepklox Sage V3 pure ring needs deep_symm loaded
+# first (both ship the same pure-MXFP4 kernel names; see vllm_omni/utils/sycl_pure_owner.py).
+from .utils.sycl_pure_owner import preload_deep_symm_for_klox_pure_ring  # isort:skip
+
+preload_deep_symm_for_klox_pure_ring()
+
 # We import version early, because it will warn if vLLM / vLLM Omni
 # are not using the same major + minor version (if vLLM is installed).
 # We should do this before applying patch, because vLLM imports might
 # throw in patch if the versions differ.
-from .version import __version__, __version_tuple__  # isort:skip # noqa: F401
+from .version import __version__, __version_tuple__  # isort:skip # noqa: E402, F401
 
 try:
     from . import patch  # noqa: F401
@@ -39,7 +45,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency
     # Allow importing vllm_omni without vllm (e.g., documentation builds)
     pass
 
-from .config import OmniModelConfig
+from .config import OmniModelConfig  # noqa: E402
 
 # Apply the process-wide default at vllm_omni import; later backend policies
 # take precedence.

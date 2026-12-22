@@ -785,6 +785,14 @@ class QwenImage21Attention(nn.Module):
                 query[:, sp_prefix_len:], key[:, sp_prefix_len:], value[:, sp_prefix_len:], metadata
             )
         elif cached_key is not None:
+            if query.device.type == "xpu":
+                # K/V = [cached prefix, target], Q = target: full self-attention over a cached prefix, which
+                # SAGE_ATTN_3 on XPU (it checks seq_q == seq_kv) needs to tell from cross-attention. XPU only:
+                # the NPU fused path requires attn_metadata to stay None. A new dict, since `metadata` is a
+                # shallow copy shared by every block.
+                if metadata is None:
+                    metadata = AttentionMetadata()
+                metadata.extra = {**metadata.extra, "cached_prefix_kv": True}
             if sp_decode:
                 # Decode under SP: cached prefix K/V are replicated; pass them as joint K/V with an
                 # empty joint query so only the target shard goes through the all-to-all.

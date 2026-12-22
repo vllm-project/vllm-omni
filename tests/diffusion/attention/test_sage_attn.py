@@ -74,6 +74,34 @@ def test_sage_attention_dispatcher_is_opaque_to_compile(sage_backend, tmp_path, 
         torch.library.opcheck(backend._sage_attention_op.default, (q, k, v, False, scale))
 
 
+def test_xpu_deepklox_sage_is_opaque_to_compile(sage_backend, monkeypatch):
+    backend, _ = sage_backend
+    calls = []
+
+    def kernel(q, k, v, *, tensor_layout, is_causal, sm_scale, precision):
+        calls.append((tensor_layout, is_causal, sm_scale, precision))
+        return q + k + v
+
+    interface = types.ModuleType("deepklox.sageattn_interface")
+    setattr(interface, "sageattn", kernel)
+    package = types.ModuleType("deepklox")
+    setattr(package, "sageattn_interface", interface)
+    monkeypatch.setitem(sys.modules, "deepklox", package)
+    monkeypatch.setitem(sys.modules, interface.__name__, interface)
+    monkeypatch.setattr(backend, "_xpu_deepklox_sageattn", kernel)
+    monkeypatch.setattr(backend, "_SAGE_ATTN_PRECISION", "mxfp8")
+
+    scale = 0.17
+    impl = backend.SageAttentionImpl(4, 64, scale, causal=True)
+    q, k, v = [torch.randn(1, 12, 4, 64, dtype=torch.bfloat16) for _ in range(3)]
+    expected = impl.forward_xpu(q, k, v)
+    actual = torch.compile(impl.forward_xpu, fullgraph=True)(q, k, v)
+    torch.testing.assert_close(actual, expected)
+    assert actual.dtype == torch.bfloat16
+    assert calls == [("NHD", True, scale, "mxfp8")] * 2
+    torch.library.opcheck(backend._deepklox_sageattn_op.default, (q, k, v, True, scale, "mxfp8"))
+
+
 @pytest.fixture
 def sage_contract(sage_backend, monkeypatch):
     backend, _ = sage_backend

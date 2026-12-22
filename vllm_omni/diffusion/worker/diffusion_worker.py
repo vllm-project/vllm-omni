@@ -71,6 +71,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     initialize_model_parallel,
     model_parallel_is_initialized,
     validate_hccl_overlap_config,
+    warmup_device_communicators,
 )
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
@@ -659,6 +660,9 @@ class DiffusionWorker:
                 use_hsdp=parallel_config.use_hsdp,
                 hsdp_data_parallel=getattr(parallel_config, "hsdp_data_parallel", False),
             )
+            if current_omni_platform.is_xpu():
+                # Lazy oneCCL communicator creation mid-request hung CFG-parallel runs; see the helper.
+                warmup_device_communicators()
             _setup_diffusion_worker_proc_title_and_log_prefix(
                 enable_ep=parallel_config.enable_expert_parallel,
                 use_hsdp=parallel_config.use_hsdp,

@@ -34,7 +34,18 @@ assert _SAGE_ATTN_TENSOR_LAYOUT in ("NHD", "HND"), (
 
 sageattn: Callable[..., torch.Tensor] | None = None
 
+# deepklox SageAttention precision (e.g. "auto", "mxfp8"); ignored by the ARK fallback.
+_SAGE_ATTN_PRECISION = os.environ.get("SAGE_ATTN_PRECISION", "auto").lower()
+_xpu_deepklox_sageattn: Callable[..., torch.Tensor] | None = None
+
 if current_omni_platform.is_xpu():
+    try:
+        from deepklox.sageattn_interface import sageattn as _deepklox_sageattn
+
+        _xpu_deepklox_sageattn = _deepklox_sageattn
+        logger.info("XPU SageAttention: using the deepklox kernel (precision=%s).", _SAGE_ATTN_PRECISION)
+    except ImportError:
+        _xpu_deepklox_sageattn = None
     try:
         import inspect
 
@@ -54,10 +65,10 @@ if current_omni_platform.is_xpu():
         _sagev1_has_tensor_layout = "tensor_layout" in _sagev1_params
         _sagev1_scale_param = "sm_scale" if "sm_scale" in _sagev1_params else "scale"
     except ImportError:
-        logger.warning(
-            "XPU SageAttention (auto_round_kernel sagev1) is not available. "
-            "Install auto-round-lib for XPU sage attention support."
-        )
+        if _xpu_deepklox_sageattn is None:
+            logger.warning(
+                "XPU SageAttention is not available. Install deepklox or auto-round-lib for XPU sage attention support."
+            )
         xpu_sageattn = None
         _sagev1_has_tensor_layout = False
         _sagev1_scale_param = "scale"
@@ -98,6 +109,38 @@ if not hasattr(torch.ops.vllm_omni, "sage_attention"):
 
 
 _sage_attention_op = torch.ops.vllm_omni.sage_attention
+
+if not hasattr(torch.ops.vllm_omni, "deepklox_sageattn"):
+
+    @torch.library.custom_op("vllm_omni::deepklox_sageattn", mutates_args=())
+    def _deepklox_sageattn_op(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        is_causal: bool,
+        sm_scale: float,
+        precision: str,
+    ) -> torch.Tensor:
+        # deepklox's quantization calls .item(); traced inline it breaks the compiled graph.
+        from deepklox.sageattn_interface import sageattn as kernel
+
+        output = kernel(
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            tensor_layout="NHD",
+            is_causal=is_causal,
+            sm_scale=sm_scale,
+            precision=precision,
+        )
+        return output.contiguous()
+
+    @_deepklox_sageattn_op.register_fake
+    def _(query, key, value, is_causal, sm_scale, precision):
+        return torch.empty(query.shape, dtype=query.dtype, device=query.device)
+
+
+_deepklox_sageattn_op = torch.ops.vllm_omni.deepklox_sageattn
 
 
 def _validate_sage_metadata(attn_metadata: AttentionMetadata | None) -> None:
@@ -214,7 +257,7 @@ class SageAttentionImpl(AttentionImpl):
                     f"SAGE_ATTN: does not support dropout (dropout_p={self.dropout})."
                 ),
             )
-        # XPU's ARK route is separate and has not been migrated.
+        # XPU's deepklox and ARK routes are separate and have not been migrated.
         if context.platform != "cuda":
             return result
         extra = attn_metadata.extra if attn_metadata is not None else {}
@@ -328,9 +371,11 @@ class SageAttentionImpl(AttentionImpl):
         _validate_sage_metadata(attn_metadata)
         if self.dropout != 0.0:
             raise ValueError(f"SAGE_ATTN: does not support dropout (dropout_p={self.dropout}).")
-        if xpu_sageattn is None:
-            raise ImportError("XPU SageAttention requires auto-round-lib. Install with: pip install auto-round-lib")
         key, value = _slice_valid_kv_prefix(key, value, attn_metadata, self.causal)
+        if _xpu_deepklox_sageattn is not None:
+            return _deepklox_sageattn_op(query, key, value, self.causal, self.softmax_scale, _SAGE_ATTN_PRECISION)
+        if xpu_sageattn is None:
+            raise ImportError("XPU SageAttention requires deepklox or auto-round-lib (pip install auto-round-lib).")
         orig_dtype = query.dtype
         q = query.to(torch.float16) if orig_dtype != torch.float16 else query
         k = key.to(torch.float16) if orig_dtype != torch.float16 else key

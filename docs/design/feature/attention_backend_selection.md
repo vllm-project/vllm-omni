@@ -84,6 +84,28 @@ execution adapter and any strict Ulysses wrapper establish the actual prepared
 execution path. Scheduling must preserve that distinction; see the
 [proposed composition with RFC #8382](fa4_subblock_poc.md#composition-with-scheduling-and-sparse-plugins).
 
+### Declared mask fallback
+
+A backend whose kernel takes no mask may declare, through
+`AttentionBackend.get_mask_fallback_backend()`, the backend that serves its
+masked calls. The `Attention` layer then routes every local call that carries
+an `attn_mask` or `full_attn_spans` to that backend's implementation and keeps
+every other call on the selected backend. A dense 4D mask that the fallback
+backend reports it cannot consume is not routed there; it follows the normal
+dense-4D routing and fail-closed contract. This is an opt-in by the backend, not
+a runtime substitution by the layer:
+
+- the named backend must support both masks and piecewise spans;
+- the declaring backend reports the resulting capability from
+  `supports_attention_mask()` / `supports_piecewise_spans`, which models and
+  parallel strategies probe to choose an attention path;
+- its user guide documents the fallback and its performance and quality effect;
+- a backend that declares nothing keeps the default contract and raises at its
+  first masked call.
+
+Ring attention never takes masks, so the fallback applies to local and
+post-Ulysses calls only. `SAGE_ATTN_3` on XPU declares `FLASH_ATTN`.
+
 ## Typed backend options
 
 Backend-specific settings remain typed fields on `AttentionSpec` rather than

@@ -1707,6 +1707,51 @@ class TestDense4DMaskRouting:
         backend_forward.assert_called_once()
         sdpa_forward.assert_not_called()
 
+    def test_dense_4d_mask_skips_a_fallback_backend_that_cannot_consume_it(self, monkeypatch):
+        attention, backend_forward, sdpa_forward = self._make_attention(monkeypatch)
+        fallback_forward = Mock(return_value=torch.full((1,), 2.0))
+        attention.mask_fallback = SimpleNamespace(forward=fallback_forward)
+        attention.mask_fallback_backend = self._backend(supports_4d_mask=False)
+        query, key, value = self._tensors()
+        metadata = AttentionMetadata(attn_mask=self._dense_4d_mask())
+
+        output = attention._run_local_attention(query, key, value, metadata)
+
+        assert output is sdpa_forward.return_value
+        sdpa_forward.assert_called_once()
+        fallback_forward.assert_not_called()
+        backend_forward.assert_not_called()
+
+    def test_explicit_backend_with_incompatible_mask_fallback_fails_closed(self, monkeypatch):
+        attention, backend_forward, sdpa_forward = self._make_attention(monkeypatch, backend_explicit=True)
+        fallback_forward = Mock(return_value=torch.full((1,), 2.0))
+        attention.mask_fallback = SimpleNamespace(forward=fallback_forward)
+        attention.mask_fallback_backend = self._backend(supports_4d_mask=False)
+        query, key, value = self._tensors()
+        metadata = AttentionMetadata(attn_mask=self._dense_4d_mask())
+
+        with pytest.raises(NotImplementedError, match="does not support a dense 4D attn_mask"):
+            attention._run_local_attention(query, key, value, metadata)
+
+        fallback_forward.assert_not_called()
+        backend_forward.assert_not_called()
+        sdpa_forward.assert_not_called()
+
+    def test_2d_mask_still_uses_a_fallback_backend_without_4d_support(self, monkeypatch):
+        attention, backend_forward, sdpa_forward = self._make_attention(monkeypatch)
+        fallback_forward = Mock(return_value=torch.full((1,), 2.0))
+        attention.mask_fallback = SimpleNamespace(forward=fallback_forward)
+        attention.mask_fallback_backend = self._backend(supports_4d_mask=False)
+        query, key, value = self._tensors()
+        metadata = AttentionMetadata(attn_mask=torch.tensor([[True, False, True, False]]))
+
+        output = attention._run_local_attention(query, key, value, metadata)
+
+        assert output is fallback_forward.return_value
+        fallback_forward.assert_called_once()
+        backend_forward.assert_not_called()
+        sdpa_forward.assert_not_called()
+
     def test_dense_4d_mask_capable_backend_is_not_diverted(self, monkeypatch):
         attention, backend_forward, sdpa_forward = self._make_attention(monkeypatch, supports_4d_mask=True)
         query, key, value = self._tensors()
@@ -2072,3 +2117,89 @@ class TestScheduledDense4DMaskRouting:
             self._assert_routed(attention, forwards, metadata, "candidate")
         with self._step(0), pytest.raises(ValueError, match="'BASELINE' does not support attn_mask"):
             self._call(attention, metadata)
+
+
+class TestMaskFallbackDispatch:
+    """A mask-free backend may name a backend for its masked / piecewise calls (get_mask_fallback_backend)."""
+
+    @staticmethod
+    def _make_attention(monkeypatch, *, declare_fallback: bool):
+        calls = []
+
+        class _SelectedImpl:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def forward(self, query, key, value, attn_metadata=None):
+                calls.append(("selected", attn_metadata))
+                return query
+
+        class _FallbackImpl(_SelectedImpl):
+            def forward(self, query, key, value, attn_metadata=None):
+                calls.append(("fallback", attn_metadata))
+                return query
+
+        class _MaskFreeBackend:
+            supports_paged_kv = False
+            supports_piecewise_spans = declare_fallback
+
+            @staticmethod
+            def get_name() -> str:
+                return "SAGE_ATTN_3"
+
+            @staticmethod
+            def get_impl_cls():
+                return _SelectedImpl
+
+            @classmethod
+            def supports_attention_mask(cls, attention_spec=None) -> bool:
+                return declare_fallback
+
+            if declare_fallback:
+
+                @classmethod
+                def get_mask_fallback_backend(cls, attention_spec=None):
+                    return "TORCH_SDPA"
+
+        monkeypatch.setattr(layer_mod, "get_attn_backend_for_role", lambda *args, **kwargs: (_MaskFreeBackend, None))
+        # TORCH_SDPA resolves through the real registry to SDPABackend; its implementation is the stub.
+        monkeypatch.setattr(layer_mod.SDPABackend, "get_impl_cls", staticmethod(lambda: _FallbackImpl))
+        monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kwargs: object())
+        monkeypatch.setattr(layer_mod, "is_forward_context_available", lambda: False)
+        od_config = SimpleNamespace(
+            diffusion_attention_config=AttentionConfig(),
+            diffusion_kv_mode=layer_mod.DiffusionKVCacheMode.DENSE_LEGACY,
+            parallel_config=SimpleNamespace(ring_degree=1),
+            diffusion_kv_cache_dtype=None,
+            diffusion_kv_cache_skip_step_indices=None,
+            diffusion_kv_cache_skip_layer_indices=None,
+        )
+        with set_current_diffusion_config(od_config):
+            attention = Attention(num_heads=2, head_size=8, causal=False, softmax_scale=8**-0.5)
+        return attention, calls
+
+    def test_masked_and_piecewise_calls_go_to_the_declared_fallback(self, monkeypatch):
+        attention, calls = self._make_attention(monkeypatch, declare_fallback=True)
+        assert attention.mask_fallback is not None
+        q = torch.zeros(1, 4, 2, 8)
+        piecewise = AttentionMetadata(full_attn_spans=[[(1, 4)]])
+        padding = AttentionMetadata(attn_mask=torch.tensor([[True, True, True, False]]))
+        unmasked = AttentionMetadata(extra={"cached_prefix_kv": True})
+
+        attention._run_local_attention(q, q, q, piecewise)
+        attention._run_local_attention(q, q, q, padding)
+        attention._run_local_attention(q, q, q, unmasked)
+        attention._run_local_attention(q, q, q, None)
+
+        assert calls == [("fallback", piecewise), ("fallback", padding), ("selected", unmasked), ("selected", None)]
+
+    def test_backend_without_a_fallback_still_rejects_masks(self, monkeypatch):
+        attention, calls = self._make_attention(monkeypatch, declare_fallback=False)
+        assert attention.mask_fallback is None
+        q = torch.zeros(1, 4, 2, 8)
+
+        with pytest.raises(ValueError, match="does not support attn_mask"):
+            attention._run_local_attention(
+                q, q, q, AttentionMetadata(attn_mask=torch.tensor([[True, True, True, False]]))
+            )
+        assert calls == []

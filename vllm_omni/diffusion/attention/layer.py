@@ -443,6 +443,32 @@ class DiffusionFullAttentionSpec(NativeAttentionSpec):
     non_causal: bool = False
 
 
+def _mask_fallback_for(
+    mask_fallback: AttentionImpl | None,
+    attn_metadata: AttentionMetadata | None,
+    mask_fallback_backend: type[AttentionBackend] | None = None,
+    attention_spec: object | None = None,
+):
+    """The layer's declared mask fallback when this call carries an attn_mask or full_attn_spans, else None."""
+    if mask_fallback is None or attn_metadata is None:
+        return None
+    if attn_metadata.attn_mask is None and attn_metadata.full_attn_spans is None:
+        return None
+    dense_mask = attn_metadata.attn_mask
+    if (
+        dense_mask is not None
+        and dense_mask.ndim == 4
+        and attn_metadata.full_attn_spans is None
+        and mask_fallback_backend is not None
+    ):
+        capability = getattr(mask_fallback_backend, "supports_dense_4d_mask", None)
+        if callable(capability):
+            capability = capability(attention_spec)
+        if capability is False:
+            return None
+    return mask_fallback
+
+
 @dataclass(frozen=True)
 class ScheduleCandidate:
     """A pre-constructed per-profile attention candidate.
@@ -631,6 +657,8 @@ class Attention(nn.Module):
         self.attn_backend: type[AttentionBackend] | None
         self.attention: AttentionImpl | nn.Module
         self.sdpa_fallback: SDPAImpl | None
+        self.mask_fallback: AttentionImpl | None
+        self.mask_fallback_backend: type[AttentionBackend] | None
         if custom_attention is None:
             selected_backend_cls, spec = get_attn_backend_for_role(
                 role=role,
@@ -761,6 +789,33 @@ class Attention(nn.Module):
                     skip_sequence_parallel=skip_sequence_parallel,
                     allgather_degree=allgather_degree,
                 )
+            # A mask-free backend may name the backend that serves its masked / piecewise calls
+            # (AttentionBackend.get_mask_fallback_backend); _run_local_attention sends them there.
+            self.mask_fallback = None
+            self.mask_fallback_backend = None
+            get_mask_fallback = getattr(attn_backend_cls, "get_mask_fallback_backend", None)
+            mask_fallback_name = get_mask_fallback(spec) if get_mask_fallback is not None else None
+            if mask_fallback_name is not None:
+                from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+
+                mask_backend_cls = DiffusionAttentionBackendEnum[mask_fallback_name].get_class()
+                self.mask_fallback_backend = mask_backend_cls
+                self.mask_fallback = mask_backend_cls.get_impl_cls()(
+                    num_heads=num_heads,
+                    head_size=head_size,
+                    softmax_scale=softmax_scale,
+                    causal=causal,
+                    num_kv_heads=num_kv_heads,
+                    qkv_layout=qkv_layout,
+                    prefix=prefix,
+                    role=role,
+                    computation=self.computation,
+                )
+                logger.info_once(
+                    "Attention backend %s serves masked and piecewise calls through %s.",
+                    attn_backend_cls.get_name(),
+                    mask_backend_cls.get_name(),
+                )
         else:
             if paged_kv_cache_role is not None:
                 raise ValueError("custom_attention does not support Scheduler-managed paged KV")
@@ -771,6 +826,8 @@ class Attention(nn.Module):
             self.attn_impl_cls = type(custom_attention)
             self.attention = custom_attention
             self.sdpa_fallback = None
+            self.mask_fallback = None
+            self.mask_fallback_backend = None
             logger.debug("Attention(role=%s) → custom kernel=%s", role, type(custom_attention).__name__)
 
         # Backend and head geometry are fixed for the layer. Resolve these
@@ -1311,10 +1368,19 @@ class Attention(nn.Module):
                     path="cross_unsupported" if blocked else "cross_sdpa_fallback",
                     support=CapabilityResult.unsupported(blocked) if blocked else CapabilityResult.unmigrated(reason),
                 )
-        resolver = getattr(self.attention, "resolve_execution_path", None)
+        target = (
+            _mask_fallback_for(
+                getattr(self, "mask_fallback", None),
+                attn_metadata,
+                getattr(self, "mask_fallback_backend", None),
+                getattr(self, "attn_spec", None),
+            )
+            or self.attention
+        )
+        resolver = getattr(target, "resolve_execution_path", None)
         if not callable(resolver):
             return ExecutionPathResult.unmigrated(
-                type(self.attention).__name__,
+                type(target).__name__,
                 resolved_context,
             )
         if parallel_strategy is ParallelStrategy.ULYSSES and isinstance(self.attn_spec, BlockSparseAttentionSpec):
@@ -1941,6 +2007,17 @@ class Attention(nn.Module):
                     raise NotImplementedError(blocked)
                 assert self.sdpa_fallback is not None
                 return self.sdpa_fallback.forward(query, key, value, attn_metadata)
+        if effective_impl is self.attention:
+            # The baseline backend may name a backend for its masked / piecewise calls
+            # (AttentionBackend.get_mask_fallback_backend); schedule candidates do not inherit it.
+            mask_fallback = _mask_fallback_for(
+                getattr(self, "mask_fallback", None),
+                attn_metadata,
+                getattr(self, "mask_fallback_backend", None),
+                getattr(self, "attn_spec", None),
+            )
+            if mask_fallback is not None:
+                return mask_fallback.forward(query, key, value, attn_metadata)
         dense_mask = attn_metadata.attn_mask if attn_metadata is not None else None
         # Piecewise backends honor full_attn_spans ahead of attn_mask and never read the
         # dense mask (e.g. HunyuanImage3, which sends both), so there is nothing to divert.
@@ -2124,7 +2201,13 @@ class Attention(nn.Module):
         # Delegate to RingParallelAttention strategy if available
         if self.ring_runner is not None:
             return self.ring_runner.run_attention(
-                query, key, value, attn_metadata, softmax_scale=self.softmax_scale, causal=self.causal
+                query,
+                key,
+                value,
+                attn_metadata,
+                softmax_scale=self.softmax_scale,
+                causal=self.causal,
+                layer_idx=self.layer_idx,
             )
 
         raise RuntimeError("Ring attention is enabled but strategy is not RingParallelAttention")
