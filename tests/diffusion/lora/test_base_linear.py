@@ -348,6 +348,8 @@ def test_h3_lora_expand_slice(monkeypatch, rows, expected):
     lora_expand.configure(SimpleNamespace(blocks=[block]), torch.device("cpu"))
     monkeypatch.setattr(layer, "_allocate_lora_buffers", lambda *args: None)
     layer.create_lora_weights(1, _DummyLoRAConfig())
+    layer.create_lora_weights(1, _DummyLoRAConfig())
+    assert layer._omni_lora_expand is lora_expand.expand
     layer.output_slices = (8, 8, 8)
     layer._diffusion_lora_active_slices = (True, False, True)
     layer.lora_a_stacked = tuple(torch.ones(1, 1, 4, 2) for _ in range(3))
@@ -396,3 +398,29 @@ def test_h3_lora_layout_gate(device, rank, width, contiguous, weight_contiguous,
     buffer = SimpleNamespace(size=lambda _: rank, is_contiguous=lambda: contiguous)
     weight = SimpleNamespace(is_contiguous=lambda: weight_contiguous)
     assert _eligible_layout(y, buffer, weight) is expected
+
+
+@pytest.mark.parametrize(
+    "tp,soc,automatic,expected",
+    [
+        (1, "Ascend910B2", True, "expand_default"),
+        (1, "Ascend910B2", False, "expand"),
+        (2, "Ascend910B2", True, None),
+        (1, "Ascend910B4", True, None),
+    ],
+)
+def test_h3_lora_configure_install_gate(monkeypatch, tp, soc, automatic, expected):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.npu import lora_expand
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda _: soc)))
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: tp)
+    projection = torch.nn.Module()
+    block = SimpleNamespace(
+        attn=SimpleNamespace(qkv_proj=projection, out_proj=projection),
+        mlp=SimpleNamespace(fc1=projection, fc2=projection),
+    )
+    lora_expand.configure(SimpleNamespace(blocks=[block]), torch.device("cpu"), automatic=automatic)
+    assert vars(projection).get("_omni_lora_expand") is (getattr(lora_expand, expected) if expected else None)
