@@ -68,7 +68,7 @@ vllm serve Qwen/Qwen-Image-2512 \
   --num-gpus 1 --enforce-eager --trust-remote-code --vae-use-tiling
 ```
 
-`--vae-use-tiling` keeps the VAE decode peak within 64 GB per die for every profile and the 2048x2048 tier. Measured requests use 50 steps and `true_cfg_scale=4.0`; the single-space `negative_prompt=" "` enables full two-branch true CFG (`do_true_cfg=True`) in `QwenImagePipeline`, per the official recommendation. For pinned revisions or offline serving (`HF_HUB_OFFLINE=1`), see [Reproducibility](#reproducibility).
+`--vae-use-tiling` keeps the VAE decode peak within 64 GB per die for every profile and the 2048x2048 tier. Measured requests use 50 steps and `true_cfg_scale=4.0`; the single-space `negative_prompt=" "` enables full two-branch true CFG (`do_true_cfg=True`) in `QwenImagePipeline`, per the official recommendation.
 
 ### Verification
 
@@ -100,7 +100,7 @@ curl -fsS http://127.0.0.1:8091/v1/images/generations \
 
 All profiles include `--vae-use-tiling`.
 
-Reuse the container started above (it already mounts `davinci0`–`davinci3`); inside it, launch the SP4 server:
+Stop the TP1 server with `Ctrl+C` first (both examples bind port 8091), then reuse the same container (it already mounts `davinci0`–`davinci3`) to launch the SP4 server:
 
 ```bash
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -224,12 +224,6 @@ This runs `--num-prompts 1` at `1328x1328` for a quick client check. The measure
   ```
 
   `RepoDigests` is the immutable registry digest, not Docker's local `.Id`.
-- **Pinned revision / offline**: with `HF_HUB_OFFLINE=1` or for exact reproduction, pin `Qwen/Qwen-Image-2512@25468b98e3276ca6700de15c6628e51b7de54a26`. Pre-cache on the host before starting the container (visible through the HF-cache mount), then add `--revision 25468b98e3276ca6700de15c6628e51b7de54a26` to `vllm serve`:
-
-  ```bash
-  hf download Qwen/Qwen-Image-2512 --revision 25468b98e3276ca6700de15c6628e51b7de54a26
-  ```
-
 - **Scope**: only A3 on `quay.io/ascend/vllm-omni:v0.34.0-a3` is in scope; other hardware and images are out of scope.
 
 ## Notes
