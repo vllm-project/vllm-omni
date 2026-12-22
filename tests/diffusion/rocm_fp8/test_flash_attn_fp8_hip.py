@@ -36,11 +36,11 @@ def _assert_fp8(kernel):
 
 
 @hardware_test(res={"rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("q_heads,kv_heads", [(4, 4), (4, 2), (8, 2), (4, 1)])
 @torch.inference_mode()
-def test_fp8_per_tensor_hip(fp8_kernel, q_heads, kv_heads):
+def test_fp8_per_tensor_hip(fp8_kernel, q_heads, kv_heads, dtype):
     torch.manual_seed(17)
-    dtype = torch.float16
     q = torch.randn(2, q_heads, 128, 128, device="cuda", dtype=dtype)
     q *= torch.linspace(0.25, 2.0, q_heads, device=q.device)[None, :, None, None]
     q = q.transpose(1, 2)
@@ -59,7 +59,7 @@ def test_fp8_per_tensor_hip(fp8_kernel, q_heads, kv_heads):
     ).transpose(1, 2)
     axes = (0, 1, 3)
     relative_l1 = (out.float() - ref).abs().mean(dim=axes) / ref.abs().mean(dim=axes)
-    print(f"heads={q_heads}/{kv_heads} relative_l1_per_head={relative_l1.tolist()}")
+    print(f"{dtype=} heads={q_heads}/{kv_heads} relative_l1_per_head={relative_l1.tolist()}")
     assert (relative_l1 < 0.08).all(), relative_l1
 
 
