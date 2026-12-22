@@ -330,7 +330,7 @@ def diffusion_env(tmp_path, monkeypatch):
         # process, including the Vidu grouped GEMM tests, can run out of L4 memory.
         gc.collect()
         if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            torch.accelerator.empty_cache()
 
 
 def _pipeline(cls, model: torch.nn.Module, batched: bool):
