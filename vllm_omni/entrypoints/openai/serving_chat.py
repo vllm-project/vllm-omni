@@ -805,10 +805,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     request, should_include_tools
                 )
 
-        except VLLMClientError as e:
-            return self.create_error_response(e)
         except OmniClientError as e:
             return self._create_error_response(e.message, err_type=e.error_type, status_code=e.status_code)
+        except VLLMClientError as e:
+            return self.create_error_response(e)
         except (ValueError, TypeError, RuntimeError, jinja2.TemplateError) as e:
             logger.exception("Error in preprocessing prompt inputs")
             message = str(e)

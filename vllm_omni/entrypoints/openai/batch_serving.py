@@ -19,6 +19,7 @@ from vllm.exceptions import VLLMClientError
 from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+from vllm_omni.errors import OmniClientError
 
 logger = init_logger(__name__)
 
@@ -97,6 +98,12 @@ class OmniOpenAIServingChatBatch(OmniOpenAIServingChat):
             except ValidationError as e:
                 return self._create_error_response(
                     f"Message {idx} could not be converted to a chat completion request: {e}",
+                )
+            except OmniClientError as e:
+                return self._create_error_response(
+                    f"Message {idx} could not be converted to a chat completion request: {e.message}",
+                    err_type=e.error_type,
+                    status_code=e.status_code,
                 )
             except VLLMClientError as e:
                 return self.create_error_response(e)

@@ -210,6 +210,76 @@ def test_batch_chat_to_chat_completion_request_vllm_validation_error_returns_400
     assert error["param"] == "tools"
 
 
+def test_chat_completion_preprocessing_omni_client_error_preserves_status_and_type(mocker: MockerFixture) -> None:
+    """OmniClientError raised during serving prompt preprocessing preserves status_code and error_type."""
+    serving_chat = _build_serving_instance(OmniOpenAIServingChat, mocker)
+    serving_chat.renderer.render_chat_async = mocker.AsyncMock(
+        side_effect=OmniClientError(
+            "blocked by guardrail",
+            status_code=422,
+            error_type="GuardrailViolationError",
+        )
+    )
+    app = _make_chat_app(chat_handler=serving_chat)
+
+    payload = {
+        "model": "demo-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": False,
+    }
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/chat/completions", json=payload)
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == 422
+    assert error["type"] == "GuardrailViolationError"
+    assert error["message"] == "blocked by guardrail"
+
+
+def test_batch_chat_to_chat_completion_request_omni_client_error_preserves_index_and_status(
+    mocker: MockerFixture,
+) -> None:
+    """OmniClientError during batch subrequest conversion preserves item index, status_code, and error_type."""
+    from vllm.entrypoints.openai.chat_completion.protocol import BatchChatCompletionRequest
+
+    serving_batch = _build_serving_instance(OmniOpenAIServingChatBatch, mocker)
+    app = _make_chat_app(batch_handler=serving_batch)
+    orig_to_chat = BatchChatCompletionRequest.to_chat_completion_request
+    call_idx = 0
+
+    def fake_to_chat(self, msg):
+        nonlocal call_idx
+        idx = call_idx
+        call_idx += 1
+        if idx == 1:
+            raise OmniClientError(
+                "blocked by guardrail",
+                status_code=422,
+                error_type="GuardrailViolationError",
+            )
+        return orig_to_chat(self, msg)
+
+    mocker.patch.object(BatchChatCompletionRequest, "to_chat_completion_request", new=fake_to_chat)
+
+    payload = {
+        "model": "demo-model",
+        "messages": [
+            [{"role": "user", "content": "hello"}],
+            [{"role": "user", "content": "blocked"}],
+        ],
+    }
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/v1/chat/completions/batch", json=payload)
+
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["code"] == 422
+    assert error["type"] == "GuardrailViolationError"
+    assert "Message 1" in error["message"]
+    assert "blocked by guardrail" in error["message"]
+
+
 @pytest.mark.parametrize(
     ("route", "payload_fn"),
     [
