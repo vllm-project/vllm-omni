@@ -985,6 +985,7 @@ async def test_aborted_source_without_speech_codes_is_not_skipped_speech(orchest
     assert (await _get_output_message(orchestrator_fixture)).stage_id == 0
     terminal = await _get_output_message(orchestrator_fixture)
     assert (terminal.stage_id, terminal.finished) == (2, True)
+    assert terminal.engine_outputs.outputs[0].multimodal_output["audio"].numel() == 0
     assert SPEECH_SKIPPED_KEY not in terminal.engine_outputs.outputs[0].multimodal_output
     assert clients[1].add_request_calls == []
 

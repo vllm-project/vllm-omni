@@ -181,7 +181,9 @@ A next-stage input function whose stage can't run on that entry declares
 Thinker's hidden states. For a marked output, the orchestrator doesn't call
 such a function. It submits no next-stage request and ends the request with an
 empty output marked with `SPEECH_SKIPPED_KEY`. Non-streaming chat returns that
-reply with a null `audio`. Empty audio without the mark is an error.
+reply with a null `audio`; there, empty audio without the mark is an error.
+For a chat request, `_forward_to_next_stage_unguarded` checks for a live next-stage
+replica before this step, so the request still fails when there is none.
 
 The stop string completes the reply, as it does for a text-only request. If the
 source engine reports a normal finish or an error in a later batch, that output
@@ -192,8 +194,8 @@ The source engine can also finish by itself before the abort reaches it. The
 worker has then sent a complete payload, but that payload covers every token the
 engine generated: the stop string and any text after it. The orchestrator skips
 the next stage here too, so the result doesn't depend on which came first. The
-cost is one case where the payload would match the reply text: the request sets
-`include_stop_str_in_output`, the end-of-sequence token directly follows the
+cost is one case where the payload would match the reply text: the stage's sampling
+params set `include_stop_str_in_output`, the end-of-sequence token directly follows the
 stop string, and the engine finishes before the abort arrives. That request gets
 no speech either. A stop string that completes in the step where the engine
 finishes, and a `stop_token_ids` match, need no abort and keep the normal
