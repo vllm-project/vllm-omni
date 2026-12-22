@@ -95,7 +95,8 @@ Both CUDA cases in `tests/test_lingbot_world.json` enable `lifecycle_checks`
 after each completed 40-chunk rollout for 24 hours. The eight-H800 case uses
 the compiled SP8 topology. The two-H100 case uses `sm90_sp2` with the deployment
 config, pinned model revision and Boardwalk workload from the nightly Fast Clean
-KV case.
+KV case. The runner downloads the Boardwalk image before the stability loop
+and uses the same local file for the benchmark and every recovery probe.
 The probes stop a paced session, close an active WebSocket, and abort an active
 transport. Each interruption must permit a complete, ordered fresh rollout with
 a distinct request ID on the same server. Each probe samples device-wide memory
@@ -111,7 +112,8 @@ directories per run. Each `lingbot-world-batch-*` directory contains the command
 and `lifecycle.json` when probes run. Lifecycle reports retain passed, failed and
 unstarted cases plus baseline/recovery memory values and the failure cause.
 Errors fail the stability case; the shared `omni_server` fixture owns final
-server teardown. Archive these directories with the resource-monitor outputs.
+server teardown. Archive these directories, the downloaded image in
+`lingbot-world-input-*`, and the resource-monitor outputs.
 Probes and memory observations are stability diagnostics, not performance samples.
 
 CPU regression checks need development dependencies, no checkpoint or GPU:

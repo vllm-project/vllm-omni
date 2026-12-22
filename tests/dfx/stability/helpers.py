@@ -20,7 +20,9 @@ from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
+import httpx
 import pytest
 
 from tests.dfx.conftest import run_benchmark
@@ -639,6 +641,20 @@ def run_stability_benchmark_loop(
 ) -> dict[str, Any]:
     if (request_rate is None) == (max_concurrency is None):
         raise ValueError("Exactly one of request_rate or max_concurrency must be specified")
+
+    image = params.get("image")
+    if params.get("dataset") == "lingbot_world_realtime" and isinstance(image, str):
+        if image.startswith(("http://", "https://")):
+            # Both clients turn a local image into a data URL, so the server
+            # can reuse the pinned input without fetching it during recovery.
+            response = httpx.get(image, timeout=60, follow_redirects=True)
+            response.raise_for_status()
+            artifact_root = Path(result_dir).resolve()
+            artifact_root.mkdir(parents=True, exist_ok=True)
+            input_dir = Path(tempfile.mkdtemp(prefix="lingbot-world-input-", dir=artifact_root))
+            image_path = input_dir / f"image{Path(urlsplit(image).path).suffix}"
+            image_path.write_bytes(response.content)
+            params = {**params, "image": str(image_path)}
 
     start_time = time.perf_counter()
     batch_results: list[dict[str, Any]] = []

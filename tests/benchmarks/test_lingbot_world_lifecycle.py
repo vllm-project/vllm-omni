@@ -5,9 +5,11 @@
 import asyncio
 import json
 import os
+import subprocess
 from contextlib import nullcontext
 from pathlib import Path
 
+import httpx
 import pytest
 from websockets.exceptions import ConnectionClosedError
 
@@ -204,8 +206,6 @@ def test_stability_probe_rejects_invalid_threshold_before_serving(tmp_path, thre
 )
 @pytest.mark.parametrize("enabled", [False, True])
 def test_shared_stability_batch_retains_raw_results_and_gates_recovery(tmp_path, mocker, monkeypatch, failure, enabled):
-    import subprocess
-
     from tests.dfx.stability import helpers
     from tests.dfx.stability import lingbot_world as probes
 
@@ -330,6 +330,60 @@ def test_stability_loop_retains_latest_batches_per_outcome(tmp_path, mocker):
         unrelated.name,
         *(f"lingbot-world-batch-{index}" for index in range(2, 6)),
     }
+
+
+@pytest.mark.parametrize("status_code", [200, 500])
+def test_stability_loop_downloads_image_once_for_benchmark_and_recovery(tmp_path, mocker, status_code):
+    from tests.dfx.stability import helpers
+    from tests.dfx.stability import lingbot_world as probes
+
+    image_url = "https://example.test/boardwalk.jpg"
+    image_bytes = b"boardwalk fixture"
+    response = httpx.Response(status_code, content=image_bytes, request=httpx.Request("GET", image_url))
+    download = mocker.patch.object(helpers.httpx, "get", return_value=response)
+    mocker.patch.object(helpers.time, "perf_counter", side_effect=range(6))
+    benchmark_images = []
+
+    def run(command, **kwargs):
+        image = Path(command[command.index("--image") + 1])
+        assert image.is_absolute()
+        assert image.suffix == ".jpg"
+        assert image.read_bytes() == image_bytes
+        benchmark_images.append(str(image))
+        output = Path(command[command.index("--output-json") + 1])
+        output.write_text('{"sessions": [{"request_id": "one"}]}', encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    benchmark = mocker.patch.object(helpers.subprocess, "run", side_effect=run)
+    recovery = mocker.patch.object(probes, "run_lifecycle_checks")
+    params = {"dataset": "lingbot_world_realtime", "image": image_url, "lifecycle_checks": True}
+    expected = pytest.raises(httpx.HTTPStatusError) if status_code == 500 else nullcontext()
+    with expected:
+        result = helpers.run_stability_benchmark_loop(
+            "localhost",
+            8000,
+            "model",
+            4,
+            params,
+            request_rate=None,
+            max_concurrency=1,
+            result_dir=str(tmp_path),
+            num_prompts_per_batch=1,
+            run_one_batch=helpers._run_one_lingbot_world_batch,
+        )
+        assert result["completed"] == 2
+        assert result["failed"] == 0
+
+    download.assert_called_once_with(image_url, timeout=60, follow_redirects=True)
+    assert params["image"] == image_url
+    if status_code == 500:
+        benchmark.assert_not_called()
+        recovery.assert_not_called()
+        assert not list(tmp_path.iterdir())
+    else:
+        assert len(benchmark_images) == 2
+        assert benchmark_images[0] == benchmark_images[1]
+        assert [call.args[3] for call in recovery.call_args_list] == benchmark_images
 
 
 def test_lifecycle_enabled_only_in_cuda_stability_profile():
