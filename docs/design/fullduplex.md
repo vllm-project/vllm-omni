@@ -21,10 +21,8 @@ this page describes how it is produced.
 
 Client-side camera-frame tiling lives in `vllm_omni.clients.video_stacking`.
 The benchmark wire probe in `vllm_omni.clients.realtime` reuses the public
-`EventCollector`; application sessions use `DuplexClient`. JoyAI's shared action
-parser and prompts live under its model's `duplex` package. Standalone JoyVL and
-Mage-VL services are owned by `entrypoints/joyvl` and `entrypoints/mage_vl`; see
-the [standalone serving guide](../serving/standalone_servers.md).
+`EventCollector`; application sessions use `DuplexClient`. JoyAI's action parser
+and prompts live under its model's `duplex` package.
 
 ## Purpose
 

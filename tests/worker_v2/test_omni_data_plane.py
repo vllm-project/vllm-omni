@@ -1699,14 +1699,51 @@ def test_record_permanent_send_failure_avoids_duplicate_and_falls_back_on_sink_e
     assert raw_plane._permanent_send_failures == {"r-fallback": (5, "retry exhausted")}
 
 
-@pytest.mark.parametrize("preceding_text_request", [False, True])
-def test_kimi_runner_preserves_audio_seed_and_flushes_held_block(raw_plane, preceding_text_request):
-    from vllm_omni.data_entry_keys import to_dict
-    from vllm_omni.model_executor.models.kimi_audio.prompt import KimiAudioPreparedInput
-    from vllm_omni.model_executor.stage_input_processors.kimi_audio import kimi_audio_to_decoder_async_chunk
+@pytest.mark.parametrize("preceding_rejected_request", [False, True])
+def test_runner_isolates_client_error_and_preserves_meta_prompt_ids(raw_plane, preceding_rejected_request):
+    from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct, to_dict
+    from vllm_omni.errors import OmniClientError
+
+    def custom_chunk_processor(transfer_manager, multimodal_output, request, is_finished=False):
+        ext_id = request.external_req_id
+        state = transfer_manager.request_payload.setdefault(ext_id, {})
+        if state.get("rejected"):
+            return None
+        if "stream" not in state:
+            if request.model_intermediate_buffer.get("output_type") != "both":
+                state["rejected"] = True
+                raise OmniClientError("audio streaming requires output_type='both'")
+            state["stream"] = {
+                "audio_seed": request.model_intermediate_buffer["audio_seed"],
+                "chunk_seq": 0,
+            }
+        stream = state["stream"]
+        pending = transfer_manager.code_prompt_token_ids[ext_id]
+        audio = (multimodal_output or {}).get("codes", {}).get("audio")
+        if audio is not None:
+            pending.extend(audio.cpu().tolist())
+        finished = bool(is_finished or request.is_finished())
+        if not finished and len(pending) <= 30:
+            return None
+        if finished:
+            chunk, pending[:] = list(pending), []
+        else:
+            chunk, pending[:] = pending[:30], pending[30:]
+        payload = OmniPayloadStruct(
+            codes=CodesStruct(audio=torch.tensor(chunk, dtype=torch.long).reshape(-1, 1)),
+            meta=MetaStruct(
+                finished=torch.tensor(finished, dtype=torch.bool),
+                stream_finished=torch.tensor(finished, dtype=torch.bool),
+                next_stage_prompt_ids=[0] if chunk else [],
+                chunk_seq=stream["chunk_seq"],
+                audio_seed=stream["audio_seed"],
+            ),
+        )
+        stream["chunk_seq"] += 1
+        return payload
 
     plane = raw_plane
-    plane._custom_process_func = kimi_audio_to_decoder_async_chunk
+    plane._custom_process_func = custom_chunk_processor
     plane._omni_connector = SimpleNamespace(config={})
     plane._code_prompt_token_ids = defaultdict(list)
     plane.request_payload = {}
@@ -1722,41 +1759,28 @@ def test_kimi_runner_preserves_audio_seed_and_flushes_held_block(raw_plane, prec
     plane._enqueue_chunk_payload = enqueue
     request = _new_request()
     request.resumable = False
-    request.model_intermediate_buffer = {
-        "kimi_audio_input": KimiAudioPreparedInput(
-            text_token_ids=[1],
-            audio_token_ids=[0],
-            audio_spans=[],
-            output_type="both",
-            special_tokens={},
-            audio_token_offset=256,
-            audio_vocab_size=128,
-        ).to_wire(),
-        "kimi_audio_seed": 42,
-    }
-    if preceding_text_request:
+    request.model_intermediate_buffer = {"output_type": "both", "audio_seed": 42}
+    if preceding_rejected_request:
         plane._lock = threading.RLock()
         failures: list[OmniConnectorOutput] = []
         plane._omni_connector_output_sink = failures.append
-        text = _new_request("text", "text-external")
-        text.resumable = False
-        text.model_intermediate_buffer = {
-            "kimi_audio_input": dict(request.model_intermediate_buffer["kimi_audio_input"], output_type="text")
-        }
-        plane.register_request(text)
-        plane.reserve_outputs([text.req_id])
-        _complete(plane, [{"codes.audio": torch.empty(0, dtype=torch.long)}], req=text.req_id)
+        rejected = _new_request("rejected", "rejected-external")
+        rejected.resumable = False
+        rejected.model_intermediate_buffer = {"output_type": "text"}
+        plane.register_request(rejected)
+        plane.reserve_outputs([rejected.req_id])
+        _complete(plane, [{"codes.audio": torch.empty(0, dtype=torch.long)}], req=rejected.req_id)
         [failure] = failures
-        assert "output_type='both'" in failure.permanent_send_failures[text.req_id][1]
+        assert "output_type='both'" in failure.permanent_send_failures[rejected.req_id][1]
         assert not getattr(plane, "_permanent_send_failures", None)
-        plane.request_terminal({text.req_id})
+        plane.request_terminal({rejected.req_id})
         assert len(failures) == 1
         assert not payloads
         assert not plane._native_requests
     plane.register_request(request)
     for offset in (0, 30):
         plane.reserve_outputs([request.req_id])
-        _complete(plane, [{"codes.audio": torch.arange(256 + offset, 286 + offset)}])
+        _complete(plane, [{"codes.audio": torch.arange(offset, offset + 30)}])
     assert len(payloads) == 1
     plane.request_terminal({request.req_id})
     assert [p.meta.chunk_seq for p in payloads] == [0, 1]

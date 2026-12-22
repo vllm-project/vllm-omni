@@ -49,7 +49,9 @@ DELIVERY_SECONDS = 10.0
 
 
 def request_prompt(prompt_tokens: int) -> dict:
-    return build_prompt([5, 6, 7], random_voice(375, prompt_tokens), ChatterboxConfig())
+    return build_prompt(
+        [5, 6, 7], random_voice(150, prompt_tokens), ChatterboxConfig(), exaggeration=0.5, cfg_weight=0.0
+    )
 
 
 def talker_output(token_ids: list[int], finished: bool = True) -> RequestOutput:
@@ -134,7 +136,7 @@ def stage_configs(tmp_path_factory: pytest.TempPathFactory) -> list:
     # One deployment shares one scope. Two loads without it mint two, and
     # stage 0 then refuses the put because stage 1 is not in its directory.
     scope = uuid.uuid4().hex
-    return [stage_vllm_config(model_dir, DEPLOY["turbo"], stage_id, deployment_scope=scope) for stage_id in (0, 1)]
+    return [stage_vllm_config(model_dir, DEPLOY["original"], stage_id, deployment_scope=scope) for stage_id in (0, 1)]
 
 
 @pytest.fixture(scope="module")
@@ -194,7 +196,7 @@ def test_the_whole_utterance_decodes_through_stage_1(decoder: S3GenDecoder) -> N
         ["x"],
     )
 
-    assert audio.shape == (2 * (40 + 3) * SAMPLES_PER_FRAME,)
+    assert audio.shape == (2 * (40 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME,)
     assert decoder.streams == {}
 
 
@@ -279,7 +281,7 @@ def test_streamed_chunks_decode_to_the_whole_utterance(
         )
         for payload in payloads
     ] == [(23, 0, 0, False), (53, 20, 0, False), (113, 50, 0, False), (60, LEFT_CONTEXT, 60, True)]
-    assert decoded_samples(decoder, payloads) == 2 * (120 + 3) * SAMPLES_PER_FRAME
+    assert decoded_samples(decoder, payloads) == 2 * (120 + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME
     assert decoder.streams == {}
 
 
@@ -362,7 +364,7 @@ def test_an_utterance_ending_on_a_chunk_boundary_decodes_to_its_own_length(
     # Both of the last two payloads run to the utterance's end, each from its own start.
     for payload in payloads[-2:]:
         assert payload.codes.audio.tolist() == tokens[payload.meta.num_processed_tokens :]
-    assert decoded_samples(decoder, payloads) == 2 * (length + 3) * SAMPLES_PER_FRAME
+    assert decoded_samples(decoder, payloads) == 2 * (length + decoder.config.n_silence_tokens) * SAMPLES_PER_FRAME
     assert decoder.streams == {}
 
 
@@ -495,7 +497,7 @@ def test_tokens_sampled_but_never_shown_are_an_error(plane: OmniRunnerDataPlane)
 def test_a_deploy_file_without_a_chunk_setting_is_an_error(stage_configs: list, key: str) -> None:
     """The schedule is the deploy file's; no setting has a default to fall back on."""
     deploy = modify_stage_config(
-        get_deploy_config_path(DEPLOY["turbo"]), deletes={f"connectors.connector_of_shared_memory.extra.{key}": None}
+        get_deploy_config_path(DEPLOY["original"]), deletes={f"connectors.connector_of_shared_memory.extra.{key}": None}
     )
     config = stage_vllm_config(stage_configs[0].model_config.model, deploy, 0)
     assert key not in config.model_config.stage_connector_config["extra"]

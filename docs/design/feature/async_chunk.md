@@ -183,7 +183,7 @@ In sequential mode, each stage must wait for the previous stage to complete enti
 
 3. **Stage input processors**
    - Processors such as `thinker2talker_async_chunk` and `talker2code2wav_async_chunk` receive the data plane as `transfer_manager`, a request snapshot and model output. They buffer model-specific state by external request ID.
-   - Generation processors can supply `meta.next_stage_prompt_ids` when the decoder consumes the full tensor directly. Kimi-Audio schedules each nonempty acoustic block with one placeholder token. An empty list clears the previous prompt. Without this field, the runner derives prompt IDs from `codes.audio`.
+   - Generation processors can supply `meta.next_stage_prompt_ids` when the decoder consumes the full tensor directly (for example, one placeholder token per nonempty acoustic block). An empty list clears the previous prompt. Without this field, the runner derives prompt IDs from `codes.audio`.
 
 4. **Schedulers**
    - `OmniARScheduler` and `OmniGenerationScheduler` share `OmniSchedulingCoordinator`. Before scheduling, it parks requests waiting for input and queues receive registrations. After scheduling, it restores parked requests and clears readiness for consumed inputs.
