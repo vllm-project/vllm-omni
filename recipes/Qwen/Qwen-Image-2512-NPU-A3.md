@@ -64,13 +64,13 @@ within 64 GB per die.
 | Item | Value |
 | --- | --- |
 | Hardware | Atlas 800I A3 |
-| Image | quay.io/ascend/vllm-omni:v0.34.0-a3 (sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b) |
+| Image | `quay.io/ascend/vllm-omni:v0.34.0-a3` (sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b) |
 | OS | Ubuntu 22.04.5 LTS |
 | Python | 3.12.13 |
 | vLLM / vLLM-Ascend | vLLM 0.34.0; vLLM-Ascend 0.19.1rc2.dev3635+g19c063b54 |
-| vLLM-Omni | 0.34.0+npu; tag v0.34.0; commit 06a28821a7f72bdb436c3df656b10f67fded0846 |
+| vLLM-Omni | 0.34.0+npu; tag v0.34.0; commit 06a28821a7f7 |
 | Runtime | CANN 9.3.0; torch_npu 2.10.0.post7; PyTorch 2.10.0+cpu; triton_ascend 3.6.0.post2 |
-| Driver | 25.5.0 |
+| Driver | Ascend HDK 25.5.0 |
 | Environment | PYTORCH_NPU_ALLOC_CONF=expandable_segments:True; VLLM_WORKER_MULTIPROC_METHOD=spawn |
 
 ## Command
@@ -243,7 +243,7 @@ reproduces the method with any manifest in this format.
 
 ### Peak HBM per die (npu-smi)
 
-| Model | Task | Parallelism | Resolution | NPU dies | Peak HBM/die |
+| Model | Task | Parallelism | Workload | NPU dies | Peak HBM/die |
 | --- | --- | --- | --- | ---: | ---: |
 | Qwen-Image-2512 | Text-to-image | TP1 | 1328x1328 (1:1) | 1 | 56.6 GB |
 | Qwen-Image-2512 | Text-to-image | TP2 | 1328x1328 (1:1) | 2 | 37.7 GB |
