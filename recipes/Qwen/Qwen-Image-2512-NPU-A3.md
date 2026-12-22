@@ -26,7 +26,6 @@ Use it to evaluate Qwen-Image-2512 text-to-image serving latency and scaling on 
 Pre-download the checkpoint to the host Hugging Face cache before starting the container, or skip this step to let `vllm serve` download it automatically online:
 
 ```bash
-pip install -U huggingface_hub
 hf download Qwen/Qwen-Image-2512
 ```
 
@@ -228,7 +227,6 @@ This runs `--num-prompts 1` at `1328x1328` for a quick client check. The measure
 - **Pinned revision / offline**: with `HF_HUB_OFFLINE=1` or for exact reproduction, pin `Qwen/Qwen-Image-2512@25468b98e3276ca6700de15c6628e51b7de54a26`. Pre-cache on the host before starting the container (visible through the HF-cache mount), then add `--revision 25468b98e3276ca6700de15c6628e51b7de54a26` to `vllm serve`:
 
   ```bash
-  pip install -U huggingface_hub
   hf download Qwen/Qwen-Image-2512 --revision 25468b98e3276ca6700de15c6628e51b7de54a26
   ```
 
