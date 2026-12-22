@@ -524,6 +524,12 @@ def test_bfloat16_signed_channel_first_frame_list_matches_float32():
     assert coerced_uint8[0].dtype == np.uint8
     np.testing.assert_array_equal(coerced_uint8[0], uint8_frame.numpy())
 
+    for torch_dtype, np_dtype in ((torch.float16, np.float16), (torch.float64, np.float64)):
+        native_frame = torch.zeros((4, 4, 3), dtype=torch_dtype)
+        coerced_native = video_api_utils._coerce_video_to_frames([native_frame])
+        assert coerced_native[0].dtype == np_dtype
+        assert np.shares_memory(coerced_native[0], native_frame.numpy())
+
 
 def test_contiguous_uint8_video_reaches_mux_without_conversion(monkeypatch):
     video = np.arange(2 * 4 * 5 * 3, dtype=np.uint8).reshape(2, 4, 5, 3)
