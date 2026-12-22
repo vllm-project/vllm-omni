@@ -29,7 +29,7 @@ The platform implementations use different quantization runtimes:
   Q, K and V separately. The upstream operator computes the scales and
   converts the inputs to FP8. Omni passes those FP8 tensors and their scales
   to FA3, broadcasting each scalar to `(batch_size, num_kv_heads)`.
-- ROCm uses AITER for dense D128 attention. It rotates Q and K, applies
+- ROCm uses AITER for dense attention. It rotates Q and K, applies
   independent FP8 scales to Q, K and V, and returns the original BF16 or FP16
   dtype for the output projection.
 - Ascend NPU passes the BF16/FP16 Q/K/V and `precision=fp8`, `mxfp8`, or
@@ -75,7 +75,7 @@ backend must still support the precision and input layout.
 | -------- | ------------ | ------------------- | ---------------- |
 | Ascend NPU | ✅ | ✅ | ✅ |
 | NVIDIA GPU (SM90 Hopper) | ✅ | ❌ | ❌ |
-| AMD ROCm (gfx942 and gfx950) | Experimental, D128 | ❌ | ❌ |
+| AMD ROCm (gfx942 and gfx950) | Experimental, 128, 256 | ❌ | ❌ |
 | Intel XPU | ❌ | ❌ | ❌ |
 
 Legend: `✅` supported, `❌` unsupported.

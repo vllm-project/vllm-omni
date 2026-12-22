@@ -107,8 +107,12 @@ scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
 configuration contract; they may still select native attention at execution.
 
 For ROCm `FLASH_ATTN`, explicit `fp8` selects the AITER per-tensor path for
-dense BSHD inputs. It uses separate scalar descales for Q, K and V
+dense BSHD inputs with head dimensions 128, 256.
+It uses separate scalar descales for Q, K and V
 and restores the caller's dtype before projection. Causal attention is bottom-right aligned and requires at least as many keys as queries.
+The Triton v3 route preserves the logical head dimension and softmax scale.
+Triton reads adjacent head scales with unit stride. Materialize each scalar
+as a contiguous batch-by-KV-head tensor with identical values.
 Unsupported metadata must not silently switch a quantized call to SDPA.
 See the [attention precision limits](../../user_guide/diffusion/attention_backends.md).
 

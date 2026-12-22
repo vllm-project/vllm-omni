@@ -206,7 +206,7 @@ Backend support for `fp8`:
 | Backend | Platform | Notes |
 | --- | --- | --- |
 | `FLASH_ATTN` | CUDA (SM90 Hopper) | FA3 FP8 |
-| `FLASH_ATTN` | ROCm (gfx942 and gfx950) | AITER per-tensor FP8 for dense attention at head dimension 128 |
+| `FLASH_ATTN` | ROCm (gfx942 and gfx950) | AITER per-tensor FP8 for dense attention at head dimensions 128, 256 |
 | `FLASH_ATTN` | Ascend NPU | MindIE-SD `quant_attention` with Hadamard Q/K rotation; also `mxfp8`, `mxfp4` |
 | `RAINFUSION_ATTN` | Ascend NPU | Block-sparse fp8/mxfp4 |
 
@@ -228,6 +228,13 @@ per KV head. Q and K are rotated before quantization. The output keeps the
 input dtype. Causal attention is bottom-right aligned and requires at least as many keys as queries.
 Masks, packed sequences, piecewise spans, paged KV and deterministic mode
 are not supported. Leave the precision unset to keep native attention.
+
+D128 uses the AITER per-tensor entry point. Other supported widths use
+`aiter.ops.triton.attention.mha_v3.flash_attn_func` with the original head
+dimension and softmax scale. Each per-tensor descale is copied
+to a contiguous batch-by-KV-head tensor. The installed AITER build must provide this
+Triton API. D256 uses one normalized rotation across each full head.
+MI300-series execution still needs validation.
 
 Dynamic quantization adds Q/K rotation, reductions, FP8 conversion, and kernel launches.
 FP8 attention can therefore be slower than BF16, especially for short
