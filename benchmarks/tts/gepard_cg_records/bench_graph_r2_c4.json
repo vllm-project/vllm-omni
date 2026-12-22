@@ -1,0 +1,323 @@
+{
+  "date": "20261221-144933",
+  "endpoint_type": "openai-audio-speech",
+  "backend": "openai-audio-speech",
+  "label": null,
+  "model_id": "nineninesix/gepard-1.0",
+  "tokenizer_id": "nineninesix/gepard-1.0",
+  "num_prompts": 30,
+  "request_rate": "inf",
+  "burstiness": 1.0,
+  "max_concurrency": 4,
+  "duration": 30.305752519052476,
+  "completed": 30,
+  "failed": 0,
+  "total_input_tokens": 443,
+  "total_output_tokens": 0,
+  "request_throughput": 0.9899110731911291,
+  "request_goodput": null,
+  "output_throughput": 0.0,
+  "total_token_throughput": 14.617686847455673,
+  "total_audio_duration_s": 131.93578231292517,
+  "total_audio_frames": 2909184,
+  "audio_throughput": 4.353489728723298,
+  "total_images": 0,
+  "image_throughput": 0.0,
+  "average_pixels_per_image": 0.0,
+  "mean_denoise_step_latency_ms": 0.0,
+  "total_video_duration_s": 0,
+  "total_video_frames": 0,
+  "video_throughput": 0.0,
+  "mean_video_rtf": 0.0,
+  "median_video_rtf": 0.0,
+  "percentiles_video_rtf": [
+    [
+      50.0,
+      0.0
+    ],
+    [
+      99.0,
+      0.0
+    ]
+  ],
+  "mean_video_generation_ms": 0.0,
+  "median_video_generation_ms": 0.0,
+  "percentiles_video_generation_ms": [
+    [
+      50.0,
+      0.0
+    ],
+    [
+      99.0,
+      0.0
+    ]
+  ],
+  "mean_peak_memory_mb": 0.0,
+  "median_peak_memory_mb": 0.0,
+  "percentiles_peak_memory_mb": [
+    [
+      50.0,
+      0.0
+    ],
+    [
+      99.0,
+      0.0
+    ]
+  ],
+  "stage_durations_mean": {},
+  "stage_durations_p50": {},
+  "stage_durations_p99": {},
+  "max_output_tokens_per_s": 0.0,
+  "max_concurrent_requests": 6,
+  "rtfx": 0.0,
+  "num_ttft_samples": 30,
+  "num_tpot_samples": 0,
+  "num_itl_samples": 0,
+  "num_audio_ttfp_samples": 30,
+  "num_audio_rtf_samples": 30,
+  "benchmark_end_time": "2026-12-21T14:49:33.835022",
+  "request_cached_tokens": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "request_latencies_s": [
+    4.026284349150956,
+    2.98121844092384,
+    4.63681645411998,
+    3.1690835230983794,
+    3.541394719388336,
+    4.555745125748217,
+    3.049803666304797,
+    4.376235126052052,
+    4.78259156178683,
+    3.7550959307700396,
+    5.467752537224442,
+    5.528351289685816,
+    5.523723236750811,
+    4.435977278742939,
+    4.116538031958044,
+    3.653256433084607,
+    3.8110355609096587,
+    3.91864713979885,
+    3.348869683686644,
+    3.8156205737031996,
+    3.4053004141896963,
+    3.18827261403203,
+    5.247120402287692,
+    2.5007908712141216,
+    2.5139605877920985,
+    3.35869212821126,
+    3.5049641523510218,
+    4.308823686093092,
+    3.6447049230337143,
+    3.2377488827332854
+  ],
+  "request_audio_ttfp_s": [
+    1.0105456453748047,
+    1.0310250166803598,
+    1.031146651133895,
+    1.029505826998502,
+    1.046657879371196,
+    1.1474688346497715,
+    0.9752212259918451,
+    0.6820606691762805,
+    0.3500917120836675,
+    0.6524259187281132,
+    0.5637918622232974,
+    0.5214326437562704,
+    0.8026131610386074,
+    0.7745528407394886,
+    0.916966721881181,
+    0.4403367112390697,
+    0.9076612731441855,
+    0.6356147709302604,
+    0.5339607209898531,
+    0.4409406138584018,
+    0.9627250311896205,
+    0.6184042529202998,
+    0.7013856680132449,
+    0.3658040571026504,
+    0.3566922559402883,
+    0.4892965811304748,
+    0.36527140624821186,
+    0.7773622688837349,
+    0.7163646020926535,
+    0.41784650599583983
+  ],
+  "timed_out_requests": 0,
+  "cancelled_after_timeout_requests": 0,
+  "request_audio_metrics": [
+    {
+      "audio_duration_s": 4.551111111111111,
+      "audio_latency_s": 4.025443190243095
+    },
+    {
+      "audio_duration_s": 3.947392290249433,
+      "audio_latency_s": 2.9806763879023492
+    },
+    {
+      "audio_duration_s": 4.876190476190477,
+      "audio_latency_s": 4.636169556062669
+    },
+    {
+      "audio_duration_s": 4.040272108843538,
+      "audio_latency_s": 3.168725237250328
+    },
+    {
+      "audio_duration_s": 3.3436734693877552,
+      "audio_latency_s": 3.5408389451913536
+    },
+    {
+      "audio_duration_s": 4.597551020408163,
+      "audio_latency_s": 4.555074227973819
+    },
+    {
+      "audio_duration_s": 3.575873015873016,
+      "audio_latency_s": 3.0497889099642634
+    },
+    {
+      "audio_duration_s": 5.340589569160998,
+      "audio_latency_s": 4.375655062031001
+    },
+    {
+      "audio_duration_s": 5.154829931972789,
+      "audio_latency_s": 4.7816472770646214
+    },
+    {
+      "audio_duration_s": 4.040272108843538,
+      "audio_latency_s": 3.754468012601137
+    },
+    {
+      "audio_duration_s": 5.38702947845805,
+      "audio_latency_s": 5.467062116134912
+    },
+    {
+      "audio_duration_s": 4.73687074829932,
+      "audio_latency_s": 5.527535490691662
+    },
+    {
+      "audio_duration_s": 4.690430839002268,
+      "audio_latency_s": 5.522865067701787
+    },
+    {
+      "audio_duration_s": 3.900952380952381,
+      "audio_latency_s": 4.435381688177586
+    },
+    {
+      "audio_duration_s": 3.8080725623582765,
+      "audio_latency_s": 4.1161761288531125
+    },
+    {
+      "audio_duration_s": 3.8545124716553287,
+      "audio_latency_s": 3.6526547940447927
+    },
+    {
+      "audio_duration_s": 4.31891156462585,
+      "audio_latency_s": 3.8107357039116323
+    },
+    {
+      "audio_duration_s": 4.365351473922902,
+      "audio_latency_s": 3.918247942812741
+    },
+    {
+      "audio_duration_s": 3.7616326530612243,
+      "audio_latency_s": 3.3480679066851735
+    },
+    {
+      "audio_duration_s": 4.365351473922902,
+      "audio_latency_s": 3.8151928619481623
+    },
+    {
+      "audio_duration_s": 3.6687528344671203,
+      "audio_latency_s": 3.404982821084559
+    },
+    {
+      "audio_duration_s": 4.08671201814059,
+      "audio_latency_s": 3.187665733974427
+    },
+    {
+      "audio_duration_s": 7.1053061224489795,
+      "audio_latency_s": 5.2462721220217645
+    },
+    {
+      "audio_duration_s": 3.5294331065759637,
+      "audio_latency_s": 2.5002839099615812
+    },
+    {
+      "audio_duration_s": 3.8545124716553287,
+      "audio_latency_s": 2.5135453706607223
+    },
+    {
+      "audio_duration_s": 3.947392290249433,
+      "audio_latency_s": 3.358185216318816
+    },
+    {
+      "audio_duration_s": 4.133151927437642,
+      "audio_latency_s": 3.5045683681964874
+    },
+    {
+      "audio_duration_s": 5.294149659863946,
+      "audio_latency_s": 4.308110965881497
+    },
+    {
+      "audio_duration_s": 4.73687074829932,
+      "audio_latency_s": 3.644046335015446
+    },
+    {
+      "audio_duration_s": 4.922630385487528,
+      "audio_latency_s": 3.2371698641218245
+    }
+  ],
+  "request_count": 30,
+  "successful_audio_requests": 30,
+  "mean_e2el_ms": 3913.4806441608816,
+  "median_e2el_ms": 3783.065745839849,
+  "p50_e2el_ms": 3783.065745839849,
+  "p99_e2el_ms": 5527.009154334664,
+  "mean_audio_rtf": 0.8922825002640651,
+  "median_audio_rtf": 0.8834169240753542,
+  "p50_audio_rtf": 0.8834169240753542,
+  "p99_audio_rtf": 1.1744132122112736,
+  "mean_audio_ttfp_ms": 708.8391109835356,
+  "median_audio_ttfp_ms": 691.7231685947627,
+  "p50_audio_ttfp_ms": 691.7231685947627,
+  "p99_audio_ttfp_ms": 1118.2336576189846,
+  "mean_audio_duration_s": 4.397859410430839,
+  "median_audio_duration_s": 4.226031746031746,
+  "p50_audio_duration_s": 4.226031746031746,
+  "p99_audio_duration_s": 6.607005895691612,
+  "mean_audio_underrun_s": 2.4515731206628364,
+  "median_audio_underrun_s": 2.3769607391207352,
+  "p50_audio_underrun_s": 2.3769607391207352,
+  "p99_audio_underrun_s": 4.056011958387575,
+  "_task": "default_voice",
+  "_concurrency": 4
+}
