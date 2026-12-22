@@ -51,22 +51,30 @@ def test_default_expand_only_tiles_validated_rows(monkeypatch, rows, compiling, 
 
 
 @pytest.mark.parametrize(
-    "enabled,npu,expected,raises",
+    "enabled,npu,expected,raises,dtype,partition,fused",
     [
-        (None, True, "expand_default", False),
-        (True, True, "expand", False),
-        (False, True, None, False),
-        ("yes", True, None, True),
-        (None, False, None, False),
+        (None, True, "expand_default", False, torch.bfloat16, "fl2va", False),
+        (True, True, "expand", False, torch.bfloat16, "fl2va", False),
+        (False, True, None, False, torch.bfloat16, "fl2va", False),
+        ("yes", True, None, True, torch.bfloat16, "fl2va", False),
+        (None, False, None, False, torch.bfloat16, "fl2va", False),
+        (None, True, None, False, torch.float16, "fl2va", False),
+        (None, True, None, False, torch.bfloat16, "ref2va", False),
+        (None, True, None, False, torch.bfloat16, "fl2va", True),
     ],
 )
-def test_h3_pipeline_installs_expand_hook(tmp_path, monkeypatch, mocker, enabled, npu, expected, raises):
-    model = tmp_path / "FL2VA"
+def test_h3_pipeline_installs_expand_hook(
+    tmp_path, monkeypatch, mocker, enabled, npu, expected, raises, dtype, partition, fused
+):
+    model = tmp_path / ("Ref2VA" if partition == "ref2va" else "FL2VA")
     (model / "transformer").mkdir(parents=True)
     (model / "transformer" / "config.json").write_text("{}")
     (model / "model_index.json").write_text(
         json.dumps(
-            {"_class_name": "MiniMaxH3Pipeline", "_minimax_h3": {"partition": "fl2va", "tasks": ["t2va", "fl2va"]}}
+            {
+                "_class_name": "MiniMaxH3Pipeline",
+                "_minimax_h3": {"partition": partition, "tasks": ["t2va", partition]},
+            }
         )
     )
     parser = TrackingArgumentParser()
@@ -90,6 +98,7 @@ def test_h3_pipeline_installs_expand_hook(tmp_path, monkeypatch, mocker, enabled
     monkeypatch.setattr(stage_init_utils.current_omni_platform, "get_device_count", lambda: 1)
     metadata = SimpleNamespace(stage_id=0, cfg_kv_collect_func=None, default_sampling_params=None)
     config = stage_init_utils.build_diffusion_config(inputs.model, stage, metadata)
+    config.dtype = dtype
 
     for mod in (linear, parameter):
         monkeypatch.setattr(mod, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -104,6 +113,8 @@ def test_h3_pipeline_installs_expand_hook(tmp_path, monkeypatch, mocker, enabled
         h3, "current_omni_platform", SimpleNamespace(is_npu=lambda: npu, supports_torch_inductor=lambda: False)
     )
     mocker.patch.object(h3.MiniMaxH3Pipeline, "_configure_enrc_partitions")
+    if fused:
+        monkeypatch.setattr(h3.MiniMaxH3Pipeline, "lora_is_fused", property(lambda self: True))
     for name in ("MiniMaxH3Qwen3VLEncoder", "MiniMaxH3VideoVAE", "MiniMaxH3AudioVAE"):
         mocker.patch.object(h3, name, return_value=nn.Module())
     mocker.patch.object(h3.Qwen2TokenizerFast, "from_pretrained")
