@@ -342,6 +342,25 @@ steps:
 
   - group: ":full_moon: Diffusion Quantization MI300 Nightly"
     steps:
+      - label: "ROCm FP8 - AITER MHA v4 long context"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 45
+        source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, rocm_fp8_long_context]
+        env:
+          ROCM_DIFFUSION_RUN_LEVEL: full_model
+          VLLM_ROCM_USE_AITER: "1"
+        artifact_paths:
+          - artifacts/rocm-fp8-v4-long/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            1 2 30m rocm-fp8-v4-long
+            tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_long.py
+            -m 'full_model and diffusion and rocm and MI325 and cards_1'
+
       - label: "Diffusion · Quantization · 1-GPU"
         agent_pool: mi300_1
         depends_on: amd-build

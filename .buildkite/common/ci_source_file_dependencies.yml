@@ -747,6 +747,11 @@ source_file_dependencies:
     - vllm_omni/model_executor/models/qwen3_omni/
     - vllm_omni/worker_v2/
 
+  rocm_fp8_long_context:
+    - tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_long.py
+    - vllm_omni/diffusion/attention/
+    - tests/helpers/mark.py
+
   rocm_diffusion_nightly_runner:
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
