@@ -1650,7 +1650,7 @@ def test_spatial_probe_shared_accept_rechecks_memory(monkeypatch) -> None:
 
     key = fp._conv_verdict_key(first, x, 0)
     assert fp._time_assembly_allowed(first, x, None, None, {}, key)
-    verdicts = {}
+    verdicts: dict[tuple, bool] = {}
     key = fp._conv_verdict_key(second, x, 0)
     monkeypatch.setattr(fp, "_probe_fits", lambda *args: False)
     assert not fp._time_assembly_allowed(second, x, None, None, verdicts, key)
