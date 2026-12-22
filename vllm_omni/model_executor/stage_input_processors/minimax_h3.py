@@ -21,10 +21,6 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
 from vllm_omni.model_executor.models.minimax_h3.encoder_processing import prepare_encoder_inputs
 from vllm_omni.model_executor.models.minimax_h3.timeline_guides import MINIMAX_H3_TIMELINE_GUIDES_KEY
 
-# Latent-edit media a DiT stage with a local VAE encoder still needs: it
-# re-runs prepare_encoder_inputs() on the handed-off prompt, and regenerate /
-# latent-mask edits read these entries there. Everything else (image / video /
-# audio conditions) is already encoded in the encoder handoff and is dropped.
 _DIT_STAGE_MEDIA_KEYS = ("source_video", "source_audio", "video_noise_mask", "audio_noise_mask")
 
 

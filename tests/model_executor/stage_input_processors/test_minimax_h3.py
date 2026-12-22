@@ -395,9 +395,6 @@ def test_encoder2diffusion_reuses_encoder_handoff() -> None:
 
 
 def test_encoder2diffusion_keeps_latent_edit_media_for_dit_vae_encoder() -> None:
-    # A DiT stage with vae_encoder re-runs prepare_encoder_inputs() on this
-    # prompt; regenerate / latent-mask edits need the source media and masks,
-    # while encoded image / video / audio conditions must still be dropped.
     prompt = {
         "prompt": "test prompt",
         "multi_modal_data": {
@@ -423,7 +420,6 @@ def test_encoder2diffusion_keeps_latent_edit_media_for_dit_vae_encoder() -> None
         "source_audio": "draft.wav",
         "video_noise_mask": "video-mask",
     }
-    # The caller's prompt is not mutated.
     assert set(prompt["multi_modal_data"]) == {
         "image",
         "video",
@@ -437,12 +433,6 @@ def test_encoder2diffusion_keeps_latent_edit_media_for_dit_vae_encoder() -> None
 
 @pytest.mark.parametrize("connector", [False, True], ids=["inline", "connector"])
 def test_encoder2diffusion_regenerate_handoff_passes_prepare_encoder_inputs(monkeypatch, tmp_path, connector) -> None:
-    # The original #12048 failure: a legal regenerate request (t2va, one
-    # source_video draft, no source_audio, no noise masks) lost its draft in
-    # the encoder handoff, so the DiT stage's prepare_encoder_inputs() call
-    # rejected it. The handed-off prompt must survive that call end to end,
-    # both with the inline multimodal_output and on the connector path where
-    # a successful send omits it.
     from vllm_omni.model_executor.models.minimax_h3 import encoder_processing as processing
 
     latent_t, audio_t = 7, 37
@@ -477,9 +467,6 @@ def test_encoder2diffusion_regenerate_handoff_passes_prepare_encoder_inputs(monk
 
 
 def test_encoder2diffusion_connector_handoff_without_inline_output_keeps_latent_edit_media() -> None:
-    # A successful connector send omits the inline multimodal_output; the
-    # latent-edit media cleanup must still keep the DiT stage's source media
-    # and masks (and must not invent an encoder_output).
     prompt = {
         "prompt": "test prompt",
         "multi_modal_data": {
