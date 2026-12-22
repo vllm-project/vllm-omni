@@ -58,27 +58,26 @@ def test_no_allgather_example_selects_distributed_backend():
     assert config.chunk_size_bytes == 64 * 1024 * 1024
 
 
-def test_encoder_non_block_children_use_one_shared_snapshot_stager(monkeypatch, mocker):
+@pytest.fixture
+def encoder():
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+
+    model = object.__new__(MiniMaxH3Qwen3VLEncoder)
+    torch.nn.Module.__init__(model)
+    model.device_target = torch.device("cpu")
+    model.vision = torch.nn.Module()
+    model.vision.patch_embed = torch.nn.Linear(2, 2)
+    model.vision.blocks = torch.nn.ModuleList(torch.nn.Linear(2, 2) for _ in range(2))
+    model.text_model = torch.nn.Module()
+    model.text_model.block_offloader = None
+    model.text_model.embed_tokens = torch.nn.Embedding(4, 2)
+    model.text_model.layers = torch.nn.ModuleList(torch.nn.Linear(2, 2) for _ in range(4))
+    return model
+
+
+def test_encoder_non_block_children_use_one_shared_snapshot_stager(encoder, monkeypatch, mocker):
     from vllm_omni.diffusion.models.minimax_h3 import encoder as encoder_module
 
-    class VisionStack(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.patch_embed = torch.nn.Linear(2, 2)
-            self.blocks = torch.nn.ModuleList([torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)])
-
-    class TextStack(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.block_offloader = None
-            self.embed_tokens = torch.nn.Embedding(4, 2)
-            self.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)])
-
-    encoder = object.__new__(encoder_module.MiniMaxH3Qwen3VLEncoder)
-    torch.nn.Module.__init__(encoder)
-    encoder.device_target = torch.device("cpu")
-    encoder.vision = VisionStack()
-    encoder.text_model = TextStack()
     hook = mocker.Mock()
     hook.pin_memory = False
     encoder._omni_layerwise_hooks = [hook]
@@ -101,6 +100,62 @@ def test_encoder_non_block_children_use_one_shared_snapshot_stager(monkeypatch, 
     stager.load.assert_called_once_with()
     stager.offload.assert_called_once_with()
     hook.offload_layer.assert_called_once_with()
+
+
+@pytest.mark.parametrize("dit_transfer", ["rank-local", "allgather"])
+@pytest.mark.parametrize("count", [2, 4])
+@torch.inference_mode()
+def test_encoder_resident_layers_survive_repeated_staging(encoder, monkeypatch, dit_transfer, count):
+    from tests.diffusion.offloader.helpers import _SingleBlockModel, patch_offload_runtime
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
+    from vllm_omni.diffusion.offloader import DistributedLayerwiseOffloadBackend, LayerWiseOffloadBackend, OffloadConfig
+    from vllm_omni.platforms import current_omni_platform
+
+    patch_offload_runtime(monkeypatch, current_omni_platform, synchronize=True)
+    pipeline = object.__new__(MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.text_encoder = encoder
+    pipeline.transformer = _SingleBlockModel()
+    pipeline.vae = torch.nn.Identity()
+    pipeline.od_config = SimpleNamespace(
+        dlo_chunk_size_mb=64,
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit", "text_encoder"],
+            "pin_memory": False,
+            "layer_options": {"dit": {"weight_transfer": dit_transfer}, "text_encoder": {"resident_layers": count}},
+        },
+    )
+    config = OffloadConfig.from_od_config(pipeline.od_config)
+    backend_cls = DistributedLayerwiseOffloadBackend if dit_transfer == "allgather" else LayerWiseOffloadBackend
+    backend = backend_cls(config, encoder.device_target)
+    layers = encoder.text_model.layers
+
+    def encode(ids):
+        x = encoder.text_model.embed_tokens(ids)
+        for layer in layers:
+            x = layer(x)
+        return x
+
+    weights = {name: p.clone() for name, p in encoder.named_parameters()}
+    samples = [(ids, encode(ids)) for ids in (torch.tensor([0, 1]), torch.tensor([2, 3]))]
+    backend.enable(pipeline)
+    try:
+        for ids, output in samples:
+            with pipeline._component_on_device(encoder):
+                assert encoder._omni_non_block_stager.loaded
+                assert torch.equal(encode(ids), output)
+            assert not encoder._omni_non_block_stager.loaded
+            for index, layer in enumerate(layers[:count]):
+                assert layer.weight.untyped_storage().nbytes() > 0
+                assert torch.equal(layer.weight, weights[f"text_model.layers.{index}.weight"])
+            for layer in (*encoder.vision.blocks, *layers[count:]):
+                assert layer.weight.untyped_storage().nbytes() == 0
+    finally:
+        backend.disable()
+
+    for name, p in encoder.named_parameters():
+        assert torch.equal(p, weights[name])
 
 
 def test_manual_component_failure_forces_retained_cache_release(mocker):

@@ -740,14 +740,6 @@ class TestLayerwiseComponentConfig:
             (
                 {
                     "mode": "layer",
-                    "components": ["text_encoder"],
-                    "layer_options": {"text_encoder": {"resident_layers": 1}},
-                },
-                "supports only the 'dit'",
-            ),
-            (
-                {
-                    "mode": "layer",
                     "components": ["dit"],
                     "layer_options": {"text_encoder": {}},
                 },
@@ -823,6 +815,40 @@ class TestLayerwiseComponentConfig:
                         "layer_options": {"dit": {"weight_transfer": "allgather", "resident_layers": 1}},
                     }
                 )
+            )
+
+    def test_text_encoder_residency_selects_layerwise_backend(self):
+        config = _resolve_offload_config(
+            {
+                "mode": "layer",
+                "components": ["text_encoder"],
+                "layer_options": {"text_encoder": {"resident_layers": 44}},
+            }
+        )
+
+        assert config.strategy is OffloadStrategy.LAYER_WISE
+        assert config.resident_layers_for("text_encoder") == 44
+        assert config.resident_layers_for("dit") == 0
+        assert not config.uses_allgather("text_encoder")
+
+    def test_text_encoder_residency_rejects_allgather(self):
+        with pytest.raises(ValueError, match="resident_layers requires text_encoder.weight_transfer='rank-local'"):
+            OffloadConfig.from_od_config(
+                _offload_od_config(
+                    diffusion_offload_config={
+                        "mode": "layer",
+                        "components": ["text_encoder"],
+                        "layer_options": {"text_encoder": {"weight_transfer": "allgather", "resident_layers": 4}},
+                    }
+                )
+            )
+
+    def test_direct_encoder_residency_rejects_allgather(self):
+        with pytest.raises(ValueError, match="resident_layers requires text_encoder.weight_transfer='rank-local'"):
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                dlo_transfers={"dit": "rank-local", "text_encoder": "allgather"},
+                resident_layers_by_component={"text_encoder": 2},
             )
 
     def test_host_weight_runtime_remains_separate_from_compact_config(self):
@@ -1018,3 +1044,35 @@ class TestLayerwiseComponentConfig:
                     dlo_resident_layers=12,
                 )
             )
+
+
+@pytest.mark.parametrize("count", [2, 4])
+def test_encoder_residency_only_hooks_streamed_blocks(patched_offload_runtime, count):
+    pipeline = _GenericEncoderPipeline()
+    layers = nn.ModuleList(nn.Linear(4, 4) for _ in range(4))
+    pipeline.text_encoder.encoder.block = layers
+    config = _resolve_offload_config(
+        {
+            "mode": "layer",
+            "components": ["text_encoder"],
+            "pin_memory": False,
+            "layer_options": {"text_encoder": {"resident_layers": count}},
+        }
+    )
+    backend = LayerWiseOffloadBackend(config, torch.device("cpu"))
+    sample = torch.tensor([[1.0, -2.0, 3.0, 0.5]])
+    forward = nn.Sequential(*layers)
+    expected = forward(sample)
+    backend.enable(pipeline)
+    try:
+        assert len(pipeline.text_encoder._omni_layerwise_hooks) == len(layers) - count
+        for layer in layers[:count]:
+            assert getattr(layer, "_hook_registry", None) is None
+            assert layer.weight.untyped_storage().nbytes() > 0
+        for layer in layers[count:]:
+            assert layer._hook_registry.get_hook(LayerwiseOffloadHook._HOOK_NAME) is not None
+            assert layer.weight.untyped_storage().nbytes() == 0
+        assert torch.equal(forward(sample), expected)
+    finally:
+        backend.disable()
+    assert torch.equal(forward(sample), expected)

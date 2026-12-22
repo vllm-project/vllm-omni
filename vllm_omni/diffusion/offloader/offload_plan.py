@@ -60,6 +60,10 @@ class OffloadPlan:
             (currently text_encoder). This declaration is used before the
             compatibility name heuristic.
         encoder_block_attrs: Maps encoder paths to streamable block-list paths.
+        resident_encoder_block_attrs: Optional subset of ``encoder_block_attrs``
+            that receive ``layer_options.text_encoder.resident_layers``. When
+            omitted for an encoder, all resolved stacks for that encoder are
+            eligible in declaration order.
         encoder_dlo_weight_replication: Encoder paths whose loader-produced
             block tensors are identical across the DiT DLO group. Only these
             encoders may use multi-rank AllGather transfer; this must not be
@@ -98,6 +102,7 @@ class OffloadPlan:
     one_shot_component_paths: frozenset[str] = field(default_factory=frozenset)
     component_backing: dict[str, BackingKind] = field(default_factory=dict)
     immutable_component_paths: frozenset[str] = field(default_factory=frozenset)
+    resident_encoder_block_attrs: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def get_offload_plan(pipeline: nn.Module) -> OffloadPlan | None:

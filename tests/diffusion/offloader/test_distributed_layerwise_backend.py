@@ -22,6 +22,7 @@ import vllm_omni.diffusion.offloader.distributed_layerwise_backend as dist_backe
 import vllm_omni.diffusion.offloader.tensor_utils as tensor_utils_module
 from tests.diffusion.offloader.helpers import (
     DummyStream,
+    _DummyBlock,
     _PlainEncoder,
     _SingleBlockModel,
     _StagedEncoder,
@@ -3722,6 +3723,57 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="rank-local transport"):
             backend.enable(pipeline)
 
+    def test_resident_encoder_materializes_fused_and_transformed_mmap_weights(self, tmp_path, patched_offload_runtime):
+        pipeline = _DistributedComponentPipeline()
+        pipeline._offload_plan = replace(
+            pipeline._offload_plan,
+            resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)},
+            one_shot_component_paths=frozenset({"text_encoder"}),
+            component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+        )
+        layers = pipeline.text_encoder.text_model.layers
+        layers.extend([_DummyBlock(), _DummyBlock()])
+        path = str(tmp_path / "encoder.safetensors")
+        checkpoint = dict(pipeline.text_encoder.named_parameters(prefix="text_encoder"))
+        fused_name = "text_encoder.text_model.layers.0.weight"
+        transformed_name = "text_encoder.text_model.layers.1.weight"
+        expected = torch.arange(100, dtype=torch.float32).reshape(10, 10)
+        del checkpoint[fused_name]
+        checkpoint["q"], checkpoint["k"], checkpoint["v"] = expected.split([6, 2, 2])
+        checkpoint[transformed_name] = expected.t().contiguous()
+        save_file({key: value.contiguous() for key, value in checkpoint.items()}, path)
+        bindings: dict[str, TensorBinding | FusedTensorBinding] = {
+            name: TensorBinding(checkpoint_key=name, file_path=path)
+            for name in checkpoint
+            if name.startswith("text_encoder.")
+        }
+        bindings[fused_name] = FusedTensorBinding(
+            checkpoint_keys=("q", "k", "v"), file_paths=(path,) * 3, fuse=torch.cat
+        )
+        bindings[transformed_name] = TensorBinding(checkpoint_key=transformed_name, file_path=path, transform=torch.t)
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dlo_use_allgather=False,
+                components=frozenset({"text_encoder"}),
+                resident_layers_by_component={"text_encoder": 2},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap", bindings=bindings, planned_source_prefixes=frozenset({"text_encoder."})
+            ),
+        )
+        backend.enable(pipeline)
+        try:
+            assert torch.equal(layers[0].weight, expected)
+            assert torch.equal(layers[1].weight, expected)
+            assert all(hook.rank_local_mmap for hook in pipeline.text_encoder._omni_layerwise_hooks)
+        finally:
+            backend.disable()
+        assert torch.equal(layers[0].weight, expected)
+        assert torch.equal(layers[1].weight, expected)
+
     def test_rank_local_mmap_encoder_streams_beside_an_allgather_dit(self, tmp_path, patched_offload_runtime):
         """A plan-backed encoder keeps streaming after the plan mappings are released.
 
@@ -4324,6 +4376,84 @@ class TestDistributedComponentSelection:
         actual_parameters = dict(pipeline.named_parameters())
         for name, expected in expected_parameters.items():
             torch.testing.assert_close(actual_parameters[name], expected)
+
+    @pytest.mark.parametrize("on_demand", [False, True])
+    def test_dit_allgather_with_text_encoder_resident_layers(self, patched_offload_runtime, monkeypatch, on_demand):
+        pipeline = _DistributedComponentPipeline()
+        pipeline._offload_plan = replace(
+            pipeline._offload_plan,
+            resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)},
+            on_demand_component_paths=frozenset({"text_encoder"}) if on_demand else frozenset(),
+        )
+        encoder = pipeline.text_encoder
+        encoder.text_model.layers = nn.ModuleList(_DummyBlock() for _ in range(4))
+        text = list(encoder.text_model.layers)
+        vision = list(encoder.vision.blocks)
+        expected_parameters = {name: parameter.detach().clone() for name, parameter in pipeline.named_parameters()}
+        full_weights_by_rank_zero_shard = {
+            tuple(parameter.flatten()[: (parameter.numel() + 1) // 2].tolist()): parameter.flatten()
+            for name, parameter in expected_parameters.items()
+            if name.startswith("transformer.") and parameter.numel() > 4
+        }
+
+        move_calls: list[tuple[nn.Module, tuple[tuple[nn.Module, ...], ...]]] = []
+        orig_move = dist_backend_module.move_non_block_state_to_device
+
+        def spy_move(module, block_groups, device, **kwargs):
+            move_calls.append((module, tuple(tuple(group) for group in block_groups)))
+            return orig_move(module, block_groups, device, **kwargs)
+
+        monkeypatch.setattr(dist_backend_module, "move_non_block_state_to_device", spy_move)
+
+        config = OffloadConfig.from_od_config(
+            SimpleNamespace(
+                parallel_config=SimpleNamespace(data_parallel_size=2),
+                dlo_chunk_size_mb=64,
+                diffusion_offload_config={
+                    "mode": "layer",
+                    "components": ["dit", "text_encoder"],
+                    "pin_memory": False,
+                    "layer_options": {"dit": {"weight_transfer": "allgather"}, "text_encoder": {"resident_layers": 2}},
+                },
+            )
+        )
+        assert config.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        backend = DistributedLayerwiseOffloadBackend(config, torch.device("cpu"))
+        backend.dp_group = object()
+
+        def fake_allgather(output, local, group):
+            del group
+            output.copy_(full_weights_by_rank_zero_shard[tuple(local.tolist())])
+
+        monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", fake_allgather)
+
+        backend.enable(pipeline)
+        try:
+            for block in pipeline.transformer.blocks:
+                hook = block._hook_registry.get_hook("distributed_layerwise_offload")
+                assert hook.dp_size == 2
+                assert all(buffer is not None for buffer in hook.gpu_shard_buffers)
+            for block in text[:2]:
+                assert getattr(block, "_hook_registry", None) is None
+            for block in (*vision, *text[2:]):
+                hook = block._hook_registry.get_hook("distributed_layerwise_offload")
+                assert hook.dp_size == 1
+                assert hook.gpu_shard_buffers == [None, None]
+            assert len(encoder._omni_layerwise_hooks) == 4
+            if on_demand:
+                assert encoder.offload_calls == 1
+                assert all((block, ()) in move_calls for block in text[:2])
+            else:
+                assert (encoder, (tuple(vision), tuple(text[2:]))) in move_calls
+        finally:
+            backend.disable()
+
+        assert not encoder._omni_layerwise_enabled
+        for block in (*pipeline.transformer.blocks, *vision, *text):
+            registry = getattr(block, "_hook_registry", None)
+            assert registry is None or registry.get_hook("distributed_layerwise_offload") is None
+        for name, value in pipeline.named_parameters():
+            assert torch.equal(value, expected_parameters[name])
 
     def test_encoder_allgather_rejects_undeclared_replication(self, patched_offload_runtime):
         pipeline = _DistributedComponentPipeline()

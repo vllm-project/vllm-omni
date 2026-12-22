@@ -7,7 +7,7 @@ host-to-device transfers.
 
 ## Execution flow
 
-Each block has a pre-forward and post-forward hook. Parameters are consolidated
+Each streamed block has a pre-forward and post-forward hook. Parameters are consolidated
 in pinned host tensors and rematerialized for execution on a dedicated copy
 stream.
 
@@ -66,6 +66,38 @@ vllm serve /path/to/model --omni \
 Encoder categories are resolved from `OffloadPlan.encoder_component_types`
 first. A name-based fallback is retained for pipelines that predate
 `OffloadPlan`.
+
+## Keep part of a text encoder on device
+
+When the DiT fits on device and the full encoder does not, use spare device
+memory for the first few encoder blocks. Set
+`layer_options.text_encoder.resident_layers` to a non-negative integer.
+The default of `0` streams all declared blocks. A positive count requires
+`rank-local` transfer and a streamable encoder. It does not by itself enable
+distributed layerwise offload.
+
+For example, to keep the first four eligible blocks on device, pass this
+configuration to `--diffusion-offload-config`:
+
+```json
+{
+  "mode": "layer",
+  "components": ["text_encoder"],
+  "layer_options": {
+    "text_encoder": {"weight_transfer": "rank-local", "resident_layers": 4}
+  }
+}
+```
+
+MiniMax-H3 and MiniMax-H3-Image apply the count to `text_model.layers`.
+The vision blocks retain their own prefetch ring. A count at or above the
+number of eligible blocks keeps all of them resident. Choose a count that
+leaves zero or at least two streamed blocks in each stack. A single remaining
+block cannot form a prefetch ring.
+
+Start at zero and increase the count while monitoring peak device memory
+through denoising and VAE decoding. Resident encoder weights stay allocated
+between prompts and compete with those stages for memory.
 
 ## Model integration
 

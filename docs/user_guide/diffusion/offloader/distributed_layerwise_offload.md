@@ -73,7 +73,7 @@ vllm serve /path/to/model --omni \
 ```
 
 A compact layer config whose selected components are all `rank-local` and
-whose `resident_layers` is zero resolves to the ordinary layerwise backend. It
+whose `dit.resident_layers` is zero resolves to the ordinary layerwise backend. It
 uses the ordinary loader and does not request DLO's direct-checkpoint mmap.
 Keep the compatibility DLO flags for a model-specific full-topology rank-local
 lifecycle; do not add resident layers solely to force backend selection.
@@ -115,6 +115,7 @@ omni = Omni(
 | `diffusion_offload_config.components` | Non-empty list containing `dit`, `text_encoder`, or both | required |
 | `layer_options.NAME.weight_transfer` | `rank-local` or `allgather` | `rank-local` |
 | `layer_options.dit.resident_layers` | Leading main-DiT blocks kept on device; requires `rank-local` and model-declared resident paths | `0` |
+| `layer_options.text_encoder.resident_layers` | Leading eligible encoder blocks kept on device with `rank-local` transfer | `0` |
 | `diffusion_offload_config.pin_memory` | Pin streamed host memory for faster H2D copies | `true` |
 | `--data-parallel-size N` | DP ranks; DP is the DLO group when greater than one, otherwise SP is used | `1` |
 | `--host-weight-runtime-mode {disabled,preferred,required}` | HWR policy: no interaction, populate on a miss, or require an exact hit | `disabled` |
@@ -139,8 +140,10 @@ AllGather fails at startup with guidance to use `rank-local`. This makes SP
 AllGather available to replicated encoders without silently corrupting an
 encoder-TP layout.
 
-`resident_layers` remains a DiT-only setting and currently requires the DiT
-transfer to be `rank-local`.
+A positive `resident_layers` requires `rank-local` transfer for that component.
+For example, the DiT can use AllGather while the text encoder keeps its
+first few blocks on each rank. See [encoder residency](layerwise_offload.md#keep-part-of-a-text-encoder-on-device)
+for the memory trade-off and valid counts.
 
 ## MiniMax-H3-Image exact AdaLN staging
 
@@ -152,7 +155,7 @@ combination explicitly:
 --cache-config '{"minimax_h3_adaln_cache":true,"minimax_h3_adaln_offload":true}'
 ```
 
-Keep the DiT's transfer `rank-local`. A positive `resident_layers` selects DLO
+Keep the DiT's transfer `rank-local`. A positive `dit.resident_layers` selects DLO
 through the compact configuration; choose its value from measured memory
 headroom. The projection weights remain on CPU under model-owned staging.
 DLO transfers and retains the other block weights. Registered checkpoint

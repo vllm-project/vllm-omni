@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
 from itertools import chain
 from typing import Any
 
@@ -20,6 +21,7 @@ from .component_utils import (
     move_non_block_state_to_device,
     prepare_pipeline_components,
     set_encoder_layerwise_state,
+    split_encoder_blocks,
 )
 from .plan_resolver import ResolvedComponent, resolve_offload_plan
 from .tensor_utils import (
@@ -59,7 +61,7 @@ class LayerwiseOffloadHook(ModelHook):
         self,
         next_block: nn.Module,
         device: torch.device,
-        stream: current_omni_platform.Stream | None = None,
+        stream: torch.Stream | None = None,
         pin_memory: bool = True,
         materialization_probe_tensor: torch.Tensor | None = None,
     ):
@@ -71,7 +73,7 @@ class LayerwiseOffloadHook(ModelHook):
         self.pin_memory = pin_memory
 
         # Per-block synchronization primitive: set after H2D copy completes.
-        self._prefetch_done: current_omni_platform.Event | None = None
+        self._prefetch_done: torch.Event | None = None
 
         # Backward link to the hook that is responsible for prefetching *this* block's weights
         self._prev_hook: LayerwiseOffloadHook | None = None
@@ -92,8 +94,8 @@ class LayerwiseOffloadHook(ModelHook):
         if self._materialization_probe is None:
             self._materialization_probe = materialization_probe(self.block_parameters, self.block_buffers)
 
-        self.next_block_parameters: dict[str, nn.Parameter] = dict(self.next_block.named_parameters())
-        self.next_block_buffers: dict[str, torch.Tensor] = dict(self.next_block.named_buffers())
+        self.next_block_parameters = dict(self.next_block.named_parameters())
+        self.next_block_buffers = dict(self.next_block.named_buffers())
 
         # Pre-allocate gpu tensors in a flattened way
         self.dtype_cpu_flattened_weights, self.dtype_metadata = LayerwiseOffloadHook._to_cpu(
@@ -246,7 +248,7 @@ def apply_block_hook(
     module: nn.Module,
     next_block: nn.Module,
     device: torch.device,
-    stream: current_omni_platform.Stream | None = None,
+    stream: torch.Stream | None = None,
     pin_memory: bool = True,
     *,
     materialization_probe_tensor: torch.Tensor | None = None,
@@ -307,7 +309,7 @@ def _install_layerwise_hook_group(
             [
                 *(("restoring a partially installed layerwise block", hook.restore_next_block) for hook in hooks),
                 *(
-                    ("removing a partially installed layerwise hook", lambda block=block: remove_block_hook(block))
+                    ("removing a partially installed layerwise hook", partial(remove_block_hook, block))
                     for block in hooked_blocks
                 ),
             ]
@@ -323,7 +325,7 @@ def enable_plan_encoder_layerwise_offload(
     component: ResolvedComponent,
     *,
     device: torch.device,
-    stream: current_omni_platform.Stream,
+    stream: torch.Stream,
     pin_memory: bool,
 ) -> bool:
     """Apply rank-local layerwise hooks to the encoder's resolved stacks."""
@@ -331,25 +333,29 @@ def enable_plan_encoder_layerwise_offload(
     if getattr(module, "_omni_layerwise_enabled", False):
         return True
 
-    block_groups = [stack.blocks for stack in component.stacks]
-    if not block_groups:
+    if not component.stacks:
         return False
+
+    resident_blocks, streaming_groups = split_encoder_blocks(component)
 
     hooks: list[LayerwiseOffloadHook] = []
     hooked_blocks: list[nn.Module] = []
     try:
-        for blocks in block_groups:
+        for blocks in streaming_groups:
             group_hooks = _install_layerwise_hook_group(blocks, device, stream, pin_memory)
             hooks.extend(group_hooks)
             hooked_blocks.extend(blocks)
         if not component.on_demand:
-            move_non_block_state_to_device(module, block_groups, device)
+            move_non_block_state_to_device(module, streaming_groups, device)
+        elif resident_blocks:
+            for block in resident_blocks:
+                move_non_block_state_to_device(block, (), device)
     except BaseException:
         run_cleanup_steps(
             [
                 *(("restoring a partially installed encoder block", hook.restore_next_block) for hook in hooks),
                 *(
-                    ("removing a partially installed encoder hook", lambda block=block: remove_block_hook(block))
+                    ("removing a partially installed encoder hook", partial(remove_block_hook, block))
                     for block in hooked_blocks
                 ),
             ]
@@ -358,13 +364,14 @@ def enable_plan_encoder_layerwise_offload(
     set_encoder_layerwise_state(
         module,
         hooks,
-        block_groups,
+        streaming_groups,
     )
     logger.info(
-        "Enabled rank-local layerwise offload for encoder %s (%d blocks across %d stacks)",
+        "Enabled rank-local layerwise offload for encoder %s (%d resident, %d streamed blocks across %d stacks)",
         component.path,
-        sum(len(blocks) for blocks in block_groups),
-        len(block_groups),
+        len(resident_blocks),
+        sum(len(blocks) for blocks in streaming_groups),
+        len(component.stacks),
     )
     return True
 
@@ -379,13 +386,11 @@ def disable_plan_encoder_layerwise_offload(
         return
     hooks = getattr(module, "_omni_layerwise_hooks", [])
     block_groups = getattr(module, "_omni_layerwise_block_groups", [])
-    steps = []
+    steps: list[tuple[str, Callable[[], None]]] = []
     if restore_weights:
         steps.extend(("restoring an encoder block", hook.restore_next_block) for hook in hooks)
     steps.extend(
-        ("removing an encoder hook", lambda block=block: remove_block_hook(block))
-        for blocks in block_groups
-        for block in blocks
+        ("removing an encoder hook", partial(remove_block_hook, block)) for blocks in block_groups for block in blocks
     )
     cleanup_error = run_cleanup_steps(steps)
     if cleanup_error is not None:
@@ -489,17 +494,17 @@ class LayerWiseOffloadBackend(OffloadBackend):
         ):
             return
 
-        steps = []
+        steps: list[tuple[str, Callable[[], None]]] = []
         if restore_weights:
             steps.extend(("restoring a DiT block", hook.restore_next_block) for hook in self._dit_hooks)
         steps.extend(
-            ("removing a DiT block hook", lambda block=block: remove_block_hook(block))
-            for block in self._hooked_dit_blocks
+            ("removing a DiT block hook", partial(remove_block_hook, block)) for block in self._hooked_dit_blocks
         )
         steps.extend(
             (
                 "disabling encoder layerwise offload",
-                lambda module=module: disable_plan_encoder_layerwise_offload(
+                partial(
+                    disable_plan_encoder_layerwise_offload,
                     module,
                     restore_weights=restore_weights,
                 ),
