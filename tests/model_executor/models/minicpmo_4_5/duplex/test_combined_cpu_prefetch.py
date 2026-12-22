@@ -55,25 +55,26 @@ def test_combined_prefetch_prepares_and_reuses_frames_on_a_cpu_thread(monkeypatc
     assert not getattr(runtime.thinker, "uses_encoder_worker", False)
 
 
-def test_combined_prefetch_with_small_cpu_budget_keeps_scheduled_preparation(monkeypatch, mocker):
-    monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: 3)
-    runtime = MiniCPMO45Stage0DuplexRuntime(torch.nn.Module(), device="cpu", early_cpu_preprocessing=True)
+@pytest.mark.parametrize(
+    "budget,early_cpu_preprocessing,expected_cpu_workers",
+    [
+        pytest.param(8, False, None, id="default-disabled"),
+        pytest.param(3, True, 3, id="small-cpu-budget"),
+    ],
+)
+def test_combined_prefetch_inactive_keeps_scheduled_preparation(
+    monkeypatch, mocker, budget, early_cpu_preprocessing, expected_cpu_workers
+):
+    monkeypatch.setattr(stage0, "_vision_cpu_budget", lambda: budget)
+    runtime = MiniCPMO45Stage0DuplexRuntime(
+        torch.nn.Module(), device="cpu", early_cpu_preprocessing=early_cpu_preprocessing
+    )
     prepare_mock = mocker.patch.object(runtime, "_prepare_vision_payload")
     runtime.prefetch_vision_cpu(
         {"duplex": {"data_plane": True, "session_id": "s", "seq": 0, "payload": {"video_frames": ["frame"]}}}
     )
     assert not runtime._early_vision_frames
-    assert runtime._vision_cpu_workers == 3
-    prepare_mock.assert_not_called()
-
-
-def test_combined_default_does_not_start_early_frame_work(mocker):
-    runtime = MiniCPMO45Stage0DuplexRuntime(torch.nn.Module(), device="cpu")
-    prepare_mock = mocker.patch.object(runtime, "_prepare_vision_payload")
-    runtime.prefetch_vision_cpu(
-        {"duplex": {"data_plane": True, "session_id": "s", "seq": 0, "payload": {"video_frames": ["frame"]}}}
-    )
-    assert not runtime._early_vision_frames
+    assert runtime._vision_cpu_workers == expected_cpu_workers
     prepare_mock.assert_not_called()
 
 

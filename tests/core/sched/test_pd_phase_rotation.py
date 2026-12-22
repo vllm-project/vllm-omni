@@ -49,34 +49,72 @@ def _rotation_scheduler(enabled=True, **model_overrides):
     )
 
 
-@pytest.mark.parametrize(
-    "enabled,model_overrides,expected",
-    [
-        pytest.param(True, {}, True, id="duplex-thinker"),
-        pytest.param(None, {}, False, id="omitted"),
-        pytest.param(False, {}, False, id="disabled"),
-        pytest.param(True, {"session_mode": "turn"}, False, id="turn"),
-        pytest.param(True, {"model_stage": "tts", "stage_id": 1}, False, id="talker"),
-        pytest.param(True, {"model_arch": "OtherModel"}, False, id="other-model"),
-    ],
-)
-def test_split_prefill_decode_additional_config(enabled, model_overrides, expected):
-    assert (_rotation_scheduler(enabled, **model_overrides)._pd_rotator is not None) is expected
+def _duplex_request(req_id: str, prompt_len: int = 8, max_tokens: int = 4):
+    req = _request(req_id, prompt_len, max_tokens)
+    req.resumable = True
+    return req
+
+
+def _add_running_decode(s, req_id: str = "decode", prompt_len: int = 8, max_tokens: int = 4, *, resumable: bool = True):
+    decode = _request(req_id, prompt_len, max_tokens)
+    decode.resumable = resumable
+    s.add_request(decode)
+    s.update_from_output(s.schedule(), _output(decode))
+    return decode
+
+
+def _make_grammar_prompt(req_id: str = "prompt", grammar: Future[StructuredOutputGrammar] | None = None):
+    prompt = _duplex_request(req_id)
+    future = grammar if grammar is not None else Future()
+    prompt.structured_output_request = StructuredOutputRequest(StructuredOutputsParams(json_object=True))
+    prompt.structured_output_request.grammar = future
+    prompt.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    return prompt, future
+
+
+def _setup_running_mixed(s):
+    for request in s.requests.values():
+        request.resumable = True
+    prompt, decode, *rest = s.requests.values()
+    prompt.status = decode.status = RequestStatus.RUNNING
+    prompt.num_computed_tokens = prompt.num_prompt_tokens - 1
+    decode.num_computed_tokens = decode.num_prompt_tokens
+    decode.num_output_placeholders = 1
+    s.running = [prompt, decode]
+    return prompt, decode, rest
+
+
+def _make_book(seen: list[list[str]], *, include_waiting: bool = True):
+    def book(self, throttle_prefills=False):
+        self.current_step += 1
+        ids = [r.request_id for r in self.running if r.next_decode_eligible_step <= self.current_step]
+        if include_waiting and len(self.running) < self.max_num_active_reqs:
+            ids.extend(r.request_id for r in self.waiting)
+        seen.append(ids)
+        out = SchedulerOutput.make_empty()
+        out.num_scheduled_tokens = dict.fromkeys(ids, 1)
+        out.total_num_scheduled_tokens = len(ids)
+        return out
+
+    return book
 
 
 @pytest.mark.parametrize(
-    "enabled,model_overrides,expect_warning",
+    "enabled,model_overrides,expected_enabled,expect_warning",
     [
-        pytest.param(True, {}, False, id="duplex-thinker"),
-        pytest.param(False, {"session_mode": "turn"}, False, id="disabled-turn"),
-        pytest.param(True, {"session_mode": "turn"}, True, id="turn"),
-        pytest.param(True, {"model_stage": "tts", "stage_id": 1}, True, id="talker"),
-        pytest.param(True, {"model_arch": "OtherModel"}, True, id="other-model"),
+        pytest.param(True, {}, True, False, id="duplex-thinker"),
+        pytest.param(None, {}, False, False, id="omitted"),
+        pytest.param(False, {}, False, False, id="disabled"),
+        pytest.param(False, {"session_mode": "turn"}, False, False, id="disabled-turn"),
+        pytest.param(True, {"session_mode": "turn"}, False, True, id="turn"),
+        pytest.param(True, {"model_stage": "tts", "stage_id": 1}, False, True, id="talker"),
+        pytest.param(True, {"model_arch": "OtherModel"}, False, True, id="other-model"),
     ],
 )
-def test_split_prefill_decode_warns_when_ignored_on_ineligible_stage(mocker, enabled, model_overrides, expect_warning):
+def test_split_prefill_decode_additional_config(mocker, enabled, model_overrides, expected_enabled, expect_warning):
     warn = mocker.patch.object(pd_rotation_mod.logger, "warning_once")
-    _rotation_scheduler(enabled, **model_overrides)
+    s = _rotation_scheduler(enabled, **model_overrides)
+    assert (s._pd_rotator is not None) is expected_enabled
     if expect_warning:
         warn.assert_called_once()
     else:
@@ -100,11 +138,9 @@ def test_split_prefill_decode_rejects_non_boolean():
 def test_split_prefill_decode_keeps_chat_admission(native_decode, native_prompt):
     s = _rotation_scheduler()
     assert s._pd_rotator is not None
-    decode, prompt = _request("decode", 8, 4), _request("prompt", 8, 4)
-    decode.resumable = native_decode
+    decode = _add_running_decode(s, resumable=native_decode)
+    prompt = _request("prompt", 8, 4)
     prompt.resumable = native_prompt
-    s.add_request(decode)
-    s.update_from_output(s.schedule(), _output(decode))
     s.add_request(prompt)
 
     step = s.schedule()
@@ -120,32 +156,14 @@ def test_split_prefill_decode_keeps_chat_admission(native_decode, native_prompt)
 @pytest.mark.parametrize("split_prefill_decode", [False, True])
 def test_split_prefill_decode_dispatches_one_phase_at_a_time(monkeypatch, split_prefill_decode):
     s = _mock_rotation_scheduler(enabled=split_prefill_decode)
-    for request in s.requests.values():
-        request.resumable = True
-    decode, chunk, new, resumed = s.requests.values()
-    decode.status = chunk.status = RequestStatus.RUNNING
-    decode.num_computed_tokens = decode.num_prompt_tokens
-    decode.num_output_placeholders = 1
-    chunk.num_computed_tokens = chunk.num_prompt_tokens - 1
-    s.running = [chunk, decode]
+    chunk, decode, (new, resumed) = _setup_running_mixed(s)
     s.waiting.add_request(new)
     resumed.status = RequestStatus.PREEMPTED
     s.waiting.add_request(resumed)
     prepare_schedule_boundary(monkeypatch, s)
-    seen = []
+    seen: list[list[str]] = []
+    monkeypatch.setattr(VLLMScheduler, "schedule", _make_book(seen))
 
-    def book(self, throttle_prefills=False):
-        self.current_step += 1
-        ids = [r.request_id for r in self.running if r.next_decode_eligible_step <= self.current_step]
-        if len(self.running) < self.max_num_active_reqs:
-            ids.extend(r.request_id for r in self.waiting)
-        seen.append(ids)
-        out = SchedulerOutput.make_empty()
-        out.num_scheduled_tokens = dict.fromkeys(ids, 1)
-        out.total_num_scheduled_tokens = len(ids)
-        return out
-
-    monkeypatch.setattr(VLLMScheduler, "schedule", book)
     for _ in range(2):
         s.schedule()
         assert s.running == [chunk, decode]
@@ -160,16 +178,12 @@ def test_split_prefill_decode_dispatches_one_phase_at_a_time(monkeypatch, split_
 @pytest.mark.parametrize("queue_name", ["waiting", "kv_holding_waiting", "async_kv_waiting"])
 def test_split_prefill_decode_separates_newly_ready_grammar_from_decode(monkeypatch, mocker, queue_name):
     s = _rotation_scheduler()
-    decode, prompt = _request("decode", 8, 4), _request("prompt", 8, 4)
-    decode.resumable = prompt.resumable = True
+    decode = _duplex_request("decode")
     decode.status = RequestStatus.RUNNING
     decode.num_computed_tokens = decode.num_prompt_tokens
     decode.num_output_placeholders = 1
     s.running = [decode]
-    grammar: Future[StructuredOutputGrammar] = Future()
-    prompt.structured_output_request = StructuredOutputRequest(StructuredOutputsParams(json_object=True))
-    prompt.structured_output_request.grammar = grammar
-    prompt.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    prompt, grammar = _make_grammar_prompt()
     queue = getattr(s, queue_name)
     queue.add_request(prompt)
     prepare_schedule_boundary(monkeypatch, s)
@@ -196,14 +210,8 @@ def test_split_prefill_decode_separates_newly_ready_grammar_from_decode(monkeypa
 def test_split_prefill_decode_leaves_failed_grammar_to_upstream():
     s = _rotation_scheduler()
     assert s._pd_rotator is not None
-    decode, prompt = _request("decode", 8, 4), _request("prompt", 8, 4)
-    decode.resumable = prompt.resumable = True
-    s.add_request(decode)
-    s.update_from_output(s.schedule(), _output(decode))
-    grammar: Future[StructuredOutputGrammar] = Future()
-    prompt.structured_output_request = StructuredOutputRequest(StructuredOutputsParams(json_object=True))
-    prompt.structured_output_request.grammar = grammar
-    prompt.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    decode = _add_running_decode(s)
+    prompt, grammar = _make_grammar_prompt()
     s.add_request(prompt)
     s._pd_rotator.decode_next = False
 
@@ -222,16 +230,10 @@ def test_split_prefill_decode_leaves_failed_grammar_to_upstream():
 def test_split_prefill_decode_failed_grammar_ahead_of_ready_prompt_keeps_phases_split(decode_next):
     s = _rotation_scheduler()
     assert s._pd_rotator is not None
-    decode, bad, ready = _request("decode", 8, 4), _request("bad", 8, 4), _request("ready", 8, 4)
-    decode.resumable = bad.resumable = ready.resumable = True
-    s.add_request(decode)
-    s.update_from_output(s.schedule(), _output(decode))
-
-    grammar: Future[StructuredOutputGrammar] = Future()
+    decode = _add_running_decode(s)
+    bad, grammar = _make_grammar_prompt("bad")
     grammar.set_exception(ValueError("invalid grammar"))
-    bad.structured_output_request = StructuredOutputRequest(StructuredOutputsParams(json_object=True))
-    bad.structured_output_request.grammar = grammar
-    bad.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    ready = _duplex_request("ready")
     s.add_request(bad)
     s.add_request(ready)
     s._pd_rotator.decode_next = decode_next
@@ -240,8 +242,7 @@ def test_split_prefill_decode_failed_grammar_ahead_of_ready_prompt_keeps_phases_
     if decode_next:
         assert first.num_scheduled_tokens == {"decode": 1}
         s.update_from_output(first, _output(decode))
-        second = s.schedule()
-        assert second.num_scheduled_tokens == {"ready": 8}
+        assert s.schedule().num_scheduled_tokens == {"ready": 8}
         assert "bad" in s.grammar_compile_error_reqs
     else:
         assert first.num_scheduled_tokens == {"ready": 8}
@@ -252,16 +253,10 @@ def test_split_prefill_decode_failed_grammar_ahead_of_ready_prompt_keeps_phases_
 
 @pytest.mark.parametrize("capacity_bound", [False, True])
 def test_split_prefill_decode_respects_upstream_prefill_throttle(capacity_bound):
-    s = _mock_rotation_scheduler(enabled=True, decode_next=False)
+    s = _mock_rotation_scheduler(decode_next=False)
     assert s._pd_rotator is not None
     s.prefill_capacity_bound = capacity_bound
-    prompt, decode, *_ = s.requests.values()
-    prompt.resumable = decode.resumable = True
-    prompt.status = decode.status = RequestStatus.RUNNING
-    prompt.num_computed_tokens = prompt.num_prompt_tokens - 1
-    decode.num_computed_tokens = decode.num_prompt_tokens
-    decode.num_output_placeholders = 1
-    s.running = [prompt, decode]
+    prompt, decode, _ = _setup_running_mixed(s)
 
     deferred, admit_prefills, next_decode = s._pd_rotator.select_phase(s, throttle_prefills=True)
 
@@ -271,15 +266,9 @@ def test_split_prefill_decode_respects_upstream_prefill_throttle(capacity_bound)
 
 
 def test_split_prefill_decode_restores_eligibility_and_admission_after_failure(monkeypatch):
-    s = _mock_rotation_scheduler(enabled=True, decode_next=True)
+    s = _mock_rotation_scheduler(decode_next=True)
     assert s._pd_rotator is not None
-    prompt, decode, *_ = s.requests.values()
-    prompt.resumable = decode.resumable = True
-    prompt.status = decode.status = RequestStatus.RUNNING
-    prompt.num_computed_tokens = prompt.num_prompt_tokens - 1
-    decode.num_computed_tokens = decode.num_prompt_tokens
-    decode.num_output_placeholders = 1
-    s.running = [prompt, decode]
+    prompt, decode, _ = _setup_running_mixed(s)
     initial_steps = [request.next_decode_eligible_step for request in s.running]
     prepare_schedule_boundary(monkeypatch, s, fail=True)
 
@@ -294,31 +283,16 @@ def test_split_prefill_decode_restores_eligibility_and_admission_after_failure(m
 
 
 def test_split_prefill_decode_skips_rotation_during_seeded_isolation(monkeypatch):
-    s = _mock_rotation_scheduler(enabled=True, decode_next=True)
+    s = _mock_rotation_scheduler(decode_next=True)
     assert s._pd_rotator is not None
-    prompt, decode, seeded, *_ = s.requests.values()
-    prompt.resumable = decode.resumable = seeded.resumable = True
-    prompt.status = decode.status = RequestStatus.RUNNING
-    prompt.num_computed_tokens = prompt.num_prompt_tokens - 1
-    decode.num_computed_tokens = decode.num_prompt_tokens
-    decode.num_output_placeholders = 1
+    prompt, decode, (seeded, *_) = _setup_running_mixed(s)
     seeded.sampling_params.seed = 42
     seeded.sampling_params.extra_args = {"omni_user_seed": True}
-    s.running = [prompt, decode]
     s.waiting.add_request(seeded)
     prepare_schedule_boundary(monkeypatch, s)
-    seen = []
+    seen: list[list[str]] = []
+    monkeypatch.setattr(VLLMScheduler, "schedule", _make_book(seen, include_waiting=False))
 
-    def book(self, throttle_prefills=False):
-        self.current_step += 1
-        ids = [r.request_id for r in self.running if r.next_decode_eligible_step <= self.current_step]
-        seen.append(ids)
-        out = SchedulerOutput.make_empty()
-        out.num_scheduled_tokens = dict.fromkeys(ids, 1)
-        out.total_num_scheduled_tokens = len(ids)
-        return out
-
-    monkeypatch.setattr(VLLMScheduler, "schedule", book)
     s.schedule()
     assert seen == [[prompt.request_id, decode.request_id]]
     assert s._pd_rotator.decode_next is True
@@ -330,40 +304,36 @@ def test_split_prefill_decode_skips_rotation_during_seeded_isolation(monkeypatch
 )
 def test_split_prefill_decode_skips_exhausted_async_decode(prompt_len, max_tokens, in_flight):
     s = _real_scheduler(mode="allow", num_blocks=8, max_model_len=64, async_scheduling=True)
-    s._pd_rotator = LocalPDRotator(decode_next=True)
-    decode = _request("decode", prompt_len, max_tokens)
-    decode.resumable = True
+    s._pd_rotator = LocalPDRotator()
+    decode = _duplex_request("decode", prompt_len, max_tokens)
     s.add_request(decode)
     for _ in range(in_flight):
         assert "decode" in s.schedule().num_scheduled_tokens
     assert decode.num_output_placeholder_steps == in_flight
     s._pd_rotator.decode_next = True
-    prompt = _request("prompt", 8, 2)
-    prompt.resumable = True
-    s.add_request(prompt)
+    s.add_request(_duplex_request("prompt", 8, 2))
     assert s.schedule().num_scheduled_tokens == {"prompt": 8}
 
 
 @pytest.mark.parametrize(
-    "reserve_full,watermark,required",
+    "reserve_full,watermark,lookahead,prompt_len,max_batched,required",
     [
-        pytest.param(True, 1, 2, id="full"),
-        pytest.param(False, 0, 1, id="chunk"),
-        pytest.param(False, 1, 1, id="chunk-watermark"),
+        pytest.param(True, 1, 0, 24, 8, 2, id="full"),
+        pytest.param(False, 0, 0, 24, 8, 1, id="chunk"),
+        pytest.param(False, 1, 0, 24, 8, 1, id="chunk-watermark"),
+        pytest.param(True, 1, 4, 16, 32, 2, id="full-lookahead"),
     ],
 )
-def test_split_prefill_decode_waits_for_kv_capacity(reserve_full, watermark, required):
-    s = _real_scheduler(mode="allow", num_blocks=2 + required + watermark, max_num_batched_tokens=8)
-    s._pd_rotator = LocalPDRotator(decode_next=True)
+def test_split_prefill_decode_waits_for_kv_capacity(
+    reserve_full, watermark, lookahead, prompt_len, max_batched, required
+):
+    s = _real_scheduler(mode="allow", num_blocks=2 + required + watermark, max_num_batched_tokens=max_batched)
+    s._pd_rotator = LocalPDRotator()
     s.scheduler_reserve_full_isl = reserve_full
+    s.num_lookahead_tokens = lookahead
     s.kv_cache_manager.watermark_blocks = watermark
-    decode = _request("decode", 8, 4)
-    decode.resumable = True
-    s.add_request(decode)
-    s.update_from_output(s.schedule(), _output(decode))
-    prompt = _request("prompt", 24, 2)
-    prompt.resumable = True
-    s.add_request(prompt)
+    decode = _add_running_decode(s)
+    s.add_request(_duplex_request("prompt", prompt_len, 2))
     s._pd_rotator.decode_next = False
 
     pool = s.kv_cache_manager.block_pool
@@ -375,17 +345,25 @@ def test_split_prefill_decode_waits_for_kv_capacity(reserve_full, watermark, req
 
     pool.free_blocks(held)
     assert pool.get_num_free_blocks() == required + watermark
-    assert s.schedule().num_scheduled_tokens == {"prompt": 8}
+    assert s.schedule().num_scheduled_tokens == {"prompt": min(prompt_len, max_batched)}
+
+
+def test_split_prefill_decode_full_isl_respects_non_chunked_budget():
+    s = _real_scheduler(mode="allow", num_blocks=8, max_num_batched_tokens=8)
+    s._pd_rotator = LocalPDRotator()
+    s.scheduler_reserve_full_isl = True
+    s.scheduler_config.enable_chunked_prefill = False
+    _add_running_decode(s, prompt_len=4)
+    s.add_request(_duplex_request("too_long", 12, 2))
+    s._pd_rotator.decode_next = False
+    assert s.schedule().num_scheduled_tokens == {"decode": 1}
 
 
 def test_split_prefill_decode_skips_preempted_stale_output():
     s = _real_scheduler(mode="allow", num_blocks=8, max_model_len=64, async_scheduling=True)
-    s._pd_rotator = LocalPDRotator(decode_next=True)
-    decode = _request("decode", 8, 8)
-    stale = _request("stale", 8, 8)
-    decode.resumable = stale.resumable = True
-    s.add_request(decode)
-    s.update_from_output(s.schedule(), _output(decode))
+    s._pd_rotator = LocalPDRotator()
+    decode = _add_running_decode(s, max_tokens=8)
+    stale = _duplex_request("stale", 8, 8)
     stale.status = RequestStatus.PREEMPTED
     stale.drop_stale_output = False
     stale.num_stale_output_tokens = 1
@@ -399,19 +377,14 @@ def test_split_prefill_decode_skips_preempted_stale_output():
     s.update_from_output(step, _output(decode))
 
     # A ready waiting request behind the stale-output head still claims the prefill turn.
-    ready = _request("ready", 8, 2)
-    ready.resumable = True
-    s.add_request(ready)
+    s.add_request(_duplex_request("ready", 8, 2))
     assert s.schedule().num_scheduled_tokens == {"ready": 8}
 
 
 def test_split_prefill_decode_clears_stale_prefill_capacity_bound():
     s = _rotation_scheduler()
     assert s._pd_rotator is not None
-    decode = _request("decode", 8, 4)
-    decode.resumable = True
-    s.add_request(decode)
-    s.update_from_output(s.schedule(), _output(decode))
+    decode = _add_running_decode(s)
     s.prefill_capacity_bound = True
     s._pd_rotator.decode_next = True
 
@@ -421,91 +394,35 @@ def test_split_prefill_decode_clears_stale_prefill_capacity_bound():
     assert s._pd_rotator.decode_next is False
     s.update_from_output(step, _output(decode))
 
-    prompt = _request("prompt", 8, 2)
-    prompt.resumable = True
-    s.add_request(prompt)
+    s.add_request(_duplex_request("prompt", 8, 2))
     # With prefill_capacity_bound cleared, throttle_prefills is honored again.
-    deferred, admit_prefills, next_decode = s._pd_rotator.select_phase(s, throttle_prefills=True)
-    assert deferred == []
-    assert admit_prefills is False
-    assert next_decode is False
+    assert s._pd_rotator.select_phase(s, throttle_prefills=True) == ([], False, False)
 
 
 def test_split_prefill_decode_updates_phase_after_single_phase_steps():
     s = _rotation_scheduler()
     assert s._pd_rotator is not None
-    first = _request("first", 8, 6)
-    first.resumable = True
     s._pd_rotator.decode_next = False
-    s.add_request(first)
+    first = _add_running_decode(s, "first", max_tokens=6)
     # Prefill-only step sets decode_next=True so decode runs next when work arrives.
-    s.update_from_output(s.schedule(), _output(first))
     assert s._pd_rotator.decode_next is True
 
     # Decode-only step sets decode_next=False so a newly arriving prefill runs immediately next.
     s.update_from_output(s.schedule(), _output(first))
     assert s._pd_rotator.decode_next is False
 
-    second = _request("second", 8, 2)
-    second.resumable = True
-    s.add_request(second)
+    s.add_request(_duplex_request("second", 8, 2))
     assert s.schedule().num_scheduled_tokens == {"second": 8}
-
-
-def test_split_prefill_decode_full_isl_respects_non_chunked_budget_and_lookahead():
-    # Non-chunked prompt exceeding max_num_batched_tokens must not hold decode even with reserve_full_isl=True.
-    s = _real_scheduler(mode="allow", num_blocks=8, max_num_batched_tokens=8)
-    s._pd_rotator = LocalPDRotator(decode_next=True)
-    s.scheduler_reserve_full_isl = True
-    s.scheduler_config.enable_chunked_prefill = False
-    decode = _request("decode", 4, 4)
-    decode.resumable = True
-    s.add_request(decode)
-    s.update_from_output(s.schedule(), _output(decode))
-    too_long = _request("too_long", 12, 2)
-    too_long.resumable = True
-    s.add_request(too_long)
-    s._pd_rotator.decode_next = False
-    assert s.schedule().num_scheduled_tokens == {"decode": 1}
-
-    # With reserve_full_isl=True and num_lookahead_tokens crossing a block boundary, check both bounds.
-    s2 = _real_scheduler(mode="allow", num_blocks=5, max_num_batched_tokens=32)
-    s2._pd_rotator = LocalPDRotator(decode_next=True)
-    s2.scheduler_reserve_full_isl = True
-    s2.num_lookahead_tokens = 4
-    s2.kv_cache_manager.watermark_blocks = 1
-    d2 = _request("d2", 8, 4)
-    d2.resumable = True
-    s2.add_request(d2)
-    s2.update_from_output(s2.schedule(), _output(d2))
-    # 16-token prompt needs 1 block for full ISL, but 16 + 4 lookahead needs 2 blocks (+1 watermark = 3).
-    p2 = _request("p2", 16, 2)
-    p2.resumable = True
-    s2.add_request(p2)
-    s2._pd_rotator.decode_next = False
-    pool = s2.kv_cache_manager.block_pool
-    held = pool.get_new_blocks(1)
-    assert pool.get_num_free_blocks() == 2
-    step = s2.schedule()
-    assert step.num_scheduled_tokens == {"d2": 1}
-    s2.update_from_output(step, _output(d2))
-
-    pool.free_blocks(held)
-    assert pool.get_num_free_blocks() == 3
-    assert s2.schedule().num_scheduled_tokens == {"p2": 16}
 
 
 def test_split_prefill_decode_accounts_for_pad_spec_decode_on_one_token_resume():
     s = _real_scheduler(mode="allow", num_blocks=5, max_num_batched_tokens=32)
-    s._pd_rotator = LocalPDRotator(decode_next=True)
+    s._pd_rotator = LocalPDRotator()
     s.num_spec_tokens = 7
     s.dynamic_sd_lookup = None
     s.kv_cache_manager.watermark_blocks = 1
-    decode = _request("decode", 8, 4)
-    resumed = _request("resumed", 15, 4)
-    decode.resumable = resumed.resumable = True
-    s.add_request(decode)
-    s.update_from_output(s.schedule(), _output(decode))
+    decode = _add_running_decode(s)
+    resumed = _duplex_request("resumed", 15, 4)
     s.add_request(resumed)
     s._pd_rotator.decode_next = False
     s.update_from_output(s.schedule(), _output(resumed))
@@ -543,27 +460,17 @@ def test_split_prefill_decode_adaptive_threshold_matches_upstream_counts(monkeyp
     s.adaptive_long_prefill_threshold = True
     prompt = _request("prompt", 12, 2)
 
-    # Zero or one eligible request disables long_prefill_token_threshold (no cap, no division by zero).
-    for counts in ((0, 0), (0, 1)):
+    for counts, expected in (((0, 0), 12), ((0, 1), 12), ((1, 1), 6), ((1, 3), 4)):
         monkeypatch.setattr(s, "get_request_counts", lambda c=counts: c)
-        assert s._pd_rotator._first_prefill_chunk_size(s, prompt) == 12
-
-    # Multiple eligible requests apply max(threshold, max_num_batched_tokens // num_eligible_reqs).
-    monkeypatch.setattr(s, "get_request_counts", lambda: (1, 1))
-    assert s._pd_rotator._first_prefill_chunk_size(s, prompt) == 6
-    monkeypatch.setattr(s, "get_request_counts", lambda: (1, 3))
-    assert s._pd_rotator._first_prefill_chunk_size(s, prompt) == 4
+        assert s._pd_rotator._first_prefill_chunk_size(s, prompt) == expected
 
 
 def test_split_prefill_decode_skips_zero_chunk_waiting_head_to_detect_ready_follower(monkeypatch):
     s = _rotation_scheduler()
     assert s._pd_rotator is not None
-    decode, skipped, ready = _request("decode", 8, 4), _request("skipped", 8, 4), _request("ready", 8, 4)
-    decode.resumable = skipped.resumable = ready.resumable = True
-    s.add_request(decode)
-    s.update_from_output(s.schedule(), _output(decode))
-    s.add_request(skipped)
-    s.add_request(ready)
+    decode = _add_running_decode(s)
+    s.add_request(_duplex_request("skipped"))
+    s.add_request(_duplex_request("ready"))
     s._pd_rotator.decode_next = True
 
     orig_reserve = s._reserve_prefill_lookahead
@@ -572,7 +479,6 @@ def test_split_prefill_decode_skips_zero_chunk_waiting_head_to_detect_ready_foll
         "_reserve_prefill_lookahead",
         lambda req, computed, num_new: 0 if req.request_id == "skipped" else orig_reserve(req, computed, num_new),
     )
-    # Decode turn must still close admission because `ready` sits behind the zero-chunk head `skipped`.
     first = s.schedule()
     assert first.num_scheduled_tokens == {"decode": 1}
     s.update_from_output(first, _output(decode))

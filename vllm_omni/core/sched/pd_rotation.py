@@ -106,39 +106,36 @@ class LocalPDRotator:
             return None
         return max(0, scheduler._reserve_prefill_lookahead(request, computed, min(num_new_tokens, budget)))
 
+    @staticmethod
+    def _has_free_slot(scheduler: OmniARScheduler) -> bool:
+        return len(scheduler.running) + scheduler.num_waiting_for_streaming_input < scheduler.max_num_active_reqs
+
     def _waiting_prefill_fits(self, scheduler: OmniARScheduler, request: Request, chunk: int) -> bool:
         """Probe local KV admission without allocating blocks or starting transfers."""
         cache = scheduler.kv_cache_manager
         computed = request.num_computed_tokens
         total_computed = min(computed, scheduler.max_model_len)
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
-        main_tokens = computed + chunk
-        slot_tokens = min(main_tokens + scheduler.num_lookahead_tokens, scheduler.max_model_len)
-        required = cache.coordinator.get_num_blocks_to_allocate(
-            request_id=request.request_id,
-            num_tokens=slot_tokens,
-            new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
-            num_encoder_tokens=0,
-            total_computed_tokens=total_computed,
-            num_local_computed_tokens=computed,
-            num_tokens_main_model=main_tokens,
-            apply_admission_cap=False,
-            prefill_end=prefill_end,
-        )
-        if scheduler.scheduler_reserve_full_isl:
-            full_tokens = min(request.num_tokens, scheduler.max_model_len)
-            full_required = cache.coordinator.get_num_blocks_to_allocate(
+
+        def blocks_needed(num_tokens: int, num_tokens_main_model: int, *, apply_admission_cap: bool) -> int:
+            return cache.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
-                num_tokens=full_tokens,
+                num_tokens=num_tokens,
                 new_computed_blocks=cache.empty_kv_cache_blocks.blocks,
                 num_encoder_tokens=0,
                 total_computed_tokens=total_computed,
                 num_local_computed_tokens=computed,
-                num_tokens_main_model=full_tokens,
-                apply_admission_cap=True,
+                num_tokens_main_model=num_tokens_main_model,
+                apply_admission_cap=apply_admission_cap,
                 prefill_end=prefill_end,
             )
-            required = max(required, full_required)
+
+        main_tokens = computed + chunk
+        slot_tokens = min(main_tokens + scheduler.num_lookahead_tokens, scheduler.max_model_len)
+        required = blocks_needed(slot_tokens, main_tokens, apply_admission_cap=False)
+        if scheduler.scheduler_reserve_full_isl:
+            full_tokens = min(request.num_tokens, scheduler.max_model_len)
+            required = max(required, blocks_needed(full_tokens, full_tokens, apply_admission_cap=True))
         watermark = cache.watermark_blocks if scheduler.running else 0
         return required + watermark <= cache.block_pool.get_num_free_blocks()
 
@@ -220,17 +217,11 @@ class LocalPDRotator:
         if any(not scheduler._uses_native_duplex_sampler(request) for queue in queues for request in queue):
             return [], True, None
         if not decode:
-            if prefill or (
-                len(scheduler.running) + scheduler.num_waiting_for_streaming_input < scheduler.max_num_active_reqs
-                and self._waiting_prefill_for_rotation(scheduler)[0]
-            ):
+            if prefill or (self._has_free_slot(scheduler) and self._waiting_prefill_for_rotation(scheduler)[0]):
                 return [], True, True
             return [], True, None
         if not prefill:
-            free_slot = (
-                len(scheduler.running) + scheduler.num_waiting_for_streaming_input < scheduler.max_num_active_reqs
-            )
-            if not free_slot:
+            if not self._has_free_slot(scheduler):
                 return [], True, False
             ready, has_pending_grammar = self._waiting_prefill_for_rotation(scheduler)
             if not ready:
@@ -256,10 +247,7 @@ class LocalPDRotator:
             request.next_decode_eligible_step = _HELD_DECODE_STEP
         saved_max_num_active_reqs: int | None = None
         saved_prefill_capacity_bound: bool | None = None
-        if (
-            not admit_prefills
-            and len(scheduler.running) + scheduler.num_waiting_for_streaming_input < scheduler.max_num_active_reqs
-        ):
+        if not admit_prefills and self._has_free_slot(scheduler):
             saved_max_num_active_reqs = scheduler.max_num_active_reqs
             saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
             scheduler.max_num_active_reqs = 0
