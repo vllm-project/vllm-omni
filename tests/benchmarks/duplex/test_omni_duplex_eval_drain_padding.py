@@ -294,7 +294,14 @@ async def test_receipts_bound_silence_while_source_audio_is_queued():
     try:
         await asyncio.sleep(0.15)
         assert len(client.calls) == 2
-        client.events.events.append({"type": "input_audio_buffer.processed", "unit_end_ms": 80})
+        client.events.events.append(
+            {"type": "input_audio_buffer.unit_done", "audio_end_us": 60_000, "decision": "listen"}
+        )
+        await asyncio.sleep(0.1)
+        assert len(client.calls) == 2
+        client.events.events.append(
+            {"type": "input_audio_buffer.unit_done", "audio_end_us": 79_937, "decision": "speak"}
+        )
         await asyncio.sleep(0.15)
         assert len(client.calls) == 3
     finally:

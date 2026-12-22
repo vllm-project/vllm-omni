@@ -891,15 +891,18 @@ async def _pad_silence_until_stopped(
     while not stop.is_set():
         try:
             if clip_units is not None:
-                completed = next(
+                period_us = period_ms * 1000
+                completed_us = next(
                     (
-                        event["unit_end_ms"]
+                        event["audio_end_us"]
                         for event in reversed(client.events.events)
-                        if event.get("type") == "input_audio_buffer.processed" and "unit_end_ms" in event
+                        if event.get("type") == "input_audio_buffer.unit_done"
+                        and isinstance(event.get("audio_end_us"), int)
                     ),
                     0,
                 )
-                if padded >= 2 and completed < (clip_units + padded - 1) * period_ms:
+                completed_units = (completed_us + period_us - 1) // period_us
+                if padded >= 2 and completed_units < clip_units + padded - 1:
                     await asyncio.sleep(0.05)
                     continue
             await client.append_silence(period_ms)
