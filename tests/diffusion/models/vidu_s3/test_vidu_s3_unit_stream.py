@@ -519,7 +519,7 @@ def test_avatar_reference_update_that_fails_leaves_the_rollout_running(tmp_path,
     before = stage.free_pages, len(calls)
     stage.send("s", {"prepare": "a person talks", "revision": 2, UNIT_REFERENCES_KEY: [b"not an image"]})
     assert stage.run() == []
-    assert stage.condition == {"revision": 2, "ready": False}
+    assert stage.condition == {"revision": 2, "ready": False, "reason": "reference_encoding_failed"}
     assert (stage.free_pages, len(calls)) == before
     stage.send("s", _speech_unit())
     (chunk,) = stage.run()
@@ -532,6 +532,19 @@ def test_avatar_reference_update_that_fails_leaves_the_rollout_running(tmp_path,
             "reason": "reference_encoding_failed",
         }
     ]
+    stage.abort("s")
+
+
+def test_an_oversized_portrait_is_refused_like_an_unreadable_one(tmp_path, monkeypatch):
+    _, stage, calls, _ = _open_avatar(tmp_path, monkeypatch)
+    before = len(calls)
+    with monkeypatch.context() as limit:
+        limit.setattr(Image, "MAX_IMAGE_PIXELS", 16)  # Pillow raises above twice this size
+        stage.send("s", {"prepare": "a person talks", "revision": 2, UNIT_REFERENCES_KEY: [_png()]})
+        assert stage.run() == []
+    assert stage.condition == {"revision": 2, "ready": False, "reason": "reference_encoding_failed"}
+    stage.send("s", _speech_unit())
+    assert len(stage.run()) == 1 and len(calls) == before + 1
     stage.abort("s")
 
 
@@ -735,7 +748,7 @@ def test_editing_slow_or_failed_prepare_keeps_decoding(tmp_path, monkeypatch):
     pipe._condition_executor.submit(lambda: None).result(timeout=5)
     stage.send("s", body)
     assert len(stage.run()) == 1
-    assert stage.condition == {"revision": 1, "ready": False}
+    assert stage.condition == {"revision": 1, "ready": False, "reason": "prompt_encoding_failed"}
     assert stage.metadata["updates"][0]["type"] == "editing.failed"
     assert [req.mode for req in calls] == ["prefill", "decode", "decode"]
     stage.abort("s")
@@ -749,7 +762,7 @@ def test_editing_invalid_replacement_preserves_active_history(tmp_path, monkeypa
     stage.run()
     stage.send("s", {"prepare": "b", "revision": 1, UNIT_REFERENCES_KEY: [b"invalid"]})
     assert stage.run() == []
-    assert stage.condition == {"revision": 1, "ready": False}
+    assert stage.condition == {"revision": 1, "ready": False, "reason": "reference_encoding_failed"}
     stage.send("s", {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4})
     assert len(stage.run()) == 1
     assert stage.metadata["updates"][0]["reason"] == "reference_encoding_failed"

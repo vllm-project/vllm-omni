@@ -11,7 +11,6 @@ incremental encoding of its speech and camera frames.
 
 from __future__ import annotations
 
-import io
 from collections import OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -46,6 +45,7 @@ from .rollout import (
     AVATAR_CHUNK_SAMPLES,
     EDITING_MAX_REFERENCE_IMAGES,
     EDITING_UNIT_FRAMES,
+    REFERENCE_ENCODING_FAILED,
     RESOLUTION_PRESETS,
     SAMPLES_PER_FRAME,
     UNIT_AUDIO_KEY,
@@ -54,7 +54,7 @@ from .rollout import (
     UNIT_VIDEO_FRAMES_KEY,
     ViduS3Rollout,
 )
-from .utils import run_on_rank_zero
+from .utils import decode_image, run_on_rank_zero
 
 #: A unit-streamed rollout has no planned length: it never reaches its last chunk or frame.
 UNBOUNDED = 2**62
@@ -151,14 +151,7 @@ def decode_images(encoded: object) -> list[Image.Image]:
         return []
     if not isinstance(encoded, (list, tuple)) or not all(isinstance(item, bytes) for item in encoded):
         raise OmniClientError("Vidu S3 unit images must be encoded image bytes")
-    images = []
-    for item in encoded:
-        try:
-            with Image.open(io.BytesIO(item)) as image:
-                images.append(ImageOps.exif_transpose(image).convert("RGB"))
-        except OSError as exc:
-            raise OmniClientError(f"Invalid Vidu S3 unit image: {exc}") from exc
-    return images
+    return [decode_image(item) for item in encoded]
 
 
 def opening_unit(prompt: object) -> InteractionPayload | None:
@@ -332,10 +325,14 @@ class ViduS3UnitStreamMixin:
                     "type": "reference.failed",
                     "revision": revision,
                     "fallback_revision": stream.portrait_revision,
-                    "reason": "reference_encoding_failed",
+                    "reason": REFERENCE_ENCODING_FAILED,
                 },
             )
-            stream.condition_result = {"revision": revision, "ready": False}
+            stream.condition_result = {
+                "revision": revision,
+                "ready": False,
+                "reason": REFERENCE_ENCODING_FAILED,
+            }
             return
         stream.canvas = canvas
         stream.portrait_reference = reference
@@ -386,7 +383,7 @@ class ViduS3UnitStreamMixin:
             try:
                 stream.prepared_refs = self._encode_unit_references(decode_images(unit[UNIT_REFERENCES_KEY]), side)
             except (OmniClientError, ValueError):
-                self._fail_update(stream, "reference_encoding_failed")
+                self._fail_update(stream, REFERENCE_ENCODING_FAILED)
 
     def _fail_update(self, stream: ViduS3UnitRollout, reason: str) -> None:
         revision = stream.pending_revision
@@ -400,7 +397,7 @@ class ViduS3UnitStreamMixin:
             },
         )
         if self.task == "editing":
-            stream.condition_result = {"revision": revision, "ready": False}
+            stream.condition_result = {"revision": revision, "ready": False, "reason": reason}
         if stream.pending_text is not None:
             stream.pending_text.cancel()
         stream.pending_text = stream.pending_revision = stream.prepared_refs = None

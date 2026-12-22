@@ -24,7 +24,7 @@ A client changes a running rollout in four ways, each with its own meaning:
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
@@ -38,11 +38,13 @@ from vllm_omni.diffusion.models.vidu_s3.rollout import (
     EDITING_FIRST_UNIT_FRAMES,
     EDITING_MAX_REFERENCE_IMAGES,
     EDITING_UNIT_FRAMES,
+    REFERENCE_ENCODING_FAILED,
     UNIT_AUDIO_KEY,
     UNIT_KEY,
     UNIT_REFERENCES_KEY,
     UNIT_VIDEO_FRAMES_KEY,
 )
+from vllm_omni.diffusion.models.vidu_s3.utils import decode_image
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig, input_clocked
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
@@ -98,6 +100,8 @@ class ViduS3SessionState(DefaultDuplexModelSessionState):
     preparing_revision: int | None = None
     #: Avatar: portraits by revision that the stage has not answered yet.
     portrait_updates: dict[int, str] = field(default_factory=dict)
+    #: Digests of reference sets the stage could not use. They stay in the history but are not sent again.
+    refused_references: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,10 +124,10 @@ def prompt_text(value: object) -> str:
     return value
 
 
-def latest_reference_urls(conversation: object) -> list[str]:
-    """Image data URLs of the latest conversation message that carries images."""
+def reference_sets(conversation: object) -> Iterator[list[str]]:
+    """Image data URLs of each user message that carries images, latest message first."""
     if not isinstance(conversation, list):
-        return []
+        return
     for message in reversed(conversation):
         if not isinstance(message, Mapping) or message.get("role") != "user":
             continue
@@ -139,8 +143,7 @@ def latest_reference_urls(conversation: object) -> list[str]:
             if isinstance(url, str):
                 urls.append(url)
         if urls:
-            return urls
-    return []
+            yield urls
 
 
 def reference_digest(urls: Sequence[str]) -> str:
@@ -241,7 +244,7 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
                 self._pending_conditions[request_id] = _PendingConditions(state, previous, activates=True)
             return DuplexAppendPlan(prompt=prompt)
         if seq <= 1:
-            urls = self._reference_urls(session_config)
+            urls = self._reference_urls(state, session_config)
             unit[UNIT_REFERENCES_KEY] = [base64.b64decode(url.split(",", 1)[1], validate=True) for url in urls]
             sent = SentConditions(rollout_id(fence), str(runtime_config[PROMPT_KEY]), reference_digest(urls))
         else:
@@ -250,12 +253,24 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         self._pending_conditions[request_id] = _PendingConditions(state, sent, activates=True)
         return DuplexAppendPlan(prompt=prompt)
 
-    def _reference_urls(self, session_config: Mapping[str, object]) -> list[str]:
-        urls = latest_reference_urls(session_config.get("conversation"))
+    def _latest_references(self, state: ViduS3SessionState, conversation: object) -> list[str]:
+        """The latest reference set in the history that the stage has not refused."""
+        for urls in reference_sets(conversation):
+            urls = self._used_references(urls)
+            if reference_digest(urls) not in state.refused_references:
+                return urls
+        return []
+
+    def _used_references(self, urls: Sequence[str]) -> list[str]:
+        """The images of one message that the task renders with: Avatar takes a single portrait."""
+        return list(urls[-1:] if self.task == "avatar" else urls)
+
+    def _reference_urls(self, state: ViduS3SessionState, session_config: Mapping[str, object]) -> list[str]:
+        urls = self._latest_references(state, session_config.get("conversation"))
         if not urls:
             what = "portrait" if self.task == "avatar" else "reference image"
             raise ValueError(f"Vidu S3 needs a {what}: send an input_image conversation item first")
-        return urls[-1:] if self.task == "avatar" else urls
+        return urls
 
     def image_history_limits(self) -> tuple[int, int]:
         return IMAGE_HISTORY_MAX_ITEMS, IMAGE_HISTORY_MAX_BYTES
@@ -294,11 +309,13 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
     ) -> dict[str, object] | None:
         assert isinstance(state, ViduS3SessionState)
         sent = self._rollout_conditions(state, fence)
-        urls = latest_reference_urls(conversation)
+        if references_updated:
+            # Sending a refused set again asks to try it again.
+            newest = next(reference_sets(conversation), [])
+            state.refused_references.discard(reference_digest(self._used_references(newest)))
+        urls = self._latest_references(state, conversation)
         if sent is None and (not urls or self.task == "editing"):
             return None
-        if self.task == "avatar":
-            urls = urls[-1:]
         prompt_now = prompt_text(instructions)
         digest = reference_digest(urls)
         if sent is not None and self.task == "avatar":
@@ -349,6 +366,13 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
                 f"Vidu S3 Editing takes at most {EDITING_MAX_REFERENCE_IMAGES} reference images",
                 code="invalid_image",
             )
+        # Only the image header was checked so far. One that cannot be decoded must not enter
+        # the history: every later rollout and Editing update would pick it up from there.
+        for url in image_urls:
+            try:
+                decode_image(base64.b64decode(url.split(",", 1)[1], validate=True))
+            except ValueError as exc:
+                raise DuplexRuntimeConfigError(str(exc), code="invalid_image") from exc
 
     def commit_append_plan(self, request_id: str) -> None:
         pending = self._pending_conditions.pop(request_id, None)
@@ -373,6 +397,7 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         if not isinstance(revision, int):
             return False
         ready = bool(result.get("ready"))
+        references_refused = result.get("reason") == REFERENCE_ENCODING_FAILED
         if isinstance(state.audio_buffer, ViduS3VideoAppendBuffer):
             if revision != state.preparing_revision:
                 return False
@@ -380,11 +405,15 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
             if ready:
                 state.audio_buffer.open_head("switch_revision", revision)
                 return True
+            if references_refused and state.sent is not None:
+                state.refused_references.add(state.sent.references)
             state.sent = state.active
             return False
         portrait = state.portrait_updates.pop(revision, None)
         if portrait is None or state.active is None or state.sent is None:
             return False
+        if references_refused:
+            state.refused_references.add(portrait)
         if ready:
             state.active = replace(state.active, references=portrait)
         elif not state.portrait_updates:
@@ -457,6 +486,6 @@ __all__ = [
     "ViduS3DuplexPlugin",
     "ViduS3EditingDuplexPlugin",
     "ViduS3SessionState",
-    "latest_reference_urls",
+    "reference_sets",
     "rollout_id",
 ]

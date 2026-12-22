@@ -663,8 +663,12 @@ vllm serve GensPI/Vidu-S3 --omni \
   to receive a final partial unit padded with silence.
 - Send the reference as a `conversation.item.create` with `input_image` content
   before the first append. An append without one fails, and the session has to
-  be reopened. The latest item at the start of each rollout supplies the
+  be reopened. The latest usable item at the start of each rollout supplies the
   entire reference set.
+- Images are decoded when they arrive. A reference that cannot be decoded is
+  refused with `invalid_image` and does not enter the history. An append with an
+  undecodable camera frame is refused with `bad_event`, and none of its frames
+  are used: send them again. The session goes on in both cases.
 - A session keeps at most 64 images or 64 MiB of encoded data in its history.
   Delete old items with `conversation.item.delete` to free space.
 - Appends need not match units: the server cuts units in order and keeps the
@@ -732,8 +736,10 @@ Four operations change what a session renders. Each does one thing:
   the speech. Follow `frame_start` instead of assuming 12 frames per unit.
 - The frame size is fixed once the first chunk is rendered. A later portrait
   with another aspect ratio is cropped around its center to fit.
-- A portrait that cannot be decoded is reported as `reference.failed`; the
-  session goes on with the old one.
+- A reference that was accepted but that the model cannot use is reported as
+  `reference.failed` (Avatar) or `editing.failed` (Editing), and the session goes
+  on with the old one. Later prompt updates and rollouts skip it until you send
+  it again.
 - An Editing KV reset opens on the next camera frame, so `kv.reset` is reported
   with that one-frame chunk.
 - `session.kv.reset` before the rollout has opened fails with

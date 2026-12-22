@@ -10,12 +10,15 @@ frame, the head of the causal VAE, and every later one is four.
 
 from __future__ import annotations
 
+import pybase64 as base64
+
 from vllm_omni.diffusion.models.vidu_s3.rollout import (
     AUDIO_SAMPLE_RATE,
     AVATAR_CHUNK_SAMPLES,
     EDITING_FIRST_UNIT_FRAMES,
     EDITING_UNIT_FRAMES,
 )
+from vllm_omni.diffusion.models.vidu_s3.utils import decode_image
 from vllm_omni.engine.duplex.plugin import PcmAppendBuffer, PcmAppendReservation
 from vllm_omni.model_executor.common.duplex.pcm_buffer import (
     FixedFramePcmAppendBuffer,
@@ -82,7 +85,8 @@ class ViduS3VideoAppendReservation(PcmAppendReservation):
 class ViduS3VideoAppendBuffer(PcmAppendBuffer):
     """Transactionally cut Editing camera frames into a one-frame unit, then units of four.
 
-    An Editing append carries ``video_frames`` and no audio; audio is refused.
+    An Editing append carries ``video_frames`` and no audio; audio is refused, and so
+    is an append with a frame that cannot be decoded.
     A flush pads a short tail by repeating its last frame, so every unit the
     model receives is a whole chunk.
 
@@ -158,6 +162,9 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
         frames = payload.get("video_frames")
         if not isinstance(frames, list) or not frames or not all(isinstance(frame, str) and frame for frame in frames):
             raise ValueError(f"{self.model} append requires video_frames")
+        # A frame that fails on the stage ends the session; one refused here costs only its append.
+        for frame in frames:
+            decode_image(base64.b64decode(frame, validate=True))
         self._frames.extend(frames)
         if not allow_emit or len(self._frames) < self._unit_frames:
             return None

@@ -25,6 +25,7 @@ from vllm_omni.diffusion.data import (
     STREAM_UNIT_PREPARED_KEY,
 )
 from vllm_omni.diffusion.models.vidu_s3.rollout import (
+    REFERENCE_ENCODING_FAILED,
     UNIT_AUDIO_KEY,
     UNIT_KEY,
     UNIT_REFERENCES_KEY,
@@ -64,6 +65,12 @@ def _jpeg(color: tuple[int, int, int], size: tuple[int, int] = (32, 32)) -> str:
     buffer = io.BytesIO()
     Image.new("RGB", size, color).save(buffer, format="JPEG")
     return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+def _truncated_jpeg() -> str:
+    """A JPEG whose header is fine and whose pixels are cut off."""
+    data = base64.b64decode(_jpeg((10, 200, 30), (64, 64)))
+    return base64.b64encode(data[:-40]).decode("ascii")
 
 
 class _StreamingStageClient(FakeStageClient):
@@ -421,11 +428,13 @@ async def test_too_many_editing_references_are_refused_and_the_session_goes_on()
     await orchestrator.session_manager.shutdown()
 
 
-async def _acknowledge(orchestrator: DuplexOrchestrator, revision: int, ready: bool) -> None:
+async def _acknowledge(
+    orchestrator: DuplexOrchestrator, revision: int, ready: bool, *, reason: str = REFERENCE_ENCODING_FAILED
+) -> None:
     output = OmniRequestOutput.from_diffusion(request_id=_request_id(), images=[], finished=False)
     output.custom_output = {
         STREAM_UNIT_PREPARED_KEY: True,
-        STREAM_UNIT_CONDITION_KEY: {"revision": revision, "ready": ready},
+        STREAM_UNIT_CONDITION_KEY: {"revision": revision, "ready": ready, **({} if ready else {"reason": reason})},
     }
     await orchestrator._handle_processed_outputs(0, 0, [output])
     await _settle(orchestrator, session_id=SESSION_ID)
@@ -501,6 +510,95 @@ async def test_a_portrait_the_stage_refused_can_be_sent_again() -> None:
     await orchestrator.session_manager.shutdown()
 
 
+async def _open_editing_rollout():
+    """An Editing session with its first chunk rendered from a green reference."""
+    orchestrator, client, rpc_q, output_q = _build(ViduS3EditingDuplexPlugin(_encode_audio))
+    buffer = DuplexOutputBuffer(max_bytes=16 * 1024 * 1024, max_events=512)
+    await _open(orchestrator, rpc_q, buffer)
+    await _send(orchestrator, _image_item((200, 100, 50)))
+    await _start(orchestrator)
+    await _send(orchestrator, _frames(1))
+    await _render(orchestrator, 1, audio=False)
+    return orchestrator, client, buffer, output_q
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("open_rollout", "media"), [(_open_avatar_rollout, _speech()), (_open_editing_rollout, _frames(1))]
+)
+async def test_an_undecodable_reference_is_refused_and_never_used(open_rollout, media) -> None:
+    orchestrator, client, buffer, output_q = await open_rollout()
+    good = [base64.b64decode(_jpeg((200, 100, 50)))]
+    count = len(client.prompts)
+    broken = {"type": "input_image", "image_url": f"data:image/jpeg;base64,{_truncated_jpeg()}"}
+    await _send(
+        orchestrator,
+        commands.CreateItem(item={"id": "img-broken", "type": "message", "role": "user", "content": [broken]}),
+    )
+    (error,) = _errors(await _drain_events(buffer, output_q))
+    assert _field(error, "code") == "invalid_image"
+    assert len(client.prompts) == count
+
+    await _send(orchestrator, commands.UpdateSession(patch={"instructions": "make it snow"}))
+    assert _unit(client.prompts[-1])["prepare"] == "make it snow"
+    assert UNIT_REFERENCES_KEY not in _unit(client.prompts[-1])
+    await _send(orchestrator, commands.CancelResponse())
+    await _send(orchestrator, media)
+    assert _unit(client.add_request_calls[1][1])[UNIT_REFERENCES_KEY] == good
+    assert not _errors(await _drain_events(buffer, output_q))
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("open_rollout", "media"), [(_open_avatar_rollout, _speech()), (_open_editing_rollout, _frames(1))]
+)
+async def test_a_reference_the_stage_refused_is_not_sent_again_on_its_own(open_rollout, media) -> None:
+    orchestrator, client, *_ = await open_rollout()
+    good = [base64.b64decode(_jpeg((200, 100, 50)))]
+    await _send(orchestrator, _image_item((0, 0, 250)))
+    await _acknowledge(orchestrator, _unit(client.prompts[-1])["revision"], False)
+
+    await _send(orchestrator, commands.UpdateSession(patch={"instructions": "make it snow"}))
+    assert _unit(client.prompts[-1])["prepare"] == "make it snow"
+    assert UNIT_REFERENCES_KEY not in _unit(client.prompts[-1])
+    # The client may still ask for it again.
+    await _send(orchestrator, _image_item((0, 0, 250)))
+    retried = _unit(client.prompts[-1])
+    assert retried[UNIT_REFERENCES_KEY] == [base64.b64decode(_jpeg((0, 0, 250)))]
+    await _acknowledge(orchestrator, retried["revision"], False)
+    await _send(orchestrator, commands.CancelResponse())
+    await _send(orchestrator, media)
+    assert _unit(client.add_request_calls[1][1])[UNIT_REFERENCES_KEY] == good
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_editing_prompt_does_not_blame_the_reference() -> None:
+    orchestrator, client, *_ = await _open_editing_rollout()
+    await _send(orchestrator, _image_item((0, 0, 250)))
+    await _acknowledge(orchestrator, _unit(client.prompts[-1])["revision"], False, reason="prompt_encoding_failed")
+    await _send(orchestrator, commands.UpdateSession(patch={"instructions": "make it snow"}))
+    assert _unit(client.prompts[-1])[UNIT_REFERENCES_KEY] == [base64.b64decode(_jpeg((0, 0, 250)))]
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_an_undecodable_camera_frame_costs_only_its_append() -> None:
+    orchestrator, client, buffer, output_q = await _open_editing_rollout()
+    await _drain_events(buffer, output_q)
+    count = len(client.prompts)
+    good = _frames(4).video_frames
+    await _send(orchestrator, commands.AppendAudio(video_frames=good[:2], format="pcm_f32le"))
+    await _send(orchestrator, commands.AppendAudio(video_frames=(good[2], _truncated_jpeg()), format="pcm_f32le"))
+    (error,) = _errors(await _drain_events(buffer, output_q))
+    assert _field(error, "code") == "bad_event"
+    assert len(client.prompts) == count and orchestrator.session_manager.get(SESSION_ID) is not None
+    await _send(orchestrator, commands.AppendAudio(video_frames=good[2:], format="pcm_f32le"))
+    assert _unit(client.prompts[-1])[UNIT_VIDEO_FRAMES_KEY] == [base64.b64decode(frame) for frame in good]
+    await orchestrator.session_manager.shutdown()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plugin_cls", [ViduS3AvatarDuplexPlugin, ViduS3EditingDuplexPlugin])
 async def test_a_kv_reset_without_a_rollout_is_refused_and_the_session_goes_on(plugin_cls) -> None:
@@ -549,14 +647,17 @@ async def test_an_editing_kv_reset_takes_the_next_camera_frame_as_its_head() -> 
 
 def test_video_buffer_rollback_restores_the_reason_for_a_head() -> None:
     buffer = ViduS3VideoAppendBuffer()
+    frames = [_jpeg((10 * i, 0, 0)) for i in range(2)]
     buffer.open_head("reset_kv", 7)
     append = buffer.prepare_append(
-        {"video_frames": list("ab")}, operation_id="1", chunk_period_ms=EDITING_CHUNK_PERIOD_MS, allow_emit=True
+        {"video_frames": frames[:2]}, operation_id="1", chunk_period_ms=EDITING_CHUNK_PERIOD_MS, allow_emit=True
     )
     assert append is not None and append.payload["head"] == {"reset_kv": 7}
     append.rollback()
     retry = buffer.prepare_backlog(operation_id="2", chunk_period_ms=EDITING_CHUNK_PERIOD_MS)
-    assert retry is not None and retry.payload["head"] == {"reset_kv": 7} and retry.payload["video_frames"] == ["a"]
+    assert (
+        retry is not None and retry.payload["head"] == {"reset_kv": 7} and retry.payload["video_frames"] == frames[:1]
+    )
     assert not buffer.has_ready_unit(chunk_period_ms=EDITING_CHUNK_PERIOD_MS)
 
 
@@ -639,16 +740,17 @@ async def test_appends_do_not_wait_for_the_chunk_being_rendered(monkeypatch) -> 
 
 def test_video_buffer_rollback_restores_head_cadence() -> None:
     buffer = ViduS3VideoAppendBuffer()
+    frames = [_jpeg((10 * i, 0, 0)) for i in range(6)]
     append = buffer.prepare_append(
-        {"video_frames": list("abcdef")}, operation_id="1", chunk_period_ms=EDITING_CHUNK_PERIOD_MS, allow_emit=True
+        {"video_frames": frames}, operation_id="1", chunk_period_ms=EDITING_CHUNK_PERIOD_MS, allow_emit=True
     )
-    assert append is not None and append.payload["video_frames"] == ["a"]
+    assert append is not None and append.payload["video_frames"] == frames[:1]
     backlog = buffer.prepare_backlog(operation_id="2", chunk_period_ms=EDITING_CHUNK_PERIOD_MS)
-    assert backlog is not None and backlog.payload["video_frames"] == list("bcde")
+    assert backlog is not None and backlog.payload["video_frames"] == frames[1:5]
     append.rollback()
-    assert buffer.pending_byte_count == 6 and not backlog.active
+    assert buffer.pending_byte_count == sum(map(len, frames)) and not backlog.active
     retry = buffer.prepare_backlog(operation_id="3", chunk_period_ms=EDITING_CHUNK_PERIOD_MS)
-    assert retry is not None and retry.payload["video_frames"] == ["a"]
+    assert retry is not None and retry.payload["video_frames"] == frames[:1]
     buffer.clear()
     assert not buffer.has_pending() and not buffer.has_ready_unit(chunk_period_ms=EDITING_CHUNK_PERIOD_MS)
 

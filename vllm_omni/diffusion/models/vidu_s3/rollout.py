@@ -26,6 +26,9 @@ UNIT_AUDIO_KEY = "audio"  # float32 samples at AUDIO_SAMPLE_RATE
 UNIT_VIDEO_FRAMES_KEY = "video_frames"  # encoded JPEG/PNG bytes
 UNIT_REFERENCES_KEY = "reference_images"  # encoded JPEG/PNG bytes
 
+#: ``reason`` of a condition update that failed on its reference images, not on its prompt.
+REFERENCE_ENCODING_FAILED = "reference_encoding_failed"
+
 RESOLUTION_PRESETS: dict[str, int] = {
     "384": 384,
     "512": 512,

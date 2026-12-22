@@ -12,12 +12,14 @@ Contents
   refiner ``infer()`` methods.
 * **Timeline** — prompt-timeline JSON parsing (``[{"start", "end", "prompt"}]``
   or a plain string).
+* **Images** — decoding of client-supplied reference images and camera frames.
 * **Watermark** — the mandatory "AI-generated" stamp applied to output frames.
 """
 
 from __future__ import annotations
 
 import functools
+import io
 import json
 import math
 from collections.abc import Iterator, Sequence
@@ -29,9 +31,10 @@ from typing import Literal
 import numpy as np
 import torch
 import torch.distributed as dist
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from torch import Tensor
 
+from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
@@ -81,6 +84,15 @@ def out_of_memory(error: BaseException) -> bool:
 def is_gpu_device(device: torch.device) -> bool:
     """Return True for supported Triton GPU accelerator devices (CUDA/ROCm and MUSA)."""
     return device.type in _GPU_DEVICE_TYPES
+
+
+def decode_image(data: bytes) -> Image.Image:
+    """Fully decode client image bytes to RGB; anything Pillow cannot read is the client's error."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return ImageOps.exif_transpose(image).convert("RGB")
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise OmniClientError(f"Invalid Vidu S3 image: {exc}") from exc
 
 
 def run_on_rank_zero(group, callback, *, client_error: type[Exception] | None = None):
