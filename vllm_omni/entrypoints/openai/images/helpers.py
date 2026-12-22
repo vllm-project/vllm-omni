@@ -65,6 +65,10 @@ def _get_max_edit_input_images(raw_request: Request, engine_client: Any) -> int 
 
     if not supports_multimodal_inputs:
         return 1
+    if getattr(od_config, "model_class_name", None) == "BagelPipeline":
+        stages = getattr(raw_request.app.state, "stage_configs", None) or getattr(engine_client, "stage_configs", None)
+        if stages and len(stages) > 1:
+            return 1
 
     max_input_images = getattr(od_config, "max_multimodal_image_inputs", None)
     if max_input_images is None:

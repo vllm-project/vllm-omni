@@ -4193,8 +4193,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     messages.append({"role": getattr(msg, "role", "user"), "content": getattr(msg, "content", "")})
 
             # Extract prompt and multimodal inputs from messages
+            reference_config = resolve_diffusion_od_config(None, self._diffusion_engine)
+            ordered = getattr(reference_config, "supports_multimodal_inputs", False) is True
             prompt, reference_images, reference_videos, reference_audios = self._extract_diffusion_prompt_and_media(
-                messages
+                messages, preserve_image_positions=ordered
             )
 
             # Reference: text_to_image.py and text_to_video.py for supported parameters
@@ -4245,15 +4247,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
             # Decode reference images if provided
             pil_images: list[Image.Image] = []
-            reference_config = (
-                resolve_diffusion_od_config(None, self._diffusion_engine) if len(reference_images) > 1 else None
-            )
             for index, img_b64 in enumerate(reference_images, start=1):
                 try:
                     img_bytes = base64.b64decode(img_b64)
                     pil_images.append(open_image(BytesIO(img_bytes)))
                 except Exception as e:
-                    if len(reference_images) > 1 and getattr(reference_config, "supports_multimodal_inputs", False):
+                    if ordered:
                         return self._create_error_response(
                             f"Could not decode reference image {index}.", status_code=400
                         )
@@ -4616,11 +4615,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     def _extract_diffusion_prompt_and_media(
         self,
         messages: list[dict[str, Any]],
+        *,
+        preserve_image_positions: bool = False,
     ) -> tuple[str, list[str], list[str], list[str]]:
         """Extract text prompt and multimodal inputs from chat messages.
 
         Args:
             messages: List of chat messages
+            preserve_image_positions: Keep invalid slots for indexed errors during decoding.
 
         Returns:
             Tuple of (prompt_text, list_of_base64_images, list_of_video_urls, list_of_audio_urls)
@@ -4657,8 +4659,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         # Handle {"type": "image_url", "image_url": {"url": "..."}}
                         elif item.get("type") == "image_url":
                             url = item.get("image_url", {}).get("url", "")
-                            if url.startswith("data:image"):
+                            if url.startswith("data:image") and "," in url:
                                 images.append(url.partition(",")[2])
+                            elif preserve_image_positions:
+                                images.append("")
                         elif item.get("type") == "video_url":
                             url = item.get("video_url", {}).get("url", "")
                             if isinstance(url, str) and url:

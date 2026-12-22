@@ -1303,7 +1303,14 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
 
 @pytest.mark.parametrize(
     ("count", "invalid"),
-    [(2, None), (4, None), (5, None), (3, "data:image/png;base64,YmFk"), (3, "data:image/png;base64")],
+    [
+        (2, None),
+        (4, None),
+        (5, None),
+        (3, "data:image/png;base64,YmFk"),
+        (3, "data:image/png;base64"),
+        (3, "https://example.org/middle.png"),
+    ],
 )
 @pytest.mark.parametrize("getter", [True, False])
 def test_bagel_chat_ordered_references(mock_engine_client, count, invalid, getter):
@@ -1363,3 +1370,13 @@ def test_edit_references_validate_order_and_configured_limit(mock_engine_client,
         result = server._prepare_diffusion_image_request(prompt="edit", reference_images=[image, middle, image])
         assert result.error.code == 400
         assert message in result.error.message
+
+
+def test_two_stage_extraction_skips_malformed_data_url_before_valid_input(mock_engine_client):
+    server = build_serving_chat(engine_client=mock_engine_client)
+    content = [
+        {"type": "image_url", "image_url": {"url": url}}
+        for url in ("data:image/png;base64", "data:image/png;base64,YWJj")
+    ]
+    _, images = server._extract_diffusion_prompt_and_images_from_messages([{"role": "user", "content": content}])
+    assert images == ["YWJj"]
