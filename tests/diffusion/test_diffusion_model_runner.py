@@ -50,8 +50,21 @@ pytestmark = [pytest.mark.diffusion]
 @pytest.mark.core_model
 @pytest.mark.cpu
 @pytest.mark.parametrize("stage_id", [1, 2])
-def test_synchronous_diffusion_shm_receiver_is_visible_at_startup(tmp_path, stage_id):
+@pytest.mark.parametrize(
+    "local_rank,sp_rank,visible_at_startup",
+    [(0, None, True), (1, None, False), (0, 0, True), (0, 1, False)],
+)
+def test_synchronous_diffusion_shm_startup_by_rank(
+    tmp_path, monkeypatch, stage_id, local_rank, sp_rank, visible_at_startup
+):
     from vllm.config import VllmConfig
+
+    monkeypatch.setattr(
+        "vllm_omni.distributed.omni_connectors.kv_transfer_manager.get_local_tp_rank", lambda: local_rank
+    )
+    if sp_rank is not None:
+        group = SimpleNamespace(world_size=2, rank_in_group=sp_rank)
+        monkeypatch.setattr("vllm_omni.diffusion.distributed.parallel_state.get_sp_group", lambda: group)
 
     scope = str(tmp_path)
     key = f"{tmp_path.name}-conditioning"
@@ -71,6 +84,9 @@ def test_synchronous_diffusion_shm_receiver_is_visible_at_startup(tmp_path, stag
     assert manager is not None
     from_stage, to_stage = str(stage_id - 1), str(stage_id)
     try:
+        if not visible_at_startup:
+            assert not sender.put(from_stage, to_stage, key, {"conditioning": 1})[0]
+            assert manager.connector is not None
         assert sender.put(from_stage, to_stage, key, {"conditioning": 1})[0]
         assert manager.connector.get(from_stage, to_stage, key)[0] == {"conditioning": 1}
     finally:

@@ -40,7 +40,7 @@ directories alone.
 ## Notes
 
 - Auto-mode uses SharedMemoryConnector if no connector is declared for an edge.
-- Synchronous diffusion workers with a configured SHM connector register their stage ID at runner startup so the sender can verify peer visibility before the first payload.
+- For synchronous diffusion payloads, only the rank selected by `is_data_transfer_rank()` initializes the configured SHM connector at runner startup. This publishes the receiving stage ID before the first `put()`. Other ranks keep lazy access to the connector.
 
 ---
 
