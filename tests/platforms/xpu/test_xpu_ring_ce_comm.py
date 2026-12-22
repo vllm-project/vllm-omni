@@ -145,7 +145,7 @@ def _block(src_rank: int, lane: int, pass_idx: int, shape, dtype):
 )
 def test_ipc_ce_ring_delivers_every_block_in_ring_order(fake_env, world, write, direct_push):
     fake_env(write, direct_push)
-    from vllm_omni.diffusion.distributed import ring_ce_comm as rcc
+    from vllm_omni.platforms.xpu.distributed import ring_ce_comm as rcc
 
     states = []
     for rank in range(world):
@@ -184,7 +184,7 @@ def test_ipc_ce_ring_delivers_every_block_in_ring_order(fake_env, world, write, 
 
 def test_ipc_ce_rejects_a_foreign_tensor_after_the_first_hop(fake_env):
     fake_env(True, True)
-    from vllm_omni.diffusion.distributed import ring_ce_comm as rcc
+    from vllm_omni.platforms.xpu.distributed import ring_ce_comm as rcc
 
     states = [rcc._CeRingState(SimpleNamespace(group_name="g", rank=r, world_size=3)) for r in range(3)]
     for st in states:

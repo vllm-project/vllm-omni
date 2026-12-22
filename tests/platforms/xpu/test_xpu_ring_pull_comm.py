@@ -9,12 +9,13 @@ on the copy engine and others post xccl sends hangs instead of raising.
 """
 
 import socket
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch.distributed as dist
 
-from vllm_omni.diffusion.distributed import ring_pull_comm as rpc
+from vllm_omni.platforms.xpu.distributed import ring_pull_comm as rpc
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -175,3 +176,18 @@ def test_release_all_clears_and_releases_states(fake_relay):
 
     assert rpc._states == {}
     assert released == ["a", "c"]
+
+
+def test_xpu_platform_releases_a_loaded_relay_module_only(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.platforms.xpu.platform import XPUOmniPlatform
+
+    released = []
+    name = "vllm_omni.platforms.xpu.distributed.ring_pull_comm"
+    monkeypatch.setitem(sys.modules, name, SimpleNamespace(release_all=lambda: released.append(True)))
+    XPUOmniPlatform.release_ring_kv_comms()
+    monkeypatch.delitem(sys.modules, name)
+    XPUOmniPlatform.release_ring_kv_comms()
+
+    assert released == [True]

@@ -305,6 +305,70 @@ class OmniPlatform(Platform):
         raise NotImplementedError
 
     @classmethod
+    def get_attn_backend_impl_path(cls, backend_name: str) -> str | None:
+        """Class path of this platform's implementation of diffusion attention backend ``backend_name``.
+
+        ``DiffusionAttentionBackendEnum.get_path`` consults it after user overrides
+        (``register_diffusion_backend``) and before the enum's default path, so a platform can serve a
+        backend name (e.g. ``SAGE_ATTN_3``) with its own kernels. None keeps the default class.
+        """
+        del backend_name
+        return None
+
+    @classmethod
+    def supports_ring_attention_backend(cls, backend_name: str) -> bool:
+        """Whether a local-only attention backend preference (e.g. ``sage_attn``) has a ring kernel here.
+
+        False keeps the generic rule: such a preference raises if explicit, else runs the SDPA ring.
+        Evaluated inside compiled transformer blocks, so overrides must be constant for a process.
+        """
+        del backend_name
+        return False
+
+    @classmethod
+    def get_ring_attention_impl(
+        cls,
+        key: torch.Tensor,
+        attn_metadata: object | None,
+        sp_group: object,
+        layer_idx: int | None = None,
+    ) -> Callable[..., torch.Tensor] | None:
+        """A platform ring-attention kernel for this call, or None for the generic ring selection.
+
+        The callable takes ``(query, key, value, *, softmax_scale, causal, group)`` and returns the
+        attention output.
+        """
+        return None
+
+    @classmethod
+    def supports_padded_ring_attention(cls) -> bool:
+        """Whether the platform ring kernel takes per-rank valid K/V lengths for padded SP shards.
+
+        True lets sequence parallelism pad a sequence that does not divide the ring degree; False keeps
+        such sequences an error under ring attention.
+        """
+        return False
+
+    @classmethod
+    def get_ring_kv_comm(cls, group: object) -> object | None:
+        """A platform K/V transport for the ring loop (the ``RingComm`` interface), or None for ``RingComm``."""
+        del group
+        return None
+
+    @classmethod
+    def release_ring_kv_comms(cls) -> None:
+        """Release every transport ``get_ring_kv_comm`` created. Collective: every rank calls it at teardown."""
+        return None
+
+    @classmethod
+    def eager_device_communicator_init(cls) -> bool:
+        """Whether workers create every multi-rank group's device communicator at startup.
+
+        False keeps the backend's lazy creation at a group's first collective.
+        """
+        return False
+
+    @classmethod
     def supports_talker_mtp_graph_capture(cls) -> bool:
         """Whether a model may capture its dedicated talker MTP graph."""
         return True

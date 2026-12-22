@@ -402,17 +402,15 @@ def test_warmup_device_communicators_covers_all_omni_and_vllm_groups(monkeypatch
     ]
 
 
-def test_destroy_model_parallel_releases_ring_relays(monkeypatch):
+def test_destroy_model_parallel_releases_platform_ring_kv_comms(monkeypatch):
     released = []
     monkeypatch.setitem(
         sys.modules,
         "vllm_omni.diffusion.distributed.a2a_permute",
         SimpleNamespace(clear_a2a_permute_workspaces=lambda: None),
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_omni.diffusion.distributed.ring_pull_comm",
-        SimpleNamespace(release_all=lambda: released.append(True)),
+    monkeypatch.setattr(
+        omni_parallel_state.current_omni_platform, "release_ring_kv_comms", lambda: released.append(True)
     )
     for name in ("_DP", "_CFG", "_SP", "_PP", "_FS", "_HSDP_REPLICATE", "_TEXT_ENCODER_TP"):
         monkeypatch.setattr(omni_parallel_state, name, None)

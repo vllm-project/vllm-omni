@@ -195,9 +195,9 @@ def test_explicit_non_ring_backend_is_rejected(monkeypatch, backend_pref):
 @pytest.mark.parametrize("backend_explicit", [False, True])
 def test_xpu_sdpa_selection_uses_sdpa_ring(monkeypatch, backend_explicit):
     monkeypatch.setattr(
-        ring,
-        "select_xpu_ring_attn_kwargs",
-        lambda *args, **kwargs: pytest.fail("SDPA selection must not select an XPU kernel"),
+        ring.current_omni_platform,
+        "get_ring_attention_impl",
+        lambda *args, **kwargs: pytest.fail("SDPA selection must not select a platform ring kernel"),
     )
     expected = object()
     seen: dict[str, Any] = {}
@@ -224,9 +224,9 @@ def test_xpu_sdpa_selection_uses_sdpa_ring(monkeypatch, backend_explicit):
 @pytest.mark.parametrize("backend_pref", ["CUDNN_ATTN", "FLASHINFER_ATTN", "TRTLLM_ATTN", "FLASH_ATTN_HUB"])
 def test_xpu_explicit_non_ring_backend_is_rejected(monkeypatch, backend_pref):
     monkeypatch.setattr(
-        ring,
-        "select_xpu_ring_attn_kwargs",
-        lambda *args, **kwargs: pytest.fail("explicit non-ring backend must not select an XPU kernel"),
+        ring.current_omni_platform,
+        "get_ring_attention_impl",
+        lambda *args, **kwargs: pytest.fail("explicit non-ring backend must not select a platform ring kernel"),
     )
     strategy = ring.RingParallelAttention(
         SimpleNamespace(ring_group=object()),
@@ -239,26 +239,21 @@ def test_xpu_explicit_non_ring_backend_is_rejected(monkeypatch, backend_pref):
         strategy.run_attention(query, query, query, attn_metadata=None)
 
 
-def test_xpu_explicit_sage_attn3_uses_xpu_ring(monkeypatch):
-    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
+def test_platform_ring_kernel_serves_a_local_only_preference(monkeypatch):
+    platform = ring.current_omni_platform
+    monkeypatch.setattr(platform, "supports_ring_attention_backend", lambda name: name == "sage_attn_3")
     expected = object()
     selected = {}
 
-    def fake_select_xpu_ring_attn_kwargs(key, metadata, sp_group, layer_idx):
-        selected["key"] = key
-        return {"attn_type": "sycl_tla"}
-
-    def fake_ring_flash_attn_func(*args, **kwargs):
-        selected["ring_kwargs"] = kwargs
+    def fake_impl(*args, **kwargs):
+        selected["impl_kwargs"] = kwargs
         return expected
 
-    monkeypatch.setattr(ring, "select_xpu_ring_attn_kwargs", fake_select_xpu_ring_attn_kwargs)
-    module_name = "vllm_omni.diffusion.attention.backends.ring_flash_attn"
-    monkeypatch.setitem(
-        sys.modules,
-        module_name,
-        SimpleNamespace(ring_flash_attn_func=fake_ring_flash_attn_func),
-    )
+    def fake_get_ring_attention_impl(key, metadata, sp_group, layer_idx):
+        selected["key"], selected["layer_idx"] = key, layer_idx
+        return fake_impl
+
+    monkeypatch.setattr(platform, "get_ring_attention_impl", fake_get_ring_attention_impl)
     strategy = ring.RingParallelAttention(
         SimpleNamespace(ring_group=object()),
         attn_backend_pref="SAGE_ATTN_3",
@@ -267,16 +262,28 @@ def test_xpu_explicit_sage_attn3_uses_xpu_ring(monkeypatch):
     query = _xpu_attention_input()
 
     assert strategy.run_attention(query, query, query, attn_metadata=None, layer_idx=7) is expected
-    assert selected["key"] is query
-    assert selected["ring_kwargs"]["attn_type"] == "sycl_tla"
-    assert selected["ring_kwargs"]["group"] is strategy._sp_group.ring_group
+    assert selected["key"] is query and selected["layer_idx"] == 7
+    assert selected["impl_kwargs"]["group"] is strategy._sp_group.ring_group
+
+
+def test_local_only_preference_without_platform_ring_kernel_raises(monkeypatch):
+    monkeypatch.setattr(ring.current_omni_platform, "supports_ring_attention_backend", lambda name: False)
+    strategy = ring.RingParallelAttention(
+        SimpleNamespace(ring_group=object()),
+        attn_backend_pref="SAGE_ATTN_3",
+        attn_backend_explicit=True,
+    )
+    query = _xpu_attention_input()
+
+    with pytest.raises(ValueError, match="ring sequence parallelism has no implementation"):
+        strategy.run_attention(query, query, query, attn_metadata=None)
 
 
 def test_xpu_auto_float32_ring_uses_sdpa_before_xpu_kernel(monkeypatch):
     monkeypatch.setattr(
-        ring,
-        "select_xpu_ring_attn_kwargs",
-        lambda *args, **kwargs: pytest.fail("float32 must not select an XPU kernel"),
+        ring.current_omni_platform,
+        "get_ring_attention_impl",
+        lambda *args, **kwargs: pytest.fail("float32 must not select a platform ring kernel"),
     )
     expected = object()
     module_name = "vllm_omni.diffusion.attention.backends.ring_pytorch_attn"
@@ -297,11 +304,11 @@ def test_xpu_auto_float32_ring_uses_sdpa_before_xpu_kernel(monkeypatch):
 
 @pytest.mark.parametrize("backend_pref", ["FLASH_ATTN", "SAGE_ATTN_3"])
 def test_xpu_explicit_float32_ring_rejects_before_xpu_kernel(monkeypatch, backend_pref):
-    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
+    monkeypatch.setattr(ring.current_omni_platform, "supports_ring_attention_backend", lambda name: True)
     monkeypatch.setattr(
-        ring,
-        "select_xpu_ring_attn_kwargs",
-        lambda *args, **kwargs: pytest.fail("float32 must not select an XPU kernel"),
+        ring.current_omni_platform,
+        "get_ring_attention_impl",
+        lambda *args, **kwargs: pytest.fail("float32 must not select a platform ring kernel"),
     )
     strategy = ring.RingParallelAttention(
         SimpleNamespace(ring_group=object()),

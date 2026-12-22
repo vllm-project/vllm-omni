@@ -6,7 +6,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from vllm_omni.diffusion.attention.backends import ring_flash_attn
+from vllm_omni.platforms.xpu.attention.ring import ring_attn as ring_flash_attn
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -62,10 +62,3 @@ def test_fold_rejects_causal_and_rear_prefix(monkeypatch):
         ring_flash_attn._fold_joint_prefix_into_rank0_block(None, t, t, t, t, t, None, True, "front")
     with pytest.raises(ValueError, match="non-causal"):
         ring_flash_attn._fold_joint_prefix_into_rank0_block(None, t, t, t, t, t, None, False, "rear")
-
-
-@pytest.mark.parametrize("layout", ["bsh", "bhs"])
-def test_lse_slice_drops_the_padded_query_rows(layout):
-    lse = torch.randn(1, 12, 2) if layout == "bsh" else torch.randn(1, 2, 12)
-    sliced = ring_flash_attn._slice_lse_queries(lse, 12, 8)
-    assert sliced.shape == ((1, 8, 2) if layout == "bsh" else (1, 2, 8))

@@ -15,9 +15,10 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_omni.diffusion.attention.backends import ring_flash_attn as rfa
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-from vllm_omni.diffusion.attention.backends.ring import ring_attn_utils, ring_kernels
+from vllm_omni.platforms.xpu.attention.ring import kernels as ring_kernels
+from vllm_omni.platforms.xpu.attention.ring import ring_attn as rfa
+from vllm_omni.platforms.xpu.attention.ring import select as ring_attn_utils
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 

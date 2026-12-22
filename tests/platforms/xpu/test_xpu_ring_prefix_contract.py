@@ -3,7 +3,7 @@
 """The XPU ring entry points must honor, or loudly reject, the model's packed
 valid prefix on every entry -- not only on the selector-preconverted one.
 
-* ``ring_flash_attn_forward`` documents a global ``valid_kv_length``; the
+* ``xpu_ring_attn_func`` documents a global ``valid_kv_length``; the
   SYCL/TLA branch used to accept it and silently drop it, so the kernel
   attended to the packed suffix padding.
 * ``select_xpu_ring_attn_kwargs`` for KLOX_SAGE_V3_HYBRID guarded only the
@@ -18,10 +18,10 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_omni.diffusion.attention.backends import ring_flash_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-from vllm_omni.diffusion.attention.backends.ring import ring_attn_utils
-from vllm_omni.diffusion.attention.backends.ring.ring_selector import AttnType
+from vllm_omni.platforms.xpu.attention.ring import ring_attn
+from vllm_omni.platforms.xpu.attention.ring import select as ring_attn_utils
+from vllm_omni.platforms.xpu.attention.ring.ring_attn import XPURingAttnType as AttnType
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -61,8 +61,8 @@ def sycl_kernel_spy(monkeypatch):
         q = kwargs["q"]
         return torch.zeros(tuple(q.shape)), torch.zeros(q.shape[0], q.shape[2], q.shape[1])
 
-    monkeypatch.setattr(ring_flash_attn, "HAS_DEEPSYMM_RING_ATTN", True)
-    monkeypatch.setattr(ring_flash_attn, "deepsymm_ring_attn_forward", fake_kernel)
+    monkeypatch.setattr(ring_attn, "HAS_DEEPSYMM_RING_ATTN", True)
+    monkeypatch.setattr(ring_attn, "deepsymm_ring_attn_forward", fake_kernel)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
     return calls
@@ -76,11 +76,11 @@ def _local_qkv(block_len=4):
 def test_sycl_direct_call_converts_the_global_prefix(sycl_kernel_spy):
     q, k, v = _local_qkv()
 
-    ring_flash_attn.ring_flash_attn_forward(
-        object(),
+    ring_attn.xpu_ring_attn_func(
         q,
         k,
         v,
+        group=object(),
         softmax_scale=0.25,
         causal=False,
         attn_type=AttnType.SYCL_TLA,
@@ -93,11 +93,11 @@ def test_sycl_direct_call_converts_the_global_prefix(sycl_kernel_spy):
 def test_sycl_direct_call_accepts_a_consistent_pair(sycl_kernel_spy):
     q, k, v = _local_qkv()
 
-    ring_flash_attn.ring_flash_attn_forward(
-        object(),
+    ring_attn.xpu_ring_attn_func(
         q,
         k,
         v,
+        group=object(),
         softmax_scale=0.25,
         causal=False,
         attn_type=AttnType.SYCL_TLA,
@@ -112,11 +112,11 @@ def test_sycl_direct_call_rejects_an_inconsistent_pair(sycl_kernel_spy):
     q, k, v = _local_qkv()
 
     with pytest.raises(ValueError, match="disagree"):
-        ring_flash_attn.ring_flash_attn_forward(
-            object(),
+        ring_attn.xpu_ring_attn_func(
             q,
             k,
             v,
+            group=object(),
             softmax_scale=0.25,
             causal=False,
             attn_type=AttnType.SYCL_TLA,
@@ -145,3 +145,25 @@ def test_klox_selector_accepts_a_full_valid_length(monkeypatch):
 
     assert kwargs is not None
     assert kwargs["attn_type"] == AttnType.KLOX_SAGE_V3_HYBRID
+
+
+def test_sycl_tla_precision_defaults_to_bf16(sycl_kernel_spy):
+    q, k, v = _local_qkv()
+
+    ring_attn.xpu_ring_attn_func(q, k, v, softmax_scale=0.25, group=object(), attn_type=AttnType.SYCL_TLA)
+    ring_attn.xpu_ring_attn_func(
+        q, k, v, softmax_scale=0.25, group=object(), attn_type=AttnType.SYCL_TLA, sycl_tla_precision="fp8_pertensor"
+    )
+
+    assert [call["precision"] for call in sycl_kernel_spy] == ["bf16", "fp8_pertensor"]
+
+
+def test_xpu_selector_reads_deepsymm_ring_precision(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "sycl_tla")
+    monkeypatch.setenv("VLLM_OMNI_DEEPSYMM_RING_PRECISION", "fp8_pertensor")
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", True)
+    key = torch.zeros(1, 4, 2, 8)
+
+    kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(key, None, _FakeSpGroup())
+
+    assert kwargs["sycl_tla_precision"] == "fp8_pertensor"

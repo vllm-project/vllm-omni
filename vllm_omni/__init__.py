@@ -16,12 +16,12 @@ Architecture:
 """
 
 
-# Before vLLM or the attention backends can load deepklox: the deepklox Sage V3 pure ring needs deep_symm loaded
-# first (both ship the same pure-MXFP4 kernel names; see vllm_omni/platforms/xpu/sycl_pure_owner.py).
+# Platform kernel libraries whose load order matters are loaded here, before vLLM or the attention backends
+# import them (vllm_omni/platforms/xpu/sycl_pure_owner.py: a no-op unless its ring type is selected).
 # The module needs only the standard library. Run its file directly, so this does not import vllm_omni.platforms
 # (torch, vLLM) before the version check and the patches below; it is not kept in sys.modules, so later imports load
-# it normally through its packages (the preload leaves no state behind except the deep_symm load itself).
-def _preload_deep_symm_for_klox_pure_ring() -> None:
+# it normally through its packages.
+def _preload_platform_kernel_libraries() -> None:
     import importlib.util
     import os
 
@@ -30,11 +30,11 @@ def _preload_deep_symm_for_klox_pure_ring() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.preload_deep_symm_for_klox_pure_ring()
+    module.preload_kernel_libraries()
 
 
-_preload_deep_symm_for_klox_pure_ring()
-del _preload_deep_symm_for_klox_pure_ring
+_preload_platform_kernel_libraries()
+del _preload_platform_kernel_libraries
 
 # We import version early, because it will warn if vLLM / vLLM Omni
 # are not using the same major + minor version (if vLLM is installed).

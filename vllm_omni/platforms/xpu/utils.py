@@ -34,6 +34,24 @@ def torch_cuda_wrapper():
     yield
 
 
+# How to build deepklox with the Sage V3 kernels, for the "not available" errors of the deepklox ring types.
+DEEPKLOX_SAGE_V3_HYBRID_BUILD_HINT = (
+    "It needs a deepklox built for Xe3P with DEEPKLOX_ENABLED_KERNELS=sageattn, XPU_BUILD_WITH_XE3P=1 and "
+    "DEEPKLOX_SAGEATTN_V3_HYBRID=1."
+)
+DEEPKLOX_SAGE_V3_PURE_BUILD_HINT = (
+    "It needs a deepklox built for Xe3P with DEEPKLOX_ENABLED_KERNELS=sageattn and XPU_BUILD_WITH_XE3P=1."
+)
+
+
+def is_deepklox_unsupported_device_error(error: BaseException) -> bool:
+    """Whether a deepklox kernel error says the device is not Xe3P (CRI) or the build lacks V3 Hybrid."""
+    message = str(error).lower()
+    if "xe3p" in message or "without the sageattention v3 hybrid" in message:
+        return True
+    return any(word.strip(".,;:()[]{}") == "cri" for word in message.split())
+
+
 # First IP-version major of Intel Xe3P; Xe2 (BMG) reports 20.
 _XE3P_MIN_IP_MAJOR = 35
 

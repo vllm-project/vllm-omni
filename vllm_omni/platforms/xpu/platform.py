@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
 from collections.abc import Callable, Sequence
 
 import torch
@@ -11,6 +12,7 @@ from vllm.platforms.xpu import XPUPlatform
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum, pause_gc_during_capture
+from vllm_omni.platforms.xpu import utils as xpu_utils
 from vllm_omni.platforms.xpu.patch import apply_patches
 from vllm_omni.platforms.xpu.utils import supports_xpu_graph
 
@@ -80,6 +82,57 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
 
     @classmethod
     def supports_torch_inductor(cls) -> bool:
+        return True
+
+    # Backend names served by the Intel XPU kernels in vllm_omni/platforms/xpu/attention (deepklox on
+    # Xe3P; the SAGE_ATTN class falls back to auto-round-lib elsewhere).
+    _ATTN_BACKEND_IMPLS = {
+        "SAGE_ATTN": "vllm_omni.platforms.xpu.attention.sage_attn.XPUSageAttentionBackend",
+        "SAGE_ATTN_3": "vllm_omni.platforms.xpu.attention.sage_attn3.XPUSageAttention3Backend",
+    }
+
+    @classmethod
+    def get_attn_backend_impl_path(cls, backend_name: str) -> str | None:
+        return cls._ATTN_BACKEND_IMPLS.get(backend_name)
+
+    @classmethod
+    def supports_ring_attention_backend(cls, backend_name: str) -> bool:
+        # The DeepSymm / deepklox ring kernels serve the Sage preferences, on Xe3P only; Xe2 (BMG)
+        # and older keep the generic rule (SDPA ring).
+        return backend_name in ("sage_attn", "sage_attn_3") and xpu_utils.is_xe3p()
+
+    @classmethod
+    def get_ring_attention_impl(cls, key, attn_metadata, sp_group, layer_idx=None):
+        from vllm_omni.platforms.xpu.attention.ring.select import get_xpu_ring_attention_impl
+
+        return get_xpu_ring_attention_impl(key, attn_metadata, sp_group, layer_idx)
+
+    @classmethod
+    def supports_padded_ring_attention(cls) -> bool:
+        # The DeepSymm IPC ring takes per-rank valid K/V lengths (Xe3P only).
+        from vllm_omni.platforms.xpu.attention.ring.probes import HAS_DEEPSYMM_RING_ATTN
+
+        return HAS_DEEPSYMM_RING_ATTN and xpu_utils.is_xe3p()
+
+    @classmethod
+    def get_ring_kv_comm(cls, group):
+        # DeepSymm's copy-engine relay, selected by VLLM_OMNI_RING_COMM_TRANSPORT (default xccl: None).
+        from vllm_omni.platforms.xpu.distributed.ring_pull_comm import get_ring_pull_comm
+
+        return get_ring_pull_comm(group)
+
+    @classmethod
+    def release_ring_kv_comms(cls) -> None:
+        # Only if a relay could exist: never import deep_symm at teardown.
+        ring_pull_comm = sys.modules.get("vllm_omni.platforms.xpu.distributed.ring_pull_comm")
+        if ring_pull_comm is not None:
+            ring_pull_comm.release_all()
+
+    @classmethod
+    def eager_device_communicator_init(cls) -> bool:
+        # ProcessGroupXCCL builds a group's oneCCL communicator at its first collective. With CFG
+        # parallel that is mid-request, after the DeepSymm IPC rings exist, and has hung in oneCCL's
+        # coll_init with every GPU idle (see warmup_device_communicators), so create them at startup.
         return True
 
     @classmethod

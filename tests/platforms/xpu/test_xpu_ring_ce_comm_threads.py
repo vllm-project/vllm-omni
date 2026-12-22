@@ -231,7 +231,7 @@ def test_ipc_ce_ring_free_running_ranks(monkeypatch: pytest.MonkeyPatch, world, 
     monkeypatch.setattr(
         torch.xpu, "current_stream", lambda device=None: SimpleNamespace(synchronize=gpus[local.rank].synchronize)
     )
-    from vllm_omni.diffusion.distributed import ring_ce_comm as rcc
+    from vllm_omni.platforms.xpu.distributed import ring_ce_comm as rcc
 
     passes = 8
     errors: list = []

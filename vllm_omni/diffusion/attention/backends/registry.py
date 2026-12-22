@@ -74,13 +74,20 @@ class DiffusionAttentionBackendEnum(Enum, metaclass=_DiffusionBackendEnumMeta):
     def get_path(self, include_classname: bool = True) -> str:
         """Get the class path for this backend (respects overrides).
 
+        A ``register_diffusion_backend`` override wins, then the current platform's implementation
+        (``OmniPlatform.get_attn_backend_impl_path``), then the enum's default path.
+
         Returns:
             The fully qualified class path string
 
         Raises:
             ValueError: If backend has empty path and is not registered
         """
-        path = _DIFFUSION_ATTN_OVERRIDES.get(self, self.value)
+        path = _DIFFUSION_ATTN_OVERRIDES.get(self)
+        if path is None:
+            from vllm_omni.platforms import current_omni_platform
+
+            path = current_omni_platform.get_attn_backend_impl_path(self.name) or self.value
         if not path:
             raise ValueError(
                 f"Backend {self.name} must be registered before use. "

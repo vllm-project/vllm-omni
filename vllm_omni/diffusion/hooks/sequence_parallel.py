@@ -56,7 +56,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 )
 from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
-from vllm_omni.platforms.xpu import utils as xpu_utils
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -459,7 +459,6 @@ class SequenceParallelSplitHook(ModelHook):
         via `shard_group` to build masks. Legacy singleton padding fields are
         also populated for single-sequence models.
         """
-        from vllm_omni.diffusion.attention.backends.ring.ring_globals import HAS_DEEPSYMM_RING_ATTN
         from vllm_omni.diffusion.attention.selector import get_attn_backend_for_capability
         from vllm_omni.diffusion.distributed.parallel_state import (
             get_ring_parallel_world_size,
@@ -490,7 +489,8 @@ class SequenceParallelSplitHook(ModelHook):
             return sp_shard(x, dim, validate=False)
 
         ring_attention = get_ring_parallel_world_size() > 1
-        supports_padded_ring = ring_attention and HAS_DEEPSYMM_RING_ATTN and xpu_utils.is_xe3p()
+        # A platform ring kernel may take each rank's valid K/V length instead of an attention mask.
+        supports_padded_ring = ring_attention and current_omni_platform.supports_padded_ring_attention()
 
         if not mask_free_padding:
             # Check backend compatibility
@@ -518,7 +518,8 @@ class SequenceParallelSplitHook(ModelHook):
         if ring_attention and not supports_padded_ring:
             raise ValueError(
                 f"Sequence length ({seq_len}) is not divisible by SP world size ({world_size}). "
-                "Padded Ring attention requires the DeepSymm XPU IPC ring backend with valid K/V lengths."
+                f"Cannot use Ring attention which does not support attention_mask. "
+                f"Please switch to Ulysses SP only."
             )
 
         # Calculate padding

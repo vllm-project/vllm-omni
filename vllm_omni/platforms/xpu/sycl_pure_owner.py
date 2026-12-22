@@ -17,7 +17,7 @@ libraries are loaded whenever a ring runs (deepklox by vLLM, deep_symm by the ri
 transport), so vllm-omni picks the owner instead:
 
 - the deepklox Sage V3 pure ring (``VLLM_OMNI_RING_ATTN_TYPE=klox_sage_v3_pure``) needs deepklox to own them:
-  ``preload_deep_symm_for_klox_pure_ring`` loads deep_symm before deepklox, at ``import vllm_omni``;
+  ``preload_kernel_libraries`` loads deep_symm before deepklox, at ``import vllm_omni``;
 - otherwise deepklox is loaded first and deep_symm owns them, so SAGE_ATTN_3 pure calls go to DeepSymm's
   copy of the kernel (``deep_symm.ring_attn.mxfp4``) once deep_symm is loaded.
 
@@ -111,7 +111,7 @@ def has_deep_symm_pure() -> bool:
     return True
 
 
-def preload_deep_symm_for_klox_pure_ring() -> None:
+def preload_kernel_libraries() -> None:
     """Load deep_symm before deepklox when the deepklox Sage V3 pure ring is selected.
 
     Only the import order matters: deepklox, loaded afterwards, then owns the pure kernels, and the ipc_ce

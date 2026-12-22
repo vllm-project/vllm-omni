@@ -10,7 +10,6 @@ import torch
 from vllm.logger import init_logger
 
 # import torch.distributed as dist # Not used directly here, but good practice if needed
-from vllm_omni.diffusion.attention.backends.ring.ring_attn_utils import select_xpu_ring_attn_kwargs
 from vllm_omni.diffusion.attention.backends.ring.ring_globals import (
     FA3_SUPPORTED_CUDA_MAJORS,
     HAS_AITER,
@@ -27,7 +26,7 @@ from vllm_omni.diffusion.attention.parallel.base import (
     # ParallelAttentionStrategy, # Not used in type hint below currently
 )
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelGroupCoordinator
-from vllm_omni.platforms.xpu import utils as xpu_utils
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -159,8 +158,8 @@ class RingParallelAttention:
     ) -> torch.Tensor:
         """Run the actual Ring Attention kernel.
 
-        ``layer_idx`` is the transformer block index, used only to route the
-        blocks named in SAGE_ATTN_FORCE_SDPA_BLOCKS off the sage v3 ring.
+        ``layer_idx`` is the transformer block index, passed to the platform's ring kernel
+        (``current_omni_platform.get_ring_attention_impl``), which may treat some blocks differently.
         """
         if softmax_scale is None:
             softmax_scale = query.shape[-1] ** -0.5
@@ -217,9 +216,9 @@ class RingParallelAttention:
         }
         if backend_pref in _sdpa_prefs:
             return _run_sdpa()
-        # SAGE_ATTN / SAGE_ATTN_3 have ring kernels only on Intel Xe3P (DeepSymm / deepklox).
-        xe3p_sage_ring = backend_pref in {"sage_attn", "sage_attn_3"} and xpu_utils.is_xe3p()
-        if backend_pref in _non_ring_prefs and not xe3p_sage_ring:
+        # Local-only backends may still have a ring kernel on the current platform.
+        platform_ring = current_omni_platform.supports_ring_attention_backend(backend_pref)
+        if backend_pref in _non_ring_prefs and not platform_ring:
             if self.attn_backend_explicit:
                 raise ValueError(
                     f"{self.attn_backend_pref} was explicitly selected, but ring sequence parallelism "
@@ -235,23 +234,17 @@ class RingParallelAttention:
                 )
             return _run_sdpa()
 
-        if query.device.type == "xpu":
-            # The XPU block kernels (SYCL/TLA, deepklox Sage V3 Hybrid) and the
-            # arguments only they take are decided in one place; None means no XPU
-            # kernel applies, so the generic selection below still runs.
-            xpu_kwargs = select_xpu_ring_attn_kwargs(key, attn_metadata, self._sp_group, layer_idx)
-            if xpu_kwargs is not None:
-                from vllm_omni.diffusion.attention.backends.ring_flash_attn import ring_flash_attn_func
-
-                return ring_flash_attn_func(
-                    query,
-                    key,
-                    value,
-                    softmax_scale=softmax_scale,
-                    causal=causal,
-                    group=self._sp_group.ring_group,
-                    **xpu_kwargs,
-                )
+        # A platform ring kernel (None: the generic selection below runs).
+        platform_impl = current_omni_platform.get_ring_attention_impl(key, attn_metadata, self._sp_group, layer_idx)
+        if platform_impl is not None:
+            return platform_impl(
+                query,
+                key,
+                value,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                group=self._sp_group.ring_group,
+            )
 
         # SAIL's CUDA-compatible device type must not enable NVIDIA kernels.
         can_use_vllm_fa = not IS_PPU and _can_use_vllm_flash_attn(query.device)

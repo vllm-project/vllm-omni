@@ -16,7 +16,7 @@ from vllm_omni.diffusion.attention.backends.ring.ring_utils import (
     update_out_and_lse,
 )
 from vllm_omni.diffusion.distributed.comm import RingComm
-from vllm_omni.diffusion.distributed.ring_pull_comm import get_ring_pull_comm
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -103,7 +103,7 @@ class RingAttentionFunc(torch.autograd.Function):
                 "the mask would silently shift. Unpad before the ring, or use causal=False."
             )
 
-        comm = get_ring_pull_comm(group) or RingComm(group)
+        comm = current_omni_platform.get_ring_kv_comm(group) or RingComm(group)
         # Ensure tensors are contiguous for P2P communication
         q = q.contiguous()
         k = k.contiguous()

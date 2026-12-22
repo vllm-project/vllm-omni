@@ -7,40 +7,11 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_omni.diffusion.attention.backends import ring_flash_attn
-from vllm_omni.diffusion.attention.backends.ring import ring_attn_utils, ring_kernels
+from vllm_omni.diffusion.attention.backends.ring import ring_kernels
 from vllm_omni.diffusion.attention.backends.ring.ring_selector import AttnType
 from vllm_omni.diffusion.attention.parallel import ring as ring_parallel
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
-
-
-@pytest.fixture(autouse=True)
-def _xe3p_platform(monkeypatch):
-    """These tests cover the Xe3P (DeepSymm / deepklox) ring; Xe2 keeps the generic ring."""
-    monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
-
-
-def test_sycl_tla_precision_defaults_to_bf16_without_metadata(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_DEEPSYMM_RING_PRECISION", "fp8_pertensor")
-
-    _, default_precision = ring_flash_attn._resolve_ring_options(AttnType.SYCL_TLA, None)
-    _, explicit_precision = ring_flash_attn._resolve_ring_options(AttnType.SYCL_TLA, "fp8_pertensor")
-
-    assert default_precision == "bf16"
-    assert explicit_precision == "fp8_pertensor"
-
-
-def test_xpu_selector_reads_deepsymm_ring_precision(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "sycl_tla")
-    monkeypatch.setenv("VLLM_OMNI_DEEPSYMM_RING_PRECISION", "fp8_pertensor")
-    monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", True)
-    key = torch.zeros(1, 4, 2, 8)
-    sp_group = SimpleNamespace(ring_world_size=2)
-
-    kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(key, None, sp_group)
-
-    assert kwargs["sycl_tla_precision"] == "fp8_pertensor"
 
 
 def test_fa4_wrapper_returns_lse_and_normalizes_unbounded_window(monkeypatch):

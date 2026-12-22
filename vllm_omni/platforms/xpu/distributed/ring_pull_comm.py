@@ -34,8 +34,8 @@ import torch
 import torch.distributed as dist
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.distributed import ring_ce_comm
-from vllm_omni.diffusion.distributed.ring_ce_comm import DeepSymmCeRingComm, _CeRingState
+from vllm_omni.platforms.xpu.distributed import ring_ce_comm
+from vllm_omni.platforms.xpu.distributed.ring_ce_comm import DeepSymmCeRingComm, _CeRingState
 
 logger = init_logger(__name__)
 

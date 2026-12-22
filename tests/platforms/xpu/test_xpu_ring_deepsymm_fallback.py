@@ -14,9 +14,9 @@ import types
 import pytest
 import torch
 
-from vllm_omni.diffusion.attention.backends.ring import ring_attn_utils
-from vllm_omni.diffusion.attention.backends.ring.ring_selector import AttnType
-from vllm_omni.diffusion.distributed.ring_pull_comm import RING_COMM_TRANSPORT_ENV
+from vllm_omni.platforms.xpu.attention.ring import select as ring_attn_utils
+from vllm_omni.platforms.xpu.attention.ring.ring_attn import XPURingAttnType as AttnType
+from vllm_omni.platforms.xpu.distributed.ring_pull_comm import RING_COMM_TRANSPORT_ENV
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 

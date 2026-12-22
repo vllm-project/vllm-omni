@@ -1239,11 +1239,10 @@ def initialize_model_parallel(
 def warmup_device_communicators() -> None:
     """Create the device communicator of every multi-rank group now, in one fixed order on all ranks.
 
-    ProcessGroupXCCL builds a group's oneCCL communicator at the group's first collective. With CFG
-    parallel the world group's first collective is the distributed VAE's all_reduce in the middle of
-    the first request, after the CFG, SP and ring communicators and the DeepSymm IPC rings exist.
-    Lazy creation has been observed to hang in oneCCL's coll_init with every GPU idle, while the
-    ring-only layout (whose world group is created the same way) completed. Creating all of them
+    Called at worker startup where ``current_omni_platform.eager_device_communicator_init()`` holds.
+    Some backends build a group's communicator at the group's first collective; with CFG parallel
+    that is the distributed VAE's all_reduce in the middle of the first request, after the ring
+    buffers exist, and that lazy creation has hung on such a platform. Creating every communicator
     at startup, before any ring buffer exists, avoids it.
 
     Each rank belongs to exactly one group of each kind, so walking the kinds in the same order on
@@ -1303,9 +1302,7 @@ def destroy_model_parallel():
     if a2a_permute is not None:
         a2a_permute.clear_a2a_permute_workspaces()
 
-    ring_pull_comm = sys.modules.get("vllm_omni.diffusion.distributed.ring_pull_comm")
-    if ring_pull_comm is not None:
-        ring_pull_comm.release_all()
+    current_omni_platform.release_ring_kv_comms()
 
     if vllm_parallel_state._DP and vllm_parallel_state._DP is not _DP:
         vllm_parallel_state._DP.destroy()
