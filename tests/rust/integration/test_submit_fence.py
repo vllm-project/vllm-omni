@@ -507,6 +507,63 @@ async def test_turn_change_inside_prewarm_aborts_accepted_receiver(monkeypatch, 
         await orch.session_manager.shutdown()
 
 
+@pytest.mark.parametrize("replacement", ["none", "new-resource", "new-fence"])
+async def test_stale_stage0_update_retires_only_compensated_resources(monkeypatch, backend, replacement):
+    monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
+    orch, clients, rpc, _ = duplex._build(stages=2)
+    try:
+        orch.async_chunk = True
+        monkeypatch.setattr(orch, "_stage_receives_async_chunks", lambda stage: stage == 1)
+        await duplex._open(orch, rpc)
+        rid = duplex._stage0_request_id()
+        session = orch.session_manager.get(duplex.SESSION_ID)
+        pool = orch.stage_pools[0]
+        calls: list[str] = []
+        for name in ("submit_initial", "submit_update"):
+            monkeypatch.setattr(pool, name, _recording(calls, name, getattr(pool, name)))
+        await duplex._submit(orch, duplex._append_audio())
+        original = session.request_resources[(0, rid)]
+        first = original.fence
+        session.complete_model_turn(session.turn_id)
+        send = clients[0].add_request_async
+        cleanup = orch.cleanup
+
+        async def advance(*args, **kwargs):
+            await send(*args, **kwargs)
+            session.complete_model_turn(session.turn_id)
+
+        async def compensate(*args, **kwargs):
+            await cleanup(*args, **kwargs)
+            if replacement == "new-resource":
+                session.request_resources[(0, rid)] = replace(original)
+            elif replacement == "new-fence":
+                session.bind_stage_request(0, rid, fence=session.accepted_fence)
+
+        monkeypatch.setattr(clients[0], "add_request_async", advance)
+        monkeypatch.setattr(orch, "cleanup", compensate)
+        await duplex._submit(orch, duplex._append_audio())
+        assert calls == ["submit_initial", "submit_update"]
+        assert session.accepted_fence.turn_id == first.turn_id + 2
+        assert clients[0].abort_calls == clients[1].abort_calls == [[rid]]
+        assert not session.stage_request_submitted(1, rid)
+        if replacement != "none":
+            current = session.request_resources[(0, rid)]
+            assert current.submitted
+            if replacement == "new-resource":
+                assert current is not original and current.fence == first
+            else:
+                assert current is original and current.fence == session.accepted_fence
+            return
+        assert not session.stage_request_submitted(0, rid)
+        monkeypatch.setattr(clients[0], "add_request_async", send)
+        await duplex._submit(orch, duplex._append_audio())
+        assert calls[2] == "submit_initial" and calls.count("submit_initial") == 2
+        assert len(clients[1].add_request_calls) == 2
+        assert session.request_resources[(1, rid)].fence == session.accepted_fence
+    finally:
+        await orch.session_manager.shutdown()
+
+
 @pytest.mark.parametrize("timing", ["entry", "deferred", "deferred-refreshed"])
 async def test_stale_closing_plan_restarts_before_next_turn(monkeypatch, backend, timing):
     monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)

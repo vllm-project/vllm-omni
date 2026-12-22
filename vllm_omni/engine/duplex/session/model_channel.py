@@ -812,6 +812,14 @@ class ModelChannel:
                     session.actions.discard_input_annotation(fence.epoch, input_note)
                 if perf is not None and perf_chunk is not None:
                     perf.drop_chunk(perf_chunk)
+                pending_resources = [
+                    (key, resource, resource.fence)
+                    for key, resource in session.request_resources.items()
+                    if key[1] == request_id
+                    and resource.fence.session_id == fence.session_id
+                    and resource.fence.epoch == fence.epoch
+                    and resource.fence.turn_id <= fence.turn_id
+                ]
                 try:
                     await self._ctx.stage_port.cleanup([request_id], abort=True)
                 except Exception as cleanup_exc:
@@ -821,9 +829,9 @@ class ModelChannel:
                         cleanup_exc,
                     )
                 else:
-                    for receiver, rid in tuple(session.request_resources):
-                        if rid == request_id:
-                            session.release_stage_request(receiver, rid, fence=fence)
+                    for key, captured, issued in pending_resources:
+                        if session.request_resources.get(key) is captured:
+                            session.release_stage_request(*key, fence=issued)
                 raise
             session.touch_lease(DuplexLeaseActivity.APPEND)
             session.bind_request(request_id)
