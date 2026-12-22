@@ -19,7 +19,7 @@ from vllm_omni.diffusion.weight_management.errors import (
     GroupConfirmationError,
     PeerFailureError,
     PlanningError,
-    WeightStackError,
+    WeightManagementError,
     wrap_step_error,
 )
 from vllm_omni.diffusion.weight_management.interfaces import (
@@ -157,10 +157,10 @@ def _worker(rank: int, world_size: int, ports, scenario: str, timeout: float, re
                 pending.rank = rank
             try:
                 _round(ch, point, pending=pending)
-            except WeightStackError as exc:
+            except WeightManagementError as exc:
                 results.put((rank, {"error": type(exc).__name__, "own": exc is pending, "message": str(exc)}))
                 return
-            raise AssertionError("expected WeightStackError")
+            raise AssertionError("expected WeightManagementError")
 
         dep = ("a" * 32 if rank == 0 else "b" * 32, False)
         if scenario == "deployment-mismatch" and rank == world_size - 1:
@@ -317,15 +317,15 @@ def test_disconnect_before_deadline_is_a_transport_failure():
 
 
 def _driver_worker(rank: int, world_size: int, ports, failed_rank: int | None, timeout: float, results) -> None:
-    from tests.diffusion.weight_management.fakes import FakeStackFactory, run_stack
+    from tests.diffusion.weight_management.fakes import FakeRuntimeFactory, run_startup
 
     init_gloo(rank, world_size, ports)
     cpu_group = dist.new_group(list(range(world_size)), backend="gloo")
     ch = group.GroupConfirmation(world_size=world_size, rank=rank, cpu_group=cpu_group, timeout_seconds=timeout)
-    factory = FakeStackFactory()
+    factory = FakeRuntimeFactory()
     ctx = make_startup_context(rank=rank, world_size=world_size)
     try:
-        handle = run_stack(ctx, factory, ch, fail_at="prepare" if rank == failed_rank else None)
+        handle = run_startup(ctx, factory, ch, fail_at="prepare" if rank == failed_rank else None)
         handle.mark_in_service()
         state = handle.state.value
         handle.close()
