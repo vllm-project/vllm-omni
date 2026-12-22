@@ -165,7 +165,7 @@ vllm serve Qwen/Qwen-Image-2512 \
 | Accelerator / physical cards | Ascend A3 / 16; HCCS interconnect |
 | Dies per card / HBM per die | 2 / 64 GB |
 | Visible dies per profile | 1 (TP1), 2 (TP2/SP2), 4 (SP4) |
-| Qualification scope | Single node; exclusive selected dies; align `npu-smi` before/after on shared hosts |
+| Qualification scope | Single node; exclusive selected dies (on shared hosts, `npu-smi` includes card/baseline overhead) |
 
 ## Software environment
 
@@ -311,9 +311,8 @@ reproduces the method with any manifest in this format.
 
 ## Notes
 
-- **Memory table**: `Peak HBM/die` is the mean per-die `npu-smi` maximum across the dies used by one test; `NPU dies` is the die count. On shared cards the peak includes baseline/neighbour memory.
+- **Memory table**: `Peak HBM/die` is the mean per-die `npu-smi` maximum across the selected dies used exclusively by one test; `NPU dies` is the die count. On shared hosts, `npu-smi` includes card and baseline overhead.
 - **Memory vs parallelism**: Ulysses (SP) shards the sequence/tokens, not the weights; every rank still holds the full text encoder/DiT/VAE. At batch 1 the activation share is small, so read per-die memory alongside the parallelism mode.
-- **2048x2048 (extreme)**: measured in the same test matrix.
 - **Resolution scope**: the seven aspect ratios are the official model-card recommendations; 2048x2048 is an extreme tier beyond that list.
 - **Quality scope**: this recipe covers latency, speedup, and memory only; no PSNR/LPIPS or paired input/output quality check is claimed.
 - **Limits**: single machine, single measurement session, shared host; run-to-run variation is not isolated.
