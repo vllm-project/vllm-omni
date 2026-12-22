@@ -283,6 +283,7 @@ The quick commands use `--num-prompts 1`; the measured tables used N=20 (T2I lad
   ```
 
   `RepoDigests` is the immutable registry digest, not Docker's local `.Id`.
+- **Measured checkpoints**: `Qwen/Qwen-Image-2.1@b3179ad355be050328e483a9dfdd9e60cd62adfa`, `Qwen/Qwen-Image-2.1-Turbo@fc13ba1986fcb905854dc8de2f52eee395f49b5b`.
 - **Scope**: only A3 on `quay.io/ascend/vllm-omni:v0.34.0-a3` is measured; A2/A5 and the 910B1 / vLLM 0.32.0 numbers in [`Qwen-Image-2.1-NPU.md`](./Qwen-Image-2.1-NPU.md) are historical and out of scope.
 
 ## Notes
