@@ -369,3 +369,19 @@ def test_xefmha_batched_tiles_take_the_fast_path_with_per_tile_cu_seqlens(monkey
 
     attn.perform_attention(_XpuTensorProxy(raw[:1]), _XpuTensorProxy(raw[:1]), _XpuTensorProxy(raw[:1]), None)
     assert ops_calls[-1]["cu_seqlens_q"].tolist() == [0, length]
+
+
+def test_xefmha_batch_above_the_validated_range_falls_back(monkeypatch):
+    """Only B=1..8 tiles per call are validated; B=9 (e.g. with
+    max_stacked_decode_tiles=None) must take the original attention."""
+    ops_calls: list[dict] = []
+    attn, log = _installed_attn(monkeypatch, ops_calls)
+    _cpu_arange_shim(monkeypatch)
+    q = _XpuTensorProxy(torch.randn(9, 8, 32, 64, dtype=torch.float16))
+
+    attn.perform_attention(q, q, q, None)
+
+    fallback_lines = [ln for ln in log.lines if "falling back" in ln]
+    assert len(fallback_lines) == 1 and "1..8" in fallback_lines[0], log.lines
+    assert not ops_calls, "a B=9 call must not reach the kernel"
+    assert len(attn.calls) == 1, "the call must reach the original implementation"
