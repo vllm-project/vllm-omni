@@ -55,17 +55,21 @@ def test_duplex_session_runtime_defaults_are_typed_and_immutable(tmp_path) -> No
     assert deploy.duplex_session.worker_max_sessions == 1
     assert deploy.duplex_session.completed_append_cache_size == 256
     assert deploy.duplex_session.default_turn_detection is None
+    assert deploy.duplex_session.history_ms_per_token is None
     assert deploy.duplex_session.server_vad_model_path is None
     with pytest.raises(FrozenInstanceError):
         deploy.duplex_session.idle_ttl_s = 1.0  # type: ignore[misc]
 
 
-def test_qwen_duplex_defaults_to_high_eagerness_semantic_vad() -> None:
+def test_qwen_duplex_defaults_to_semantic_vad_and_token_rate_calibration() -> None:
     deploy_path = Path(__file__).parents[3] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
 
     deploy = load_deploy_config(deploy_path)
 
     assert deploy.duplex_session.default_turn_detection == {"type": "semantic_vad", "eagerness": "high"}
+    assert deploy.duplex_session.history_ms_per_token == 383
+    assert deploy.duplex_session.history_calibration_timeout_ms == 1000
+    assert deploy.duplex_session.history_asr_url is None
 
 
 @pytest.mark.parametrize(
@@ -88,6 +92,33 @@ def test_qwen_vad_overlay(tmp_path, override, expected) -> None:
     session = load_deploy_config(overlay).duplex_session
     assert session.server_vad_model_path == "/silero.onnx"
     assert session.default_turn_detection == expected
+    assert session.history_ms_per_token == 383
+
+
+@pytest.mark.parametrize(
+    ("override", "rate", "timeout", "asr_url"),
+    [
+        ("history_ms_per_token: null", None, 1000, None),
+        ("history_ms_per_token: 260\n  history_calibration_timeout_ms: 750", 260, 750, None),
+        ("history_asr_url: http://localhost/asr\n  history_asr_model: asr", None, 1000, "http://localhost/asr"),
+    ],
+)
+def test_qwen_history_calibration_overlay(tmp_path, override, rate, timeout, asr_url) -> None:
+    base = Path(__file__).parents[3] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
+    overlay = tmp_path / "history.yaml"
+    overlay.write_text(f"base_config: {base.as_posix()}\nduplex_session:\n  {override}\n", encoding="utf-8")
+
+    session = load_deploy_config(overlay).duplex_session
+    assert session.history_ms_per_token == rate
+    assert session.history_calibration_timeout_ms == timeout
+    assert session.history_asr_url == asr_url
+    assert session.default_turn_detection == {"type": "semantic_vad", "eagerness": "high"}
+    if rate is not None:
+        local = tmp_path / "local.yaml"
+        local.write_text("base_config: history.yaml\nduplex_session:\n  max_sessions: 2\n", encoding="utf-8")
+        inherited = load_deploy_config(local).duplex_session
+        assert inherited.history_ms_per_token == rate
+        assert inherited.history_calibration_timeout_ms == timeout
 
 
 @pytest.mark.parametrize("value", [[], "semantic_vad", True])

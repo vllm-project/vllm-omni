@@ -1276,12 +1276,14 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
     )
     base_session = base_dict.get("duplex_session")
     overlay_session = raw_dict.get("duplex_session")
-    if (
-        isinstance(base_session, dict)
-        and "default_turn_detection" in base_session
-        and isinstance(overlay_session, dict)
-    ):
-        merged["duplex_session"] = {"default_turn_detection": base_session["default_turn_detection"], **overlay_session}
+    if isinstance(base_session, dict) and isinstance(overlay_session, dict):
+        # Inherit deployment defaults even when the overlay only supplies local VAD paths.
+        defaults = ("default_turn_detection", "history_ms_per_token", "history_calibration_timeout_ms")
+        inherited = {key: base_session[key] for key in defaults if key in base_session}
+        if overlay_session.get("history_asr_url") is not None:
+            # An explicit ASR strategy replaces the inherited rate. Two explicit strategies still fail validation.
+            inherited.pop("history_ms_per_token", None)
+        merged["duplex_session"] = {**inherited, **overlay_session}
     merged_connectors = _merge_connectors(base_dict.get("connectors"), raw_dict.get("connectors"))
     if merged_connectors is not None:
         merged["connectors"] = merged_connectors

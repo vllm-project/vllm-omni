@@ -9,6 +9,9 @@ base_config: qwen3_omni_moe.yaml
 session_mode: duplex
 
 duplex_session:
+  # Estimate the heard prefix after interruption. Set the rate to null to opt out.
+  history_ms_per_token: 383
+  history_calibration_timeout_ms: 1000
   default_turn_detection:
     type: semantic_vad
     eagerness: high

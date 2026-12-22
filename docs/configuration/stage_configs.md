@@ -147,6 +147,13 @@ The session manager validates detector settings at startup. Use a YAML boolean
 for `create_response`. Omit duration fields to use their defaults. Explicit
 durations must be nonnegative numbers.
 
+The `qwen3_omni_duplex.yaml` profile estimates how much of an interrupted
+reply the user heard. It sets `history_ms_per_token: 383` and
+`history_calibration_timeout_ms: 1000`. Overlays inherit both values.
+Set `history_ms_per_token: null` to disable the estimate or configure
+`history_asr_url` and `history_asr_model` to replace it with ASR.
+See [history calibration](../serving/realtime_duplex_api.md#optional-history-calibration-for-interrupted-qwen3-omni-replies).
+
 The `qwen3_omni_duplex.yaml` profile sets `default_turn_detection` to
 `{type: semantic_vad, eagerness: high}`. Prepare the pinned Silero and Smart Turn
 model files and ONNX Runtime before using automatic turns. The models load on

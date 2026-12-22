@@ -242,7 +242,7 @@ only deletion removes that turn. Ignored ACKs for finalized history report
 `history_committed: false` and do not settle plugin runtime again, including
 when calibration evidence has been retired.
 
-Opt-in history calibration is a separate retention owner: incomplete or
+History calibration is a separate retention owner. Incomplete or
 hard-capped replies remain in its bounded cache for prefix correction. Every
 completion path preserves that evidence until calibration retires it. Sessions
 without calibration release stopped output immediately.
@@ -2014,8 +2014,9 @@ With `ack_only`, the client reports how much output audio it played. Some
 models have no text-to-audio alignment for an interrupted reply, so the
 existing history policy may retain an empty assistant turn. Optional
 calibration estimates a prefix of that reply's original text before the next
-prompt is built. It remains experimental and disabled by default; configuration
-and strategy limitations are described in the
+prompt is built. The Qwen3-Omni duplex profile enables experimental token-rate
+estimation by default. ASR requires an explicit deployment setting.
+Configuration and strategy limitations are described in the
 [serving guide](../serving/realtime_duplex_api.md#optional-history-calibration-for-interrupted-qwen3-omni-replies).
 
 ### Ownership and callback contract

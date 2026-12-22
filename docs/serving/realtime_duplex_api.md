@@ -92,11 +92,11 @@ audio (`ref_audio`) is not supported on this model.
 
 ### Optional history calibration for interrupted Qwen3-Omni replies
 
-By default, Qwen3-Omni audio replies under `ack_only` retain their full text
-only after playback is completely acknowledged; an interrupted reply leaves an
-empty assistant turn. History calibration can retain a prefix of the original
-reply before the next prompt is prepared. Choose one of two experimental
-strategies in a server-side deployment overlay:
+The `qwen3_omni_duplex.yaml` profile estimates how much of an interrupted
+reply the client played and keeps that text prefix in the next prompt.
+With calibration disabled, `ack_only` keeps the full text after complete
+playback acknowledgement and leaves an empty assistant turn after interruption.
+The server supports two experimental strategies:
 
 - **Token rate:** estimate the prefix from playback time and the reply's complete
   audio duration, with a configured rate for interrupted generation. Requires no
@@ -104,15 +104,17 @@ strategies in a server-side deployment overlay:
 - **ASR prefix matching:** transcribe the played audio and match it against the
   original reply. Requires a separately deployed transcription service.
 
-Both strategies are disabled by default and are mutually exclusive. They apply
+Token rate is the profile default. An overlay that sets `history_asr_url`
+replaces the inherited rate. Setting both strategies explicitly in the same
+overlay is invalid. The shared runtime defaults leave both unset. They apply
 to Qwen3-Omni in `session_mode: duplex`, with `playback_commit_policy: ack_only`
 and playback speed 1. Other playback policies and speeds retain their existing
 behavior. These deployment settings cannot be changed by `session.update`.
 
 #### Configure token-rate estimation
 
-Save this as `qwen3_history.yaml`, replacing `base_config` with the absolute path
-to the repository's Qwen3-Omni duplex deployment:
+The profile already includes these settings. To tune them, save an overlay as
+`qwen3_history.yaml` and replace `base_config` with the profile's absolute path:
 
 ```yaml
 base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
@@ -121,10 +123,9 @@ duplex_session:
   history_calibration_timeout_ms: 1000
 ```
 
-The example 383 ms/token was selected through WebUI playback testing for one
-deployment. It is the fallback audio duration per text token when generation was
-interrupted, not model generation time per token or a model-wide default. Check
-it for the language, voice and speaking style of your deployment.
+The 383 ms/token fallback comes from WebUI playback testing on one deployment.
+It estimates audio duration per text token when generation was interrupted.
+Check it for the language, voice and speaking style of your deployment.
 
 The plugin uses the existing processor's fast tokenizer without special tokens
 and estimates `floor(max(0, played_ms - 160) / ms_per_token)` tokens. Once the
@@ -258,7 +259,7 @@ in its original position. Already submitted prompts are not changed.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `history_ms_per_token` | unset | Enables fixed-rate estimation when positive and finite. |
+| `history_ms_per_token` | 383 in the Qwen3-Omni duplex profile, otherwise unset | Enables token-rate estimation when positive and finite. |
 | `history_asr_url` | unset | Enables ASR calibration; requires `history_asr_model`. |
 | `history_asr_max_concurrency` | 4 | Maximum simultaneous calibration HTTP requests per plugin instance. |
 | `history_calibration_timeout_ms` | 1000 | Bounds each callback, including queueing, HTTP and matching; also bounds total prompt wait across replacement tasks. |
@@ -312,9 +313,8 @@ duplex_session:
 ```
 
 Restarting with calibration disabled restores the original history policy and
-stops retaining output PCM for calibration. Broader language, boundary and
-sustained-load validation is still needed before enabling either strategy by
-default.
+stops retaining output PCM for calibration. Test interruption boundaries and
+sustained load in the languages and voices you deploy.
 
 ## Qwen3-Omni L1 history views
 
