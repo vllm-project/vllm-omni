@@ -26,8 +26,9 @@ visible: only the deploy profile narrows the engine to one rank, so the hardware
 contract, the allocation and the cleanup gate are unchanged.
 
 Temporary #12358 exception: the SP1 copy alone also gets `op_probe.install_ops`,
-whose `fp32_residual` mode changes that copy's numerics -- the block residual
-stays FP32 instead of being rounded to BF16 -- so the `sp1/` video and
+whose `fp32_residual_rope` mode changes that copy's numerics -- the block residual
+stays FP32 instead of being rounded to BF16, and RoPE uses FP32 tables and an
+FP32 native rotation instead of the fused BF16 kernel -- so the `sp1/` video and
 `trace_sp1/` are an isolation experiment, not the product's SP1 output. The SP4
 stage remains the fetched source unchanged.
 
@@ -575,9 +576,10 @@ def run_stage(plan: dict, checkout: Path, args: argparse.Namespace) -> dict:
 
         install_head(source)
         if stage == "sp1":
-            # NOT read-only: besides its block-0 taps, op_probe's `fp32_residual`
+            # NOT read-only: besides its block-0 taps, op_probe's `fp32_residual_rope`
             # mode keeps the running residual FP32 through all 40 blocks and the
-            # head norm on the eager Ascend path of this SP1 copy (see op_probe).
+            # head norm on the eager Ascend path of this SP1 copy, and rotates
+            # Q/K in FP32 against FP32 tables on Ascend (see op_probe).
             # The SP4 copy is untouched; no check or threshold here changes.
             from .op_probe import MODE as OP_PROBE_MODE
             from .op_probe import install_ops

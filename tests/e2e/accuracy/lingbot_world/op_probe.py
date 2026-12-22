@@ -13,8 +13,22 @@ saves it only inside the window ``begin()`` opens at ``_forward`` entry -- the f
 forward with ``lingbot_trace._TRACE.active`` at chunk 0 / step 0 on the writer rank --
 and ``end()`` closes when the first block returns. Later sessions capture nothing.
 
-THIS COPY ALSO CHANGES NUMERICS (mode ``fp32_residual``, the only mode). The five
-``isolation`` edits make the eager Ascend path (``device.type == "npu"``, no leased
+THIS COPY ALSO CHANGES NUMERICS (mode ``fp32_residual_rope``, the only mode): the
+FP32 residual below, unchanged, plus an FP32 RoPE on Ascend (every block, every
+forward, leased or not; CUDA, CPU and every other device run their original code):
+
+* ``_rotary_embedding`` builds the Ascend tables as FP32 instead of the model dtype
+  (BF16), through the existing path: FP64 CPU tables, ``.float()``, device cast, cache;
+* ``_LingBotRotaryEmbedding.forward`` no longer calls the fused ``npu_rotary_mul``
+  there: with autocast disabled, BF16 Q/K are promoted to FP32 and rotated against the
+  FP32 tables by ``RotaryEmbeddingWan.forward_native`` (adjacent-pair real arithmetic,
+  ``x1*cos - x2*sin, x1*sin + x2*cos``); the FP32 result is rounded once back to BF16.
+
+``rope_in``/``rope_out`` fail the run unless Q/K arrive BF16 on ``npu``, both tables
+are FP32 and the rotation is FP32; ``end()`` requires FP32 ``rope_cos``/``rope_sin``,
+BF16 ``q_rope``/``k_rope`` and exactly two FP32 rotations in block 0 on Ascend.
+
+The five residual ``isolation`` edits make the eager Ascend path (``device.type == "npu"``, no leased
 post-attention) of *every* block, in *every* forward, carry its running residual in
 FP32 instead of rounding it to BF16 after each of the four branch additions:
 
@@ -41,8 +55,9 @@ capture order). A repeated tag, a stale ``ops`` directory, or a missing required
 fails the run.
 
 Notes for a local playback that monkeypatches ``boundary``: ``rope_cos``/``rope_sin``
-are backend-specific tables (BF16 on Ascend, FP64 on CUDA) and belong to the
-RoPE operator, so compare but do not force them; the residual tags
+are backend-specific tables (FP32 on Ascend in this mode -- BF16 there before it --
+and FP64 on CUDA) and belong to the RoPE operator, so compare but do not force them;
+``q_rope``/``k_rope`` stay BF16 on Ascend; the residual tags
 (``attn_res``, ``cam_res``, ``cross_res``, ``block0``) are FP32 on Ascend in this mode
 (they were BF16 there before it) and FP32 on CUDA; ``norm3`` is BF16 on Ascend;
 ``norm1``/``norm2`` are FP32 ``[B, frames, tokens, D]``; ``text_proj`` and the
@@ -64,9 +79,14 @@ MARKER = "# --- temporary #12358 operator probe (op_probe), do not commit ---"
 TRACE_MARKER = "# --- temporary #12225 diagnostic (lingbot_trace), do not commit ---"
 TRANSFORMER = ("vllm_omni", "diffusion", "models", "lingbot_world", "transformer.py")
 OPTIONAL = frozenset({"text_proj"})  # absent when the request's text K/V is already cached
-MODE = "fp32_residual"  # the only mode: FP32 running residual on the eager Ascend path
+MODE = "fp32_residual_rope"  # the only mode: FP32 running residual (eager) and FP32 RoPE on Ascend
 # Block-0 dtypes this mode must produce on Ascend; checked by end().
-ISOLATED = {**dict.fromkeys(("attn_res", "cam_res", "cross_res", "block0"), "float32"), "norm3": "bfloat16"}
+ISOLATED = {
+    **dict.fromkeys(("attn_res", "cam_res", "cross_res", "block0", "rope_cos", "rope_sin"), "float32"),
+    **dict.fromkeys(("norm3", "q_rope", "k_rope"), "bfloat16"),
+}
+ROPE_ROTATIONS = 2  # block 0 rotates Q and K once each
+REQUIRED_COUNT = 37  # the tag contract of this probe; no RoPE edit may add or drop a boundary
 
 
 def _keep(anchor: str) -> tuple[str, str]:
@@ -108,9 +128,26 @@ _CAM_SUM = (
     "                if preserve_residual_dtype:\n"
     "                    hidden_states = hidden_states.to(residual_dtype)\n"
 )
+_TABLE = '        table_dtype = torch.float64 if device.type in ("cpu", "cuda") else dtype\n'
+_ROTATE = (
+    '        if value.device.type not in ("cpu", "cuda"):\n            return self.wan_rotary(value, cosine, sine)\n'
+)
 
 # (old, new) replacements for transformer.py; each ``old`` must occur exactly once when applied.
 EDITS: tuple[tuple[str, str], ...] = (
+    # --- FP32 RoPE (changes numerics), Ascend only; cpu/cuda and every other device keep their statements.
+    # Tables: FP32 instead of the model dtype, via the existing FP64 CPU construction, cast and cache.
+    (_TABLE, f'{_TABLE}        if device.type == "npu":\n            table_dtype = torch.float32\n'),
+    # Rotation: FP32 adjacent-pair real arithmetic (forward_native) instead of the fused kernel, autocast off;
+    # rope_in promotes BF16 Q/K and checks the FP32 tables, rope_out checks FP32 and rounds back to BF16.
+    (
+        _ROTATE,
+        '        if value.device.type == "npu":\n'
+        '            with torch.autocast("npu", enabled=False):\n'
+        "                rotated = self.wan_rotary.forward_native(*op_probe.rope_in(value, cosine, sine))\n"
+        "                return op_probe.rope_out(rotated, value)\n"
+        f"{_ROTATE}",
+    ),
     # --- isolation (changes numerics): FP32 running residual on the eager Ascend path, see the module docstring.
     # op_fp32 is false on the leased path and off Ascend, where every branch below runs the original statements.
     (_RESIDUAL, f"{_RESIDUAL}\n        op_fp32 = op_probe.isolate(hidden_states, leased=use_leased_attention)"),
@@ -241,6 +278,8 @@ def install_ops(source: Path) -> None:
         raise RuntimeError(f"{path} is not instrumented; run install_trace.install() before install_ops()")
     if len(set(TAGS)) != len(TAGS):
         raise RuntimeError(f"operator probe tags are not unique: {TAGS}")
+    if len(REQUIRED) != REQUIRED_COUNT or not REQUIRED.issuperset(ISOLATED):
+        raise RuntimeError(f"operator probe has {len(REQUIRED)} required tags, expected {REQUIRED_COUNT}")
     for old, new in EDITS:
         count = text.count(old)
         if count != 1:
@@ -249,8 +288,8 @@ def install_ops(source: Path) -> None:
     shutil.copyfile(Path(__file__).resolve(), source / MODULE)
     path.write_text(text + _alias(len(path.parent.relative_to(source).parts)))
     print(
-        f"operator probe installed in {path} ({len(TAGS)} boundaries, {len(REQUIRED)} required; residual mode "
-        f"{MODE}: NUMERICS CHANGED on the eager npu path) and copied {MODULE} to {source}",
+        f"operator probe installed in {path} ({len(TAGS)} boundaries, {len(REQUIRED)} required; mode "
+        f"{MODE}: NUMERICS CHANGED on npu, FP32 eager residual and FP32 RoPE) and copied {MODULE} to {source}",
         flush=True,
     )
 
@@ -266,6 +305,27 @@ class _State:
     out: Path | None = None
     seen: ClassVar[dict[str, dict[str, Any]]] = {}
     blocks = 0  # isolated blocks entered since the current forward began
+    rope = 0  # FP32 Ascend rotations completed inside the capture window
+
+
+def rope_in(
+    value: torch.Tensor, cosine: torch.Tensor, sine: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """FP32 operands of the Ascend rotation: BF16 Q/K promoted, the FP32 tables as built."""
+    dtypes = [str(tensor.dtype).removeprefix("torch.") for tensor in (value, cosine, sine)]
+    if value.device.type != "npu" or dtypes != ["bfloat16", "float32", "float32"]:
+        raise RuntimeError(
+            f"op_probe: FP32 RoPE needs BF16 Q/K on npu with FP32 cos/sin, got {dtypes} on {value.device.type}"
+        )
+    return value.float(), cosine, sine
+
+
+def rope_out(rotated: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    """Round the FP32 rotation back to the BF16 Q/K dtype; fail unless it is FP32 and shaped like its input."""
+    if str(rotated.dtype) != "torch.float32" or rotated.shape != value.shape:
+        raise RuntimeError(f"op_probe: RoPE rotation is {rotated.dtype} {tuple(rotated.shape)}, not FP32 Q/K-shaped")
+    _State.rope += _State.on
+    return rotated.to(value.dtype)
 
 
 def isolate(x: torch.Tensor, *, leased: bool) -> bool:
@@ -308,6 +368,7 @@ def begin() -> None:
         assert _State.out is not None
         _State.out.mkdir(parents=True)  # a stale capture from an earlier process fails here
         _State.seen = {}
+        _State.rope = 0
 
 
 def boundary(tag: str, x: torch.Tensor | None) -> torch.Tensor | None:
@@ -340,9 +401,18 @@ def end() -> None:
         for tag, dtype in ISOLATED.items()
         if tag in _State.seen and _State.seen[tag]["device"] == "npu" and _State.seen[tag]["dtype"] != dtype
     )
-    manifest = {"mode": MODE, "missing": missing, "wrong_dtype": wrong, "tensors": _State.seen}
+    rotations = _State.rope
+    manifest = {
+        "mode": MODE,
+        "missing": missing,
+        "wrong_dtype": wrong,
+        "rope_fp32_rotations": rotations,
+        "tensors": _State.seen,
+    }
     (_State.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if missing:
         raise RuntimeError(f"op_probe: block 0 finished without boundaries {missing}")
+    if _State.seen["q_rope"]["device"] == "npu" and rotations != ROPE_ROTATIONS:
+        raise RuntimeError(f"op_probe: block 0 ran {rotations} FP32 rotations on npu, expected {ROPE_ROTATIONS}")
     if wrong:
         raise RuntimeError(f"op_probe: {MODE} did not take effect in block 0; wrong dtypes for {wrong}")
