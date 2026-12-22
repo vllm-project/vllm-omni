@@ -28,6 +28,7 @@ from vllm_omni.inputs.data import OmniTokensPrompt
 from vllm_omni.model_executor.models.qwen3_omni.talker_rows import talker_hidden_state_rows
 from vllm_omni.model_executor.models.qwen3_omni.tool_speech import TOOL_CALL_START_TOKEN_ID, spoken_span_end
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import compute_ramp_emit, parse_chunk_ramp
+from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import ended_on_stop_string
 from vllm_omni.model_executor.stage_input_processors.tts_utils import (
     extract_language_from_prompt,
     extract_language_from_request,
@@ -1033,10 +1034,7 @@ def thinker2talker_token_only(
     """
     talker_inputs: list[OmniTokensPrompt] = []
     for i, thinker_output in enumerate(source_outputs):
-        if any(
-            completion.finish_reason == "stop" and isinstance(completion.stop_reason, str)
-            for completion in thinker_output.outputs
-        ):
+        if ended_on_stop_string(thinker_output):
             continue
         output = thinker_output.outputs[0]
         req_id = str(getattr(thinker_output, "request_id", f"idx-{i}"))

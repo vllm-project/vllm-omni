@@ -165,11 +165,17 @@ def _build_terminal_empty_output(
     *,
     final_output_type: str | None,
     audio_sample_rate: int = 24000,
+    text: str = "",
+    speech_skipped: bool = False,
 ) -> RequestOutput:
-    """Build a terminal empty output when no downstream stage input exists."""
+    """Build a terminal empty output when no downstream stage input exists.
+
+    ``speech_skipped`` tells a request that ended before any speech stage ran
+    from a speech stage that ran and produced nothing.
+    """
     completion = CompletionOutput(
         index=0,
-        text="",
+        text=text,
         token_ids=[],
         cumulative_logprob=None,
         logprobs=None,
@@ -180,6 +186,7 @@ def _build_terminal_empty_output(
         completion.multimodal_output = {
             "audio": torch.zeros((0,), dtype=torch.float32),
             "sr": audio_sample_rate,
+            "speech_skipped": speech_skipped,
         }
     return RequestOutput(
         request_id=request_id,
@@ -3726,10 +3733,13 @@ class OrchestratorBase:
             prewarmed_downstream = any(stage > src_stage_id for stage in req_state.stage_submit_ts)
             final_pool = self.stage_pools[final_stage_id]
             final_output_type = self.stage_metadata[final_stage_id].final_output_type
+            yielded_output = req_state.yield_stage_output
             terminal_output = _build_terminal_empty_output(
                 req_id,
                 final_output_type=final_output_type,
                 audio_sample_rate=final_pool._infer_audio_sample_rate(),
+                text=yielded_output.outputs[0].text if yielded_output is not None else "",
+                speech_skipped=self.stage_pools[src_stage_id].final_output,
             )
             submit_ts = stamp_stage_submit(req_state, final_stage_id, refresh=True)
             logger.info(

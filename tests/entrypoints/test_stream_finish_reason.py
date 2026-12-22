@@ -26,6 +26,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.outputs import CompletionOutput, RequestOutput
 
 from tests.helpers.serving_chat import (
@@ -509,13 +510,26 @@ async def test_audio_chunk_without_waveform_keeps_stream_alive(mocker):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("modalities", [["text", "audio"], ["audio"]], ids=["text-audio", "audio-only"])
-async def test_non_streaming_empty_audio_returns_text_and_empty_wav(modalities, mocker):
-    """A request that ends without speech gets its text and an empty WAV, not a 400."""
+@pytest.mark.parametrize(
+    ("modalities", "audio_format"),
+    [
+        (["text", "audio"], "wav"),
+        (["audio"], "wav"),
+        (["text", "audio"], "pcm"),
+        (["text", "audio"], "pcm16"),
+        (["text", "audio"], "flac"),
+        (["text", "audio"], "mp3"),
+        (["text", "audio"], "opus"),
+    ],
+)
+async def test_non_streaming_skipped_speech_returns_text_and_empty_audio(modalities, audio_format, mocker):
+    """A request whose speech was skipped gets its text and an empty audio file, not a 400."""
     serving_chat = build_serving_chat()
     del serving_chat._create_audio_choice
-    empty_audio = OmniRequestOutput.from_stage_output(
-        _build_terminal_empty_output("test-req", final_output_type="audio"),
+    request = make_request(modalities=modalities, stream=False)
+    request.audio = {"format": audio_format}
+    skipped_speech = OmniRequestOutput.from_stage_output(
+        _build_terminal_empty_output("test-req", final_output_type="audio", speech_skipped=True),
         request_id="test-req",
         final_output_type="audio",
         finished=True,
@@ -523,10 +537,10 @@ async def test_non_streaming_empty_audio_returns_text_and_empty_wav(modalities, 
 
     async def result_generator():
         yield make_text_omni_output(text="Hello! How can I ", finish_reason="stop")
-        yield empty_audio
+        yield skipped_speech
 
     response = await serving_chat.chat_completion_full_generator(
-        request=make_request(modalities=modalities, stream=False),
+        request=request,
         result_generator=result_generator(),
         request_id="test-req",
         model_name="test-model",
@@ -539,15 +553,42 @@ async def test_non_streaming_empty_audio_returns_text_and_empty_wav(modalities, 
     [choice] = response.choices
     assert choice.finish_reason == "stop"
     assert (choice.message.content or "") == ("Hello! How can I " if "text" in modalities else "")
-    with wave.open(io.BytesIO(base64.b64decode(choice.message.audio.data))) as wav:
-        assert (wav.getnframes(), wav.getframerate()) == (0, 24000)
+    assert choice.audio_metadata.frame_count == 0
+    if audio_format == "wav":
+        with wave.open(io.BytesIO(base64.b64decode(choice.message.audio.data))) as wav:
+            assert (wav.getnframes(), wav.getframerate()) == (0, 24000)
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_empty_audio_from_a_speech_stage_is_an_error(mocker):
+    """A speech stage that ran and returned a zero-length waveform still fails the request."""
+    serving_chat = build_serving_chat()
+    del serving_chat._create_audio_choice
+    failed_speech = _make_audio_omni_output()
+    failed_speech.outputs[0].multimodal_output = {"audio": torch.empty(1, 1, 0), "sr": torch.tensor(44100)}
+
+    async def result_generator():
+        yield make_text_omni_output(text="Hello!", finish_reason="stop")
+        yield failed_speech
+
+    response = await serving_chat.chat_completion_full_generator(
+        request=make_request(modalities=["text", "audio"], stream=False),
+        result_generator=result_generator(),
+        request_id="test-req",
+        model_name="test-model",
+        conversation=[],
+        tokenizer=mocker.MagicMock(),
+        request_metadata=mocker.MagicMock(),
+    )
+
+    assert isinstance(response, ErrorResponse), response
+    assert response.error.code == 400
+    assert response.error.message == "Audio generation completed but no audio was produced."
 
 
 @pytest.mark.asyncio
 async def test_audio_choice_error_response_is_not_iterated_as_choices(mocker):
     """Any ErrorResponse from the audio path is skipped, not iterated."""
-    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
-
     serving_chat = build_serving_chat()
     request = make_request(modalities=["text", "audio"])
 

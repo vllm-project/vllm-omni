@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 from vllm.inputs import TextPrompt
+from vllm.outputs import RequestOutput
 
 from vllm_omni.data_entry_keys import (
     EmbeddingsStruct,
@@ -155,6 +156,13 @@ def talker2code2wav_full_payload(
 # ============================================================================
 
 
+def ended_on_stop_string(output: RequestOutput) -> bool:
+    """Whether vLLM ended the output on a ``stop`` string, which it reports as a string ``stop_reason``."""
+    return any(
+        completion.finish_reason == "stop" and isinstance(completion.stop_reason, str) for completion in output.outputs
+    )
+
+
 def thinker2talker_token_only(
     source_outputs,
     prompt: OmniTokensPrompt | TextPrompt = None,
@@ -190,10 +198,7 @@ def thinker2talker_token_only(
     }
 
     for i, thinker_output in enumerate(thinker_outputs):
-        if any(
-            completion.finish_reason == "stop" and isinstance(completion.stop_reason, str)
-            for completion in thinker_output.outputs
-        ):
+        if ended_on_stop_string(thinker_output):
             continue
         prompt_token_ids = thinker_output.prompt_token_ids
         talker_inputs.append(

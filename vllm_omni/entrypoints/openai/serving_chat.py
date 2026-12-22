@@ -3280,10 +3280,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     audio_tensor = torch.cat(audio_data, dim=time_axis)
             else:
                 audio_tensor = audio_data
-            # The orchestrator answers with a zero-length waveform when no speech
-            # stage runs; without streaming that is an empty audio file next to
-            # the text, not an error.
-            if audio_tensor is None or (stream and audio_tensor.numel() == 0):
+            speech_skipped = mm_output.get("speech_skipped", False)
+            if audio_tensor is None or (audio_tensor.numel() == 0 and (stream or not speech_skipped)):
                 if not stream:
                     return self._create_error_response("Audio generation completed but no audio was produced."), set()
                 # Metadata-only and zero-size waveforms must not consume this

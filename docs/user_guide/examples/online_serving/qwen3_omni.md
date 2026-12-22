@@ -302,7 +302,7 @@ You can control output modalities to specify which types of output the model sho
 | `["text", "audio"]` | Text + Audio |
 | Not specified | Text + Audio (default) |
 
-With `--no-async-chunk`, a request whose `stop` string matches skips speech: text, when requested, ends before the stop string, and audio, when requested, is empty (with `["audio"]` the response has no text). The match usually ends the Thinker request before its hidden states reach the Talker.
+With `--no-async-chunk`, a request whose `stop` string matches skips speech. The text ends before the stop string and the audio is empty: a zero-length file, or no audio data when streaming. A `["audio"]` request gets no text either. The match usually ends the Thinker request before its hidden states reach the Talker.
 
 ### Using curl
 

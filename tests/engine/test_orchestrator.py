@@ -816,7 +816,8 @@ async def test_qwen2_5_omni_stop_string_reply_keeps_text_without_talker(orchestr
             ("req-stop", 2, True),
         ]
         assert messages[0].engine_outputs.outputs[0].text == "Hello! How can I "
-        assert messages[-1].engine_outputs.outputs[0].multimodal_output["audio"].numel() == 0
+        speech = messages[-1].engine_outputs.outputs[0].multimodal_output
+        assert (speech["audio"].numel(), speech["speech_skipped"]) == (0, True)
         assert talker.add_request_calls == []
         await _wait_for(lambda: "req-stop" not in request_states)
 
@@ -864,6 +865,61 @@ async def _enqueue_run_request(
         final_stage_id=len(sampling_params_list) - 1,
         yield_stage_id=0,
     )
+
+
+@pytest.mark.asyncio
+async def test_talker_without_codec_tokens_is_not_skipped_speech(orchestrator_factory) -> None:
+    """A Talker that ran and produced no audio codes must stay distinguishable from skipped speech."""
+    stages, processors = _qwen2_5_omni_stages()
+    thinker, talker, code2wav = stages
+    orchestrator_fixture = orchestrator_factory(stages, output_processors=processors)
+    try:
+        await _enqueue_add_request(
+            orchestrator_fixture,
+            request_id="req-silent",
+            prompt=FakePromptRequest(request_id="req-silent", prompt_token_ids=[1, 2, 3], resumable=False),
+            original_prompt={"prompt": "hello"},
+            sampling_params_list=[_sampling_params() for _ in stages],
+            final_stage_id=2,
+        )
+        await _wait_for(lambda: len(thinker.add_request_calls) == 1)
+        _finish_stage(thinker, processors[0], "req-silent", [42, 43, 44])
+        await _wait_for(lambda: len(talker.add_request_calls) == 1)
+        _finish_stage(talker, processors[1], "req-silent", [8294])
+        assert (await _get_output_message(orchestrator_fixture)).stage_id == 0
+        terminal = await _get_output_message(orchestrator_fixture)
+        assert (terminal.stage_id, terminal.finished) == (2, True)
+        speech = terminal.engine_outputs.outputs[0].multimodal_output
+        assert (speech["audio"].numel(), speech["speech_skipped"]) == (0, False)
+        assert code2wav.add_request_calls == []
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_run_stop_string_reply_returns_thinker_text(orchestrator_factory) -> None:
+    """A /v1/run call that ends at the Thinker returns its text in the encoded output."""
+    from vllm_omni.entrypoints.openai.serving_run import decode_output, encode_payload
+
+    stages, processors = _qwen2_5_omni_stages()
+    thinker, talker, _ = stages
+    orchestrator_fixture = orchestrator_factory(stages, output_processors=processors)
+    try:
+        await _enqueue_run_request(orchestrator_fixture)
+        await _wait_for(lambda: len(thinker.add_request_calls) == 1)
+        _finish_stage(
+            thinker, processors[0], _CALL1_REQUEST_ID, [42, 43], text="Hello! How can I ", stop_reason="assist"
+        )
+        msg = _get_messages_until_response(orchestrator_fixture)[-1]
+        assert isinstance(msg, OutputMessage)
+        assert msg.finished is True
+        completion = decode_output(encode_payload(msg.engine_outputs)).outputs[0]
+        assert completion.text == "Hello! How can I "
+        assert completion.multimodal_output["audio"].numel() == 0
+        assert talker.add_request_calls == []
+        assert _CALL1_REQUEST_ID not in orchestrator_fixture.orchestrator.request_states
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
 
 
 def _enqueue_downstream_call(
