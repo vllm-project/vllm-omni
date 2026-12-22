@@ -3722,6 +3722,7 @@ class Cosmos3OmniDiffusersPipeline(
                     and not pp_active
                     and kv_state is None
                     and not keep_uncond_for_cache
+                    and not _cosmos3_cache_backend_active(self.od_config)
                     and not self.transformer.attention_execution.strategy_enabled
                     and not getattr(self.transformer, "_model_cpu_offload_enabled", False)
                 ):

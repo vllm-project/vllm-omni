@@ -3405,6 +3405,38 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     selector._cached_get_backend_cls.cache_clear()
 
 
+@torch.inference_mode()
+def test_diffuse_skips_cfg_text_preparation_with_seacache(
+    make_cosmos3_pipeline, tiny_real_cosmos3_transformer, mocker
+) -> None:
+    from vllm_omni.diffusion.cache.seacache import SeaCacheBackend, SeaCacheRootHook
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    pipeline = make_cosmos3_pipeline()
+    pipeline.transformer = tiny_real_cosmos3_transformer
+    pipeline.od_config.cache_backend = "sea_cache"
+    backend = SeaCacheBackend(DiffusionCacheConfig(sea_threshold=0.0))
+    backend.enable(pipeline)
+    prepare = mocker.spy(pipeline.transformer, "prepare_cfg_text")
+
+    result = pipeline.diffuse(
+        latents=torch.randn(1, 2, 1, 2, 2),
+        timesteps=pipeline.scheduler.timesteps,
+        cond_ids=_ids(2),
+        cond_mask=_mask(),
+        uncond_ids=_ids(1),
+        uncond_mask=_mask(),
+        prompt_lengths=(1, 1),
+        guidance_scale=3.0,
+        shared_kwargs={"video_shape": (1, 2, 2), "fps": 24.0},
+    )
+
+    prepare.assert_not_called()
+    hook = pipeline.transformer._hook_registry.get_hook(SeaCacheRootHook._HOOK_NAME)
+    assert hook.full_count == 4
+    assert torch.isfinite(result).all()
+
+
 @pytest.mark.parametrize("mode", ["prepared", "mask", "strategy", "offload"])
 def test_diffuse_cfg_text_with_padded_masks(
     make_cosmos3_pipeline, tiny_real_cosmos3_transformer, monkeypatch, mocker, mode
