@@ -365,6 +365,8 @@ class FishSpeechDACDecoder(nn.Module):
 
         q = self._num_codebooks
         codes = codes.to(device=device, dtype=torch.long, non_blocking=True).contiguous()
+        if codes.ndim == 1 and codes.numel() % q == 0:
+            codes = codes.reshape(q, -1)
         if codes.ndim != 2 or codes.shape[0] != q:
             logger.warning(
                 "DAC tensor codes must have shape [num_codebooks, frames], got %s for num_codebooks=%d.",
@@ -716,6 +718,28 @@ class FishSpeechDACDecoder(nn.Module):
             multimodal_outputs={"model_outputs": audio_tensor, "sr": sr},
         )
 
+    @torch.inference_mode()
+    def capture_auxiliary_graphs(self) -> None:
+        """Warm the first streaming window before admitting duplex requests."""
+        if self._codec is not None or getattr(self.vllm_config.model_config, "session_mode", None) != "duplex":
+            return
+        load_cfg = getattr(self.vllm_config, "load_config", None)
+        if getattr(load_cfg, "load_format", None) == "dummy":
+            return
+        # The generation worker skips the random-id profiling forward. Load
+        # after the model loader's dtype/allocator context has been restored.
+        self._ensure_codec_loaded()
+        if self._graphs is not None:
+            return  # Graph capture already warmed the decoder.
+        frames = _get_int_config(self._extra_cfg, 0, "initial_codec_chunk_frames")
+        if not frames:
+            return
+        device = self.vllm_config.device_config.device
+        codes = torch.zeros((1, self._num_codebooks, frames), dtype=torch.long, device=device)
+        lengths = torch.full((1,), frames, dtype=torch.long, device=device)
+        # Decode valid indices directly; no synthetic request or stream slot.
+        self._decode_codes(codes, lengths)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # DAC codec weights are loaded lazily from codec.pth, not from the main checkpoint.
+        # DAC codec weights come from codec.pth, not the main checkpoint.
         return set()

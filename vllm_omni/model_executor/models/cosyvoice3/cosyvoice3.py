@@ -1671,6 +1671,7 @@ class CosyVoice3Model(
                 onnx_path,
                 device="cuda",
                 max_cfg_batch=max_cfg_batch,
+                bf16_attention=getattr(self.config, "cosyvoice3_trt_bf16_attention", False) is True,
             )
             # ``estimator`` is a registered nn.Module submodule; delete it only
             # after the requested TRT engine is ready. If the dual-profile build

@@ -249,6 +249,11 @@ the first schedule of a wave (under `dp_concurrent`, the stable window is
 `min(0.3s, wait/2)`). With the default `request_batch_max_wait_ms == 0`,
 there is no wait. `hsdp_data_parallel` defaults it to 500 ms instead.
 
+The engine processes aborts accepted during the admission wait before scheduling
+that wave. A cancelled request that is still queued gets a terminal abort without
+a `request_started` event or worker dispatch. Other compatible requests can still
+run in the wave.
+
 Before dispatch, both backends reject waves
 whose requests differ in sampling-parameter compatibility or `extra_args`
 (AllGather requires every DP rank to follow the same forward schedule). Each
@@ -438,6 +443,15 @@ the dummy run sends one request while AllGather needs every shard rank to
 enter the same collective. If initialization or warmup fails, the runtime
 closes scheduler state and worker resources before returning the error.
 
+When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
+`additional_config` requests up to two text-to-image profiles after the dummy
+run. The engine validates them before starting workers. Each profile goes
+through the normal request path before readiness; the engine checks that every
+worker retains a graph and fails startup if capture falls back to eager.
+Profiles require graph mode and graph retention. Input
+shapes and prompt tokenization determine graph keys, and later unprofiled
+shapes can evict warmed graphs from the bounded cache.
+
 ### Cancellation
 
 `abort()` places request IDs on an abort queue. The busy loop marks those
@@ -479,7 +493,13 @@ streams with an error, closes scheduler state, and shuts down the executor.
   stage. The stage client allows subprocess cleanup before signal fallback.
 - **`uni`**: the executor shuts down the in-process worker, drops the final
   model reference, and empties the accelerator cache so a later engine can reuse
-  the device.
+  the device. If shutdown fails, the executor rejects new requests and keeps
+  the worker so a later shutdown can retry cleanup. It propagates the error
+  to the caller. The inline stage client finishes thread-pool cleanup once,
+  propagates an engine close error, and marks shutdown complete only after
+  the engine reports `shutdown_complete`. If a worker outlives the join
+  timeout, the next client shutdown retries engine cleanup even though
+  the previous `close()` returned without raising.
 
 !!! warning
 
@@ -491,8 +511,12 @@ streams with an error, closes scheduler state, and shuts down the executor.
 
 ## Extension boundaries
 
-- A custom engine may set `default_diffusion_model_runner_cls`; an explicit
-  `diffusion_model_runner_cls` configuration still wins.
+- Set `diffusion_model_runner_cls` to a runner's qualified import path to use
+  it with the default engine. Shipped AR diffusion deploys explicitly select
+  `ARDiffusionModelRunner`.
+- When the runner is omitted, the selected engine's
+  `default_diffusion_model_runner_cls` takes precedence over the platform
+  default. This keeps existing `ARDiffusionEngine` deploys compatible.
 - Tests and custom engine integrations may inject a `BaseScheduler` subclass.
   `SchedulerInterface` remains only as a deprecated compatibility name.
 - `distributed_executor_backend` may be `"uni"`, `"mp"`, `"ray"`, a custom `DiffusionExecutor`

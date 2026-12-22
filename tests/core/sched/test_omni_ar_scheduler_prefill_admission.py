@@ -43,6 +43,24 @@ def test_admits_at_once_below_min_running_or_when_idle():
     assert not defer(_scheduler(running=0))
 
 
+def test_high_load_uses_current_running_count_and_original_arrival(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 10.0)
+    scheduler = _scheduler(running=32, waiting=4, waited_s=0.12)
+    scheduler._init_prefill_admission_policy(
+        {
+            "ar_prefill_admission_min_batch": 4,
+            "ar_prefill_admission_max_wait_ms": 100,
+            "ar_prefill_admission_high_load": {"min_running": 32, "min_batch": 12, "max_wait_ms": 150},
+        }
+    )
+    assert defer(scheduler)
+    request = scheduler.running.pop()
+    assert not defer(scheduler)
+    scheduler.running.append(request)
+    monkeypatch.setattr(time, "time", lambda: 10.04)
+    assert not defer(scheduler)
+
+
 def test_off_without_a_batch_size():
     assert not defer(_scheduler(min_batch=0))
     assert not defer(_scheduler(min_batch=1))
