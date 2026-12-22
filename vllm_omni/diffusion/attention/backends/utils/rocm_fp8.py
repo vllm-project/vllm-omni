@@ -57,7 +57,7 @@ if not hasattr(torch.ops.vllm_omni, "aiter_fp8_attention"):
                     rotated = torch.empty_like(x, memory_format=torch.contiguous_format)
                     rotate(rotated, x.contiguous())
                 else:
-                    rotated = _rotate_blocks(x, head_dim)
+                    rotated = _rotate_blocks(x, head_dim & -head_dim)
                 return quantize(rotated)
 
             q, q_descale = rotate_quantize(query)
@@ -98,8 +98,8 @@ def dense_fp8_attention(
     if query.device != key.device or query.device != value.device:
         raise ValueError("ROCm FP8 attention requires Q/K/V on the same device")
     head_dim = query.shape[-1]
-    if head_dim not in (128, 256) or key.shape[-1] != head_dim or value.shape[-1] != head_dim:
-        raise ValueError("ROCm FP8 attention requires matching Q/K/V head dimensions in (128, 256)")
+    if head_dim not in (96, 128, 256) or key.shape[-1] != head_dim or value.shape[-1] != head_dim:
+        raise ValueError("ROCm FP8 attention requires matching Q/K/V head dimensions in (96, 128, 256)")
     if query.shape[0] != key.shape[0] or key.shape != value.shape:
         raise ValueError("ROCm FP8 attention requires matching batches and identical K/V shapes")
     if query.shape[0] == 0 or query.shape[1] == 0 or key.shape[1] == 0:

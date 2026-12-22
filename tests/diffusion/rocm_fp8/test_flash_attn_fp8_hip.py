@@ -52,7 +52,12 @@ def _assert_fp8(kernel, head_dim=128):
 @pytest.mark.parametrize(
     "head_dim,dtype,causal",
     [(128, torch.float16, False), (128, torch.float16, True), (128, torch.bfloat16, True)]
-    + [(dim, dtype, causal) for dim in [256] for dtype in (torch.bfloat16, torch.float16) for causal in (False, True)],
+    + [
+        (dim, dtype, causal)
+        for dim in [96, 256]
+        for dtype in (torch.bfloat16, torch.float16)
+        for causal in (False, True)
+    ],
 )
 @pytest.mark.parametrize("q_heads,kv_heads", [(4, 4), (4, 2), (8, 2), (4, 1)])
 @torch.inference_mode()
