@@ -40,6 +40,7 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.io_support import get_diffusion_output_type
 from vllm_omni.diffusion.utils.hf_utils import _looks_like_dreamzero
+from vllm_omni.model_executor.models.qwen3_tts.prefill_grid import configure_talker_prefill_grid
 
 logger = init_logger(__name__)
 
@@ -310,6 +311,10 @@ class StageConfigFactory:
                     # it as a fallback so the pipeline registry can still match.
                     elif "architecture" in config_dict and isinstance(config_dict["architecture"], str):
                         model_type = config_dict["architecture"]
+                    elif "model" in config_dict and isinstance(config_dict["model"], str):
+                        candidate = config_dict["model"].replace("-", "_")
+                        if candidate in OMNI_PIPELINES:
+                            model_type = candidate
             except Exception as e:
                 logger.debug(f"Failed to auto-detect model type for {model}: {e}")
             if model_type in OMNI_PIPELINES:
@@ -496,6 +501,7 @@ class StageConfigFactory:
         strategy_specs: Mapping[Any, Any] | None = None,
     ) -> VllmOmniConfig | None:
         """Build the structured Omni config for a model/deploy pair."""
+        implicit_deploy = deploy_config_path is None
         user_deploy_config = cls._load_user_deploy_config(deploy_config_path)
         pipeline_cfg = cls.get_pipeline_config(
             model=model,
@@ -528,13 +534,16 @@ class StageConfigFactory:
             {**cli_overrides, "model": model},
             trust_remote_code,
         )
-        return VllmOmniConfig.from_pipeline_config(
+        config = VllmOmniConfig.from_pipeline_config(
             pipeline_cfg,
             user_deploy_config=user_deploy_config,
             deploy_config_path=deploy_config_path,
             cli_overrides=registry_cli_overrides,
             strategy_specs=strategy_specs,
         )
+        if implicit_deploy and not strategy_specs and pipeline_cfg.model_type == "qwen3_tts":
+            configure_talker_prefill_grid(pipeline_cfg, config)
+        return config
 
     @classmethod
     def create_legacy_stage_configs_from_model(
@@ -632,7 +641,9 @@ class StageConfigFactory:
 
         pipeline_cfg, deploy_cfg = inject_forced_aligner_stage(pipeline_cfg, deploy_cfg, cli_overrides)
 
-        stages = merge_pipeline_deploy(pipeline_cfg, deploy_cfg)
+        stages = merge_pipeline_deploy(
+            pipeline_cfg, deploy_cfg, cli_overrides=cli_overrides, allow_auto_lingbot_profile=not strategy_specs
+        )
 
         # Overlay declarative parallel strategies (opt-in) before CLI overrides.
         applied = cls._apply_strategy_specs(stages, strategy_specs)
