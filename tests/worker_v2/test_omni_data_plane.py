@@ -213,10 +213,13 @@ def test_full_payload_sent_before_an_abort_covers_text_after_the_stop_string(raw
     raw_plane._request_ids_mapping = {}
     raw_plane._custom_process_func = qwen2_5_omni.thinker2talker_full_payload
     sent = []
+
+    def enqueue(_request, payload, **_kwargs):
+        sent.append(payload)
+        return True, None
+
     monkeypatch.setattr(raw_plane, "is_data_transfer_rank", lambda: True)
-    monkeypatch.setattr(
-        raw_plane, "_enqueue_chunk_payload", lambda _request, payload, **_kwargs: sent.append(payload) or (True, None)
-    )
+    monkeypatch.setattr(raw_plane, "_enqueue_chunk_payload", enqueue)
     request = _new_request()
     request.resumable = False
     raw_plane.register_request(request)
