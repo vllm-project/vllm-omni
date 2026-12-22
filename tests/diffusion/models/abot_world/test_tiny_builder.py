@@ -5,14 +5,16 @@
 from __future__ import annotations
 
 import json
+import shutil
 
 import pytest
 import torch
 from diffusers.loaders.single_file_utils import convert_wan_vae_to_diffusers
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 from transformers import AutoTokenizer
 
 from tests.diffusion.models.abot_world.tiny_builder import (
+    DIM,
     TEXT_ENCODER_CONFIG,
     TRANSFORMER_CONFIG,
     VAE_CONFIG,
@@ -34,6 +36,7 @@ from vllm_omni.diffusion.models.abot_world.pipeline_abot_world import (
     _read_config_overrides,
     _umt5_encoder_config,
     _validate_local_model_files,
+    _validate_text_width_contract,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -118,6 +121,29 @@ def test_vae_loads_with_the_released_latent_contract(tiny_iris: str, monkeypatch
     assert latents.shape == (1, 48, 1, 2, 2)
     assert decoded.shape == video.shape
     assert torch.isfinite(decoded).all()
+
+
+def test_text_width_mismatch_between_loadable_components_is_rejected(tiny_iris: str, tmp_path) -> None:
+    model_dir = shutil.copytree(tiny_iris, tmp_path / "mismatch")
+    text_dim = 2 * TEXT_ENCODER_CONFIG["d_model"]
+    (model_dir / "config.json").write_text(json.dumps({**TRANSFORMER_CONFIG, "text_dim": text_dim}))
+    weights = load_file(model_dir / "diffusion_pytorch_model.safetensors")
+    weights["text_embedding.0.weight"] = torch.zeros(DIM, text_dim, dtype=torch.bfloat16)
+    save_file(weights, model_dir / "diffusion_pytorch_model.safetensors")
+
+    pipeline = object.__new__(ABotWorldCausalPipeline)
+    encoder = ABotWorldCausalPipeline._load_text_encoder(pipeline, str(model_dir), torch.float32)
+    transformer = ABotWorldCausalPipeline._create_transformer(pipeline, str(model_dir))
+    loaded = transformer.load_weights(load_file(model_dir / "diffusion_pytorch_model.safetensors").items())
+    assert {name for name, _ in transformer.named_parameters()} <= loaded
+
+    _validate_text_width_contract(
+        text_encoder_d_model=TEXT_ENCODER_CONFIG["d_model"], transformer_text_dim=TEXT_ENCODER_CONFIG["d_model"]
+    )
+    with pytest.raises(ValueError, match=rf"d_model={TEXT_ENCODER_CONFIG['d_model']}, transformer text_dim={text_dim}"):
+        _validate_text_width_contract(
+            text_encoder_d_model=encoder.config.d_model, transformer_text_dim=transformer.config.text_dim
+        )
 
 
 def test_released_checkpoints_keep_the_original_geometry(tmp_path) -> None:

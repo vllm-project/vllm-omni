@@ -181,6 +181,21 @@ def _validate_latent_channel_contract(
         )
 
 
+def _validate_text_width_contract(*, text_encoder_d_model: int, transformer_text_dim: int) -> None:
+    """Reject a UMT5/DiT text-width mismatch before the first request.
+
+    Both components can load strictly with their own weights and still disagree,
+    for example when a reduced checkpoint's text encoder sidecar and
+    ``config.json`` set different widths.
+    """
+    if text_encoder_d_model != transformer_text_dim:
+        raise ValueError(
+            "ABot text width mismatch: "
+            f"text encoder d_model={text_encoder_d_model}, transformer text_dim={transformer_text_dim}. "
+            f"Set {_TEXT_ENCODER_CONFIG_FILE} d_model and config.json text_dim to the same value."
+        )
+
+
 def _validate_latent_tensor(
     latent: torch.Tensor,
     *,
@@ -544,6 +559,10 @@ class ABotWorldCausalPipeline(
             vae_z_dim=int(self.vae.config.z_dim),
             transformer_in_channels=int(self.transformer.config.in_channels),
             transformer_out_channels=int(self.transformer.config.out_channels),
+        )
+        _validate_text_width_contract(
+            text_encoder_d_model=int(self.text_encoder.config.d_model),
+            transformer_text_dim=int(self.transformer.config.text_dim),
         )
 
         self.vae_scale_factor_temporal = int(getattr(self.vae.config, "scale_factor_temporal", 4))
