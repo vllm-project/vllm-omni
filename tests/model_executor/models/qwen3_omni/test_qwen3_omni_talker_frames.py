@@ -129,7 +129,7 @@ def test_default_cuda_code2wav_selects_supported_decoder(monkeypatch, async_chun
     assert model._get_codec_ramp_windows() == []
     if async_chunk and not enforce_eager:
         stream = model.codec_stream
-        assert (stream.first, stream.steady, stream.capacity) == (4, 25, 32)
+        assert (stream.first, stream.steady, stream.capacity) == (4, 25, 64)
     else:
         assert not hasattr(model, "codec_stream")
 
@@ -291,6 +291,35 @@ def test_mtp_generator_state_persists_across_frames_and_batch_order():
 
 def _rows(*values: float) -> torch.Tensor:
     return torch.tensor([[value] * _H for value in values])
+
+
+def test_text_exhausted_requires_drained_terminal_stream():
+    model = _talker()
+    info = {"meta": {"eos_emitted": True}}
+    assert not model._text_exhausted(info)
+    info["meta"]["finished"] = True
+    assert model._text_exhausted(info)
+    for key in ("cached_decode", "decode"):
+        assert not model._text_exhausted({**info, "embed": {key: _rows(7)}})
+    info["meta"]["resumable"] = True
+    assert not model._text_exhausted(info)
+
+
+def test_frame_finalizer_uses_owned_offsets_and_last_valid_rows(mocker):
+    batch = mocker.Mock(num_reqs=3, num_scheduled_tokens=[2, 1, 1], query_start_loc_np=torch.tensor([0, 2, 3, 4]))
+    finalize = _talker()._frame_finalizer(batch)
+    batch.query_start_loc_np.zero_()
+    codes = torch.arange(4 * _Q).reshape(4, _Q)
+    snapshot = {
+        "codes": {"audio": codes},
+        "meta": {"codec_frame_valid": torch.tensor([0, 1, 0, 1]), "first_audio": torch.zeros(4)},
+    }
+    first, empty, last = finalize(snapshot, None).inter_stage
+    assert torch.equal(first["codes.audio"], codes[1:2])
+    assert empty is None
+    assert torch.equal(last["codes.audio"], codes[3:4])
+    snapshot["other"] = {}
+    assert finalize(snapshot, None) is snapshot
 
 
 def _step(model, payload: dict) -> torch.Tensor:

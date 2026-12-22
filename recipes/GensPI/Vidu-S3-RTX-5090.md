@@ -311,10 +311,10 @@ the Vidu S3-specific status and topology.
 
 | Feature | Vidu S3 status | Guide |
 | --- | --- | --- |
-| Sequence parallel | Mini only; Ulysses across the whole run (`ulysses_degree` 1, 2 or 4), no ring or allgather | [Sequence parallel](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
+| Sequence parallel | Mini only; Ulysses across the whole run (`ulysses_degree` 1, 2, 4 or 8), no ring or allgather | [Sequence parallel](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
 | Tensor parallel | Pro only; exactly TP4 over four GPUs, sharding attention heads, MoE experts, VAE and text encoder | [Tensor parallel](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md) |
 | Text-encoder placement | One copy on rank 0 without TP (CUDA or host); sharded over the TP ranks with TP | — |
-| VAE parallelism | Not wired to `vae_patch_parallel_size`; Pro's codec shards encode and decode spatially over the TP ranks | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
+| VAE parallelism | Mini: set `vae_patch_parallel_size` equal to `ulysses_degree` to shard encode and decode spatially over all ranks (the default 1 leaves it unsharded). Pro: always shards encode and decode over the four TP ranks; leave `vae_patch_parallel_size` at 1 | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | CFG parallel, pipeline parallel, HSDP | Not supported; rejected at construction | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Batching and CUDA graphs | One request at a time, eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Online serving | Realtime Mini profiles validated on H200 | [H200 realtime recipe](Vidu-S3-H200.md) |

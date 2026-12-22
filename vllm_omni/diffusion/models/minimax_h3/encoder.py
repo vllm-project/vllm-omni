@@ -1222,6 +1222,17 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     def tp_size(self) -> int:
         return self._tp_size
 
+    def map_checkpoint_weight_name(self, name: str) -> tuple[str, str | int | None] | None:
+        """Map one checkpoint tensor onto this encoder's runtime namespace.
+
+        Returns ``None`` for tensors this encoder intentionally drops. A fused
+        runtime tensor is reported by each of the checkpoint slices that build
+        it, in checkpoint order; ``load_weights`` and the checkpoint-mmap plan
+        both consume this rule, so the disk path fuses exactly what the
+        ordinary loader would have fused.
+        """
+        return self._map_weight_name(name)
+
     def _map_weight_name(self, name: str) -> tuple[str, str | int | None] | None:
         if name == "lm_head.weight" or name == "model.language_model.norm.weight":
             return None
@@ -1492,6 +1503,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         image_grid_thw: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        return_on_device: bool = False,
     ) -> torch.Tensor:
         if not self.is_loaded:
             raise RuntimeError("MiniMax H3 text encoder is only loaded on the encoder TP ranks")
@@ -1514,7 +1526,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
             )
-            return hidden.cpu()
+            return hidden if return_on_device else hidden.cpu()
         finally:
             torch.backends.cuda.enable_cudnn_sdp(cudnn_sdp_enabled)
 
