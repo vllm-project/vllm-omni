@@ -216,6 +216,7 @@ def test_cachedit_public_api_is_explicit():
         "CacheDiTEnableResult",
         "CacheDiTConfig",
         "CacheDiTRequestSpec",
+        "QwenImage21CachedAdapter",
         "RequestScopedCacheDiTRuntime",
         "SensenovaCachedAdapter",
         "cache_summary",

@@ -18,6 +18,7 @@ from vllm_omni.diffusion.cache.cachedit.config import (
 )
 from vllm_omni.diffusion.cache.cachedit.model_specific import (
     BagelCachedAdapter,
+    QwenImage21CachedAdapter,
     SensenovaCachedAdapter,
 )
 from vllm_omni.diffusion.cache.cachedit.model_specific import (
@@ -38,6 +39,7 @@ __all__ = [
     "CacheDiTEnableResult",
     "CacheDiTConfig",
     "CacheDiTRequestSpec",
+    "QwenImage21CachedAdapter",
     "RequestScopedCacheDiTRuntime",
     "SensenovaCachedAdapter",
     "cache_summary",

@@ -37,6 +37,7 @@ def test_pipeline_declares_cache_dit_opt_in():
 def test_transformer_declares_cache_dit_adapter_config():
     from cache_dit import ForwardPattern
 
+    from vllm_omni.diffusion.cache.cachedit import QwenImage21CachedAdapter
     from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import (
         QwenImage21Transformer2DModel,
     )
@@ -45,6 +46,7 @@ def test_transformer_declares_cache_dit_adapter_config():
     assert config.block_forward_patterns == {"transformer_blocks": ForwardPattern.Pattern_3}
     assert config.has_separate_cfg is False
     assert config.check_forward_pattern is False
+    assert config.cached_adapter_cls is QwenImage21CachedAdapter
 
 
 def test_process_funcs_resolve_to_the_pipeline_module():

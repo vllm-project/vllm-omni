@@ -28,7 +28,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.base import CachedTransformer
-from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, QwenImage21CachedAdapter
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -1071,6 +1071,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
     _cache_dit_adapter_config = CacheDiTAdapterConfig(
         block_forward_patterns={"transformer_blocks": ForwardPattern.Pattern_3},
         has_separate_cfg=False,
+        cached_adapter_cls=QwenImage21CachedAdapter,
         check_forward_pattern=False,
     )
     _layerwise_offload_blocks_attrs = ["transformer_blocks"]
@@ -1246,7 +1247,16 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         # (od_config.cuda_graph_persistent_decode, set via CLI or stage YAML)
         # overrides the checkpoint-level constructor default when not None.
         self._enforce_eager = bool(od_config.enforce_eager)
-        self.enable_cuda_graph_decode = getattr(od_config, "enable_cuda_graph_decode", True) and not self._enforce_eager
+        # Cache-DiT wraps the whole block stack and forward() bypasses decode
+        # graphs while that wrapper is active. Fold the bypass into the
+        # effective flag so offloaders do not pin fixed DiT staging for graphs
+        # that cannot replay.
+        cache_dit_wraps_blocks = getattr(od_config, "cache_backend", None) == "cache_dit"
+        self.enable_cuda_graph_decode = (
+            getattr(od_config, "enable_cuda_graph_decode", True)
+            and not self._enforce_eager
+            and not cache_dit_wraps_blocks
+        )
         persistent_decode = getattr(od_config, "cuda_graph_persistent_decode", None)
         if persistent_decode is None:
             persistent_decode = cuda_graph_persistent_decode
@@ -1424,12 +1434,13 @@ class QwenImage21Transformer2DModel(CachedTransformer):
     @property
     def num_transformer_blocks(self) -> int:
         """Number of real transformer layers, independent of cache-dit's block wrapper."""
-        return len(self._original_transformer_blocks)
+        original = getattr(self, "_original_transformer_blocks", None)
+        return len(original) if original is not None else len(self.transformer_blocks)
 
     def _cache_dit_wrapped_blocks(self) -> bool:
         """Return whether cache-dit is driving this transformer's block stack."""
         original = getattr(self, "_original_transformer_blocks", None)
-        replaced = bool(original) and self.transformer_blocks[0] is not original[0]
+        replaced = bool(original) and bool(self.transformer_blocks) and self.transformer_blocks[0] is not original[0]
         # The identity check sees cache-dit's temporary wrapper while the forward
         # runs; is_cached also covers the enabled state outside the swapped list.
         return replaced or BlockAdapter.is_cached(self)
@@ -1453,7 +1464,10 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             raise ValueError(f"Unknown attn_path hint {attn_path_hint!r}; expected 'auto', 'piecewise' or 'mask'.")
         if has_padding or sp_padding:
             return "mask"
-        backend = self._original_transformer_blocks[0].attn.attn.attn_backend
+        blocks = getattr(self, "_original_transformer_blocks", None) or self.transformer_blocks
+        if not blocks:
+            return "mask"
+        backend = blocks[0].attn.attn.attn_backend
         if backend is not None and backend.supports_piecewise_spans:
             return "piecewise"
         return "mask"

@@ -90,6 +90,7 @@ logger = logging.getLogger(__name__)
 # Target area (in pixels) used to derive the output size from a condition
 # image's aspect ratio and to resize condition images before encoding.
 OUTPUT_RESOLUTION = 1024
+DEFAULT_NUM_INFERENCE_STEPS = 50
 
 # Re-export the shared metadata value locally so this pipeline keeps a nearby,
 # descriptive constant for validation without becoming the source of truth.
@@ -994,15 +995,15 @@ class QwenImage21Pipeline(
 
     @property
     def default_num_inference_steps(self):
-        """Step count implied by the model-level sampling grid, when present.
+        """Step count used when the request carries no explicit schedule.
 
-        The model runner falls back to this when the request carries neither
-        num_inference_steps, timesteps, nor sigmas.
+        A model-level sampling grid wins; otherwise this matches the 50-step
+        default that ``forward()`` resolves and the model runner refreshes for.
         """
         sample_sigmas = getattr(self, "sample_sigmas", None)
         if sample_sigmas is not None:
             return len(sample_sigmas)
-        return None
+        return DEFAULT_NUM_INFERENCE_STEPS
 
     @property
     def num_timesteps(self):
@@ -1232,7 +1233,7 @@ class QwenImage21Pipeline(
         height = common_sampling_params.height or OUTPUT_RESOLUTION
         width = common_sampling_params.width or OUTPUT_RESOLUTION
         height, width = normalize_min_aligned_size(height, width, self.vae_scale_factor * 2)
-        num_inference_steps = common_sampling_params.num_inference_steps or 50
+        num_inference_steps = common_sampling_params.num_inference_steps or DEFAULT_NUM_INFERENCE_STEPS
         sigmas = common_sampling_params.sigmas
         max_sequence_length = common_sampling_params.max_sequence_length or self._max_length
         num_images_per_prompt = (
@@ -1273,6 +1274,11 @@ class QwenImage21Pipeline(
             latents=latents,
             attention_kwargs=attention_kwargs,
         )
+        refresh_cache = getattr(self, "_cache_dit_refresh_for_schedule", None)
+        if refresh_cache is not None:
+            # The runner can only refresh before forward() resolves the request's
+            # effective sigmas. Size the context from the schedule diffuse() uses.
+            refresh_cache(self, ctx["timesteps"], None)
         # Cache-DiT distinguishes CFG branches by transformer-forward parity.  Unlike
         # the other diffusion pipelines this one learns the CFG mode per request, so
         # update the installed cache context before the denoise loop starts.
@@ -1328,7 +1334,7 @@ class QwenImage21Pipeline(
             negative_prompt=negative_prompt,
             height=height,
             width=width,
-            num_inference_steps=sampling.num_inference_steps or 50,
+            num_inference_steps=sampling.num_inference_steps or DEFAULT_NUM_INFERENCE_STEPS,
             sigmas=sampling.sigmas,
             num_images_per_prompt=num_images_per_prompt,
             generator=sampling.generator,
@@ -1372,10 +1378,6 @@ class QwenImage21Pipeline(
         state.extra["kv_cache"] = (
             QwenImage21KVCache({} for _ in range(self.transformer.num_transformer_blocks)) if cache_enabled else None
         )
-        # Step execution prepares one request at a time; set the CFG mode before the
-        # denoise loop.  The value is refreshed for every request (see set_separate_cfg).
-        set_separate_cfg(self.transformer, state.do_true_cfg)
-
         return state
 
     @staticmethod
