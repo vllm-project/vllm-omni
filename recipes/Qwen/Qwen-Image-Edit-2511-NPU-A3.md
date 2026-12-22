@@ -23,20 +23,15 @@ For production memory headroom, prefer **TP2**: on 3-image workloads TP1, SP2, a
 
 ### Start the container
 
-If you plan to test all four profiles (`TP1`, `TP2`, `SP2`, and `SP4`), mount four dies up front so you do not recreate the container when scaling out:
-
-```bash
---device /dev/davinci0 --device /dev/davinci1 --device /dev/davinci2 --device /dev/davinci3
-```
-
-The default single-die TP1 command on the host uses one die (`davinci0`):
+Mount four free dies (check with `npu-smi`) so TP1, TP2, SP2, and SP4 can all run in the same container via `ASCEND_RT_VISIBLE_DEVICES`; for TP1 only, a single `--device /dev/davinci0` is enough.
 
 ```bash
 export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
 
 docker run --rm --name vllm-omni-npu --shm-size=64g \
-  --device /dev/davinci0 --device /dev/davinci_manager \
-  --device /dev/devmm_svm --device /dev/hisi_hdc \
+  --device /dev/davinci0 --device /dev/davinci1 \
+  --device /dev/davinci2 --device /dev/davinci3 \
+  --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
   -v /usr/local/dcmi:/usr/local/dcmi -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
   -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
   -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
@@ -94,26 +89,9 @@ Repeat `-F 'image=@...'` to pass up to 4 condition images.
 | SP2 | `0,1` | 2 | `--ulysses-degree 2 --ulysses-mode strict` |
 | SP4 | `0,1,2,3` | 4 | `--ulysses-degree 4 --ulysses-mode strict` |
 
-All profiles add `--vae-use-tiling`. Use `npu-smi` to pick free dies, set `ASCEND_RT_VISIBLE_DEVICES`, and ensure the container mounts the matching `--device /dev/davinciN` flags.
+All profiles add `--vae-use-tiling`.
 
-Complete SP4 example. On the host, start a container with four dies mounted:
-
-```bash
-export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
-
-docker run --rm --name vllm-omni-npu-sp4 --shm-size=64g \
-  --device /dev/davinci0 --device /dev/davinci1 \
-  --device /dev/davinci2 --device /dev/davinci3 \
-  --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
-  -v /usr/local/dcmi:/usr/local/dcmi -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-  -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
-  -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
-  -v /etc/ascend_install.info:/etc/ascend_install.info \
-  -v "$HOME/.cache/huggingface:/root/.cache/huggingface" \
-  -v /data:/data -p 8091:8091 -it "$IMAGE" bash
-```
-
-Then launch the SP4 server inside the container:
+Reuse the container started above (it already mounts `davinci0`–`davinci3`); inside it, launch the SP4 server:
 
 ```bash
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
