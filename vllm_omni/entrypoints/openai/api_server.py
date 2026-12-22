@@ -2153,20 +2153,6 @@ async def live_sessions_websocket(websocket: WebSocket):
     await serve_live_session(websocket)
 
 
-@router.websocket("/v1/duplex")
-async def duplex_websocket(websocket: WebSocket):
-    """Alias of ``/v1/realtime?duplex=1``: the same Realtime duplex session protocol."""
-    if await _reject_multi_api_duplex(websocket):
-        return
-    handler = getattr(websocket.app.state, "openai_serving_duplex", None)
-    if handler is None:
-        await websocket.accept()
-        await websocket.send_json({"type": "error", "error": "Duplex API is not available", "code": "unsupported"})
-        await websocket.close()
-        return
-    await handler.handle_realtime_session(websocket)
-
-
 @router.websocket("/v1/realtime/robot/openpi")
 async def realtime_robot_openpi(websocket: WebSocket):
     """WebSocket endpoint for robot policy inference via OpenPI messages."""

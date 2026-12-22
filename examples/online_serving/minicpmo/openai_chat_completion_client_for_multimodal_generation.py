@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """OpenAI chat-completions client for MiniCPM-o 4.5 online serving.
 
 Thin wrapper around the shared multimodal client helpers, with MiniCPM-specific
@@ -12,9 +12,11 @@ import base64
 import concurrent.futures
 import os
 import sys
+from contextlib import ExitStack
 
 from openai import OpenAI
 
+from vllm_omni.utils.pcm_wave import open_streaming_wav
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 # Reuse prompt builders / URL helpers from the shared online client.
@@ -125,26 +127,32 @@ def run_multimodal_generation(args, client: OpenAI) -> None:
     else:
         printed_content = False
         for chat_completion in chat_completions:
-            for chunk in chat_completion:
-                for choice in chunk.choices:
-                    if hasattr(choice, "delta"):
-                        content = getattr(choice.delta, "content", None)
-                    else:
-                        content = None
+            # Each choice is one WAV stream: header + PCM, then PCM only.
+            audio_files = {}
+            with ExitStack() as audio_stack:
+                for chunk in chat_completion:
+                    for choice in chunk.choices:
+                        if hasattr(choice, "delta"):
+                            content = getattr(choice.delta, "content", None)
+                        else:
+                            content = None
 
-                    if getattr(chunk, "modality", None) == "audio" and content:
-                        audio_data = base64.b64decode(content)
-                        request_id = getattr(chunk, "id", None)
-                        audio_file_path = make_audio_output_filename(request_id=request_id, index=count)
-                        with open(audio_file_path, "wb") as f:
-                            f.write(audio_data)
-                        print(f"\nAudio saved to {audio_file_path}")
-                        count += 1
-                    elif getattr(chunk, "modality", None) == "text":
-                        if not printed_content:
-                            printed_content = True
-                            print("\ncontent:", end="", flush=True)
-                        print(content, end="", flush=True)
+                        if getattr(chunk, "modality", None) == "audio" and content:
+                            audio_data = base64.b64decode(content)
+                            if choice.index not in audio_files:
+                                request_id = getattr(chunk, "id", None)
+                                audio_file_path = make_audio_output_filename(request_id=request_id, index=count)
+                                audio_files[choice.index] = audio_stack.enter_context(
+                                    open_streaming_wav(audio_file_path)
+                                )
+                                print(f"\nAudio saved to {audio_file_path}")
+                                count += 1
+                            audio_files[choice.index].write(audio_data)
+                        elif getattr(chunk, "modality", None) == "text":
+                            if not printed_content:
+                                printed_content = True
+                                print("\ncontent:", end="", flush=True)
+                            print(content, end="", flush=True)
 
 
 def parse_args():
