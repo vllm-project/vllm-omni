@@ -102,6 +102,20 @@ def _partial_plan(rid, text):
     return PartialStageForward(output=duplex._StageView(request_id=rid, text=text), is_final_update=False)
 
 
+def _refresh_request(orch, state, fence):
+    orch.ensure_request(
+        DuplexStageRequestContext(
+            request_id=state.request_id,
+            session_id=duplex.SESSION_ID,
+            fence=fence,
+            stage_id=0,
+            final_stage_id=state.final_stage_id,
+            config_generation=state.config_generation,
+            sampling_params=tuple(state.sampling_params_list),
+        )
+    )
+
+
 async def _held_partial_forward(
     monkeypatch,
     backend,
@@ -195,17 +209,7 @@ async def _held_partial_forward(
             session.complete_model_turn(old_fence.turn_id)
             assert session.accepted_fence == new_fence
         if advance and supersede != "session":
-            orch.ensure_request(
-                DuplexStageRequestContext(
-                    request_id=rid,
-                    session_id=duplex.SESSION_ID,
-                    fence=new_fence,
-                    stage_id=0,
-                    final_stage_id=state.final_stage_id,
-                    config_generation=state.config_generation,
-                    sampling_params=tuple(state.sampling_params_list),
-                )
-            )
+            _refresh_request(orch, state, session.accepted_fence)
             assert orch.request_states[rid] is state and state.fence == new_fence
         if supersede == "epoch":
             session.epoch += 1
@@ -428,6 +432,98 @@ async def test_session_advance_stops_new_partial_work(monkeypatch, backend, boun
         assert session.accepted_fence.turn_id > state.fence.turn_id
         assert prewarm.await_count == int(boundary == "prewarm")
         forward.assert_not_awaited()
+    finally:
+        await orch.session_manager.shutdown()
+
+
+@pytest.mark.parametrize("entry", [False, True], ids=["restart", "entry"])
+@pytest.mark.parametrize("receiver", [1, 2])
+async def test_turn_change_inside_prewarm_aborts_accepted_receiver(monkeypatch, backend, entry, receiver):
+    monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
+    orch, clients, rpc, _ = duplex._build(stages=3)
+    try:
+        await duplex._open(orch, rpc)
+        rid = duplex._stage0_request_id()
+        session = orch.session_manager.get(duplex.SESSION_ID)
+        orch.async_chunk = entry
+        if not entry:
+            await duplex._submit(orch, duplex._append_audio())
+        orch.async_chunk = True
+        monkeypatch.setattr(orch, "_stage_receives_async_chunks", lambda stage: stage > 0)
+        send = clients[receiver].add_request_async
+
+        async def advance_after_send(*args, **kwargs):
+            await send(*args, **kwargs)
+            session.complete_model_turn(session.turn_id)
+
+        monkeypatch.setattr(clients[receiver], "add_request_async", advance_after_send)
+        state = orch.request_states[rid]
+        if entry:
+            await duplex._submit(orch, duplex._append_audio())
+        else:
+            state.finished_stage_ids.add(1)
+            await orch._submit_partial_stage_forward(
+                _partial_plan(rid, "OLD"), source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
+            )
+        assert len(clients[1].add_request_calls) == 1
+        assert clients[1].abort_calls == [[rid]]
+        assert len(clients[2].add_request_calls) == int(receiver == 2)
+        assert clients[2].abort_calls == ([[rid]] if receiver == 2 else [])
+        if entry:
+            assert clients[0].abort_calls == [[rid]]
+            assert rid not in orch.request_states
+            return
+        for stage in (1, 2):
+            assert stage not in state.stage_submit_ts and stage not in state.stage_fences
+            assert not session.stage_request_submitted(stage, rid)
+        monkeypatch.setattr(clients[receiver], "add_request_async", send)
+        _refresh_request(orch, state, session.accepted_fence)
+        assert await orch._prewarm_async_chunk_stages(rid, SimpleNamespace(prompt_token_ids=[0]), state)
+        assert len(clients[1].add_request_calls) == 2
+        assert len(clients[2].add_request_calls) == receiver
+        assert state.stage_fences[1] == state.stage_fences[2] == session.accepted_fence
+    finally:
+        await orch.session_manager.shutdown()
+
+
+@pytest.mark.parametrize("deferred", [False, True], ids=["entry", "deferred"])
+async def test_stale_closing_plan_restarts_before_next_turn(monkeypatch, backend, deferred):
+    monkeypatch.setenv("OMNI_CONTROL_BACKEND", backend)
+    orch, clients, rpc, _ = duplex._build(stages=2)
+    try:
+        orch.async_chunk = True
+        monkeypatch.setattr(orch, "_stage_receives_async_chunks", lambda stage: stage == 1)
+        await duplex._open(orch, rpc)
+        await duplex._submit(orch, duplex._append_audio())
+        rid = duplex._stage0_request_id()
+        state = orch.request_states[rid]
+        session = orch.session_manager.get(duplex.SESSION_ID)
+        assert state.stage_fences[1] == state.fence
+        plan = replace(_partial_plan(rid, "LAST"), source_stage_id=0, queue_close_after=True)
+        forward = AsyncMock()
+        monkeypatch.setattr(orch, "_forward_to_next_stage", forward)
+
+        async def advance(*args):
+            session.complete_model_turn(state.fence.turn_id)
+
+        if deferred:
+            monkeypatch.setattr(orch.plugin, "plan_partial_stage_output", lambda *args: plan)
+            monkeypatch.setattr(orchestrator_module.Orchestrator, "_route_output", advance)
+            await orch._route_output(1, 0, plan.output, state, None)
+        else:
+            await advance()
+            await orch._submit_partial_stage_forward(
+                plan, source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
+            )
+        forward.assert_not_awaited()
+        _refresh_request(orch, state, session.accepted_fence)
+        await orch._submit_partial_stage_forward(
+            _partial_plan(rid, "NEW"), source_stage_id=0, is_final_update=False, replica_id=0, req_state=state
+        )
+        assert clients[1].abort_calls == [[rid]]
+        assert len(clients[1].add_request_calls) == 2
+        assert state.stage_fences[1] == session.accepted_fence
+        forward.assert_awaited_once()
     finally:
         await orch.session_manager.shutdown()
 

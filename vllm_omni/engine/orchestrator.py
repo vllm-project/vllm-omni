@@ -4474,6 +4474,51 @@ class OrchestratorBase:
         del stage_id
         return bool(getattr(entry_request, "resumable", req_state.streaming.enabled))
 
+    async def _submit_prewarm_stage(
+        self,
+        identity: SubmissionIdentity,
+        stage_id: int,
+        state: OrchestratorRequestState,
+        request: Any,
+        kwargs: dict[str, Any],
+    ) -> bool:
+        """Track an accepted placeholder even when its turn ends during the send."""
+        pool = self.stage_pools[stage_id]
+        lock = self._streaming_forward_lock(state, stage_id)
+        stage_guard: asyncio.Lock | nullcontext[None] = lock or nullcontext()
+        replica_id: int | None = None
+
+        async def send() -> None:
+            nonlocal replica_id
+            replica_id = await pool.submit_initial(identity.request_id, state, request, **kwargs)
+
+        async with stage_guard:
+            if lock is not None and (
+                not self._forward_current(state, identity, stage_id, lock)
+                or not self._forward_turn_current(state, identity)
+            ):
+                return False
+            submitted = await self._dispatch_or_fail_request(
+                send,
+                stage_id=stage_id,
+                req_id=identity.request_id,
+                owner=(state, identity),
+                operation="async-chunk prewarm",
+            )
+            if not submitted and (lock is None or replica_id is None):
+                return False
+            if not self._commit_stage_submission(
+                identity,
+                stage_id,
+                replica_id if replica_id is not None else 0,
+                state,
+                pool,
+                already_submitted=False,
+                forward_lock=lock,
+            ):
+                return False
+            return self._forward_turn_current(state, identity)
+
     async def _prewarm_async_chunk_stages(
         self,
         request_id: str,
@@ -4499,7 +4544,7 @@ class OrchestratorBase:
         entry_stage_id = req_state.entry_stage_id
         if req_state.final_stage_id <= entry_stage_id:
             return True
-        if not self._registration_current(req_state, identity):
+        if not self._forward_turn_current(req_state, identity):
             return False
 
         prompt_token_ids = getattr(entry_request, "prompt_token_ids", None)
@@ -4533,7 +4578,7 @@ class OrchestratorBase:
 
         policy = self._stage_graph()
         for next_stage_id in policy.prewarm_stages(entry_stage_id, req_state.final_stage_id):
-            if not self._registration_current(req_state, identity):
+            if not self._forward_turn_current(req_state, identity):
                 return False
             next_pool = self.stage_pools[next_stage_id]
             params = req_state.sampling_params_list[next_stage_id]
@@ -4565,24 +4610,9 @@ class OrchestratorBase:
             _t_submit_start = _time.perf_counter()
 
             if next_pool.stage_type == "diffusion":
-                submit_kwargs = self._diffusion_submit_kwargs(
-                    request_id,
-                    next_stage_id - 1,
-                    self.stage_metadata[next_stage_id],
-                    req_state,
-                )
-                submitted = await self._dispatch_or_fail_request(
-                    lambda: next_pool.submit_initial(
-                        request_id,
-                        req_state,
-                        req_state.prompt,
-                        submit_kwargs=submit_kwargs,
-                        **route_kwargs,
-                    ),
-                    stage_id=next_stage_id,
-                    req_id=identity.request_id,
-                    owner=(req_state, identity),
-                    operation="async-chunk prewarm",
+                request = req_state.prompt
+                route_kwargs["submit_kwargs"] = self._diffusion_submit_kwargs(
+                    request_id, next_stage_id - 1, self.stage_metadata[next_stage_id], req_state
                 )
             else:
                 from vllm_omni.distributed.omni_connectors.adapter import compute_talker_prompt_ids_length
@@ -4672,39 +4702,14 @@ class OrchestratorBase:
                     next_stage_id - 1, request_id=request_id, req_state=req_state
                 )
                 request.external_req_id = request.request_id
-                submitted = await self._dispatch_or_fail_request(
-                    lambda: next_pool.submit_initial(
-                        request_id,
-                        req_state,
-                        request,
-                        prompt_text=None,
-                        **route_kwargs,
-                    ),
-                    stage_id=next_stage_id,
-                    req_id=identity.request_id,
-                    owner=(req_state, identity),
-                    operation="async-chunk prewarm",
-                )
+                route_kwargs["prompt_text"] = None
 
-            if not submitted:
-                return False
-
-            # The guard swallows submit_initial's return value; the pool binding
-            # it recorded carries the same replica.
-            bound_replica_id = next_pool.get_bound_replica_id(request_id)
-            if not self._commit_stage_submission(
-                identity,
-                next_stage_id,
-                bound_replica_id if bound_replica_id is not None else 0,
-                req_state,
-                next_pool,
-                already_submitted=False,
-            ):
+            if not await self._submit_prewarm_stage(identity, next_stage_id, req_state, request, route_kwargs):
                 return False
 
             if req_state.pending_upstream_first_audio is not None or req_state.upstream_first_audio:
                 await self._flush_upstream_first_audio(req_state)
-                if not self._registration_current(req_state, identity):
+                if not self._forward_turn_current(req_state, identity):
                     return False
 
             # async_chunk pre-submit fires per stage edge (N-1 -> N). Source

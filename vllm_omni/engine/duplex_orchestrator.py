@@ -1120,7 +1120,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             prewarmed = await self._prewarm_async_chunk_stages(
                 context.request_id, request, request_state, submission=identity
             )
-            if not prewarmed:
+            if not prewarmed and (
+                not self._registration_current(request_state, identity)
+                or self._forward_turn_current(request_state, identity)
+            ):
                 raise RuntimeError(
                     f"async-chunk prewarm failed or was superseded for duplex request {context.request_id}"
                 )
@@ -1236,7 +1239,20 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         """
         guard = self._capture_registration(req_state)
         target_stage = self._resolve_next_stage_id(source_stage_id, plan.target_stage_id)
-        if not self._forward_turn_current(req_state, guard):
+
+        def can_continue(chunk: PartialStageForward, target: int, final: bool) -> bool:
+            if self._forward_turn_current(req_state, guard):
+                return True
+            if (
+                (chunk.queue_close_after or final)
+                and isinstance(req_state, DuplexOrchestratorRequestState)
+                and guard.owns_registration(self, req_state)
+                and req_state.stage_fences.get(target) == guard.fence
+            ):
+                req_state.restart_stages.add(target)
+            return False
+
+        if not can_continue(plan, target_stage, is_final_update):
             return
         if self._partial_forward_restarts(target_stage, req_state):
             # Resumable upstream stage (e.g. Fish Thinker) starting a new turn after
@@ -1251,13 +1267,18 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
                 if self._isolates_draining_requests() and isinstance(req_state, DuplexOrchestratorRequestState):
                     self._bind_downstream_workers(req_state, target_stage)
+                reset_lock = self._streaming_forward_lock(req_state, target_stage)
                 prewarmed = await self._prewarm_async_chunk_stages(
                     req_state.request_id,
                     _SimpleNamespace(prompt_token_ids=[0]),
                     req_state,
                     submission=guard,
                 )
-                if not prewarmed or not self._forward_turn_current(req_state, guard):
+                if not self._forward_turn_current(req_state, guard):
+                    if reset_lock is not None and self._forward_current(req_state, guard, target_stage, reset_lock):
+                        await self.abort_downstream_stages(req_state.request_id, from_stage_id=target_stage)
+                    return
+                if not prewarmed:
                     return
 
         async def submit(chunk: PartialStageForward, source: int, final: bool) -> bool:
@@ -1276,15 +1297,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             )
             if lock is not None and not self._forward_current(req_state, guard, target, lock):
                 return False
-            if self._forward_turn_current(req_state, guard):
-                return True
-            if (
-                (chunk.queue_close_after or final)
-                and isinstance(req_state, DuplexOrchestratorRequestState)
-                and req_state.stage_fences.get(target) == guard.fence
-            ):
-                req_state.restart_stages.add(target)
-            return False
+            return can_continue(chunk, target, final)
 
         if not await submit(plan, source_stage_id, is_final_update):
             return
@@ -1355,7 +1368,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             await super()._route_output(stage_id, replica_id, output, req_state, stage_metrics)
         finally:
             req_state.skip_legacy_stage_forward = False
-        if deferred is not None and self._forward_turn_current(req_state, guard):
+        if deferred is not None and self._registration_current(req_state, guard):
             plan, source_stage_id, is_final_update = deferred
             await self._submit_partial_stage_forward(
                 plan,
@@ -1493,7 +1506,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                     req_state.routed_final_finished = False
                     req_state.pending_perf_chunks.pop(stage_idx, None)
                     req_state.stage_output_chunks.pop(stage_idx, None)
-                    req_state.stage_fences.pop(stage_idx, None)
+                    fence = req_state.stage_fences.pop(stage_idx, None)
+                    if fence is not None:
+                        _, runner = self._session_target(req_state)
+                        if runner is not None:
+                            runner.session.release_stage_request(stage_idx, request_id, fence=fence)
                     req_state.restart_stages.discard(stage_idx)
                     req_state.forward_locks.pop(stage_idx, None)
         if failure is not None:

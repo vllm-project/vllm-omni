@@ -101,8 +101,10 @@ the old forward. A downstream reset discards a pending build or waits for
 an in-flight send before aborting its worker. The lock covers one request
 and destination stage.
 
-Follow-ups, prewarming and error attribution still require the original
-turn, even if the session advances before the request state is refreshed.
+Starting another prewarm, follow-up or deferred sentence and attributing
+an error require the original turn, even before the request state is
+refreshed. A stale prewarm stops at the receiver that accepted its last
+placeholder. The reset or entry cleanup aborts the accepted workers.
 If a turn ends during a final send or before a queued close can run, the
 next partial forward resets the old stream before submitting new text.
 A slow worker send can delay a reset for that stage. The [submission tests](../../tests/rust/integration/test_submit_fence.py)

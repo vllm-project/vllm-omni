@@ -407,6 +407,12 @@ class DuplexEngineSession:
         resource.fence = fence
         resource.submitted = True
 
+    def release_stage_request(self, stage_id: int, request_id: str, *, fence: DuplexFence) -> None:
+        key = (stage_id, request_id)
+        resource = self.request_resources.get(key)
+        if resource is not None and resource.fence == fence:
+            del self.request_resources[key]
+
     def stage_request_submitted(self, stage_id: int, request_id: str) -> bool:
         resource = self.request_resources.get((stage_id, request_id))
         return resource is not None and resource.submitted
