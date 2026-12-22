@@ -4664,7 +4664,7 @@ async def test_stale_epoch_append_does_not_own_request_start() -> None:
 class _ScriptedDetector:
     """A turn detector that answers each appended chunk with a pre-decided result."""
 
-    def __init__(self, results: list[object]) -> None:
+    def __init__(self, results: Sequence[object]) -> None:
         self._results = list(results)
         self.resets = 0
 
@@ -4685,22 +4685,23 @@ class _ScriptedDetector:
         self.resets += 1
 
 
-def _speech_then_stop() -> _ScriptedDetector:
+def _speech_then_stop(*, continuation: bool = False) -> _ScriptedDetector:
     from vllm_omni.engine.duplex.turn_detection import TurnDetectionResult
 
-    return _ScriptedDetector(
-        [
-            TurnDetectionResult(is_speech=True, speech_active=True, speech_started=True, speech_probability=0.9),
-            TurnDetectionResult(
-                is_speech=False,
-                speech_active=False,
-                speech_stopped=True,
-                speech_probability=0.05,
-                should_commit=True,
-                create_response=True,
-            ),
-        ]
+    results = [TurnDetectionResult(is_speech=True, speech_active=True, speech_started=True, speech_probability=0.9)]
+    if continuation:
+        results.append(TurnDetectionResult(is_speech=True, speech_active=True))
+    results.append(
+        TurnDetectionResult(
+            is_speech=False,
+            speech_active=False,
+            speech_stopped=True,
+            speech_probability=0.05,
+            should_commit=True,
+            create_response=True,
+        )
     )
+    return _ScriptedDetector(results)
 
 
 def _final_submissions(h: Harness) -> list[object]:
@@ -4750,6 +4751,58 @@ async def test_server_vad_speech_stopped_still_commits_a_turn_mode_session() -> 
         committed = find(events, "input_audio_buffer.committed")
         assert "realtime_event_id" not in committed.details
         assert len(_final_submissions(h)) == 1, "the detector's stop commits the turn and starts the response"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tail_ms", "frames_before_speech"), [(0, False), (200, False), (1000, False), (0, True)])
+async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
+    tail_ms: int, frames_before_speech: bool
+) -> None:
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
+
+    h = await open_harness(
+        auto_response=False, plugin=AuraDuplexPlugin(_fake_encode_audio), model="aura", stage_count=4
+    )
+    try:
+        h.session.config.overlap_policy = "barge_in_on_speech"
+        detector = _speech_then_stop(continuation=bool(tail_ms))
+        h.runner.control._detector = detector
+        image = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(image, format="PNG")
+        frame = b64(image.getvalue())
+        mic = replace(append_audio(samples=3200, event_id="first"), video_frames=(frame,))
+        observation = commands.AppendAudio(video_frames=(frame, frame), is_speech=False)
+        if frames_before_speech:
+            await h.run(observation)
+        started = find(await h.run(mic), "input_audio_buffer.speech_started")
+        if not frames_before_speech:
+            await h.run(observation)
+        events = await h.run(commands.Commit(is_speech=False, create_response=True, event_id="idle"))
+        ack = find(events, "input_audio_buffer.committed")
+        assert ack.details["realtime_event_id"] == "idle"
+        assert ack.details.get("no_response") is True
+        assert "response.created" not in types(events)
+        assert not h.port.submissions
+        frame_count = 1 if frames_before_speech else 2
+        assert h.session.pending_input_bytes == len(mic.audio) + frame_count * len(frame)
+        assert detector.resets == 0
+
+        tail = pcm_f32(tail_ms * 16)
+        if tail_ms:
+            await h.run(replace(mic, audio=tail, event_id="last"))
+        events = await h.run(replace(mic, audio=pcm_f32(8000, value=0.0), event_id="pause"))
+        spoken = find(events, "input_audio_buffer.committed")
+        assert spoken.item_id == started.item_id
+        assert spoken.details["input_event_id"] == ("last" if tail_ms else "first")
+        assert types(events).count("response.created") == 1
+        assert len(h.port.submissions) == 1
+        audio, _ = h.port.submissions[0].prompt["multi_modal_data"]["audio"]
+        assert audio.tobytes() == mic.audio + tail
+        assert not h.runner.model_state.audio_buffer.has_pending()
     finally:
         await close_harness(h)
 

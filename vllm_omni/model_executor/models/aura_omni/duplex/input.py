@@ -114,7 +114,7 @@ class AuraPcmAppendBuffer(PcmAppendBuffer):
         if fmt != "pcm_f32le" or not isinstance(sample_rate_hz, int) or not isinstance(audio, str):
             self._had_speech = self._had_speech or bool(payload.get("is_speech", False))
             if had_frames:
-                self._last_append_vision_only = True
+                self._last_append_vision_only = not payload.get("speech_active")
             return None
 
         try:

@@ -174,7 +174,10 @@
           (event.type === 'response.done' && event.response?.status === 'cancelled'))) {
         return { kind: 'interrupt', responseId: event.response_id || event.response?.id || null };
       }
-      if (vad && event.type === 'input_audio_buffer.committed') return { kind: 'begin' };
+      if (vad && event.type === 'input_audio_buffer.committed') {
+        if (event.event?.no_response === true) return { kind: 'commit-settled', eventId: event.event.realtime_event_id };
+        return { kind: 'begin' };
+      }
       if (event.type === 'response.listen') return { kind: 'listen' };
       // A call-only response: the UI server runs the tool and sends the
       // result + response.create, so this done must not reopen vision-follow.

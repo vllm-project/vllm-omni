@@ -1150,7 +1150,7 @@ test('AURA vision-follow and PTT commits stamp unique event ids', async () => {
   await app.ui.stopSession({ terminal: false });
 });
 
-test('AURA VAD idle vision-follow commits stamp unique event ids', async () => {
+test('AURA VAD settles a late idle commit without locking vision or ending speech', async () => {
   const app = shell('aura-ptt', 'vad');
   app.elements.get('cameraPreview').videoWidth = 64;
   app.elements.get('cameraPreview').videoHeight = 64;
@@ -1162,6 +1162,15 @@ test('AURA VAD idle vision-follow commits stamp unique event ids', async () => {
   const first = app.sockets[0].sent.filter((event) => event.type === 'input_audio_buffer.commit').at(-1);
   assert.equal(first.event_id, 'web-commit-1');
   assert.equal(first.is_speech, false);
+  await app.ui.handleEvent({ type: 'input_audio_buffer.speech_started' });
+  await app.ui.handleEvent({
+    type: 'input_audio_buffer.committed',
+    event: { no_response: true, realtime_event_id: first.event_id },
+  });
+  assert.equal(app.ui.state().userVadActive, true);
+  assert.equal(app.ui.state().visionTurnLocked, false);
+  assert.equal(app.ui.state().assistantActive, false);
+  await app.ui.handleEvent({ type: 'input_audio_buffer.cleared' });
   app.ui.setPendingFrame('IDLE3');
   app.ui.flushCapture();
   app.ui.setPendingFrame('IDLE4');

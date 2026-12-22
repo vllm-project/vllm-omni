@@ -2273,7 +2273,8 @@ class DuplexSessionRunner:
         if video_only:
             payload["format"] = fmt
             payload["sample_rate_hz"] = sample_rate_hz
-            payload["is_speech"] = False
+            if self.control.vad_turn_in_progress():
+                payload["speech_active"] = True
         else:
             payload["audio"] = audio
             payload["format"] = fmt
@@ -4165,6 +4166,11 @@ class DuplexSessionRunner:
         model_state.audio_buffer.clear()
         session.release_buffered_input_bytes()
         model_state.clear_committed_audio()
+        self._acknowledge_empty_commit(event_id=event_id)
+        self._emit_silence_or_noise_listen()
+
+    def _acknowledge_empty_commit(self, *, event_id: object, item_id: object = None) -> None:
+        session = self.session
         self.emit(
             {
                 "type": "input.committed",
@@ -4175,9 +4181,9 @@ class DuplexSessionRunner:
                 "is_speech": False,
                 "no_response": True,
                 **({"realtime_event_id": event_id} if event_id is not None else {}),
+                **({"realtime_item_id": item_id} if item_id is not None else {}),
             }
         )
-        self._emit_silence_or_noise_listen()
 
     async def _on_commit(self, event: dict[str, object]) -> None:
         session = self.session
@@ -4208,6 +4214,9 @@ class DuplexSessionRunner:
         # Pure silence with nothing buffered: drop and keep listening.
         # Pending silent+video (or an explicit create_response) must flush.
         if event_type == "input_audio_buffer.commit" and event.get("is_speech") is False:
+            if self.control.vad_turn_in_progress():
+                self._acknowledge_empty_commit(event_id=event.get("realtime_event_id"), item_id=realtime_item_id)
+                return
             has_pending_turn = (
                 model_state.input_since_commit
                 or model_state.audio_buffer.has_pending()
