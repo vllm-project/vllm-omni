@@ -108,7 +108,11 @@ configuration contract; they may still select native attention at execution.
 
 For ROCm `FLASH_ATTN`, explicit `fp8` selects the AITER per-tensor path for
 dense BSHD inputs. It uses separate scalar descales for Q, K and V
-and restores the caller's dtype before projection. Causal attention is bottom-right aligned and requires at least as many keys as queries.
+and restores the caller's dtype before projection. Causal attention requires
+at least as many keys as queries. The bottom-right mask allows query `i`
+to attend to keys `j <= i + kv_len - q_len` with zero-based indices.
+For 128 queries and 192 keys, the first query can attend to keys 0 through 64
+and the last query can attend to all 192 keys.
 D128 uses separate rotation and quantization so that the per-tensor scale
 comes from the stored BF16 or FP16 values supplied to the quantizer. AITER's
 `quantize_fp8_rotated` computes partial maxima during rotation. Before switching
