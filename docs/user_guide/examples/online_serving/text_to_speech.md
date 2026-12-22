@@ -18,8 +18,7 @@ For the full list of supported architectures across all modalities, see
 | --- | --- | --- | --- | --- | --- |
 | AuK / AuK-Flash | assembled local bundle | ✓ (`ref_audio`) | HTTP audio after full generation | — | — |
 | CosyVoice3 | `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | — | — |
-| Chatterbox Turbo / Original | `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox` | ✓ (`ref_audio`, no transcript) | ✓ (PCM / WAV + WebSocket) | built-in `default` or uploaded audio | ✓ |
-| Fish Audio Drama 3 | `fishaudio/drama-3` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | speaker and event tags in `input` | — |
+| Chatterbox Original | `ResembleAI/chatterbox` | ✓ (`ref_audio`, no transcript) | ✓ (PCM / WAV + WebSocket) | built-in `default` or uploaded audio | ✓ |
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | — | ✓ |
 | Gepard-1.0 | `nineninesix/gepard-1.0` | — (zero-shot default voice) | ✓ (PCM / WAV stream) | `default` only | — |
 | higgs-audio v2 | `bosonai/higgs-audio-v2-generation-3B-base` | ✓ (`ref_audio`+`ref_text`) | ✓ (codec_streaming) | — | — |
@@ -29,25 +28,25 @@ For the full list of supported architectures across all modalities, see
 | VoxCPM2 | `openbmb/VoxCPM2` | ✓ | ✓ (AudioWorklet via gradio) | — | ✓ |
 | Voxtral TTS | `mistralai/Voxtral-4B-TTS-2603` | ✓ (gated upstream) | ✓ | ✓ (presets) | ✓ |
 
+For the earlier Fish Audio deployment, see [Drama 3](#fish-audio-drama-3).
+
 For offline inference of any of these models, see the [offline TTS hub](https://github.com/vllm-project/vllm-omni/tree/main/examples/offline_inference/text_to_speech/README.md).
 
-## Chatterbox Turbo and Original
+## Chatterbox Original
 
 Two-stage English speech synthesis at 24 kHz, with a built-in voice or a single
 reference recording. No reference transcript is needed. Install the conditioning
 extra with `uv pip install -e '.[chatterbox]'`.
 
 ```bash
-vllm-omni serve ResembleAI/chatterbox-turbo --omni --port 8091
-# Use ResembleAI/chatterbox for Original.
+vllm-omni serve ResembleAI/chatterbox --omni --port 8091
 ```
 
 Use the common curl/SDK and PCM streaming clients above with `voice: default`,
-or supply `ref_audio` as a data URL. Both use the shared one-second minimum;
-Turbo repeats a clip of five seconds or less until it is longer, where
-upstream refuses it. Both expose WAV/PCM/MP3/FLAC
-non-streaming responses and PCM/WAV streaming. Original additionally accepts
-`extra_params: {exaggeration: 0.5, cfg_weight: 0.5}`; Turbo rejects those controls.
+or supply `ref_audio` as a data URL. Original uses the shared one-second
+minimum, exposes WAV/PCM/MP3/FLAC
+non-streaming responses and PCM/WAV streaming, and accepts
+`extra_params: {exaggeration: 0.5, cfg_weight: 0.5}`.
 
 For browser playback, install `vllm-omni[demo]` and run the shared
 [speech streaming player](https://github.com/vllm-project/vllm-omni/tree/main/apps/tts_streaming_player/README.md):
@@ -197,7 +196,7 @@ The optimized profile is not a universal hardware configuration. Its packed Flow
 
 The H200 default targets streaming throughput at C32/C64. It changes sampling from RAS to standard (temperature 0.7, top-p 0.8, top-k 20, repetition penalty 1.21); output lengths and quality can differ. HiFT captures a recurring exact shape on its third use, which adds latency to that request, and its graph pool needs memory headroom beyond the engine reservations. This profile is not a claim of optimal first-audio latency at low concurrency. Pass `--deploy-config cosyvoice3.yaml` to retain the previous configuration, or `--deploy-config <path>` to select another profile.
 
-Compatibility note: explicitly selecting `cosyvoice3_full_response.yaml` or `cosyvoice3_packed_streaming.yaml` now enables packed Flow and batched HiFT on non-Hopper GPUs with supported FA2, where these optimizations previously fell back to stock Flow. This changes memory use and numerical behavior. FA2 serving was validated on a 96 GB RTX PRO 6000 Blackwell and a 32 GiB Ada instance, with Stage 0 using `model_runner: v1` in both cases. Other configurations, including 16/24 GiB cards, need separate validation. If the optimized profile causes memory pressure, pass `--deploy-config cosyvoice3.yaml` to use the generic profile. Pinning `COSYVOICE3_PACKED_ATTENTION_BACKEND` selects an attention backend; it does not reduce the profile's memory requirements.
+Compatibility note: explicitly selecting `cosyvoice3_full_response.yaml` or `cosyvoice3_packed_streaming.yaml` now enables packed Flow and batched HiFT on non-Hopper GPUs with supported FA2, where these optimizations previously fell back to stock Flow. This changes memory use and numerical behavior. FA2 serving was validated on a 96 GB RTX PRO 6000 Blackwell and a 32 GiB Ada instance, with Stage 0 using Model Runner V1 in both cases. Other configurations, including 16/24 GiB cards, need separate validation. If the optimized profile causes memory pressure, pass `--deploy-config cosyvoice3.yaml` to use the generic profile. Pinning `COSYVOICE3_PACKED_ATTENTION_BACKEND` selects an attention backend; it does not reduce the profile's memory requirements.
 
 Pass `--no-async-chunk` (or `NO_ASYNC_CHUNK=1 ./cosyvoice3/run_server.sh`) for the legacy synchronous path; use `--deploy-config cosyvoice3.yaml` alongside it when selecting that path on H200.
 
@@ -254,6 +253,20 @@ they are not silently recovered in the same process. `ASCEND_LAUNCH_BLOCKING=1`
 is incompatible with this graph mode. The generic deploy YAML and non-NPU
 execution paths retain their defaults.
 
+### Optional BF16 attention in the TensorRT Flow estimator
+
+For the generic CUDA Code2Wav stage, opt in with a stage 1 HF override:
+
+```bash
+vllm serve FunAudioLLM/Fun-CosyVoice3-0.5B-2512 --omni --port 8091 \
+  --trust-remote-code --deploy-config cosyvoice3.yaml \
+  --stage-overrides '{"1": {"hf_overrides": {"cosyvoice3_trt_bf16_attention": true}}}'
+```
+
+The default is `false`. On NVIDIA GPUs with compute capability 8.0 or newer, this option rewrites mixed-precision attention in the autocast FP16 estimator ONNX before TensorRT builds its engine. BF16 keeps the exponent range needed by large attention scores and can enable TensorRT attention fusion. Existing FP16 attention and the estimator's FP16 input and output types stay unchanged. Fusion depends on the GPU, TensorRT version and graph. Check speech quality on your workload because rounding can change the waveform.
+
+The option requires `onnx` when building a new plan. BF16 plans use separate cache entries for each CFG profile. Unsupported GPUs and FP32 exports use the default TensorRT path. A failed rewrite, build or load retries the default plan. The existing PyTorch fallback still applies if TensorRT fails. The flag has no effect when TensorRT is disabled, packed Flow is selected, or `cosyvoice3_compile_dit` is enabled.
+
 ### Optional padded DiT compilation
 
 The generic CUDA Code2Wav path reads `cosyvoice3_compile_dit` from the HF overrides for stage 1.
@@ -286,7 +299,6 @@ python -m vllm_omni.entrypoints.convert_cosyvoice3_dspark \
 This packaged entry point works with wheel installations. A repository checkout with vLLM-Omni installed can also use `python tools/convert_cosyvoice3_dspark.py` with the same arguments. The conversion writes a new directory and records source and converted file hashes; it refuses to overwrite an existing directory. Keep its input embedding and output-head weights: the target Qwen decoder has a text embedding, not the drafter's speech-vocabulary embedding. Add the following fields to stage 0 in a copy of the deploy configuration, retaining the other stage and connector settings:
 
 ```yaml
-model_runner: v2
 speculative_config:
   model: /path/to/draft-speech
   method: dspark
@@ -332,6 +344,10 @@ The client supports `--api-base`, `--model`, `--text`, `--ref-audio`, `--ref-tex
 ---
 
 ## Fish Audio Drama 3
+
+On vLLM 0.34, the default profile resolves both the AR and DAC stages to Model
+Runner V2. End-to-end speech generation with this profile is unvalidated.
+The following example documents the earlier deployment.
 
 35B-total / 3B-active MoE TTS at 44.1 kHz: a Qwen3.5 MoE backbone samples one
 semantic token per frame and a codebook tower predicts the other 9 codebooks.

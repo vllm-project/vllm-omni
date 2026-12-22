@@ -119,6 +119,7 @@ def make_impl(heads=4, kv_heads=2, sparsity=0.75, block_size=(64, 64), head_size
     )
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_selected_key_numerics_and_compile(hopper):
@@ -144,6 +145,7 @@ def test_selected_key_numerics_and_compile(hopper):
     assert result.compilation_mode is CompilationMode.CUSTOM_OP
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_capability_rejections(hopper):
@@ -173,6 +175,7 @@ def test_capability_rejections(hopper):
         impl.forward_cuda(q, k.repeat_interleave(2, 2), v.repeat_interleave(2, 2))
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_full_attention_layer_prepares_inline_spec(hopper, monkeypatch):
@@ -238,8 +241,11 @@ def cuda_selector_platform(monkeypatch):
 
 @pytest.mark.cpu
 @pytest.mark.usefixtures("cuda_selector_platform")
-def test_provider_neutral_config_and_missing_adapter():
+def test_provider_neutral_config_and_missing_adapter(monkeypatch):
+    from vllm_omni.diffusion.attention.backends.flashinfer_attn import FlashInferAttentionBackend
     from vllm_omni.diffusion.attention.selector import get_attn_backend_for_role
+
+    monkeypatch.setattr(FlashInferAttentionBackend, "get_block_sparse_adapter", classmethod(lambda cls: None))
 
     cfg = AttentionConfig(
         default={
@@ -346,6 +352,7 @@ def test_pinned_provider_errors_propagate(monkeypatch, error_type):
     assert caught.value is error
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("block_size,kv_heads", [((64, 128), 2), ((128, 64), 4), ((128, 128), 2), ((256, 128), 4)])
 @torch.inference_mode()
@@ -397,6 +404,7 @@ def test_direct_larger_geometry(hopper, monkeypatch, block_size, kv_heads):
     assert observed
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_geometry_rejection_is_owned_by_strategy(hopper):
@@ -430,6 +438,7 @@ def isolated_compile_cache():
     torch.compiler.reset()
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize(
     "head_size,value_size,dtype,kv_heads",
@@ -459,6 +468,7 @@ def test_actual_request_dimensions_and_dtype(hopper, isolated_compile_cache, hea
         torch.testing.assert_close(compiled(q, k, v, metadata), actual, atol=0, rtol=0)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("compiled", [False, True])
 @torch.inference_mode()
@@ -484,6 +494,7 @@ def test_provider_rejection_propagates_during_preparation(hopper, isolated_compi
     assert "provider rejected actual request" in failed.support.reason
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("change", ["length", "strides", "dtype", "value_size", "prefix"])
 @torch.inference_mode()
@@ -512,6 +523,7 @@ def test_eager_preparation_is_specific_to_request(hopper, change):
     assert impl.resolve_execution_path(context, q, k, v, metadata).support.status is SupportStatus.SUPPORTED
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("failure_stage", ["execute", "synchronize"])
 @torch.inference_mode()
@@ -537,6 +549,7 @@ def test_preparation_failure_is_recorded_and_retryable(hopper, monkeypatch, fail
     assert impl.resolve_execution_path(context, q, k, v, None).support.status is SupportStatus.SUPPORTED
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_dynamic_compilation_does_not_specialize_prepared_geometry(hopper, isolated_compile_cache):
@@ -562,6 +575,7 @@ def test_dynamic_compilation_does_not_specialize_prepared_geometry(hopper, isola
     assert counter.frame_count == 1
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("kv_heads", [1, 2, 4])
 @torch.inference_mode()
@@ -611,6 +625,7 @@ def test_fa4_dynamic_adapter_preserves_changing_selections(hopper, isolated_comp
     assert counter.frame_count == 1
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("fullgraph", [False, True])
 @torch.inference_mode()
@@ -655,6 +670,7 @@ def test_sparse_preflight_does_not_inherit_dense_provider_capabilities():
     assert dense.supports_piecewise_spans and dense.supports_paged_kv
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("fullgraph", [False, True])
 @torch.inference_mode()
@@ -724,6 +740,7 @@ def make_padded_request(q_length=65, kv_length=1089, prefix=65):
     return q, k, v, metadata
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("q_length,kv_length,prefix", [(65, 1089, 65), (97, 2051, 0)])
 @torch.inference_mode()
@@ -755,6 +772,7 @@ def test_single_document_padding_preserves_routing_and_zeroes_tail(hopper, q_len
     assert torch.count_nonzero(extended[:, q_length:]) == 0
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_padding_preparation_uses_executed_views(hopper):
@@ -797,6 +815,7 @@ def test_padding_preparation_uses_executed_views(hopper):
     )
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("field", ["q_length", "kv_length"])
 @pytest.mark.parametrize("bad_length", [True, 1.5, 0, -1, None, "cpu_scalar", "cuda_scalar", "overflow"])
@@ -824,6 +843,7 @@ def test_padding_rejects_invalid_host_lengths(hopper, field, bad_length, monkeyp
     assert not impl._request_preparation
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize(
     "case",
@@ -882,6 +902,7 @@ def test_padding_rejects_inconsistent_or_unsupported_metadata(hopper, case, monk
     assert not impl._request_preparation
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_padding_compile(hopper, isolated_compile_cache):
@@ -913,6 +934,7 @@ def test_padding_compile(hopper, isolated_compile_cache):
     assert torch.count_nonzero(actual[:, 64:]) == 0
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_cloned_sparse_layer_requires_own_preparation(hopper):
@@ -955,6 +977,7 @@ def test_shared_compilation_boundary_is_custom_op(adapter_mode):
     assert result.compilation_mode is CompilationMode.CUSTOM_OP
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_sparse_ulysses_head_geometry_and_replicated_execution(hopper, monkeypatch):

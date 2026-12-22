@@ -160,11 +160,13 @@ def test_topology_owned_model_fields_reach_omni_model_config(monkeypatch):
     OmniEngineArgs(
         stage_id=1,
         requires_full_payload_input=True,
+        supports_resumable_speech=True,
         scheduling_metadata_adapter="pipeline.Adapter",
         worker_cls="test_connector_worker.ConnectorWorker",
     ).create_model_config()
 
     assert captured["requires_full_payload_input"] is True
+    assert captured["supports_resumable_speech"] is True
     assert captured["scheduling_metadata_adapter"] == "pipeline.Adapter"
 
 
@@ -767,7 +769,7 @@ def no_config(cls, model, **kwargs):
 def test_config_less_chatterbox_hub_id_gets_a_config_written(monkeypatch):
     monkeypatch.setattr(PretrainedConfig, "get_config_dict", classmethod(no_config))
     monkeypatch.setattr("vllm_omni.engine.arg_utils.file_or_path_exists", lambda *a, **k: False)
-    args = chatterbox_args("ResembleAI/chatterbox-turbo")
+    args = chatterbox_args("ResembleAI/chatterbox")
     try:
         # As create_model_config calls it: the model type comes from the architecture.
         args._patch_empty_hf_config(_ARCH_TO_MODEL_TYPE[args.model_arch])
@@ -802,7 +804,7 @@ def test_chatterbox_hub_config_that_exists_but_fails_to_load_is_left_alone(monke
     # The file exists but the Hub refuses it, as for a gated repository.
     monkeypatch.setattr(PretrainedConfig, "get_config_dict", classmethod(no_config))
     monkeypatch.setattr("vllm_omni.engine.arg_utils.file_or_path_exists", lambda *a, **k: True)
-    hub = chatterbox_args("ResembleAI/chatterbox-turbo")
+    hub = chatterbox_args("ResembleAI/chatterbox")
     hub._patch_empty_hf_config("chatterbox")
     assert hub.hf_config_path is None
 
@@ -845,6 +847,8 @@ DIFFUSION_NON_PARALLEL_ENGINE_ARGS = [
     ("vae_use_slicing", True),
     ("vae_use_tiling", True),
     ("vae_stack_tiles", False),
+    ("vae_tile_auto_batch", True),
+    ("vae_tile_graph", True),
     ("vae_fast_path", "channels_last"),
     ("vae_encode_fast_path", "off"),
     ("enable_multithread_weight_load", False),
@@ -949,6 +953,7 @@ DIFFUSION_PARALLEL_KNBS = [
     ("use_hsdp", True),
     ("hsdp_shard_size", 2048),
     ("hsdp_replicate_size", 2),
+    ("hsdp_shard_layers", 18),
     ("cfg_parallel_size", 2),
     ("vae_patch_parallel_size", 2),
     ("vae_parallel_mode", "spatial_shard_height"),
@@ -977,6 +982,11 @@ def test_from_cli_args_applies_diffusion_parallel_knobs():
         if knob == "use_hsdp":
             # Standalone HSDP (all other parallelism at 1) cannot
             # auto-calculate its shard size; pass one explicitly.
+            factory_kwargs["hsdp_shard_size"] = 2048
+        if knob == "hsdp_shard_layers":
+            # Partial sharding only exists under HSDP, which needs an explicit
+            # shard size when no other parallelism sets one.
+            factory_kwargs["use_hsdp"] = True
             factory_kwargs["hsdp_shard_size"] = 2048
         if knob == "ulysses_overlap_chunks":
             # The overlap runs on the copy-engine exchange.
