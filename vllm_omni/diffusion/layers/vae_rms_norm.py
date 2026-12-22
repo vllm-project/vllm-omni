@@ -58,12 +58,12 @@ def fp32_channel_norm(x: torch.Tensor, *, probe: bool = False) -> torch.Tensor:
     Without ``probe`` this is ``vector_norm(x, dim=1, dtype=float32)``, the reduction every caller used before
     the fast path existed; reference forwards keep it so their output does not depend on this module.
 
-    ``probe`` is for the fast-path bindings, whose contract is to be bitwise ``off``: reading the low-precision
+    ``probe`` is for the fast-path bindings, whose contract is to be bitwise ``off``: reading the input
     tensor directly is only exact if the backend runs the same reduction as ``F.normalize(x.float(), dim=1)``,
     so the first call per (device, dtype, shape, layout) checks that on random data and otherwise keeps the
     upcast. Under ``torch.compile`` it is always the upcast (the probe cannot be traced).
     """
-    if not probe or x.dtype is torch.float32:
+    if not probe:
         return torch.linalg.vector_norm(x, dim=1, keepdim=True, dtype=torch.float32)
     if torch.compiler.is_compiling():
         # The probe (generator, memory query, host sync) cannot be traced; the reference expression can.
@@ -82,7 +82,7 @@ def fp32_channel_norm(x: torch.Tensor, *, probe: bool = False) -> torch.Tensor:
 
 
 def kernels_allowed(x: torch.Tensor) -> bool:
-    """Allow eager CUDA/XPU kernels only when autograd and compilation are inactive."""
+    """Allow eager CUDA/XPU/MUSA kernels only when autograd and compilation are inactive."""
     return rn.on_kernel_device(x) and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
 
 

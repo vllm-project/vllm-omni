@@ -159,11 +159,13 @@ def test_whole_component_retains_full_load_contract_and_values():
     vae = _vae()
     expected = {name: tensor.clone() for name, tensor in vae.model.state_dict().items()}
     pointers = {name: _pointer(tensor) for name, tensor in vae.model.named_parameters()}
+    vae._stats_cache = {("cpu", torch.float32): (torch.ones(1), torch.zeros(1))}
     vae.load_to_device()
     assert vae._encoder_stager.loaded and vae._decoder_stager.loaded
     for name, tensor in vae.model.named_parameters():
         assert _pointer(tensor) != pointers[name]
     vae.offload_to_cpu()
+    assert not vae._stats_cache
     for name, tensor in vae.model.state_dict().items():
         torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
 

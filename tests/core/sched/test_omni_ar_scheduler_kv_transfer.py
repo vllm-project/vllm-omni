@@ -173,7 +173,7 @@ def test_streaming_session_update_invalidates_omits_kv_transfer_cache():
     scheduler._omits_kv_transfer_cache = {}
     scheduler.deferred_waiting = set()
     scheduler.kv_holding_waiting = []
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     tagged = apply_omni_final_stage_metadata(make_engine_core_request(), final_stage_id=0)
 
     class Session(SimpleNamespace):
