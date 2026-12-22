@@ -3854,6 +3854,33 @@ async def test_turn_mode_drops_sticky_mic_silence_while_response_in_progress() -
 
 
 @pytest.mark.asyncio
+async def test_overlap_drop_reports_discarded_append_id_without_listen() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        h.session._response.active_response_id = "resp-tts"
+        events = await h.run(
+            commands.AppendAudio(
+                audio=pcm_f32(160, value=0.0),
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=False,
+                video_frames=("frame",),
+                hints={"vad": {"is_speech": False, "backend": "silero"}},
+                event_id="sil-1",
+            )
+        )
+        decision = find(events, "overlap.decision").to_realtime()
+        assert decision["action"] == "drop"
+        assert decision["reason"] == "silence_or_noise"
+        assert decision["metadata"]["input_event_id"] == "sil-1"
+        assert "response.listen" not in types(events)
+        assert not h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_turn_mode_commit_with_response_create_starts_one_response() -> None:
     h = await open_harness(auto_response=False)
     try:

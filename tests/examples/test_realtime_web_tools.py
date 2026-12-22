@@ -1373,3 +1373,50 @@ async def test_silence_listen_does_not_drop_in_flight_vad_speech_frames() -> Non
         await asyncio.gather(pump, return_exceptions=True)
     assert seen == ["frame-s2"]
     assert state["speech_input_frames"] == {}
+
+
+@pytest.mark.asyncio
+async def test_overlap_drop_bounds_playback_jpegs_and_keeps_in_flight_speech() -> None:
+    seen: list[str] = []
+
+    class _FrameTools(_Tools):
+        uses_latest_frame = True
+
+        async def run(self, name: str, arguments: str, frame_b64: str = "") -> str:
+            seen.append(frame_b64)
+            return await super().run(name, arguments)
+
+    backend = _QueueBackend()
+    state = _proxy_state()
+    pump = asyncio.create_task(server._pump_backend_to_client(_NullClient(), backend, _FrameTools(), state))
+    try:
+        _note_speech_appends(state, [("s1", "frame-s1"), ("s2", "frame-s2")])
+        for index in range(6):
+            event_id = f"sil-{index}"
+            _note_speech_appends(state, [(event_id, f"silent-{index}")])
+            backend.push(
+                {
+                    "type": "overlap.decision",
+                    "action": "drop",
+                    "reason": "silence_or_noise",
+                    "metadata": {
+                        "action": "drop",
+                        "reason": "silence_or_noise",
+                        "input_event_id": event_id,
+                    },
+                }
+            )
+            await _settle()
+            assert state["speech_input_frames"]["s1"] == "frame-s1"
+            assert state["speech_input_frames"]["s2"] == "frame-s2"
+            assert event_id not in state["speech_input_frames"]
+        assert state["speech_input_frames"] == {"s1": "frame-s1", "s2": "frame-s2"}
+        backend.push({"type": "input_audio_buffer.committed", "event": {"input_event_id": "s2"}})
+        backend.push({"type": "response.created", "response_id": "resp_s"})
+        backend.push(_call_event("call_s", "resp_s"))
+        await _settle()
+    finally:
+        pump.cancel()
+        await asyncio.gather(pump, return_exceptions=True)
+    assert seen == ["frame-s2"]
+    assert state["speech_input_frames"] == {}

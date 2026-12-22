@@ -2335,6 +2335,10 @@ class DuplexSessionRunner:
         )
         if overlap_active:
             decision = overlap_policy.decide(self.session, event, payload, auto_responds=auto_responds)
+            if decision.get("action") == "drop":
+                related = event.get("realtime_event_id")
+                if isinstance(related, str) and related:
+                    decision["input_event_id"] = related
             self._emit_events([helpers.overlap_decision_event(self.session, decision)])
             action = decision.get("action")
             if action == "drop":

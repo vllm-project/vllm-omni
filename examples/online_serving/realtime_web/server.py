@@ -321,26 +321,42 @@ def _commit_input_event_id(event: dict[str, Any]) -> str | None:
     return related if isinstance(related, str) and related else None
 
 
-def _listen_discarded_input_id(event: dict[str, Any]) -> str | None:
-    """Append id the runner dropped as ``silence_or_noise``, if any."""
-    if event.get("type") != "response.listen":
-        return None
+def _discarded_speech_append_id(event: dict[str, Any]) -> str | None:
+    """Append id the runner dropped as ``silence_or_noise``, if any.
+
+    Idle turn-mode drops emit ``response.listen``. The same silence during a
+    spoken reply is ``overlap.decision`` ``drop`` — not listen, so the UI does
+    not unlock vision-follow mid-playback.
+    """
+    kind = event.get("type")
     response = event.get("response")
-    metadata = response.get("metadata") if isinstance(response, dict) else None
-    sources = (event, metadata if isinstance(metadata, dict) else None)
+    metadata = event.get("metadata")
+    response_meta = response.get("metadata") if isinstance(response, dict) else None
+    sources = (
+        event,
+        metadata if isinstance(metadata, dict) else None,
+        response_meta if isinstance(response_meta, dict) else None,
+    )
     reason = None
+    action = None
     related: str | None = None
     for source in sources:
         if not isinstance(source, dict):
             continue
         if source.get("reason") == "silence_or_noise":
             reason = "silence_or_noise"
+        if source.get("action") == "drop":
+            action = "drop"
         candidate = source.get("input_event_id")
         if isinstance(candidate, str) and candidate:
             related = candidate
     if reason != "silence_or_noise":
         return None
-    return related
+    if kind == "response.listen":
+        return related
+    if kind == "overlap.decision" and action == "drop":
+        return related
+    return None
 
 
 def _admit_server_commit(state: dict[str, Any], event: dict[str, Any] | None = None) -> None:
@@ -666,7 +682,7 @@ async def _pump_backend_to_client(
                     _retire_commit_without_response(tool_followups, event)
             if tool_followups is not None and kind == "input_audio_buffer.cleared":
                 _clear_speech_input_frames(tool_followups)
-            discarded = _listen_discarded_input_id(event) if tool_followups is not None else None
+            discarded = _discarded_speech_append_id(event) if tool_followups is not None else None
             if discarded is not None:
                 _drop_discarded_speech_append(tool_followups, discarded)
             if tool_followups is not None and _realtime_error_code(event) in _REJECTED_COMMIT_CODES:
