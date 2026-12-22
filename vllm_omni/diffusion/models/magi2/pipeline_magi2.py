@@ -177,7 +177,6 @@ def _npu_options(config: OmniDiffusionConfig, group: Magi2ParallelGroup, device:
             return 1
         return -1
 
-    # Exchange invalid values too, so a single malformed rank cannot strand peers in all_gather.
     flags = {f.name: flag(f.name, f.metadata["env"]) for f in fields(Magi2NpuOptions)}
     if flags["ulysses_overlap"] == 1 and config.parallel_config.ulysses_degree < 2:
         flags["ulysses_overlap"] = -2

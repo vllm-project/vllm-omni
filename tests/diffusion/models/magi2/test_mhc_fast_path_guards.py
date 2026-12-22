@@ -44,7 +44,6 @@ def test_sinkhorn_epsilon_gate(epsilon, expected):
 
 @pytest.fixture
 def pre_backend(monkeypatch):
-    # Other modules in the NPU package import the vendor extension at module load.
     monkeypatch.setattr(layers, "npu", getattr(layers, "npu", None), raising=False)
     with patch.dict(sys.modules):
         sys.modules.setdefault("torch_npu", Mock())
@@ -326,7 +325,6 @@ def test_one_invalid_sinkhorn_rank_rejects_step_on_both_ranks(tmp_path):
 
 
 def _sinkhorn_early_exit_worker(rank, rendezvous, voting, calls, failure):
-    # Gloo may detect a lost peer only at its collective timeout, before the parent's 45 s join deadline.
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     group = Magi2ParallelGroup(dist.group.WORLD, 2, rank)
     reduce = dist.all_reduce

@@ -262,7 +262,6 @@ class MHCHandler(NativeMHCHandler):
         ):
             return None
 
-        # The kernel clamps entries with hc_eps. Native gating has no clamp.
         try:
             result = torch_npu.npu_mhc_pre(
                 streams,
