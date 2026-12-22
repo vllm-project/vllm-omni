@@ -144,7 +144,7 @@ When `execute_model_batch` returns a `COMPUTE_DONE` with a single `async_output_
 5. **Streaming RGB chunks**:
    Step workers and the request-mode `CHUNK_READY` thread can prepare one fresh shared-memory segment ahead of the next large THWC `uint8` RGB NumPy array in a legacy output. The sender still copies the pixels before publishing the handle. The receiver unlinks the name and keeps the mapping alive through the last array or tensor view. The worker never overwrites a published segment.
 
-   Borrowing requires at least four times the current array size free in `/dev/shm` after packing. Otherwise the receiver copies the array as usual. Preparing the next segment requires POSIX space reservation and is capped at 64 MiB. Reservation precedes page touching because a successful mapping on a full tmpfs can still raise `SIGBUS` on first write. If reservation fails or the POSIX descriptor is unavailable, the next write allocates normally. Worker shutdown releases any unused reservation. Typed media and device tensors keep their existing transport.
+   Borrowing requires at least four times the current array size free in `/dev/shm` after packing. Otherwise the receiver copies the array as usual. With that headroom and POSIX space reservation available, the worker prepares one segment the size of the current chunk unless the chunk is final. Reservation precedes page touching because a successful mapping on a full tmpfs can still raise `SIGBUS` on first write. If reservation fails or the POSIX descriptor is unavailable, the next write allocates normally. Worker shutdown releases any unused reservation. Typed media and device tensors keep their existing transport.
 
 ## Model Coverage
 

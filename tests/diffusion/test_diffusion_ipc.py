@@ -333,6 +333,27 @@ def test_streaming_video_shm_prefetch_and_fallback(monkeypatch, low_space):
         shared_memory.SharedMemory(name=unused.name)
 
 
+@pytest.mark.parametrize("enough_space", [False, True])
+def test_streaming_video_shm_large_chunk_uses_available_space(monkeypatch, enough_space):
+    from unittest.mock import Mock
+
+    # Exercise a 12-frame 1080p chunk without requiring a large tmpfs in CI.
+    rgb = np.empty((12, 1080, 1920, 3), dtype=np.uint8)
+    free = 4 * rgb.nbytes if enough_space else 4 * rgb.nbytes - 1
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
+    monkeypatch.setattr(diffusion_ipc.os, "posix_fallocate", lambda *_: None, raising=False)
+    monkeypatch.setattr(diffusion_ipc, "_array_to_shm", lambda array, *, shm: {})
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as video_shm:
+        prepare = Mock(return_value=Mock(size=rgb.nbytes))
+        monkeypatch.setattr(video_shm, "_prepare", prepare)
+        handle = video_shm.pack(rgb, finished=False)
+    assert handle.get("borrow_on_unpack", False) is enough_space
+    if enough_space:
+        prepare.assert_called_once_with(rgb.nbytes)
+    else:
+        prepare.assert_not_called()
+
+
 def test_streaming_video_shm_reservation_failure_and_nonstreaming(monkeypatch):
     def no_space(*args):
         raise OSError("reservation failed")

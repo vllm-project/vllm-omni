@@ -125,7 +125,7 @@ class StreamingVideoSHM:
             return handle
         if free >= 4 * size:
             handle["borrow_on_unpack"] = True
-            if not finished and size <= 64 * 1024**2 and hasattr(os, "posix_fallocate"):
+            if not finished and hasattr(os, "posix_fallocate"):
                 try:
                     self._pending = self._executor.submit(self._prepare, size)
                 except RuntimeError:
