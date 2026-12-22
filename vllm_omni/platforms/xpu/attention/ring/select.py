@@ -7,32 +7,27 @@
 once per call; on XPU that is ``get_xpu_ring_attention_impl`` below. None keeps the generic
 selection (FA4/FA3/AITER on CUDA/ROCm, the SDPA ring on XPU) unchanged.
 
-Only on Xe3P. Other XPU devices keep the generic ring and reject the types below.
+Only on Xe3P. Other XPU devices keep the generic ring.
 
-Selectable with ``VLLM_OMNI_RING_ATTN_TYPE``:
+``SAGE_ATTN_PRECISION`` (``attention/precision.py``) picks the precision; the kernel follows from what is
+installed:
 
-* ``sycl_tla`` -- DeepSymm IPC ring attention (``deep_symm.ring_attn``).
-  Also the default when deep_symm is built with ring attention.
-  ``VLLM_OMNI_DEEPSYMM_RING_PRECISION`` picks its precision.
-* ``klox_sage_v3_hybrid`` -- deepklox SageAttention V3 Hybrid on Intel XPU
-  (MXFP4 E2M1 QK^T + MXFP8 E4M3 P/V).
-* ``klox_sage_v3_pure`` -- deepklox SageAttention V3 pure-MXFP4 on Intel XPU
-  (MXFP4 E2M1 QK^T + MXFP4 E2M1 P/V, D=128).
+* ``sycl_tla`` -- DeepSymm IPC ring attention (``deep_symm.ring_attn``) whenever deep_symm is built with
+  ring attention: at ``fp8_mixed`` (``mxfp_hybrid``), ``mxfp4`` or ``mxfp8``, or BF16 when
+  ``SAGE_ATTN_PRECISION`` is unset.
+* ``klox_sage_v3_hybrid`` / ``klox_sage_v3_pure`` -- the deepklox SageAttention V3 ring
+  (``mxfp_hybrid`` / ``mxfp4``), only when deep_symm is not installed at all: deepklox and
+  deep_symm both carry the pure-MXFP4 kernel names, so the two never run in one process.
+* None otherwise: the generic selection, on XPU the SDPA ring. A ring block kernel has to
+  return an LSE to merge partial outputs, and the XPU flash-attn op that
+  ``utils/fa.py`` binds (``xpu_ops.flash_attn_varlen_func``) returns none, so
+  ``flash_attn`` cannot be a ring kernel here.
 
-A generic ring type (``fa``, ``torch``, ...) returns None, i.e. "not an XPU kernel, use the
-generic selection". On XPU that lands on the SDPA ring: a ring block kernel has to
-return an LSE to merge partial outputs, and the XPU flash-attn op that
-``utils/fa.py`` binds (``xpu_ops.flash_attn_varlen_func``) returns none, so
-``flash_attn`` cannot be a ring kernel here however it is requested.
-
-Without the DeepSymm ring kernel (a deep_symm built without
-``DEEPSYMM_ENABLE_RING_ATTN=1``, or no deep_symm at all) ``sycl_tla`` -- requested
-or defaulted -- also returns None instead of raising, and the generic ring's K/V
-transport defaults to ``auto`` (``VLLM_OMNI_RING_COMM_TRANSPORT``, honoured if
-already set): DeepSymm's copy-engine relay (``ipc_ce``) when available, else
-``xccl`` ``batch_isend_irecv``. The relay is built into the same deep_symm wheels
-as the ring kernel, so a build without the kernel uses ``xccl``; build deep_symm
-with ring attention instead.
+Without the DeepSymm ring kernel the generic ring's K/V transport defaults to ``auto``
+(``VLLM_OMNI_RING_COMM_TRANSPORT``, honoured if already set): DeepSymm's copy-engine relay
+(``ipc_ce``) when available, else ``xccl`` ``batch_isend_irecv``. The relay is built into the
+same deep_symm wheels as the ring kernel, so a build without the kernel uses ``xccl``; build
+deep_symm with ring attention instead.
 """
 
 from __future__ import annotations
@@ -45,12 +40,21 @@ from typing import TYPE_CHECKING, Any
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.attention.backends.ring.ring_selector import AttnType
 from vllm_omni.platforms.xpu import utils as xpu_utils
-from vllm_omni.platforms.xpu.attention.ring.probes import DEEPSYMM_RING_HAS_MXFP8, HAS_DEEPSYMM_RING_ATTN
+from vllm_omni.platforms.xpu.attention.precision import (
+    SAGE_ATTN_PRECISION_ENV,
+    XPUSagePrecision,
+    forced_blocks,
+    sage_attn_precision,
+)
+from vllm_omni.platforms.xpu.attention.ring.probes import (
+    DEEPSYMM_RING_HAS_MXFP8,
+    HAS_DEEP_SYMM,
+    HAS_DEEPSYMM_RING_ATTN,
+    HAS_KLOX_SAGE_V3,
+    HAS_KLOX_SAGE_V3_PURE,
+)
 from vllm_omni.platforms.xpu.attention.ring.ring_attn import (
-    _RING_ATTN_TYPE_ENV,
-    _SAGE_V3_RING_PREQUANT_ENV,
     XPURingAttnType,
     _sage_v3_ring_prequant_enabled,
     xpu_ring_attn_func,
@@ -63,52 +67,31 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# DeepSymm ring precision for the sycl_tla kernel: bf16, fp8 (per-tensor E4M3),
-# fp8_mixed (MXFP4 Q/K + MXFP8 P/V), mxfp4 or mxfp8 (SageAttention V2 MXFP8).
-# Unset: derived from kv_cache_dtype.
-_DEEPSYMM_RING_PRECISION_ENV = "VLLM_OMNI_DEEPSYMM_RING_PRECISION"
-
-# The block kernels this module dispatches. Everything else falls through.
-_XPU_RING_ATTN_TYPES = (
-    XPURingAttnType.SYCL_TLA,
-    XPURingAttnType.KLOX_SAGE_V3_HYBRID,
-    XPURingAttnType.KLOX_SAGE_V3_PURE,
-)
-_KLOX_SAGE_V3_TYPES = (XPURingAttnType.KLOX_SAGE_V3_HYBRID, XPURingAttnType.KLOX_SAGE_V3_PURE)
-
 # The single-card SAGE_ATTN_3 backend's quality exception, honoured under ring
-# too: these transformer blocks leave the sage v3 ring for the BF16 SYCL/TLA
-# ring, the ring counterpart of the flash fallback those blocks get on one card.
-# Same variable name so a sage v3 recipe means the same thing with and without SP.
-_SAGE_FORCE_FLASH_BLOCKS = frozenset(
-    int(block) for block in os.environ.get("SAGE_ATTN_FORCE_SDPA_BLOCKS", "").split(",") if block.strip()
-)
-# SAGE_ATTN_FALLBACK=mxfp8 is the single-card backend's SageAttention V2 MXFP8 choice for
-# those blocks (sage_attn3.py). Under ring the DeepSymm ring runs them at precision
-# "mxfp8" (SageAttention V2 MXFP8) instead of BF16. Any other value
-# (flash / sdpa / unset) keeps the BF16 ring, which is what flash or SDPA compute.
-_SAGE_FORCE_BLOCK_PRECISION = "mxfp8" if os.environ.get("SAGE_ATTN_FALLBACK", "").strip().lower() == "mxfp8" else None
+# too: these transformer blocks run on the DeepSymm ring at the forced-block precision
+# of SAGE_ATTN_PRECISION (BF16, the ring counterpart of the flash fallback those blocks
+# get on one card, or SageAttention V2 MXFP8), or on the generic BF16 SDPA ring without it.
+# Same variable so a sage v3 recipe means the same thing with and without SP.
+_SAGE_FORCE_FLASH_BLOCKS = forced_blocks()
 
 
-def resolve_ring_attn_type() -> XPURingAttnType | AttnType | None:
-    """``VLLM_OMNI_RING_ATTN_TYPE`` as an XPU or generic ring type, or None if it is unset.
+def resolve_ring_attn_type(precision: XPUSagePrecision | None = None) -> XPURingAttnType | None:
+    """The XPU ring kernel for ``SAGE_ATTN_PRECISION`` and the installed libraries, or None for the generic ring.
 
-    Read here rather than in ``ring_flash_attn_func`` because the ring strategy
-    always passes an explicit ``attn_type``, so the env var that function
-    consults never applies on the serve path. An env var also needs no plumbing
-    through the config chain and reaches the *spawned* diffusion workers, which
-    inherit os.environ.
-
-    An unknown name raises (``AttnType.from_string``) instead of silently
-    autoselecting a different kernel. This runs per attention call, not in
-    ``Attention.__init__``, where a ``try/except Exception`` would turn a typo
-    into a silent fallback to non-ring attention.
+    Read per call rather than in ``Attention.__init__``, from the environment the *spawned*
+    diffusion workers inherit; an unknown value raises (``parse_sage_attn_precision``)
+    instead of silently autoselecting a different kernel.
     """
-    requested = os.environ.get(_RING_ATTN_TYPE_ENV)
-    if requested is None or not requested.strip():
+    precision = precision or sage_attn_precision()
+    if HAS_DEEPSYMM_RING_ATTN:
+        return XPURingAttnType.SYCL_TLA
+    if HAS_DEEP_SYMM:
         return None
-    requested = requested.strip().lower()
-    return XPURingAttnType.from_string(requested) or AttnType.from_string(requested)
+    if precision.klox_ring == "pure" and HAS_KLOX_SAGE_V3_PURE:
+        return XPURingAttnType.KLOX_SAGE_V3_PURE
+    if precision.klox_ring == "hybrid" and HAS_KLOX_SAGE_V3:
+        return XPURingAttnType.KLOX_SAGE_V3_HYBRID
+    return None
 
 
 def _fall_back_without_deepsymm_ring(requested: bool) -> None:
@@ -119,8 +102,8 @@ def _fall_back_without_deepsymm_ring(requested: bool) -> None:
     is only fast with an IPC transport, so ``auto`` (``ipc_ce``, else ``xccl``)
     becomes the default here; an explicit ``VLLM_OMNI_RING_COMM_TRANSPORT`` is left
     alone. Said once
-    per process, as a warning when ``sycl_tla`` was asked for by name, because
-    that run will not have the kernel (nor the MX precision) its recipe names.
+    per process, as a warning when ``SAGE_ATTN_PRECISION`` is set, because that run will
+    not have the kernel (nor the MX precision) its recipe names.
     """
     transport = os.environ.get(RING_COMM_TRANSPORT_ENV, "").strip()
     if not transport:
@@ -128,12 +111,14 @@ def _fall_back_without_deepsymm_ring(requested: bool) -> None:
         transport = TRANSPORT_AUTO
     message = (
         "DeepSymm ring attention is not available (deep_symm._C has no ring_attn_ipc_get_handle: "
-        "deep_symm missing or built without DEEPSYMM_ENABLE_RING_ATTN=1); ring attention falls back "
-        "to the generic ring with %s=%s."
+        "deep_symm missing or built without DEEPSYMM_ENABLE_RING_ATTN=1) and no matching deepklox Sage V3 "
+        "ring applies; ring attention falls back to the generic BF16 SDPA ring with %s=%s."
     )
     if requested:
         logger.warning_once(
-            f"{_RING_ATTN_TYPE_ENV}=sycl_tla was requested, but " + message, RING_COMM_TRANSPORT_ENV, transport
+            f"{SAGE_ATTN_PRECISION_ENV} is set, but " + message,
+            RING_COMM_TRANSPORT_ENV,
+            transport,
         )
     else:
         logger.info_once(message, RING_COMM_TRANSPORT_ENV, transport)
@@ -163,61 +148,46 @@ def select_xpu_ring_attn_kwargs(
     selection. The returned dict always carries ``attn_type`` and the joint
     tensors, plus the arguments only the chosen kernel accepts.
     """
-    attn_type = resolve_ring_attn_type()
     if not xpu_utils.is_xe3p():
         # Without the DeepSymm / deepklox ring kernels (Xe2 and older) the existing generic ring
         # (SDPA block kernel, RingComm) stays untouched: no DeepSymm default, no transport probe.
-        # Naming one of those kernels here is a configuration error, not a silent fallback.
-        if attn_type in _XPU_RING_ATTN_TYPES:
-            raise ValueError(
-                f"{_RING_ATTN_TYPE_ENV}={attn_type.value} needs an Intel Xe3P GPU (DeepSymm / deepklox "
-                "ring kernels); this device is not Xe3P. Unset it to use the default ring attention."
+        precision = sage_attn_precision()
+        if precision.explicit:
+            logger.warning_once(
+                "%s=%s: the Intel XPU ring kernels (DeepSymm / deepklox) need Xe3P; this device is not Xe3P, "
+                "so ring attention uses the generic SDPA ring.",
+                SAGE_ATTN_PRECISION_ENV,
+                precision.value,
             )
         return None
-    if attn_type is None:
-        # Same default as before: the DeepSymm ring whenever deep_symm is built with it.
-        attn_type = XPURingAttnType.SYCL_TLA if HAS_DEEPSYMM_RING_ATTN else None
-        if attn_type is None:
-            _fall_back_without_deepsymm_ring(requested=False)
-    elif attn_type == XPURingAttnType.SYCL_TLA and not HAS_DEEPSYMM_RING_ATTN:
-        _fall_back_without_deepsymm_ring(requested=True)
-        return None
-    if attn_type not in _XPU_RING_ATTN_TYPES:
-        return None
-    forced = layer_idx in _SAGE_FORCE_FLASH_BLOCKS and attn_type in _XPU_RING_ATTN_TYPES
-    forced_label = _SAGE_FORCE_BLOCK_PRECISION or "BF16"
-    if forced and _SAGE_FORCE_BLOCK_PRECISION == "mxfp8" and not DEEPSYMM_RING_HAS_MXFP8:
-        # Same contract as the single-card SAGE_ATTN_FALLBACK=mxfp8: a missing kernel is
+    precision = sage_attn_precision()
+    forced = layer_idx in _SAGE_FORCE_FLASH_BLOCKS
+    forced_precision = "mxfp8" if precision.forced_blocks == "mxfp8" else None
+    attn_type = resolve_ring_attn_type(precision)
+    if forced and forced_precision == "mxfp8" and not DEEPSYMM_RING_HAS_MXFP8:
+        # Same contract as the single-card forced-block MXFP8: a missing kernel is
         # fatal, never a silent downgrade to BF16.
         raise RuntimeError(
-            "SAGE_ATTN_FALLBACK=mxfp8 under ring needs the DeepSymm ring with precision='mxfp8' "
-            "(SageAttention V2 MXFP8); the installed deep_symm "
-            + ("has no ring attention." if not HAS_DEEPSYMM_RING_ATTN else "predates it.")
+            f"{SAGE_ATTN_PRECISION_ENV}={precision.value} runs the SAGE_ATTN_FORCE_SDPA_BLOCKS blocks at mxfp8; "
+            "under ring that needs the DeepSymm ring with precision='mxfp8' (SageAttention V2 MXFP8); the "
+            "installed deep_symm " + ("has no ring attention." if not HAS_DEEPSYMM_RING_ATTN else "predates it.")
         )
-    if forced and attn_type in _KLOX_SAGE_V3_TYPES:
-        if not HAS_DEEPSYMM_RING_ATTN:
-            raise RuntimeError(
-                f"SAGE_ATTN_FORCE_SDPA_BLOCKS names block {layer_idx}, but its ring fallback, the "
-                "DeepSymm ring kernel, is not built."
-            )
-        logger.info_once(
-            "Sage v3 ring: blocks %s use the %s DeepSymm ring (SAGE_ATTN_FORCE_SDPA_BLOCKS).",
-            ",".join(map(str, sorted(_SAGE_FORCE_FLASH_BLOCKS))),
-            forced_label,
-        )
-        attn_type = XPURingAttnType.SYCL_TLA
-    elif forced:
+    if attn_type is None:
+        _fall_back_without_deepsymm_ring(requested=precision.explicit)
+        return None
+    # A forced block never reaches the deepklox ring: that ring runs only for mxfp4 / mxfp_hybrid without
+    # deep_symm, whose forced blocks (mxfp8) need the DeepSymm ring and raised above.
+    if forced:
         # The DeepSymm ring itself is the block kernel: a forced block keeps it but runs
-        # at BF16 (or SAGE_ATTN_FALLBACK=mxfp8) instead of the ring's MX / FP8 precision.
+        # at the forced-block precision instead of the ring's MX / FP8 precision.
         logger.info_once(
             "DeepSymm ring: blocks %s run at %s (SAGE_ATTN_FORCE_SDPA_BLOCKS).",
             ",".join(map(str, sorted(_SAGE_FORCE_FLASH_BLOCKS))),
-            forced_label,
+            precision.forced_blocks,
         )
 
     joint_key, joint_value = None, None
     joint_strategy = "front"
-    precision = None
     valid_kv_length = None
     if attn_metadata is not None:
         joint_key = attn_metadata.joint_key
@@ -252,13 +222,12 @@ def select_xpu_ring_attn_kwargs(
             valid_kv_lens = _valid_kv_lens_from_padding(valid_kv_length, key.shape[1], sp_group.ring_world_size)
         elif orig_seq_len is not None and padding_size > 0:
             valid_kv_lens = _valid_kv_lens_from_padding(orig_seq_len, key.shape[1], sp_group.ring_world_size)
-        # The env override reaches the MX precisions, which no kv_cache_dtype maps to.
-        # It applies to every block and step, so the kv-cache skip layers/steps do
-        # not apply under it; only a SAGE_ATTN_FORCE_SDPA_BLOCKS block stays BF16.
-        precision = os.environ.get(_DEEPSYMM_RING_PRECISION_ENV, "").strip().lower() or precision
+        # An explicit SAGE_ATTN_PRECISION reaches the MX precisions, which no kv_cache_dtype
+        # maps to. It applies to every block and step, so the kv-cache skip layers/steps do
+        # not apply under it; only a SAGE_ATTN_FORCE_SDPA_BLOCKS block is an exception.
         # A forced block is a precision exception, so it never takes the FP8 K/V:
-        # BF16 (None), or SageAttention V2 MXFP8 under SAGE_ATTN_FALLBACK=mxfp8.
-        kwargs["sycl_tla_precision"] = _SAGE_FORCE_BLOCK_PRECISION if forced else precision
+        # BF16 (None), or SageAttention V2 MXFP8.
+        kwargs["sycl_tla_precision"] = forced_precision if forced else precision.deepsymm_ring_precision
         kwargs["valid_kv_lens"] = valid_kv_lens
         return kwargs
 
@@ -275,10 +244,11 @@ def select_xpu_ring_attn_kwargs(
         pure = attn_type == XPURingAttnType.KLOX_SAGE_V3_PURE
         if joint_key is not None or not _sage_v3_ring_prequant_enabled(pure=pure):
             raise ValueError(
-                f"{_RING_ATTN_TYPE_ENV}={attn_type.value} cannot mask the padded K/V tail "
-                f"(valid_kv_length={global_valid} < global K/V length {total_kv_len}) without the prequantized ring "
-                f"({_SAGE_V3_RING_PREQUANT_ENV}=1 and a deepklox with the split V3 entry points, no joint "
-                "tensors). Use sycl_tla, or a sequence length divisible by the ring degree."
+                f"The deepklox {attn_type.value} ring ({SAGE_ATTN_PRECISION_ENV}={precision.value} without "
+                f"deep_symm) cannot mask the padded K/V tail (valid_kv_length={global_valid} < global K/V length "
+                f"{total_kv_len}) without the prequantized ring (a deepklox with the split V3 entry points, no "
+                "joint tensors). Install deep_symm with ring attention, or use a sequence length divisible by "
+                "the ring degree."
             )
         _valid_kv_lens_from_padding(global_valid, key.shape[1], sp_group.ring_world_size)  # every rank needs a token
         kwargs["valid_kv_length"] = global_valid

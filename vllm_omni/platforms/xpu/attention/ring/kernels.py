@@ -14,7 +14,6 @@ from vllm_omni.platforms.xpu.attention.ring.probes import (
     HAS_KLOX_SAGE_V3_PURE,
     HAS_KLOX_SAGE_V3_PURE_PREQUANT,
 )
-from vllm_omni.platforms.xpu.sycl_pure_owner import require_deepklox_pure_owner
 
 if HAS_DEEPSYMM_RING_ATTN:
     from deep_symm.ring_attn import ring_attn_ipc_forward
@@ -65,7 +64,7 @@ _DEEPSYMM_RING_PRECISION = {
     "mxfp8": "mxfp8",
 }
 
-# The single-card SAGE_ATTN_FALLBACK=mxfp8 call's options (sage_attn3.py forward_xpu:
+# The single-card forced-block MXFP8 call's options (sage_attn3.py forward_xpu:
 # smooth_v, rh128 Q/K rotation, seed 42), passed explicitly so the ring computes the same
 # thing even if DeepSymm's defaults move. Only for "mxfp8"; older rings take no such kwargs.
 _DEEPSYMM_MXFP8_KWARGS = {"smooth_v": True, "qk_rotation": "rh128", "rotation_seed": 42}
@@ -256,7 +255,6 @@ def klox_sage_v3_pure_forward(
         )
     from deepklox.sageattn_interface import sageattn_v3
 
-    require_deepklox_pure_owner("deepklox Sage V3 pure ring")
     _check_klox_sage_v3_args(q, k, dropout_p, softmax_scale, causal, window_size, softcap, alibi_slopes)
     outs, lses = [], []
     for i in range(q.shape[0]):
@@ -330,8 +328,6 @@ def klox_sage_v3_hybrid_quantize(
         )
     if pure:
         from deepklox.sageattn_interface import sageattn_v3_quantize as sageattn_v3_hybrid_quantize
-
-        require_deepklox_pure_owner("deepklox Sage V3 pure ring")
     else:
         from deepklox.sageattn_interface import sageattn_v3_hybrid_quantize
 

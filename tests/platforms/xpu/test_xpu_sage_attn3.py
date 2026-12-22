@@ -94,7 +94,7 @@ def test_xpu_import_warns_when_deepklox_is_unavailable(monkeypatch: pytest.Monke
 
 
 def load_xpu_pure_module(monkeypatch: pytest.MonkeyPatch, pure_kernel, *, short_kv: bool):
-    """Load sage_attn3 on a fake XPU with SAGE_ATTN3_XPU_KERNEL=pure and a fake deepklox.
+    """Load sage_attn3 on a fake XPU with SAGE_ATTN_PRECISION=mxfp4 (pure kernel) and a fake deepklox.
 
     ``short_kv`` mirrors the newer deepklox whose ``sageattn_v3_prequant_accumulate`` takes ``kv_seq_len``.
     """
@@ -113,7 +113,7 @@ def load_xpu_pure_module(monkeypatch: pytest.MonkeyPatch, pure_kernel, *, short_
     interface_module.sageattn_v3_prequant_accumulate = accumulate_short_kv if short_kv else accumulate
     monkeypatch.setattr(platforms.current_omni_platform, "is_xpu", lambda: True)
     monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
-    monkeypatch.setenv("SAGE_ATTN3_XPU_KERNEL", "pure")
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp4")
     monkeypatch.setitem(sys.modules, "deepklox", deepklox_module)
     monkeypatch.setitem(sys.modules, "deepklox.sageattn_interface", interface_module)
     sys.modules.pop(SAGE_ATTN3_MODULE, None)
@@ -177,19 +177,17 @@ def test_xpu_pure_kernel_without_short_kv_support_does_not_advertise_prefix_slic
     assert backend_module.XPUSageAttention3Backend.supports_prefix_kv_slicing is False
 
 
-def load_xpu_fallback_module(monkeypatch, fallback="mxfp8", blocks="0,33,34,38", *, mock_flash=True):
+def load_xpu_fallback_module(monkeypatch, precision="mxfp_hybrid", blocks="0,33,34,38", *, mock_flash=True):
+    """Hybrid kernel; ``precision`` is SAGE_ATTN_PRECISION (mxfp_hybrid: forced blocks at mxfp8, None: unset)."""
     import vllm_omni.platforms as platforms
 
     monkeypatch.setattr(platforms.current_omni_platform, "is_xpu", lambda: True)
     monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
-    monkeypatch.setenv("SAGE_ATTN3_XPU_KERNEL", "hybrid")
-    if fallback is None:
-        monkeypatch.delenv("SAGE_ATTN_FALLBACK", raising=False)
+    if precision is None:
+        monkeypatch.delenv("SAGE_ATTN_PRECISION", raising=False)
     else:
-        monkeypatch.setenv("SAGE_ATTN_FALLBACK", fallback)
+        monkeypatch.setenv("SAGE_ATTN_PRECISION", precision)
     monkeypatch.setenv("SAGE_ATTN_FORCE_SDPA_BLOCKS", blocks)
-    monkeypatch.setenv("SAGE_ATTN_REPORT_FALLBACKS", "1")
-    monkeypatch.setenv("SAGE_ATTN_DEBUG_CHECK_FINITE", "0")
     deepklox: Any = types.ModuleType("deepklox")
     deepklox.__path__ = []
     deepklox.sageattn = Mock()
@@ -200,6 +198,9 @@ def load_xpu_fallback_module(monkeypatch, fallback="mxfp8", blocks="0,33,34,38",
     sys.modules.pop(SAGE_ATTN3_MODULE, None)
     backend = importlib.import_module(SAGE_ATTN3_MODULE)
     atexit.unregister(backend._sage_attn3_report_call_counts)
+    # Call counting (debug logging only) on, the non-finite check off.
+    monkeypatch.setattr(backend, "_SAGE_ATTN3_DEBUG", True)
+    monkeypatch.setattr(backend, "_SAGE_ATTN3_CHECK_FINITE", False)
     if mock_flash:
         monkeypatch.setattr(backend, "_make_xpu_flash_fallback", lambda **kwargs: Mock())
     return backend, deepklox.sageattn
@@ -443,7 +444,7 @@ def test_xpu_mxfp8_missing_public_op_is_actionable(monkeypatch):
     backend, _ = load_xpu_fallback_module(monkeypatch)
     monkeypatch.delattr(sys.modules["deepklox"], "sageattn")
     impl = make_fallback_impl(backend)
-    with pytest.raises(RuntimeError, match="requires deepklox.sageattn with SageAttention V2 support"):
+    with pytest.raises(RuntimeError, match="require deepklox.sageattn with SageAttention V2 support"):
         impl.forward_xpu(*make_xpu_qkv())
     impl._flash_fallback.forward_xpu.assert_not_called()
 
@@ -465,7 +466,7 @@ def test_xpu_mxfp8_generic_safety_fallback_still_uses_flash(monkeypatch, reason)
     elif reason == "unsupported":
         backend.sageattn_v3_hybrid.side_effect = RuntimeError("requires CRI (Xe3P)")
     else:
-        monkeypatch.setattr(backend, "_SAGE_ATTN3_DEBUG_CHECK_FINITE", True)
+        monkeypatch.setattr(backend, "_SAGE_ATTN3_CHECK_FINITE", True)
         backend.sageattn_v3_hybrid.return_value = torch.full_like(q, float("nan"))
         expected_reason = "nonfinite_sdpa"
     impl._flash_fallback.forward_xpu.return_value = q
@@ -490,35 +491,24 @@ def test_xpu_mxfp8_equal_length_cross_attention_remains_safe(monkeypatch, role):
     assert counts["cross_sdpa"] == counts["fallback_flash"] == 1
 
 
-@pytest.mark.parametrize("fallback", [None, "flash", "sdpa"])
-def test_xpu_original_forced_fallback_defaults_are_preserved(monkeypatch, fallback):
-    backend, kernel = load_xpu_fallback_module(monkeypatch, fallback=fallback)
+@pytest.mark.parametrize("precision", [None, "auto"])
+def test_xpu_bf16_forced_blocks_run_on_flash(monkeypatch, precision):
+    backend, kernel = load_xpu_fallback_module(monkeypatch, precision=precision)
+    assert backend._SAGE_ATTN3_FORCED_MXFP8 is False
     impl = make_fallback_impl(backend)
     q = torch.randn(1, 64, 2, 128, dtype=torch.bfloat16)
-    if fallback == "sdpa":
-        assert backend._SAGE_ATTN3_FALLBACK == "sdpa"
-        impl._flash_fallback = None
-    else:
-        impl._flash_fallback.forward_xpu.return_value = q
+    impl._flash_fallback.forward_xpu.return_value = q
     result = impl.forward_xpu(q, q, q)
     assert result.shape == q.shape
-    if fallback == "sdpa":
-        ref = torch.nn.functional.scaled_dot_product_attention(
-            q.float().transpose(1, 2),
-            q.float().transpose(1, 2),
-            q.float().transpose(1, 2),
-        ).transpose(1, 2)
-        torch.testing.assert_close(result.float(), ref, atol=2e-2, rtol=2e-2)
     kernel.assert_not_called()
     counts = backend.get_sage_attn3_call_counts()
-    assert counts["forced_sdpa"] == 1
-    assert counts["fallback_sdpa" if fallback == "sdpa" else "fallback_flash"] == 1
+    assert counts["forced_sdpa"] == counts["fallback_flash"] == 1
     assert counts["fallback_mxfp8"] == 0
 
 
-@pytest.mark.parametrize("fallback", [None, "flash", "sdpa", "mxfp8"])
-def test_xpu_fallback_factory_preserves_safe_flash_selection(monkeypatch, fallback):
-    backend, _ = load_xpu_fallback_module(monkeypatch, fallback=fallback, mock_flash=False)
+@pytest.mark.parametrize("precision", [None, "mxfp4", "mxfp_hybrid", "mxfp8"])
+def test_xpu_fallback_factory_preserves_safe_flash_selection(monkeypatch, precision):
+    backend, _ = load_xpu_fallback_module(monkeypatch, precision=precision, mock_flash=False)
     fa: Any = types.ModuleType("vllm_omni.diffusion.attention.backends.utils.fa")
     fa.HAS_FLASH_ATTN = True
     flash: Any = types.ModuleType("vllm_omni.diffusion.attention.backends.flash_attn")
@@ -526,12 +516,8 @@ def test_xpu_fallback_factory_preserves_safe_flash_selection(monkeypatch, fallba
     monkeypatch.setitem(sys.modules, fa.__name__, fa)
     monkeypatch.setitem(sys.modules, flash.__name__, flash)
     result = backend._make_xpu_flash_fallback(num_heads=2, head_size=128)
-    if fallback == "sdpa":
-        assert result is None
-        flash.FlashAttentionImpl.assert_not_called()
-    else:
-        assert result is flash.FlashAttentionImpl.return_value
-        flash.FlashAttentionImpl.assert_called_once_with(num_heads=2, head_size=128)
+    assert result is flash.FlashAttentionImpl.return_value
+    flash.FlashAttentionImpl.assert_called_once_with(num_heads=2, head_size=128)
 
 
 @pytest.mark.parametrize("flash_failure", [False, True])
@@ -559,7 +545,7 @@ def test_xpu_mxfp8_safe_fallback_without_flash_uses_sdpa(monkeypatch, flash_fail
 def test_xpu_mxfp8_debug_nonfinite_uses_safe_flash(monkeypatch):
     backend, kernel = load_xpu_fallback_module(monkeypatch)
     impl = make_fallback_impl(backend)
-    monkeypatch.setattr(backend, "_SAGE_ATTN3_DEBUG_CHECK_FINITE", True)
+    monkeypatch.setattr(backend, "_SAGE_ATTN3_CHECK_FINITE", True)
     kernel.return_value = torch.tensor(float("nan"))
     result = torch.zeros(1, 64, 2, 128, dtype=torch.bfloat16)
     impl._flash_fallback.forward_xpu.return_value = result
@@ -569,16 +555,18 @@ def test_xpu_mxfp8_debug_nonfinite_uses_safe_flash(monkeypatch):
     assert counts["fallback_mxfp8"] == 0
 
 
-def test_xpu_mxfp8_reporting_reset_and_snapshot(monkeypatch, capsys):
+def test_xpu_mxfp8_reporting_reset_and_snapshot(monkeypatch):
     backend, _ = load_xpu_fallback_module(monkeypatch)
     make_fallback_impl(backend).forward_xpu(*make_xpu_qkv())
     snapshot = backend.get_sage_attn3_call_counts()
+    debug = Mock()
+    monkeypatch.setattr(backend.logger, "debug", debug)
     backend._sage_attn3_report_call_counts()
-    assert "fallback_mxfp8=1" in capsys.readouterr().out
+    assert "fallback_mxfp8=1" in debug.call_args.args[0]
     backend.reset_sage_attn3_call_counts()
     assert snapshot["fallback_mxfp8"] == 1
     assert all(value == 0 for value in backend.get_sage_attn3_call_counts().values())
-    monkeypatch.setattr(backend, "_SAGE_ATTN3_REPORT_FALLBACKS", False)
+    monkeypatch.setattr(backend, "_SAGE_ATTN3_DEBUG", False)
     make_fallback_impl(backend).forward_xpu(*make_xpu_qkv())
     assert all(value == 0 for value in backend.get_sage_attn3_call_counts().values())
 
@@ -603,7 +591,7 @@ def load_xpu_hybrid_module(
     hybrid_kernel,
     *,
     flash_installed: bool = True,
-    fallback: str | None = None,
+    precision: str | None = None,
 ):
     """Load sage_attn3 on a fake XPU with the (default) hybrid kernel, call counting on, and flash reported
     installed or not -- which decides whether masked / piecewise calls can be accepted."""
@@ -617,16 +605,16 @@ def load_xpu_hybrid_module(
     monkeypatch.setattr(platforms.current_omni_platform, "is_xpu", lambda: True)
     monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setattr(fa, "HAS_FLASH_ATTN", flash_installed)
-    monkeypatch.delenv("SAGE_ATTN3_XPU_KERNEL", raising=False)
-    if fallback is None:
-        monkeypatch.delenv("SAGE_ATTN_FALLBACK", raising=False)
+    if precision is None:
+        monkeypatch.delenv("SAGE_ATTN_PRECISION", raising=False)
     else:
-        monkeypatch.setenv("SAGE_ATTN_FALLBACK", fallback)
-    monkeypatch.setenv("SAGE_ATTN_REPORT_FALLBACKS", "1")
+        monkeypatch.setenv("SAGE_ATTN_PRECISION", precision)
     monkeypatch.setitem(sys.modules, "deepklox", deepklox_module)
     monkeypatch.setitem(sys.modules, "deepklox.sageattn_interface", interface_module)
     sys.modules.pop(SAGE_ATTN3_MODULE, None)
-    return importlib.import_module(SAGE_ATTN3_MODULE)
+    backend = importlib.import_module(SAGE_ATTN3_MODULE)
+    monkeypatch.setattr(backend, "_SAGE_ATTN3_DEBUG", True)
+    return backend
 
 
 class _FlashStub:
@@ -675,19 +663,11 @@ def test_xpu_without_flash_declares_no_mask_fallback(monkeypatch: pytest.MonkeyP
 
 
 def test_xpu_mxfp8_keeps_flash_mask_fallback(monkeypatch: pytest.MonkeyPatch):
-    backend_module = load_xpu_hybrid_module(monkeypatch, Mock(), fallback="mxfp8")
+    backend_module = load_xpu_hybrid_module(monkeypatch, Mock(), precision="mxfp_hybrid")
     backend = backend_module.XPUSageAttention3Backend
     assert backend.get_mask_fallback_backend() == "FLASH_ATTN"
     assert backend.supports_attention_mask() is True
     assert backend.supports_piecewise_spans is True
-
-
-def test_xpu_sdpa_fallback_keeps_rejecting_masks(monkeypatch: pytest.MonkeyPatch):
-    backend_module = load_xpu_hybrid_module(monkeypatch, Mock(), fallback="sdpa")
-    backend = backend_module.XPUSageAttention3Backend
-    assert backend.get_mask_fallback_backend() is None
-    assert backend.supports_attention_mask() is False
-    assert backend.supports_piecewise_spans is False
 
 
 @pytest.mark.parametrize(
@@ -765,34 +745,24 @@ def test_xpu_cached_prefix_falls_back_when_the_kernel_rejects_longer_kv(monkeypa
     assert backend_module._xpu_v3_longer_kv_ok is False
 
 
-def test_xpu_deep_symm_pure_pads_q_to_the_kv_length(monkeypatch: pytest.MonkeyPatch):
-    """DeepSymm's attn_mxfp4_prepare needs one Q/K/V shape: Q is zero-padded and the padded rows dropped."""
-    import torch.nn.functional as F
-
-    def prepare(q, k, v, tensor_layout="HND", valid_kv_len=None):
-        assert q.shape == k.shape == v.shape
-        return (q, k, v), None
-
-    def from_prepared(prepared_q, prepared_kv, valid_kv_len=None):
-        q, k, v = (t.transpose(1, 2) for t in prepared_q)
-        return F.scaled_dot_product_attention(q, k, v).transpose(1, 2)
-
-    mxfp4_module: Any = types.ModuleType("deep_symm.ring_attn.mxfp4")
-    mxfp4_module.attn_mxfp4_prepare = prepare
-    mxfp4_module.attn_mxfp4_from_prepared = from_prepared
-    for name in ("deep_symm", "deep_symm.ring_attn"):
-        module = types.ModuleType(name)
-        module.__path__ = []
-        monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.setitem(sys.modules, "deep_symm.ring_attn.mxfp4", mxfp4_module)
-    backend_module = load_sage_attn3_module(monkeypatch)
-    torch.manual_seed(0)
+def test_xpu_pure_outside_ring_raises_when_deep_symm_owns_the_kernel_names(monkeypatch: pytest.MonkeyPatch):
+    """Non-ring attention runs on deepklox only: no redirect to DeepSymm's copy, a clear error instead."""
+    pure = Mock()
+    backend_module = load_xpu_pure_module(monkeypatch, pure, short_kv=True)
+    monkeypatch.setitem(sys.modules, "deep_symm._C", types.ModuleType("deep_symm._C"))
     q = torch.randn(1, 64, 2, 128)
-    k = torch.randn(1, 88, 2, 128)
-    v = torch.randn(1, 88, 2, 128)
 
-    out = backend_module._xpu_v3_pure_deep_symm_call(q, k, v, None)
+    with pytest.raises(RuntimeError, match="same pure-MXFP4 kernel names"):
+        backend_module._xpu_v3_hybrid_kernel_call(q, q, q)
+    pure.assert_not_called()
 
-    ref = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
-    assert out.shape == q.shape
-    torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+
+def test_xpu_pure_without_deep_symm_runs_deepklox(monkeypatch: pytest.MonkeyPatch):
+    pure = Mock(return_value="out")
+    backend_module = load_xpu_pure_module(monkeypatch, pure, short_kv=True)
+    for name in ("deep_symm._C", "deep_symm_cpp"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    q = torch.randn(1, 64, 2, 128)
+
+    assert backend_module._xpu_v3_hybrid_kernel_call(q, q, q) == "out"
+    pure.assert_called_once()

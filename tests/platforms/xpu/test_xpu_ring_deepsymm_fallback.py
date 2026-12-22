@@ -49,8 +49,10 @@ class _XpuKey:
 @pytest.fixture
 def no_deepsymm(monkeypatch):
     monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", False)
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEP_SYMM", False)
+    monkeypatch.setattr(ring_attn_utils, "HAS_KLOX_SAGE_V3", True)
     monkeypatch.delenv(RING_COMM_TRANSPORT_ENV, raising=False)
-    monkeypatch.delenv("VLLM_OMNI_RING_ATTN_TYPE", raising=False)
+    monkeypatch.delenv("SAGE_ATTN_PRECISION", raising=False)
     yield
     # select_xpu_ring_attn_kwargs sets this process-wide default when deep_symm's
     # ring kernel is missing; clear it so later tests see their own environment.
@@ -58,7 +60,7 @@ def no_deepsymm(monkeypatch):
 
 
 def test_requested_sycl_tla_falls_back_to_the_generic_ring_over_ipc(no_deepsymm, monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "sycl_tla")
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp8")
 
     kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(_XpuKey(), None, _FakeSpGroup())
 
@@ -74,7 +76,7 @@ def test_default_without_deepsymm_uses_an_ipc_transport(no_deepsymm):
 
 
 def test_an_explicit_transport_is_kept(no_deepsymm, monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "sycl_tla")
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp8")
     monkeypatch.setenv(RING_COMM_TRANSPORT_ENV, "xccl")
 
     assert ring_attn_utils.select_xpu_ring_attn_kwargs(_XpuKey(), None, _FakeSpGroup()) is None
@@ -82,7 +84,7 @@ def test_an_explicit_transport_is_kept(no_deepsymm, monkeypatch):
 
 
 def test_klox_request_is_not_touched_by_the_fallback(no_deepsymm, monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "klox_sage_v3_hybrid")
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp_hybrid")
 
     kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(torch.randn(1, 4, 2, 8), None, _FakeSpGroup())
 
@@ -93,9 +95,29 @@ def test_klox_request_is_not_touched_by_the_fallback(no_deepsymm, monkeypatch):
 def test_with_the_kernel_sycl_tla_is_still_selected(monkeypatch):
     monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", True)
     monkeypatch.delenv(RING_COMM_TRANSPORT_ENV, raising=False)
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "sycl_tla")
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp8")
 
     kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(_XpuKey(), None, _FakeSpGroup())
 
     assert kwargs is not None and kwargs["attn_type"] == AttnType.SYCL_TLA
     assert RING_COMM_TRANSPORT_ENV not in ring_attn_utils.os.environ
+
+
+@pytest.mark.parametrize("precision", ["mxfp4", "mxfp_hybrid"])
+def test_deep_symm_without_its_ring_keeps_the_generic_ring(no_deepsymm, monkeypatch, precision):
+    """The deepklox ring is the fallback only when deep_symm is not installed at all."""
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEP_SYMM", True)
+    monkeypatch.setattr(ring_attn_utils, "HAS_KLOX_SAGE_V3_PURE", True)
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", precision)
+
+    assert ring_attn_utils.select_xpu_ring_attn_kwargs(_XpuKey(), None, _FakeSpGroup()) is None
+    assert ring_attn_utils.os.environ[RING_COMM_TRANSPORT_ENV] == "auto"
+
+
+def test_mxfp8_forced_block_without_deepsymm_raises(no_deepsymm, monkeypatch):
+    monkeypatch.setattr(ring_attn_utils, "HAS_KLOX_SAGE_V3_PURE", True)
+    monkeypatch.setattr(ring_attn_utils, "_SAGE_FORCE_FLASH_BLOCKS", frozenset({3}))
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp4")
+
+    with pytest.raises(RuntimeError, match="at mxfp8"):
+        ring_attn_utils.select_xpu_ring_attn_kwargs(_XpuKey(), None, _FakeSpGroup(), layer_idx=3)

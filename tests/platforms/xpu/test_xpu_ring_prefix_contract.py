@@ -127,8 +127,17 @@ def test_sycl_direct_call_rejects_an_inconsistent_pair(sycl_kernel_spy):
     assert not sycl_kernel_spy
 
 
+def _klox_ring_only(monkeypatch):
+    """No deep_symm installed: the deepklox Sage V3 ring is the XPU ring kernel."""
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", False)
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEP_SYMM", False)
+    monkeypatch.setattr(ring_attn_utils, "HAS_KLOX_SAGE_V3", True)
+    monkeypatch.setattr(ring_attn_utils, "HAS_KLOX_SAGE_V3_PURE", True)
+
+
 def test_klox_selector_rejects_a_packed_suffix_padding(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "klox_sage_v3_hybrid")
+    _klox_ring_only(monkeypatch)
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp_hybrid")
     metadata = AttentionMetadata(extra={"valid_kv_length": 7})
     key = torch.randn(1, 4, 2, 8)
 
@@ -137,7 +146,8 @@ def test_klox_selector_rejects_a_packed_suffix_padding(monkeypatch):
 
 
 def test_klox_selector_accepts_a_full_valid_length(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "klox_sage_v3_hybrid")
+    _klox_ring_only(monkeypatch)
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp_hybrid")
     metadata = AttentionMetadata(extra={"valid_kv_length": 8})
     key = torch.randn(1, 4, 2, 8)
 
@@ -158,15 +168,45 @@ def test_sycl_tla_precision_defaults_to_bf16(sycl_kernel_spy):
     assert [call["precision"] for call in sycl_kernel_spy] == ["bf16", "fp8_pertensor"]
 
 
-def test_xpu_selector_reads_deepsymm_ring_precision(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "sycl_tla")
-    monkeypatch.setenv("VLLM_OMNI_DEEPSYMM_RING_PRECISION", "fp8_pertensor")
+@pytest.mark.parametrize(
+    ("precision", "expected"),
+    [
+        (None, None),
+        ("auto", None),
+        ("mxfp_hybrid", "fp8_mixed"),
+        ("mxfp4", "mxfp4"),
+        ("mxfp8", "mxfp8"),
+    ],
+)
+def test_xpu_selector_derives_the_deepsymm_ring_precision(monkeypatch, precision, expected):
+    if precision is None:
+        monkeypatch.delenv("SAGE_ATTN_PRECISION", raising=False)
+    else:
+        monkeypatch.setenv("SAGE_ATTN_PRECISION", precision)
     monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", True)
     key = torch.zeros(1, 4, 2, 8)
 
     kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(key, None, _FakeSpGroup())
 
-    assert kwargs["sycl_tla_precision"] == "fp8_pertensor"
+    assert kwargs["attn_type"] == AttnType.SYCL_TLA
+    assert kwargs["sycl_tla_precision"] == expected
+
+
+@pytest.mark.parametrize(
+    ("precision", "forced"),
+    [("auto", None), ("mxfp_hybrid", "mxfp8"), ("mxfp4", "mxfp8"), ("mxfp8", "mxfp8")],
+)
+def test_xpu_selector_runs_forced_blocks_at_the_forced_precision(monkeypatch, precision, forced):
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", precision)
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", True)
+    monkeypatch.setattr(ring_attn_utils, "DEEPSYMM_RING_HAS_MXFP8", True)
+    monkeypatch.setattr(ring_attn_utils, "_SAGE_FORCE_FLASH_BLOCKS", frozenset({3}))
+    key = torch.zeros(1, 4, 2, 8)
+
+    kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(key, None, _FakeSpGroup(), layer_idx=3)
+
+    assert kwargs["attn_type"] == AttnType.SYCL_TLA
+    assert kwargs["sycl_tla_precision"] == forced
 
 
 def test_klox_prequant_ring_returns_only_the_output(monkeypatch):

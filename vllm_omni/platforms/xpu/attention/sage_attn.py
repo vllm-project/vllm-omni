@@ -8,7 +8,6 @@
 installed) run the generic ``SageAttentionImpl.forward_xpu`` (auto-round-lib) unchanged.
 """
 
-import os
 from collections.abc import Callable
 
 import torch
@@ -22,11 +21,13 @@ from vllm_omni.diffusion.attention.backends.sage_attn import (
     _validate_sage_metadata,
 )
 from vllm_omni.platforms.xpu import utils as xpu_utils
+from vllm_omni.platforms.xpu.attention.precision import sage_attn_precision
 
 logger = init_logger(__name__)
 
-# deepklox SageAttention precision (e.g. "auto", "mxfp8"); ignored by the auto-round-lib path.
-_SAGE_ATTN_PRECISION = os.environ.get("SAGE_ATTN_PRECISION", "auto").lower()
+# deepklox SageAttention precision ("auto", "fp8" or "mxfp8"), derived from SAGE_ATTN_PRECISION
+# (precision.py); ignored by the auto-round-lib path.
+_SAGE_ATTN_PRECISION = sage_attn_precision().sage_attn
 
 try:
     from deepklox.sageattn_interface import sageattn as _xpu_deepklox_sageattn

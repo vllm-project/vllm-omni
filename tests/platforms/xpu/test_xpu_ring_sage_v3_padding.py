@@ -158,7 +158,10 @@ class _FakeSpGroup:
 
 @pytest.mark.parametrize("prequant", [True, False])
 def test_selector_passes_the_valid_length_only_with_prequant(monkeypatch: pytest.MonkeyPatch, prequant):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "klox_sage_v3_pure")
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp4")
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", False)
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEP_SYMM", False)
+    monkeypatch.setattr(ring_attn_utils, "HAS_KLOX_SAGE_V3_PURE", True)
     monkeypatch.setattr(ring_attn_utils, "_sage_v3_ring_prequant_enabled", lambda pure=False: prequant)
     key = torch.zeros(1, 4448, H, D)
     meta = AttentionMetadata(extra={"valid_kv_length": 35554})
@@ -171,7 +174,10 @@ def test_selector_passes_the_valid_length_only_with_prequant(monkeypatch: pytest
 
 
 def test_selector_unpadded_has_no_valid_length(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "klox_sage_v3_pure")
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", "mxfp4")
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", False)
+    monkeypatch.setattr(ring_attn_utils, "HAS_DEEP_SYMM", False)
+    monkeypatch.setattr(ring_attn_utils, "HAS_KLOX_SAGE_V3_PURE", True)
     monkeypatch.setattr(ring_attn_utils, "_sage_v3_ring_prequant_enabled", lambda pure=False: True)
     kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(torch.zeros(1, 4448, H, D), None, _FakeSpGroup())
     assert "valid_kv_length" not in kwargs

@@ -9,8 +9,8 @@
 
 import atexit
 import inspect
+import logging
 import math
-import os
 import sys
 from dataclasses import replace
 
@@ -31,20 +31,20 @@ from vllm_omni.diffusion.attention.capabilities import (
     PackingMode,
 )
 from vllm_omni.platforms.xpu import utils as xpu_utils
+from vllm_omni.platforms.xpu.attention.precision import forced_blocks, sage_attn_precision
 
 logger = init_logger(__name__)
 
-# hybrid (default): MXFP4 QK^T + MXFP8 PV; pure: the pure-MXFP4 sageattn_v3 (D=128).
-# Single-card only for now: the ring kernel selection (VLLM_OMNI_RING_ATTN_TYPE) is unchanged.
-_SAGE_ATTN3_XPU_KERNEL = os.environ.get("SAGE_ATTN3_XPU_KERNEL", "hybrid").strip().lower() or "hybrid"
-if _SAGE_ATTN3_XPU_KERNEL not in ("hybrid", "pure"):
-    raise ValueError(f"SAGE_ATTN3_XPU_KERNEL must be 'hybrid' or 'pure', got {_SAGE_ATTN3_XPU_KERNEL!r}")
+# SAGE_ATTN_PRECISION (precision.py) picks the kernel: hybrid (default: MXFP4 QK^T + MXFP8 PV), or pure
+# (the pure-MXFP4 sageattn_v3, D=128) for mxfp4; and the precision of the forced blocks.
+_SAGE_ATTN3_PRECISION = sage_attn_precision()
+_SAGE_ATTN3_XPU_KERNEL = _SAGE_ATTN3_PRECISION.sage_attn3_kernel
 try:
     if _SAGE_ATTN3_XPU_KERNEL == "pure":
         from deepklox.sageattn_interface import sageattn_v3 as sageattn_v3_hybrid
     else:
         from deepklox.sageattn_interface import sageattn_v3_hybrid
-    logger.info("SageAttention3 XPU kernel: %s (SAGE_ATTN3_XPU_KERNEL)", _SAGE_ATTN3_XPU_KERNEL)
+    logger.info("SageAttention3 XPU kernel: %s (SAGE_ATTN_PRECISION)", _SAGE_ATTN3_XPU_KERNEL)
 except ImportError:
     sageattn_v3_hybrid = None
     logger.warning(
@@ -78,31 +78,22 @@ _V3_VALID_KV_IN_KERNEL = (
 _V3_PURE_SLICED_KV = sageattn_v3_hybrid is not None and _SAGE_ATTN3_XPU_KERNEL == "pure" and _pure_takes_short_kv()
 _V3_HYBRID_VALID_KV = _V3_VALID_KV_IN_KERNEL or _V3_PURE_SLICED_KV
 
-_SAGE_ATTN3_FORCE_SDPA_BLOCKS = frozenset(
-    int(block) for block in os.environ.get("SAGE_ATTN_FORCE_SDPA_BLOCKS", "").split(",") if block.strip()
-)
-_SAGE_ATTN3_REPORT_FALLBACKS = os.environ.get("SAGE_ATTN_REPORT_FALLBACKS", "0") == "1"
-_SAGE_ATTN3_DEBUG_CHECK_FINITE = os.environ.get("SAGE_ATTN_DEBUG_CHECK_FINITE", "0") == "1"
-# MXFP8 is a quality-selected alternative for forced self-attention blocks only.
-# Cross-attention and safety fallbacks still prefer flash (then SDPA); "sdpa"
-# preserves the explicit SDPA override for all fallback branches.
-_SAGE_ATTN3_FALLBACK = os.environ.get("SAGE_ATTN_FALLBACK", "flash").strip().lower() or "flash"
-if _SAGE_ATTN3_FALLBACK not in ("flash", "sdpa", "mxfp8"):
-    raise ValueError(f"SAGE_ATTN_FALLBACK must be 'flash', 'sdpa' or 'mxfp8', got {_SAGE_ATTN3_FALLBACK!r}")
+_SAGE_ATTN3_FORCE_SDPA_BLOCKS = forced_blocks()
+# Fallback/kernel call counters and the non-finite output check: only with debug logging
+# (VLLM_LOGGING_LEVEL=DEBUG), reported at exit with logger.debug.
+_SAGE_ATTN3_DEBUG = logger.isEnabledFor(logging.DEBUG)
+# The non-finite output check syncs the device on every call, so it is a debug-only aid as well.
+_SAGE_ATTN3_CHECK_FINITE = _SAGE_ATTN3_DEBUG
+# Forced self-attention blocks run at the forced-block precision of SAGE_ATTN_PRECISION: "mxfp8"
+# (SageAttention V2 MXFP8) or "bf16" (FLASH_ATTN). Cross-attention and safety fallbacks always
+# prefer flash, then SDPA.
+_SAGE_ATTN3_FORCED_MXFP8 = _SAGE_ATTN3_PRECISION.forced_blocks == "mxfp8"
 
-if _SAGE_ATTN3_REPORT_FALLBACKS:
-    logger.info("SageAttention3 XPU fallback reporting is enabled.")
-logger.info(
-    "SageAttention3 XPU fallback implementation: %s (SAGE_ATTN_FALLBACK)",
-    _SAGE_ATTN3_FALLBACK,
-)
-if _SAGE_ATTN3_FALLBACK == "mxfp8":
-    logger.info("MXFP8 applies only to forced self-attention blocks; safety fallbacks use flash, then SDPA.")
 if _SAGE_ATTN3_FORCE_SDPA_BLOCKS:
     logger.info(
-        "SageAttention3 XPU forcing the %s fallback for transformer blocks: %s",
-        _SAGE_ATTN3_FALLBACK,
+        "SageAttention3 XPU: transformer blocks %s run at %s (SAGE_ATTN_FORCE_SDPA_BLOCKS)",
         sorted(_SAGE_ATTN3_FORCE_SDPA_BLOCKS),
+        "SageAttention V2 MXFP8" if _SAGE_ATTN3_FORCED_MXFP8 else "BF16 flash attention",
     )
 
 _V3_HYBRID_HEAD_SIZE = 128
@@ -116,11 +107,8 @@ def _xpu_flash_serves_masks() -> bool:
     fallback (``get_mask_fallback_backend``) and the Attention layer sends every
     ``attn_mask`` / ``full_attn_spans`` call there: what DIFFUSION_ATTENTION_BACKEND=
     FLASH_ATTN computes for the same layer, piecewise spans and key padding included.
-    Not with SAGE_ATTN_FALLBACK=sdpa or without a flash kernel: the backend then keeps
-    refusing masks.
+    Not without a flash kernel: the backend then keeps refusing masks.
     """
-    if _SAGE_ATTN3_FALLBACK == "sdpa":
-        return False
     try:
         from vllm_omni.diffusion.attention.backends.utils.fa import HAS_FLASH_ATTN
     except ImportError:
@@ -165,13 +153,13 @@ def reset_sage_attn3_call_counts() -> None:
 
 
 def _sage_attn3_record(kind: str) -> None:
-    if _SAGE_ATTN3_REPORT_FALLBACKS:
+    if _SAGE_ATTN3_DEBUG:
         _sage_attn3_call_counts[kind] += 1
 
 
 def _sage_attn3_report_call_counts() -> None:
-    if _SAGE_ATTN3_REPORT_FALLBACKS:
-        print(
+    if _SAGE_ATTN3_DEBUG:
+        logger.debug(
             "Sage attention V3 call counts: "
             f"sage={_sage_attn3_call_counts['sage']}, "
             f"forced_sdpa={_sage_attn3_call_counts['forced_sdpa']}, "
@@ -214,53 +202,27 @@ def _xpu_warn_once(key: str, message: str) -> None:
         _xpu_warned_once[key] = True
 
 
-# Whether SAGE_ATTN3_XPU_KERNEL=pure runs on DeepSymm's copy of the pure-MXFP4 kernels instead of deepklox's.
-# None until deep_symm is loaded; then final, since deepklox is already loaded by this module.
-_pure_on_deep_symm: bool | None = None
-
-
-def _xpu_pure_on_deep_symm() -> bool:
-    """deep_symm, loaded after deepklox (any ring but the deepklox pure ring), owns the pure-MXFP4 kernel names,
-    so a deepklox ``sageattn_v3`` launch would fail (vllm_omni/platforms/xpu/sycl_pure_owner.py); run DeepSymm's
-    copy."""
-    global _pure_on_deep_symm
-    if _pure_on_deep_symm is None:
-        if "deep_symm_cpp" not in sys.modules:
-            return False
-        from vllm_omni.platforms.xpu.sycl_pure_owner import DEEP_SYMM, has_deep_symm_pure, pure_kernel_owner
-
-        _pure_on_deep_symm = pure_kernel_owner() == DEEP_SYMM and has_deep_symm_pure()
-        if _pure_on_deep_symm:
-            logger.info(
-                "SageAttention3 XPU kernel: pure, on DeepSymm's copy of the pure-MXFP4 kernels (deep_symm was "
-                "loaded after deepklox and owns their kernel names)"
-            )
-    return _pure_on_deep_symm
-
-
-def _xpu_v3_pure_deep_symm_call(
-    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, valid_kv_len: int | None
-) -> torch.Tensor:
-    from deep_symm.ring_attn.mxfp4 import attn_mxfp4_from_prepared, attn_mxfp4_prepare
-
-    seq_q, seq_kv = query.shape[1], key.shape[1]
-    if seq_kv > seq_q:
-        # attn_mxfp4_prepare needs Q, K and V of one shape. Query rows are independent here (no mask, no
-        # cross-row statistics): zero rows appended to Q leave the real rows bit-identical, and are dropped.
-        query = torch.cat([query, query.new_zeros(query.shape[0], seq_kv - seq_q, *query.shape[2:])], dim=1)
-    prepared_q, prepared_kv = attn_mxfp4_prepare(
-        query.contiguous(), key.contiguous(), value.contiguous(), tensor_layout="NHD", valid_kv_len=valid_kv_len
-    )
-    return attn_mxfp4_from_prepared(prepared_q, prepared_kv, valid_kv_len=valid_kv_len)[:, :seq_q]
+def _require_deepklox_pure_owner() -> None:
+    """Import rule: deep_symm only for ring attention, deepklox everywhere else. Both libraries carry the
+    pure-MXFP4 Sage V3 kernel names (SYCL keeps one kernel per name, the library loaded last wins), so in a
+    process that has loaded deep_symm a deepklox pure launch would fail with
+    UR_RESULT_ERROR_INVALID_KERNEL_ARGUMENT_INDEX. Raise a clear error instead; one dict lookup per call."""
+    if "deep_symm._C" in sys.modules or "deep_symm_cpp" in sys.modules:
+        raise RuntimeError(
+            "SAGE_ATTN_3 pure (SAGE_ATTN_PRECISION=mxfp4) outside ring attention in a process that has loaded "
+            "deep_symm: deep_symm and deepklox carry the same pure-MXFP4 kernel names and deep_symm, loaded "
+            "last, owns them, so the deepklox launch would fail (UR_RESULT_ERROR_INVALID_KERNEL_ARGUMENT_INDEX). "
+            "Run this layer on the ring, or use SAGE_ATTN_PRECISION=mxfp_hybrid."
+        )
 
 
 def _xpu_v3_hybrid_kernel_call(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, valid_kv_len: int | None = None
 ) -> torch.Tensor:
-    """Run the DeepKLOX Sage V3 kernel (hybrid, or pure with SAGE_ATTN3_XPU_KERNEL=pure) on NHD BF16 tensors."""
+    """Run the DeepKLOX Sage V3 kernel (hybrid, or pure for SAGE_ATTN_PRECISION=mxfp4) on NHD BF16 tensors."""
     assert sageattn_v3_hybrid is not None
-    if _SAGE_ATTN3_XPU_KERNEL == "pure" and _xpu_pure_on_deep_symm():
-        return _xpu_v3_pure_deep_symm_call(query, key, value, valid_kv_len)
+    if _SAGE_ATTN3_XPU_KERNEL == "pure":
+        _require_deepklox_pure_owner()
     if valid_kv_len is None:
         return sageattn_v3_hybrid(query, key, value, tensor_layout="NHD")
     if _V3_PURE_SLICED_KV:
@@ -281,15 +243,9 @@ def _make_xpu_flash_fallback(**impl_kwargs) -> AttentionImpl | None:
     the FP8 K/V path, so the forced blocks compute what DIFFUSION_ATTENTION_BACKEND=
     FLASH_ATTN would have computed for the same layer.
 
-    Returns None when SAGE_ATTN_FALLBACK=sdpa asked for the SDPA
-    path, or when no flash kernel is installed -- in which case the caller keeps using
-    torch SDPA.
+    Returns None when no flash kernel is installed -- in which case the caller keeps
+    using torch SDPA.
     """
-    # One gate for the whole knob: fallback() already treats None as "use SDPA", and
-    # both outcomes are counted separately (fallback_flash / fallback_sdpa), so the log
-    # identifies which fallback path served the call without trusting the env var was read.
-    if _SAGE_ATTN3_FALLBACK == "sdpa":
-        return None
     try:
         from vllm_omni.diffusion.attention.backends.utils.fa import HAS_FLASH_ATTN
 
@@ -439,7 +395,7 @@ class XPUSageAttention3Impl(AttentionImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None,
     ) -> None:
-        contract = "SAGE_ATTN_FALLBACK=mxfp8"
+        contract = "SAGE_ATTN_PRECISION forced-block mxfp8"
         tensors = (query, key, value)
         if any(t.ndim != 4 for t in tensors):
             raise ValueError(f"{contract} requires rank-4 NHD Q/K/V")
@@ -488,7 +444,7 @@ class XPUSageAttention3Impl(AttentionImpl):
         global _xpu_v3_hybrid_available, _xpu_v3_longer_kv_ok
 
         forced_mxfp8 = (
-            _SAGE_ATTN3_FALLBACK == "mxfp8"
+            _SAGE_ATTN3_FORCED_MXFP8
             and self.role == "self"
             and self.layer_idx in _SAGE_ATTN3_FORCE_SDPA_BLOCKS
             and (query.ndim != 4 or key.ndim != 4 or query.shape[1] == key.shape[1])
@@ -577,15 +533,14 @@ class XPUSageAttention3Impl(AttentionImpl):
         # Self-attention over a cached prefix (Qwen-Image-2.1 decode: K/V = [cached prefix,
         # target], Q = target) is full attention the kernel can take with K/V longer than Q.
         # Opt-in through extra["cached_prefix_kv"]; any other seq_q != seq_kv call (text
-        # cross-attention) keeps the flash path. DeepSymm's copy of the pure kernel takes it
-        # with Q zero-padded to the K/V length (_xpu_v3_pure_deep_symm_call).
+        # cross-attention) keeps the flash path.
         cached_prefix = (
             attn_metadata is not None
             and bool(attn_metadata.extra.get("cached_prefix_kv"))
             and seq_kv > seq_q
             and _xpu_v3_longer_kv_ok
         )
-        if (seq_q != seq_kv and not cached_prefix) or (_SAGE_ATTN3_FALLBACK == "mxfp8" and self.role != "self"):
+        if (seq_q != seq_kv and not cached_prefix) or (_SAGE_ATTN3_FORCED_MXFP8 and self.role != "self"):
             return fallback("cross_sdpa")
 
         if self.layer_idx is not None and self.layer_idx in _SAGE_ATTN3_FORCE_SDPA_BLOCKS:
@@ -594,7 +549,8 @@ class XPUSageAttention3Impl(AttentionImpl):
                     from deepklox import sageattn
                 except ImportError as error:
                     raise RuntimeError(
-                        "SAGE_ATTN_FALLBACK=mxfp8 requires deepklox.sageattn with SageAttention V2 support"
+                        "SAGE_ATTN_PRECISION forced blocks at mxfp8 require deepklox.sageattn with "
+                        "SageAttention V2 support"
                     ) from error
                 expected = (seq_q * heads_q * head_dim, heads_q * head_dim, head_dim, 1)
                 # contiguous() may retain noncanonical singleton strides.
@@ -618,7 +574,7 @@ class XPUSageAttention3Impl(AttentionImpl):
                     rotation_seed=42,
                     return_lse=False,
                 )
-                if _SAGE_ATTN3_DEBUG_CHECK_FINITE and not torch.isfinite(output).all():
+                if _SAGE_ATTN3_CHECK_FINITE and not torch.isfinite(output).all():
                     return fallback("nonfinite_sdpa")
                 _sage_attn3_record("forced_sdpa")
                 _sage_attn3_record("fallback_mxfp8")
@@ -666,7 +622,7 @@ class XPUSageAttention3Impl(AttentionImpl):
             )
             return fallback("cross_sdpa")
 
-        if _SAGE_ATTN3_DEBUG_CHECK_FINITE and not torch.isfinite(output).all():
+        if _SAGE_ATTN3_CHECK_FINITE and not torch.isfinite(output).all():
             _xpu_warn_once(
                 "nonfinite",
                 "SageAttention3 XPU kernel produced non-finite output; re-running with flash attention for this call.",

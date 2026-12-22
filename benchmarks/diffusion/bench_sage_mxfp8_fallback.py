@@ -3,7 +3,7 @@
 """Time real forced-block forwards and raw V2 on paired, packed NHD BF16 QKV.
 
 Run inside the GPU container after installing DeepKLOX:
-    SAGE_ATTN_FALLBACK=mxfp8 SAGE_ATTN_FORCE_SDPA_BLOCKS=33,34,38,39 \
+    SAGE_ATTN_PRECISION=mxfp_hybrid SAGE_ATTN_FORCE_SDPA_BLOCKS=33,34,38,39 VLLM_LOGGING_LEVEL=DEBUG \
       python benchmarks/diffusion/bench_sage_mxfp8_fallback.py --output bench_sage_mxfp8_fallback/result
 
 No model weights or import stubs are used. Each backend gets an independent
@@ -35,7 +35,9 @@ from unittest.mock import patch
 import torch
 
 BLOCKS = (33, 34, 38, 39)
-BACKENDS = ("mxfp8", "flash", "sdpa", "raw_v2")
+BACKENDS = ("mxfp8", "flash", "raw_v2")
+# SAGE_ATTN_PRECISION per wrapper: the forced blocks at SageAttention V2 MXFP8, or at BF16 on flash.
+_PRECISION = {"mxfp8": "mxfp_hybrid", "flash": "auto"}
 RAW_KWARGS = {
     "tensor_layout": "NHD",
     "precision": "mxfp8",
@@ -50,19 +52,20 @@ RAW_KWARGS = {
 
 
 def load_wrapper(backend: str):
-    module_name = "vllm_omni.diffusion.attention.backends.sage_attn3"
-    os.environ["SAGE_ATTN_FALLBACK"] = backend
+    module_name = "vllm_omni.platforms.xpu.attention.sage_attn3"
+    os.environ["SAGE_ATTN_PRECISION"] = _PRECISION[backend]
     os.environ["SAGE_ATTN_FORCE_SDPA_BLOCKS"] = ",".join(map(str, BLOCKS))
-    os.environ["SAGE_ATTN_REPORT_FALLBACKS"] = "1"
-    os.environ["SAGE_ATTN_DEBUG_CHECK_FINITE"] = "0"
     source = importlib.util.find_spec(module_name).origin
-    name = f"vllm_omni.diffusion.attention.backends._bench_sage_attn3_{backend}"
+    name = f"vllm_omni.platforms.xpu.attention._bench_sage_attn3_{backend}"
     spec = importlib.util.spec_from_file_location(name, source)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     spec.loader.exec_module(module)
+    # Dispatch counters, without the per-call non-finite check.
+    module._SAGE_ATTN3_DEBUG = True
+    module._SAGE_ATTN3_CHECK_FINITE = False
     implementations = [
-        module.SageAttention3Impl(
+        module.XPUSageAttention3Impl(
             num_heads=40,
             head_size=128,
             softmax_scale=128**-0.5,
@@ -190,10 +193,10 @@ def main() -> None:
     from deepklox import sageattn
 
     wrappers = {name: load_wrapper(name) for name in BACKENDS if name != "raw_v2"}
-    os.environ["SAGE_ATTN_FALLBACK"] = "mxfp8"
+    os.environ["SAGE_ATTN_PRECISION"] = _PRECISION["mxfp8"]
     guards = check_guards(wrappers["mxfp8"][0], wrappers["mxfp8"][1][0])
     root = Path(__file__).resolve().parents[2]
-    source = root / "vllm_omni/diffusion/attention/backends/sage_attn3.py"
+    source = root / "vllm_omni/platforms/xpu/attention/sage_attn3.py"
     extension = next(Path(deepklox.__file__).parent.glob("_C*.so"))
     report = {
         "provenance": {

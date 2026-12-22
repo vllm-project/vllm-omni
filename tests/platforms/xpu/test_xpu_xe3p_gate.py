@@ -8,6 +8,7 @@ the generic SDPA ring with RingComm, auto-round-lib SAGE_ATTN, and no SAGE_ATTN_
 
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -33,7 +34,7 @@ def xpu_ring_hooks(monkeypatch):
 def xe2(monkeypatch, xpu_ring_hooks):
     monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: False)
     monkeypatch.delenv(RING_COMM_TRANSPORT_ENV, raising=False)
-    monkeypatch.delenv("VLLM_OMNI_RING_ATTN_TYPE", raising=False)
+    monkeypatch.delenv("SAGE_ATTN_PRECISION", raising=False)
     yield
     os.environ.pop(RING_COMM_TRANSPORT_ENV, None)
 
@@ -50,25 +51,22 @@ def test_xe2_default_ring_is_untouched(xe2, monkeypatch, has_deepsymm):
     assert RING_COMM_TRANSPORT_ENV not in os.environ
 
 
-@pytest.mark.parametrize("attn_type", ["sycl_tla", "klox_sage_v3_hybrid", "klox_sage_v3_pure"])
-def test_xe2_rejects_xe3p_ring_kernels(xe2, monkeypatch, attn_type):
+@pytest.mark.parametrize("precision", ["mxfp4", "mxfp_hybrid", "mxfp8"])
+def test_xe2_keeps_the_generic_ring_for_xe3p_precisions(xe2, monkeypatch, precision):
     monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", True)
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", attn_type)
-
-    with pytest.raises(ValueError, match="needs an Intel Xe3P GPU"):
-        ring_attn_utils.select_xpu_ring_attn_kwargs(torch.zeros(1, 4, 2, 8), None, _SP_GROUP)
-
-
-def test_xe2_generic_ring_type_still_falls_through(xe2, monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_RING_ATTN_TYPE", "torch")
+    monkeypatch.setenv("SAGE_ATTN_PRECISION", precision)
+    warn = Mock()
+    monkeypatch.setattr(ring_attn_utils.logger, "warning_once", warn)
 
     assert ring_attn_utils.select_xpu_ring_attn_kwargs(torch.zeros(1, 4, 2, 8), None, _SP_GROUP) is None
+    assert "not Xe3P" in warn.call_args.args[0]
+    assert RING_COMM_TRANSPORT_ENV not in os.environ
 
 
 def test_xe3p_keeps_the_deepsymm_default(monkeypatch):
     monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", True)
-    monkeypatch.delenv("VLLM_OMNI_RING_ATTN_TYPE", raising=False)
+    monkeypatch.delenv("SAGE_ATTN_PRECISION", raising=False)
 
     kwargs = ring_attn_utils.select_xpu_ring_attn_kwargs(torch.zeros(1, 4, 2, 8), None, _SP_GROUP)
 
@@ -108,7 +106,7 @@ def test_xe2_auto_sage_ring_uses_sdpa(xe2, monkeypatch):
 def test_xe3p_sage_ring_uses_the_xpu_ring_kernel(xpu_ring_hooks, monkeypatch):
     monkeypatch.setattr("vllm_omni.platforms.xpu.utils.is_xe3p", lambda: True)
     monkeypatch.setattr(ring_attn_utils, "HAS_DEEPSYMM_RING_ATTN", True)
-    monkeypatch.delenv("VLLM_OMNI_RING_ATTN_TYPE", raising=False)
+    monkeypatch.delenv("SAGE_ATTN_PRECISION", raising=False)
     calls = []
     monkeypatch.setattr(ring_attn_utils, "xpu_ring_attn_func", lambda *args, **kwargs: calls.append(kwargs) or "xpu")
     strategy = ring.RingParallelAttention(

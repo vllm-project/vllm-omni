@@ -35,9 +35,10 @@ vllm-omni serve <model> --diffusion-attention-backend SAGE_ATTN
 ### `SAGE_ATTN` on Intel XPU
 
 On Intel XPU, `SAGE_ATTN` prefers DeepKLOX when installed and falls back to
-`auto-round-lib` (`sagev1`). `SAGE_ATTN_PRECISION` selects the DeepKLOX
-precision (default `auto`; for example `mxfp8`) and is ignored by the
-`auto-round-lib` fallback.
+`auto-round-lib` (`sagev1`). `SAGE_ATTN_PRECISION` (see
+[XPU precision](#xpu-sage_attn_precision)) selects the DeepKLOX precision
+(`mxfp8` runs DeepKLOX `mxfp8`, every other value `auto`) and is
+ignored by the `auto-round-lib` fallback.
 
 ## `SAGE_ATTN_3`
 
@@ -69,20 +70,39 @@ correctness.
 ### `SAGE_ATTN_3` on Intel XPU
 
 On XPU, `SAGE_ATTN_3` runs the deepklox SageAttention V3 kernels instead of
-`sageattn3`. `SAGE_ATTN3_XPU_KERNEL` selects `hybrid` (default: MXFP4 QK^T,
-MXFP8 PV) or `pure` (MXFP4 for both). Calls the kernel cannot take run on
-`FLASH_ATTN` (`SAGE_ATTN_FALLBACK=sdpa` selects PyTorch SDPA instead):
-cross-attention, blocks listed in `SAGE_ATTN_FORCE_SDPA_BLOCKS`, and shapes
+`sageattn3`: `hybrid` (default: MXFP4 QK^T, MXFP8 PV) or `pure` (MXFP4 for
+both, `SAGE_ATTN_PRECISION=mxfp4`). Calls the kernel cannot
+take run on `FLASH_ATTN`, or PyTorch SDPA without a flash kernel:
+cross-attention, BF16 blocks listed in `SAGE_ATTN_FORCE_SDPA_BLOCKS`, and shapes
 outside the kernel contract (batch 1, equal query and key/value heads, head
-size 128, non-causal). `SAGE_ATTN_REPORT_FALLBACKS=1` prints how many calls took
-each path at exit.
+size 128, non-causal). With `VLLM_LOGGING_LEVEL=DEBUG` the backend counts how
+many calls took each path, logs the counts at exit, and reruns a non-finite
+kernel output through the fallback.
+
+### XPU `SAGE_ATTN_PRECISION`
+
+On Intel XPU, `SAGE_ATTN_PRECISION` selects the precision, and with it the
+kernel, of `SAGE_ATTN`, `SAGE_ATTN_3` and ring attention. Ring attention runs
+on DeepSymm whenever deep_symm is built with ring attention; every other path
+runs on DeepKLOX.
+
+| Value | `SAGE_ATTN_3` kernel | DeepSymm ring | Ring without deep_symm | Forced blocks |
+| --- | --- | --- | --- | --- |
+| unset (`auto`) | hybrid | `bf16` | SDPA ring | BF16 |
+| `mxfp_hybrid` | hybrid (MXFP4 Q/K, MXFP8 P/V) | `fp8_mixed` | DeepKLOX Sage V3 hybrid | MXFP8 |
+| `mxfp4` | pure (MXFP4 Q/K and P/V) | `mxfp4` | DeepKLOX Sage V3 pure | MXFP8 |
+| `mxfp8` | hybrid | `mxfp8` (SageAttention V2 MXFP8) | SDPA ring | MXFP8 |
+
+The DeepKLOX Sage V3 ring is used only when deep_symm is not installed; with a
+deep_symm built without ring attention the ring falls back to the SDPA ring
+with `VLLM_OMNI_RING_COMM_TRANSPORT=auto`. In a ring process deep_symm owns the
+pure-MXFP4 kernel names, so a `mxfp4` `SAGE_ATTN_3` call outside the ring
+raises a clear error instead of failing in the kernel launch.
 
 Masked and piecewise calls (`attn_mask`, `full_attn_spans`) are served by
 `FLASH_ATTN` through the backend's declared mask fallback, so they compute
-exactly what `FLASH_ATTN` computes. This needs the flash fallback: it is
-available with `SAGE_ATTN_FALLBACK=flash` (default) and with
-`SAGE_ATTN_FALLBACK=mxfp8`. With `SAGE_ATTN_FALLBACK=sdpa`, or without a flash
-kernel, `SAGE_ATTN_3` keeps rejecting masks. The XPU `FLASH_ATTN` fallback does
+exactly what `FLASH_ATTN` computes. This needs the flash fallback; without a
+flash kernel, `SAGE_ATTN_3` keeps rejecting masks. The XPU `FLASH_ATTN` fallback does
 not consume dense 4D masks; the attention layer rejects them for an explicit
 selection and diverts an automatic selection to SDPA.
 
@@ -95,14 +115,14 @@ decode uses the cached-prefix path.
 ### XPU: forced-layer MXFP8 fallback
 
 On Intel XPU (Xe3P), `SAGE_ATTN_3` uses DeepKLOX V3 Hybrid by default
-(`SAGE_ATTN3_XPU_KERNEL=pure` selects V3 pure MXFP4). For explicitly selected
-transformer layers, opt into SageAttention V2 MXFP8 with fused Q/K Hadamard
-rotation:
+(`SAGE_ATTN_PRECISION=mxfp4` selects V3 pure MXFP4). With a
+`SAGE_ATTN_PRECISION` MX value, explicitly selected transformer layers run
+SageAttention V2 MXFP8 with fused Q/K Hadamard rotation; unset, they run BF16
+on `FLASH_ATTN`:
 
 ```bash
-export SAGE_ATTN_FALLBACK=mxfp8
+export SAGE_ATTN_PRECISION=mxfp4   # V3 pure; forced blocks at MXFP8
 export SAGE_ATTN_FORCE_SDPA_BLOCKS=0,33,34,38
-export SAGE_ATTN_REPORT_FALLBACKS=1
 vllm-omni serve <model> --diffusion-attention-backend SAGE_ATTN_3
 ```
 
@@ -112,7 +132,7 @@ from the attention prefix, not attention tiles, quantization blocks or heads.
 MXFP8 computes the whole self-attention call in each selected layer; unselected
 layers retain their existing V3 path. Under Ring SP, the same block list
 switches those layers to the DeepSymm BF16 ring (or to the DeepSymm ring at
-precision `mxfp8` when `SAGE_ATTN_FALLBACK=mxfp8`); the remaining blocks keep
+precision `mxfp8` for an MX `SAGE_ATTN_PRECISION` value); the remaining blocks keep
 their ring precision. This option applies to the local `sage_attn3.py` backend
 and the XPU ring selector.
 
@@ -139,9 +159,8 @@ The forced MXFP8 contract is deliberately conservative:
   than ignored; at the layer boundary, masked and piecewise calls use the
   declared mask fallback.
 
-`SAGE_ATTN_FALLBACK=flash` remains the default; `sdpa` preserves the explicit
-PyTorch SDPA override. With `mxfp8`, only explicitly forced self-attention
-calls use MXFP8. Cross-attention (even in a selected layer), unsupported V3
+With `SAGE_ATTN_PRECISION` unset (`auto`), the forced blocks run on flash attention.
+With an MX value, only explicitly forced self-attention calls use MXFP8. Cross-attention (even in a selected layer), unsupported V3
 contracts, unavailable/unsupported V3 kernels, and debug-detected nonfinite
 outputs retain the safe default: flash attention, then SDPA if flash is
 unavailable or rejects the call. Nonzero dropout uses SDPA. Rejected forced
@@ -149,9 +168,9 @@ MXFP8 inputs raise instead of silently taking this safety path.
 
 Reporting retains the historical reason counters such as `forced_sdpa`
 and adds `fallback_mxfp8` alongside `fallback_flash` and `fallback_sdpa` to
-identify the implementation that successfully served a call.
-`SAGE_ATTN_DEBUG_CHECK_FINITE=1` also checks MXFP8 output and reruns a
-nonfinite result through the safe fallback.
+identify the implementation that successfully served a call. With debug
+logging, MXFP8 output is also checked and a nonfinite result reruns through the
+safe fallback.
 
 MXFP8 is still lossy: compare model quality against BF16/SDPA at the same
 seed before deployment. This routing option does not establish model-quality

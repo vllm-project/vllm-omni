@@ -6,8 +6,15 @@
 # DeepSymm IPC ring attention (Intel XPU). Probed on the `_C` symbol, not the module:
 # a deep_symm built without DEEPSYMM_ENABLE_RING_ATTN=1 still imports
 # deep_symm.ring_attn and only fails at the first call.
+# HAS_DEEP_SYMM: deep_symm is installed at all. Without it (and only then) the ring falls back to the deepklox
+# Sage V3 ring: both libraries carry the pure-MXFP4 kernel names, so they never run in one process.
+HAS_DEEP_SYMM = False
+HAS_DEEPSYMM_RING_ATTN = False
+DEEPSYMM_RING_HAS_MXFP8 = False
 try:
     from deep_symm import _C as _deep_symm_C  # noqa: N811
+
+    HAS_DEEP_SYMM = True
     from deep_symm.ring_attn import ring_attn_ipc_forward  # noqa: F401
 
     HAS_DEEPSYMM_RING_ATTN = hasattr(_deep_symm_C, "ring_attn_ipc_get_handle")
@@ -21,8 +28,7 @@ try:
         and "value_mean" in _inspect.signature(ring_attn_ipc_forward).parameters
     )
 except (ImportError, ModuleNotFoundError):
-    HAS_DEEPSYMM_RING_ATTN = False
-    DEEPSYMM_RING_HAS_MXFP8 = False
+    pass
 
 # deepklox SageAttention V3 Hybrid (Intel XPU). Probed on the `_C` symbol,
 # not the module: the wheel gates each kernel individually, so a build without

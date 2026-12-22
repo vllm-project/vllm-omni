@@ -15,32 +15,11 @@ Architecture:
   processing
 """
 
-
-# Platform kernel libraries whose load order matters are loaded here, before vLLM or the attention backends
-# import them (vllm_omni/platforms/xpu/sycl_pure_owner.py: a no-op unless its ring type is selected).
-# The module needs only the standard library. Run its file directly, so this does not import vllm_omni.platforms
-# (torch, vLLM) before the version check and the patches below; it is not kept in sys.modules, so later imports load
-# it normally through its packages.
-def _preload_platform_kernel_libraries() -> None:
-    import importlib.util
-    import os
-
-    path = os.path.join(os.path.dirname(__file__), "platforms", "xpu", "sycl_pure_owner.py")
-    spec = importlib.util.spec_from_file_location("vllm_omni.platforms.xpu.sycl_pure_owner", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.preload_kernel_libraries()
-
-
-_preload_platform_kernel_libraries()
-del _preload_platform_kernel_libraries
-
 # We import version early, because it will warn if vLLM / vLLM Omni
 # are not using the same major + minor version (if vLLM is installed).
 # We should do this before applying patch, because vLLM imports might
 # throw in patch if the versions differ.
-from .version import __version__, __version_tuple__  # isort:skip # noqa: E402, F401
+from .version import __version__, __version_tuple__  # isort:skip # noqa: F401
 
 try:
     from . import patch  # noqa: F401
@@ -60,7 +39,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency
     # Allow importing vllm_omni without vllm (e.g., documentation builds)
     pass
 
-from .config import OmniModelConfig  # noqa: E402
+from .config import OmniModelConfig
 
 # Apply the process-wide default at vllm_omni import; later backend policies
 # take precedence.

@@ -9,7 +9,6 @@ loop here; every other case calls the generic ``ring_flash_attn_func`` with the 
 kernel as a callable ``attn_type``.
 """
 
-import os
 from enum import Enum
 
 import torch
@@ -38,9 +37,9 @@ logger = init_logger(__name__)
 
 
 class XPURingAttnType(Enum):
-    """``VLLM_OMNI_RING_ATTN_TYPE`` values served by the Intel XPU ring kernels."""
+    """The Intel XPU ring kernels; ``SAGE_ATTN_PRECISION`` picks one (attention/precision.py)."""
 
-    # DeepSymm IPC ring attention: the whole ring in one kernel, any VLLM_OMNI_DEEPSYMM_RING_PRECISION.
+    # DeepSymm IPC ring attention: the whole ring in one kernel, at any DeepSymm ring precision.
     SYCL_TLA = "sycl_tla"
     # deepklox SageAttention V3 Hybrid: MXFP4 QK^T + MXFP8 P/V.
     KLOX_SAGE_V3_HYBRID = "klox_sage_v3_hybrid"
@@ -76,14 +75,10 @@ def xpu_ring_block_kernel(attn_type: XPURingAttnType):
     raise ValueError(f"{attn_type} has no per-block kernel")
 
 
-_RING_ATTN_TYPE_ENV = "VLLM_OMNI_RING_ATTN_TYPE"
-# 0 restores the per-hop BF16 K/V + requantize path of the sage v3 ring, for A/B.
-_SAGE_V3_RING_PREQUANT_ENV = "VLLM_OMNI_SAGE_V3_RING_PREQUANT"
-
-
 def _sage_v3_ring_prequant_enabled(pure: bool = False) -> bool:
-    available = HAS_KLOX_SAGE_V3_PURE_PREQUANT if pure else HAS_KLOX_SAGE_V3_PREQUANT
-    return available and os.environ.get(_SAGE_V3_RING_PREQUANT_ENV, "1") != "0"
+    """The sage v3 ring quantizes K/V once and rotates the packed bytes whenever deepklox has the split
+    entry points; older deepklox builds keep the per-hop BF16 K/V + requantize path."""
+    return HAS_KLOX_SAGE_V3_PURE_PREQUANT if pure else HAS_KLOX_SAGE_V3_PREQUANT
 
 
 def _ring_sage_v3_prequant(
