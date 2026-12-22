@@ -72,6 +72,7 @@ from vllm_omni.engine.stage_engine_startup import _serialize_stage_config
 from vllm_omni.engine.stage_init_utils import (
     build_engine_args_dict_from_omni_stage_config,
     build_legacy_engine_args_dict,
+    extract_stage_metadata_from_omni_stage_config,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -1487,6 +1488,12 @@ def test_stage_scoped_step_execution_ignores_bagel_ar_stage():
     )
 
     assert omni_config.stage_by_id(1).diffusion_config.step_execution is True
+
+
+def test_hunyuan_image3_dit_leaves_diffusion_seed_unset() -> None:
+    stage = _from_pipeline_key("hunyuan_image3_dit").stage_by_id(0)
+    metadata = extract_stage_metadata_from_omni_stage_config(stage)
+    assert metadata.default_sampling_params.seed is None
 
 
 def test_runtime_num_gpus_is_derived_from_parallel_world_size():

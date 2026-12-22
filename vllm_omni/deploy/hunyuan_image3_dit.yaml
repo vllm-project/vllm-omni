@@ -30,7 +30,6 @@ stages:
       use_hsdp: false
       hsdp_shard_size: -1
       hsdp_replicate_size: 1
-    # Leave the diffusion seed unset so image generation does not reuse generation noise.
 
 platforms:
   npu:

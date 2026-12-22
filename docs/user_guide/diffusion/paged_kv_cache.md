@@ -112,6 +112,9 @@ vllm serve tencent/HunyuanImage-3.0-Instruct \
   '{"0":{"diffusion_kv_mode":"paged_scheduler","diffusion_kv_max_rows_per_request":2,"kv_cache_memory_bytes":536870912,"step_execution":false,"diffusion_attention_backend":"FLASH_ATTN"}}'
 ```
 
+With the bundled `hunyuan_image3_dit.yaml`, omitting `seed` selects a random seed
+for each request. Set `"seed": 42` to use the previous default.
+
 After the server is ready, send the normal Hunyuan image-generation request:
 
 ```bash
