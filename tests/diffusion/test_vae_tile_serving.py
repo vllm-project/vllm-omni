@@ -834,7 +834,10 @@ def _mixed_tile_rank(rank, rendezvous):
         config.parallel_config.vae_patch_parallel_size = 2
         assert not config.vae_use_tiling
         pipeline = SimpleNamespace(vae=vae)
-        with patch.object(registry.DiffusionModelRegistry, "_try_load_model_cls", return_value=lambda **kw: pipeline):
+        with (
+            patch.object(registry.DiffusionModelRegistry, "_try_load_model_cls", return_value=lambda **kw: pipeline),
+            patch.object(registry.current_omni_platform, "apply_diffusion_model_patches"),
+        ):
             registry.initialize_model(config)
         assert config.vae_use_tiling and vae.use_tiling and not config.vae_tile_graph
         worker = DiffusionWorker.__new__(DiffusionWorker)
