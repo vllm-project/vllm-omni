@@ -787,6 +787,28 @@ def test_nightly_units_promotion_execution_guard(
     )
 
 
+def test_rocm_fp8_v4_long_selection() -> None:
+    step = _find_step("ROCm FP8 - AITER MHA v4 long context", AMD_NIGHTLY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
+    dependencies = _load_yaml(AMD_SOURCE_DEPENDENCIES)["source_file_dependencies"]
+    assert "rocm_fp8_long_context" in step["source_file_dependencies"]
+    assert "tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_long.py" in dependencies["rocm_fp8_long_context"]
+    assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "full_model"
+    assert split(step["commands"][-1]) == [
+        "bash",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        "1",
+        "2",
+        "30m",
+        "rocm-fp8-v4-long",
+        "tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_long.py",
+        "-m",
+        "full_model and diffusion and rocm and MI325 and cards_1",
+    ]
+    assert step["artifact_paths"] == ["artifacts/rocm-fp8-v4-long/**/*"]
+
+
 def test_pi05_nightly_collection_guard_uses_the_runtime_selector_and_fails_closed(tmp_path: Path) -> None:
     step = _find_step("Simple · Pi0.5 CPU Test", AMD_NIGHTLY_PIPELINE)
     collect_command = next(command for command in step["commands"] if "--collect-only" in command)
