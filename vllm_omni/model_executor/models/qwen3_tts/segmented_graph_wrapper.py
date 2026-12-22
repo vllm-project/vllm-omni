@@ -24,6 +24,7 @@ from vllm_omni.model_executor.models.model_local_kv import (
     RowDriver,
     spec_from_hf_config,
 )
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -503,7 +504,7 @@ class CUDAGraphDecoderWrapper:
 
         graph = CUDAGraph()
         with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with current_omni_platform.guarded_graph_capture(graph, pool=current_platform.get_global_graph_pool()):
                 static_output = self.decoder._forward_exact(static_input)
 
         self.stateless_states[key] = {
@@ -582,7 +583,7 @@ class CUDAGraphDecoderWrapper:
 
         graph = CUDAGraph()
         with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with current_omni_platform.guarded_graph_capture(graph, pool=current_platform.get_global_graph_pool()):
                 outputs = self._run_combined_suffix(
                     mode,
                     static_codes,
@@ -634,7 +635,7 @@ class CUDAGraphDecoderWrapper:
 
         graph = CUDAGraph()
         with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with current_omni_platform.guarded_graph_capture(graph, pool=current_platform.get_global_graph_pool()):
                 static_output = self.decoder._decode_icl_first_chunk(
                     static_input,
                     caches,
@@ -694,7 +695,7 @@ class CUDAGraphDecoderWrapper:
         caches: dict = {"past_key_values": prefix_cache}
         graph = CUDAGraph()
         with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
+            with current_omni_platform.guarded_graph_capture(graph, pool=current_platform.get_global_graph_pool()):
                 static_output = first_chunk(static_input, caches)
 
         states = self.xvec_prefix_state_only_states if state_only else self.xvec_prefix_states

@@ -11,6 +11,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from vllm.logger import init_logger
 
+from vllm_omni.platforms import current_omni_platform
+
 from .reference_encoder_graph import CapturedBucket, CUDAEncoderGraphRunner
 
 logger = init_logger(__name__)
@@ -128,7 +130,7 @@ class ECAPASpeakerGraphRunner(CUDAEncoderGraphRunner):
                     _ = encode_ecapa_bucketed(self.encoder, static_in, static_len, self.pads)
                 torch.accelerator.synchronize(self.device)
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, pool=pool):
+                with current_omni_platform.guarded_graph_capture(graph, pool=pool):
                     static_out = encode_ecapa_bucketed(self.encoder, static_in, static_len, self.pads)
                 captured[width] = CapturedBucket(
                     graph=graph,

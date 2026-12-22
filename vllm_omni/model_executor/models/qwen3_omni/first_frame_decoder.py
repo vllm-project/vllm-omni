@@ -27,6 +27,8 @@ import torch.nn as nn
 from torch.cuda import CUDAGraph
 from vllm.logger import init_logger
 
+from vllm_omni.platforms import current_omni_platform
+
 logger = init_logger(__name__)
 
 
@@ -62,7 +64,7 @@ class Qwen3OmniFirstFrameDecoder(nn.Module):
             self.code2wav(static_input)
             torch.accelerator.synchronize(device)
             graph = CUDAGraph()
-            with torch.cuda.graph(graph, pool=torch.cuda.graph_pool_handle()):
+            with current_omni_platform.guarded_graph_capture(graph, pool=torch.cuda.graph_pool_handle()):
                 static_output = self.code2wav(static_input)
             self._graphs[batch_size] = (graph, static_input, static_output)
         logger.info("Captured Qwen3-Omni Talker first-frame decoder graphs for batch sizes %s", sorted(self._graphs))
