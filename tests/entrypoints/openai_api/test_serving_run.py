@@ -86,7 +86,7 @@ def test_stage_input_round_trips_sampling_params(adapter_count):
     ]
     if adapter_count == 1:
         lora_request = adapters[0]
-        lora_scale = 0.7
+        lora_scale: float | list[float] = 0.7
     else:
         lora_request = adapters
         lora_scale = [0.3, 0.8][:adapter_count]
@@ -111,6 +111,20 @@ def test_non_final_call_returns_only_next_stage_id_and_stage_input():
     assert set(body) == {"stage_id", "stage_input"}
     assert body["stage_id"] == next_stage_input.receiver_stage_id
     assert decode_stage_input(body["stage_input"], ("llm", "llm")) == next_stage_input
+
+
+def test_call_that_ends_early_returns_only_output():
+    """Ensure a stage 0 call that ends the request returns its output and no next stage input."""
+    completion = CompletionOutput(index=0, text="Hi ", token_ids=[], cumulative_logprob=None, logprobs=None)
+    completion.multimodal_output = {"audio": torch.zeros(0), "sr": 24000, "speech_skipped": True}
+    terminal = RequestOutput("run", None, [], None, [completion], finished=True)
+    client = _run_client(
+        _engine_client(OutputMessage(request_id="run", stage_id=1, engine_outputs=terminal, finished=True))
+    )
+    body = client.post("/v1/run", json={"stage_input": _PROMPT}).json()
+    assert set(body) == {"output"}
+    [decoded] = decode_output(body["output"]).outputs
+    assert (decoded.text, decoded.multimodal_output["audio"].numel()) == ("Hi ", 0)
 
 
 @pytest.mark.asyncio

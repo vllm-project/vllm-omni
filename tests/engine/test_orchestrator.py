@@ -281,6 +281,7 @@ class FakeOutputProcessor:
         self.request_states: dict[str, object] = {}
         self.add_request_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         self.abort_calls: list[list[str]] = []
+        self.reqs_to_abort: list[str] = []
 
     def add_request(self, *args, **kwargs) -> None:
         self.add_request_calls.append((args, kwargs))
@@ -289,7 +290,7 @@ class FakeOutputProcessor:
     def process_outputs(self, *_args, **_kwargs):
         return SimpleNamespace(
             request_outputs=list(self.request_outputs),
-            reqs_to_abort=[],
+            reqs_to_abort=list(self.reqs_to_abort),
         )
 
     def abort_requests(self, request_ids, internal: bool = False):
@@ -751,95 +752,6 @@ async def test_run_two_stage_llm(orchestrator_factory) -> None:
         await _shutdown_orchestrator(orchestrator_fixture)
 
 
-def _qwen2_5_omni_stages() -> tuple[list[FakeStageClient], list[FakeOutputProcessor]]:
-    from vllm_omni.model_executor.stage_input_processors import qwen2_5_omni
-
-    stages = [
-        FakeStageClient(final_output=True),
-        FakeStageClient(custom_process_input_func=qwen2_5_omni.thinker2talker_token_only),
-        FakeStageClient(
-            final_output=True,
-            final_output_type="audio",
-            custom_process_input_func=qwen2_5_omni.talker2code2wav_token_only,
-        ),
-    ]
-    return stages, [FakeOutputProcessor() for _ in stages]
-
-
-def _finish_stage(
-    stage: FakeStageClient,
-    processor: FakeOutputProcessor,
-    request_id: str,
-    token_ids: list[int],
-    *,
-    text: str = "test",
-    stop_reason: str | None = None,
-) -> None:
-    output = _build_request_output(request_id, token_ids=token_ids, text=text)
-    output.outputs[0].cumulative_token_ids = token_ids
-    output.outputs[0].stop_reason = stop_reason
-    processor.request_outputs = [output]
-    stage.push_engine_core_outputs(_engine_core_outputs(f"{request_id}-raw", 1.0))
-
-
-@pytest.mark.asyncio
-async def test_qwen2_5_omni_stop_string_reply_keeps_text_without_talker(orchestrator_factory) -> None:
-    """A stop-string reply keeps the Thinker text, skips the Talker, and the worker still speaks."""
-    stages, processors = _qwen2_5_omni_stages()
-    thinker, talker, code2wav = stages
-    orchestrator_fixture = orchestrator_factory(stages, output_processors=processors)
-    request_states = orchestrator_fixture.orchestrator.request_states
-
-    async def start_request(request_id: str) -> None:
-        await _enqueue_add_request(
-            orchestrator_fixture,
-            request_id=request_id,
-            prompt=FakePromptRequest(request_id=request_id, prompt_token_ids=[1, 2, 3], resumable=False),
-            original_prompt={"prompt": "hello"},
-            sampling_params_list=[_sampling_params() for _ in stages],
-            final_stage_id=2,
-        )
-        await _wait_for(lambda: any(call[0].request_id == request_id for call in thinker.add_request_calls))
-
-    async def messages_until_finished() -> list[OutputMessage]:
-        messages = [await _get_output_message(orchestrator_fixture)]
-        while not messages[-1].finished:
-            messages.append(await _get_output_message(orchestrator_fixture))
-        return messages
-
-    try:
-        await start_request("req-stop")
-        _finish_stage(thinker, processors[0], "req-stop", [42, 43, 44], text="Hello! How can I ", stop_reason="assist")
-        messages = await messages_until_finished()
-        assert [(m.request_id, m.stage_id, m.finished) for m in messages] == [
-            ("req-stop", 0, False),
-            ("req-stop", 2, True),
-        ]
-        assert messages[0].engine_outputs.outputs[0].text == "Hello! How can I "
-        speech = messages[-1].engine_outputs.outputs[0].multimodal_output
-        assert (speech["audio"].numel(), speech["speech_skipped"]) == (0, True)
-        assert talker.add_request_calls == []
-        await _wait_for(lambda: "req-stop" not in request_states)
-
-        await start_request("req-speech")
-        _finish_stage(thinker, processors[0], "req-speech", [42, 43, 44])
-        await _wait_for(lambda: len(talker.add_request_calls) == 1)
-        assert talker.add_request_calls[0][0].prompt_token_ids.tolist() == [8293, 8292, 8292, 8294]
-        _finish_stage(talker, processors[1], "req-speech", [5, 6, 8294])
-        await _wait_for(lambda: len(code2wav.add_request_calls) == 1)
-        assert code2wav.add_request_calls[0][0].prompt_token_ids.tolist() == [0, 0]
-        _finish_stage(code2wav, processors[2], "req-speech", [5, 6])
-        messages = await messages_until_finished()
-        assert [(m.request_id, m.stage_id, m.finished) for m in messages] == [
-            ("req-speech", 0, False),
-            ("req-speech", 2, True),
-        ]
-        assert messages[-1].engine_outputs.outputs[0].token_ids == [5, 6]
-        assert orchestrator_fixture.output_sync_q.empty()
-    finally:
-        await _shutdown_orchestrator(orchestrator_fixture)
-
-
 def _finished_outputs(*request_ids: str, token_ids: tuple[int, ...] = (1, 2)) -> list[RequestOutput]:
     """One finished output per request id, for a fake output processor to return."""
     return [_build_request_output(request_id, token_ids=list(token_ids), finished=True) for request_id in request_ids]
@@ -867,57 +779,88 @@ async def _enqueue_run_request(
     )
 
 
+async def _finish_thinker(orchestrator_factory, *, aborted: bool, run: bool = False, **talker_config):
+    """Finish the Thinker of a Thinker, Talker, Code2Wav request; return the fixture and the Talker client."""
+    thinker = FakeStageClient(final_output=True)
+    talker = FakeStageClient(next_inputs=[{"prompt_token_ids": [7]}] if talker_config else [])
+    code2wav = FakeStageClient(final_output=True, final_output_type="audio")
+    thinker_processor = FakeOutputProcessor(request_outputs=[_build_request_output(_CALL1_REQUEST_ID, text="Hi ")])
+    thinker_processor.reqs_to_abort = [_CALL1_REQUEST_ID] if aborted else []
+    orchestrator_fixture = orchestrator_factory(
+        [thinker, talker, code2wav],
+        output_processors=[thinker_processor, FakeOutputProcessor(), FakeOutputProcessor()],
+        stage_vllm_configs=[
+            SimpleNamespace(model_config=SimpleNamespace(max_model_len=64, stage_id=stage_id, **config))
+            for stage_id, config in enumerate([{}, talker_config, {}])
+        ],
+    )
+    await _enqueue_add_request(
+        orchestrator_fixture,
+        request_id=_CALL1_REQUEST_ID,
+        prompt=SimpleNamespace(request_id=_CALL1_REQUEST_ID, prompt_token_ids=[1, 2, 3]),
+        original_prompt={"prompt": "hello"},
+        sampling_params_list=[_sampling_params() for _ in range(3)],
+        final_stage_id=2,
+        yield_stage_id=0 if run else None,
+    )
+    await _wait_for(lambda: len(thinker.add_request_calls) == 1)
+    thinker.push_engine_core_outputs(_engine_core_outputs(_CALL1_REQUEST_ID, 1.0))
+    return orchestrator_fixture, talker
+
+
 @pytest.mark.asyncio
-async def test_talker_without_codec_tokens_is_not_skipped_speech(orchestrator_factory) -> None:
-    """A Talker that ran and produced no audio codes must stay distinguishable from skipped speech."""
-    stages, processors = _qwen2_5_omni_stages()
-    thinker, talker, code2wav = stages
-    orchestrator_fixture = orchestrator_factory(stages, output_processors=processors)
+@pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
+async def test_aborted_source_skips_full_payload_stage(orchestrator_factory, run) -> None:
+    """An engine abort drops the source's payload, so the request ends with its text instead of a Talker call."""
+    orchestrator_fixture, talker = await _finish_thinker(
+        orchestrator_factory, aborted=True, run=run, requires_full_payload_input=True
+    )
     try:
-        await _enqueue_add_request(
-            orchestrator_fixture,
-            request_id="req-silent",
-            prompt=FakePromptRequest(request_id="req-silent", prompt_token_ids=[1, 2, 3], resumable=False),
-            original_prompt={"prompt": "hello"},
-            sampling_params_list=[_sampling_params() for _ in stages],
-            final_stage_id=2,
-        )
-        await _wait_for(lambda: len(thinker.add_request_calls) == 1)
-        _finish_stage(thinker, processors[0], "req-silent", [42, 43, 44])
-        await _wait_for(lambda: len(talker.add_request_calls) == 1)
-        _finish_stage(talker, processors[1], "req-silent", [8294])
-        assert (await _get_output_message(orchestrator_fixture)).stage_id == 0
-        terminal = await _get_output_message(orchestrator_fixture)
+        messages = _get_messages_until_response(orchestrator_fixture)
+        if not run:
+            assert (messages[-1].stage_id, messages[-1].engine_outputs.outputs[0].text) == (0, "Hi ")
+            messages = _get_messages_until_response(orchestrator_fixture)
+        terminal = messages[-1]
         assert (terminal.stage_id, terminal.finished) == (2, True)
-        speech = terminal.engine_outputs.outputs[0].multimodal_output
-        assert (speech["audio"].numel(), speech["speech_skipped"]) == (0, False)
-        assert code2wav.add_request_calls == []
+        completion = terminal.engine_outputs.outputs[0]
+        assert completion.text == ("Hi " if run else "")
+        assert completion.multimodal_output["audio"].numel() == 0
+        assert completion.multimodal_output["speech_skipped"] is True
+        assert talker.add_request_calls == []
+        await _wait_for(lambda: _CALL1_REQUEST_ID not in orchestrator_fixture.orchestrator.request_states)
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
 
 
 @pytest.mark.asyncio
-async def test_run_stop_string_reply_returns_thinker_text(orchestrator_factory) -> None:
-    """A /v1/run call that ends at the Thinker returns its text in the encoded output."""
-    from vllm_omni.entrypoints.openai.serving_run import decode_output, encode_payload
-
-    stages, processors = _qwen2_5_omni_stages()
-    thinker, talker, _ = stages
-    orchestrator_fixture = orchestrator_factory(stages, output_processors=processors)
+@pytest.mark.parametrize(
+    ("aborted", "talker_config"),
+    [
+        (False, {"requires_full_payload_input": True}),
+        (True, {"requires_full_payload_input": True, "async_chunk": True}),
+        (True, {"requires_full_payload_input": False}),
+    ],
+    ids=["engine-finished", "chunk-fed", "self-contained"],
+)
+async def test_source_with_usable_handoff_reaches_talker(orchestrator_factory, aborted, talker_config) -> None:
+    orchestrator_fixture, talker = await _finish_thinker(orchestrator_factory, aborted=aborted, **talker_config)
     try:
-        await _enqueue_run_request(orchestrator_fixture)
-        await _wait_for(lambda: len(thinker.add_request_calls) == 1)
-        _finish_stage(
-            thinker, processors[0], _CALL1_REQUEST_ID, [42, 43], text="Hello! How can I ", stop_reason="assist"
-        )
-        msg = _get_messages_until_response(orchestrator_fixture)[-1]
-        assert isinstance(msg, OutputMessage)
-        assert msg.finished is True
-        completion = decode_output(encode_payload(msg.engine_outputs)).outputs[0]
-        assert completion.text == "Hello! How can I "
-        assert completion.multimodal_output["audio"].numel() == 0
+        await _wait_for(lambda: len(talker.add_request_calls) == 1)
+        assert talker.add_request_calls[0][0].prompt_token_ids.tolist() == [7]
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_text_final_source_without_speech_input_is_not_skipped_speech(orchestrator_factory) -> None:
+    """A bridge that finds no speech codes (Step-Audio2) keeps the unmarked empty output."""
+    orchestrator_fixture, talker = await _finish_thinker(orchestrator_factory, aborted=False)
+    try:
+        assert (await _get_output_message(orchestrator_fixture)).stage_id == 0
+        terminal = await _get_output_message(orchestrator_fixture)
+        assert (terminal.stage_id, terminal.finished) == (2, True)
+        assert "speech_skipped" not in terminal.engine_outputs.outputs[0].multimodal_output
         assert talker.add_request_calls == []
-        assert _CALL1_REQUEST_ID not in orchestrator_fixture.orchestrator.request_states
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
 
@@ -960,6 +903,23 @@ async def _start_three_stage_run(
     await _wait_for(lambda: len(stage0.add_request_calls) == 1)
     stage0.push_engine_core_outputs(_engine_core_outputs("stage0-raw", 1.0))
     return orchestrator_fixture, stage1, stage2
+
+
+@pytest.mark.asyncio
+async def test_resumed_run_call_ignores_an_empty_carried_output(orchestrator_factory) -> None:
+    """A resumed call whose stage has no next input ends normally whatever ``stage_output`` the caller sent."""
+    orchestrator_fixture, stage1, stage2 = await _start_three_stage_run(orchestrator_factory, stage0_final_output=True)
+    stage2.next_inputs = []
+    try:
+        msg = _get_messages_until_response(orchestrator_fixture)[-1]
+        msg.stage_output.outputs = []
+        _enqueue_downstream_call(orchestrator_fixture, msg, _CALL2_REQUEST_ID)
+        await _wait_for(lambda: len(stage1.add_request_calls) == 1)
+        stage1.push_engine_core_outputs(_engine_core_outputs("stage1-raw", 1.0))
+        terminal = _get_messages_until_response(orchestrator_fixture)[-1]
+        assert (terminal.finished, terminal.engine_outputs.outputs[0].text) == (True, "")
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
 
 
 @pytest.mark.asyncio

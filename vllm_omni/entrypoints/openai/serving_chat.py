@@ -2525,7 +2525,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     if req_state is not None and req_state_audio_ref is None:
                         req_state_audio_ref = req_state
                     now_ts = time.time()
-                    if req_state is not None and req_state.first_audio_ts is None:
+                    if req_state is not None and req_state.first_audio_ts is None and audio_chunk_pcm_bytes(omni_res):
                         req_state.first_audio_ts = now_ts
                         replica_id = getattr(omni_res, "replica_id", None)
                         if replica_id is None:

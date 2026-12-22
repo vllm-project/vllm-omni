@@ -91,7 +91,7 @@ In the preliminary implementation, there is no preprocessing or postprocessing d
 
 After the first inference call, we can pipe the output directly back into `/v1/run` to run the second stage. Currently, the output is encoded since it is the raw yielded payload, so we provide a helper to unpack the raw message. Sampling params currently must be set on the stage 0 call and are rejected on direct calls to downstream stages. You can see the full flow below.
 
-A call can also finish the request early and return `output` instead of `stage_id` and `stage_input`, for example when a Qwen2.5-Omni Thinker reply ends on a stop string. Check for `output` before forwarding a response. That `output` has the text the Thinker generated and zero-length audio.
+A call can also end the request early and return `output` instead of `stage_id` and `stage_input`. For example, when a `stop` string ends a Qwen2.5-Omni Thinker reply before its payload is sent, `output` has the reply text and zero audio frames.
 
 ```python
 import argparse
@@ -151,16 +151,16 @@ def main() -> None:
         timeout=600,
     )
     stage1_request.raise_for_status()
+    if "output" in stage1_request.json():
+        completion = decode_output(stage1_request.json()["output"]).outputs[0]
+        print(f"the request ended at stage 0 without speech; text: {completion.text!r}")
+        return
 
-    # stage1_body is stage 0's response: the payload to forward to stage 1 (code2wav),
-    # or a terminal output if the request finished early.
+    # Stage 1 (code2wav) returns the final output.
     stage1_body = stage1_request.json()
-    if stage1_body.get("output") is not None:
-        raise SystemExit("the request finished at stage 0; there is no stage 1 input to forward")
 
     # Example for picking a code2wav replica by ID the same way.
     # stage1_body["replica_id"] = 0
-    # Stage 1 returns the final output.
     final = httpx.post(
         stage1_url,
         json=stage1_body,

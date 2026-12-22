@@ -36,7 +36,6 @@ from tests.helpers.serving_chat import (
     make_text_omni_output,
     parse_sse_chunks,
 )
-from vllm_omni.engine.orchestrator import _build_terminal_empty_output
 from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionResponse
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -270,6 +269,8 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     monkeypatch.setattr(serving_chat_mod, "observe_audio_streaming_finalize", fake_observe_audio_streaming_finalize)
 
     async def result_generator():
+        yield _make_audio_omni_output(stage_id=2, replica_id=9)
+        assert first_packet_calls == []
         yield _make_audio_omni_output(stage_id=2, replica_id=output_replica_id, audio_samples=2400)
 
     await collect_stream(
@@ -528,12 +529,8 @@ async def test_non_streaming_skipped_speech_returns_text_and_empty_audio(modalit
     del serving_chat._create_audio_choice
     request = make_request(modalities=modalities, stream=False)
     request.audio = {"format": audio_format}
-    skipped_speech = OmniRequestOutput.from_stage_output(
-        _build_terminal_empty_output("test-req", final_output_type="audio", speech_skipped=True),
-        request_id="test-req",
-        final_output_type="audio",
-        finished=True,
-    )
+    skipped_speech = _make_audio_omni_output()
+    skipped_speech.outputs[0].multimodal_output = {"audio": torch.zeros(0), "sr": 24000, "speech_skipped": True}
 
     async def result_generator():
         yield make_text_omni_output(text="Hello! How can I ", finish_reason="stop")
@@ -560,12 +557,13 @@ async def test_non_streaming_skipped_speech_returns_text_and_empty_audio(modalit
 
 
 @pytest.mark.asyncio
-async def test_non_streaming_empty_audio_from_a_speech_stage_is_an_error(mocker):
-    """A speech stage that ran and returned a zero-length waveform still fails the request."""
+@pytest.mark.parametrize("audio", [torch.empty(1, 1, 0), torch.zeros(0)], ids=["ming", "no-speech-codes"])
+async def test_non_streaming_empty_audio_without_a_skip_is_an_error(audio, mocker):
+    """An empty waveform from a failed Talker, or from a source without speech codes, still fails the request."""
     serving_chat = build_serving_chat()
     del serving_chat._create_audio_choice
     failed_speech = _make_audio_omni_output()
-    failed_speech.outputs[0].multimodal_output = {"audio": torch.empty(1, 1, 0), "sr": torch.tensor(44100)}
+    failed_speech.outputs[0].multimodal_output = {"audio": audio, "sr": 24000}
 
     async def result_generator():
         yield make_text_omni_output(text="Hello!", finish_reason="stop")

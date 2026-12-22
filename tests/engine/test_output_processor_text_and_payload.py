@@ -3,15 +3,19 @@
 """Regression tests for MRv2 Omni AR text detach and generation payload outputs."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.logprobs import LogprobsProcessor
 
-from vllm_omni.engine import OmniEngineCoreOutput
+from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
+from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_modality import OutputModality
 from vllm_omni.outputs.output_processor import (
@@ -200,3 +204,37 @@ def test_generation_stage_mm_delivered_only_with_terminal(streaming):
     assert completion.text == ""
     assert torch.equal(completion.multimodal_output["audio"], audio)
     assert completion.multimodal_output["sr"].item() == 24000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine_finish_reason", [None, FinishReason.LENGTH], ids=["still-running", "max-tokens"])
+async def test_stop_string_marks_output_only_when_it_aborts_the_engine(engine_finish_reason):
+    """A stop string found by the detokenizer aborts the engine request unless the engine already finished it."""
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "hello": 1, "assist": 2}, unk_token="<unk>")),
+        unk_token="<unk>",
+    )
+    client = MagicMock(stage_type="llm", abort_requests_async=AsyncMock())
+    pool = StagePool(0, [client], output_processor=MultimodalOutputProcessor(tokenizer, log_stats=False))
+    pool.output_processor.add_request(
+        EngineCoreRequest(
+            request_id="r",
+            external_req_id="r",
+            prompt_token_ids=[1],
+            mm_features=None,
+            sampling_params=SamplingParams(max_tokens=2, stop="assist", output_kind=RequestOutputKind.FINAL_ONLY),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        ),
+        prompt="hello",
+    )
+
+    raw = OmniEngineCoreOutput(request_id="r", new_token_ids=[1, 2], finish_reason=engine_finish_reason)
+    [output] = await pool.process_llm_raw_outputs(0, OmniEngineCoreOutputs(outputs=[raw]))
+
+    assert (output.finished, output.outputs[0].stop_reason) == (True, "assist")
+    assert getattr(output, "engine_aborted", False) is (engine_finish_reason is None)
+    assert client.abort_requests_async.await_count == int(engine_finish_reason is None)

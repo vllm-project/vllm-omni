@@ -2057,6 +2057,9 @@ class StagePool:
 
         if processed.reqs_to_abort:
             await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in processed.reqs_to_abort])
+            for output in processed.request_outputs:
+                if output.request_id in processed.reqs_to_abort:
+                    setattr(output, "engine_aborted", True)
             if self._watermarkers:
                 async with self._watermark_lock:
                     self._discard_watermark_state(processed.reqs_to_abort)

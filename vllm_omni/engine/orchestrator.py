@@ -165,17 +165,11 @@ def _build_terminal_empty_output(
     *,
     final_output_type: str | None,
     audio_sample_rate: int = 24000,
-    text: str = "",
-    speech_skipped: bool = False,
 ) -> RequestOutput:
-    """Build a terminal empty output when no downstream stage input exists.
-
-    ``speech_skipped`` tells a request that ended before any speech stage ran
-    from a speech stage that ran and produced nothing.
-    """
+    """Build a terminal empty output when no downstream stage input exists."""
     completion = CompletionOutput(
         index=0,
-        text=text,
+        text="",
         token_ids=[],
         cumulative_logprob=None,
         logprobs=None,
@@ -186,7 +180,6 @@ def _build_terminal_empty_output(
         completion.multimodal_output = {
             "audio": torch.zeros((0,), dtype=torch.float32),
             "sr": audio_sample_rate,
-            "speech_skipped": speech_skipped,
         }
     return RequestOutput(
         request_id=request_id,
@@ -3687,13 +3680,18 @@ class OrchestratorBase:
         if callable(decode):
             req_state.streaming.source_token_decoder = decode
 
+        payload_dropped = next_pool.takes_full_payload_input and getattr(output, "engine_aborted", False)
         try:
-            next_inputs = StageEngineCoreClientBase.process_engine_inputs(
-                next_metadata,
-                next_pool.stage_vllm_config,
-                source_outputs,
-                req_state.prompt,
-                streaming_context=req_state.streaming,
+            next_inputs = (
+                []
+                if payload_dropped
+                else StageEngineCoreClientBase.process_engine_inputs(
+                    next_metadata,
+                    next_pool.stage_vllm_config,
+                    source_outputs,
+                    req_state.prompt,
+                    streaming_context=req_state.streaming,
+                )
             )
         except OmniClientError as exc:
             await self._fail_request_client_error(
@@ -3733,14 +3731,17 @@ class OrchestratorBase:
             prewarmed_downstream = any(stage > src_stage_id for stage in req_state.stage_submit_ts)
             final_pool = self.stage_pools[final_stage_id]
             final_output_type = self.stage_metadata[final_stage_id].final_output_type
-            yielded_output = req_state.yield_stage_output
             terminal_output = _build_terminal_empty_output(
                 req_id,
                 final_output_type=final_output_type,
                 audio_sample_rate=final_pool._infer_audio_sample_rate(),
-                text=yielded_output.outputs[0].text if yielded_output is not None else "",
-                speech_skipped=self.stage_pools[src_stage_id].final_output,
             )
+            if payload_dropped and self.stage_pools[src_stage_id].final_output:
+                completion = terminal_output.outputs[0]
+                if req_state.yield_stage_output is output:
+                    completion.text = output.outputs[0].text
+                if final_output_type == "audio":
+                    completion.multimodal_output["speech_skipped"] = True
             submit_ts = stamp_stage_submit(req_state, final_stage_id, refresh=True)
             logger.info(
                 "[Orchestrator] req=%s stage-%s produced no terminal inputs for stage-%s; "

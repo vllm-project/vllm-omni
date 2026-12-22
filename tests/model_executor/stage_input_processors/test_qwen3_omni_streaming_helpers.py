@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from vllm.outputs import CompletionOutput, RequestOutput
 
 import vllm_omni.model_executor.stage_input_processors.qwen3_omni as q3
 
@@ -19,34 +18,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.fixture(autouse=True)
 def _streaming_context() -> SimpleNamespace:
     return SimpleNamespace(bridge_states={})
-
-
-def _thinker_output(
-    request_id: str,
-    prompt_token_ids: list[int],
-    token_ids: list[int],
-    *,
-    finish_reason: str | None = None,
-    stop_reason: int | str | None = None,
-) -> RequestOutput:
-    completion = CompletionOutput(
-        index=0,
-        text="",
-        token_ids=token_ids,
-        cumulative_logprob=None,
-        logprobs=None,
-        finish_reason=finish_reason,
-        stop_reason=stop_reason,
-    )
-    completion.cumulative_token_ids = token_ids
-    return RequestOutput(
-        request_id=request_id,
-        prompt=None,
-        prompt_token_ids=prompt_token_ids,
-        prompt_logprobs=None,
-        outputs=[completion],
-        finished=True,
-    )
 
 
 def test_get_streaming_talker_tokens_first_segment(_streaming_context: SimpleNamespace) -> None:
@@ -359,7 +330,13 @@ def test_thinker2talker_full_payload_uses_config_hidden_layer() -> None:
 
 
 def test_thinker2talker_token_only_preserves_voice_metadata() -> None:
-    source_outputs = [_thinker_output("req-1", [1, 2], [3])]
+    source_outputs = [
+        SimpleNamespace(
+            request_id="req-1",
+            prompt_token_ids=[1, 2],
+            outputs=[SimpleNamespace(cumulative_token_ids=[3])],
+        )
+    ]
     prompt = {
         "additional_information": {
             "speaker": ["ethan"],
@@ -376,31 +353,17 @@ def test_thinker2talker_token_only_preserves_voice_metadata() -> None:
 
 
 def test_thinker2talker_token_only_accepts_plain_text_prompt() -> None:
-    source_outputs = [_thinker_output("req-plain-text", [1, 2], [3])]
+    source_outputs = [
+        SimpleNamespace(
+            request_id="req-plain-text",
+            prompt_token_ids=[1, 2],
+            outputs=[SimpleNamespace(cumulative_token_ids=[3])],
+        )
+    ]
 
     [talker_prompt] = q3.thinker2talker_token_only(source_outputs, prompt="What is the capital of China?")
 
     assert talker_prompt["additional_information"] is None
-
-
-@pytest.mark.parametrize(
-    ("finish_reason", "stop_reason", "has_talker_input"),
-    [
-        ("stop", None, True),
-        ("stop", 13, True),
-        ("length", None, True),
-        ("repetition", "repetition_detected", True),
-        ("stop", "assist", False),
-    ],
-    ids=["eos", "stop-token", "length", "repetition", "stop-string"],
-)
-def test_stop_string_reply_has_no_talker_handoff(finish_reason, stop_reason, has_talker_input) -> None:
-    """Only a stop-string match, which aborts the Thinker request, skips the Talker."""
-    source_outputs = [_thinker_output("req-1", [1, 2], [3], finish_reason=finish_reason, stop_reason=stop_reason)]
-
-    talker_inputs = q3.thinker2talker_token_only(source_outputs, prompt="hello")
-
-    assert len(talker_inputs) == int(has_talker_input)
 
 
 def test_accumulator_replaces_keys_in_replace_set() -> None:
@@ -1074,10 +1037,16 @@ def test_qwen2_5_omni_thinker2talker_token_only_smoke() -> None:
         thinker2talker_token_only,
     )
 
+    class _Wrap:
+        def __init__(self, prompt_tids, rid):
+            self.outputs = [object()]
+            self.prompt_token_ids = prompt_tids
+            self.request_id = rid
+
     class _Prompt(dict):
         pass
 
-    src = [_thinker_output("r-1", [1, 2, 3, 4, 5], [6, 7])]
+    src = [_Wrap(prompt_tids=[1, 2, 3, 4, 5], rid="r-1")]
     prompt = [_Prompt(multi_modal_data=None)]
     out = thinker2talker_token_only(src, prompt=prompt)
     assert len(out) == 1
