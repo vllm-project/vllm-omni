@@ -279,7 +279,9 @@ class MiniMaxMusic3TalkerForConditionalGeneration(nn.Module):
         self._incomplete_steps = 0
 
         # The depth loop is recorded per pair count and replayed after that.
-        self._depth_graphs = DepthGraphCache(self._depth_decode_eager)
+        # Pass the bound eager method at call time so the cache does not keep a
+        # strong reference back to this talker and pin captured CUDA graphs.
+        self._depth_graphs = DepthGraphCache()
 
     def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
         from .model_state import create_minimax_music3_talker_model_state
@@ -748,7 +750,14 @@ class MiniMaxMusic3TalkerForConditionalGeneration(nn.Module):
         once per pair count and replayed after that. The cache falls back to
         the eager loop for any shape it has not recorded or could not record.
         """
-        return self._depth_graphs.run(cond_hidden, uncond_hidden, c0, seeds, positions)
+        return self._depth_graphs.run(
+            cond_hidden,
+            uncond_hidden,
+            c0,
+            seeds,
+            positions,
+            run_eager=self._depth_decode_eager,
+        )
 
     def _depth_decode_eager(
         self,
