@@ -46,7 +46,6 @@ _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _DEFAULT_SUB_READ_BYTES = 16 * 1024 * 1024
 _DEFAULT_MAX_GAP_BYTES = 4 * 1024 * 1024
 _SHM_RING_HEADROOM_BYTES = 512 * 1024 * 1024
-_SHM_FILE_HEADROOM_BYTES = 128 * 1024 * 1024
 _LOW_MEM_BATCH_THRESHOLD = 34 * 1024**3
 _VERY_LOW_MEM_SLOTS_THRESHOLD = 24 * 1024**3
 _CGROUP_UNLIMITED = 1 << 60
@@ -216,14 +215,10 @@ def _source_key(source: Any) -> tuple[Any, ...]:
 def resolve_shared_shm_source_flags(sources: Sequence[Any], *, group: Any = None) -> list[bool]:
     """Collectively decide which sources all ranks load identically via shared ``/dev/shm``.
 
-    Performs a single ``dist.all_gather_object`` across ``group`` so
-    rank-asymmetric components (for example a text encoder loaded only on a
-    subset of ranks) automatically fall back to non-barrier per-rank reads
-    without deadlocking.
+    Every participating rank calls ``dist.all_gather_object`` even when its local
+    ``sources`` list is empty, preventing stalls on rank-asymmetric components.
     """
     n_sources = len(sources)
-    if n_sources == 0:
-        return []
     is_dist, _, world_size = _dist_rank_world(group)
     if not is_dist or world_size <= 1:
         return [False] * n_sources
@@ -232,7 +227,7 @@ def resolve_shared_shm_source_flags(sources: Sequence[Any], *, group: Any = None
     gathered: list[tuple[tuple[str, int] | None, list[tuple[Any, ...]]] | None] = [None] * world_size
     dist.all_gather_object(gathered, (local_ident, local_keys), group=group)
 
-    if local_ident is None or any(entry is None or entry[0] != local_ident for entry in gathered):
+    if n_sources == 0 or local_ident is None or any(entry is None or entry[0] != local_ident for entry in gathered):
         return [False] * n_sources
 
     flags: list[bool] = []
@@ -405,120 +400,190 @@ def shm_ring_safetensors_weights_iterator(
     rank-local CPU ring buffer is used with no collective barriers.
     """
     files = list(hf_weights_files)
-    if not files:
-        return
-
     is_dist, rank, world_size = _dist_rank_world(group)
     use_shm = bool(use_distributed_shm and is_dist and world_size > 1)
     is_reader = (not use_shm) or (rank == 0)
 
-    cg_lim = cgroup_memory_limit_bytes()
-    batch_cap = (256 * 1024 * 1024) if (0 < cg_lim <= _LOW_MEM_BATCH_THRESHOLD) else (512 * 1024 * 1024)
+    if not use_shm and not files:
+        return
+
+    eff_cg_lim = cgroup_memory_limit_bytes()
+    if use_shm:
+        local_meta = (
+            eff_cg_lim,
+            _shm_identity() is not None,
+            tuple(os.path.basename(f) for f in files),
+            len(files),
+        )
+        gathered_meta: list[tuple[int, bool, tuple[str, ...], int] | None] = [None] * world_size
+        dist.all_gather_object(gathered_meta, local_meta, group=group)
+        ref_meta = gathered_meta[0]
+        all_ok = (
+            ref_meta is not None
+            and ref_meta[3] > 0
+            and all(
+                entry is not None and entry[1] and entry[3] > 0 and entry[2] == ref_meta[2] for entry in gathered_meta
+            )
+        )
+        if not all_ok:
+            if files:
+                yield from _fallback_safe_open_iterator(files, weight_name_patterns=weight_name_patterns)
+            return
+        pos_lims = [entry[0] for entry in gathered_meta if entry is not None and entry[0] > 0]
+        eff_cg_lim = min(pos_lims) if pos_lims else 0
+
+    batch_cap = (256 * 1024 * 1024) if (0 < eff_cg_lim <= _LOW_MEM_BATCH_THRESHOLD) else (512 * 1024 * 1024)
     plan_ok = True
     shard_plans: list[tuple[str, list[tuple[int, int, list[tuple[str, int, int, torch.dtype, tuple[int, ...]]]]]]] = []
     max_span = 0
-    try:
-        shard_plans, max_span = _plan_shard_batches(
-            files,
-            batch_cap=batch_cap,
-            max_gap=max_gap_bytes,
-            weight_name_patterns=weight_name_patterns,
-        )
-    except Exception as exc:
-        logger.warning("Falling back from /dev/shm ring loader to safe_open due to plan error: %r", exc)
-        plan_ok = False
-
-    non_empty = [(idx, fn, bs) for idx, (fn, bs) in enumerate(shard_plans) if bs]
-    slot_stride = (((max_span + 4095) // 4096) * 4096) if (plan_ok and max_span > 0) else 0
-    req_workers = max(1, int(max_workers))
-    n_slots = min(req_workers, len(non_empty)) if (plan_ok and non_empty) else 1
-    if 0 < cg_lim <= _VERY_LOW_MEM_SLOTS_THRESHOLD:
-        n_slots = min(n_slots, 2)
-
-    shm_bytes = (slot_stride * n_slots) if (plan_ok and slot_stride > 0) else (-1 if not plan_ok else 0)
+    non_empty: list[
+        tuple[int, str, list[tuple[int, int, list[tuple[str, int, int, torch.dtype, tuple[int, ...]]]]]]
+    ] = []
+    slot_stride = 0
+    n_slots = 0
+    shm_bytes = 0
     shm_path = ""
-    if use_shm:
-        if is_reader and plan_ok and slot_stride > 0:
-            try:
-                st = os.statvfs("/dev/shm")
-                avail_shm = int(st.f_bavail) * int(st.f_frsize)
-                while n_slots > 1 and avail_shm < (slot_stride * n_slots + _SHM_RING_HEADROOM_BYTES):
-                    n_slots = max(1, n_slots // 2)
-                if avail_shm < slot_stride * n_slots + _SHM_RING_HEADROOM_BYTES:
-                    logger.warning(
-                        "Insufficient /dev/shm space (%d MiB free, need %d MiB); falling back to safe_open.",
-                        avail_shm // (1024 * 1024),
-                        (slot_stride + _SHM_RING_HEADROOM_BYTES) // (1024 * 1024),
-                    )
+    schedule: list[tuple[int, str, int, int, list[tuple[str, int, int, torch.dtype, tuple[int, ...]]], int, int]] = []
+    consumer_schedule: list[list[tuple[str, int, int, torch.dtype, tuple[int, ...]]]] = []
+
+    if is_reader:
+        try:
+            shard_plans, max_span = _plan_shard_batches(
+                files,
+                batch_cap=batch_cap,
+                max_gap=max_gap_bytes,
+                weight_name_patterns=weight_name_patterns,
+            )
+        except Exception as exc:
+            logger.warning("Falling back from /dev/shm ring loader to safe_open due to plan error: %r", exc)
+            plan_ok = False
+
+        if plan_ok:
+            non_empty = [(idx, fn, bs) for idx, (fn, bs) in enumerate(shard_plans) if bs]
+            slot_stride = (((max_span + 4095) // 4096) * 4096) if max_span > 0 else 0
+            req_workers = max(1, int(max_workers))
+            n_slots = min(req_workers, len(non_empty)) if non_empty else 1
+            if 0 < eff_cg_lim <= _VERY_LOW_MEM_SLOTS_THRESHOLD:
+                n_slots = min(n_slots, 2)
+
+            if use_shm and slot_stride > 0:
+                try:
+                    st = os.statvfs("/dev/shm")
+                    avail_shm = int(st.f_bavail) * int(st.f_frsize)
+                    while n_slots > 1 and avail_shm < (slot_stride * n_slots + _SHM_RING_HEADROOM_BYTES):
+                        n_slots = max(1, n_slots // 2)
+                    if avail_shm < slot_stride * n_slots + _SHM_RING_HEADROOM_BYTES:
+                        logger.warning(
+                            "Insufficient /dev/shm space (%d MiB free, need %d MiB); falling back to safe_open.",
+                            avail_shm // (1024 * 1024),
+                            (slot_stride + _SHM_RING_HEADROOM_BYTES) // (1024 * 1024),
+                        )
+                        plan_ok = False
+                        shm_bytes = -1
+                        n_slots = 0
+                    else:
+                        shm_bytes = slot_stride * n_slots
+                        nonce = time.time_ns() & 0xFFFFFFFFFFFF
+                        shm_path = f"/dev/shm/vllm_omni_ld_{os.getpid()}_{nonce}.bin"
+                        shm_fd = os.open(shm_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+                        try:
+                            os.ftruncate(shm_fd, shm_bytes)
+                        finally:
+                            os.close(shm_fd)
+                except OSError as exc:
+                    logger.warning("SHM ring allocation failed (%r); falling back to safe_open.", exc)
+                    if shm_path and os.path.exists(shm_path):
+                        try:
+                            os.unlink(shm_path)
+                        except OSError:
+                            pass
+                    plan_ok = False
                     shm_bytes = -1
                     n_slots = 0
-                else:
-                    shm_bytes = slot_stride * n_slots
-                    nonce = time.time_ns() & 0xFFFFFFFFFFFF
-                    shm_path = f"/dev/shm/vllm_omni_ld_{os.getpid()}_{nonce}.bin"
-            except OSError as exc:
-                logger.warning("statvfs(/dev/shm) failed (%r); falling back to safe_open.", exc)
-                shm_bytes = -1
-                n_slots = 0
-        ctl: list[Any] = [shm_path, shm_bytes, n_slots]
-        dist.broadcast_object_list(ctl, src=0, group=group)
-        shm_path, shm_bytes, n_slots = str(ctl[0]), int(ctl[1]), int(ctl[2])
+                    shm_path = ""
+            else:
+                shm_bytes = slot_stride * n_slots
 
-    if shm_bytes < 0 or not plan_ok or (max_span > 0 and n_slots < 1):
+        if plan_ok and non_empty:
+            for win_s in range(0, len(non_empty), n_slots):
+                win = non_empty[win_s : win_s + n_slots]
+                max_b = max(len(entry[2]) for entry in win)
+                for b_idx in range(max_b):
+                    for orig_idx, fname, batches in win:
+                        if b_idx < len(batches):
+                            b_start, b_span, b_items = batches[b_idx]
+                            if b_idx + 1 < len(batches):
+                                nxt_s, nxt_l, _ = batches[b_idx + 1]
+                            else:
+                                nxt_s, nxt_l = 0, 0
+                            schedule.append((orig_idx, fname, b_start, b_span, b_items, nxt_s, nxt_l))
+            consumer_schedule = [step[4] for step in schedule]
+
+    if use_shm:
+        ctl: list[Any] = [plan_ok, shm_path, shm_bytes, slot_stride, n_slots, consumer_schedule]
+        dist.broadcast_object_list(ctl, src=0, group=group)
+        plan_ok = bool(ctl[0])
+        shm_path = str(ctl[1])
+        shm_bytes = int(ctl[2])
+        slot_stride = int(ctl[3])
+        n_slots = int(ctl[4])
+        consumer_schedule = ctl[5]
+
+    if not plan_ok or shm_bytes < 0 or (slot_stride > 0 and n_slots < 1):
         yield from _fallback_safe_open_iterator(files, weight_name_patterns=weight_name_patterns)
         return
 
-    if max_span == 0:
+    if not consumer_schedule:
         return
 
-    total = len(shard_plans)
+    if shm_bytes == 0:
+        for b_items in consumer_schedule:
+            for name, _, _, dt, shape in b_items:
+                yield name, torch.empty(shape, dtype=dt, device="cpu")
+        return
+
+    total = len(shard_plans) if is_reader else 0
     t_all = time.perf_counter()
     storage = None
     u8_buf = None
     executor: ThreadPoolExecutor | None = None
     shard_locks = [threading.Lock() for _ in range(total)]
     shard_fds: list[int | None] = [None] * total
-    shard_rem = [len(bs) for _, bs in shard_plans]
+    shard_rem = [len(bs) for _, bs in shard_plans] if is_reader else []
     shard_t0 = [0.0] * total
-    shard_bytes = [sum(sum(item[2] for item in items) for _, _, items in bs) for _, bs in shard_plans]
+    shard_bytes = (
+        [sum(sum(item[2] for item in items) for _, _, items in bs) for _, bs in shard_plans] if is_reader else []
+    )
     in_flight: dict[int, Any] = {}
 
     try:
         if use_shm:
-            if is_reader:
-                shm_fd = os.open(shm_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-                try:
-                    os.ftruncate(shm_fd, shm_bytes)
-                finally:
-                    os.close(shm_fd)
-            dist.barrier(group=group)
-            storage = torch.UntypedStorage.from_file(shm_path, shared=True, nbytes=shm_bytes)
-            u8_buf = torch.tensor([], dtype=torch.uint8, device="cpu").set_(storage)
-            dist.barrier(group=group)
-            if is_reader:
+            map_ok = True
+            try:
+                storage = torch.UntypedStorage.from_file(shm_path, shared=True, nbytes=shm_bytes)
+                u8_buf = torch.tensor([], dtype=torch.uint8, device="cpu").set_(storage)
+            except Exception as exc:
+                logger.warning("SHM ring mapping failed (%r); falling back to safe_open.", exc)
+                map_ok = False
+            map_oks: list[bool] = [False] * world_size
+            dist.all_gather_object(map_oks, map_ok, group=group)
+            if is_reader and shm_path and os.path.exists(shm_path):
                 try:
                     os.unlink(shm_path)
                 except OSError:
                     pass
+                shm_path = ""
+            if not all(map_oks):
+                del u8_buf, storage
+                u8_buf = None
+                storage = None
+                gc.collect()
+                yield from _fallback_safe_open_iterator(files, weight_name_patterns=weight_name_patterns)
+                return
         else:
             u8_buf = torch.empty(shm_bytes, dtype=torch.uint8, device="cpu")
 
         slots = [u8_buf[s * slot_stride : (s + 1) * slot_stride] for s in range(n_slots)]
-
-        schedule: list[tuple[int, str, int, int, list[tuple[str, int, int, torch.dtype, tuple[int, ...]]], int, int]]
-        schedule = []
-        for win_s in range(0, len(non_empty), n_slots):
-            win = non_empty[win_s : win_s + n_slots]
-            max_b = max(len(entry[2]) for entry in win)
-            for b_idx in range(max_b):
-                for orig_idx, fname, batches in win:
-                    if b_idx < len(batches):
-                        b_start, b_span, b_items = batches[b_idx]
-                        if b_idx + 1 < len(batches):
-                            nxt_s, nxt_l, _ = batches[b_idx + 1]
-                        else:
-                            nxt_s, nxt_l = 0, 0
-                        schedule.append((orig_idx, fname, b_start, b_span, b_items, nxt_s, nxt_l))
 
         if is_reader:
             executor = ThreadPoolExecutor(max_workers=n_slots, thread_name_prefix="shm-ring-load")
@@ -566,21 +631,31 @@ def shm_ring_safetensors_weights_iterator(
             for pre_k in range(min(n_slots, len(schedule))):
                 in_flight[pre_k] = executor.submit(_fetch_step, pre_k)
 
-        for k, step_info in enumerate(schedule):
-            _, _, _, _, b_items, _, _ = step_info
+        for k, b_items in enumerate(consumer_schedule):
             slot_idx = k % n_slots
-            if is_reader:
-                in_flight.pop(k).result()
             if use_shm:
-                dist.barrier(group=group)
+                reader_exc: BaseException | None = None
+                step_err: str | None = None
+                if is_reader:
+                    try:
+                        in_flight.pop(k).result()
+                    except BaseException as exc:
+                        reader_exc = exc
+                        step_err = f"{type(exc).__name__}: {exc}"
+                step_status: list[str | None] = [step_err]
+                dist.broadcast_object_list(step_status, src=0, group=group)
+                if step_status[0] is not None:
+                    if is_reader and reader_exc is not None:
+                        raise reader_exc
+                    raise RuntimeError(f"SHM ring reader rank 0 failed at step {k}: {step_status[0]}")
+            else:
+                in_flight.pop(k).result()
 
             slot_buf = slots[slot_idx]
             for name, rel_off, nbytes, dt, shape in b_items:
                 if nbytes == 0:
                     tensor = torch.empty(shape, dtype=dt, device="cpu")
                 else:
-                    # Yield an owned copy so ring wrap-around never overwrites
-                    # tensors retained by the caller (e.g. buffered adapters).
                     tensor = slot_buf[rel_off : rel_off + nbytes].clone().view(dt).reshape(shape)
                 yield name, tensor
                 del tensor
@@ -588,7 +663,7 @@ def shm_ring_safetensors_weights_iterator(
             if use_shm:
                 dist.barrier(group=group)
             nxt_k = k + n_slots
-            if is_reader and nxt_k < len(schedule):
+            if is_reader and nxt_k < len(consumer_schedule):
                 in_flight[nxt_k] = executor.submit(_fetch_step, nxt_k)
             if (k & 15) == 15:
                 gc.collect()
@@ -625,115 +700,3 @@ def shm_ring_safetensors_weights_iterator(
         gc.collect()
         if is_reader:
             malloc_trim()
-
-
-def load_safetensors_shm_broadcast(
-    filename: str | os.PathLike[str],
-    *,
-    sub_read_bytes: int = _DEFAULT_SUB_READ_BYTES,
-    group: Any = None,
-) -> dict[str, torch.Tensor]:
-    """Load one safetensors file once on Rank 0 into ``/dev/shm`` and share with local ranks."""
-    from safetensors.torch import load_file
-
-    path_str = os.fspath(filename)
-    is_dist, rank, world_size = _dist_rank_world(group)
-    if not is_dist or world_size <= 1 or not can_share_local_shm(group=group):
-        state = load_file(path_str, device="cpu")
-        drop_page_cache(path_str)
-        return state
-
-    is_reader = rank == 0
-    data_base, hdr = _read_safetensors_header(path_str)
-    file_size = int(os.path.getsize(path_str))
-    payload_bytes = max(0, file_size - data_base)
-    if payload_bytes == 0:
-        return load_file(path_str, device="cpu")
-
-    shm_path = ""
-    ok = True
-    if is_reader:
-        try:
-            st = os.statvfs("/dev/shm")
-            avail = int(st.f_bavail) * int(st.f_frsize)
-            if avail < payload_bytes + _SHM_FILE_HEADROOM_BYTES:
-                ok = False
-            else:
-                nonce = time.time_ns() & 0xFFFFFFFFFFFF
-                shm_path = f"/dev/shm/vllm_omni_sf_{os.getpid()}_{nonce}.bin"
-        except OSError:
-            ok = False
-
-    ctl: list[Any] = [ok, shm_path]
-    dist.broadcast_object_list(ctl, src=0, group=group)
-    ok, shm_path = bool(ctl[0]), str(ctl[1])
-    if not ok or not shm_path:
-        state = load_file(path_str, device="cpu")
-        drop_page_cache(path_str)
-        return state
-
-    storage = None
-    u8_buf = None
-    try:
-        if is_reader:
-            fd_out = os.open(shm_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-            try:
-                os.ftruncate(fd_out, payload_bytes)
-            finally:
-                os.close(fd_out)
-        dist.barrier(group=group)
-        storage = torch.UntypedStorage.from_file(shm_path, shared=True, nbytes=payload_bytes)
-        u8_buf = torch.tensor([], dtype=torch.uint8, device="cpu").set_(storage)
-        dist.barrier(group=group)
-        if is_reader:
-            try:
-                os.unlink(shm_path)
-            except OSError:
-                pass
-            t0 = time.perf_counter()
-            fd_in = os.open(path_str, os.O_RDONLY)
-            try:
-                advise_sequential(fd_in)
-                mv = memoryview(u8_buf.numpy())
-                try:
-                    _pread_into(fd_in, mv, data_base, sub_read_bytes=sub_read_bytes)
-                finally:
-                    mv.release()
-                advise_dontneed(fd_in)
-            finally:
-                os.close(fd_in)
-            dt_s = max(time.perf_counter() - t0, 1e-6)
-            logger.info(
-                "SHM broadcast loaded %s (%.2f GB) in %.2fs (%.1f MB/s)",
-                os.path.basename(path_str),
-                payload_bytes / 1e9,
-                dt_s,
-                (payload_bytes / 1048576.0) / dt_s,
-            )
-        dist.barrier(group=group)
-
-        state: dict[str, torch.Tensor] = {}
-        for key, meta in hdr.items():
-            if key == "__metadata__":
-                continue
-            st_dtype = meta.get("dtype")
-            dt = _SAFETENSORS_DTYPE_MAP.get(st_dtype)
-            if dt is None:
-                raise ValueError(f"Unsupported safetensors dtype {st_dtype!r} for key {key!r} in {path_str}")
-            s_off, e_off = meta["data_offsets"]
-            shape = tuple(int(dim) for dim in meta["shape"])
-            nbytes = int(e_off) - int(s_off)
-            if nbytes == 0:
-                state[key] = torch.empty(shape, dtype=dt, device="cpu")
-            else:
-                state[key] = u8_buf[int(s_off) : int(e_off)].clone().view(dt).reshape(shape)
-        dist.barrier(group=group)
-        return state
-    finally:
-        if is_reader and shm_path and os.path.exists(shm_path):
-            try:
-                os.unlink(shm_path)
-            except OSError:
-                pass
-        del u8_buf, storage
-        malloc_trim()

@@ -16,7 +16,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 
 import vllm_omni.diffusion.model_loader.shm_safetensors as shm_mod
 
@@ -63,10 +63,20 @@ def _tensor_digest(state: dict[str, torch.Tensor]) -> str:
     return hasher.hexdigest()
 
 
+def _init_gloo(rank: int, world_size: int, port: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+
+
+def _shm_entries() -> set[str]:
+    if not os.path.isdir("/dev/shm"):
+        return set()
+    return {name for name in os.listdir("/dev/shm") if name.startswith("vllm_omni_ld_")}
+
+
 def test_single_rank_ring_matches_safe_open_and_survives_wraparound(tmp_path: Path):
     files, expected = _write_test_shards(tmp_path, count=5)
-    # Retain all yielded tensors in a list to prove ring wrap-around (5 shards
-    # over 2 slots, small sub_read_bytes) never overwrites earlier tensors.
     loaded = dict(
         shm_mod.shm_ring_safetensors_weights_iterator(
             files,
@@ -106,52 +116,39 @@ def test_cgroup_memory_limit_clamps_slots_and_batch_cap(tmp_path: Path, monkeypa
     real_executor = shm_mod.ThreadPoolExecutor
 
     class _SpyExecutor(real_executor):
-        def __init__(self, max_workers=None, *args, **kwargs):
+        def __init__(self, max_workers=None, **kwargs):
             seen_workers.append(int(max_workers or 0))
-            super().__init__(max_workers=max_workers, *args, **kwargs)
+            super().__init__(max_workers=max_workers, **kwargs)
 
-    monkeypatch.setattr(shm_mod, "cgroup_memory_limit_bytes", lambda: 20 * 1024**3)
+    monkeypatch.setattr(shm_mod, "cgroup_memory_limit_bytes", lambda: 16 * 1024**3)
     monkeypatch.setattr(shm_mod, "ThreadPoolExecutor", _SpyExecutor)
     loaded = dict(shm_mod.shm_ring_safetensors_weights_iterator(files, max_workers=4, use_distributed_shm=False))
     assert seen_workers == [2]
-    assert set(loaded) == set(expected)
+    assert _tensor_digest(loaded) == _tensor_digest(expected)
 
 
-def test_env_flag_parsing(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("VLLM_OMNI_SHM_RING_WEIGHT_LOAD", raising=False)
-    assert shm_mod.is_shm_ring_weight_load_enabled() is False
-    for val in ("1", "true", "TRUE", "yes", " on "):
-        monkeypatch.setenv("VLLM_OMNI_SHM_RING_WEIGHT_LOAD", val)
-        assert shm_mod.is_shm_ring_weight_load_enabled() is True
-    for val in ("0", "false", "no", "off", ""):
-        monkeypatch.setenv("VLLM_OMNI_SHM_RING_WEIGHT_LOAD", val)
-        assert shm_mod.is_shm_ring_weight_load_enabled() is False
-
-
-def _gloo_worker(rank: int, world_size: int, port: int, files: list[str], single_file: str, expected_digests: dict):
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
+def _gloo_ring_worker(rank: int, world_size: int, port: int, files: list[str], expected_digest: str) -> None:
+    _init_gloo(rank, world_size, port)
     try:
-        # 1. Symmetric vs rank-asymmetric source agreement (no deadlock)
         sym_sources = [
             SimpleNamespace(
                 prefix="transformer.",
-                model_or_path="/m",
+                model_or_path=os.path.dirname(files[0]),
                 subfolder="transformer",
                 revision=None,
                 weight_name_patterns=None,
             )
         ]
         if rank == 0:
-            sources = sym_sources + [
+            sources = [
+                *sym_sources,
                 SimpleNamespace(
                     prefix="text_encoder.",
-                    model_or_path="/m",
+                    model_or_path=os.path.dirname(files[0]),
                     subfolder="text_encoder",
                     revision=None,
                     weight_name_patterns=None,
-                )
+                ),
             ]
         else:
             sources = list(sym_sources)
@@ -161,7 +158,6 @@ def _gloo_worker(rank: int, world_size: int, port: int, files: list[str], single
         if rank == 0:
             assert flags[1] is False
 
-        # 2. Multi-rank ring load with wrap-around (5 shards over 2 slots)
         ring_state = dict(
             shm_mod.shm_ring_safetensors_weights_iterator(
                 files,
@@ -171,40 +167,134 @@ def _gloo_worker(rank: int, world_size: int, port: int, files: list[str], single
                 use_distributed_shm=True,
             )
         )
-        assert _tensor_digest(ring_state) == expected_digests["ring"]
-
-        # 3. Single-file broadcast load
-        single_state = shm_mod.load_safetensors_shm_broadcast(single_file, sub_read_bytes=1024)
-        assert _tensor_digest(single_state) == expected_digests["single"]
+        assert _tensor_digest(ring_state) == expected_digest
     finally:
         dist.destroy_process_group()
 
 
-def test_multirank_gloo_shm_ring_and_broadcast_zero_leak(tmp_path: Path):
+def test_multirank_gloo_shm_ring_zero_leak(tmp_path: Path):
     files, expected_ring = _write_test_shards(tmp_path, count=5)
-    single_file = str(tmp_path / "vae.safetensors")
-    expected_single = {
-        "enc.w": torch.randn((32, 32), dtype=torch.float32),
-        "enc.bf16": torch.randn((16, 16)).to(torch.bfloat16),
-        "enc.empty": torch.empty((0,), dtype=torch.uint8),
-    }
-    save_file(expected_single, single_file)
-    expected_digests = {
-        "ring": _tensor_digest(expected_ring),
-        "single": _tensor_digest(expected_single),
-    }
-    before_shm = set(os.listdir("/dev/shm")) if os.path.isdir("/dev/shm") else set()
+    before = _shm_entries()
     mp.spawn(
-        _gloo_worker,
-        args=(2, _free_port(), files, single_file, expected_digests),
+        _gloo_ring_worker,
+        args=(2, _free_port(), files, _tensor_digest(expected_ring)),
         nprocs=2,
         join=True,
     )
-    if os.path.isdir("/dev/shm"):
-        after_shm = set(os.listdir("/dev/shm"))
-        leaked = {name for name in (after_shm - before_shm) if name.startswith(("vllm_omni_ld_", "vllm_omni_sf_"))}
-        assert leaked == set(), f"Leaked /dev/shm files: {leaked}"
-    assert _tensor_digest(load_file(single_file, device="cpu")) == expected_digests["single"]
+    assert (_shm_entries() - before) == set()
+
+
+def _gloo_empty_source_worker(rank: int, world_size: int, port: int, model_dir: str) -> None:
+    _init_gloo(rank, world_size, port)
+    try:
+        if rank == 0:
+            sources = [
+                SimpleNamespace(
+                    prefix="transformer.",
+                    model_or_path=model_dir,
+                    subfolder="transformer",
+                    revision=None,
+                    weight_name_patterns=None,
+                )
+            ]
+        else:
+            sources = []
+        flags = shm_mod.resolve_shared_shm_source_flags(sources)
+        if rank == 0:
+            assert flags == [False]
+        else:
+            assert flags == []
+    finally:
+        dist.destroy_process_group()
+
+
+def test_multirank_gloo_resolve_shared_flags_empty_rank_does_not_deadlock(tmp_path: Path):
+    mp.spawn(_gloo_empty_source_worker, args=(2, _free_port(), str(tmp_path)), nprocs=2, join=True)
+
+
+def _gloo_heterogeneous_cgroup_worker(
+    rank: int, world_size: int, port: int, files: list[str], expected_digest: str
+) -> None:
+    _init_gloo(rank, world_size, port)
+    try:
+        fake_limit = (16 * 1024**3) if rank == 0 else (64 * 1024**3)
+        with (
+            patch.object(shm_mod, "cgroup_memory_limit_bytes", return_value=fake_limit),
+            patch.object(shm_mod, "_LOW_MEM_BATCH_THRESHOLD", 32 * 1024**3),
+        ):
+            state = dict(
+                shm_mod.shm_ring_safetensors_weights_iterator(
+                    files,
+                    max_workers=4,
+                    sub_read_bytes=1024,
+                    max_gap_bytes=0,
+                    use_distributed_shm=True,
+                )
+            )
+        assert _tensor_digest(state) == expected_digest
+    finally:
+        dist.destroy_process_group()
+
+
+def test_multirank_gloo_heterogeneous_cgroup_limits_use_single_plan(tmp_path: Path):
+    files, expected = _write_test_shards(tmp_path, count=5)
+    before = _shm_entries()
+    mp.spawn(
+        _gloo_heterogeneous_cgroup_worker,
+        args=(2, _free_port(), files, _tensor_digest(expected)),
+        nprocs=2,
+        join=True,
+    )
+    assert (_shm_entries() - before) == set()
+
+
+def _gloo_reader_error_worker(rank: int, world_size: int, port: int, files: list[str]) -> None:
+    _init_gloo(rank, world_size, port)
+    try:
+        orig_pread_into = shm_mod._pread_into
+        calls = 0
+
+        def _failing_pread_into(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("simulated SFS I/O failure")
+            return orig_pread_into(*args, **kwargs)
+
+        if rank == 0:
+            with (
+                patch.object(shm_mod, "_pread_into", side_effect=_failing_pread_into),
+                pytest.raises(OSError, match="simulated SFS I/O failure"),
+            ):
+                list(
+                    shm_mod.shm_ring_safetensors_weights_iterator(
+                        files,
+                        max_workers=2,
+                        sub_read_bytes=1024,
+                        max_gap_bytes=0,
+                        use_distributed_shm=True,
+                    )
+                )
+        else:
+            with pytest.raises(RuntimeError, match="SHM ring reader rank 0 failed"):
+                list(
+                    shm_mod.shm_ring_safetensors_weights_iterator(
+                        files,
+                        max_workers=2,
+                        sub_read_bytes=1024,
+                        max_gap_bytes=0,
+                        use_distributed_shm=True,
+                    )
+                )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_multirank_gloo_reader_io_error_aborts_all_ranks_without_hang(tmp_path: Path):
+    files, _ = _write_test_shards(tmp_path, count=4)
+    before = _shm_entries()
+    mp.spawn(_gloo_reader_error_worker, args=(2, _free_port(), files), nprocs=2, join=True)
+    assert (_shm_entries() - before) == set()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX only")

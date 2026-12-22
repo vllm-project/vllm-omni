@@ -443,16 +443,7 @@ class MiniMaxH3ImageVAE(nn.Module):
         # VAE weights and statistics are FP32 and must not be rounded on load.
         with set_default_torch_dtype(torch.float32), torch.device("cpu"):
             model = cls(config)
-        weights_path = path / "diffusion_pytorch_model.safetensors"
-        from vllm_omni.diffusion.model_loader.shm_safetensors import (
-            is_shm_ring_weight_load_enabled,
-            load_safetensors_shm_broadcast,
-        )
-
-        if is_shm_ring_weight_load_enabled():
-            state = load_safetensors_shm_broadcast(weights_path)
-        else:
-            state = load_file(str(weights_path))
+        state = load_file(str(path / "diffusion_pytorch_model.safetensors"))
         missing, unexpected = model.load_state_dict(state, strict=False)
         if missing or unexpected:
             raise ValueError(f"MiniMax H3 image VAE weights mismatch: missing={missing}, unexpected={unexpected}")
