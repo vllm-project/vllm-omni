@@ -462,6 +462,13 @@ class GepardTalkerForConditionalGeneration(nn.Module):
         )
         if pending is not None:
             self._pending_requests.remove(pending)
+        # The miss branch is unreachable under the runner contract: preprocess
+        # and postprocess see the same rows (the runner skips exactly the
+        # no-buffer and warmup rows on both sides), so every append has a
+        # matching remove within the same step and the list is empty at every
+        # step boundary. If it is ever hit defensively, fall through as a
+        # partial prefill chunk: the row's sampled token becomes the discarded
+        # placeholder, which is what base did for such rows.
         _req_id, _span, samples_frame, is_last_token = pending if pending is not None else (req_id, 1, False, False)
 
         state = self._get_or_create_state(req_id)
