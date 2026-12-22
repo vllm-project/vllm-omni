@@ -25,13 +25,22 @@ def _node() -> str:
     return node
 
 
-def test_vlive_web_agent():
-    subprocess.run([_node(), "--test", str(TESTS / "vlive_web_agent.mjs")], check=True, timeout=60)
+@pytest.mark.parametrize("script", ["vlive_web_agent.mjs", "vlive_web_form.mjs"])
+def test_vlive_web_agent(script):
+    subprocess.run([_node(), "--test", str(TESTS / script)], check=True, timeout=60)
 
 
-def test_vlive_web_session_update_is_a_valid_duplex_session():
-    module = (TESTS.parents[1] / "apps/vlive/web/agent.mjs").as_uri()
-    script = f"import({json.dumps(module)}).then((m) => console.log(JSON.stringify(m.sessionUpdate('qwen', 16000))))"
+@pytest.mark.parametrize(
+    ("module", "task", "tools"),
+    [("screen.mjs", "squares", ["click", "wait"]), ("form.mjs", "form", ["click", "type_text", "wait"])],
+)
+def test_vlive_web_session_update_is_a_valid_duplex_session(module, task, tools):
+    app = TESTS.parents[1] / "apps/vlive/web"
+    agent, screen = (json.dumps((app / name).as_uri()) for name in ("agent.mjs", module))
+    script = (
+        f"Promise.all([import({agent}), import({screen})])"
+        f".then(([m, s]) => console.log(JSON.stringify(m.sessionUpdate('qwen', 16000, s.{task}))))"
+    )
     result = subprocess.run([_node(), "-e", script], check=True, capture_output=True, text=True, timeout=10)
     message = json.loads(result.stdout)
     command = translate_realtime_command(message)
@@ -41,7 +50,7 @@ def test_vlive_web_session_update_is_a_valid_duplex_session():
     assert config.overlap_policy == "barge_in_on_speech"
     assert config.extra_body["auto_response"] is False
     assert config.extra_body["realtime_turn_detection"]["type"] == "server_vad"
-    assert [tool["name"] for tool in config.extra_body["realtime_tools"]] == ["click", "wait"]
+    assert [tool["name"] for tool in config.extra_body["realtime_tools"]] == tools
 
 
 def test_vlive_web_page():

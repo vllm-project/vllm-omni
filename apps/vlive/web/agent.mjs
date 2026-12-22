@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import { HEIGHT, WIDTH } from './screen.mjs';
+import { HEIGHT, squares, WIDTH } from './screen.mjs';
 
 const RANGE = 1000;
 const REPROMPT_MS = 1000;
@@ -10,6 +10,7 @@ const UNANSWERED_MS = 3000;
 const MAX_FRUITLESS = 3;
 const ONE_COLOUR = 0.9;
 const A_FEW = 5;
+const MAX_TEXT = 60;
 const SESSION_FULL = 'The server cannot take more input in this session. Press Start for a new one.';
 const FATAL_ERRORS = {
   input_backpressure: SESSION_FULL,
@@ -18,14 +19,7 @@ const FATAL_ERRORS = {
 };
 
 const COORDINATES = `x and y run from 0 to ${RANGE}, from the top left corner of the screen.`;
-const INSTRUCTIONS =
-  'You operate a computer screen for the user. You see the screen as images and you hear the user. ' +
-  'When the user asks for a square, click the centre of that square. The squares move after a click. ' +
-  'When they have moved, click the requested square at its new place without waiting to be asked again. ' +
-  'When the user asks for another square, switch to it. ' +
-  'When the user asks you to stop, talks about something else, or asks for something that is not on the screen, ' +
-  'call the wait tool. ' +
-  `Always click with the click tool. ${COORDINATES} Do not describe what you do.`;
+const HOW_TO_ACT = `Always click with the click tool. ${COORDINATES} Do not describe what you do.`;
 const CLICK_TOOL = {
   type: 'function',
   name: 'click',
@@ -37,6 +31,13 @@ const CLICK_TOOL = {
   },
 };
 
+const TYPE_TOOL = {
+  type: 'function',
+  name: 'type_text',
+  description: 'Type text into the selected text field. It replaces what is in the field.',
+  parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+};
+
 const WAIT_TOOL = {
   type: 'function',
   name: 'wait',
@@ -44,41 +45,53 @@ const WAIT_TOOL = {
   parameters: { type: 'object', properties: {} },
 };
 
-const RESULTS = {
-  empty: 'No square is at this point. Look at the screenshot again and click the centre of the square.',
-  stale: 'Not applied: the screen changed before this click.',
-  speaking: 'Not applied: the user is speaking.',
-  finished: 'Not applied: the request of the user is finished.',
-  waiting: 'Not applied: you called wait.',
-  invalid: `Not applied: click needs x and y as two numbers from 0 to ${RANGE}.`,
+const ACTIONS = {
+  click: {
+    tool: CLICK_TOOL,
+    parse: parsePoint,
+    apply: (screen, { x, y }) => screen.click(x, y),
+    needs: `click needs x and y as two numbers from 0 to ${RANGE}`,
+  },
+  type_text: {
+    tool: TYPE_TOOL,
+    parse: parseText,
+    apply: (screen, { text }) => screen.type(text),
+    needs: `type_text needs a text of 1 to ${MAX_TEXT} characters`,
+  },
 };
 
-const count = (clicked, colour) => clicked.filter((hit) => hit === colour).length;
-const squares = (clicked) => `${clicked.length} square${clicked.length > 1 ? 's' : ''}`;
-const colours = (clicked) => [...new Set(clicked)].map((colour) => `${count(clicked, colour)} ${colour}`).join(', ');
-
-function hitResult(clicked) {
-  return (
-    `You clicked the ${clicked.at(-1)} square. ` +
-    `Since the user last spoke you have clicked ${squares(clicked)}: ${colours(clicked)}.`
-  );
+function resultOf(outcome, { task, screen }, action, clicked) {
+  switch (outcome) {
+    case 'hit':
+      if (task.hitResult) return task.hitResult(clicked);
+      return task.reminder ? `${screen.message || 'Done.'} ${task.reminder}` : screen.message || 'ok';
+    case 'empty':
+      return screen.message || task.nothingHit;
+    case 'stale':
+      return `Not applied: the screen changed before this ${action === ACTIONS.type_text ? 'text' : 'click'}.`;
+    case 'speaking':
+      return 'Not applied: the user is speaking.';
+    case 'finished':
+      return 'Not applied: the request of the user is finished.';
+    case 'waiting':
+      return 'Not applied: you called wait.';
+    case 'spoken':
+      return 'Not applied: the user spoke before this.';
+    case 'dropped':
+      return `Not applied: ${screen.message || 'the plan stopped before this step.'}`;
+    default:
+      return `Not applied: ${(action ?? ACTIONS.click).needs}.`;
+  }
 }
 
-function goOn(clicked) {
-  return (
-    'This conversation goes on from an earlier one. I said the first request you hear before, and since then ' +
-    `you have clicked ${squares(clicked)} for it: ${colours(clicked)}. That request still stands, so go on with it.`
-  );
-}
-
-export function sessionUpdate(model, sampleRate) {
+export function sessionUpdate(model, sampleRate, task = squares) {
   return {
     type: 'session.update',
     session: {
       model,
       modalities: ['text'],
-      instructions: INSTRUCTIONS,
-      tools: [CLICK_TOOL, WAIT_TOOL],
+      instructions: `${task.instructions} ${HOW_TO_ACT}`,
+      tools: [...task.actions.map((name) => ACTIONS[name].tool), WAIT_TOOL],
       temperature: 0,
       input_audio_format: 'pcm16',
       sample_rate_hz: sampleRate,
@@ -107,6 +120,18 @@ export function parsePoint(text) {
   return { x: (pair[0] * WIDTH) / RANGE, y: (pair[1] * HEIGHT) / RANGE };
 }
 
+export function parseText(json) {
+  let text;
+  try {
+    text = JSON.parse(json)?.text;
+  } catch {
+    return null;
+  }
+  if (typeof text !== 'string') return null;
+  text = text.replace(/\s+/g, ' ').trim();
+  return text && text.length <= MAX_TEXT ? { text } : null;
+}
+
 export class Agent {
   #timer = null;
   #screenshots = new Map();
@@ -117,7 +142,13 @@ export class Agent {
   #speaking = false;
   #called = false;
   #waited = false;
+  #plan = [];
+  #planned = 0;
+  #cut = null;
+  #handBack = false;
+  #finishing = false;
   #fruitless = 0;
+  #steps = 0;
   #shownLayout = null;
   #last = null;
   #hits = 0;
@@ -131,8 +162,8 @@ export class Agent {
   #admittedLayout = null;
   #responseLayout = null;
 
-  constructor({ screen, send, screenshot, note, end, restart }) {
-    Object.assign(this, { screen, send, screenshot, note, end, restart });
+  constructor({ screen, task = squares, send, screenshot, note, end, restart }) {
+    Object.assign(this, { screen, task, send, screenshot, note, end, restart });
     this.active = true;
   }
 
@@ -150,7 +181,7 @@ export class Agent {
     this.#replay = null;
     this.#busy = false;
     this.#calls.clear();
-    this.#show(this.#goesOn ? goOn(this.#clicked) : null);
+    this.#show(this.#goesOn ? this.task.goOn(this.#clicked) : null);
     this.#replayedMs = replay();
     this.note('restarted');
     this.#askIn(2 * AFTER_SPEECH_MS);
@@ -159,6 +190,7 @@ export class Agent {
   stop() {
     this.active = false;
     clearTimeout(this.#timer);
+    this.#runPlan();
   }
 
   understood(request) {
@@ -168,6 +200,7 @@ export class Agent {
   screenMoved() {
     if (!this.active) return;
     if (this.#replay) return this.#resume();
+    if (this.#plan.length) return this.#runPlan();
     if (this.#askWhenMoved) this.#ask();
     else this.#refresh();
   }
@@ -192,6 +225,11 @@ export class Agent {
         this.#askWhenMoved = false;
         clearTimeout(this.#timer);
         this.note('speech_started', { ms: event.audio_start_ms, replayed: this.#replayed });
+        if (this.task.plans) {
+          this.#cut = 'spoken';
+          this.#runPlan();
+        }
+        this.screen.heard?.();
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#speaking = false;
@@ -203,6 +241,7 @@ export class Agent {
         }
         this.#waited = false;
         this.#fruitless = 0;
+        this.#steps = 0;
         this.#restart = false;
         this.#last = null;
         this.note('speech_stopped', { ms: event.audio_end_ms, replayed: this.#replayed });
@@ -214,6 +253,9 @@ export class Agent {
         this.#askWhenMoved = false;
         this.#busy = true;
         this.#called = false;
+        this.#planned = 0;
+        this.#cut = this.task.plans && this.#speaking ? 'spoken' : null;
+        this.#handBack = false;
         this.#responseLayout = this.#admittedLayout;
         this.note('response_started', { layout: this.#responseLayout });
         break;
@@ -225,7 +267,8 @@ export class Agent {
         break;
       case 'response.done':
         this.note('response_done', { status: event.response?.status });
-        this.#released();
+        if (this.#plan.length) this.#finishing = true;
+        else this.#released();
         break;
       case 'error':
         this.#fail(errorOf(event));
@@ -236,35 +279,77 @@ export class Agent {
   #call(item) {
     if (this.#calls.has(item.call_id)) return;
     this.#calls.add(item.call_id);
+    if (!this.task.plans) return this.#apply(item);
+    this.#plan.push(item);
+    this.#runPlan();
+  }
+
+  // The steps of one answer are carried out in order, each after the screen has shown the one before.
+  #runPlan() {
+    while (this.#plan.length && !(this.screen.moving && this.active && !this.#cut)) this.#apply(this.#plan.shift());
+    if (this.#plan.length || !this.#finishing || !this.active) return;
+    this.#finishing = false;
+    this.#released();
+  }
+
+  #apply(item) {
     if (item.name === 'wait') {
+      // A wait planned after steps that were not applied is not the end of the work.
+      if (this.#cut && !this.#handBack) {
+        this.note('wait', { outcome: this.#cut });
+        this.#answer(item, 'Not applied: the steps before this were not finished.');
+        return;
+      }
       this.#waited = true;
       this.note('wait');
       this.#answer(item, 'ok');
       return;
     }
     this.#called = true;
-    const point = item.name === 'click' ? parsePoint(item.arguments) : null;
+    const action = this.task.actions.includes(item.name) ? ACTIONS[item.name] : null;
+    const input = action?.parse(item.arguments) ?? null;
     let outcome;
-    let colour = null;
+    let target = null;
     if (!this.active) outcome = 'after_stop';
-    else if (this.#speaking) outcome = 'speaking';
+    else if (this.#speaking && !this.#cut) outcome = 'speaking';
     else if (this.#finished()) outcome = 'finished';
     else if (this.#waited) outcome = 'waiting';
-    else if (!point) outcome = 'invalid';
+    else if (this.#cut) outcome = this.#cut;
+    else if (!input) outcome = 'invalid';
     else if (this.#responseLayout !== this.screen.layout) outcome = 'stale';
     else {
-      colour = this.screen.click(point.x, point.y);
-      outcome = colour ? 'hit' : 'empty';
+      target = action.apply(this.screen, input);
+      outcome = target ? 'hit' : 'empty';
     }
-    this.note('click', { by: 'model', outcome, colour, ...point, layout: this.#responseLayout });
+    const kind = action ? item.name : 'click';
+    this.note(kind, { by: 'model', outcome, [this.task.target]: target, ...input, layout: this.#responseLayout });
     if (outcome === 'hit') {
       this.#fruitless = 0;
+      this.#steps += 1;
       this.#hits += 1;
-      this.#clicked.push(colour);
-    } else if (!['stale', 'speaking'].includes(outcome)) this.#fruitless += 1;
-    if (outcome === 'empty' && item.arguments === this.#last && this.#hits > 0) this.#restart = true;
+      this.#clicked.push(target);
+    } else if (!['stale', 'speaking', 'spoken', 'dropped'].includes(outcome)) this.#fruitless += 1;
+    if (this.task.plans) this.#follows(outcome);
+    else if (outcome === 'empty' && item.arguments === this.#last && this.#hits > 0) this.#restart = true;
     this.#last = item.arguments;
-    this.#answer(item, outcome === 'hit' ? hitResult(this.#clicked) : RESULTS[outcome]);
+    this.#answer(item, resultOf(outcome, this, action, this.#clicked));
+  }
+
+  #follows(outcome) {
+    if (outcome === 'hit') {
+      this.#planned += 1;
+      this.#responseLayout = this.screen.layout;
+      this.#handBack = this.screen.turn === 'user';
+      if (this.#handBack || this.#steps >= this.task.maxSteps) this.#cut = 'dropped';
+    } else if (outcome === 'empty' && this.screen.already) this.#planned += 1;
+    else if (outcome === 'stale') this.#cut = 'stale';
+    else if (outcome === 'empty' || outcome === 'invalid') this.#cut = 'dropped';
+  }
+
+  // The user goes on after a whole plan, or when the screen needs something only the user can say.
+  get #handedBack() {
+    if (this.#cut) return this.#handBack && this.#cut !== 'spoken';
+    return this.#planned > 1 && this.screen.turn !== 'model';
   }
 
   #answer(item, output) {
@@ -299,7 +384,7 @@ export class Agent {
       this.#askWhenMoved = false;
       this.#busy = true;
       this.restart();
-    } else if (this.#waited || this.#fruitless >= MAX_FRUITLESS) this.#pause();
+    } else if (this.#waited || this.#handedBack || this.screen.sent || this.#fruitless >= MAX_FRUITLESS || this.#steps >= this.task.maxSteps) this.#pause();
     else if (this.#called) this.#askIn(0);
     else {
       this.#refresh();
@@ -313,7 +398,7 @@ export class Agent {
   }
 
   #stillStands() {
-    const same = Math.max(...this.#clicked.map((colour) => count(this.#clicked, colour)));
+    const same = Math.max(...this.#clicked.map((one) => this.#clicked.filter((hit) => hit === one).length));
     return this.#request?.kind === 'no_end' && this.#hits > 1 && same / this.#clicked.length >= ONE_COLOUR;
   }
 

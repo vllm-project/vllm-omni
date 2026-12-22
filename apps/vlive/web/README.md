@@ -1,9 +1,15 @@
 # vLive browser demo
 
 A page for trying the "keep clicking the blue target" loop from
-[#12492](https://github.com/vllm-project/vllm-omni/issues/12492) without a Mac. It shows four squares on a canvas.
-You say which one to click, and every hit moves all of them. The model sees the canvas, hears your microphone and
-clicks inside the page. It cannot touch anything else on your computer.
+[#12492](https://github.com/vllm-project/vllm-omni/issues/12492) without a Mac. The model sees a canvas, hears your
+microphone and acts inside the page. It cannot touch anything else on your computer.
+
+Choose what is on the canvas under **Task**:
+
+- **Moving squares.** Four squares. You say which one to click, and every hit moves all of them.
+- **Order form.** A small T-shirt order with a name, a city, three sizes and a Send button. The model clicks a field,
+  types into it and gets the order ready. Only you can send it. Nothing is really ordered. The questions change places
+  on every new form.
 
 This version drives Qwen3-Omni with server VAD.
 
@@ -32,7 +38,13 @@ allow the microphone on `localhost` or HTTPS.
 Open <http://localhost:7870> in Chrome or another Chromium browser, press **Start** and say "Keep clicking the blue
 square every time it moves." To switch, say "Now keep clicking the red square instead, every time it moves."
 
+For the order form, say "My name is Ada, I live in Paris and I want a large. Then send it." The page then shows that the
+form is ready. Click **Send** to confirm, or say what is wrong, such as "Sorry, make that Lyon."
+
 ## What happens in one round
+
+This is the moving squares task. The order form uses the same loop, with a `type_text` tool next to `click`. One thing
+is different, see [Whole plans in the order form](#whole-plans-in-the-order-form).
 
 1. Server VAD finds the end of your sentence and the model answers with a `click` call.
 2. The page checks the call and applies it. It tells the model which square it clicked and how many of each colour it
@@ -50,6 +62,8 @@ between a click call and its result.
 
 The model decides which colour to click and where. It is not reliable at knowing when to end: it sometimes calls `wait`
 in the middle of a request, and it loses count. So the page helps with that part.
+
+This is for the moving squares. In the order form the page sends no extra question.
 
 While the model starts on your request, the page sends the recording of it once more to the same server, to
 `/v1/chat/completions`, and asks only what kind of request it is. The first click does not wait for the answer, so the
@@ -73,6 +87,37 @@ waits before it has reached the second colour, the page can't tell and opens a n
 The answer comes from the model too, so it can be wrong. If it takes "a few" for clicks without an end, the page goes on
 too long. Say "stop" or press **Stop** then.
 
+## Whole plans in the order form
+
+The model often answers with several steps at once. The squares move after every click, so only the first step can be
+right, and the page drops the others and asks again. The boxes of the form stay where they are, so there the page
+carries out all the steps of an answer, each one after the screen has shown the one before. Then it waits for you.
+
+It works this way because Qwen3-Omni planned the form well and then went wrong when it was asked again after every
+step. It sent the form too early or made up what was missing.
+
+- If you start to speak, or press **Stop**, the steps that are left are not applied.
+- The rest is also dropped after a step that hit nothing, or if you change the form yourself in between. The page then
+  asks the model again.
+- Send is refused when something is missing, or when a text field was opened and nothing was typed. The page then waits
+  for you and doesn't ask the model again.
+- After an answer with only one step, or one that ends with a text field still open, the page asks for the next step.
+  Qwen3-Omni mostly answers a correction this way, and that is where it still clicks Send too early.
+
+## Only you can send the form
+
+When the model clicks Send, the page marks the form as ready and waits. The order goes out only when you click **Send**
+on the form yourself. The page knows your click from the model's, because the model acts through tool calls.
+
+- When you start to speak, the form is no longer ready, whatever you say. The model then makes your correction and may
+  get the form ready again. The same happens when you change the form yourself.
+- Your own click on **Send** always sends a complete form, also when it isn't marked as ready. If you have just said a
+  correction, wait until you see it in the form.
+- Saying "yes" doesn't send it. The page doesn't get a transcript of what you say, so it could only rely on the model to
+  tell a yes from a no, and the model has clicked Send right after "Stop! Do not send it."
+
+This blocks early sends in the page. It doesn't make the model better at waiting.
+
 ## Which clicks are applied
 
 - **Stop** and Esc take away the model's control in the page first, and only then close the session. A click that
@@ -80,27 +125,67 @@ too long. Say "stop" or press **Stop** then.
 - A click is applied only if the squares have not moved since the last screenshot the server had acknowledged when it
   started that response. If you click a square while the model is deciding, its old click is dropped.
 - No click is applied while the server hears you speak.
+- In the order form, a step that changes nothing, such as clicking the field that is already selected, counts as a miss.
+  A sent form takes no more input. After 20 steps the loop pauses until you speak again.
 - Each call runs at most once, and its coordinates must be inside the screen. Qwen3-Omni sometimes sends both
   coordinates inside `x`, as `{"x": [350, 95]}`. The page accepts that form too.
 
 ## Save trace
 
 **Save trace** downloads the last session as JSON: screenshots sent, requests, responses, clicks and moves, all on the
-browser's clock. It holds no audio or images, but it does hold what the model wrote. `since_change_ms` on a click
-counts from the moment the squares moved, or from the moment the server reported the end of your speech. Speech rows
-with `replayed: true` are your last request, sent again by the page. A `request` row holds the kind of request in `asks`
-and the time until that answer came in `ms`. A `restart` row says why the page opened a new conversation: after a `wait`
-or after a `miss`.
+browser's clock. It holds no audio or images, but it does hold what the model wrote and what is in the form.
+`since_change_ms` on a click counts from the moment the squares moved, or from the moment the server reported the end of
+your speech. Speech rows with `replayed: true` are your last request, sent again by the page. A `request` row holds the
+kind of request in `asks` and the time until that answer came in `ms`. A `restart` row says why the page opened a new
+conversation: after a `wait` or after a `miss`. Choosing another task clears the trace.
+
+## Add a task
+
+A task is one object, like `squares` in `screen.mjs` or `form` in `form.mjs`:
+
+- `instructions` for the model, and `actions`, the tools it may use: `click`, `type_text` or both.
+- `nothingHit`, what the model is told when its action changed nothing, and optionally `reminder`, what it is told after
+  every action that worked.
+- `plans: true`, if the screen stays in place, so that all the steps of one answer are carried out. Such a task never
+  opens a new conversation by itself.
+- `asksKind: true`, if the page should find out [when the clicking ends](#when-the-clicking-ends). It then also needs
+  `hitResult` and `goOn`, what the model is told after a hit and in a new conversation, both made from the list of hits.
+- `maxSteps`, if the task has an end. The loop pauses after that many steps, until you speak again.
+- `hint`, `label`, `changed`, `target` and `outcomes`, the texts for the page and the names in the trace.
+- `Screen`, the class that holds and draws the task.
+
+The class takes `{ onMoved }` and has:
+
+- `layout`, a number that goes up on every change, and `moving`, which is true until the change can be seen. Then it
+  calls `onMoved`.
+- `click(x, y, by)` and, if the task uses it, `type(text)`. They return the name of what was hit, or `null` when nothing
+  changed. `by` is `'user'` when the user clicked, and left out when the model did.
+- `draw(context)`.
+- With `plans`, `turn`: `'user'` when only the user can go on, `'model'` when a step is half done, or `null`. And
+  `already`, which is true when the last step changed nothing because it was done before.
+- Optionally `message`, a text the model gets as the result of its action, `prompt`, a text for the user while the page
+  waits, `heard()`, which is called when the user starts to speak, `state`, which goes into the trace, and `sent`, which
+  makes **Start** give a fresh screen.
+
+Then add it to `TASKS` in `main.mjs` and to the list in `index.html`. The loop in `agent.mjs` stays the same.
 
 ## Limits
 
+- Qwen3-Omni often clicks Send in the order form before you ask. When you add or change something and don't ask to send,
+  it clicked Send anyway in 5 of 7 tries in one live round and in 3 of 8 in the next. The form then says it is ready
+  although you may not be done.
+- Read the form before you confirm it. In the last live round 11 of 12 sessions were right. In the other one the model
+  heard "Fill in David" as the name "Ellen David".
+- The order form needs a mouse or a touch screen for the last click.
+- If you speak while the model is still answering, the log can show that a result "belongs to a cancelled call". Those
+  steps were not applied, and the session goes on.
 - Every screenshot stays in the conversation until the page opens a new one. The server accepts 200 images per session
   by default, and a small `max_model_len` can run out sooner. The page then ends the session and says so.
 - The model can get stuck sending its last click again, sometimes after 10 right clicks and sometimes after 100. When
-  it repeats a click and hits nothing, and has hit a square for this request before, the page opens a new
-  conversation and sends your last request again, as audio. For this it keeps the last speech it heard in memory
-  until you press **Stop**, and never saves it. If that speech names no square, such as "good, keep going", the new
-  conversation doesn't know your colour, and the model may click squares of any colour. Say the colour again then.
+  it repeats a click on the moving squares and hits nothing, and has hit a square for this request before, the page
+  opens a new conversation and sends your last request again, as audio. For this it keeps the last speech it heard in
+  memory until you press **Stop**, and never saves it. If that speech names no square, such as "good, keep going", the
+  new conversation doesn't know your colour, and the model may click squares of any colour. Say the colour again then.
 - The server closes a session after five minutes without speech or a response. The page then says so.
 - The squares differ only by colour, which is hard to see with some kinds of colour blindness. The list next to the
   canvas names the colour of every square that was clicked.

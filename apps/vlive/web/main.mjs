@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import { Agent, errorOf, sessionUpdate } from './agent.mjs';
+import { form } from './form.mjs';
 import { parseRequest, requestQuestion } from './request.mjs';
-import { HEIGHT, Screen, WIDTH } from './screen.mjs';
+import { HEIGHT, squares, WIDTH } from './screen.mjs';
 
 const SAMPLE_RATE = 16_000;
 const MAX_UNSENT_BYTES = 256 * 1024;
@@ -17,28 +18,50 @@ const KEPT_CHUNKS = 100;
 const SAME_REQUEST_GAP = 62;
 const PAUSE = Array(22).fill(new ArrayBuffer(1024));
 const SERVER_BUSY = 'The server is busy with another session. Close that one, or press Start again in a minute.';
+const TASKS = { squares, form };
+const NOUNS = { click: 'click', type_text: 'text' };
 const OUTCOMES = {
-  hit: (row) => `clicked the ${row.colour} square`,
-  empty: () => 'clicked, but no square was there',
-  stale: () => 'click not applied, the squares had moved',
-  speaking: () => 'click not applied, you were speaking',
-  finished: () => 'click not applied, your request was finished',
-  waiting: () => 'click not applied, the model had chosen to wait',
-  invalid: () => 'click not applied, no valid x and y',
-  after_stop: () => 'click not applied, the session had stopped',
+  speaking: ({ kind }) => `${NOUNS[kind]} not applied, you were speaking`,
+  finished: ({ kind }) => `${NOUNS[kind]} not applied, your request was finished`,
+  waiting: ({ kind }) => `${NOUNS[kind]} not applied, the model had chosen to wait`,
+  invalid: ({ kind }) => `${NOUNS[kind]} not applied, no valid ${kind === 'click' ? 'x and y' : 'text'}`,
+  spoken: ({ kind }) => `${NOUNS[kind]} not applied, you had started to speak`,
+  dropped: ({ kind }) => `${NOUNS[kind]} not applied, the plan had stopped before it`,
+  after_stop: ({ kind }) => `${NOUNS[kind]} not applied, the session had stopped`,
 };
+
+const WAITING = 'Waiting for you to speak';
 
 const byId = (id) => document.getElementById(id);
 const canvas = byId('screen');
 const context = canvas.getContext('2d');
-const screen = new Screen({ onMoved: screenMoved });
+let task;
+let screen;
 let session = null;
 let trace = [];
 let changedAt = null;
+let prompted = '';
 
 canvas.width = WIDTH;
 canvas.height = HEIGHT;
-screen.draw(context);
+showTask();
+
+function showTask() {
+  task = TASKS[byId('task').value];
+  const made = new task.Screen({ onMoved: () => made === screen && screenMoved() });
+  screen = made;
+  screen.draw(context);
+  canvas.setAttribute('aria-label', task.label);
+  byId('hint').textContent = task.hint;
+  byId('marker').hidden = true;
+}
+
+function clearLog() {
+  trace = [];
+  changedAt = null;
+  byId('marker').hidden = true;
+  byId('log').replaceChildren();
+}
 
 function status(text) {
   byId('status').textContent = text;
@@ -51,8 +74,8 @@ function note(kind, fields = {}) {
   else if (kind === 'speech_stopped') {
     changedAt = { at: row.at_ms, what: 'the server heard you stop' };
     status('Working…');
-  } else if (kind === 'waiting') status('Waiting for you to speak');
-  else if (kind === 'click') showClick(row);
+  } else if (kind === 'waiting') status((!screen.moving && screen.prompt) || WAITING);
+  else if (kind in NOUNS) showAction(row);
   else if (kind === 'text') addLine('Model', `said “${row.text}”`);
   else if (kind === 'request' && row.error) addLine('Page', `could not ask what kind of request that was: ${row.error}`);
   else if (kind === 'error') addLine('Server', row.message ?? row.code ?? 'unknown error');
@@ -66,18 +89,23 @@ function addLine(who, text) {
   byId('log').prepend(line);
 }
 
-function showClick(row) {
+function showAction(row) {
   const applied = row.outcome === 'hit' || row.outcome === 'empty';
-  let text = OUTCOMES[row.outcome](row);
+  let text = (task.outcomes[row.outcome] ?? OUTCOMES[row.outcome])(row);
   if (applied) {
-    const marker = byId('marker');
-    marker.style.left = `${(100 * row.x) / WIDTH}%`;
-    marker.style.top = `${(100 * row.y) / HEIGHT}%`;
-    marker.dataset.by = row.by;
-    marker.hidden = false;
+    if (screen.message) text += ` (${screen.message.replace(/\.$/, '')})`;
+    if (row.kind === 'click') {
+      const marker = byId('marker');
+      marker.style.left = `${(100 * row.x) / WIDTH}%`;
+      marker.style.top = `${(100 * row.y) / HEIGHT}%`;
+      marker.dataset.by = row.by;
+      marker.hidden = false;
+    }
     if (row.by === 'model' && changedAt) {
       row.since_change_ms = Math.round(row.at_ms - changedAt.at);
-      text += `, ${(row.since_change_ms / 1000).toFixed(2)} s after ${changedAt.what}`;
+      // The later steps of a plan follow at once, so there is no delay to show.
+      const seconds = (row.since_change_ms / 1000).toFixed(2);
+      if (seconds !== '0.00') text += `, ${seconds} s after ${changedAt.what}`;
     }
   }
   addLine(row.by === 'model' ? 'Model' : 'You', text);
@@ -86,19 +114,30 @@ function showClick(row) {
 function screenMoved() {
   screen.draw(context);
   byId('marker').hidden = true;
-  note('moved', { layout: screen.layout });
-  changedAt = { at: trace.at(-1).at_ms, what: 'the squares moved' };
+  note('moved', { layout: screen.layout, ...screen.state });
+  changedAt = { at: trace.at(-1).at_ms, what: task.changed };
+  showPrompt();
   session?.agent.screenMoved();
 }
 
-canvas.addEventListener('pointerdown', (event) => {
+function showPrompt() {
+  if (session && screen.prompt) status(screen.prompt);
+  else if (session && prompted && byId('status').textContent === prompted) status(WAITING);
+  prompted = screen.prompt;
+}
+
+function clicked(event) {
   const x = (event.offsetX * WIDTH) / canvas.clientWidth;
   const y = (event.offsetY * HEIGHT) / canvas.clientHeight;
   const layout = screen.layout;
   if (screen.moving) return;
-  const colour = screen.click(x, y);
-  note('click', { by: 'user', outcome: colour ? 'hit' : 'empty', colour, x, y, layout });
-});
+  const target = screen.click(x, y, 'user');
+  note('click', { by: 'user', outcome: target ? 'hit' : 'empty', [task.target]: target, x, y, layout });
+}
+
+// On a screen that stays in place a scroll or a right click must not count, so only a whole click does.
+canvas.addEventListener('pointerdown', (event) => task.plans || clicked(event));
+canvas.addEventListener('click', (event) => task.plans && clicked(event));
 
 function realtimeUrl(server, model) {
   const url = new URL('/v1/realtime', server.replace(/^http/, 'ws'));
@@ -125,11 +164,12 @@ class Session {
     this.ready = false;
     this.agent = new Agent({
       screen,
+      task,
       note: (kind, fields) => {
         const said = this.#said;
         this.#remember(kind, fields);
         note(kind, fields);
-        if (this.#said !== said) this.#askKind(this.#said);
+        if (task.asksKind && this.#said !== said) this.#askKind(this.#said);
       },
       restart: () => this.#restart(),
       send: (event) => this.#send(event),
@@ -238,7 +278,7 @@ class Session {
     this.#url = url;
     const socket = new WebSocket(url);
     this.#socket = socket;
-    socket.onopen = () => socket.send(JSON.stringify(sessionUpdate(this.model, SAMPLE_RATE)));
+    socket.onopen = () => socket.send(JSON.stringify(sessionUpdate(this.model, SAMPLE_RATE, task)));
     const refused = `${url.host} did not open a session.`;
     setTimeout(() => socket === this.#socket && !this.ready && this.end(refused), OPEN_TIMEOUT_MS);
     socket.onclose = () => socket === this.#socket && this.end(this.ready ? 'The server closed the connection.' : refused);
@@ -265,7 +305,7 @@ class Session {
       return;
     }
     this.ready = true;
-    note('session_ready', { model: this.model });
+    note('session_ready', { model: this.model, task: byId('task').value });
     if (this.#waiting) this.agent.restarted(() => this.#replay());
     else this.agent.start();
     status('Listening');
@@ -310,13 +350,17 @@ function showRunning(running) {
 byId('controls').addEventListener('submit', (event) => {
   event.preventDefault();
   if (session) return;
-  trace = [];
-  changedAt = null;
-  byId('marker').hidden = true;
-  byId('log').replaceChildren();
+  clearLog();
+  if (screen.sent) showTask();
   session = new Session(byId('model').value.trim());
   showRunning(true);
   session.open(byId('server').value.trim());
+});
+
+byId('task').addEventListener('change', () => {
+  clearLog();
+  byId('download').disabled = true;
+  showTask();
 });
 
 const stop = () => session?.end('Stopped');

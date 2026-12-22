@@ -434,3 +434,113 @@ test('a refused microphone never opens a connection', { timeout: 30_000 }, async
   await page.getByRole('status').filter({ hasText: 'Permission denied' }).waitFor();
   assert.equal(connected, false);
 });
+
+test('the model gets the form ready, the user sends it, and Start then gives an empty form', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { speech: false, answers: 0 });
+  const { page } = fake;
+  await page.getByText('Listening').waitFor();
+  await page.getByRole('button', { name: 'Stop' }).click();
+  const { form } = await import('../../apps/vlive/web/form.mjs');
+  const { random } = Math;
+  t.after(() => (Math.random = random));
+  Math.random = () => 0;
+  await page.evaluate(() => (Math.random = () => 0));
+  await page.getByLabel('Task').selectOption('form');
+  const { boxes } = new form.Screen();
+  const picture = () => page.evaluate(() => document.getElementById('screen').toDataURL());
+  const emptyForm = await picture();
+  assert.match(await page.locator('#hint').textContent(), /My name is Ada/);
+  await page.getByRole('button', { name: 'Start' }).click();
+  await page.getByText('Listening').waitFor();
+  assert.deepEqual(fake.session.tools.map((tool) => tool.name), ['click', 'type_text', 'wait']);
+
+  const send = (event) => fake.socket.send(JSON.stringify(event));
+  let calls = 0;
+  const call = (name, args) =>
+    send({ type: 'response.output_item.done', item: { type: 'function_call', name, call_id: `form_${++calls}`, arguments: JSON.stringify(args) } });
+  const click = (name) => {
+    const { x, y, width } = boxes.find((box) => box.name === name);
+    call('click', { x: Math.round((x + width / 2) / 0.64), y: Math.round((y + 20) / 0.48) });
+  };
+  const steps = [['Name'], ['Name', 'Ada'], ['City'], ['City', 'Paris'], ['Large'], ['Send']];
+  while (fake.audio < 20) await page.waitForTimeout(20);
+  send({ type: 'input_audio_buffer.speech_started', audio_start_ms: 0 });
+  send({ type: 'input_audio_buffer.speech_stopped', audio_end_ms: 640 });
+  send({ type: 'response.created', response: {} });
+  for (const [name, text] of steps) {
+    if (text) call('type_text', { text });
+    else click(name);
+  }
+  send({ type: 'response.done', response: { status: 'completed' } });
+  await page.getByText('Press Send to confirm, or say what to change').waitFor();
+  await log(page, 'typed “Paris” into City').waitFor();
+  assert.equal(await log(page, '0.00 s').count(), 0);
+  assert.deepEqual(fake.results, [...Array(5).fill(`Done. ${form.reminder}`), `The form is ready, but not sent. Only the user can send it now. ${form.reminder}`]);
+  await page.waitForTimeout(600);
+  assert.ok(!fake.types.includes('response.create'));
+  assert.deepEqual(fake.questions, []);
+  const ready = await picture();
+  send({ type: 'input_audio_buffer.speech_started' });
+  await page.getByText('Hearing you').waitFor();
+  await page.waitForFunction((old) => document.getElementById('screen').toDataURL() !== old, ready);
+  send({ type: 'input_audio_buffer.speech_stopped' });
+  send({ type: 'response.created', response: {} });
+  click('Send');
+  send({ type: 'response.done', response: { status: 'completed' } });
+  await page.getByText('Press Send to confirm').waitFor();
+  await page.waitForFunction((old) => document.getElementById('screen').toDataURL() === old, ready);
+  const stage = await page.locator('#screen').boundingBox();
+  const button = boxes.find((box) => box.name === 'Send');
+  const place = (box) => [stage.x + ((box.x + 20) * stage.width) / 640, stage.y + ((box.y + 20) * stage.height) / 480];
+  await page.mouse.click(...place(button), { button: 'right' });
+  await page.mouse.click(...place(button), { button: 'middle' });
+  await page.mouse.move(...place(button));
+  await page.mouse.down();
+  await page.mouse.move(5, 5);
+  await page.mouse.up();
+  await page.waitForTimeout(500);
+  assert.equal(await page.locator('#status').textContent(), 'Press Send to confirm, or say what to change');
+  await page.mouse.click(...place(boxes.find((box) => box.name === 'Small')));
+  await page.getByText('Waiting for you to speak').waitFor();
+  await page.mouse.click(...place(boxes.find((box) => box.name === 'Large')));
+  await page.waitForTimeout(500);
+  await page.mouse.click(...place(button));
+  await page.getByText('The order is sent').waitFor();
+  await log(page, 'You clicked Send (The form is sent').waitFor();
+
+  await page.getByRole('button', { name: 'Stop' }).click();
+  const trace = await savedTrace(page);
+  assert.deepEqual(trace.filter((row) => row.by === 'model').map((row) => row.outcome), Array(7).fill('hit'));
+  assert.deepEqual(trace.filter((row) => row.kind === 'moved').map((row) => row.sent), [...Array(10).fill(false), true]);
+  assert.deepEqual(trace.findLast((row) => row.kind === 'moved').values, { Name: 'Ada', City: 'Paris', Size: 'Large' });
+  assert.equal(trace.findLast((row) => row.kind === 'moved').sent, true);
+  assert.equal(trace.find((row) => row.kind === 'session_ready').task, 'form');
+  assert.notEqual(await picture(), emptyForm);
+  await page.getByRole('button', { name: 'Start' }).click();
+  await page.getByText('Listening').waitFor();
+  assert.equal(await picture(), emptyForm);
+});
+
+test('switching the task clears the last trace, also while the old screen is still changing', { timeout: 30_000 }, async (t) => {
+  const { page } = await open(t, { speech: false });
+  await page.getByText('Listening').waitFor();
+  await page.getByRole('button', { name: 'Stop' }).click();
+  await page.getByLabel('Task').selectOption('form');
+  const press = async (x, y) => {
+    const box = await page.locator('#screen').boundingBox();
+    await page.mouse.click(box.x + (x * box.width) / 640, box.y + (y * box.height) / 480);
+  };
+  await press(100, 400);
+  await log(page, 'clicked Send (Not sent. Still empty:').waitFor();
+  await page.getByLabel('Task').selectOption('squares');
+  const picture = () => page.evaluate(() => document.getElementById('screen').toDataURL());
+  const squares = await picture();
+  await page.waitForTimeout(600);
+  assert.equal(await picture(), squares);
+  assert.equal(await page.locator('#log li').count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Save trace' }).isDisabled(), true);
+  await page.getByRole('button', { name: 'Start' }).click();
+  await page.getByText('Listening').waitFor();
+  await page.getByRole('button', { name: 'Stop' }).click();
+  assert.deepEqual((await savedTrace(page)).filter((row) => ['moved', 'click'].includes(row.kind)), []);
+});
