@@ -191,7 +191,7 @@ def device():
     return current_omni_platform.get_torch_device(0)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_cuda_cache_promotion_and_eviction(tmp_path, device, monkeypatch):
     offloader, _ = _make_offloader(tmp_path, device)
     n = offloader.max_bytes
