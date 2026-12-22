@@ -10,23 +10,13 @@
 - Mode: OpenAI-compatible online serving (`/v1/images/edits`)
 - Hardware: Atlas 800I A3, Ascend 910B family, 64 GB HBM per die
 - Maintainer: Community
-- Quick start: [TP1 quick start](#quick-start)
 - Measurement scope: A3 only, image `quay.io/ascend/vllm-omni:v0.34.0-a3`. Other hardware and images are out of scope.
+- Quick start: [TP1 quick start](#quick-start)
 
 ## When to use this recipe
 
-Use this recipe to evaluate and serve Qwen-Image-Edit-2511 multi-image editing on one A3 node
-across TP1, TP2, SP2, and SP4 at 1024x1024 and 2048x2048 with 1, 2, or 3 condition images.
-
-Profile selection and risk notes:
-
-- **Prefer TP2 in production for memory headroom.** On 3-image workloads, TP1, SP2, and SP4 reach
-  `58.7–61.2 GB` peak HBM per die out of 64 GB (over 91%–95%, close to the 64 GB ceiling), whereas
-  **TP2** stays at `40.3–41.6 GB` per die. Choose **SP4** only when memory headroom is under control
-  and lower single-request latency is required.
-- **Do not use TP1 2048x2048 as a production profile.** The `TP1 2048x2048 (extreme), 3 img`
-  measurement (`515.78 s`, `61.2 GB`) is a single-die stress-boundary data point, not a recommended
-  production deployment.
+Use it to evaluate Qwen-Image-Edit-2511 multi-image edit serving latency and scaling on one A3 node
+across TP1/TP2/SP2/SP4 at 1024x1024 and 2048x2048 with 1, 2, or 3 condition images.
 
 ## Quick start
 
@@ -163,13 +153,6 @@ vllm serve Qwen/Qwen-Image-Edit-2511 \
 | Deployment profiles | TP1 (1 die), TP2 (2-die TP), SP2/SP4 (Ulysses SP) |
 | Server | `vllm serve <model> --omni --enforce-eager --trust-remote-code --vae-use-tiling` |
 
-## References
-
-- GPU recipe (Qwen-Image-Edit family): [`Qwen-Image-Edit.md`](./Qwen-Image-Edit.md)
-- Benchmark client: [`diffusion_benchmark_serving.py`](../../benchmarks/diffusion/diffusion_benchmark_serving.py)
-- Supported models: [`supported_models.md`](../../docs/models/supported_models.md)
-- Diffusion feature matrix: [`diffusion_features.md`](../../docs/user_guide/diffusion_features.md)
-
 ## Hardware
 
 | Item | A3 |
@@ -177,7 +160,7 @@ vllm serve Qwen/Qwen-Image-Edit-2511 \
 | Accelerator / physical cards | Ascend A3 / 16; HCCS interconnect |
 | Dies per card / HBM per die | 2 / 64 GB |
 | Visible dies per profile | 1 (TP1), 2 (TP2/SP2), 4 (SP4) |
-| Qualification scope | Single node; exclusive selected dies (on shared hosts, `npu-smi` includes card/baseline overhead) |
+| Qualification scope | Single node; exclusive selected dies; align `npu-smi` before/after on shared hosts |
 
 ## Software environment
 
@@ -359,8 +342,9 @@ PYTHONPATH=/tmp/aiohttp_timeout python benchmarks/diffusion/diffusion_benchmark_
 
 ## Notes
 
-- **Memory table**: `Peak HBM/die` is the mean per-die `npu-smi` maximum across the dies used by one test; `NPU dies` is the die count. On shared hosts, `npu-smi` includes card/baseline overhead.
+- **Memory table**: `Peak HBM/die` is the mean per-die `npu-smi` maximum across the dies used by one test; `NPU dies` is the die count. On shared cards the peak includes baseline/neighbour memory.
 - **Memory vs parallelism**: Ulysses (SP) shards the sequence/tokens, not the weights; every rank still holds the full text encoder/DiT/VAE. At batch 1 the activation share is small, so read per-die memory alongside the parallelism mode.
+- **2048x2048 (extreme)**: measured in the same test matrix.
 - **Resolution scope**: 1024x1024 is the native reference-image size; 2048x2048 is the extreme tier.
 - **Condition-image counts**: the test covers 1, 2, and 3 condition images (`ref1.png`–`ref3.png`); the pipeline accepts up to 4.
 - **Quality scope**: this recipe covers latency, speedup, and memory only; no PSNR/LPIPS or paired input/output quality check is claimed.
@@ -378,6 +362,13 @@ PYTHONPATH=/tmp/aiohttp_timeout python benchmarks/diffusion/diffusion_benchmark_
 | Diffusion CUDA / NPU graph | Not supported | Runs eager via `--enforce-eager` |
 
 See [`diffusion_features.md`](../../docs/user_guide/diffusion_features.md) for the shared feature guide.
+
+## References
+
+- GPU recipe (Qwen-Image-Edit family): [`Qwen-Image-Edit.md`](./Qwen-Image-Edit.md)
+- Benchmark client: [`diffusion_benchmark_serving.py`](../../benchmarks/diffusion/diffusion_benchmark_serving.py)
+- Supported models: [`supported_models.md`](../../docs/models/supported_models.md)
+- Diffusion feature matrix: [`diffusion_features.md`](../../docs/user_guide/diffusion_features.md)
 
 ## Additional resources
 
