@@ -56,6 +56,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 )
 from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -489,7 +490,7 @@ class SequenceParallelSplitHook(ModelHook):
             return sp_shard(x, dim, validate=False)
 
         ring_attention = get_ring_parallel_world_size() > 1
-        supports_padded_ring = ring_attention and x.device.type == "xpu" and HAS_DEEPSYMM_RING_ATTN
+        supports_padded_ring = ring_attention and HAS_DEEPSYMM_RING_ATTN and current_omni_platform.is_xe3p()
 
         if not mask_free_padding:
             # Check backend compatibility

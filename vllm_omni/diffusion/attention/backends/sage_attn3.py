@@ -414,6 +414,13 @@ class SageAttention3Impl(AttentionImpl):
         prefix: str = "",
         **extra_impl_args,
     ) -> None:
+        if current_omni_platform.is_xpu() and not current_omni_platform.is_xe3p():
+            # The XPU SageAttention V3 kernels (deepklox) are Xe3P-only. On Xe2 and older this
+            # backend would only ever run its flash fallback, so refuse it up front instead.
+            raise ValueError(
+                "SAGE_ATTN_3 on Intel XPU needs an Xe3P GPU (deepklox SageAttention V3); this device is "
+                "not Xe3P. Select FLASH_ATTN, TORCH_SDPA or SAGE_ATTN (auto-round-lib) instead."
+            )
         self.causal = causal
         self.head_size = head_size
         self.softmax_scale = softmax_scale

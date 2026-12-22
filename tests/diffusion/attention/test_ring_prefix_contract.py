@@ -26,6 +26,14 @@ from vllm_omni.diffusion.attention.backends.ring.ring_selector import AttnType
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
+@pytest.fixture(autouse=True)
+def _xe3p_platform(monkeypatch):
+    """These tests cover the Xe3P (DeepSymm / deepklox) ring; Xe2 keeps the generic ring."""
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_xe3p", lambda: True)
+
+
 @dataclass(frozen=True)
 class _FakeSpGroup:
     ring_world_size: int = 2

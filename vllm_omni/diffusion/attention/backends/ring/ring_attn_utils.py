@@ -8,10 +8,13 @@ XPU, and hands the result straight to `ring_flash_attn_func`. Nothing else in
 that method changes: the CUDA/ROCm selection (FA4/FA3/AITER) and the SDPA
 fallback stay where they were.
 
+Only on Intel Xe3P (``current_omni_platform.is_xe3p()``). Xe2 and older XPUs keep
+the existing generic ring unchanged and reject the Xe3P-only types below.
+
 Selectable with ``VLLM_OMNI_RING_ATTN_TYPE``:
 
 * ``sycl_tla`` -- DeepSymm XE3 IPC ring attention (``deep_symm.ring_attn``).
-  Also the default when deep_symm is built with ring attention.
+  Also the default on Xe3P when deep_symm is built with ring attention.
   ``VLLM_OMNI_DEEPSYMM_RING_PRECISION`` picks its precision.
 * ``klox_sage_v3_hybrid`` -- deepklox SageAttention V3 Hybrid on Intel XPU (Xe3P)
   (MXFP4 E2M1 QK^T + MXFP8 E4M3 P/V).
@@ -50,6 +53,7 @@ from vllm_omni.diffusion.attention.backends.ring_flash_attn import (
     _sage_v3_ring_prequant_enabled,
 )
 from vllm_omni.diffusion.distributed.ring_pull_comm import RING_COMM_TRANSPORT_ENV, TRANSPORT_AUTO
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -153,10 +157,20 @@ def select_xpu_ring_attn_kwargs(
     tensors, plus the arguments only the chosen kernel accepts.
     """
     attn_type = resolve_ring_attn_type()
+    if not current_omni_platform.is_xe3p():
+        # Xe2 and older keep the existing generic ring (SDPA block kernel, RingComm) untouched:
+        # no DeepSymm default, no transport probe. The DeepSymm / deepklox block kernels are
+        # Xe3P-only, so naming one here is a configuration error, not a silent fallback.
+        if attn_type in _XPU_RING_ATTN_TYPES:
+            raise ValueError(
+                f"{_RING_ATTN_TYPE_ENV}={attn_type.value} needs an Intel Xe3P GPU (DeepSymm / deepklox "
+                "ring kernels); this device is not Xe3P. Unset it to use the default ring attention."
+            )
+        return None
     if attn_type is None:
         # Same default as before: the DeepSymm ring whenever deep_symm is built with it.
         attn_type = AttnType.SYCL_TLA if HAS_DEEPSYMM_RING_ATTN else None
-        if attn_type is None and key.device.type == "xpu":
+        if attn_type is None:
             _fall_back_without_deepsymm_ring(requested=False)
     elif attn_type == AttnType.SYCL_TLA and not HAS_DEEPSYMM_RING_ATTN:
         _fall_back_without_deepsymm_ring(requested=True)

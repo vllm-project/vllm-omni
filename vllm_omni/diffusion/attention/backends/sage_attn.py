@@ -43,7 +43,6 @@ if current_omni_platform.is_xpu():
         from deepklox.sageattn_interface import sageattn as _deepklox_sageattn
 
         _xpu_deepklox_sageattn = _deepklox_sageattn
-        logger.info("XPU SageAttention: using the deepklox kernel (precision=%s).", _SAGE_ATTN_PRECISION)
     except ImportError:
         _xpu_deepklox_sageattn = None
     try:
@@ -232,6 +231,10 @@ class SageAttentionImpl(AttentionImpl):
         self.causal = causal
         self.softmax_scale = softmax_scale
         self.dropout = extra_impl_args.get("dropout_p", 0.0)
+        # deepklox's SageAttention kernels target Intel Xe3P; Xe2 and older keep auto-round-lib.
+        self._use_deepklox = _xpu_deepklox_sageattn is not None and current_omni_platform.is_xe3p()
+        if self._use_deepklox:
+            logger.info_once("XPU SageAttention: using the deepklox kernel (precision=%s).", _SAGE_ATTN_PRECISION)
         if backend_kwargs:
             logger.warning("SageAttentionImpl ignoring backend_kwargs: %s", list(backend_kwargs.keys()))
 
@@ -372,10 +375,12 @@ class SageAttentionImpl(AttentionImpl):
         if self.dropout != 0.0:
             raise ValueError(f"SAGE_ATTN: does not support dropout (dropout_p={self.dropout}).")
         key, value = _slice_valid_kv_prefix(key, value, attn_metadata, self.causal)
-        if _xpu_deepklox_sageattn is not None:
+        if self._use_deepklox:
             return _deepklox_sageattn_op(query, key, value, self.causal, self.softmax_scale, _SAGE_ATTN_PRECISION)
         if xpu_sageattn is None:
-            raise ImportError("XPU SageAttention requires deepklox or auto-round-lib (pip install auto-round-lib).")
+            raise ImportError(
+                "XPU SageAttention requires auto-round-lib (pip install auto-round-lib), or deepklox on Intel Xe3P."
+            )
         orig_dtype = query.dtype
         q = query.to(torch.float16) if orig_dtype != torch.float16 else query
         k = key.to(torch.float16) if orig_dtype != torch.float16 else key

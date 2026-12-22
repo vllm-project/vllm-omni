@@ -96,6 +96,14 @@ class OmniPlatform(Platform):
     def is_xpu(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.XPU
 
+    def is_xe3p(self) -> bool:
+        """Whether the current device is an Intel Xe3P GPU (DeepKLOX / DeepSymm kernels).
+
+        False on every non-XPU platform and on Xe2 and older Intel GPUs, which keep the
+        existing attention paths (FLASH_ATTN / SDPA, auto-round-lib SAGE_ATTN, SDPA ring).
+        """
+        return False
+
     def is_cuda(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.CUDA
 
