@@ -98,6 +98,8 @@ class ViduS3SessionState(DefaultDuplexModelSessionState):
     revision: int = 0
     #: Editing: the replacement being prepared. Only the latest one counts.
     preparing_revision: int | None = None
+    #: Avatar: portrait changes and KV resets advance revision independently of the prompt.
+    prompt_revision: int | None = None
     #: Avatar: portraits by revision that the stage has not answered yet.
     portrait_updates: dict[int, str] = field(default_factory=dict)
     #: Digests of reference sets the stage could not use. They stay in the history but are not sent again.
@@ -169,7 +171,7 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
-        self.data_plane = ViduS3DataPlane(encode_audio)
+        self.data_plane: ViduS3DataPlane = ViduS3DataPlane(encode_audio)
         self._pending_conditions: dict[str, _PendingConditions] = {}
 
     def configure_server(self, runtime_config: DuplexSessionRuntimeConfig) -> None:
@@ -291,6 +293,7 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         assert isinstance(state, ViduS3SessionState)
         state.active = None
         state.preparing_revision = None
+        state.prompt_revision = None
         state.portrait_updates.clear()
         if isinstance(state.audio_buffer, ViduS3VideoAppendBuffer):
             state.audio_buffer.restart()
@@ -328,7 +331,9 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         elif sent is not None and not urls:
             digest = sent.references
         next_conditions = SentConditions(rollout_id(fence), prompt_now, digest)
-        if sent == next_conditions:
+        if sent == next_conditions and (
+            references_updated or not self.data_plane.prompt_failed(request_id, state.prompt_revision)
+        ):
             return None
         state.revision += 1
         unit: dict[str, object] = {"prepare": next_conditions.prompt, "revision": state.revision}
@@ -390,6 +395,8 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
             state.audio_buffer.cancel_head("switch_revision")
         elif previous is None or previous.references != pending.sent.references:
             state.portrait_updates[pending.revision] = pending.sent.references
+        else:
+            state.prompt_revision = pending.revision
 
     def on_condition_result(self, state: DuplexModelSessionState, result: dict) -> bool:
         assert isinstance(state, ViduS3SessionState)

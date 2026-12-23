@@ -210,6 +210,13 @@ def _field(event: object, name: str) -> object:
     return getattr(event, name, None)
 
 
+@pytest.mark.parametrize("plugin_cls", [ViduS3AvatarDuplexPlugin, ViduS3EditingDuplexPlugin])
+def test_advertised_output_modalities_are_requestable(plugin_cls) -> None:
+    capabilities = plugin_cls(_encode_audio).capabilities(max_sessions=1)
+    advertised = sorted(capabilities.supported_output_modalities)
+    assert capabilities.resolve_output_modalities(advertised) == ["audio"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("uses_stream", [True, False])
 async def test_a_diffusion_stage_streams_only_for_a_plugin_that_asks(mocker, uses_stream: bool) -> None:

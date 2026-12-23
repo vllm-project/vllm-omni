@@ -646,6 +646,8 @@ vllm serve GensPI/Vidu-S3 --omni \
 | Reference | One portrait | One or two images |
 | Changing it mid-session | Send a new `input_image` item; it takes over at a chunk boundary | Send a new `input_image` item; it is prepared first and takes over on a one-frame head |
 
+- Request `modalities: ["audio"]` for both tasks. Each audio delta carries
+  its synchronized frames in `video`.
 - The session must be input-clocked (`clock: "input"`, see
   [Input-clocked sessions](#input-clocked-sessions)); otherwise it is refused
   with `input_clock_required`. Each `input_audio_buffer.processed` acknowledges
@@ -654,7 +656,9 @@ vllm serve GensPI/Vidu-S3 --omni \
   through `session.update`. Avatar keeps rendering with its current prompt
   until the new embeddings are ready. Check `video.updates` for
   `prompt.applied` or `prompt.failed`. An applied update includes the
-  revision and zero-based `chunk_seq`. A session caches four prompts.
+  revision and zero-based `chunk_seq`. If Avatar reports `prompt.failed`
+  with `reason: "prompt_encoding_failed"`, resend the same instructions
+  through `session.update` to retry. A session caches four prompts.
 - Output `speed` must stay at 1, because the audio is the clock the frames play
   on. Any other value fails with `unsupported_parameter`.
 - For Avatar, `input_audio_buffer.clear` discards buffered speech and unsent

@@ -23,7 +23,7 @@ def vidu_s3_capabilities(*, task: str, max_sessions: int = 1) -> DuplexCapabilit
     avatar = task == "avatar"
     supports_multi_session = max_sessions > 1
     return DuplexCapabilities(
-        supported_output_modalities=frozenset({"audio", "video"}),
+        supported_output_modalities=frozenset({"audio"}),
         default_output_modalities=("audio",),
         supports_model_native_turn_policy=True,
         supports_external_turn_signal=False,

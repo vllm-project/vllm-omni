@@ -615,9 +615,7 @@ async def test_a_long_session_does_not_grow(tmp_path, monkeypatch, task) -> None
 
     early = await play(range(2, 22))
     late = await play(range(22, 82))
-    # The session protocol notes where in the audio its text stands, twice per chunk. A Vidu S3 response
-    # has no text and no end, so these small notes add up.
-    late = {path: size for path, size in late.items() if not path.endswith("audio_text_marks")}
+    assert not client.runner.session.assistant_audio_text_marks
     grown = {path: (early.get(path, 0), size) for path, size in late.items() if size > early.get(path, 0) + 8}
     assert not grown, grown
     assert_transcript(client, stage)
@@ -625,14 +623,9 @@ async def test_a_long_session_does_not_grow(tmp_path, monkeypatch, task) -> None
     await loop.shutdown()
 
 
-# --------------------------------------------------------------------------- #
-# Known limits                                                                #
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="the session keeps a failed Avatar prompt as sent, so a retry is dropped")
-async def test_a_failed_avatar_prompt_can_be_sent_again(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("change_portrait", [False, True])
+async def test_a_failed_avatar_prompt_can_be_sent_again(tmp_path, monkeypatch, change_portrait) -> None:
     loop = ClosedLoop(tmp_path, monkeypatch, "avatar")
     stage = loop.stages[0]
     client = await loop.open()
@@ -644,13 +637,28 @@ async def test_a_failed_avatar_prompt_can_be_sent_again(tmp_path, monkeypatch) -
     assert stage.encoder.finish(fail=True)
     await assert_still_works(client, stage)
     assert client.outcomes[-1]["type"] == "prompt.failed" and stage.prompt == 1
+    if change_portrait:
+        await client.image(5)
+        await loop.run()
+        assert not stage.encoder.jobs
     await client.prompt(2)
+    await client.prompt(2)  # A retry already in flight must still be deduplicated.
     await loop.run()
     await assert_still_works(client, stage)
-    try:
-        assert stage.prompt == 2
-    finally:
-        await loop.shutdown()
+    assert stage.prompt == 2
+    assert stage.images == ([5] if change_portrait else [1])
+    await client.prompt(2)
+    await assert_still_works(client, stage)
+    assert [u["type"] for u in client.outcomes if u["type"].startswith("prompt.")] == [
+        "prompt.failed",
+        "prompt.applied",
+    ]
+    await loop.shutdown()
+
+
+# --------------------------------------------------------------------------- #
+# Known limits                                                                #
+# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.asyncio

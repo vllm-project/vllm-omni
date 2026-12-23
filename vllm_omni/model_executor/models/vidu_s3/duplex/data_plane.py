@@ -37,6 +37,7 @@ class _RequestCursor:
     chunk_index: int = 0
     frames: int = 0
     terminal: bool = False
+    failed_prompt_revision: int | None = None
 
 
 def encode_jpeg_frames(frames: np.ndarray, *, quality: int = OUTPUT_JPEG_QUALITY) -> list[str]:
@@ -85,6 +86,11 @@ class ViduS3DataPlane(DuplexDataPlane):
 
     def begin_request(self, request_id: str) -> None:
         self._requests.setdefault(request_id, _RequestCursor()).terminal = False
+
+    def prompt_failed(self, request_id: str, revision: int | None) -> bool:
+        """Only a failure for the requested revision permits an identical retry."""
+        cursor = self._requests.get(request_id)
+        return revision is not None and cursor is not None and cursor.failed_prompt_revision == revision
 
     def is_terminal(self, request_id: str | None) -> bool:
         if request_id is None:
@@ -140,6 +146,9 @@ class ViduS3DataPlane(DuplexDataPlane):
         audio = chunk_audio(media, frames.shape[0])
         metadata = media.get("metadata", {}) if media else {}
         outcomes = metadata.get("vidu_s3", {}).get("updates", [])
+        for update in outcomes:
+            if update["type"] == "prompt.failed" and update.get("reason") == "prompt_encoding_failed":
+                state.failed_prompt_revision = update["revision"]
         encoded = self._encode_audio(audio, AUDIO_SAMPLE_RATE, context.response_format, context.speed) or ""
         return {
             "supported": True,
@@ -147,6 +156,7 @@ class ViduS3DataPlane(DuplexDataPlane):
             "is_listen": False,
             "data_plane_request_id": request_id,
             "text": "",
+            "audio_text_mark": False,
             "audio_data": encoded,
             "audio_format": context.response_format,
             "sample_rate_hz": AUDIO_SAMPLE_RATE,
