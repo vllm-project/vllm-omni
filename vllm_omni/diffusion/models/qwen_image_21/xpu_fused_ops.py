@@ -20,6 +20,8 @@ build-dependent autotuned config:
 - `gated_residual_ln`: `gated_residual`, plus the next block's norm1 + (1 + scale1) of the stored BF16 row (every
   block shares the modulation).
 - `silu_mul`: silu(gate) * up of the two MLP projections.
+- decode steps (`qkv_norm_rope_cat`, `qkv_decode_into`): q / k RMSNorm + RoPE with K / V written behind the cached
+  prefix in the same pass, in fp32 like the Inductor kernels they replace, one BF16 rounding at the store.
 
 The ops are registered with `torch.library.triton_op`, so they trace into the regional torch.compile graph without a
 graph break, with fixed launch configs. Callers check the `*_eligible` helpers and otherwise keep the reference path.
@@ -369,4 +371,309 @@ def fused_block_eligible(hidden: torch.Tensor, modulation: torch.Tensor, mask: t
         ln_modulate_eligible(hidden, modulation, mask)
         and modulation.shape[-1] == 4 * hidden.shape[-1]
         and hidden.shape[-1] % _PW_BLOCK == 0
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Q/K RMSNorm + RoPE + K/V concat with the cached prefix (decode steps).
+#
+# Replaces four Inductor kernels of the decode-step attention prologue (q norm+rope, k norm+rope written in fp32,
+# the K cat that casts it to bf16, the V cat) by one pass that reads the fused QKV projection once and writes q, and
+# K / V directly behind the cached prefix rows. Arithmetic follows the Inductor kernels it replaces: fp32 throughout,
+# x * rsqrt(mean(x^2) + eps) * w, then (e, o) -> (e cos - o sin, e sin + o cos), one bf16 rounding at the store.
+# ---------------------------------------------------------------------------------------------------------------
+if HAS_TRITON:
+
+    @triton.jit
+    def _qkv_norm_rope_cat_kernel(
+        qkv_ptr,
+        wq_ptr,
+        wk_ptr,
+        freq_ptr,
+        q_ptr,
+        k_ptr,
+        v_ptr,
+        ck_ptr,
+        cv_ptr,
+        seq_len,
+        prefix_len,
+        qkv_stride_t,
+        freq_stride_t,
+        n_prefix_rows,
+        eps,
+        H: tl.constexpr,
+        HD: tl.constexpr,
+    ):
+        pid = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, H * HD)
+        HALF: tl.constexpr = HD // 2
+        n_main = tl.num_programs(0).to(tl.int64) - n_prefix_rows
+        if pid >= n_main:
+            # prefix rows: copy the cached K / V row (b, p) to row (b, p) of the outputs
+            prow = pid - n_main
+            pb = prow // prefix_len
+            pp = prow - pb * prefix_len
+            orow = pb * (seq_len + prefix_len) + pp
+            tl.store(k_ptr + orow * (H * HD) + cols, tl.load(ck_ptr + prow * (H * HD) + cols))
+            tl.store(v_ptr + orow * (H * HD) + cols, tl.load(cv_ptr + prow * (H * HD) + cols))
+            return
+        row = pid
+        b = row // seq_len
+        t = row - b * seq_len
+        src = qkv_ptr + row * qkv_stride_t
+        fr = tl.reshape(tl.load(freq_ptr + t * freq_stride_t + tl.arange(0, HD)), [HALF, 2])
+        cos, sin = tl.split(fr)
+        cos = cos[None, :]
+        sin = sin[None, :]
+        wq = tl.reshape(tl.load(wq_ptr + tl.arange(0, HD)).to(tl.float32), [HALF, 2])
+        we_q, wo_q = tl.split(wq)
+        wk = tl.reshape(tl.load(wk_ptr + tl.arange(0, HD)).to(tl.float32), [HALF, 2])
+        we_k, wo_k = tl.split(wk)
+        out_row = b * (seq_len + prefix_len) + prefix_len + t
+        # Q
+        x2d = tl.reshape(tl.load(src + cols).to(tl.float32), [H, HD])
+        rstd = libdevice.rsqrt(tl.sum(x2d * x2d, axis=1) / HD + eps)[:, None]
+        xe, xo = tl.split(tl.reshape(x2d, [H, HALF, 2]))
+        ne = xe * rstd * we_q[None, :]
+        no = xo * rstd * wo_q[None, :]
+        o = tl.reshape(tl.join(ne * cos - no * sin, ne * sin + no * cos), [H * HD])
+        tl.store(q_ptr + row * (H * HD) + cols, o.to(tl.bfloat16))
+        # K
+        x2d = tl.reshape(tl.load(src + H * HD + cols).to(tl.float32), [H, HD])
+        rstd = libdevice.rsqrt(tl.sum(x2d * x2d, axis=1) / HD + eps)[:, None]
+        xe, xo = tl.split(tl.reshape(x2d, [H, HALF, 2]))
+        ne = xe * rstd * we_k[None, :]
+        no = xo * rstd * wo_k[None, :]
+        o = tl.reshape(tl.join(ne * cos - no * sin, ne * sin + no * cos), [H * HD])
+        tl.store(k_ptr + out_row * (H * HD) + cols, o.to(tl.bfloat16))
+        # V (copy)
+        tl.store(v_ptr + out_row * (H * HD) + cols, tl.load(src + 2 * H * HD + cols))
+
+
+_QKV_WARPS = 16
+
+
+@triton_op("qi21_xpu::qkv_norm_rope_cat", mutates_args={})
+def qkv_norm_rope_cat(
+    qkv: torch.Tensor,
+    weight_q: torch.Tensor,
+    weight_k: torch.Tensor,
+    freqs_real: torch.Tensor,
+    cached_key: torch.Tensor,
+    cached_value: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """qkv (B, S, 3*H*D) bf16, row-contiguous; freqs_real (S, D/2, 2) fp32; cached K/V (B, P, H, D).
+    Returns q (B, S, H, D), key and value (B, P + S, H, D)."""
+    batch, seq_len, _ = qkv.shape
+    prefix_len = cached_key.shape[1]
+    q = qkv.new_empty((batch, seq_len, num_heads, head_dim))
+    key = qkv.new_empty((batch, prefix_len + seq_len, num_heads, head_dim))
+    value = qkv.new_empty((batch, prefix_len + seq_len, num_heads, head_dim))
+    cached_key = cached_key.contiguous()
+    cached_value = cached_value.contiguous()
+    n_prefix_rows = batch * prefix_len
+    wrap_triton(_qkv_norm_rope_cat_kernel)[(batch * seq_len + n_prefix_rows,)](
+        qkv,
+        weight_q,
+        weight_k,
+        freqs_real,
+        q,
+        key,
+        value,
+        cached_key,
+        cached_value,
+        seq_len,
+        prefix_len,
+        qkv.stride(1),
+        freqs_real.stride(0),
+        n_prefix_rows,
+        eps,
+        H=num_heads,
+        HD=head_dim,
+        num_warps=_QKV_WARPS,
+    )
+    return q, key, value
+
+
+def qkv_norm_rope_cat_eligible(
+    qkv: torch.Tensor,
+    cached_key: torch.Tensor,
+    cached_value: torch.Tensor,
+    freqs: torch.Tensor,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+) -> bool:
+    return (
+        HAS_TRITON
+        and qkv.device.type == "xpu"
+        and qkv.dtype == torch.bfloat16
+        and qkv.ndim == 3
+        and qkv.stride(-1) == 1
+        and qkv.stride(0) == qkv.shape[1] * qkv.stride(1)
+        and num_heads == num_kv_heads
+        and qkv.shape[-1] == 3 * num_heads * head_dim
+        and head_dim % 2 == 0
+        and (num_heads & (num_heads - 1)) == 0
+        and ((head_dim // 2) & (head_dim // 2 - 1)) == 0
+        and cached_key.dtype == qkv.dtype
+        and cached_value.dtype == qkv.dtype
+        and cached_key.shape == cached_value.shape
+        and cached_key.ndim == 4
+        and cached_key.shape[0] == qkv.shape[0]
+        and cached_key.shape[2:] == (num_heads, head_dim)
+        and freqs.dtype == torch.complex64
+        and freqs.shape == (qkv.shape[1], head_dim // 2)
+        and not torch.is_grad_enabled()
+    )
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Decode-step QKV into per-request persistent K / V buffers.
+#
+# The prefill step keeps a contiguous (B, P + S, H, D) copy of its full K and V (rows [0, P) are the cached prefix).
+# In each decode step the V GEMM writes rows [P, P + S) of the V buffer directly, and one Triton pass reads the
+# (S, 2*H*D) q|k GEMM output, applies q/k RMSNorm + RoPE and writes q and rows [P, P + S) of the K buffer. FA2 then
+# reads the buffers as they are: no V copy and no per-step copy of the cached prefix. Same arithmetic as
+# qkv_norm_rope_cat (the kernel body is the same; the GEMM split N = 8192 + 4096 is checked bit-identical).
+# ---------------------------------------------------------------------------------------------------------------
+if HAS_TRITON:
+    # Launched directly (custom_op, not traced by Inductor): the request-dependent ints are not specialized, or a
+    # prompt length P that is a multiple of 16 (or == 1) JIT-compiles a second variant inside a request (~1.2 s, seen
+    # on the first decode step of a cold server's 2nd request).
+    @triton.jit(do_not_specialize=["seq_len", "prefix_len", "freq_stride_t"])
+    def _qk_norm_rope_into_kernel(
+        qk_ptr,
+        wq_ptr,
+        wk_ptr,
+        freq_ptr,
+        q_ptr,
+        k_ptr,
+        seq_len,
+        prefix_len,
+        freq_stride_t,
+        eps,
+        H: tl.constexpr,
+        HD: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.arange(0, H * HD)
+        HALF: tl.constexpr = HD // 2
+        b = row // seq_len
+        t = row - b * seq_len
+        src = qk_ptr + row * (2 * H * HD)
+        fr = tl.reshape(tl.load(freq_ptr + t * freq_stride_t + tl.arange(0, HD)), [HALF, 2])
+        cos, sin = tl.split(fr)
+        cos = cos[None, :]
+        sin = sin[None, :]
+        wq = tl.reshape(tl.load(wq_ptr + tl.arange(0, HD)).to(tl.float32), [HALF, 2])
+        we_q, wo_q = tl.split(wq)
+        wk = tl.reshape(tl.load(wk_ptr + tl.arange(0, HD)).to(tl.float32), [HALF, 2])
+        we_k, wo_k = tl.split(wk)
+        out_row = b * (seq_len + prefix_len) + prefix_len + t
+        x2d = tl.reshape(tl.load(src + cols).to(tl.float32), [H, HD])
+        rstd = libdevice.rsqrt(tl.sum(x2d * x2d, axis=1) / HD + eps)[:, None]
+        xe, xo = tl.split(tl.reshape(x2d, [H, HALF, 2]))
+        ne = xe * rstd * we_q[None, :]
+        no = xo * rstd * wo_q[None, :]
+        o = tl.reshape(tl.join(ne * cos - no * sin, ne * sin + no * cos), [H * HD])
+        tl.store(q_ptr + row * (H * HD) + cols, o.to(tl.bfloat16))
+        x2d = tl.reshape(tl.load(src + H * HD + cols).to(tl.float32), [H, HD])
+        rstd = libdevice.rsqrt(tl.sum(x2d * x2d, axis=1) / HD + eps)[:, None]
+        xe, xo = tl.split(tl.reshape(x2d, [H, HALF, 2]))
+        ne = xe * rstd * we_k[None, :]
+        no = xo * rstd * wo_k[None, :]
+        o = tl.reshape(tl.join(ne * cos - no * sin, ne * sin + no * cos), [H * HD])
+        tl.store(k_ptr + out_row * (H * HD) + cols, o.to(tl.bfloat16))
+
+
+@torch.library.custom_op("qi21_xpu::qkv_decode_into", mutates_args=("key_buf", "value_buf"))
+def qkv_decode_into(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    weight_q: torch.Tensor,
+    weight_k: torch.Tensor,
+    freqs_real: torch.Tensor,
+    key_buf: torch.Tensor,
+    value_buf: torch.Tensor,
+    num_heads: int,
+    head_dim: int,
+    eps: float,
+) -> torch.Tensor:
+    """hidden (1, S, K) bf16, weight (3*H*D, K) = [Wq | Wk | Wv] rows; key_buf / value_buf (1, P + S, H, D) contiguous.
+    Writes rows [P, P + S) of key_buf (normalized + roped) and value_buf; returns q (1, S, H, D)."""
+    batch, seq_len, _ = hidden.shape
+    hd = num_heads * head_dim
+    prefix_len = key_buf.shape[1] - seq_len
+    x = hidden[0]
+    torch.mm(x, weight[2 * hd :].t(), out=value_buf[0, prefix_len:].view(seq_len, hd))
+    qk = torch.mm(x, weight[: 2 * hd].t())
+    q = hidden.new_empty((batch, seq_len, num_heads, head_dim))
+    _qk_norm_rope_into_kernel[(seq_len,)](
+        qk,
+        weight_q,
+        weight_k,
+        freqs_real,
+        q,
+        key_buf,
+        seq_len,
+        prefix_len,
+        freqs_real.stride(0),
+        eps,
+        H=num_heads,
+        HD=head_dim,
+        num_warps=_QKV_WARPS,
+    )
+    return q
+
+
+@qkv_decode_into.register_fake
+def _(hidden, weight, weight_q, weight_k, freqs_real, key_buf, value_buf, num_heads, head_dim, eps):
+    return hidden.new_empty((*hidden.shape[:2], num_heads, head_dim))
+
+
+def qkv_decode_into_eligible(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    key_buf: torch.Tensor | None,
+    value_buf: torch.Tensor | None,
+    freqs: torch.Tensor,
+    prefix_len: int,
+    num_heads: int,
+    head_dim: int,
+) -> bool:
+    """`key_buf` / `value_buf` must hold exactly the `prefix_len` cached rows plus this step's tokens."""
+    return (
+        HAS_TRITON
+        and key_buf is not None
+        and value_buf is not None
+        and (num_heads & (num_heads - 1)) == 0
+        and head_dim % 2 == 0
+        and ((head_dim // 2) & (head_dim // 2 - 1)) == 0
+        and freqs.dtype == torch.complex64
+        and freqs.shape == (hidden.shape[1], head_dim // 2)
+        and key_buf.ndim == 4
+        and key_buf.shape[1] == prefix_len + hidden.shape[1]
+        and hidden.device.type == "xpu"
+        and hidden.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and hidden.ndim == 3
+        and hidden.shape[0] == 1
+        and hidden.is_contiguous()
+        and weight.ndim == 2
+        and weight.is_contiguous()
+        and weight.shape == (3 * num_heads * head_dim, hidden.shape[-1])
+        and key_buf.dtype == hidden.dtype
+        and value_buf.dtype == hidden.dtype
+        and key_buf.ndim == 4
+        and key_buf.shape == value_buf.shape
+        and key_buf.shape[0] == 1
+        and key_buf.shape[1] > hidden.shape[1]
+        and key_buf.shape[2:] == (num_heads, head_dim)
+        and key_buf.is_contiguous()
+        and value_buf.is_contiguous()
+        and not torch.is_grad_enabled()
     )

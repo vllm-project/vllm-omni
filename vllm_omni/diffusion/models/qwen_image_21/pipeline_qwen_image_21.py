@@ -54,6 +54,7 @@ from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit import (
 )
 from vllm_omni.diffusion.models.qwen_image_21.cfg_parallel import QwenImage21CFGParallelMixin
 from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import (
+    _XPU_KV_FULL_KEYS,
     QwenImage21KVCache,
     QwenImage21Transformer2DModel,
 )
@@ -1513,7 +1514,11 @@ class QwenImage21Pipeline(
                 branches: dict[str, dict[str, torch.Tensor]] = {}
                 branch_names = {branch for cache in caches for branch in cache[block_idx]}
                 for branch in branch_names:
-                    part_names = {part for cache in caches for part in cache[block_idx][branch]}
+                    # The XPU full (P + S) decode K / V buffers (transformer `_XPU_KV_FULL_KEYS`) serve a single
+                    # request only; a batched decode concatenates the prefix "key" / "value" parts.
+                    part_names = {
+                        part for cache in caches for part in cache[block_idx][branch] if not part.startswith("_xpu_")
+                    }
                     branches[branch] = {
                         part: torch.cat([cache[block_idx][branch][part] for cache in caches], dim=0)
                         for part in sorted(part_names)
@@ -1580,9 +1585,17 @@ class QwenImage21Pipeline(
             cache = state.extra["kv_cache"]
             for block_idx, block_cache in enumerate(kv_cache):
                 for branch, parts in block_cache.items():
-                    cache[block_idx][branch] = {
-                        part: tensor[start : start + rows].clone() for part, tensor in parts.items()
+                    full = _XPU_KV_FULL_KEYS[0] in parts
+                    owned = {
+                        part: tensor[start : start + rows].clone()
+                        for part, tensor in parts.items()
+                        if not (full and part in ("key", "value"))
                     }
+                    if full:
+                        # The prefix parts stay views of the XPU full decode K / V, so the prefix is stored once.
+                        owned["key"] = owned[_XPU_KV_FULL_KEYS[0]][:, : parts["key"].shape[1]]
+                        owned["value"] = owned[_XPU_KV_FULL_KEYS[1]][:, : parts["value"].shape[1]]
+                    cache[block_idx][branch] = owned
             start += rows
 
     @staticmethod
