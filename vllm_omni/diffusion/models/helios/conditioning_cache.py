@@ -27,10 +27,33 @@ from vllm_omni.diffusion.attention.conditioning import (
 )
 
 _active_cache: ContextVar[HeliosConditioningCache | None] = ContextVar("helios_conditioning_cache", default=None)
+_request_owned_sources: dict[int, weakref.ReferenceType] = {}
+_request_owned_sources_lock = RLock()
 
 
 def active_conditioning_cache() -> HeliosConditioningCache | None:
     return _active_cache.get()
+
+
+def mark_request_owned_source(source: torch.Tensor) -> torch.Tensor:
+    """Record a producer-owned source that is replaced, not mutated, on change."""
+    key = id(source)
+
+    def _remove(ref, key=key):
+        with _request_owned_sources_lock:
+            if _request_owned_sources.get(key) is ref:
+                _request_owned_sources.pop(key, None)
+
+    ref = weakref.ref(source, _remove)
+    with _request_owned_sources_lock:
+        _request_owned_sources[key] = ref
+    return source
+
+
+def is_request_owned_source(source: torch.Tensor) -> bool:
+    with _request_owned_sources_lock:
+        ref = _request_owned_sources.get(id(source))
+        return ref is not None and ref() is source
 
 
 def request_conditioning_cache(forward):
@@ -56,13 +79,20 @@ def comparison_snapshot(
 ) -> torch.Tensor | None:
     """Snapshot versionless sources unless their owner guarantees immutability.
 
-    The owner contract for ``immutable_accelerator_source=True``: the source is
-    request-owned, non-CPU, and *replaced* — not mutated in place — when the
-    prompt changes (the pipeline assigns a fresh tensor from
+    Only sources explicitly marked by the request owner with
+    ``mark_request_owned_source`` may skip snapshotting; unmarked sources keep
+    snapshot validation even in an opted-in cache. The owner contract for a
+    marked source: it is request-owned, non-CPU, and *replaced* — not mutated in
+    place — when the prompt changes (the pipeline assigns a fresh tensor from
     ``encode_prompt``). Reuse for such sources is decided by object identity,
     metadata and projection revision alone, with no value comparison.
     """
-    if version is not None or (immutable_accelerator_source and source.device.type != "cpu"):
+    owner_guarantees_immutability = (
+        immutable_accelerator_source
+        and source.device.type != "cpu"
+        and is_request_owned_source(source)
+    )
+    if version is not None or owner_guarantees_immutability:
         return None
     return source.detach().clone()
 
