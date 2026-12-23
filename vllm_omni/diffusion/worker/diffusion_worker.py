@@ -1955,6 +1955,9 @@ class CustomPipelineWorkerExtension:
 class WorkerProc:
     """Wrapper that runs one Worker in a separate process."""
 
+    _video_shm: StreamingVideoSHM | None = None
+    _chunk_video_shm: StreamingVideoSHM | None = None
+
     def __init__(
         self,
         od_config: OmniDiffusionConfig,
@@ -2070,11 +2073,10 @@ class WorkerProc:
 
         # Sync path (original, or async fallback).
         try:
-            video_shm = getattr(self, "_video_shm", None)
-            if video_shm is None:
+            if self._video_shm is None:
                 pack_diffusion_output_shm(output)
             else:
-                pack_diffusion_output_shm(output, video_shm=video_shm)
+                pack_diffusion_output_shm(output, video_shm=self._video_shm)
         except (TypeError, ValueError):
             raise
         except Exception as e:
@@ -2095,6 +2097,7 @@ class WorkerProc:
         stream where the next forward runs.
         """
         with closing(StreamingVideoSHM()) as video_shm:
+            self._chunk_video_shm = video_shm
             self._process_async_outputs(video_shm)
 
     def _process_async_outputs(self, video_shm: StreamingVideoSHM) -> None:
@@ -2251,6 +2254,11 @@ class WorkerProc:
                 )
                 raise SystemExit("Request chunk outputs did not drain; refusing to reuse the Worker") from forward_error
 
+            # CHUNK_READY outputs are non-terminal. Once drained, the output
+            # thread cannot use this stager until the next request starts.
+            if self._chunk_video_shm is not None:
+                self._chunk_video_shm.discard()
+
     def drain_async_outputs(self, timeout: float | None = None) -> bool:
         """Block until background D2H/SHM packing has no work left.
 
@@ -2277,9 +2285,8 @@ class WorkerProc:
         """Stop background work and release worker-owned IPC resources."""
         self._running = False
 
-        video_shm = getattr(self, "_video_shm", None)
-        if video_shm is not None:
-            video_shm.close()
+        if self._video_shm is not None:
+            self._video_shm.close()
         if self._async_output_queue is not None:
             self._async_output_queue.put(None)
         if self._async_output_thread is not None:
@@ -2380,9 +2387,17 @@ class WorkerProc:
                 raise TimeoutError("Diffusion async outputs did not drain before pause")
             if method in _MEMORY_RELEASING_METHODS:
                 self.drain_async_outputs()
+            if method == "release_step_requests" and self._video_shm is not None:
+                self._video_shm.discard()
             with self._request_chunk_transport(method, should_reply):
                 result = self.worker.execute_method(method, *args, **kwargs)
+            # A terminal step without a payload never enters the RGB packer.
+            if self._video_shm is not None and isinstance(result, BatchRunnerOutput):
+                if any(step.finished and step.result is None for step in result.runner_outputs):
+                    self._video_shm.discard()
         except Exception as e:
+            if method == "execute_stepwise" and self._video_shm is not None:
+                self._video_shm.discard()
             logger.error(f"Error executing RPC: {e}", exc_info=True)
             status.update(
                 {

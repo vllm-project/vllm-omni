@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for WorkerProc async output logic."""
 
+import contextlib
 import queue
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import numpy as np
 import pytest
@@ -805,3 +806,43 @@ def test_chunk_reaches_result_mq_while_request_chunk_transport_open(mocker) -> N
         proc._async_output_queue.put(None)
         packer.join(timeout=2)
     assert not thread.is_alive() and not packer.is_alive()
+
+
+def test_step_discards_prefetch_on_empty_terminal_result_and_failure():
+    proc = _make_worker_proc(step_execution=True)
+    proc.worker = MagicMock()
+    proc._video_shm = MagicMock()
+    rpc = {"method": "execute_stepwise", "output_rank": 0}
+    step = RunnerOutput(request_id="req", finished=False)
+    proc.worker.execute_method.return_value = BatchRunnerOutput([step])
+    proc._execute_rpc(rpc)
+    proc._video_shm.discard.assert_not_called()
+    step.finished = True
+    proc._execute_rpc(rpc)
+    proc._video_shm.discard.assert_called_once_with()
+    proc.worker.execute_method.side_effect = RuntimeError("failed step")
+    with pytest.raises(RuntimeError, match="failed step"):
+        proc._execute_rpc(rpc)
+    assert proc._video_shm.discard.call_count == 2
+
+
+def test_step_release_discards_pending_video_shm():
+    proc = _make_worker_proc(step_execution=True)
+    proc.worker = MagicMock()
+    proc._video_shm = MagicMock()
+    proc._execute_rpc({"method": "release_step_requests", "args": (["req"],), "output_rank": 0})
+    proc._video_shm.discard.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_request_discards_video_shm_only_after_chunk_drain(failed):
+    proc = _make_worker_proc()
+    order = MagicMock()
+    order.drain.return_value = True
+    proc._chunk_video_shm = order.video
+    proc._wait_chunk_outputs = order.drain
+    with pytest.raises(RuntimeError, match="forward failed") if failed else contextlib.nullcontext():
+        with proc._request_chunk_transport("execute_model", True):
+            if failed:
+                raise RuntimeError("forward failed")
+    assert order.mock_calls == [call.drain(), call.video.discard()]

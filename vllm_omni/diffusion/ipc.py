@@ -14,6 +14,7 @@ from __future__ import annotations
 import mmap
 import os
 import shutil
+import sys
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from multiprocessing import shared_memory
@@ -71,29 +72,45 @@ class _SharedMemoryLease:
             pass
 
 
-class StreamingVideoSHM:
-    """Prepare one fresh segment ahead of the worker's next streaming RGB chunk.
+def _shm_fd(shm: shared_memory.SharedMemory) -> int:
+    fd = getattr(shm, "_fd", None)
+    if fd is None:
+        raise OSError("SharedMemory does not expose a POSIX file descriptor")
+    return fd
 
-    Only the worker thread calls pack/close. The helper never reads model data
-    or publishes a handle. Each mapping is used once, so slow consumers and
-    cancelled requests cannot race a subsequent write.
+
+def _allocate_shm(size: int) -> shared_memory.SharedMemory:
+    """Reserve Linux tmpfs space before any writer can fault in pages."""
+    shm = shared_memory.SharedMemory(create=True, size=size)
+    try:
+        if sys.platform == "linux" or hasattr(os, "posix_fallocate"):
+            # ftruncate alone succeeds even when a later write would SIGBUS.
+            reserve = getattr(os, "posix_fallocate", None)
+            if reserve is None:
+                raise OSError("Cannot reserve POSIX shared memory")
+            reserve(_shm_fd(shm), 0, size)
+        return shm
+    except BaseException:
+        shm.close()
+        shm.unlink()
+        raise
+
+
+class StreamingVideoSHM:
+    """Prepare one single-use segment ahead of a streaming RGB chunk.
+
+    The worker serializes packing and cleanup. The helper never reads model
+    data or publishes a handle. A slow consumer may keep any published view.
     """
 
     def __init__(self) -> None:
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="VideoSHM")
+        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1, thread_name_prefix="VideoSHM")
         self._pending: Future[shared_memory.SharedMemory] | None = None
 
     @staticmethod
     def _prepare(size: int) -> shared_memory.SharedMemory:
-        shm = shared_memory.SharedMemory(create=True, size=size)
+        shm = _allocate_shm(size)
         try:
-            fd = getattr(shm, "_fd", None)
-            if fd is None:
-                raise OSError("SharedMemory does not expose a POSIX file descriptor")
-            reserve = getattr(os, "posix_fallocate", None)
-            if reserve is None:
-                raise OSError("POSIX space reservation unavailable")
-            reserve(fd, 0, size)
             np.ndarray(size, dtype=np.uint8, buffer=shm.buf)[:: mmap.PAGESIZE] = 0
         except BaseException:
             shm.close()
@@ -101,43 +118,64 @@ class StreamingVideoSHM:
             raise
         return shm
 
-    def _take(self, size: int) -> shared_memory.SharedMemory | None:
-        future, self._pending = self._pending, None
-        if future is None:
+    def _take(self, size: int | None) -> shared_memory.SharedMemory | None:
+        if self._pending is None:
             return None
+        # SIGTERM can raise SystemExit during result(). Leave the future
+        # reachable by close() until the helper finishes and we take ownership.
         try:
-            shm = future.result()
+            shm = self._pending.result()
         except (MemoryError, OSError):
+            self._pending = None
             logger.debug("Could not reserve streaming SHM", exc_info=True)
             return None
-        if shm.size < size:
-            shm.close()
-            shm.unlink()
-            return None
-        return shm
+        if size is not None and (shm.size == size or (sys.platform == "linux" and shm.size > size)):
+            self._pending = None
+            return shm
+        shm.close()
+        shm.unlink()
+        self._pending = None
+        return None
+
+    def discard(self) -> None:
+        """Release the unpublished segment, keeping the helper for later streams."""
+        self._take(None)
+
+    def _prefetch(self, size: int) -> None:
+        if self._executor is None or not hasattr(os, "posix_fallocate"):
+            return
+        try:
+            self._pending = self._executor.submit(self._prepare, size)
+        except RuntimeError:
+            # submit() queues work *before* starting the thread. A later
+            # submit must never run an orphaned preparation.
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
+            logger.debug("Video SHM executor unavailable", exc_info=True)
 
     def pack(self, array: np.ndarray, *, finished: bool) -> dict[str, Any]:
         size = array.nbytes
         handle = _array_to_shm(np.ascontiguousarray(array), shm=self._take(size))
         try:
-            free = shutil.disk_usage("/dev/shm").free
-        except OSError:
+            try:
+                free = shutil.disk_usage("/dev/shm").free
+            except OSError:
+                return handle
+            if free >= 4 * size:
+                handle["borrow_on_unpack"] = True
+                if not finished:
+                    self._prefetch(size)
             return handle
-        if free >= 4 * size:
-            handle["borrow_on_unpack"] = True
-            if not finished and hasattr(os, "posix_fallocate"):
-                try:
-                    self._pending = self._executor.submit(self._prepare, size)
-                except RuntimeError:
-                    logger.debug("Video SHM executor unavailable", exc_info=True)
-        return handle
+        except BaseException:
+            # The outer packer has not recorded this handle yet.
+            _unlink_shm_handle(handle)
+            raise
 
     def close(self) -> None:
-        self._executor.shutdown(wait=True)
-        shm = self._take(0)
-        if shm is not None:
-            shm.close()
-            shm.unlink()
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+        self.discard()
 
 
 def _new_shm_array(
@@ -145,7 +183,7 @@ def _new_shm_array(
 ) -> tuple[shared_memory.SharedMemory, np.ndarray, dict[str, Any]]:
     nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
     if shm is None:
-        shm = shared_memory.SharedMemory(create=True, size=nbytes)
+        shm = _allocate_shm(nbytes)
     array = np.ndarray(shape, dtype=dtype, buffer=shm.buf[:nbytes])
     handle = {
         "name": shm.name,
@@ -161,6 +199,7 @@ def _array_to_shm(array: np.ndarray, *, shm: shared_memory.SharedMemory | None =
     if array.dtype.hasobject:
         raise TypeError("NumPy object arrays cannot be transferred through raw shared memory")
 
+    shrink = shm is not None and shm.size > array.nbytes
     if shm is None:
         array = np.ascontiguousarray(array)
     shm, shm_array, handle = _new_shm_array(array.shape, array.dtype, shm)
@@ -170,6 +209,11 @@ def _array_to_shm(array: np.ndarray, *, shm: shared_memory.SharedMemory | None =
             # while the next forward launches kernels, so it must not wake the
             # intra-op thread pool.
             np.copyto(shm_array, array)
+            if shrink:
+                # Only an unpublished Linux prefetch can be oversized. Shrink
+                # after the last write, before any reader can open the name.
+                # This keeps the prefaulted pages for e.g. a 13 -> 12 frame transition.
+                os.ftruncate(_shm_fd(shm), array.nbytes)
         finally:
             del shm_array
             shm.close()
@@ -695,6 +739,8 @@ def pack_diffusion_output_shm(
         )
     except BaseException:
         _unlink_shm_handles(created)
+        if video_shm is not None:
+            video_shm.discard()
         raise
 
     # Commit mutations only after every field and batch entry packed. Until
@@ -755,6 +801,9 @@ def _pack_output_shm(
             video_shm=video_shm,
             **transport_options,
         )
+        # Inline, non-RGB and error tails may never call StreamingVideoSHM.pack.
+        if video_shm is not None and (item.finished or item.aborted or item.error is not None):
+            video_shm.discard()
     return output
 
 

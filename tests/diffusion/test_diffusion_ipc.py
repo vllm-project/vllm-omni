@@ -2,9 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import contextlib
+import errno
 import gc
 import multiprocessing as mp
+import os
 import queue
+import signal
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -356,7 +360,8 @@ def test_streaming_video_shm_large_chunk_uses_available_space(monkeypatch, enoug
 
 def test_streaming_video_shm_reservation_failure_and_nonstreaming(monkeypatch):
     def no_space(*args):
-        raise OSError("reservation failed")
+        if threading.current_thread() is not threading.main_thread():
+            raise OSError(errno.ENOSPC, "prefetch reservation failed")
 
     monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
     monkeypatch.setattr(diffusion_ipc.os, "posix_fallocate", no_space, raising=False)
@@ -375,6 +380,188 @@ def test_streaming_video_shm_reservation_failure_and_nonstreaming(monkeypatch):
         assert "borrow_on_unpack" not in handle and output.output.flags.owndata
     finally:
         video_shm.close()
+
+
+def _interrupted_video_worker(conn: Connection) -> None:
+    """Deliver SIGTERM only after the worker is waiting for a preparation."""
+    waiting = threading.Event()
+    interrupted = threading.Event()
+
+    def terminate(signum, frame):
+        interrupted.set()
+        raise SystemExit(0)
+
+    def prepare(size):
+        assert waiting.wait(10)
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert interrupted.wait(10)
+        shm = diffusion_ipc.StreamingVideoSHM._prepare(size)
+        conn.send(shm.name)
+        return shm
+
+    signal.signal(signal.SIGTERM, terminate)
+    rgb = np.zeros((3, 384, 384, 3), dtype=np.uint8)
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        stage._prepare = prepare
+        diffusion_ipc._array_from_shm(stage.pack(rgb, finished=False))
+        future = stage._pending
+        assert future is not None
+        result = future.result
+
+        def wait_for_result():
+            waiting.set()
+            return result(timeout=10)
+
+        future.result = wait_for_result
+        stage.pack(rgb, finished=True)
+        raise AssertionError("expected SIGTERM during the wait")
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fallocate"), reason="requires POSIX prefetch")
+def test_streaming_video_shm_interrupted_wait_unlinks_unpublished_segment():
+    ctx = mp.get_context("spawn")
+    reader, writer = ctx.Pipe(duplex=False)
+    worker = ctx.Process(target=_interrupted_video_worker, args=(writer,))
+    worker.start()
+    writer.close()
+    try:
+        assert reader.poll(90)
+        name = reader.recv()
+        worker.join(timeout=15)
+        assert worker.exitcode == 0
+        with pytest.raises(FileNotFoundError):
+            shared_memory.SharedMemory(name=name)
+    finally:
+        reader.close()
+        if worker.is_alive():
+            worker.kill()
+            worker.join(timeout=5)
+
+
+def test_streaming_video_shm_thread_start_failure_disables_prefetch(monkeypatch, mocker):
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+    monkeypatch.setattr(os, "posix_fallocate", lambda *_: None, raising=False)
+    rgb = np.ones((3, 384, 384, 3), dtype=np.uint8)
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        prepare = mocker.spy(stage, "_prepare")
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", mocker.Mock(side_effect=RuntimeError("cannot start thread")))
+            first = stage.pack(rgb, finished=False)
+        second = stage.pack(rgb, finished=False)
+        for handle in (first, second):
+            np.testing.assert_array_equal(diffusion_ipc._array_from_shm(handle), rgb)
+    prepare.assert_not_called()
+
+
+@pytest.mark.parametrize("failed_prefetch", [False, True])
+def test_streaming_video_shm_enospc_precedes_copy(monkeypatch, mocker, failed_prefetch):
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+    reserve = mocker.Mock(side_effect=OSError(errno.ENOSPC, "full tmpfs"))
+    monkeypatch.setattr(os, "posix_fallocate", reserve, raising=False)
+    rgb = np.ones((3, 384, 384, 3), dtype=np.uint8)
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        if failed_prefetch:
+            stage._prefetch(rgb.nbytes)
+        copy = mocker.spy(diffusion_ipc.np, "copyto")
+        allocate = mocker.spy(diffusion_ipc.shared_memory, "SharedMemory")
+        output = DiffusionOutput(output=rgb, chunk_index=1)
+        with pytest.raises(OSError) as exc:
+            pack_diffusion_output_shm(output, video_shm=stage)
+        assert exc.value.errno == errno.ENOSPC
+        assert output.output is rgb
+        copy.assert_not_called()
+        assert reserve.call_count == 1 + int(failed_prefetch)
+        with pytest.raises(FileNotFoundError):
+            shared_memory.SharedMemory(name=allocate.spy_return.name)
+
+
+@pytest.mark.parametrize("tail", ["small", "inline", "audio", "aborted", "error"])
+def test_streaming_video_shm_discards_unused_reservation(monkeypatch, tail):
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+    monkeypatch.setattr(os, "posix_fallocate", lambda *_: None, raising=False)
+    rgb = np.ones((6, 384, 384, 3), dtype=np.uint8)
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        diffusion_ipc._array_from_shm(stage.pack(rgb, finished=False))
+        prepared = stage._pending.result(timeout=5)
+        output = {
+            "small": DiffusionOutput(output=rgb[:3], chunk_index=1),
+            "inline": DiffusionOutput(output=rgb[:1], chunk_index=1),
+            "audio": DiffusionOutput(output=np.ones(300_000, dtype=np.float32), chunk_index=1),
+            "aborted": DiffusionOutput(aborted=True, finished=False),
+            "error": DiffusionOutput(error="failed", finished=False),
+        }[tail]
+        pack_diffusion_output_shm(output, video_shm=stage)
+        if tail == "small":
+            if sys.platform == "linux":
+                assert output.output["name"] == prepared.name
+            with contextlib.closing(shared_memory.SharedMemory(name=output.output["name"])) as mapping:
+                assert mapping.size == rgb[:3].nbytes
+        unpack_diffusion_output_shm(output)
+        assert stage._pending is None
+        with pytest.raises(FileNotFoundError):
+            shared_memory.SharedMemory(name=prepared.name)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux shrinks a prepared segment")
+def test_streaming_video_shm_shrink_failure_does_not_publish(monkeypatch, mocker):
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+    rgb = np.ones((4, 384, 384, 3), dtype=np.uint8)
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        diffusion_ipc._array_from_shm(stage.pack(rgb, finished=False))
+        prepared = stage._pending.result(timeout=5)
+        tail = rgb[:3]
+        output = DiffusionOutput(output=tail, chunk_index=1)
+        monkeypatch.setattr(os, "ftruncate", mocker.Mock(side_effect=OSError("shrink failed")))
+        with pytest.raises(OSError, match="shrink failed"):
+            pack_diffusion_output_shm(output, video_shm=stage)
+        assert output.output is tail
+        assert prepared.buf is None
+        with pytest.raises(FileNotFoundError):
+            shared_memory.SharedMemory(name=prepared.name)
+
+
+def _video_producer(conn: Connection, value: int) -> None:
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        for i in range(3):
+            rgb = np.full((3, 384, 384, 3), value + i, dtype=np.uint8)
+            conn.send(stage.pack(rgb, finished=i == 2))
+            assert conn.poll(90) and conn.recv() == i
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fallocate"), reason="requires POSIX prefetch")
+def test_streaming_video_shm_concurrent_producers_with_slow_reader():
+    ctx = mp.get_context("spawn")
+    pipes = [ctx.Pipe() for _ in range(2)]
+    workers = [ctx.Process(target=_video_producer, args=(writer, rank * 10)) for rank, (_, writer) in enumerate(pipes)]
+    held = []
+    for worker, (_, writer) in zip(workers, pipes):
+        worker.start()
+        writer.close()
+    try:
+        for i in range(3):
+            # Both producers must publish before either can make progress.
+            assert all(reader.poll(90) for reader, _ in pipes)
+            for rank, (reader, _) in enumerate(pipes):
+                handle = reader.recv()
+                array = diffusion_ipc._array_from_shm(handle)
+                assert handle.get("borrow_on_unpack")
+                held.append((array[:, :, ::2], rank * 10 + i))
+                del array
+                with pytest.raises(FileNotFoundError):
+                    shared_memory.SharedMemory(name=handle["name"])
+            for reader, _ in pipes:
+                reader.send(i)
+        for worker in workers:
+            worker.join(timeout=20)
+            assert worker.exitcode == 0
+        for view, value in held:
+            assert np.all(view == value)
+    finally:
+        for worker, (reader, _) in zip(workers, pipes):
+            reader.close()
+            if worker.is_alive():
+                worker.kill()
+                worker.join(timeout=5)
 
 
 def test_numpy_object_array_stays_inline() -> None:
