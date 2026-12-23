@@ -110,8 +110,17 @@ python -m examples.online_serving.aura_omni.realtime_web \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --semantic-vad --port 7862
 ```
 
-For AURA_v2, point `--ws-backend` at the v2 server and pass
-`--model aurateam/AURA_2`.
+For either [AURA_v2 deployment](#aura_v2), use the same browser client
+with the V2 model and port. Start a call and allow camera and microphone access.
+
+```bash
+python -m examples.online_serving.aura_omni.realtime_web \
+    --ws-backend ws://127.0.0.1:8091 --model aurateam/AURA_2 --vad --port 7862
+```
+
+Replace `--vad` with `--semantic-vad` to let Smart Turn evaluate pauses,
+or omit it for push-to-talk. VAD commits the utterance. The V2 thinker
+still decides whether to respond or stay silent.
 
 Do **not** fork a separate `aura_omni/realtime_web` asset tree; MiniCPM / Qwen
 profiles are unchanged and hide the PTT control.

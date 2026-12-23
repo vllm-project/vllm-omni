@@ -88,6 +88,7 @@
     url(config, location) {
       const url = profiles.url(config, location);
       url.searchParams.set('duplex', '1');
+      if (vad) url.searchParams.set('autostart', '0');
       url.searchParams.set('model', config.model || 'aurateam/AURA');
       return url.toString();
     },
@@ -217,7 +218,7 @@
         };
       }
       const action = profiles.event(event);
-      if (action.kind === 'error' && action.code === 'server_vad_initialization_failed') {
+      if (action.kind === 'error' && action.code === 'server_vad_unavailable') {
         action.message = 'Server VAD could not load Silero. Set duplex_session.server_vad_model_path and restart vllm serve.';
       } else if (action.kind === 'error' && action.code === 'semantic_vad_unavailable') {
         return {

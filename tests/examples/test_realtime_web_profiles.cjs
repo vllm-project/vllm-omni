@@ -956,6 +956,33 @@ test('AURA PTT profile sets duplex, is_speech append, commit on release, and she
   assert.equal(update.session.extra_body.auto_response, true);
 });
 
+for (const [turnMode, type] of [['vad', 'server_vad'], ['semantic_vad', 'semantic_vad']]) {
+  test(`AURA v2 ${type} selects the requested model and lets the server commit speech`, () => {
+    const options = { ...config, model: 'aurateam/AURA_2', turnMode };
+    const aura = profiles['aura-ptt'](options);
+    const url = new URL(aura.url(options, 'http://localhost/'));
+    assert.equal(url.searchParams.get('model'), options.model);
+    assert.equal(url.searchParams.get('duplex'), '1');
+    assert.equal(url.searchParams.get('autostart'), '0');
+    const [{ session }] = aura.initialMessages(options);
+    assert.equal(session.extra_body.auto_response, false);
+    assert.equal(session.audio.input.turn_detection.type, type);
+    assert.equal(session.overlap_policy, 'barge_in_on_speech');
+    assert.equal(aura.pushToTalk, false);
+    const append = aura.append('PCM', 'JPEG', { isSpeech: true });
+    assert.equal('is_speech' in append, false);
+    assert.deepEqual(plain(append.video_frames), ['JPEG']);
+    assert.deepEqual(plain(aura.commitMessages()), []);
+  });
+}
+
+test('AURA reports the backend Silero load error with the configuration key', () => {
+  const aura = profiles['aura-ptt']({ turnMode: 'vad' });
+  const action = aura.mapEvent({ type: 'error', error: { code: 'server_vad_unavailable', message: 'Missing model' } });
+  assert.equal(action.fatal, true);
+  assert.match(action.message, /server_vad_model_path/);
+});
+
 test('AURA VAD vision-follow commit is non-speech and speech committed still begins', () => {
   const aura = profiles['aura-ptt']({ turnMode: 'vad' });
   assert.equal(aura.requireVideoFrames, true);

@@ -5026,6 +5026,59 @@ async def test_discard_input_starts_a_fresh_semantic_turn(command) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deploy", ["aura_omni_v2.yaml", "aura_omni_v2_2gpu.yaml"])
+@pytest.mark.parametrize("semantic", [False, True], ids=["server_vad", "semantic_vad"])
+async def test_aura_v2_vad_submits_one_multimodal_turn(
+    monkeypatch: pytest.MonkeyPatch, deploy: str, semantic: bool
+) -> None:
+    """Drive a hands-free turn through the V2 sampling setup and AURA input buffer."""
+    from tests.helpers.stage_config import get_deploy_config_stage
+    from vllm_omni.model_executor.models.aura_omni.control_tokens import AURA_V2
+    from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
+
+    plugin = AuraDuplexPlugin(_fake_encode_audio)
+    thinker = get_deploy_config_stage(deploy, plugin.stages.aura)
+    original = RecordingStagePort.sampling_defaults
+
+    def sampling_defaults(port: RecordingStagePort) -> tuple[object, ...]:
+        defaults = list(original(port))
+        defaults[plugin.stages.aura] = SamplingParams(**thinker["default_sampling_params"])
+        return tuple(defaults)
+
+    monkeypatch.setattr(RecordingStagePort, "sampling_defaults", sampling_defaults)
+    h = await open_harness(
+        auto_response=False, plugin=plugin, stage_count=4, model=thinker["model"], modalities=("audio", "text")
+    )
+    try:
+        h.session.config.overlap_policy = "barge_in_on_speech"
+        h.runner.control._detector = _semantic_detector(0.1, 0.9) if semantic else _speech_then_stop()
+        frames = (_aura_frame("red"),)
+        speech = replace(append_audio(samples=8000, is_speech=None, audio_format="pcm16"), video_frames=frames)
+        pause = replace(speech, audio=bytes(9600 * 2))
+        events = await h.run(speech)
+        started = find(events, "input_audio_buffer.speech_started")
+        if semantic:
+            events += await h.run(pause)
+            assert not h.port.submissions
+            events += await h.run(speech)
+        events += await h.run(pause)
+
+        assert types(events).count("input_audio_buffer.committed") == 1
+        assert find(events, "input_audio_buffer.committed").item_id == started.item_id
+        (submission,) = h.port.submissions
+        info = submission.prompt["additional_information"]
+        assert info["aura_two_token"] is True
+        assert info["is_speech"] is True
+        assert info["deferred_multi_modal_data"]["video"]
+        params = submission.context.sampling_params[plugin.stages.aura]
+        assert params.extra_args["aura_mode"] == "streaming"
+        assert AURA_V2.silent_id in params.stop_token_ids
+        assert AURA_V2.respond_id not in params.stop_token_ids
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_semantic_vad_keeps_a_thinking_pause_inside_one_committed_turn() -> None:
     h = await open_harness(auto_response=False)
     try:

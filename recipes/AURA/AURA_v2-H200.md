@@ -20,10 +20,10 @@
 ## When to use this recipe
 
 Use this recipe to serve AURA_v2 behind a live camera and microphone. The
-client pushes speech and video frames over the Realtime API and commits each
-utterance (push-to-talk), or commits frames alone so the model can speak up
-when something it was asked to watch for appears. Every commit is one
-four-stage request:
+client streams audio and video over the Realtime API. Push-to-talk commits
+on release. With voice activity detection (VAD), the server commits each
+utterance. The client can also commit frames alone for proactive replies.
+The pipeline processes each committed turn through these stages:
 
 ```text
 Qwen3-ASR -> AURA_v2 thinker -> Qwen3-TTS Talker -> Qwen3-TTS Code2Wav
@@ -43,7 +43,7 @@ The thinker starts each reply with `<|silent|>` (no speech for this turn) or
 | Input | Contract |
 | --- | --- |
 | Video | JPEG frames on `input_audio_buffer.append` (`video_frames`); required on every commit |
-| Audio | PCM16 mono, 16 kHz, `is_speech: true` for user speech; optional (frames-only commits are vision turns) |
+| Audio | Optional PCM16 mono, 16 kHz. Set `is_speech: true` for push-to-talk and omit `is_speech` for VAD microphone input |
 | Text | Not a turn input. `instructions` sets the system prompt |
 | Tools | Realtime `session.tools`; results come back as `function_call_output` |
 
@@ -130,15 +130,27 @@ DFlash file to the local draft checkpoint and pass that file to
 The server is ready when the log prints `Duplex warmup finished`. Startup runs
 one spoken warmup turn through all four stages.
 
-### Web demo (push-to-talk, tools)
+### Web demo (push-to-talk, VAD and tools)
 
 ```bash
 python -m examples.online_serving.aura_omni.realtime_web \
   --ws-backend ws://127.0.0.1:8091 --model aurateam/AURA_2 --port 7863
 ```
 
-Open `http://<host>:7863/`. Hold the button to talk; release to commit. The
-demo proxy runs the vision tool set (`VisionToolExecutor`) in
+Open `http://<host>:7863/` and enable the camera and microphone. By default,
+hold the button to talk and release it to commit. For hands-free use, add
+one of these flags to the web command and keep the camera on.
+
+- `--vad` uses Silero to commit after about 500 ms of silence.
+- `--semantic-vad` uses Silero and Smart Turn to check whether a pause ends the utterance.
+
+Cache the [VAD models](../../examples/online_serving/realtime_web/README.md#aura-duplex-realtime)
+on the backend before starting a call. The smoke client below commits manually.
+To verify VAD, ask a question in the browser without pressing a talk button
+and check for `input_audio_buffer.speech_started`, `speech_stopped` and one
+`input_audio_buffer.committed` for the utterance.
+
+The demo proxy runs the vision tool set (`VisionToolExecutor`) in
 `examples/online_serving/realtime_web/tools.py`; its search tools need
 `DEEPSEEK_API_KEY`. Set `AURA_DEMO_TOOLS=safe` for the allowlisted set, or
 `AURA_DEMO_TOOLS=0` to serve without function calling.
@@ -191,8 +203,8 @@ Peak memory is the `nvidia-smi` reservation set by `gpu_memory_utilization`.
 - Key flags: Stage1 `async_scheduling: false` (kept as a conservative setting;
   the MRV2 two-token processor does not read the output list) and `enable_prefix_caching: true`. `async_chunk: true` is required for Talker to
   Code2Wav audio.
-- Known limitations: no server VAD (the client commits each utterance); no
-  typed text turns; `response.cancel` is not used by the reference client.
+- Typed text turns are unsupported. The reference client does not send
+  `response.cancel`.
 
 ## Supported features
 

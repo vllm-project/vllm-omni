@@ -12,7 +12,7 @@ Stage1 stop ids in the deploy config, not by a separate pipeline.
 ```text
 /v1/realtime?duplex=1
   -> DuplexSessionRunner (one per session)
-       plugin.plan_append: one client commit -> one ephemeral four-stage request
+       plugin.plan_append: one committed turn -> one ephemeral four-stage request
   -> Stage0 Qwen3-ASR              speech -> transcript (vision-only turns get a silent pad)
   -> Stage1 AURA_v2 thinker        transcript + frames + session history -> <|silent|> or <|respond|> + text
        two-token logits processor (silent/respond gate, then the reply)
@@ -31,8 +31,9 @@ handoff.
 
 ## Supported scope
 
-- Push-to-talk speech plus video frames, and vision-only commits (frames with
-  no speech) for proactive replies; video is required, audio is optional.
+- Push-to-talk (default), Silero `server_vad` and Smart Turn `semantic_vad`
+  for speech with video. The client can also commit frames alone for proactive
+  replies. Video is required and audio is optional.
 - One ephemeral request per commit (`supports_turn_commit_only`). The next
   commit may start while the previous reply's Talker and Code2Wav still drain
   (`supports_concurrent_turn_requests`).
@@ -40,10 +41,15 @@ handoff.
   client, and answered with a spoken follow-up.
 - Multi-turn context kept per session on Stage1.
 
-It does not claim:
+With VAD enabled, the [AURA browser client](../../examples/online_serving/aura_omni/README.md#browser-ui)
+sets `extra_body.auto_response=false` and streams microphone audio with the
+latest camera frame. It leaves `is_speech` unset so the server detects speech
+and commits the turn. Between utterances the client can still commit a
+video-only observation with `is_speech=false`. A late observation cannot
+commit pending speech. After a speech commit, the thinker still decides
+whether to speak or stay silent.
 
-- typed text turns (the only text-only turn is the tool follow-up);
-- server-side VAD (the client commits).
+The only text-only turn is a tool follow-up. Typed user turns are unsupported.
 
 Stage1 prefix caching is on. The thinker sets `uses_native_kv_cache_only`,
 so a prefix hit restores both the attention KV and the GDN state through
