@@ -11,9 +11,10 @@ Structured recipes record a minimum device memory per variant. Anything a recipe
 ## A small speech stack
 
 Two localhost services cover speech: text to speech from vLLM-Omni, and speech to text from vLLM
-itself, which ships the audio encoder path. The commands below use the smallest speech recipes and
-the memory budgets shipped in their deploy configs. Lower `--gpu-memory-utilization` further if the
-card is shared with a desktop, and expect to tune budgets for your model and prompt lengths.
+itself, which ships the audio encoder path. The text-to-speech command uses the smallest speech
+recipe and the memory budget shipped in its deploy config; the speech-to-text command passes a
+starting budget, not a measured bound. Lower `--gpu-memory-utilization` further if the card is
+shared with a desktop, and expect to tune budgets for your model and prompt lengths.
 
 ### 1. Text to speech
 
