@@ -665,6 +665,7 @@ def test_model_executor_cpu_shards_keep_fast_personaplex_and_exclude_slow_stress
         "tests/model_executor",
     ]
     assert step["artifact_paths"] == ["artifacts/amd-cpu-suites/**/*"]
+    assert "--basetemp=$${TMPDIR:?}/p" in argv
     assert argv[argv.index("-m") + 1] == MODEL_EXECUTOR_CPU_MARKERS
     assert all(not arg.startswith("--ignore") for arg in argv)
     assert [arg.removeprefix("--deselect=") for arg in argv if arg.startswith("--deselect=")] == (

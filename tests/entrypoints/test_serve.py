@@ -1375,6 +1375,7 @@ def headless_llm(mocker: MockerFixture) -> SimpleNamespace:
     stage_cfg.engine_args["async_chunk"] = True
     parallel_config = SimpleNamespace(
         data_parallel_size_local=1,
+        local_world_size=1,
         data_parallel_rank=0,
         data_parallel_rank_local=0,
         node_rank_within_dp=0,
@@ -1431,9 +1432,15 @@ def test_run_headless_scopes_stage_env_to_spawn(
     headless_llm.parallel.master_addr = "127.0.0.1"
     headless_llm.parallel.master_port = 26000
     worker = mocker.Mock()
+    admission = mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_mp_admission")
 
     def spawn(*args, **kwargs):
         assert os.environ[key] == "stage"
+        if node_rank:
+            admission.assert_called_once()
+            assert admission.call_args.args[2:5] == (_HEADLESS_DEPLOYMENT_ID, 0, headless_llm.parallel)
+        else:
+            admission.assert_not_called()
         if fail:
             raise RuntimeError("spawn failed")
         return worker
@@ -1515,6 +1522,7 @@ def test_run_headless_llm_launches_one_manager_per_omni_dp_size_local(
     stage_cfg.final_output_type = None
     parallel_config = SimpleNamespace(
         data_parallel_size_local=1,
+        local_world_size=1,
         data_parallel_rank=0,
         data_parallel_rank_local=0,
         node_rank_within_dp=0,
@@ -1543,6 +1551,7 @@ def test_run_headless_llm_launches_one_manager_per_omni_dp_size_local(
         return_value=vllm_config,
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.Executor.get_class", return_value=object)
+    mocker.patch("vllm_omni.engine.cuda_mps.physical_gpu_uuid", side_effect=lambda device: f"GPU-{device}")
     mocker.patch(
         "vllm_omni.engine.stage_engine_startup.register_stage_with_omni_master",
         side_effect=[
