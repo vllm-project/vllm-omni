@@ -497,12 +497,14 @@ MiniMax-H3 supports the following few-step mechanisms:
   schedule; step execution requires it explicitly, because the step scheduler
   derives the total step count from the request before the adapter schedule is
   known.
-- **Pika H3 Flex adapter**: the `ref2va/` directory of
+- **Pika H3 Flex adapter**: the `ref2va/` or `fl2va/` directory of
   [Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex)
   (`manifest.json` next to `adapter.safetensors`), given as the only
-  `--lora-path`, becomes the server's fixed startup adapter at scale 1 and
-  brings its own re-noising sampler. Requests run six transformer forwards and
-  may send `num_inference_steps=6` or omit it. The
+  `--lora-path` of a server started with the same `--task-type`, becomes the
+  server's fixed startup adapter at scale 1 and brings its own re-noising
+  sampler. `ref2va/` serves Ref2VA requests and `fl2va/` T2VA requests.
+  Requests run six transformer forwards and may send `num_inference_steps=6`
+  or omit it. The
   adapter runs only as a runtime LoRA: `merged` and `startup-merge`
   application, model-level CPU offload, layerwise offload and request-level
   LoRAs are refused. See the

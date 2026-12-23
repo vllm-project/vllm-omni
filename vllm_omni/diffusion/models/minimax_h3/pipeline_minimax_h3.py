@@ -225,7 +225,6 @@ from .pika import (
     PIKA_BASE_REVISION,
     PIKA_NOISE_VERSION,
     PIKA_RENOISE_SEED_OFFSET,
-    PIKA_SERVED_TASKS,
     PIKA_VIDEO_SHIFT,
     PikaNoise,
     PikaSpec,
@@ -1210,15 +1209,13 @@ class MiniMaxH3Pipeline(
         spec = read_startup_pika_spec(od_config.lora_path)
         if spec is None:
             return None
-        if spec.task not in PIKA_SERVED_TASKS:
-            raise ValueError(f"Pika H3 Flex {spec.task} is not ported to vLLM-Omni yet")
         if self.partition != spec.task:
             raise ValueError(
                 f"Pika H3 Flex {spec.task} requires --task-type {spec.task}, got partition {self.partition!r}"
             )
         if not (self.load_vae_encoder and self.load_text_encoder):
             raise ValueError(
-                "Pika H3 Flex encodes references in the diffusion stage under its numerics policy; "
+                "Pika H3 Flex runs its encoders in the diffusion stage under its numerics policy; "
                 "a separate encoder stage (text_encoder=false or vae_encoder=false) is not supported"
             )
         if _encoder_fastpath_enabled():
@@ -3119,7 +3116,7 @@ class MiniMaxH3Pipeline(
             if not condition_shapes:
                 raise ValueError("visual condition shape is missing")
             if noise_source is not None:
-                visual_anchor = noise_source.visual_anchor(visual_anchor, condition_shapes)
+                visual_anchor = noise_source.visual_anchor(visual_anchor, condition_shapes, pika.conditioning_dtype)
             else:
                 visual_anchor = minimax_h3_imgvid_cond_noise_aug_rows(
                     visual_anchor,
@@ -4685,7 +4682,8 @@ class MiniMaxH3Pipeline(
             or conditioning.audio_edit_clean_rows is not None
         ):
             raise OmniClientError(
-                f"{pika.name} supports plain Ref2VA requests only: no control, timeline guides or latent-mask editing"
+                f"{pika.name} supports plain {'Ref2VA' if pika.task == 'ref2va' else 'T2VA'} requests only: "
+                "no control, timeline guides or latent-mask editing"
             )
 
         if conditioning.height % 32 or conditioning.width % 32:

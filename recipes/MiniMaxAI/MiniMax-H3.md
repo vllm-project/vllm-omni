@@ -1894,12 +1894,18 @@ files stay at rank 96.
 ### Pika H3 Flex six-step adapter
 
 [Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex) ships one adapter directory per task
-(`ref2va/`, `fl2va/`), each holding a `manifest.json` and an `adapter.safetensors`. A Ref2VA server whose
-`--lora-path` names the `ref2va/` directory runs the release's own sampling contract for every request:
+(`ref2va/`, `fl2va/`), each holding a `manifest.json` and an `adapter.safetensors`. A server whose `--lora-path` names
+one of them runs the release's own sampling contract for every request: `ref2va/` on a Ref2VA server for Ref2VA
+requests, `fl2va/` on an FL2VA server for T2VA requests:
 
 ```bash
 vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
   --lora-backend peft --lora-path /models/Pika-H3-Flex/ref2va
+```
+
+```bash
+vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type fl2va --trust-remote-code \
+  --lora-backend peft --lora-path /models/Pika-H3-Flex/fl2va
 ```
 
 - The manifest and the adapter's SHA-256 are checked at startup. The adapter is the server's fixed dynamic LoRA at
@@ -1910,10 +1916,16 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
   `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, custom `sigmas` or `timesteps`,
   `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, timeline guides, control,
   latent-mask editing, `audio_mode=lock_source`, `long_video_mode=continuation` and `continue_from` are refused.
-  A request with `long_video: true` must also send `long_video_mode: full`.
-- `ref2va/` requires `--task-type ref2va` and encodes references in the diffusion stage, so a separate encoder
-  stage (`text_encoder: false` or `vae_encoder: false`) is refused. The `fl2va/` adapter is refused at startup.
+  A Ref2VA request with `long_video: true` must also send `long_video_mode: full`.
+- `ref2va/` requires `--task-type ref2va` and `fl2va/` requires `--task-type fl2va`. Both run their encoders in the
+  diffusion stage (`ref2va/` for text and references, `fl2va/` for text), and both refuse a separate encoder stage
+  (`text_encoder: false` or `vae_encoder: false`).
   Leave `--cache-backend` at `none` and do not set `--lora-scale`.
+- `fl2va/` serves `task=t2va` only; a request without `task` and without images is T2VA. The release's first- and
+  last-frame conditioning (its i2va, l2va and fl2va modes) is not ported, so a `task=fl2va` request, or one that
+  sends images without a `task`, gets a 400.
+- Visual condition latents stay FP32 under `ref2va/` (`fp32_conditioning_v1`) and are rounded to BF16 under
+  `fl2va/` (`bf16_conditioning_v1`), as the manifests specify.
 - Image references are resized as the release does: short edge 1024 on canvases whose short edge is at most 544,
   2048 otherwise, upscaling included, both axes rounded to 32. `reference_resize_mode` is refused.
 - Image references must still pass this server's bounds (aspect ratio 0.4 to 2.5, edges 256 to 5760 pixels), which
