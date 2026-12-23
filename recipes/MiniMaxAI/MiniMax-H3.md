@@ -1182,6 +1182,8 @@ not supplied by this feature.
 
 To continue a finished job in a separate request, see
 [MiniMax H3 Continuation Across Requests](../../docs/serving/videos_api.md#minimax-h3-continuation-across-requests).
+The [long-video client](../../docs/features/minimax_h3_long_video.md)
+plans, runs, regenerates and splices such chains.
 
 `long_video=true` selects this mode by default for Ref2VA. It can also be selected
 explicitly with `long_video_mode=continuation`, which is how T2VA and FL2VA

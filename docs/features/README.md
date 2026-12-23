@@ -72,6 +72,12 @@ The [Pipeline Parallelism guide](../user_guide/diffusion/parallelism/pipeline_pa
 remains available by direct link, but it is not promoted in the primary User
 Guide navigation until its user-facing support and placement are settled.
 
+## Integrations
+
+| Goal | User guide | Related design contract |
+| --- | --- | --- |
+| Plan, run, regenerate and splice MiniMax-H3 films longer than one request | [MiniMax-H3 Long Video](minimax_h3_long_video.md) | Client-side tool over the [Videos API](../serving/videos_api.md) |
+
 ## Experimental
 
 [Session State Manager](session_state_manager.md) is opt-in and experimental.
