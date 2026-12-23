@@ -10,45 +10,49 @@ from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import (
-    PipelineConfig,
     load_deploy_config,
     merge_pipeline_deploy,
 )
-from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_ORIGINAL_PIPELINE, CHATTERBOX_TURBO_PIPELINE
+from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_ORIGINAL_PIPELINE
 from vllm_omni.model_executor.stage_input_processors.chatterbox import t3_to_s3gen, t3_to_s3gen_async_chunk
 from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-@pytest.fixture(
-    scope="module",
-    params=["chatterbox_turbo.yaml", "chatterbox.yaml"],
-    ids=["turbo", "original"],
-)
-def deploy(request: pytest.FixtureRequest) -> dict:
-    return yaml.safe_load(Path(get_deploy_config_path(request.param)).read_text())
+@pytest.fixture(scope="module")
+def deploy() -> dict:
+    return yaml.safe_load(Path(get_deploy_config_path("chatterbox.yaml")).read_text())
 
 
-def test_each_variant_has_its_own_pipeline() -> None:
-    assert OMNI_PIPELINES["chatterbox_turbo"] is CHATTERBOX_TURBO_PIPELINE
+def test_original_has_its_pipeline() -> None:
     assert OMNI_PIPELINES["chatterbox"] is CHATTERBOX_ORIGINAL_PIPELINE
+    assert "chatterbox_turbo" not in OMNI_PIPELINES
 
 
 def test_a_config_less_checkout_is_matched_by_its_directory_name(tmp_path: Path) -> None:
-    turbo, original = tmp_path / "chatterbox-turbo", tmp_path / "chatterbox"
-    turbo.mkdir()
-    original.mkdir()
+    turbo, turbo_underscore, turbo_suffix, original, incidental = (
+        tmp_path / "chatterbox-turbo",
+        tmp_path / "chatterbox_turbo",
+        tmp_path / "chatterbox-turbo-v1",
+        tmp_path / "chatterbox",
+        tmp_path / "chatterbox_original_turbo_backup",
+    )
+    for directory in (turbo, turbo_underscore, turbo_suffix, original, incidental):
+        directory.mkdir()
     try:
-        assert StageConfigFactory.try_infer_model_type(str(turbo), trust_remote_code=False) == "chatterbox_turbo"
+        assert StageConfigFactory.try_infer_model_type(str(turbo), trust_remote_code=False) is None
+        assert StageConfigFactory.try_infer_model_type(str(turbo_underscore), trust_remote_code=False) is None
+        assert StageConfigFactory.try_infer_model_type(str(turbo_suffix), trust_remote_code=False) is None
         assert StageConfigFactory.try_infer_model_type(str(original), trust_remote_code=False) == "chatterbox"
+        assert StageConfigFactory.try_infer_model_type(str(incidental), trust_remote_code=False) == "chatterbox"
     finally:
         StageConfigFactory.get_hf_config.cache_clear()
         StageConfigFactory.try_infer_model_type.cache_clear()
 
 
 def test_stage_0_stops_on_the_stop_token_and_stage_1_retains_stream_state() -> None:
-    talker, decoder = CHATTERBOX_TURBO_PIPELINE.stages
+    talker, decoder = CHATTERBOX_ORIGINAL_PIPELINE.stages
     assert talker.sampling_constraints["stop_token_ids"] == [ChatterboxConfig().stop_speech_token]
     # On Model Runner V2 both stages use its native data plane; without the
     # declaration a stage falls back to the scheduler-side transport.
@@ -58,24 +62,19 @@ def test_stage_0_stops_on_the_stop_token_and_stage_1_retains_stream_state() -> N
     assert decoder.retains_state_across_chunks is True
 
 
-@pytest.mark.parametrize(
-    ("filename", "pipeline"),
-    [("chatterbox_turbo.yaml", CHATTERBOX_TURBO_PIPELINE), ("chatterbox.yaml", CHATTERBOX_ORIGINAL_PIPELINE)],
-    ids=["turbo", "original"],
-)
 @pytest.mark.parametrize("async_chunk", [True, False], ids=["async_chunk", "whole utterance"])
-def test_each_mode_gets_its_own_stage_handoff(filename: str, pipeline: PipelineConfig, async_chunk: bool) -> None:
+def test_each_mode_gets_its_own_stage_handoff(async_chunk: bool) -> None:
     """Streaming hands stage 0's tokens over chunk by chunk, the other mode the finished utterance once.
 
     In each mode exactly one processor runs: the chunk processor in stage 0,
     or the whole-utterance one in front of stage 1. Both would send stage 1
     every utterance twice; neither would leave it waiting forever.
     """
-    deploy = load_deploy_config(Path(get_deploy_config_path(filename)))
+    deploy = load_deploy_config(Path(get_deploy_config_path("chatterbox.yaml")))
     assert deploy.async_chunk is True
     deploy.async_chunk = async_chunk
 
-    talker, decoder = merge_pipeline_deploy(pipeline, deploy)
+    talker, decoder = merge_pipeline_deploy(CHATTERBOX_ORIGINAL_PIPELINE, deploy)
 
     assert [talker.yaml_engine_args["async_chunk"], decoder.yaml_engine_args["async_chunk"]] == [async_chunk] * 2
     handoff = (
