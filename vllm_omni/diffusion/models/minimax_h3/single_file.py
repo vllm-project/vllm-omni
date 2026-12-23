@@ -38,7 +38,7 @@ def transformer_config(path: str) -> dict[str, Any]:
     if "adaln_t_table" not in shapes:
         raise ValueError("MiniMax-H3 single-file loading needs the compressed AdaLN layout (adaln_t_table)")
     grid, width = shapes["adaln_t_table"]
-    hidden_size, video_dim = shapes["video_patch_proj.weight"]
+    hidden_size, video_patch_dim = shapes["video_patch_proj.weight"]
     head_dim = shapes["blocks.0.attn.q_norm.weight"][0]
     return {
         "num_layers": len({name.split(".")[1] for name in shapes if name.startswith("blocks.")}),
@@ -49,7 +49,7 @@ def transformer_config(path: str) -> dict[str, Any]:
         "num_attention_heads": shapes["blocks.0.attn.qkv_proj.weight"][0] // (3 * head_dim),
         "attention_head_dim": head_dim,
         "ffn_hidden_size": shapes["blocks.0.mlp.fc2.weight"][1],
-        "latents_dim": video_dim // 4,
+        "latents_dim": video_patch_dim // 4,
         "audio_latents_dim": shapes["audio_patch_proj.weight"][1],
         "text_dim": shapes["condition_proj.weight"][1],
         "time_embed_dim": width,

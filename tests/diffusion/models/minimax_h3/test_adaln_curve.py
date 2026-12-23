@@ -55,9 +55,9 @@ def model(monkeypatch):
     return h3.MiniMaxH3DiTModel(config)
 
 
-@pytest.mark.parametrize("parameter", ["time_embedder.table", "blocks.0.adaln_proj.linear.weight"])
-def test_fp32_restore(model, parameter):
-    param = model.get_parameter(parameter)
+@pytest.mark.parametrize("name", ["time_embedder.table", "blocks.0.adaln_proj.linear.weight"])
+def test_fp32_restore(model, name):
+    param = model.get_parameter(name)
     param.data = param.data.to(torch.bfloat16)
     with pytest.raises(ValueError, match="fp32"):
         model.validate_restored_host_weights()
