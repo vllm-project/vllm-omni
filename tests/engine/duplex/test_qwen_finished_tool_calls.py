@@ -63,7 +63,9 @@ def last_prompt(h):
 
 def last_details(h, item):
     """Return what follows the item's name in its result, as the last prompt shows it."""
-    return re.search(rf"result-{item}([^'\"]*)", h.port.submissions[-1].prompt["prompt"])[1]
+    found = re.search(rf"result-{item}([^'\"]*)", h.port.submissions[-1].prompt["prompt"])
+    assert found
+    return found[1]
 
 
 @pytest.mark.asyncio
