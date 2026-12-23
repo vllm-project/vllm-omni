@@ -2042,8 +2042,8 @@ def _gpu_runtime(timeout=0):
     )
 
 
-@pytest.mark.parametrize("failure", [False, True], ids=["ready", "missing-ready"])
-def test_multi_node_waits_for_follower_gpu_before_init(mocker, monkeypatch, failure):
+@pytest.mark.parametrize("outcome", ["ready", "missing-ready", "follower-expired", "stale-leader"])
+def test_multi_node_waits_for_follower_gpu_before_init(mocker, monkeypatch, outcome):
     """The follower shares GPU-B with another stage. Only the leader gets a route."""
     from concurrent.futures import ThreadPoolExecutor
 
@@ -2079,15 +2079,27 @@ def test_multi_node_waits_for_follower_gpu_before_init(mocker, monkeypatch, fail
     monkeypatch.setenv(key, "GPU-A")
     master.start()
     try:
-        startup.launch_headless_llm_replica(
-            vllm_config=config,
-            executor_class=object,
-            log_stats=False,
-            omni_master_address=master.address,
-            omni_master_port=master.port,
-            stage_id=1,
-            stage_config={"stage_id": 1},
-        )
+
+        def launch(deployment_id):
+            startup.launch_headless_llm_replica(
+                vllm_config=config,
+                executor_class=object,
+                log_stats=False,
+                omni_master_address=master.address,
+                omni_master_port=master.port,
+                stage_id=1,
+                stage_config={"stage_id": 1},
+                expected_deployment_id=deployment_id,
+            )
+
+        if outcome == "stale-leader":
+            with pytest.raises(RuntimeError, match="deployment id changed"):
+                launch("previous-deployment")
+            manager.assert_not_called()
+            assert not master._stage_config_events[1, 0].is_set()
+            assert master.get_allocation(1, 0).mp_group is None
+        launch(master.deployment_id)
+        assert manager.call_args.kwargs["omni_replica_base_id"] == 0
         with zmq.Context() as ctx, ctx.socket(zmq.DEALER) as sock, ThreadPoolExecutor(2) as pool:
             sock.setsockopt(zmq.IDENTITY, bytes(2))
             sock.setsockopt(zmq.LINGER, 0)
@@ -2104,16 +2116,30 @@ def test_multi_node_waits_for_follower_gpu_before_init(mocker, monkeypatch, fail
                     master.deployment_id,
                     1,
                     SimpleNamespace(**(vars(pc) | {"node_rank_within_dp": 1})),
-                    2,
+                    0.5 if outcome == "follower-expired" else 2,
                 )
-                assert not sock.poll(300)
-                assert not follower.done()
+                if outcome == "follower-expired":
+                    with pytest.raises(TimeoutError, match="MP admission"):
+                        follower.result(timeout=1)
+                    assert next(iter(runtime._mp_groups.values())).followers
+                else:
+                    assert not sock.poll(300)
+                    assert not follower.done()
+            if outcome == "follower-expired":
+                with pytest.raises(TimeoutError):
+                    leader.result(timeout=3)
+                assert not sock.poll(100), "an expired follower cannot participate in startup"
+                assert not runtime._mp_groups
+                assert not runtime._unconfirmed_gpus
+                with runtime._reserve_init_gpus(("GPU-A", "GPU-B")):
+                    assert runtime._initializing_gpus == {"GPU-A", "GPU-B"}
+                return
             assert sock.poll(1500)
             assert sock.recv()
             follower.result(timeout=2)
             assert runtime._initializing_gpus == {"GPU-A", "GPU-B"}
             assert set(master._stage_routes) == {(1, 0)}
-            if failure:
+            if outcome == "missing-ready":
                 with pytest.raises(TimeoutError, match="READY"):
                     leader.result(timeout=3)
                 assert runtime._unconfirmed_gpus == {"GPU-A", "GPU-B"}
@@ -2141,17 +2167,18 @@ def test_mp_missing_follower_releases_group_for_retry():
         assert runtime._initializing_gpus == {"GPU-A"}
 
 
-@pytest.mark.parametrize("cancel", [False, True])
-def test_local_mp_leader_waits_for_follower_and_cleans_up(mocker, cancel):
+@pytest.mark.parametrize("outcome", ["leader-failed", "cancel", "partial-grant"])
+def test_local_mp_leader_waits_for_follower_and_cleans_up(mocker, outcome):
     from concurrent.futures import ThreadPoolExecutor
 
     from vllm_omni.engine import stage_engine_startup as startup
 
     runtime = _gpu_runtime(timeout=5)
+    nodes = 3 if outcome == "partial-grant" else 2
     pc = SimpleNamespace(
         local_world_size=1,
         data_parallel_size_local=1,
-        nnodes_within_dp=2,
+        nnodes_within_dp=nodes,
         master_addr="leader",
         master_port=29501,
     )
@@ -2160,13 +2187,12 @@ def test_local_mp_leader_waits_for_follower_and_cleans_up(mocker, cancel):
     ]
     mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
     mocker.patch("vllm_omni.engine.cuda_mps.physical_gpu_uuid", return_value="GPU-A")
-    group = startup.MPGroup(0, "leader", 29501, 2)
+    group = startup.MPGroup(0, "leader", 29501, nodes)
     join = startup.MPJoin(group, 1, ("GPU-B",))
 
     def launch(*args, **kwargs):
         assert runtime._initializing_gpus == {"GPU-A", "GPU-B"}
         assert runtime._join_mp_group(join, b"other") == "rejected"
-        assert runtime._join_mp_group(join, b"worker") == "admitted"
         raise RuntimeError("leader failed before HELLO")
 
     local = mocker.patch.object(StageRuntime, "_initialize_local_llm_replica", side_effect=launch)
@@ -2174,14 +2200,28 @@ def test_local_mp_leader_waits_for_follower_and_cleans_up(mocker, cancel):
         with runtime._init_condition:
             future = pool.submit(runtime._initialize_local_llm_replica, plan, 5)
             assert runtime._init_condition.wait_for(lambda: group in runtime._mp_groups, timeout=1)
-            if cancel:
+            if outcome == "cancel":
                 runtime.cancel_initialization()
             else:
                 assert runtime._join_mp_group(join, b"worker") == "joined"
-        with pytest.raises(RuntimeError, match="cancelled" if cancel else "leader failed"):
+                if nodes == 3:
+                    second = startup.MPJoin(group, 2, ("GPU-C",))
+                    assert runtime._join_mp_group(second, b"other") == "joined"
+                assert runtime._init_condition.wait_for(lambda: runtime._mp_groups[group].admitted, timeout=1)
+                assert runtime._join_mp_group(join, b"worker") == "admitted"
+                if nodes == 3:
+                    runtime.cancel_initialization()
+        with pytest.raises(RuntimeError, match="leader failed" if outcome == "leader-failed" else "cancelled"):
             future.result(timeout=2)
-    assert local.call_count == (0 if cancel else 1)
-    assert runtime._unconfirmed_gpus == (set() if cancel else {"GPU-A", "GPU-B"})
+    assert local.call_count == int(outcome == "leader-failed")
+    assert (
+        runtime._unconfirmed_gpus
+        == {
+            "leader-failed": {"GPU-A", "GPU-B"},
+            "cancel": set(),
+            "partial-grant": {"GPU-A", "GPU-B", "GPU-C"},
+        }[outcome]
+    )
     assert not runtime._mp_groups
     assert not runtime._initializing_gpus
 

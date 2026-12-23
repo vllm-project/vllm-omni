@@ -98,9 +98,12 @@ scoped to one head and does not prescribe which stage starts first.
 For multi-node multiprocessing (MP), each follower reports its local GPU
 UUIDs to the head before creating its executor. All nodes of the replica
 must specify the same stage ID and torch rendezvous address and port.
-The head waits for every node and reserves their combined GPU set before
-allowing either the leader or its followers to initialize. Only the leader
-registers an EngineCore route. Use the same protocol version on all nodes.
+The head rejects a stale deployment ID before assigning the leader a route.
+It collects all device reports, reserves the combined GPU set, then waits
+for every follower to poll for its startup permission before starting the
+leader. A device report alone can outlive a follower that timed out in the
+queue. Only the leader registers an EngineCore route. Use the same protocol
+version on all nodes.
 
 Ray assigns GPUs to workers after admission. The head therefore serializes
 Ray startup with all other CUDA EngineCore startups under that head. The

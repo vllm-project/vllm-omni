@@ -597,10 +597,6 @@ class OmniMasterServer:
             logger.warning("[OmniMasterServer] Failed to decode registration message: %s", exc)
             return None
 
-        if msg.get("query") == "deployment_id":
-            reg_socket.send_multipart([identity, msgspec.msgpack.encode({"deployment_id": self.deployment_id})])
-            return None
-
         if msg.get("query") == "mp_join":
             # Followers have no EngineCore or StageRoute of their own. Never
             # block the registration thread while the leader waits for GPUs.
@@ -612,6 +608,13 @@ class OmniMasterServer:
                 except msgspec.ValidationError:
                     logger.warning("Invalid MP follower registration")
             reg_socket.send_multipart([identity, msgspec.msgpack.encode(status)])
+            return None
+
+        # A launcher can outlive the head it queried during connector setup.
+        # Reply with the current generation before publishing any stale route.
+        expected = msg.get("deployment_id")
+        if msg.get("query") == "deployment_id" or (expected is not None and expected != self.deployment_id):
+            reg_socket.send_multipart([identity, msgspec.msgpack.encode({"deployment_id": self.deployment_id})])
             return None
 
         try:
@@ -834,6 +837,7 @@ def register_stage_with_omni_master(
     replica_bind_address: str | None = None,
     gpu_uuids: tuple[str, ...] = (),
     mp_group: MPGroup | None = None,
+    expected_deployment_id: str | None = None,
 ) -> StageRegistrationResponse:
     """Register a stage with the omni master server.
 
@@ -857,6 +861,7 @@ def register_stage_with_omni_master(
                 "stage_config": _serialize_stage_config(omni_stage_config),
                 "init_gpu_uuids": gpu_uuids,
                 "mp_group": mp_group,
+                "deployment_id": expected_deployment_id,
             }
             if coordinator is not None:
                 coordinator_input, coordinator_output = coordinator.get_engine_socket_addresses()
@@ -881,12 +886,14 @@ def register_stage_with_omni_master(
                 )
             response_bytes = reg_sock.recv()
             response_msg = msgspec.msgpack.decode(response_bytes)
+            deployment_id: str = str(response_msg.get("deployment_id") or "")
+            if expected_deployment_id is not None:
+                ensure_matching_deployment_id(expected=expected_deployment_id, actual=deployment_id)
             handshake_address: str = response_msg["handshake_address"]
             input_address: str = response_msg["input_address"]
             output_address: str = response_msg["output_address"]
             assigned_replica_id: int = int(response_msg.get("replica_id", wire_replica_id))
             coord_router_addr: str | None = response_msg.get("coordinator_router_address")
-            deployment_id: str = str(response_msg.get("deployment_id") or "")
             logger.info(
                 "Stage %d replica %d registered; handshake_address=%s",
                 omni_stage_id,
@@ -1510,9 +1517,8 @@ def launch_headless_llm_replica(
         replica_bind_address=replica_bind_address,
         gpu_uuids=init_gpu_uuids(os.environ.get(current_omni_platform.device_control_env_var), parallel_config),
         mp_group=mp_init_group(stage_id, parallel_config),
+        expected_deployment_id=expected_deployment_id,
     )
-    if expected_deployment_id is not None:
-        ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
 
     manager = StageEngineCoreProcManager(
         local_engine_count=local_engine_count,

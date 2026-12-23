@@ -1674,7 +1674,7 @@ class _MPStartup:
 
     followers: dict[int, tuple[bytes, tuple[str, ...]]] = field(default_factory=dict)
     admitted: bool = False
-    follower_started: bool = False
+    permitted: set[int] = field(default_factory=set)
 
 
 class DistStageRuntime(StageRuntime):
@@ -1764,7 +1764,8 @@ class DistStageRuntime(StageRuntime):
                 return "rejected"
             if not startup.admitted:
                 return "joined"
-            startup.follower_started = True
+            startup.permitted.add(join.rank)
+            self._init_condition.notify_all()
             return "admitted"
 
     @staticmethod
@@ -1786,6 +1787,7 @@ class DistStageRuntime(StageRuntime):
                 if group in self._mp_groups:
                     raise RuntimeError(f"Duplicate MP leader for {group}")
                 self._mp_groups[group] = startup
+                self._init_condition.notify_all()
         ready = False
         try:
             with self._init_condition:
@@ -1810,13 +1812,24 @@ class DistStageRuntime(StageRuntime):
                     )
                 self._initializing_gpus.update(devices)
                 startup.admitted = True
+                if group is not None:
+                    # A follower can time out after reporting its devices while
+                    # the GPUs are busy. Wait for each rank to poll for its grant.
+                    self._init_condition.notify_all()
+                    if not self._init_condition.wait_for(
+                        lambda: self._init_cancelled.is_set() or len(startup.permitted) == group.nodes - 1,
+                        timeout=max(0, deadline - time.monotonic()),
+                    ):
+                        raise TimeoutError(f"Timed out waiting for MP followers to collect admission for {group}")
+                    if self._init_cancelled.is_set():
+                        raise RuntimeError("Stage initialization was cancelled during MP admission")
             yield devices
             ready = True
         finally:
             with self._init_condition:
                 if group is not None:
                     del self._mp_groups[group]
-                if not ready and startup.follower_started:
+                if not ready and startup.permitted:
                     # A follower may have started even before the leader's HELLO.
                     self._unconfirmed_gpus.update(devices)
                 if startup.admitted:
