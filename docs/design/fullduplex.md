@@ -82,7 +82,7 @@ The internal `distributed/ec_transfer` package (peer to `distributed/kv_transfer
 and `distributed/omni_connectors`) owns the ordered socket and tensor transport,
 managed process lifetime, TP rank-0 broadcast and error sanitization, multi-replica
 routing/failover, Unix-socket server (`EncoderServer` / `serve_encoder_engine`),
-composing `EncoderIPCConnector`, and V1 request loop. The model supplies its child
+`EncoderIPCConnector`, and V1 request loop. The model supplies its child
 entry point, tower options, handshake capabilities, optional per-connection payload
 scoping, tensor layout, row estimates, session history checks, and batching policy.
 The shared transport treats the operation and model metadata as opaque.
@@ -136,11 +136,9 @@ boundaries. This happens before the Thinker's duplex prefill because it builds
 the language input from the returned embeddings. See the
 [launch commands](../serving/full_duplex_api.md#run-independent-minicpm-o-encoder-engines).
 
-The managed encoder wraps its configured EC producer with `EncoderIPCConnector`
-by default, publishing same-GPU batches to the CUDA IPC slot and delegating
-oversized or cross-device transfers to the underlying `ECConnectorBase`
-(`EncoderChannel` currently consumes `ECExampleConnector` batches on the host
-fallback path). Stage 0 owns
+The managed encoder uses `EncoderIPCConnector` by default, publishing
+same-GPU batches to the CUDA IPC slot and falling back to host
+`ECExampleConnector` storage for oversized or non-IPC transfers. Stage 0 owns
 separate CUDA IPC buffers for scheduled requests and background vision.
 The producer matches each scheduled cache key to its channel, waits on the
 input event and records an output event before replying. Stage 0 copies the

@@ -15,9 +15,8 @@ from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.distributed.ec_transfer.connector import EncoderIPCConnector
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
-from vllm_omni.distributed.ec_transfer.server import EncoderServer
+from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector, EncoderServer
 from vllm_omni.distributed.ec_transfer.transport import capture_encoder_work, receive_message
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import _Endpoint
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import MiniCPMODuplexEncoder

@@ -13,10 +13,15 @@ import torch
 from huggingface_hub import ResolvedRevision
 
 from vllm_omni.distributed.ec_transfer.client import connect_encoder
-from vllm_omni.distributed.ec_transfer.engine import EncoderWork
-from vllm_omni.distributed.ec_transfer.server import EncoderServer
+from vllm_omni.distributed.ec_transfer.server import (
+    EncoderIPCConnector,
+    EncoderServer,
+    EncoderWork,
+    run_encoder_step,
+)
 from vllm_omni.distributed.ec_transfer.transport import (
     capture_encoder_work,
+    consume_embeddings,
     create_ec_connector,
     pack_embeddings,
 )
@@ -228,21 +233,25 @@ def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, mon
     ]
     assert len(created_dir) == 1 and not (tmp_path / created_dir[0]).exists()
 
-    # Explicit custom transfer is not mutated, disables IPC, and skips shared_storage_path injection.
+    # Reject non-ECExampleConnector configs and avoid mutating an explicit transfer.
     from vllm.config import ECTransferConfig
 
-    custom = ECTransferConfig(
-        ec_connector="CustomBackend",
+    with pytest.raises(ValueError, match="ECExampleConnector ec_producer"):
+        serve_encoder_engine(
+            SimpleNamespace(
+                ec_transfer_config={"ec_connector": "CustomBackend", "ec_role": "ec_producer"},
+                control_fd=None,
+                socket_path=tmp_path / "bad.sock",
+            ),
+            fake_build_engine,
+        )
+
+    explicit = ECTransferConfig(
+        ec_connector="ECExampleConnector",
         ec_role="ec_producer",
-        ec_connector_extra_config={"endpoint": "rdma://0"},
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
     )
     seen_ipc: list[bool] = []
-    seen_extra: list[dict[str, object]] = []
-    validated: list[str] = []
-
-    def build_custom(_args, wrapped):
-        seen_extra.append(dict(wrapped.ec_connector_extra_config))
-        return engine
 
     def fake_server(*_a, **kw):
         seen_ipc.append(kw["ipc"])
@@ -254,21 +263,74 @@ def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, mon
     try:
         serve_encoder_engine(
             SimpleNamespace(ec_transfer_config=None, control_fd=child2.detach(), socket_path=None),
-            build_custom,
-            transfer=custom,
-            validate_transfer=lambda cfg: validated.append(cfg.ec_connector or ""),
+            fake_build_engine,
+            transfer=explicit,
         )
     finally:
         owner2.close()
-    assert validated == ["CustomBackend"]
     assert seen_ipc == [False]
-    assert "shared_storage_path" not in custom.ec_connector_extra_config
-    assert "shared_storage_path" not in seen_extra[0]
+    assert explicit.ec_connector == "ECExampleConnector"
+    assert explicit.ec_connector_extra_config["shared_storage_path"] == str(tmp_path)
+
+
+def test_ipc_connector_publishes_to_slot_falls_back_to_ec_and_records_copy_error(tmp_path, monkeypatch):
+    from vllm.config import ECTransferConfig
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
+    )
+    transfer = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_producer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    connector = EncoderIPCConnector(
+        SimpleNamespace(model_config=None, ec_transfer_config=transfer), ECConnectorRole.WORKER
+    )
+    tensors = [torch.arange(6, dtype=torch.float32).reshape(2, 3), None, torch.ones(1, 3)]
+    packed, layout, rows = pack_embeddings(tensors)
+    fits, overflow, no_slot, empty = (EncoderWork("patches", []) for _ in range(4))
+    for w in (fits, overflow, no_slot):
+        w.descriptor = (w.key, layout, rows)
+    empty.descriptor = (None, layout, [None])
+    fits.slot = Mock(buffer=torch.empty(packed.nbytes, dtype=torch.uint8))
+    overflow.slot = Mock(buffer=torch.full((4,), 9, dtype=torch.uint8))
+    connector.pending_by_key = {w.key: w for w in (fits, overflow, no_slot, empty)}
+
+    cache = {
+        fits.key: packed,
+        overflow.key: packed,
+        no_slot.key: packed,
+        empty.key: packed[:0],
+        "untracked": torch.ones(2, 2),
+    }
+    connector.save_caches(cache, fits.key)
+    assert isinstance(fits.descriptor[0], dict) and not connector.has_cache_item(fits.key)
+    torch.testing.assert_close(consume_embeddings(None, tmp_path, fits.descriptor, fits.slot.buffer), tensors)
+
+    connector.save_caches(cache, overflow.key)
+    assert connector.has_cache_item(overflow.key) and (overflow.slot.buffer == 9).all()
+
+    connector.save_caches(cache, no_slot.key)
+    assert connector.has_cache_item(no_slot.key)
+
+    connector.save_caches(cache, empty.key)
+    assert not connector.has_cache_item(empty.key)
+
+    connector.save_caches(cache, "untracked")
+    assert connector.has_cache_item("untracked")
+
+    broken = EncoderWork("patches", [])
+    broken.descriptor = (broken.key, layout, rows)
+    broken.slot = Mock(buffer=Mock(numel=Mock(return_value=packed.nbytes), device=packed.device))
+    broken.slot.buffer.__getitem__ = Mock(side_effect=TypeError("slot copy failed"))
+    connector.pending_by_key = {broken.key: broken}
+    connector.save_caches({broken.key: packed}, broken.key)
+    assert broken.error is not None and "slot copy failed" in broken.error
 
 
 def test_run_encoder_step_clears_pending_on_error_and_orders_ipc_events():
-    from vllm_omni.distributed.ec_transfer.engine import run_encoder_step
-
     work = EncoderWork("dense", [1, 2])
     model = SimpleNamespace(
         pending=[],

@@ -18,8 +18,7 @@ from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.request import Request
 
-from vllm_omni.distributed.ec_transfer.engine import EncoderWork
-from vllm_omni.distributed.ec_transfer.server import add_encoder_server_args, serve_encoder_engine
+from vllm_omni.distributed.ec_transfer.server import EncoderWork, add_encoder_server_args, serve_encoder_engine
 from vllm_omni.distributed.ec_transfer.transport import pack_embeddings
 from vllm_omni.engine.arg_utils import OmniEngineArgs
 
@@ -252,13 +251,8 @@ def _parse_args():
     return parser.parse_args()
 
 
-def _validate_transfer(transfer: ECTransferConfig) -> None:
-    if not transfer.is_encode_only or transfer.ec_connector != "ECExampleConnector":
-        raise ValueError("MiniCPM-o requires an ECExampleConnector ec_producer")
-
-
 def main() -> None:
-    serve_encoder_engine(_parse_args(), _create_engine, validate_transfer=_validate_transfer)
+    serve_encoder_engine(_parse_args(), _create_engine)
 
 
 if __name__ == "__main__":

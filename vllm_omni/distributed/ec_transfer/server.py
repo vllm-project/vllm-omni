@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unix-socket server driving an independent V1 encoder-only EngineCore."""
+"""Unix-socket server, CUDA IPC connector, and V1 request loop for independent encoders."""
 
 from __future__ import annotations
 
@@ -14,18 +14,29 @@ import socket
 import socketserver
 import threading
 from collections.abc import Callable, Iterable
+from concurrent.futures import Future
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 from uuid import uuid4
 
+import torch
+from vllm import SamplingParams
 from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer import get_ec_transfer
+from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnector
 from vllm.logger import init_logger
+from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
+    MultiModalFeatureSpec,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    PlaceholderRange,
+)
 from vllm.v1.engine.core import EngineCore
+from vllm.v1.request import Request
 
-from .connector import EncoderIPCConnector, wrap_ec_transfer_config
-from .engine import EncoderWork, run_encoder_step
 from .transport import (
     IpcSlot,
     check_socket_directory,
@@ -41,6 +52,138 @@ logger = init_logger(__name__)
 # the ``(peer, session_id)`` tuple format so explicit ``release`` messages and
 # disconnect cleanup match the same keys.
 ScopePayloadHook = Callable[[str, str, Any], tuple[Any, Iterable[Any]]]
+
+
+@dataclass
+class EncoderWork:
+    operation: str
+    payload: object
+    key: str = field(default_factory=lambda: uuid4().hex)
+    result: Future = field(default_factory=Future)
+    descriptor: tuple | None = None
+    error: str | None = None
+    slot: IpcSlot | None = None
+    spans: list[tuple[int, int]] | None = None
+
+    def reply(self, ok: bool, value: object) -> None:
+        if self.slot is not None:
+            self.slot.sent.record()
+        self.result.set_result((ok, value))
+
+    def request(self, index: int, modality: str, rows: int, budget: int) -> Request:
+        """Reserve the model's estimated encoder rows for one atomic operation."""
+        if rows > budget:
+            raise ValueError(f"Encoder batch requires {rows} rows, exceeding the engine budget {budget}")
+        rows = max(rows, 1)
+        item = MultiModalKwargsItem(
+            {
+                "duplex_slot": MultiModalFieldElem(
+                    data=torch.tensor(index, device="cpu"), field=MultiModalBatchedField(keep_on_cpu=True)
+                )
+            }
+        )
+        feature = MultiModalFeatureSpec(
+            data=item, modality=modality, identifier=self.key, mm_position=PlaceholderRange(offset=0, length=rows)
+        )
+        return Request(
+            request_id=self.key,
+            prompt_token_ids=[0] * rows,
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            mm_features=[feature],
+        )
+
+
+class EncoderProducer(Protocol):
+    """Model interface stepped by ``run_encoder_step()``.
+
+    The model's ``embed_multimodal()`` receives a batched ``duplex_slot`` tensor
+    of indices into ``self.pending`` corresponding to the scheduled requests.
+    """
+
+    pending: list[EncoderWork]
+    pending_by_key: dict[str, EncoderWork]
+
+    def prepare_request(self, work: EncoderWork, index: int, budget: int) -> Request: ...
+
+    def discard_state(self, work: EncoderWork) -> None: ...
+
+
+class EncoderIPCConnector(ECExampleConnector):
+    """Publish scheduled encoder outputs to a peer CUDA IPC slot, else host EC."""
+
+    pending_by_key: dict[str, EncoderWork] | None = None
+
+    def save_caches(self, encoder_cache: dict[str, torch.Tensor], mm_hash: str, **kwargs: Any) -> None:
+        work = self.pending_by_key.get(mm_hash) if self.pending_by_key is not None else None
+        if work is None:
+            super().save_caches(encoder_cache, mm_hash, **kwargs)
+            return
+        if work.descriptor is None or work.descriptor[0] is None:
+            return
+        packed = encoder_cache[mm_hash]
+        buffer = work.slot.buffer if work.slot is not None else None
+        try:
+            if buffer is None or packed.nbytes > buffer.numel() or packed.device != buffer.device:
+                super().save_caches(encoder_cache, mm_hash, **kwargs)
+                return
+            buffer[: packed.nbytes].view(packed.dtype).view_as(packed).copy_(packed)
+        except Exception as exc:  # noqa: BLE001
+            work.error = f"Failed to publish encoder embeddings: {exc or type(exc).__name__}"
+            return
+        location = {"dtype": str(packed.dtype).removeprefix("torch."), "shape": tuple(packed.shape)}
+        work.descriptor = (location, *work.descriptor[1:])
+
+
+def run_encoder_step(engine: EngineCore, model: EncoderProducer, batch: list[EncoderWork]) -> None:
+    budget = engine.vllm_config.scheduler_config.max_num_batched_tokens
+    pending = model.pending
+    pending_by_key = model.pending_by_key
+
+    def fail(work: EncoderWork, reason: str) -> None:
+        model.discard_state(work)
+        work.reply(False, reason)
+
+    try:
+        for work in batch:
+            if work.operation == "release":
+                model.discard_state(work)
+                continue
+            if work.slot is not None:
+                work.slot.received.wait()
+            try:
+                request = model.prepare_request(work, len(pending), budget)
+            except Exception as exc:  # noqa: BLE001
+                fail(work, str(exc) or type(exc).__name__)
+                continue
+            engine.add_request(request)
+            pending.append(work)
+            pending_by_key[work.key] = work
+        waiting = {work.key: work for work in pending}
+        while waiting:
+            outputs, executed = engine.step()
+            engine.post_step(executed)
+            for response in outputs.values():
+                for item in response.outputs:
+                    if not item.finished:
+                        continue
+                    work = waiting.pop(item.request_id)
+                    if work.error is None and (
+                        work.descriptor is None or work.key not in (item.ec_transfer_params or {})
+                    ):
+                        work.error = "Encoder did not publish the requested embeddings"
+                    if work.error is not None:
+                        fail(work, work.error)
+                    else:
+                        work.reply(True, work.descriptor)
+            if not executed and waiting:
+                raise RuntimeError("Encoder scheduler made no progress")
+    finally:
+        for work in batch:
+            if work.operation != "release" and not work.result.done():
+                fail(work, "Encoder step failed")
+        pending.clear()
+        pending_by_key.clear()
 
 
 class EncoderConnection(socketserver.BaseRequestHandler):
@@ -215,7 +358,6 @@ def serve_encoder_engine(
     build_engine: Callable[[Any, ECTransferConfig], EngineCore],
     *,
     transfer: ECTransferConfig | None = None,
-    validate_transfer: Callable[[ECTransferConfig], None] | None = None,
     ipc: bool | None = None,
 ) -> None:
     """Run an independent V1 encoder-only ``EngineCore`` behind ``EncoderServer``."""
@@ -231,8 +373,8 @@ def serve_encoder_engine(
     else:
         resolved = copy.copy(transfer)
         resolved.ec_connector_extra_config = dict(transfer.ec_connector_extra_config)
-    if validate_transfer is not None:
-        validate_transfer(resolved)
+    if not resolved.is_encode_only or resolved.ec_connector != "ECExampleConnector":
+        raise ValueError("Independent encoder engine requires an ECExampleConnector ec_producer")
     use_ipc = (args.control_fd is not None and not explicit_transfer) if ipc is None else ipc
     root = resolved.ec_connector_extra_config.get("shared_storage_path")
     with ExitStack() as resources:
@@ -246,11 +388,11 @@ def serve_encoder_engine(
             path = args.socket_path.absolute()
         check_socket_directory(path)
         signal.signal(signal.SIGTERM, signal.default_int_handler)
-        if resolved.ec_connector in (None, "ECExampleConnector"):
-            resolved.ec_connector_extra_config["shared_storage_path"] = directory
-        wrapped = wrap_ec_transfer_config(resolved)
+        resolved.ec_connector_extra_config["shared_storage_path"] = directory
+        resolved.ec_connector = "EncoderIPCConnector"
+        resolved.ec_connector_module_path = EncoderIPCConnector.__module__
         try:
-            engine = build_engine(args, wrapped)
+            engine = build_engine(args, resolved)
         except KeyboardInterrupt:
             return
         try:

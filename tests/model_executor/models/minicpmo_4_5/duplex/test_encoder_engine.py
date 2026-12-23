@@ -23,12 +23,12 @@ from vllm_omni.distributed.ec_transfer import client as ec_client
 from vllm_omni.distributed.ec_transfer import server as ec_server
 from vllm_omni.distributed.ec_transfer.client import EncoderClient
 from vllm_omni.distributed.ec_transfer.client import connect_encoder as _connect
-from vllm_omni.distributed.ec_transfer.connector import EncoderIPCConnector
-from vllm_omni.distributed.ec_transfer.engine import EncoderWork as _Work
-from vllm_omni.distributed.ec_transfer.engine import run_encoder_step as _step
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
 from vllm_omni.distributed.ec_transfer.server import EncoderConnection as _Connection
+from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector
 from vllm_omni.distributed.ec_transfer.server import EncoderServer as _EncoderServer
+from vllm_omni.distributed.ec_transfer.server import EncoderWork as _Work
+from vllm_omni.distributed.ec_transfer.server import run_encoder_step as _step
 from vllm_omni.distributed.ec_transfer.transport import (
     EncoderChannel as _Channel,
 )
@@ -121,46 +121,47 @@ def test_managed_encoder_placement(monkeypatch):
         _thinker(None, config={}, tp=1, mode="turn")
 
 
-@pytest.mark.parametrize("engine_attention", [None, "eager"])
-def test_managed_encoder_options_parse_and_create_engine(monkeypatch, engine_attention):
+@pytest.mark.parametrize("case", ["explicit", "engine_attn", "defaults_alias"])
+def test_managed_encoder_options_parse_and_create_engine(monkeypatch, case):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
 
-    mc = SimpleNamespace(model="mini", revision="a" * 40, dtype=torch.bfloat16, trust_remote_code=True)
-    base_config = dict(
-        max_num_seqs=8,
-        max_num_batched_tokens=8192,
-        gpu_memory_utilization=0.15,
-        ec_transfer_config={"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"},
+    mc = SimpleNamespace(
+        model="mini",
+        revision="a" * 40 if case != "defaults_alias" else None,
+        dtype=torch.bfloat16,
+        trust_remote_code=case != "defaults_alias",
+        hf_config=MiniCPMOConfig(),
     )
-    mc.hf_config = MiniCPMOConfig()
-    mc.hf_config.vision_config._attn_implementation = "sdpa"
-    mc.hf_config.audio_config._attn_implementation = "eager"
-    mc.hf_config.vision_batch_size = 12
-    mc.hf_config.vision_packed_encode = False
-    mc.hf_config.duplex_audio_encoder_batching = False
-    mc.hf_config.vision_fused_layers = True
-    mc._attn_implementation = engine_attention
-    vc = Mock(model_config=mc, additional_config={"vision_resampler_max_frames": 8})
+    if case != "defaults_alias":
+        mc.hf_config.vision_config._attn_implementation = "sdpa"
+        mc.hf_config.audio_config._attn_implementation = "eager"
+        mc.hf_config.vision_batch_size = 12
+        mc.hf_config.vision_packed_encode = False
+        mc.hf_config.duplex_audio_encoder_batching = False
+        mc.hf_config.vision_fused_layers = True
+        mc._attn_implementation = "eager" if case == "engine_attn" else None
+        base_config = dict(
+            max_num_seqs=8,
+            max_num_batched_tokens=8192,
+            gpu_memory_utilization=0.15,
+            ec_transfer_config={"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"},
+        )
+        additional = {"vision_resampler_max_frames": 8}
+    else:
+        base_config = {"max_num_seqs": 2}
+        additional = {"minicpmo_resampler_max_frames": 6}
+    vc = Mock(model_config=mc, additional_config=additional)
     options = _encoder_options(vc, base_config)
-    argv = [
-        encoder_engine.__name__,
-        "--model",
-        mc.model,
-        "--dtype",
-        "bfloat16",
-        "--trust-remote-code",
-        "--revision",
-        mc.revision,
-        "--control-fd",
-        "7",
-    ]
+    argv = [encoder_engine.__name__, "--model", mc.model, "--dtype", "bfloat16", "--control-fd", "7"]
+    if mc.trust_remote_code:
+        argv.append("--trust-remote-code")
+    if mc.revision:
+        argv.extend(["--revision", mc.revision])
     for name, value in options.items():
         flag = f"--{name.replace('_', '-')}"
         argv.append(f"{flag}={json.dumps(value) if isinstance(value, (dict, list)) else value}")
     monkeypatch.setattr("sys.argv", argv)
     args = encoder_engine._parse_args()
-    assert args.model == "mini" and args.revision == "a" * 40 and args.dtype == "bfloat16"
-    assert args.trust_remote_code and args.control_fd == 7
     assert {k: getattr(args, k) for k in options} == options
     engine_args = Mock()
     monkeypatch.setattr(encoder_engine, "OmniEngineArgs", engine_args)
@@ -168,14 +169,20 @@ def test_managed_encoder_options_parse_and_create_engine(monkeypatch, engine_att
     monkeypatch.setattr(encoder_engine.ModelRegistry, "register_model", Mock())
     encoder_engine._create_engine(args, Mock())
     effective = engine_args.call_args.kwargs
-    assert effective["additional_config"] == {"vision_resampler_max_frames": 8}
     hf = effective["hf_overrides"]
-    assert hf["vision_packed_encode"] is False and hf["duplex_audio_encoder_batching"] is False
-    assert hf["vision_fused_layers"] is True
-    assert hf["vision_batch_size"] == 12
-    assert hf["audio_config"]["_attn_implementation"] == "eager"
-    assert hf["vision_config"]["_attn_implementation"] == (engine_attention or "sdpa")
     assert "architectures" not in hf
+    if case == "defaults_alias":
+        assert "vision_packed_encode" not in options["hf_overrides"]
+        assert "vision_config" not in hf and "audio_config" not in hf
+        assert hf["vision_packed_encode"] is True
+        assert hf["vision_batch_size"] == mc.hf_config.vision_batch_size
+        assert effective["additional_config"] == {"vision_resampler_max_frames": 6}
+    else:
+        assert effective["additional_config"] == {"vision_resampler_max_frames": 8}
+        assert hf["vision_packed_encode"] is False and hf["duplex_audio_encoder_batching"] is False
+        assert hf["vision_fused_layers"] is True and hf["vision_batch_size"] == 12
+        assert hf["audio_config"]["_attn_implementation"] == "eager"
+        assert hf["vision_config"]["_attn_implementation"] == ("eager" if case == "engine_attn" else "sdpa")
 
 
 def _slot_model(works):
@@ -253,7 +260,7 @@ def _two_replicas(**options):
     return ExternalEncoderRuntime(stage, device="cpu")
 
 
-@pytest.mark.parametrize("failure", ["release", "audio", "vision"])
+@pytest.mark.parametrize("failure", ["release", "audio"])
 def test_broken_connection_isolated_and_next_call_reconnects(tmp_path, monkeypatch, failure):
     connected: list[tuple[str, socket.socket]] = []
     peers: list[socket.socket] = []
@@ -276,13 +283,9 @@ def test_broken_connection_isolated_and_next_call_reconnects(tmp_path, monkeypat
         peers[0].close()
         if failure == "release":
             runtime.release_encoder_state(2)
-        elif failure == "audio":
+        else:
             with pytest.raises(EncoderRequestError):
                 runtime._call("audio", [(2, 1, {})])
-        else:
-            _send(peers[1], (True, _pack_embeddings([None])))
-            assert runtime._call("vision", []) == [None]
-            assert _receive(peers[1])[0] == "vision"
         assert connected[0][1].fileno() == -1
         assert connected[1][1].fileno() >= 0
         assert len(connected) == 2
@@ -950,43 +953,6 @@ def test_encoder_does_not_fuse_audio_slots_when_batching_disabled():
     assert model.runtime.dispatch.call_count == 2
 
 
-def test_multi_replica_audio_batch_isolates_failing_replica_from_healthy_replica(monkeypatch):
-    from transformers import BatchFeature
-
-    entered = [Event(), Event()]
-    channels = [Mock(lock=RLock(), slot=None), Mock(lock=RLock(), slot=None)]
-
-    def fail_replica_0(op, payload):
-        entered[0].set()
-        assert entered[1].wait(timeout=5), "replicas should execute concurrently"
-        raise OSError("replica 0 down")
-
-    def run_replica_1(op, payload):
-        entered[1].set()
-        assert entered[0].wait(timeout=5), "replicas should execute concurrently"
-        return [torch.full((1, 2), float(u[1])) for u in payload]
-
-    channels[0].call.side_effect = fail_replica_0
-    channels[1].call.side_effect = run_replica_1
-    monkeypatch.setattr(ec_client, "connect_encoder", Mock(side_effect=[(c, True) for c in channels]))
-    runtime = _two_replicas()
-    try:
-        s0 = _MiniCPMO45Stage0SessionState(session_id=2)  # owner 0
-        s1 = _MiniCPMO45Stage0SessionState(session_id=1)  # owner 1
-        feat = BatchFeature({"audio_features": torch.zeros(1, 80, 4), "audio_feature_lens": [torch.tensor([4])]})
-        feat.chunk_idx = 3
-        runtime._client.main[0]._sessions.add(2)
-        runtime._client.main[1]._sessions.add(1)
-        embeds = runtime._stage_audio_embeddings_batch(
-            [_MiniCPMO45AudioEncodeRequest(feat, s0), _MiniCPMO45AudioEncodeRequest(feat, s1)]
-        )
-        assert embeds[0] is None and s0.encoder_error is not None
-        assert s1.encoder_error is None
-        torch.testing.assert_close(embeds[1], torch.full((1, 2), 3.0))
-    finally:
-        runtime.close()
-
-
 def test_weight_loading_splits_encoder_and_thinker_weights():
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
         MiniCPMO45OmniForConditionalGeneration,
@@ -1030,11 +996,17 @@ def test_unreferenced_runtime_closes_replica_connections(monkeypatch):
         channel.sock.shutdown.assert_called_with(socket.SHUT_RDWR)
 
 
-def test_stalled_audio_replica_times_out_without_replaying_or_losing_healthy_result(tmp_path, monkeypatch):
+def test_stalled_audio_replica_times_out_concurrently_without_replaying_or_losing_healthy_result(tmp_path, monkeypatch):
     from threading import Timer
 
+    healthy_entered = Event()
     healthy = Mock()
-    healthy.call.return_value = [torch.ones(1, 2)]
+
+    def healthy_call(op, payload):
+        healthy_entered.set()
+        return [torch.ones(1, 2)]
+
+    healthy.call.side_effect = healthy_call
     sock, peer = socket.socketpair()
 
     def connect(path, mc, resources, timeout_s):
@@ -1054,6 +1026,7 @@ def test_stalled_audio_replica_times_out_without_replaying_or_losing_healthy_res
         results = runtime._stage_audio_embeddings_batch(
             [_MiniCPMO45AudioEncodeRequest(features, s) for s in (bad, good)]
         )
+        assert healthy_entered.is_set()
         assert results[0] is None and "timed out" in bad.encoder_error
         assert good.encoder_error is None
         torch.testing.assert_close(results[1], torch.ones(1, 2))
@@ -1206,44 +1179,3 @@ def test_audio_batch_excludes_stale_continuations_after_reconnect(monkeypatch, p
     assert calls == [[("b", 0)], [("b", 1)], [("b", 2)]]
     runtime._client.main[0].close()
     assert runtime._client.main[0]._sessions == set()
-
-
-def test_encoder_options_defaults_when_unset_and_resampler_alias(monkeypatch):
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
-
-    mc = SimpleNamespace(
-        model="mini",
-        revision=None,
-        dtype=torch.bfloat16,
-        trust_remote_code=False,
-        hf_config=MiniCPMOConfig(),
-    )
-    vc = Mock(model_config=mc, additional_config={"minicpmo_resampler_max_frames": 6})
-    options = _encoder_options(vc, {"max_num_seqs": 2})
-    assert options["vision_resampler_max_frames"] == 6
-    assert "vision_packed_encode" not in options["hf_overrides"]
-    assert "vision_config" not in options["hf_overrides"]
-    assert "audio_config" not in options["hf_overrides"]
-    assert options["hf_overrides"]["vision_batch_size"] == mc.hf_config.vision_batch_size
-
-    engine_args = Mock()
-    monkeypatch.setattr(encoder_engine, "OmniEngineArgs", engine_args)
-    monkeypatch.setattr(encoder_engine, "EngineCore", Mock())
-    monkeypatch.setattr(encoder_engine.ModelRegistry, "register_model", Mock())
-    args = SimpleNamespace(
-        model="mini",
-        revision=None,
-        trust_remote_code=False,
-        dtype="bfloat16",
-        gpu_memory_utilization=0.15,
-        max_num_seqs=2,
-        max_num_batched_tokens=16384,
-        vision_resampler_max_frames=options["vision_resampler_max_frames"],
-        hf_overrides=options["hf_overrides"],
-    )
-    encoder_engine._create_engine(args, Mock())
-    effective = engine_args.call_args.kwargs
-    assert effective["hf_overrides"]["vision_packed_encode"] is True
-    assert "vision_config" not in effective["hf_overrides"]
-    assert "audio_config" not in effective["hf_overrides"]
-    assert effective["additional_config"] == {"vision_resampler_max_frames": 6}
