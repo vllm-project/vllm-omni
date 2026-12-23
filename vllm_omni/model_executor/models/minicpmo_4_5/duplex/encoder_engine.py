@@ -220,13 +220,13 @@ def _create_engine(args, transfer: ECTransferConfig) -> EngineCore:
         model_arch="MiniCPMODuplexEncoder",
         model_stage="llm",
         session_mode="duplex",
-        duplex_max_sessions=max(args.max_num_seqs, 16),
+        duplex_max_sessions=args.duplex_max_sessions or max(args.max_num_seqs, 16),
         trust_remote_code=args.trust_remote_code,
         dtype=args.dtype,
         worker_cls="auto",
         ec_transfer_config=transfer,
         mm_encoder_only=True,
-        enforce_eager=True,
+        enforce_eager=args.control_fd is None or args.enforce_eager,
         enable_prefix_caching=False,
         max_num_seqs=args.max_num_seqs,
         max_num_batched_tokens=args.max_num_batched_tokens,
@@ -247,6 +247,8 @@ def _parse_args():
         argparse.ArgumentParser(description=__doc__),
         default_max_num_batched_tokens=_DEFAULT_ENCODER_TOKEN_BUDGET,
     )
+    parser.add_argument("--enforce-eager", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--duplex-max-sessions", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--vision-resampler-max-frames", type=int, help=argparse.SUPPRESS)
     return parser.parse_args()
 

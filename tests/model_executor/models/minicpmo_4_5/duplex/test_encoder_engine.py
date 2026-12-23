@@ -122,7 +122,8 @@ def test_managed_encoder_placement(monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["explicit", "engine_attn", "defaults_alias"])
-def test_managed_encoder_options_parse_and_create_engine(monkeypatch, case):
+@pytest.mark.parametrize("enforce_eager", [False, True])
+def test_managed_encoder_options_parse_and_create_engine(monkeypatch, case, enforce_eager):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
 
     mc = SimpleNamespace(
@@ -130,6 +131,8 @@ def test_managed_encoder_options_parse_and_create_engine(monkeypatch, case):
         revision="a" * 40 if case != "defaults_alias" else None,
         dtype=torch.bfloat16,
         trust_remote_code=case != "defaults_alias",
+        enforce_eager=enforce_eager,
+        duplex_max_sessions=4,
         hf_config=MiniCPMOConfig(),
     )
     if case != "defaults_alias":
@@ -139,6 +142,22 @@ def test_managed_encoder_options_parse_and_create_engine(monkeypatch, case):
         mc.hf_config.vision_packed_encode = False
         mc.hf_config.duplex_audio_encoder_batching = False
         mc.hf_config.vision_fused_layers = True
+        graph_options = {
+            "encoder_cuda_graph": case == "explicit",
+            "encoder_cuda_graph_max_graphs": 0,
+            "encoder_cuda_graph_min_capture_calls": 5,
+            "encoder_cuda_graph_min_free_bytes": 2 << 30,
+            "encoder_cuda_graph_share_pools": False,
+            "vision_cuda_graph": True,
+            "duplex_audio_encoder_cuda_graph": False,
+            "duplex_audio_encoder_cuda_graph_batch_sizes": [1, 4],
+            "duplex_audio_encoder_cuda_graph_cache_buckets": [250, 500],
+            "duplex_audio_encoder_pinned_h2d": True,
+            "duplex_audio_kv_page_positions": 128,
+            "duplex_overlap_encoders": True,
+        }
+        for name, value in graph_options.items():
+            setattr(mc.hf_config, name, value)
         mc._attn_implementation = "eager" if case == "engine_attn" else None
         base_config = dict(
             max_num_seqs=8,
@@ -159,7 +178,11 @@ def test_managed_encoder_options_parse_and_create_engine(monkeypatch, case):
         argv.extend(["--revision", mc.revision])
     for name, value in options.items():
         flag = f"--{name.replace('_', '-')}"
-        argv.append(f"{flag}={json.dumps(value) if isinstance(value, (dict, list)) else value}")
+        if isinstance(value, bool):
+            if value:
+                argv.append(flag)
+        else:
+            argv.append(f"{flag}={json.dumps(value) if isinstance(value, (dict, list)) else value}")
     monkeypatch.setattr("sys.argv", argv)
     args = encoder_engine._parse_args()
     assert {k: getattr(args, k) for k in options} == options
@@ -169,6 +192,8 @@ def test_managed_encoder_options_parse_and_create_engine(monkeypatch, case):
     monkeypatch.setattr(encoder_engine.ModelRegistry, "register_model", Mock())
     encoder_engine._create_engine(args, Mock())
     effective = engine_args.call_args.kwargs
+    assert effective["enforce_eager"] is enforce_eager
+    assert effective["duplex_max_sessions"] == 4
     hf = effective["hf_overrides"]
     assert "architectures" not in hf
     if case == "defaults_alias":
@@ -181,8 +206,22 @@ def test_managed_encoder_options_parse_and_create_engine(monkeypatch, case):
         assert effective["additional_config"] == {"vision_resampler_max_frames": 8}
         assert hf["vision_packed_encode"] is False and hf["duplex_audio_encoder_batching"] is False
         assert hf["vision_fused_layers"] is True and hf["vision_batch_size"] == 12
+        assert {key: hf[key] for key in graph_options} == graph_options
         assert hf["audio_config"]["_attn_implementation"] == "eager"
         assert hf["vision_config"]["_attn_implementation"] == ("eager" if case == "engine_attn" else "sdpa")
+
+
+def test_standalone_encoder_keeps_eager_default(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
+
+    monkeypatch.setattr("sys.argv", [encoder_engine.__name__, "--model", "mini", "--socket-path", "/run/e.sock"])
+    engine_args = Mock()
+    monkeypatch.setattr(encoder_engine, "OmniEngineArgs", engine_args)
+    monkeypatch.setattr(encoder_engine, "EngineCore", Mock())
+    monkeypatch.setattr(encoder_engine.ModelRegistry, "register_model", Mock())
+    encoder_engine._create_engine(encoder_engine._parse_args(), Mock())
+    assert engine_args.call_args.kwargs["enforce_eager"] is True
+    assert engine_args.call_args.kwargs["duplex_max_sessions"] == 16
 
 
 def _slot_model(works):
@@ -436,7 +475,8 @@ def _managed_runtime(monkeypatch, *, config=None, device="cpu", connect=None, op
     monkeypatch.setattr("vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0._vision_cpu_budget", lambda: 4)
     stage = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(tensor_parallel_size=1), model_config=SimpleNamespace(dtype=torch.float32)
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            model_config=SimpleNamespace(dtype=torch.float32, enforce_eager=False, duplex_max_sessions=4),
         ),
         thinker=SimpleNamespace(encoder_endpoints=(), encoder_config=config or {}, uses_encoder_engine=True),
         processor=SimpleNamespace(),

@@ -41,7 +41,24 @@ def _encoder_options(vc, config: dict) -> dict:
     mc = vc.model_config
     hf = getattr(mc, "hf_config", None)
     overrides = {}
-    for key in ("vision_packed_encode", "vision_fused_layers", "vision_batch_size", "duplex_audio_encoder_batching"):
+    for key in (
+        "vision_packed_encode",
+        "vision_fused_layers",
+        "vision_batch_size",
+        "encoder_cuda_graph",
+        "encoder_cuda_graph_max_graphs",
+        "encoder_cuda_graph_min_capture_calls",
+        "encoder_cuda_graph_min_free_bytes",
+        "encoder_cuda_graph_share_pools",
+        "vision_cuda_graph",
+        "duplex_audio_encoder_batching",
+        "duplex_audio_encoder_cuda_graph",
+        "duplex_audio_encoder_cuda_graph_batch_sizes",
+        "duplex_audio_encoder_cuda_graph_cache_buckets",
+        "duplex_audio_encoder_pinned_h2d",
+        "duplex_audio_kv_page_positions",
+        "duplex_overlap_encoders",
+    ):
         value = getattr(hf, key, None)
         if value is not None:
             overrides[key] = value
@@ -56,6 +73,8 @@ def _encoder_options(vc, config: dict) -> dict:
     extra = getattr(vc, "additional_config", None) or {}
     return {
         **config,
+        "enforce_eager": mc.enforce_eager,
+        "duplex_max_sessions": mc.duplex_max_sessions,
         "hf_overrides": overrides,
         "vision_resampler_max_frames": resolve_vision_resampler_max_frames(
             extra, getattr(hf, "vision_batch_size", 0), is_npu=False

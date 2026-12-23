@@ -222,7 +222,11 @@ three defaults, append
 The managed child inherits Stage 0's packed vision, fused layer, vision
 batch size, resampler limit, audio batching and tower attention settings.
 An explicit engine attention setting takes precedence for vision. Packed
-vision defaults to enabled when unset. The encoder-only child runs eagerly.
+vision defaults to enabled when unset. The managed encoder also inherits
+Stage 0's `enforce_eager`, vision and audio CUDA graph settings, and session
+capacity for sizing streaming audio graph batches. Set `enforce_eager: true`
+on Stage 0 to disable graph capture in the managed encoder. Separately
+launched encoder engines keep their eager default.
 
 An explicit `"duplex_encoder_config": {}` selects the underlying E engine
 defaults shown below. A partial object also uses these values for omitted keys.

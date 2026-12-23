@@ -66,7 +66,10 @@ Stage 0 supports two ways to place a native encoder engine on a CUDA host.
 - [Single-GPU deployment](../serving/full_duplex_api.md#run-minicpm-o-e-and-pd-on-one-gpu)
   sets `additional_config.duplex_encoder_config` to an object. The single-rank
   Thinker launches one E process on its own GPU, passes the checkpoint and
-  dtype, then verifies the device UUID. E returns its private socket path
+  dtype, then verifies the device UUID. E inherits Stage 0's `enforce_eager`
+  and audio and vision CUDA graph settings. Streaming audio graph batch
+  sizes default to the session capacity because one encoder request can
+  contain audio from several sessions. E returns its private socket path
   over a control socket. Closing the control connection stops E and removes
   its temporary EC directory. An empty object selects the E defaults.
 - `additional_config.duplex_encoder_endpoints` lists one or more separately
