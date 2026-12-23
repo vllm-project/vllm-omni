@@ -248,12 +248,15 @@ def _ack_token_sequence(
     phrase: str,
     *,
     bos_id: int,
+    eos_id: int,
     pad_id: int,
 ) -> list[int]:
     """Tokenise one on-hold phrase into the text timeline the talker speaks."""
     ids = [int(token_id) for token_id in tokenizer.encode(phrase, add_special_tokens=False)]
     if not ids:
         return []
+    if not {bos_id, eos_id, pad_id}.isdisjoint(ids):
+        raise NemotronVoiceChatClientRuntimeConfigError("ack_messages must not contain speech control tokens")
     pads = max(_MIN_ACK_PAD_TOKENS, int(math.ceil(_ACK_PAD_RATIO * len(phrase))))
     return [bos_id, *ids, *([pad_id] * pads)]
 
@@ -606,13 +609,15 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         runtime["nvc_tool_input_policy"] = policy
         if ack_phrases:
             bos_id = int(special["nvc_text_bos_id"])
+            eos_id = int(special["nvc_text_eos_id"])
             pad_id = int(special["nvc_text_pad_id"])
             tokenized = await asyncio.to_thread(
                 lambda: {
                     name: [
                         tokens
                         for tokens in (
-                            _ack_token_sequence(tokenizer, phrase, bos_id=bos_id, pad_id=pad_id) for phrase in phrases
+                            _ack_token_sequence(tokenizer, phrase, bos_id=bos_id, eos_id=eos_id, pad_id=pad_id)
+                            for phrase in phrases
                         )
                         if tokens
                     ]

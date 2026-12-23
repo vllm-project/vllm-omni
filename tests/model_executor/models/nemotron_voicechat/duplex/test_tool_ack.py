@@ -46,7 +46,7 @@ def _plugin() -> NemotronVoiceChatDuplexPlugin:
 def test_ack_tokens_are_bos_phrase_and_pads_without_eos() -> None:
     tokenizer = _Tokenizer()
     phrase = "One moment while I generate a number."
-    tokens = _ack_token_sequence(tokenizer, phrase, bos_id=1, pad_id=12)
+    tokens = _ack_token_sequence(tokenizer, phrase, bos_id=1, eos_id=2, pad_id=12)
 
     body = tokenizer.encode(phrase)
     assert tokens[0] == 1
@@ -59,7 +59,7 @@ def test_ack_tokens_are_bos_phrase_and_pads_without_eos() -> None:
 
 
 def test_ack_tokens_are_empty_when_the_phrase_tokenises_to_nothing() -> None:
-    assert _ack_token_sequence(_Tokenizer(), "   ", bos_id=1, pad_id=12) == []
+    assert _ack_token_sequence(_Tokenizer(), "   ", bos_id=1, eos_id=2, pad_id=12) == []
 
 
 def test_phrases_are_read_per_tool() -> None:
@@ -626,6 +626,14 @@ def test_ack_messages_do_not_change_the_model_visible_tool_prompt() -> None:
 def test_prepare_runtime_config_rejects_mixed_ack_message_types() -> None:
     with pytest.raises(NemotronVoiceChatClientRuntimeConfigError, match="ack_messages entries must be strings"):
         _prepare_tool_runtime(["One moment.", None, 123])
+
+
+@pytest.mark.parametrize(("literal", "token_id"), [("</s>", 2), ("<s>", 1), ("<SPECIAL_12>", 12)])
+def test_ack_rejects_embedded_speech_control(literal: str, token_id: int) -> None:
+    tokenizer = _Tokenizer()
+    tokenizer.vocab[literal] = token_id
+    with pytest.raises(NemotronVoiceChatClientRuntimeConfigError, match="speech control"):
+        _prepare_tool_runtime([f"One {literal} moment."], tokenizer=tokenizer)
 
 
 def test_prepare_runtime_config_tokenizes_ack_messages() -> None:

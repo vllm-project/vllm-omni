@@ -177,12 +177,13 @@ def resolve_speaker_prefill(
         return obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
 
     talker = next((stage for stage in local_stages if field(stage, "stage_id") == 1), None)
-    if talker is None:
-        return spec
     model = field(talker, "model_config") or field(talker, "engine_args")
     overrides = field(model, "hf_overrides") or {}
-    length = int(overrides.get("talker_init_len", 37))
-    if length <= 0 or int(overrides.get("async_chunk_prewarm_prompt_len", length)) != length:
+    length = overrides.get("talker_init_len")
+    prewarm = overrides.get("async_chunk_prewarm_prompt_len")
+    if length is None or prewarm is None:
+        length = 1
+    elif int(length) <= 0 or int(prewarm) != int(length):
         raise ValueError("Nemotron talker_init_len must be positive and match async_chunk_prewarm_prompt_len")
     return {**spec, "extra": {**extra, "talker_init_len": length}}
 
@@ -294,7 +295,7 @@ def thinker2talker_async_chunk(
         # above this is exactly 1 per chunk.
         new_positions = max(len(timeline) - max(last_len, logical_prompt_len), 1)
         if is_duplex and last_len < 0:
-            new_positions = int(cfg.get("talker_init_len", 37))
+            new_positions = int(cfg.get("talker_init_len", 1))
 
     return OmniPayloadStruct(
         ids=IdsStruct(all=timeline, prompt=[0]),

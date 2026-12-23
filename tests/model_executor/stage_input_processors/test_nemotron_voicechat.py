@@ -787,3 +787,20 @@ def test_duplex_native_speaker_prefill_precedes_single_frame_updates(length: int
     overrides["async_chunk_prewarm_prompt_len"] = length + 1
     with pytest.raises(ValueError, match="async_chunk_prewarm_prompt_len"):
         resolve_speaker_prefill(None, spec, [stage], None)
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_unverified_speaker_prefill_uses_one_position(local: bool) -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        resolve_speaker_prefill,
+        thinker2talker_async_chunk,
+    )
+
+    stage = {"stage_id": 1, "engine_args": {"hf_overrides": {"talker_init_len": 19}}}
+    spec = {"extra": {"native_talker": True}}
+    tm = _fake_transfer_manager()
+    tm.connector.config = resolve_speaker_prefill(None, spec, [stage] if local else [], None)
+    req = _streaming_request(3, [], {"duplex": {"data_plane": True}})
+    req.output_token_ids.append(7)
+    payload = thinker2talker_async_chunk(tm, {}, req, new_token_ids=[7])
+    assert payload.meta.next_stage_prompt_len == 1
