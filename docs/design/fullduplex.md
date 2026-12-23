@@ -255,9 +255,12 @@ duplex_session:
     history_policy: incremental
 ```
 
-By default `incremental` keeps the latest eight messages and summarizes older complete
-turns in batches of up to eight messages. Media pressure can trigger earlier
-work. Standalone camera frames can be summarized before the first question.
+With the built-in `incremental` policy, compression starts when unsummarized
+input exceeds 15360 tokens. Qwen aims to keep 8192 recent dialogue tokens
+and 2048 recent image tokens. Dialogue summaries target 768 tokens with a
+4096-token cap. Three intermediate visual summaries trigger a merge.
+Media pressure can trigger earlier work. Standalone camera frames can be
+summarized before the first question.
 Clients can continue sending ordinary image items without timestamps.
 
 For existing deployments, check the [migration table](#migrating-qwen-history-settings).
@@ -502,6 +505,19 @@ and combines repeated observations across frames into one memory.
 
 ### Migrating Qwen history settings
 
+Previously, selecting `incremental` alone kept eight recent messages.
+To preserve that behavior, set `history_limits.recent_messages: 8`.
+Qwen also keeps the previous settings when stage 0's `max_model_len` is
+at most 15360 and the default trigger would be unreachable.
+
+Configuring any window field selects the existing custom configuration rules:
+`recent_messages`, `chunk_messages`, `compression_trigger_tokens`,
+`keep_recent_dialogue_tokens`, `keep_recent_image_tokens` or
+`dialogue_input_tokens_per_summary`. This lets smaller triggers use their own
+retention targets. These configurations keep a 512-token dialogue cap and
+merge five visual summaries unless overridden. Adjusting only media budgets
+or summary settings leaves the default window in place.
+
 Update existing `duplex_session.model_custom_options` overlays before starting
 the server. Qwen rejects removed names during server configuration, even
 for an `incremental` overlay that only sets `summary_tokens`.
@@ -542,16 +558,6 @@ duplex_session:
     history_policy: incremental
     history_camera_timestamps: true
     history_limits:
-      compression_trigger_tokens: 15360
-      keep_recent_dialogue_tokens: 8192
-      keep_recent_image_tokens: 2048
-      max_dialogue_summary_tokens: 4096
-      summary_target_tokens: 768
-      max_visual_summary_tokens: 4096
-      visual_summary_repetition_penalty: 1.05
-      max_images_per_summary: 100
-      visual_summaries_per_merge: 3
-      max_long_term_visual_summaries: 15
       max_session_images: 640
       max_session_image_bytes: 134217728
       max_visual_items: 640
@@ -596,9 +602,9 @@ above enables timestamps for continuous video. The browser demo's
 deletes old frames.
 
 `keep_recent_image_tokens` only sets the desired size of the recent image
-window. When omitted, token-based compression uses the shared trigger as
+window. With an explicit trigger and no image target, Qwen uses that trigger as
 the image retention target. Visual priority and removal of fully summarized
-observations also apply with the default message window.
+observations also apply with a message window.
 A trigger at or above the Thinker's `max_model_len` produces a startup warning
 because a foreground request can lose older turns before compression starts.
 
@@ -629,8 +635,9 @@ duplex_session:
 ```
 
 `max_dialogue_summary_tokens` limits dialogue and audio summary output
-(default 512). The built-in compressor asks for 75% of that limit by
-default to leave room for generation to finish. Set `summary_target_tokens`
+(4096 with the default token window). With an explicit dialogue cap or
+a custom window, the compressor asks for 75% of the cap unless a target
+is supplied. Set `summary_target_tokens`
 below `max_dialogue_summary_tokens` to request a specific length. The
 generation and storage limit stays the same. A length-truncated result
 cannot advance source coverage.
@@ -712,7 +719,7 @@ This scheduling option does not complete the response or truncate its audio.
 It provides additional compute overlap, whose latency and throughput effects
 must be measured for the actual stage placement.
 
-With no token targets, Qwen uses `recent_messages` and `chunk_messages`
+In message mode, Qwen uses `recent_messages` and `chunk_messages`
 (both default to 8). `compression_trigger_tokens` overrides `recent_messages`.
 Either `dialogue_input_tokens_per_summary` or `keep_recent_dialogue_tokens`
 overrides `chunk_messages`. Token targets must be positive integers. Audio count,
@@ -806,11 +813,11 @@ batches. Raw audio is not split by the text algorithm.
 Visual input uses existing `input_image` items with JPEG/PNG data URLs, including
 client-extracted video frames. No video-file decoder or audio-append frame path
 is added. Completed visual sources become eligible when selected dialogue needs
-compression, when they leave the recent-message target, or when unsummarized
+compression, when they leave the recent window, or when unsummarized
 images reach the per-request image limit. The runtime processes up to
 `max_images_per_summary` (default 100) at a time, shrinking to the actual processor
-capacity. Five intermediate summaries (`visual_summaries_per_merge`) trigger a long-term
-merge; at most 15 long-term summaries (`max_long_term_visual_summaries`) are retained. Each
+capacity. The intermediate note count (`visual_summaries_per_merge`) triggers a long-term
+merge. At most 15 long-term summaries (`max_long_term_visual_summaries`) are retained. Each
 visual output is limited by `max_visual_summary_tokens`, default 4096. Oldest long-term
 summaries are retired beyond this bound. Source message positions label visual
 evidence. Frame labels retain only a standalone video timestamp from a text

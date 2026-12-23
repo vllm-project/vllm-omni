@@ -158,6 +158,26 @@ class HistoryLimits:
             raise ValueError("history policy summary_target_tokens must be below max_dialogue_summary_tokens")
 
 
+# A window is configured as a unit. In particular, a custom trigger can
+# be smaller than either default retention target.
+INCREMENTAL_WINDOW_KEYS = {
+    "recent_messages",
+    "chunk_messages",
+    "compression_trigger_tokens",
+    "keep_recent_dialogue_tokens",
+    "keep_recent_image_tokens",
+    "dialogue_input_tokens_per_summary",
+}
+INCREMENTAL_DEFAULTS = HistoryLimits(
+    compression_trigger_tokens=15360,
+    keep_recent_dialogue_tokens=8192,
+    keep_recent_image_tokens=2048,
+    max_dialogue_summary_tokens=4096,
+    summary_target_tokens=768,
+    visual_summaries_per_merge=3,
+)
+
+
 @dataclass(frozen=True)
 class CompressionAudioRef:
     """Index into the runtime-owned audio payloads for this batch only."""

@@ -29,6 +29,8 @@ from vllm_omni.engine.duplex.text_folding import fit_text_excerpt
 from vllm_omni.engine.duplex.visual_memory import EncodedVisualImage
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     HISTORY_MIGRATION_GUIDE,
+    INCREMENTAL_DEFAULTS,
+    INCREMENTAL_WINDOW_KEYS,
     HistoryLimits,
     TokenWindow,
     audio_pressure_cutoff,
@@ -107,7 +109,16 @@ class QwenHistoryRuntime:
                 f"Unknown Qwen history_limits keys {', '.join(sorted(map(repr, unknown)))}. "
                 f"Update the deployment overlay using {HISTORY_MIGRATION_GUIDE}."
             )
-        self.limits = HistoryLimits(**options)
+        self._small_context_options = None
+        if name == "incremental" and INCREMENTAL_WINDOW_KEYS.isdisjoint(options):
+            self._small_context_options = dict(options)
+            # An explicit dialogue cap keeps its proportional prompt target.
+            if "max_dialogue_summary_tokens" in options and "summary_target_tokens" not in options:
+                options = dict(options, summary_target_tokens=None)
+            self._configured_limits = replace(INCREMENTAL_DEFAULTS, **options)
+        else:
+            self._configured_limits = HistoryLimits(**options)
+        self.limits = self._configured_limits
         self.processor: ProcessorMixin | None = None
         self.max_model_len = 0
         self.max_audio = self.limits.max_audio_items
@@ -130,15 +141,21 @@ class QwenHistoryRuntime:
                 self.max_images = image_limit if image_cap is None else min(image_cap, image_limit)
         if not self.uses_budgeted_renderer:
             return
+        # Keep the message window on small deployments where an implicit
+        # token trigger could never fire before the foreground context fills.
+        self.limits = self._configured_limits
         trigger = self.limits.compression_trigger_tokens
         if trigger is not None and trigger >= self.max_model_len:
-            logger.warning(
-                "Qwen compression_trigger_tokens=%d reaches or exceeds stage 0 max_model_len=%d. "
-                "Foreground requests may omit earlier turns before compression starts. "
-                "Leave room for memory, the current input and generated output.",
-                trigger,
-                self.max_model_len,
-            )
+            if self._small_context_options is not None:
+                self.limits = HistoryLimits(**self._small_context_options)
+            else:
+                logger.warning(
+                    "Qwen compression_trigger_tokens=%d reaches or exceeds stage 0 max_model_len=%d. "
+                    "Foreground requests may omit earlier turns before compression starts. "
+                    "Leave room for memory, the current input and generated output.",
+                    trigger,
+                    self.max_model_len,
+                )
         if self.max_model_len <= self.limits.max_dialogue_summary_tokens:
             raise DuplexRuntimeConfigError(
                 "Qwen history requires max_dialogue_summary_tokens below stage 0 max_model_len"

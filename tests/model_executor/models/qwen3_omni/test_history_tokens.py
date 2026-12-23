@@ -123,6 +123,43 @@ def test_old_history_overlay_points_to_migration(tmp_path, options, key):
 
 
 @pytest.mark.asyncio
+async def test_incremental_deployment_defaults(tmp_path):
+    config_path = tmp_path / "incremental.yaml"
+    base = Path(__file__).resolve().parents[4] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"
+    config_path.write_text(
+        f"base_config: {base}\nduplex_session:\n  model_custom_options:\n    history_policy: incremental\n"
+    )
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    plugin.configure_server(load_deploy_config(config_path).duplex_session)
+    owner = plugin._history_runtime
+    owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=65536, multimodal_config=None))
+    state = owner.create_state()
+    limits = state.limits
+    assert limits.compression_trigger_tokens == 15360
+    assert (limits.keep_recent_dialogue_tokens, limits.keep_recent_image_tokens) == (8192, 2048)
+    assert limits.summary_target_tokens == 768
+    assert state.visual.memory.mid_group == 3
+
+    history = turn(32000) + turn(32000)
+    sync_history(state, history[:2])
+    assert await owner.prepare(state) is None
+    sync_history(state, history)
+    request = await owner.prepare(state)
+    assert request is not None and request.model_source.end == 2
+    assert request.sampling_params.max_tokens == 4096
+
+
+def test_incremental_window_selection():
+    media = runtime(max_model_len=65536, max_session_images=640, max_dialogue_summary_tokens=512)
+    assert media.limits.compression_trigger_tokens == 15360
+    assert media.limits.max_session_images == 640
+    assert media.limits.summary_target_tokens is None
+    assert runtime(max_model_len=65536, recent_messages=8).limits.compression_trigger_tokens is None
+    assert runtime(max_model_len=15360).limits.compression_trigger_tokens is None
+    assert runtime(max_model_len=65536, compression_trigger_tokens=6000).limits.keep_recent_dialogue_tokens is None
+
+
+@pytest.mark.asyncio
 async def test_deployment_overlay_loads_token_targets_into_compression(tmp_path):
     config_path = tmp_path / "tokens.yaml"
     base = Path(__file__).resolve().parents[4] / "vllm_omni/deploy/qwen3_omni_duplex.yaml"

@@ -160,7 +160,9 @@ async def test_visual_input_must_leave_room_for_the_full_visual_output():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit, target, expected", [(512, None, 384), (4096, 768, 768)])
 async def test_dialogue_target_is_soft_but_truncation_rejects_the_result(limit, target, expected):
-    owner = runtime(max_dialogue_summary_tokens=limit, summary_target_tokens=target, max_model_len=65536)
+    owner = runtime(
+        recent_messages=8, max_dialogue_summary_tokens=limit, summary_target_tokens=target, max_model_len=65536
+    )
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
