@@ -380,36 +380,6 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
                 original_query, original_key, original_value, attn_metadata, f"VSA-H3 kernel failed: {exc}"
             )
 
-    def forward_npu(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        attn_metadata: AttentionMetadata | None = None,
-    ) -> torch.Tensor:
-        mode, _ = resolve_fasth3_ascend_attention()
-        if mode is None or attn_metadata is None:
-            return super().forward_npu(query, key, value, attn_metadata)
-        extra = attn_metadata.extra
-        layout = attn_metadata.video_layout
-        if not (
-            (layout is not None and layout.video_spans)
-            or extra.get("vsa_h3_sparsity") is not None
-            or extra.get("vsa_h3_prefix_segments") is not None
-            or _get_gate_compress(attn_metadata) is not None
-        ):
-            return super().forward_npu(query, key, value, attn_metadata)
-        if extra.get("vsa_h3_tile_size", 64) not in (64, 128):
-            raise ValueError(f"unsupported VSA-H3 tile size: {extra['vsa_h3_tile_size']}")
-        return self._forward_h3_device(
-            query,
-            key,
-            value,
-            attn_metadata,
-            fallback=super().forward_npu,
-            provider_override=mode,
-        )
-
     def forward_cuda(
         self,
         query: torch.Tensor,
@@ -435,4 +405,27 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        mode, _ = resolve_fasth3_ascend_attention()
+        if mode is not None and attn_metadata is not None:
+            extra = attn_metadata.extra
+            layout = attn_metadata.video_layout
+            if not (
+                (layout is not None and layout.video_spans)
+                or extra.get("vsa_h3_sparsity") is not None
+                or extra.get("vsa_h3_prefix_segments") is not None
+                or _get_gate_compress(attn_metadata) is not None
+            ):
+                return super().forward_npu(query, key, value, attn_metadata)
+            if extra.get("vsa_h3_tile_size", 64) not in (64, 128):
+                raise ValueError(f"unsupported VSA-H3 tile size: {extra["vsa_h3_tile_size"]}")
+            return self._forward_h3_device(
+                query,
+                key,
+                value,
+                attn_metadata,
+                fallback=super().forward_npu,
+                provider_override=mode,
+            )
+        if attn_metadata is None or attn_metadata.packed_padding is None:
+            return super().forward_npu(query, key, value, attn_metadata)
         return self._forward_h3_device(query, key, value, attn_metadata, fallback=super().forward_npu)
