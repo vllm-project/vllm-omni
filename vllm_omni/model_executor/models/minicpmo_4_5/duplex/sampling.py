@@ -239,7 +239,7 @@ class DuplexDSparkVerifier:
         if not rows:
             return self.ordinary(logits, b, draft_logits)
         if len(rows) != b.num_reqs:
-            # Mixed batches have their drafts removed before scheduling. Keep
+            # The scheduler clears mixed-batch drafts before booking. Keep
             # native sampling for duplex rows and stock sampling for chat.
             if not b.num_draft_tokens:
                 return policy(logits, b)
