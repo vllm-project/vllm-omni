@@ -148,8 +148,9 @@ with each transformer's checkpoint metadata. Its invariants are:
   auto-detection.
 - A method mismatch is an error rather than an implicit conversion.
 - An active MXFP4 recipe survives storage-policy rebuilds. An explicitly
-  different checkpoint recipe is rejected; omitted recipe metadata preserves
-  the active recipe, while disk auto-detection still uses the disk recipe.
+  different checkpoint recipe is rejected. An omitted recipe preserves the
+  active recipe except for serialized MXFP4 with FourOverSix requested.
+  Those weights must explicitly declare FourOverSix via the recipe or method.
 - Serialized-checkpoint flags rebuild an online configuration into the
   matching offline configuration.
 - Checkpoint-specific `ignored_layers` are preserved by rebuilding the active
@@ -228,6 +229,14 @@ The explicit NPU `mxfp4` recipe `mxfp4_c7` encodes floating weights and
 activations into native E2M1/E8M0 operands. It preserves C7 input-dtype
 arithmetic, requires local K divisible by 64, and currently requires DLO to
 be disabled. Default OCP/UOS behavior is unchanged.
+
+On Ascend A5, `mxfp4_fouroversix` builds the single-scale `mxfp4` config with
+`mxfp4_recipe="fouroversix"`. The NPU platform registers MindIE SD before
+device initialization. The quantizer selects a scale for each 32-element
+block on both operands. BF16 weights pass through it once during loading.
+Serialized weights keep the exporter's E8M0 scales. Both paths quantize BF16
+activations on each call and use the existing W4A4 matrix multiplication.
+Wan resolves the storage contract separately for each expert.
 
 The opt-in `mxfp4_fake` method provides explicit E2M1-reference and supplied C7 QDQ recipes through
 ordinary floating weight storage and GEMM. It reuses vLLM linear weight loading,

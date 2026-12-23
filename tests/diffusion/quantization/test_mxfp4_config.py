@@ -27,6 +27,110 @@ def test_mxfp4_config_get_name():
     assert DiffusionMXFP4Config.get_name() == "mxfp4"
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"mxfp4_recipe": "default"},
+        {"mxfp4_scale_alg": 2},
+        {"w4a8_fallback_steps": [0]},
+        {"w4a8_fallback_layers": ["blocks.0.attn1.to_qkv"]},
+    ],
+)
+def test_fouroversix_rejects_conflicting_options(options):
+    from vllm_omni.quantization import build_quant_config
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+
+    with pytest.raises(ValueError, match="(?i)fouroversix"):
+        build_quant_config("mxfp4_fouroversix", **options)
+    active = build_quant_config("mxfp4_fouroversix")
+    disk = {"quant_method": "mxfp4_fouroversix", "is_checkpoint_mxfp4_serialized": True, **options}
+    with pytest.raises(ValueError, match="(?i)fouroversix"):
+        resolve_quant_config_from_disk(active, disk)
+
+
+@pytest.mark.parametrize("key", ["method", "quant_method"])
+@pytest.mark.parametrize("runtime,disk", [("mxfp4", "mxfp4_fouroversix"), ("mxfp4_fouroversix", "mxfp4")])
+def test_fouroversix_rejects_wrong_serialized_recipe(key, runtime, disk):
+    from vllm_omni.quantization import build_quant_config
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+
+    with pytest.raises(ValueError, match="mxfp4_recipe"):
+        resolve_quant_config_from_disk(build_quant_config(runtime), {key: disk, "is_checkpoint_mxfp4_serialized": True})
+
+
+def test_fouroversix_rejects_conflicting_method_keys():
+    from vllm_omni.quantization import build_quant_config
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+
+    metadata = {"method": "mxfp4_fouroversix", "quant_method": "mxfp4"}
+    with pytest.raises(ValueError, match="Conflicting method"):
+        build_quant_config(metadata)
+    with pytest.raises(ValueError, match="Conflicting method"):
+        resolve_quant_config_from_disk(None, metadata)
+
+
+def test_fouroversix_registers_before_device_use(mocker):
+    from vllm_omni.platforms import current_omni_platform
+    from vllm_omni.quantization import build_quant_config
+
+    prepare = mocker.patch.object(current_omni_platform, "prepare_diffusion_op_runtime")
+    build_quant_config("mxfp4")
+    prepare.assert_not_called()
+    build_quant_config("mxfp4_fouroversix")
+    prepare.assert_called_once_with("mxfp4_fouroversix")
+
+
+@pytest.mark.parametrize("key", ["method", "quant_method"])
+@pytest.mark.parametrize("method", ["mxfp4", "mxfp4_fouroversix"])
+def test_fouroversix_auto_detects_transformer_config(key, method, monkeypatch, mocker):
+    from vllm.model_executor.layers.linear import LinearBase
+
+    from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import NPUMxfp4LinearMethod
+
+    ignored = ["blocks.0.attn1.to_out"]
+    metadata = {key: method, "is_checkpoint_mxfp4_serialized": True, "modules_to_not_convert": ignored}
+    if method == "mxfp4":
+        metadata["mxfp4_recipe"] = "fouroversix"
+    expert = TransformerConfig.from_dict({"quantization_config": metadata})
+    config = OmniDiffusionConfig(model="", tf_model_config=expert)
+    assert config.quantization_config_is_auto_detected
+    assert config.quantization_config.mxfp4_recipe == "fouroversix"
+    assert config.quantization_config.is_checkpoint_mxfp4_serialized
+    assert config.quantization_config.ignored_layers == ignored
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.is_npu", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda: True)
+    detected = resolve_quant_config_from_disk(None, metadata)
+    assert detected.mxfp4_recipe == "fouroversix"
+    assert detected.ignored_layers == ignored
+    assert type(detected.get_quant_method(mocker.Mock(spec=LinearBase), "proj")) is NPUMxfp4LinearMethod
+    assert metadata[key] == method
+
+
+def test_fouroversix_requires_a5(mocker, monkeypatch):
+    from vllm.model_executor.layers.linear import LinearBase
+
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda: False)
+    with pytest.raises(NotImplementedError, match="Ascend A5"):
+        build_quant_config("mxfp4_fouroversix").get_quant_method(mocker.Mock(spec=LinearBase), "proj")
+
+
+@pytest.mark.parametrize("dtype,k,error", [(torch.float16, 64, "BF16"), (torch.bfloat16, 48, "local K")])
+def test_fouroversix_validates_weight_and_activation(dtype, k, error):
+    from vllm_omni.quantization import build_quant_config
+    from vllm_omni.quantization.mxfp4_config import NPUMxfp4LinearMethod, NPUMxfp4OnlineLinearMethod
+
+    for cls in (NPUMxfp4LinearMethod, NPUMxfp4OnlineLinearMethod):
+        method = cls(build_quant_config("mxfp4_fouroversix"))
+        with pytest.raises(ValueError, match=error):
+            method.create_weights(torch.nn.Module(), k, [64], k, 64, dtype)
+        with pytest.raises(ValueError, match=error):
+            method.apply(torch.nn.Module(), torch.empty(2, k, dtype=dtype))
+
+
 def test_c7_rejects_fp16_before_weight_allocation(mocker):
     from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config, NPUMxfp4OnlineLinearMethod
     from vllm_omni.quantization.mxfp8_config import _LazyWeightMixin

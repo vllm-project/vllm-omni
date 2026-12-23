@@ -405,6 +405,13 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
 
     @classmethod
     def prepare_diffusion_op_runtime(cls, op_name: str, **kwargs: Any) -> None:
+        if op_name == "mxfp4_fouroversix":
+            try:
+                from mindiesd.layers._custom_ops import quant_four_over_six_a5  # noqa: F401
+            except (ImportError, OSError) as exc:
+                raise ImportError("FourOverSix requires MindIE SD with the quant_four_over_six_a5 operator.") from exc
+            return
+
         if op_name != "fused_moe":
             return
 

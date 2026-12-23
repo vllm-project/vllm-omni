@@ -954,6 +954,18 @@ def test_serve_parser_accepts_no_enable_mixfusion() -> None:
     assert stage_overrides["enable_mixfusion"] is False
 
 
+def test_serve_parser_accepts_mxfp4_fouroversix() -> None:
+    from vllm_omni.config.omni_config import extract_diffusion_stage_config_kwargs
+
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    OmniServeCommand().subparser_init(subparsers)
+    args = parser.parse_args(["serve", "fake-model", "--omni", "--quantization", "mxfp4_fouroversix"])
+    method = args.get_explicit_kwargs_dict()["quantization"]
+    normalized = extract_diffusion_stage_config_kwargs({"quantization": method}, stage_id=0)
+    assert normalized["quantization_config"] == "mxfp4_fouroversix"
+
+
 def test_serve_parser_accepts_diffusion_quantization_config() -> None:
     parser = TrackingArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand")
