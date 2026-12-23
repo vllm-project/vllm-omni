@@ -182,13 +182,13 @@ fails the request when there is none. A `/v1/run` call that yields here isn't ch
 Passing this check doesn't mean that the request can't fail for another reason.
 
 The Thinker's worker doesn't make this decision. It attempts to publish a payload or a
-finish marker for each registered request that finishes or is aborted, because its token
-count can differ from the output processor's: it can lag behind at an abort, and it keeps
-a token that the scheduler drops when it resets a running request. No stage reads what was
-published for a skipped reply. The orchestrator asks each stage to release the request's
-resources, and `SharedMemoryConnector` then unlinks the unread entry. This is best effort:
-the release call can time out. Other connectors don't get that release, so an unread entry can
-affect later requests. Examples:
+finish marker for each request with a later final stage that finishes or is aborted,
+because its token count can differ from the output processor's: it can lag behind at an
+abort, and it keeps a token that the scheduler drops when it resets a running request. No
+stage reads what was published for a skipped reply. The orchestrator asks each stage to
+release the request's resources, and `SharedMemoryConnector` then unlinks the unread entry.
+This is best effort: the release call can time out. Other connectors don't get that release,
+so an unread entry can affect later requests. Examples:
 
 - `NixlConnector` keeps the entry's tensors and registrations until its lease
   expires, 3600 seconds by default (`lease_seconds` in the connector config, or
