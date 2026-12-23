@@ -314,7 +314,13 @@ def test_apply_uses_per_tensor_activation_quantization(monkeypatch: pytest.Monke
     assert matmul_kwargs["x1_dtype"] is fake.hifloat8
     assert matmul_kwargs["x2_dtype"] is fake.hifloat8
     assert matmul_kwargs["output_dtype"] is torch.bfloat16
+    assert matmul_kwargs["bias"] is not None
+    assert matmul_kwargs["bias"].dtype == torch.float32
+    assert torch.equal(matmul_kwargs["bias"], torch.ones(16, dtype=torch.float32))
 
     assert out.shape == (2, 3, 16)
     assert out.dtype == torch.bfloat16
-    assert torch.equal(out, torch.ones(2, 3, 16, dtype=torch.bfloat16))
+    assert torch.equal(out, torch.zeros(2, 3, 16, dtype=torch.bfloat16))
+
+    method.apply(layer, torch.randn(2, 3, 8, dtype=torch.bfloat16))
+    assert calls["quant_matmul"][3]["bias"] is None

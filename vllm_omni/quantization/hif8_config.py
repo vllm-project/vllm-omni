@@ -220,7 +220,11 @@ class Hif8OnlineLinearMethod(LinearMethodBase):
             )
 
     def apply(self, layer: LinearBase, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
-        """Per-tensor dynamic activation quantization -> npu_quant_matmul (x1/x2 both hif8)."""
+        """Per-tensor dynamic activation quantization -> npu_quant_matmul (x1/x2 both hif8).
+
+        The bias is fused into the matmul, which takes it in fp32; adding it afterwards reads and
+        writes the whole output a second time.
+        """
         import torch_npu
 
         ori_shape = x.shape
@@ -243,13 +247,12 @@ class Hif8OnlineLinearMethod(LinearMethodBase):
             a_q,
             layer.hif8_weight,
             w_scale,
+            bias=bias.float() if bias is not None else None,
             pertoken_scale=a_scale,
             x1_dtype=hif8_dtype,
             x2_dtype=hif8_dtype,
             output_dtype=torch.bfloat16,
         )
-        if bias is not None:
-            out = out + bias
         out = out.reshape(*ori_shape[:-1], -1)
         return out
 
