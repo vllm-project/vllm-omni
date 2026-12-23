@@ -262,7 +262,7 @@ def test_ignores_base_metadata(tmp_path, checkpoint_tensors, monkeypatch, base):
 
 
 @pytest.mark.parametrize(
-    ("args", "expected"),
+    ("custom_args", "expected"),
     [
         (None, (BASE_MODEL, BASE_REVISION)),
         ({"base_model": BASE_MODEL}, (BASE_MODEL, BASE_REVISION)),
@@ -271,8 +271,8 @@ def test_ignores_base_metadata(tmp_path, checkpoint_tensors, monkeypatch, base):
         ({"base_model": "org/fork", "base_revision": "abc"}, ("org/fork", "abc")),
     ],
 )
-def test_base_source(args, expected):
-    assert base_source(args) == expected
+def test_base_source(custom_args, expected):
+    assert base_source(custom_args) == expected
 
 
 @pytest.mark.parametrize("partition", ["FL2VA", "Ref2VA"])
