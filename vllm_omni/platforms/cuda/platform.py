@@ -27,6 +27,14 @@ class CudaOmniPlatform(OmniPlatform, CudaPlatformBase):
     _omni_enum = OmniPlatformEnum.CUDA
 
     @classmethod
+    def get_vae_tile_backend_cls(cls) -> type | None:
+        if torch.version.hip is not None:
+            return None
+        from vllm_omni.platforms.cuda.vae_tile_backend import CudaVaeTileBackend
+
+        return CudaVaeTileBackend
+
+    @classmethod
     def get_omni_ar_worker_cls(cls) -> str:
         return "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
 

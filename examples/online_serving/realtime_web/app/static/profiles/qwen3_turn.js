@@ -7,8 +7,6 @@
     let interruptOnSpeech = vad;
     let imageSeq = 0;
     let imageItems = [];
-    // The engine refuses a ninth image (or 4 MiB of them) for the whole
-    // session, so the camera track retires its own oldest frame instead.
     const MAX_IMAGE_ITEMS = 8;
     const hint = 'This Qwen deployment needs session_mode: duplex with Server VAD enabled.' +
       (semantic ? ' Semantic VAD also requires the pre-downloaded Smart Turn artifact.' : '');
@@ -57,12 +55,12 @@
       imageMessages(frame) {
         if (!vad) return [];
         const messages = [];
-        if (imageItems.length >= MAX_IMAGE_ITEMS) {
+        if (!config.serverCameraHistory && imageItems.length >= MAX_IMAGE_ITEMS) {
           // Retire before creating: the engine counts what is already stored.
           messages.push({ type: 'conversation.item.delete', item_id: imageItems.shift() });
         }
         const id = `camera_${++imageSeq}`;
-        imageItems.push(id);
+        if (!config.serverCameraHistory) imageItems.push(id);
         messages.push({ type: 'conversation.item.create', item: {
           id, type: 'message', role: 'user',
           content: [{ type: 'input_image', image_url: `data:image/jpeg;base64,${frame}` }],

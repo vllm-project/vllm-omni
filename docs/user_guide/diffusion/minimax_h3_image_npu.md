@@ -109,15 +109,15 @@ During each forward, the graph adapter disables NPU internal formats and JIT
 compilation for the worker, including the DiT. It restores their previous effective
 values on return or exception, including when determinism is opted out. Adapter
 setup does not change these process-wide settings, so failed initialization and
-inline engine teardown leave no adapter-owned global setting behind. A graph-off control must set `npu_disable_internal_format=true`
-and `npu_disable_jit_compile=true` to match those runtime settings before
-comparing VAE execution; toggling only the graph flag compares coupled runtime changes.
-Historical graph-on/off measurements without this match do not isolate the
-VAE's contribution.
+inline engine teardown leave no adapter-owned global setting behind.
 
-For a same-layout control, set `npu_vae_tile_graph=false` and
-`npu_disable_internal_format=true` and `npu_disable_jit_compile=true` while retaining the
-same parallelism, AdaLN offload and deterministic settings. Measure complete
+To isolate VAE graph replay, set `npu_disable_internal_format=true` and
+`npu_disable_jit_compile=true` in **both** runs. This keeps the DiT weight
+layout the same because the internal format flag also disables NZ conversion
+at weight loading, before the graph adapter runs. Change only
+`npu_vae_tile_graph` from `true` to `false`. Disabling replay still allows
+Triton tile assembly for eligible inputs. Keep parallelism, AdaLN offload
+and determinism identical. Measure complete
 HTTP response receipt, with the same warmup and repetition policy, separately
 from profiling. No cross-hardware performance or quality guarantee is implied.
 
@@ -144,17 +144,24 @@ profiling, as described above.
 
 ## Experimental spatial block sparse attention
 
-For **4096×4096 text-to-image generation** on one Ascend A3, add the following
-options to a single-device launch. The four-device example above uses sequence
-parallelism and stays on the regular attention path.
+For text-to-image generation on a **4096×4096 internal canvas** on one
+Ascend A3, add the following options to a single-device launch. The
+four-device example above uses sequence parallelism and stays on the
+regular attention path.
 
 ```bash
 --num-gpus 1 --tensor-parallel-size 1 --usp 1 --enforce-eager \
   --additional-config '{"npu_h3_image_spatial_keep":0.95}'
 ```
 
-The option accepts a number in `(0, 1]`. Omit it or set it to `1` for the
-original dense path. Smaller values keep fewer key blocks per image query
+Eligibility depends on the canvas used for denoising. With the default
+minimum area, a 2048×2048 request uses a 2048×2048 canvas and stays dense.
+With `min_generation_area=16777216`, the same request uses a 4096×4096
+canvas and can use spatial attention. After decoding, the pipeline resizes
+the image to the requested 2048×2048.
+
+`npu_h3_image_spatial_keep` accepts a number in `(0, 1]`. Without a spatial schedule,
+omit it or set it to `1` for the original dense path. Smaller values keep fewer key blocks per image query
 block. Even a high keep fraction can change faces, hands, object boundaries
 and the composition at a fixed seed. Use dense attention when matching the
 original output is required.
@@ -171,6 +178,39 @@ visual checks across representative prompts and seeds. A similar CLIP score
 can hide local artifacts. Keep eager mode in the dense control because it
 also disables VAE graphs. The checkpoint, token refiner, step count and VAE
 code are unchanged.
+
+To keep early denoising steps dense, set `npu_h3_image_spatial_last_steps`
+alongside the keep fraction in `--additional-config`. For a six-step checkpoint,
+a value of `1` selects only the last step. The count must be an integer from
+one through the checkpoint step count. Omitting it applies spatial attention
+to all eligible steps. The count alone never enables sparse attention.
+Measure both latency and image quality against the same dense configuration.
+
+For independent step and layer selection, replace both scalar options with
+`npu_h3_image_spatial_schedule`. For example, this
+six-step schedule selects the middle 40 main DiT blocks at steps 2 and 3,
+and all main blocks at the last two steps.
+
+```json
+{
+  "npu_h3_image_spatial_schedule": [
+    {"steps": "2-3", "layers": "5-44", "keep": 0.5},
+    {"steps": [4, 5], "keep": 0.375}
+  ]
+}
+```
+
+Step and layer indices start at zero. Use lists of integers or comma-separated
+indices and inclusive ranges. Omitting layers selects every main block.
+Unlisted calls retain the original attention path. Overlapping rules and a
+schedule combined with either scalar spatial option raise an error. This
+example illustrates the syntax. Validate it on your own inputs before use.
+
+Optionally set `npu_h3_image_spatial_neighbors` to `true` with either
+configuration. Each image query keeps its own tile and up to eight surrounding
+tiles, without wrapping across edges. The budget includes these keys plus the
+text prefix and is raised to at least nine image blocks. This flag alone does
+not enable BSA. It defaults to `false`.
 
 The requested fraction is rounded to a whole number of 128-token blocks.
 Text queries remain dense. Each image query block keeps the text prefix and

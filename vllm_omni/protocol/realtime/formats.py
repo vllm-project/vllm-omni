@@ -17,6 +17,7 @@ no engine.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Mapping
 
 __all__ = [
@@ -72,7 +73,7 @@ def parse_realtime_audio_format(raw_format: object) -> tuple[object, int | None]
     if not isinstance(raw_format, dict):
         return raw_format, None
     rate = raw_format.get("rate") or raw_format.get("sample_rate_hz") or raw_format.get("sample_rate")
-    sample_rate_hz = int(rate) if isinstance(rate, int | float) and rate > 0 else None
+    sample_rate_hz = int(rate) if isinstance(rate, int | float) and 0 < rate < math.inf else None
     fmt = raw_format.get("type") or raw_format.get("format")
     if not isinstance(fmt, str):
         return raw_format, sample_rate_hz

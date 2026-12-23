@@ -16,10 +16,10 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from vllm_omni.diffusion.weight_management.errors import (
+    BackendUnavailableError,
     ConfigError,
     LifecycleError,
-    StackUnavailableError,
-    WeightStackError,
+    WeightManagementError,
     wrap_step_error,
 )
 from vllm_omni.diffusion.weight_management.interfaces import (
@@ -28,7 +28,7 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     ParallelCoordinate,
     RankCoordinates,
     RankFingerprints,
-    WeightStack,
+    WeightBackend,
 )
 
 if TYPE_CHECKING:
@@ -51,12 +51,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def parse_weight_stack(value: object) -> WeightStack:
+def parse_weight_backend(value: object) -> WeightBackend:
     if value is None:
-        return WeightStack.LEGACY
+        return WeightBackend.LEGACY
     if isinstance(value, str):
         try:
-            return WeightStack(value)
+            return WeightBackend(value)
         except ValueError:
             pass
     raise ConfigError(
@@ -67,7 +67,7 @@ def parse_weight_stack(value: object) -> WeightStack:
 
 def is_unified(config: object) -> bool:
     value = getattr(config, "weight_backend", None)
-    return isinstance(value, str) and parse_weight_stack(value) is WeightStack.UNIFIED
+    return isinstance(value, str) and parse_weight_backend(value) is WeightBackend.UNIFIED
 
 
 def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
@@ -93,7 +93,7 @@ def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
     )
 
 
-_process_owners: dict[int, tuple[weakref.ref[object] | None, int | None, WeightStack]] = {}
+_process_owners: dict[int, tuple[weakref.ref[object] | None, int | None, WeightBackend]] = {}
 _process_lock = Lock()
 
 
@@ -102,9 +102,9 @@ def _prune_dead_owners() -> None:
         _process_owners.pop(owner_id, None)
 
 
-def set_process_weight_stack(value: WeightStack, *, owner: object) -> bool:
+def set_process_weight_backend(value: WeightBackend, *, owner: object) -> bool:
     """Claim the selector and return whether this is the first live worker."""
-    value = parse_weight_stack(value)
+    value = parse_weight_backend(value)
     owner_id = id(owner)
     stage_id = getattr(owner, "stage_id", None)
     try:
@@ -125,15 +125,15 @@ def set_process_weight_stack(value: WeightStack, *, owner: object) -> bool:
         return len(_process_owners) == 1
 
 
-def clear_process_weight_stack(*, owner: object) -> None:
+def clear_process_weight_backend(*, owner: object) -> None:
     with _process_lock:
         _process_owners.pop(id(owner), None)
 
 
-def process_weight_stack() -> WeightStack:
+def process_weight_backend() -> WeightBackend:
     with _process_lock:
         _prune_dead_owners()
-        return next((value for _, _, value in _process_owners.values()), WeightStack.LEGACY)
+        return next((value for _, _, value in _process_owners.values()), WeightBackend.LEGACY)
 
 
 class ResourceKind(enum.IntEnum):
@@ -307,13 +307,13 @@ def _transition(current: LoadState | None, target: LoadState) -> LoadState:
     """Validate a state transition before publishing its target state."""
     if target not in _VALID_TRANSITIONS[current]:
         raise LifecycleError(
-            f"illegal weight-stack state transition {current} -> {target}",
-            where="WeightStackState",
+            f"illegal weight runtime state transition {current} -> {target}",
+            where="LoadState",
         )
     return target
 
 
-class WeightStackHandle:
+class WeightRuntime:
     """Service-time handle returned by :func:`run_unified_startup`."""
 
     def __init__(
@@ -349,7 +349,7 @@ class WeightStackHandle:
             self.state = LoadState.CLOSED
 
 
-def _attach_context(err: WeightStackError, ctx: StartupContext) -> WeightStackError:
+def _attach_context(err: WeightManagementError, ctx: StartupContext) -> WeightManagementError:
     """Fill missing stage and rank context without replacing error details."""
     if err.stage_id is None:
         err.stage_id = getattr(ctx.od_config, "stage_id", None)
@@ -404,7 +404,7 @@ class _Startup:
         self.group = group
         self.state: LoadState | None = None
         self.owner: Any = None
-        self.pending: WeightStackError | None = None
+        self.pending: WeightManagementError | None = None
         self.loader: Loader | None = None
         self.hwm: HostWeightManager | None = None
         self.offloader: Offloader | None = None
@@ -450,7 +450,7 @@ class _Startup:
         try:
             gathered = self.group.exchange(point, message)
             raise_if_any_failed(gathered, self.pending)
-        except WeightStackError as exc:
+        except WeightManagementError as exc:
             raise _attach_context(exc, self.ctx) from exc.__cause__
         return tuple(m.payload for m in gathered)
 
@@ -502,13 +502,13 @@ class _Startup:
             raise cancellation
 
     def construct_modules(self) -> None:
-        """Load the concrete stack only after selecting the unified backend."""
+        """Load the concrete implementations only after selecting the unified backend."""
         try:
             create_loader = import_module(".loader", __package__).create_loader
             create_host_weight_manager = import_module(".host", __package__).create_host_weight_manager
             create_offloader = import_module(".offload", __package__).create_offloader
         except (ImportError, AttributeError) as exc:
-            raise StackUnavailableError(str(exc), fix="use --weight-backend legacy") from exc
+            raise BackendUnavailableError(str(exc), fix="use --weight-backend legacy") from exc
 
         self.loader = create_loader(self.ctx)
         self.hwm = create_host_weight_manager(self.ctx)
@@ -533,7 +533,7 @@ class _Startup:
         )
         try:
             self.topology = assemble_topology(gathered, self.ctx)
-        except WeightStackError as exc:
+        except WeightManagementError as exc:
             raise _attach_context(exc, self.ctx) from exc.__cause__
 
     def plan(self) -> None:
@@ -649,11 +649,11 @@ class _Startup:
         except Exception as exc:
             logger.warning("setup_compile failed (%s); running without compile", exc)
 
-    def handle(self) -> WeightStackHandle:
+    def handle(self) -> WeightRuntime:
         """Return the committed model and runtime as one lifecycle owner."""
         assert self.state is LoadState.COMMITTED
         assert self.model is not None and self.runtime is not None
-        return WeightStackHandle(
+        return WeightRuntime(
             state=self.state,
             model=self.model,
             catalog=self.catalog,
@@ -661,7 +661,7 @@ class _Startup:
         )
 
 
-def run_unified_startup(ctx: StartupContext) -> WeightStackHandle:
+def run_unified_startup(ctx: StartupContext) -> WeightRuntime:
     """Run the unified startup transaction (RFC 01 section 6)."""
     from .group import GroupConfirmation
 

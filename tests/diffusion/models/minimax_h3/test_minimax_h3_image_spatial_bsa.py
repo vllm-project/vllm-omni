@@ -161,54 +161,191 @@ def test_dispatch_keeps_dense_path_for_incompatible_calls():
     with patch.object(FlashAttentionBackend, "supports_packed_mask_free", return_value=True):
         layer._run_packed_attention(q, q, q, **params)
         layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan, gate_compress=q)
-        dense._schedule_configured = True
-        layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
-        dense._schedule_configured = False
-        assert dense.call_count == 3
+        for flag in ("_schedule_configured", "_has_custom_attention"):
+            with patch.object(dense, flag, True):
+                layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
+        with patch.object(dense, "_effective_kv_cache_dtype", return_value=torch.int8):
+            layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
+        assert dense.call_count == 5
+        dense.reset_mock()
         op.assert_not_called()
         layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
         op.assert_called_once()
-        assert dense.call_count == 3
+        dense.assert_not_called()
         op.return_value = q, None
         with pytest.raises(RuntimeError, match="incompatible output"):
             layer._run_packed_attention(q, q, q, **params, image_spatial_bsa=plan)
-        assert dense.call_count == 3
+        dense.assert_not_called()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("last_steps", [True, "2", 1.5, 0, -1, 7])
+def test_reject_invalid_spatial_step_count(tmp_path, mocker, last_steps):
+    """Reject counts outside the checkpoint schedule, even when the keep fraction is omitted."""
+    import json
+
+    from tests.diffusion.models.minimax_h3.test_minimax_h3_image import _RELEASE_PDD
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
+
+    release = {"partition": "image", "tasks": ["t2i"], "pdd_fused_heads": "heads"}
+    index = {"_class_name": "MiniMaxH3ImagePipeline", "_minimax_h3": release}
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD))
+    config = OmniDiffusionConfig(
+        model=str(tmp_path), dtype=torch.bfloat16, additional_config={"npu_h3_image_spatial_last_steps": last_steps}
+    )
+    mocker.patch.object(h3i, "get_local_device", return_value=_CPU)
+    mocker.patch.object(h3i.MiniMaxH3ImagePipeline, "_resolve_model_root", return_value=tmp_path)
+    with pytest.raises(ValueError, match="npu_h3_image_spatial_last_steps"):
+        h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "rule",
+    [
+        None,
+        [],
+        [{"keep": 0.5}],
+        [{"steps": [True], "keep": 0.5}],
+        [{"steps": "0-6", "keep": 0.5}],
+        [{"steps": "0", "layers": [50], "keep": 0.5}],
+        [{"steps": "0", "layers": "2-1", "keep": 0.5}],
+        [{"steps": "2", "layers": "2-999999999", "keep": 0.5}],
+        [{"steps": "0", "layers": [], "keep": 0.5}],
+        [{"steps": "0", "keep": 0.0}],
+        [{"steps": "0", "keep": 0.5, "unknown": True}],
+        [{"steps": "2-4", "keep": 0.5}, {"steps": [3], "layers": [0], "keep": 0.75}],
+    ],
+)
+def test_invalid_spatial_schedule(rule):
+    """Reject out-of-range, ambiguous and malformed step/layer rules."""
+    with pytest.raises(ValueError):
+        bsa.parse_spatial_schedule(rule, 6, 50)
+
+
+@pytest.mark.cpu
+def test_spatial_schedule_layer_budgets():
+    """Keep unselected and rounded-full calls dense. Do not mutate the shared plan."""
+    rules = [
+        {"steps": "1,3", "layers": "0,3-4", "keep": 0.375},
+        {"steps": [3], "layers": [1], "keep": 0.5},
+        {"steps": [4], "keep": 0.9999},
+    ]
+    rows = bsa.parse_spatial_schedule(rules, 6, 5)
+    with patch.object(bsa, "_resolve_op", return_value=Mock()):
+        plan = bsa.ImageSpatialBSA.prepare(_layout(27), 27, 0.375, _CPU)
+    assert plan is not None
+    assert all(plan.for_step(rows[i]) is None for i in (0, 2, 4, 5))
+    first = plan.for_step(rows[1])
+    later = plan.for_step(rows[3])
+    assert first is not None and later is not None
+    assert first.forward_kwargs(1) == {} and later.forward_kwargs(2) == {}
+    assert later.forward_kwargs(1)["image_spatial_bsa"].keep_blocks == 64
+    for index in (0, 3, 4):
+        selected = later.forward_kwargs(index)["image_spatial_bsa"]
+        assert selected.keep_blocks == 48 and selected.order is plan.order and selected.inverse is plan.inverse
+    assert plan.forward_kwargs(2)["image_spatial_bsa"] is plan
+    assert not plan.layer_counts
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("text_len", [27, 128, 129])
+def test_spatial_neighbors_protect_interior_and_edges(text_len):
+    """Protect all eight adjacent tile positions as well as self, without row wrap."""
+    with patch.object(bsa, "_resolve_op", return_value=Mock()):
+        base = bsa.ImageSpatialBSA.prepare(_layout(text_len), text_len, 0.01, _CPU)
+    assert base is not None and base.neighbors is None
+    plan = base.with_neighbors()
+    p = (text_len + 127) // 128
+    assert plan.keep_blocks == p + 9
+    assert plan.neighbors is not None
+    assert not plan.neighbors[p + 7, p + 8]
+    assert plan.neighbors[p + 7, p + 15]
+    assert plan.neighbors[-1].nonzero().flatten().tolist() == [p + i for i in (118, 119, 126, 127)]
+    step = plan.for_step((0.01, 0.375, 1.0))
+    assert step is not None
+    assert step.forward_kwargs(0)["image_spatial_bsa"].keep_blocks == p + 9
+    assert step.forward_kwargs(1)["image_spatial_bsa"].neighbors is plan.neighbors
+    assert step.forward_kwargs(2) == {}
+    q = torch.ones((text_len + 16384, 2, 1))
+    k = torch.arange(q.size(0), dtype=q.dtype)[:, None, None].expand_as(q)
+    actual = bsa._block_mask(q, k, p, plan.keep_blocks, plan.neighbors)
+    assert actual[0, :, :p].all() and actual[0, :, :, :p].all()
+    center = p + 9
+    assert actual[0, 0, center].nonzero().flatten().tolist() == list(range(p)) + [
+        p + i for i in (0, 1, 2, 8, 9, 10, 16, 17, 18)
+    ]
+    assert (actual[0, :, p:].sum(-1) == plan.keep_blocks).all()
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("keep,side,enabled", [(0.95, 256, True), (1.0, 256, False), (0.95, 128, False)])
-def test_a3_image_denoise_routes_spatial_plan(keep, side, enabled):
-    """The six denoise steps share one plan only for an eligible, opted-in request."""
+@pytest.mark.parametrize(
+    "keep,size,extra_args,canvas,last_steps,expected_sparse_steps",
+    [
+        (0.95, 4096, {}, 4096, None, 6),
+        (0.25, 4096, {}, 4096, None, (2, 4)),
+        (0.375, 4096, {}, 4096, 1, 1),
+        (0.5, 4096, {}, 4096, 2, 2),
+        (0.5, 4096, {}, 4096, 6, 6),
+        (1.0, 4096, {}, 4096, 2, 0),
+        (1.0, 4096, {}, 4096, None, 0),
+        (0.95, 2048, {}, 2048, None, 0),
+        (0.95, 2048, {"min_generation_area": 16777216}, 4096, None, 6),
+    ],
+)
+def test_a3_image_denoise_routes_spatial_plan(keep, size, extra_args, canvas, last_steps, expected_sparse_steps):
+    """Route all six steps by the internal canvas, even for a smaller requested image."""
     pytest.importorskip("torch_npu")
     from tests.diffusion.models.minimax_h3.test_minimax_h3_image import _make_stub_denoise_pipeline
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
     device = torch.device("npu", 0)
-    noise = torch.zeros((side * side // 4, 96), device=device)
-    dit = Mock(spec=["attention_execution"], return_value=(torch.zeros_like(noise), None))
+    velocity = torch.zeros(((canvas // 32) ** 2, 96), device=device)
+    dit = Mock(spec=["attention_execution"], return_value=(velocity, None))
     dit.attention_execution.strategy_enabled = False
     pipe = _make_stub_denoise_pipeline(dit)
     pipe.device = device
     pipe.od_config.enforce_eager = True
     pipe._spatial_keep = keep
-    pipe._denoise(
-        hidden=torch.zeros((27, 5120)),
-        text_tags=torch.zeros(27, dtype=torch.long),
-        grids=[],
-        anchors=torch.zeros((0, 96)),
-        target_noise=noise,
-        latent_h=side,
-        latent_w=side,
-        num_steps=6,
+    pipe._spatial_last_steps = last_steps
+    if isinstance(expected_sparse_steps, tuple):
+        rules = [{"steps": list(expected_sparse_steps), "layers": "1-48", "keep": keep}]
+        pipe._spatial_schedule = bsa.parse_spatial_schedule(rules, 6, 50)
+        pipe._spatial_neighbors = True
+    pipe.num_steps = 6
+    pipe.supported_tasks = {"t2i"}
+    pipe.min_generation_area = h3i.MINIMAX_H3_IMAGE_DEFAULT_MIN_GENERATION_AREA
+    pipe._encode_text = Mock(return_value=(torch.zeros((27, 5120)), torch.zeros(27, dtype=torch.long)))
+    params = OmniDiffusionSamplingParams(
+        width=size, height=size, extra_args=extra_args, seed=42, generator_device="cpu", output_type="latent"
     )
+    request = OmniDiffusionRequest(prompt="A lake", sampling_params=params, request_id="spatial-canvas")
+    latent = pipe.forward(DiffusionRequestBatch(requests=[request])).output
+    assert latent.shape[-2:] == (canvas // 16, canvas // 16)
     calls = dit.call_args_list
     assert [call.kwargs["pdd_step"] for call in calls] == list(range(6))
-    if enabled:
-        plan = calls[0].kwargs["image_spatial_bsa"]
+    if isinstance(expected_sparse_steps, tuple):
+        for index, call in enumerate(calls):
+            step_plan = call.kwargs.get("image_spatial_bsa")
+            if index in expected_sparse_steps:
+                assert step_plan is not None and step_plan.neighbors is not None
+                assert step_plan.forward_kwargs(0) == step_plan.forward_kwargs(49) == {}
+                assert step_plan.forward_kwargs(1)["image_spatial_bsa"].keep_blocks == 32
+            else:
+                assert step_plan is None
+        return
+    first = 6 - expected_sparse_steps
+    assert all("image_spatial_bsa" not in call.kwargs for call in calls[:first])
+    if expected_sparse_steps:
+        plan = calls[first].kwargs["image_spatial_bsa"]
         assert isinstance(plan, bsa.ImageSpatialBSA)
-        assert plan.keep_blocks == 123
-        assert all(call.kwargs["image_spatial_bsa"] is plan for call in calls)
-    else:
-        assert all("image_spatial_bsa" not in call.kwargs for call in calls)
+        assert plan.keep_blocks == round(keep * 129)
+        assert all(call.kwargs["image_spatial_bsa"] is plan for call in calls[first:])
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
