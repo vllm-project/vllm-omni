@@ -604,6 +604,12 @@ def test_generation_stage_forces_prefix_caching_off(tmp_path):
         cli_overrides={"enable_prefix_caching": True},
     )
 
+    # The pipeline-wide value must reach the generation stage before
+    # _finalize_engine_args_dict overrides it; otherwise the default False
+    # would make the assertions below pass for the wrong reason.
+    assert stage_init_utils._to_dict(legacy_stages[1].engine_args)["enable_prefix_caching"] is True
+    assert omni_config.stage_by_id(1).cache_config.enable_prefix_caching is True
+
     for stage_id, expected in ((0, True), (1, False)):
         legacy_args = build_legacy_engine_args_dict(legacy_stages[stage_id], model)
         typed_args = build_engine_args_dict_from_omni_stage_config(
