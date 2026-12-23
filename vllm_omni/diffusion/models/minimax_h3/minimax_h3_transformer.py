@@ -781,7 +781,7 @@ class MiniMaxH3FinalLayer(nn.Module):
         h: torch.Tensor,
         pdd_step: int | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Cast and project ``h`` in contiguous FP32 row chunks (0 bit-diff, -75% transient FP32 HBM)."""
+        """Cast and project ``h`` in contiguous FP32 row chunks."""
         t_rows = int(h.shape[0])
         if self.fused_pdd_heads is not None:
             v_stack = self.fused_pdd_heads["video_out.weight"]
@@ -818,6 +818,7 @@ class MiniMaxH3FinalLayer(nn.Module):
                     audio[off:end].copy_(F.linear(h_chunk, a_w, a_b))
                 else:
                     audio[off:end].copy_(self.audio_out(h_chunk)[0])
+            del h_chunk
         return video, audio
 
 
@@ -1373,56 +1374,60 @@ class MiniMaxH3DiTModel(nn.Module):
         self._vp_local_shards: tuple[tuple[torch.Tensor, torch.Tensor], ...] | None = None
 
     def _project_video_patch_local(self, x_rows: torch.Tensor) -> torch.Tensor | None:
-        """Replicate small FP32 ``video_patch_proj`` shards locally under TP > 1.
-
-        ``video_patch_proj`` holds only ~2.06 MB of FP32 parameters across all TP
-        ranks, whereas gathering its ``[M_img, hidden_size]`` FP32 activations
-        transfers up to ~1.76 GB per denoising step before immediately casting to
-        BF16. Gathering the shard weights once and evaluating chunked FP32
-        projections locally avoids the per-step AllGather and transient FP32
-        output buffer with 0 bit-diff.
-        """
+        """Replicate small FP32 ``video_patch_proj`` shards locally under TP > 1."""
         from torch.nn.modules import module as module_hooks
+        from vllm.distributed import get_tp_group
 
         proj = self.video_patch_proj
+        tp_world = get_tensor_model_parallel_world_size()
         if (
-            torch.is_grad_enabled()
+            tp_world <= 1
+            or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
             or proj.bias is None
             or not getattr(proj, "gather_output", True)
-            or getattr(proj, "lora_a_stacked", None)
-            or proj._forward_pre_hooks
-            or proj._forward_hooks
-            or module_hooks._global_forward_pre_hooks
-            or module_hooks._global_forward_hooks
         ):
             return None
-        tp_world = get_tensor_model_parallel_world_size()
-        if tp_world <= 1:
-            return None
+
         device = x_rows.device
         weight = proj.weight
         bias = proj.bias
-        if weight.device != device or bias.device != device or weight.shape[0] * tp_world != self.hidden_size:
-            return None
-        try:
-            sig: tuple[Any, ...] = (
-                device,
-                tp_world,
-                weight.data_ptr(),
-                weight._version,
-                bias.data_ptr(),
-                bias._version,
-            )
-        except RuntimeError:
-            return None
-        shards = getattr(self, "_vp_local_shards", None)
-        if shards is None or getattr(self, "_vp_local_sig", None) != sig:
-            from vllm.distributed import get_tp_group
+        sig: tuple[Any, ...] | None = None
+        local_eligible = (
+            weight.device == device
+            and bias.device == device
+            and weight.shape[0] * tp_world == self.hidden_size
+            and not getattr(proj, "lora_a_stacked", None)
+            and not proj._forward_pre_hooks
+            and not proj._forward_hooks
+            and not module_hooks._global_forward_pre_hooks
+            and not module_hooks._global_forward_hooks
+        )
+        if local_eligible:
+            try:
+                sig = (
+                    device,
+                    tp_world,
+                    weight.data_ptr(),
+                    weight._version,
+                    bias.data_ptr(),
+                    bias._version,
+                )
+            except RuntimeError:
+                local_eligible = False
 
+        shards = getattr(self, "_vp_local_shards", None)
+        local_warm = local_eligible and shards is not None and getattr(self, "_vp_local_sig", None) == sig
+
+        tp_group = get_tp_group()
+        vote = torch.tensor([int(local_eligible), int(local_warm)], dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(vote, group=tp_group.device_group)
+        if int(vote[0].item()) != tp_world:
+            return None
+
+        if int(vote[1].item()) != tp_world:
             w_sh = weight.detach().to(device=device, dtype=_FP32_DTYPE).contiguous()
             b_sh = bias.detach().to(device=device, dtype=_FP32_DTYPE).contiguous()
-            tp_group = get_tp_group()
             w_list = [torch.empty_like(w_sh) for _ in range(tp_world)]
             b_list = [torch.empty_like(b_sh) for _ in range(tp_world)]
             torch.distributed.all_gather(w_list, w_sh, group=tp_group.device_group)
@@ -1430,6 +1435,7 @@ class MiniMaxH3DiTModel(nn.Module):
             shards = tuple((w.contiguous(), b.contiguous()) for w, b in zip(w_list, b_list))
             self._vp_local_shards = shards
             self._vp_local_sig = sig
+
         n_img = int(x_rows.shape[0])
         shard_h = self.hidden_size // tp_world
         video_embed = torch.empty((n_img, self.hidden_size), device=device, dtype=_BF16_DTYPE)

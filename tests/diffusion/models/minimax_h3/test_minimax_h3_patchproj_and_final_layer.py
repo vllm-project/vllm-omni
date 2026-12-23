@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Bit-exact parity and guard checks for local video_patch_proj and chunked FP32 final_layer."""
+"""Parity and distributed route tests for local video_patch_proj and chunked FP32 final_layer."""
 
 from __future__ import annotations
 
+import datetime
+import os
+import socket
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
 
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
@@ -54,10 +59,106 @@ def _make_final_layer(*, with_audio: bool, fused_pdd: bool) -> h3.MiniMaxH3Final
     return layer
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _two_rank_gloo_worker(rank: int, world_size: int, port: int) -> None:
+    import vllm.distributed
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group(
+        backend="gloo",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=15),
+    )
+    try:
+        tp_group = dist.new_group(ranks=[0, 1], backend="gloo")
+        torch.manual_seed(7)
+        hidden = 32
+        patch_dim = 12
+        shard_h = hidden // world_size
+        full_w = torch.randn(hidden, patch_dim, dtype=torch.float32)
+        full_b = torch.randn(hidden, dtype=torch.float32)
+        x_rows = torch.randn(64, patch_dim, dtype=torch.float32)
+
+        w_shards = list(full_w.chunk(world_size, dim=0))
+        b_shards = list(full_b.chunk(world_size, dim=0))
+
+        model = object.__new__(h3.MiniMaxH3DiTModel)
+        torch.nn.Module.__init__(model)
+        model.hidden_size = hidden
+        model.video_patch_proj = _FakeColumnLinear(patch_dim, shard_h, gather_output=True)
+        with torch.no_grad():
+            model.video_patch_proj.weight.copy_(w_shards[rank])
+            model.video_patch_proj.bias.copy_(b_shards[rank])
+
+        orig_get_tp_ws = h3.get_tensor_model_parallel_world_size
+        orig_get_tp_group = vllm.distributed.get_tp_group
+        orig_all_gather = dist.all_gather
+        gather_calls = 0
+
+        def counting_all_gather(tensor_list, tensor, group=None, async_op=False):
+            nonlocal gather_calls
+            gather_calls += 1
+            return orig_all_gather(tensor_list, tensor, group=group, async_op=async_op)
+
+        h3.get_tensor_model_parallel_world_size = lambda: world_size
+        vllm.distributed.get_tp_group = lambda: SimpleNamespace(device_group=tp_group)
+        dist.all_gather = counting_all_gather
+        try:
+            expected_init = torch.cat(
+                [F.linear(x_rows, wi, bi).to(torch.bfloat16) for wi, bi in zip(w_shards, b_shards)],
+                dim=1,
+            )
+            with torch.no_grad():
+                out1 = model._project_video_patch_local(x_rows)
+                assert out1 is not None and torch.equal(out1, expected_init)
+                assert gather_calls == 2
+
+                out2 = model._project_video_patch_local(x_rows)
+                assert out2 is not None and torch.equal(out2, expected_init)
+                assert gather_calls == 2
+
+                if rank == 0:
+                    model.video_patch_proj.weight.add_(0.25)
+                w_shards[0] = w_shards[0] + 0.25
+                expected_mut = torch.cat(
+                    [F.linear(x_rows, wi, bi).to(torch.bfloat16) for wi, bi in zip(w_shards, b_shards)],
+                    dim=1,
+                )
+                out3 = model._project_video_patch_local(x_rows)
+                assert out3 is not None and torch.equal(out3, expected_mut)
+                assert gather_calls == 4
+
+                handle = model.video_patch_proj.register_forward_hook(lambda m, args, out: out) if rank == 0 else None
+                try:
+                    out4 = model._project_video_patch_local(x_rows)
+                    assert out4 is None
+                    assert gather_calls == 4
+                finally:
+                    if handle is not None:
+                        handle.remove()
+
+                out5 = model._project_video_patch_local(x_rows)
+                assert out5 is not None and torch.equal(out5, expected_mut)
+                assert gather_calls == 4
+        finally:
+            h3.get_tensor_model_parallel_world_size = orig_get_tp_ws
+            vllm.distributed.get_tp_group = orig_get_tp_group
+            dist.all_gather = orig_all_gather
+    finally:
+        dist.destroy_process_group()
+
+
 @pytest.mark.parametrize("t_rows", [4096, 4099])
 @pytest.mark.parametrize("with_audio", [False, True])
 @pytest.mark.parametrize("fused_pdd", [False, True])
-def test_final_layer_chunked_fp32_matches_unchunked_bit_exact(t_rows: int, with_audio: bool, fused_pdd: bool) -> None:
+def test_final_layer_chunked_fp32_matches_unchunked(t_rows: int, with_audio: bool, fused_pdd: bool) -> None:
     torch.manual_seed(0)
     layer = _make_final_layer(with_audio=with_audio, fused_pdd=fused_pdd)
     h_bf16 = torch.randn(t_rows, 16, dtype=torch.bfloat16)
@@ -90,7 +191,7 @@ def test_final_layer_chunked_fp32_validates_pdd_step() -> None:
 
 @pytest.mark.parametrize("tp_world", [2, 4])
 @pytest.mark.parametrize("n_img", [64, 17000])
-def test_local_video_patch_proj_matches_full_fp32_bit_exact_and_caches(
+def test_local_video_patch_proj_matches_full_fp32_and_caches(
     monkeypatch: pytest.MonkeyPatch,
     tp_world: int,
     n_img: int,
@@ -116,6 +217,9 @@ def test_local_video_patch_proj_matches_full_fp32_bit_exact_and_caches(
 
     gather_calls = 0
 
+    def fake_all_reduce(tensor, group=None):
+        tensor.mul_(tp_world)
+
     def fake_all_gather(out_list, tensor, group=None):
         nonlocal gather_calls
         gather_calls += 1
@@ -125,6 +229,7 @@ def test_local_video_patch_proj_matches_full_fp32_bit_exact_and_caches(
 
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: tp_world)
     monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(device_group="tp"))
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
     monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
 
     x_rows = torch.randn(n_img, patch_dim, dtype=torch.float32)
@@ -138,15 +243,13 @@ def test_local_video_patch_proj_matches_full_fp32_bit_exact_and_caches(
         assert out1 is not None
         assert out1.dtype == torch.bfloat16
         assert torch.equal(out1, expected)
-        assert gather_calls == 2  # weight + bias once
+        assert gather_calls == 2
 
-        # Second call reuses cached local shards with 0 collectives.
         out2 = model._project_video_patch_local(x_rows)
         assert out2 is not None
         assert torch.equal(out2, expected)
         assert gather_calls == 2
 
-        # Weight update invalidates cache via tensor version and refreshes shards.
         w_shards[0] = w_shards[0] + 0.25
         model.video_patch_proj.weight.add_(0.25)
         expected_updated = torch.cat(
@@ -160,32 +263,37 @@ def test_local_video_patch_proj_matches_full_fp32_bit_exact_and_caches(
 
 
 def test_local_video_patch_proj_guards_tp1_grad_compile_and_hooks(monkeypatch: pytest.MonkeyPatch) -> None:
+    import vllm.distributed
+
     model = object.__new__(h3.MiniMaxH3DiTModel)
     torch.nn.Module.__init__(model)
     model.hidden_size = 32
     model.video_patch_proj = _FakeColumnLinear(12, 16, gather_output=True)
     x_rows = torch.randn(8, 12, dtype=torch.float32)
 
-    # TP1 bypass
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
     with torch.no_grad():
         assert model._project_video_patch_local(x_rows) is None
 
-    # Grad bypass under TP2
     monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(vllm.distributed, "get_tp_group", lambda: SimpleNamespace(device_group="tp"))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, group=None: tensor.mul_(2))
     with torch.enable_grad():
         assert model._project_video_patch_local(x_rows) is None
 
-    # Compile bypass
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     with torch.no_grad():
         assert model._project_video_patch_local(x_rows) is None
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
 
-    # Forward hook bypass
     handle = model.video_patch_proj.register_forward_hook(lambda m, args, out: out)
     try:
         with torch.no_grad():
             assert model._project_video_patch_local(x_rows) is None
     finally:
         handle.remove()
+
+
+def test_local_video_patch_proj_two_rank_gloo_route_and_invalidation() -> None:
+    port = _free_port()
+    mp.spawn(_two_rank_gloo_worker, args=(2, port), nprocs=2, join=True)
