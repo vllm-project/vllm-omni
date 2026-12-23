@@ -1,0 +1,39 @@
+pipeline: minicpmo_5_5
+async_chunk: false
+session_mode: duplex
+duplex_session:
+  max_sessions: 8
+  max_pending_output_bytes_per_session: 8388608
+
+trust_remote_code: true
+enable_prefix_caching: false
+dtype: bfloat16
+
+stages:
+  - stage_id: 0
+    max_num_seqs: 8
+    max_model_len: 98304
+    enable_flashinfer_autotune: false
+    max_num_batched_tokens: 8192
+    gpu_memory_utilization: 0.9
+    enforce_eager: true
+    compilation_config:
+      custom_ops:
+        - all
+    async_scheduling: false
+    mamba_ssm_cache_dtype: float32
+    tensor_parallel_size: 2
+    mm_encoder_tp_mode: data
+    attention_config:
+      flash_attn_version: 2
+    devices: "0,1"
+    limit_mm_per_prompt:
+      image: 1
+      audio: 1
+    default_sampling_params:
+      temperature: 0.7
+      top_p: 0.8
+      top_k: 100
+      max_tokens: 20
+      repetition_penalty: 1.05
+      detokenize: true

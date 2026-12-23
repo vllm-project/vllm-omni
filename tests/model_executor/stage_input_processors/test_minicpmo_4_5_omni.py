@@ -427,6 +427,34 @@ def _native_handoff(source):
     return llm2tts([source], prompt=[{}], _streaming_context=context)[0]["model_intermediate_buffer"]
 
 
+@pytest.mark.parametrize("content,suffix", [([], 1), ([21], 1), ([21, 9310], 2)])
+def test_o5_talker_keeps_one_codec_unit_per_handoff(content, suffix):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        _DRAIN_NONE,
+        _native_duplex_chunk_budget,
+        _turn_end_drain_kind,
+    )
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import llm2tts as o55_handoff
+
+    source, _ = _native_source(
+        prompt_ids=[101, 102],
+        output_ids=[9304, *content, 9308],
+        row_ids=[101, 102, 9304, *content],
+    )
+    context = StreamingInputState(
+        bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}},
+        source_token_decoder=lambda ids, **_: "unfinished" if 21 in ids else "",
+    )
+    prompt = o55_handoff([source], prompt=[{}], _streaming_context=context)[0]
+    meta = prompt["model_intermediate_buffer"]["meta"]
+    assert meta["turn_end"] is (suffix == 2)
+    assert meta["next_stage_prompt_len"] == len(prompt["prompt_token_ids"]) == len(content) + suffix
+    assert meta["next_stage_generation_tokens"] == 26
+    assert _native_duplex_chunk_budget(meta) == (26, 0)
+    assert _turn_end_drain_kind(True, meta) == _DRAIN_NONE
+    assert _native_duplex_chunk_budget({**meta, "turn_start": False}) == (26, 0 if suffix == 2 else 26)
+
+
 def test_native_duplex_packs_condition_rows_and_voice_reference() -> None:
     source, latent = _native_source(
         prompt_ids=[101, 102],

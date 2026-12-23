@@ -1,0 +1,312 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
+from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY, DuplexOptions
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin, frame_grid, vision_slots
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_pipeline():
+    pipeline = OMNI_PIPELINES["minicpmo_5_5"]
+    cfg = SimpleNamespace(text_model_type="qwen3_5_moe_text")
+    assert pipeline.hf_config_predicate(cfg)
+    assert not pipeline.hf_config_predicate(SimpleNamespace(text_model_type="qwen3"))
+    assert {"MiniCPMO", "MiniCPMO5_5"}.issubset(pipeline.hf_architectures)
+    deploy = load_deploy_config(get_deploy_config_path("minicpmo_5_5.yaml"))
+    assert len(merge_pipeline_deploy(pipeline, deploy)) == 1
+
+
+def test_canvas_chunked_prefill_and_decode():
+    assert vision_slots(frame_grid(448, 448)) == 66
+    assert vision_slots(frame_grid(1280, 720)) == 68
+    canvas = Canvas.build(10, 0, [1, 2, 0, 0, 0, 0, 3, 1], [(8, 8)], 2, 3)
+    expected = torch.tensor(
+        [[10, 11, 11, 11, 11, 11, 11, 14], [10, 10, 11, 11, 12, 12, 13, 14], [10, 10, 11, 12, 11, 12, 13, 14]]
+    )
+    assert torch.equal(torch.cat([canvas.slice(10, 3), canvas.slice(13, 5)], dim=1), expected)
+    assert canvas.slice(18, 1).tolist() == [[15]] * 3
+    assert Canvas.build(19, canvas.delta, [4], [], 2, 3).positions.tolist() == [[16]] * 3
+    with pytest.raises(ValueError, match="grid"):
+        Canvas.build(1, 0, [2, 0, 3], [(8, 8)], 2, 3)
+
+
+@pytest.mark.parametrize("slots", [True, False])
+def test_append_is_repeatable_and_isolated(slots):
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    runtime = {
+        OPTIONS_KEY: DuplexOptions(slot_protocol=slots, force_listen_count=1).model_dump(),
+        "duplex_first_append_context_tokens": 5,
+    }
+
+    def plan(seq, sid):
+        return plugin.plan_append(
+            request_id=sid,
+            fence=DuplexFence(sid, turn_id=1),
+            session_config={"extra_body": {"force_listen_count": 1}},
+            runtime_config=runtime,
+            seq=seq,
+            turn_seq=1,
+            payload={"audio": bytes(64000), "format": "pcm_f32le"},
+            final=False,
+            sampling_params=None,
+        ).prompt
+
+    for seq, sid in [(1, "A"), (1, "B"), (1, "A"), (2, "A"), (1, "A")]:
+        prompt = plan(seq, sid)
+        info = prompt["model_intermediate_buffer"]["duplex"]
+        expected = 16 + 3 * slots if seq == 1 else 13 + 4 * slots
+        assert len(prompt["prompt_token_ids"]) == info["scheduler_token_budget"] == expected
+        assert bool(info["payload"].get("force_listen")) == (seq == 1)
+
+
+@pytest.mark.parametrize("mode", ["basic", "context"])
+async def test_reject_sliding_window_at_creation(mode):
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    config = DuplexSessionConfig(modalities=("text",), extra_body={"sliding_window_mode": mode})
+    with pytest.raises(DuplexRuntimeConfigError) as exc:
+        await plugin.prepare_runtime_config(config)
+    assert exc.value.code == "unsupported_sliding_window"
+
+
+@pytest.mark.parametrize("slots", [True, False])
+async def test_session_framing_is_fixed_at_creation(slots):
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    config = DuplexSessionConfig(modalities=("text",), extra_body={"slot_protocol": slots})
+    runtime = await plugin.prepare_runtime_config(config)
+    assert runtime["duplex_window_config"]["sliding_window_mode"] == "off"
+    assert plugin.runtime_config_for_update(config, runtime)[OPTIONS_KEY]["slot_protocol"] is slots
+
+    update = DuplexSessionConfig(extra_body={"slot_protocol": not slots})
+    with pytest.raises(DuplexRuntimeConfigError) as exc:
+        plugin.runtime_config_for_update(update, runtime)
+    assert exc.value.code == "slot_protocol_update_unsupported"
+    assert runtime[OPTIONS_KEY]["slot_protocol"] is slots
+
+
+async def test_bad_option_update_reports_a_client_error():
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    runtime = await plugin.prepare_runtime_config(DuplexSessionConfig(modalities=("text",)))
+    with pytest.raises(DuplexRuntimeConfigError, match="ls_speak_threshold"):
+        plugin.runtime_config_for_update(DuplexSessionConfig(extra_body={"ls_speak_threshold": 1.1}), runtime)
+    with pytest.raises(DuplexRuntimeConfigError, match="sampling_dtype"):
+        plugin.runtime_config_for_update(DuplexSessionConfig(extra_body={"sampling_dtype": "int8"}), runtime)
+    assert runtime[OPTIONS_KEY]["ls_speak_threshold"] == 0.3
+
+
+def test_media_only_input_capabilities():
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    capabilities = plugin.capabilities(max_sessions=2)
+    assert capabilities.accepts_input_modality("audio")
+    assert capabilities.accepts_input_modality("video")
+    assert not capabilities.accepts_input_modality("text")
+    assert not capabilities.supports_chat_completions
+
+
+async def test_session_sampling_overrides_and_reset():
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    config = DuplexSessionConfig(modalities=("text",), top_k=7, top_p=0.75)
+    runtime = await plugin.prepare_runtime_config(config)
+
+    def check(runtime, k, p):
+        for values in (runtime[OPTIONS_KEY], runtime["duplex_stage_sampling_params"]["0"]):
+            assert (values["top_k"], values["top_p"]) == (k, p)
+
+    check(runtime, 7, 0.75)
+    config.apply_realtime_update({"top_p": 0.6})
+    runtime = plugin.runtime_config_for_update(config, runtime)
+    check(runtime, 7, 0.6)
+    config.apply_realtime_update({"top_k": None, "top_p": None})
+    runtime = plugin.runtime_config_for_update(config, runtime)
+    check(runtime, 100, 0.8)
+    config.apply_realtime_update({"top_k": 4, "extra_body": {"top_k": 3, "top_p": 0.9}})
+    check(plugin.runtime_config_for_update(config, runtime), 4, 0.9)
+
+
+def test_session_update_preserves_other_parameters():
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    original = DuplexOptions(sampling_dtype="float32", ls_decision_mode="binary_sample", slot_protocol=False, top_k=5)
+    runtime = {
+        OPTIONS_KEY: original.model_dump(),
+        "duplex_window_config": {},
+        "duplex_listen_prob_scale": 1.0,
+        "duplex_listen_top_k": 0,
+    }
+    new = plugin.runtime_config_for_update(DuplexSessionConfig(top_k=5, extra_body={"top_p": 0.6}), runtime)
+    assert new[OPTIONS_KEY] == {**original.model_dump(), "top_p": 0.6}
+    assert new["duplex_stage_sampling_params"]["0"]["top_k"] == 5
+    assert runtime[OPTIONS_KEY] == original.model_dump()
+
+
+@pytest.mark.parametrize("mode", ["binary", "binary_sample"])
+def test_decision_masks_and_invalid_logits(mode):
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    opts = DuplexOptions(ls_decision_mode=mode, temperature=0)
+    for a, b in [(float("nan"), 1), (1, torch.inf), (-torch.inf, -torch.inf)]:
+        with pytest.raises(FloatingPointError):
+            sampler.decision(torch.tensor([a, b]), opts, [], None)
+    assert sampler.decision(torch.tensor([-torch.inf, 1]), opts, [], None) == 1
+    assert sampler.decision(torch.tensor([1, -torch.inf]), opts, [], None) == 0
+    assert sampler.text(torch.tensor([6.0, 5.0, 1.0, 2.0, 4.0, 3.0]), opts, [], (4,), None) == 5
+
+
+def test_speak_threshold_preserves_python_precision():
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    logits = torch.zeros(2)
+    assert sampler.decision(logits, DuplexOptions(ls_speak_threshold=0.5 - 1e-9), [], None) == sampler.speak
+    assert sampler.decision(logits, DuplexOptions(ls_speak_threshold=0.5), [], None) == sampler.listen
+    fp32 = DuplexOptions(sampling_dtype="float32", ls_speak_threshold=0.5 - 1e-9)
+    assert sampler.decision(logits, fp32, [], None) == sampler.listen
+
+
+@pytest.fixture
+def sampling_draws(monkeypatch):
+    draws = []
+
+    def capture(probs, num_samples, *, generator):
+        draws.append(probs)
+        return torch.tensor([3])
+
+    monkeypatch.setattr(torch, "multinomial", capture)
+    return draws
+
+
+@pytest.mark.parametrize("dtype,expected", [(torch.bfloat16, [3, 4, 5]), (torch.float32, [3, 4])])
+def test_text_top_p_uses_lm_head_precision(sampling_draws, dtype, expected):
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    logits = torch.tensor([1, 1, -1, 0, -3 / 32, -17 / 32], dtype=dtype)
+    sampler.text(logits, DuplexOptions(), [], (), None)
+    boundary, text = sampling_draws
+    assert boundary.dtype == text.dtype == dtype
+    assert boundary[sampler.chunk_eos] > 0
+    assert text.nonzero().flatten().tolist() == expected
+
+
+def test_float32_sampling_upcasts_both_draws(sampling_draws):
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    logits = torch.tensor([1, 1, -1, 0, -3 / 32, -17 / 32], dtype=torch.bfloat16)
+    sampler.text(logits, DuplexOptions(sampling_dtype="float32"), [], (), None)
+    boundary, text = sampling_draws
+    assert boundary.dtype == text.dtype == torch.float32
+    assert text.nonzero().flatten().tolist() == [3, 4]
+
+
+def test_text_top_k_includes_tied_tokens(sampling_draws):
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    logits = torch.tensor([0.0, 0.0, -1.0, 1.0, 1.0, 0.0])
+    sampler.text(logits, DuplexOptions(top_k=1), [], (), None)
+    assert sampling_draws[-1].tolist() == [0, 0, 0, 0.5, 0.5, 0]
+    sampling_draws.clear()
+    fp32 = DuplexOptions(top_k=1, sampling_dtype="float32")
+    assert sampler.text(logits, fp32, [], (), None) == 3
+    assert len(sampling_draws) == 1
+
+
+@pytest.mark.parametrize("audio", [False, True])
+def test_deployment_modalities(audio):
+    name = "minicpmo_5_5_audio" if audio else "minicpmo_5_5"
+    pipeline = OMNI_PIPELINES[name]
+    deploy = load_deploy_config(get_deploy_config_path(name + ".yaml"))
+    stages = merge_pipeline_deploy(pipeline, deploy)
+    assert len(stages) == (3 if audio else 1)
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    plugin.configure_pipeline(pipeline)
+    caps = plugin.deployment_capabilities(max_sessions=1)
+    assert caps.emits_audio == audio
+    assert not caps.supports_action_capture
+    assert not caps.supports_chat_completions
+
+
+@pytest.mark.parametrize("prefix", [True, False])
+def test_vocoder_settings_survive_pipeline_merge(prefix, tmp_path):
+    name = "minicpmo_5_5_audio"
+    config = get_deploy_config_path(name + ".yaml")
+    with open(config) as f:
+        yaml = f.read()
+    local = tmp_path / "duplex.yaml"
+    local.write_text(yaml.replace("tts_silence_prefix: true", f"tts_silence_prefix: {str(prefix).lower()}"))
+    stages = merge_pipeline_deploy(OMNI_PIPELINES[name], load_deploy_config(str(local)))
+    assert stages[2].yaml_engine_args["additional_config"]["tts_silence_prefix"] is prefix
+
+
+@pytest.mark.parametrize("width,height", [(480, 640), (640, 480), (1280, 720)])
+def test_video_matches_checkpoint_patch_order(width, height):
+    import numpy as np
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import prepare_frame
+
+    image = Image.fromarray(np.random.default_rng(0).integers(256, size=(height, width, 3), dtype=np.uint8))
+    frame = prepare_frame(image)
+    rows, cols = frame_grid(width, height)
+    assert frame["tgt_sizes"][0].tolist() == [[rows, cols]]
+    resampled = image.resize((cols * 14, rows * 14), Image.Resampling.BICUBIC)
+    pixels = torch.tensor(np.asarray(resampled), dtype=torch.float32).permute(2, 0, 1)
+    patches = torch.nn.functional.unfold((pixels / 255 - 0.5) / 0.5, kernel_size=14, stride=14)
+    expected = patches.reshape(3, 14, 14, -1).transpose(2, 3).reshape(3, 14, -1)
+    assert torch.equal(frame["pixel_values"][0][0], expected)
+
+
+def test_turn_penalty_precedes_chunk_end_draw():
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    logits = torch.tensor([0.0, 0.0, 2.0, 3.0, 1.0])
+    options = DuplexOptions(temperature=0, length_penalty=2)
+    assert sampler.text(logits, options, [], (), None) == sampler.chunk_eos
+    assert logits[sampler.turn_eos] == 3.0
+
+
+def test_positions_follow_checkpoint_buckets_with_padded_grids():
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.vision import DuplexVisionEmbeddings
+
+    grids = torch.tensor([[36, 28], [24, 44], [32, 32]])
+    valid = torch.arange(1056) < grids.prod(1, keepdim=True)
+    positions = DuplexVisionEmbeddings.get_position_ids(
+        SimpleNamespace(num_patches_per_side=70), valid[:, None, :], grids
+    )
+    boundaries = torch.arange(1 / 70, 1.0, 1 / 70)
+    for mask, (h, w), ids in zip(valid, grids, positions):
+        y = torch.bucketize(torch.arange(0, 1 - 1e-6, 1 / h), boundaries, right=True)
+        x = torch.bucketize(torch.arange(0, 1 - 1e-6, 1 / w), boundaries, right=True)
+        assert torch.equal(ids[mask], (y[:, None] * 70 + x).flatten())
+        assert not ids[~mask].any()
+
+
+@pytest.mark.parametrize(
+    "ids, expected",
+    [
+        ([90, 1, 3, 8, 4, 3, 9, 4, 7], [90, 1, 11, 3, 8, 4, 3, 9, 4, 12, 13, 7, 14, 15]),
+        ([5, 2, 1, 7, 7], [5, 16, 2, 1, 13, 7, 7, 14, 15]),
+        ([5, 2, 1, 3, 8, 4], [5, 16, 2, 1, 11, 3, 8, 4, 12, 15]),
+    ],
+)
+def test_slot_boundaries_preserve_embeddings(ids, expected):
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex.stage0 import (
+        DuplexSlotTokenIds,
+        MiniCPMO55Stage0DuplexRuntime,
+    )
+
+    runtime = object.__new__(MiniCPMO55Stage0DuplexRuntime)
+    runtime.unit_token_id, runtime.unit_end_token_id = 1, 2
+    runtime.image_start_token_id, runtime.image_end_token_id = 3, 4
+    runtime.slot_ids = DuplexSlotTokenIds(11, 12, 13, 14, 15, 16)
+    runtime._embed_token = lambda token: torch.tensor([[token]])
+    embeds = torch.tensor(ids).view(-1, 1)
+    state = SimpleNamespace(prepared_inputs_embeds=embeds, prepared_result={})
+    result = runtime._insert_slot_tokens({"input_token_ids": ids, "inputs_embeds": embeds}, state)
+    assert result["input_token_ids"] == expected == state.prepared_input_token_ids
+    assert result["inputs_embeds"].flatten().tolist() == expected
+    assert state.prepared_inputs_embeds is result["inputs_embeds"]
+    assert state.prepared_result["num_input_tokens"] == len(expected)

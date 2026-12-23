@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """MiniCPM-o 4.5 Thinker-to-Talker and Talker-to-Code2Wav bridges."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import torch
@@ -302,6 +302,8 @@ def tts2code2wav_async_chunk(
     multimodal_output: Any,
     request: Any,
     is_finished: bool = False,
+    *,
+    unit_aligned: bool = False,
 ) -> OmniPayloadStruct | None:
     """Stream request-owned MiniCPM-o codec windows to Code2Wav."""
     external_id = getattr(request, "external_req_id", None)
@@ -448,7 +450,9 @@ def tts2code2wav_async_chunk(
         last_chunk = bool(flush_pending and live_turn_end)
     else:
         last_chunk = bool(flush_pending and (not native_duplex or turn_end or speech_flush))
-    if not flush_pending and len(pending) < chunk_frames:
+    if unit_aligned:
+        left_context_frames = 0
+    if not flush_pending and (unit_aligned or len(pending) < chunk_frames):
         return None
 
     # Native duplex may hold a sub-minimum tail across a segment boundary until
@@ -456,7 +460,11 @@ def tts2code2wav_async_chunk(
     # next unit, so holding that tail would strand it until more codes arrive
     # (or lose it on abort).
     hold_short_unit = (
-        native_duplex and flush_pending and not last_chunk and 0 < len(pending) < _MINICPMO45_MIN_STREAM_BODY_FRAMES
+        not unit_aligned
+        and native_duplex
+        and flush_pending
+        and not last_chunk
+        and 0 < len(pending) < _MINICPMO45_MIN_STREAM_BODY_FRAMES
     )
     new_token_count = 0 if hold_short_unit else (len(pending) if flush_pending else chunk_frames)
     new_codes = pending[:new_token_count]
@@ -758,6 +766,7 @@ def _native_duplex_segment_output_ids(
     *,
     request_id: str,
     special_token_ids: Mapping[str, int] | None = None,
+    spoken_tokens: Callable[[list[int]], list[int]] | None = None,
 ) -> tuple[list[int], str, bool]:
     """Slice the cumulative thinker output down to the current segment.
 
@@ -794,6 +803,11 @@ def _native_duplex_segment_output_ids(
             sent_len = 0
     turn_start = sent_len == 0 or previous_turn_id != turn_id
     segment_ids = output_ids[sent_len:]
+    if spoken_tokens is not None:
+        spoken = spoken_tokens(segment_ids)
+        if spoken != segment_ids:
+            output_text = ""  # The cumulative text can include private tool calls.
+        segment_ids = spoken
     decoded_segment_text = _decode_native_duplex_token_ids(
         segment_ids,
         streaming_context,
@@ -1149,6 +1163,9 @@ def llm2tts(
     prompt: OmniTokensPrompt | TextPrompt = None,
     requires_multimodal_data: bool = False,
     _streaming_context=None,
+    *,
+    unit_aligned: bool = False,
+    spoken_tokens: Callable[[list[int]], list[int]] | None = None,
 ):
     """Build Talker conditioning for ordinary and full-duplex streaming."""
     if not source_outputs:
@@ -1229,6 +1246,7 @@ def llm2tts(
                 _streaming_context,
                 request_id=str(llm_output.request_id),
                 special_token_ids=special_token_ids,
+                spoken_tokens=spoken_tokens,
             )
         else:
             cumulative_text = getattr(output, "cumulative_text", None)
@@ -1493,6 +1511,8 @@ def llm2tts(
                 # only a condition ending in EOS closes the turn.
                 meta["turn_eos_token_id"] = int(turn_eos_id)
             meta["turn_start"] = native_turn_start or speech_restart
+            if unit_aligned:
+                meta["unit_aligned"] = True
             meta[SPEECH_FLUSH_KEY] = speech_flush
             # Delegation text must reach the parser even when a mixed speech
             # unit samples codec EOS before producing its first audio frame.
@@ -1538,6 +1558,8 @@ def llm2tts(
             if speech_flush:
                 # Venus drains existing speech using only <audio_bos>.
                 condition_suffix_length = 1
+            elif unit_aligned and is_native_duplex_handoff:
+                condition_suffix_length = 2 if native_turn_end_handoff else 1
             elif is_native_duplex_handoff and handoff_ids:
                 condition_suffix_length = 2 if turn_text_ends_sentence else 1
             else:
@@ -1553,7 +1575,7 @@ def llm2tts(
             if is_native_duplex_handoff:
                 handoff_meta["next_stage_generation_tokens"] = (
                     MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS
-                    if native_turn_end_handoff and not speech_flush
+                    if native_turn_end_handoff and not speech_flush and not unit_aligned
                     else MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK
                 )
                 bridge_states = getattr(_streaming_context, "bridge_states", None)

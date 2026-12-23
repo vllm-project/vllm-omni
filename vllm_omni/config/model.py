@@ -13,6 +13,7 @@ from vllm.config.utils import CompileFactors, config
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import (
     get_hf_text_config,
+    uses_mrope,
 )
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
@@ -261,13 +262,10 @@ class OmniModelConfig(ModelConfig):
 
     @property
     def uses_mrope(self) -> bool:
-        if self.hf_config_name is not None:
-            # talker_config/thinker_config/etc
-            stage_config = getattr(self.hf_config, self.hf_config_name, None)
-            if stage_config is None:
-                # The config itself is the stage (a standalone stage cls, or a checkpoint
-                # upstream unwrapped to the bare thinker config): use its own text config.
-                return super().uses_mrope
+        if self.hf_config_name:
+            stage = getattr(self.hf_config, self.hf_config_name, None)
+            if isinstance(stage, PretrainedConfig):
+                return uses_mrope(stage)
         return super().uses_mrope
 
     @property

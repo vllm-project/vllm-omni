@@ -566,6 +566,43 @@ def test_glm_tts_stage0_reuses_encoder_embeds(monkeypatch):
     assert state._static_inputs_embeds is state.encoder_runner.inputs_embeds
 
 
+def test_streaming_mrope_updates_only_scheduled_request_positions():
+    state = _make_state(max_num_reqs=2, has_preprocess=True)
+    _add(state, "image", 0)
+    _add(state, "plain", 1)
+    batch = _DummyInputBatch([1, 0], num_computed_tokens_cpu=[1, 0], req_ids=["plain", "image"])
+    batch.num_scheduled_tokens = [1, 2]
+    positions = torch.full((3, 4), -1)
+    frame = torch.tensor([[8, 8], [8, 9], [8, 8]])
+
+    def preprocess(ids, embeds, **kwargs):
+        return ids, embeds, {"mrope_positions": frame} if len(ids) == 2 else {}
+
+    state.model.preprocess = preprocess
+    inputs = {"input_ids": torch.arange(4), "inputs_embeds": torch.zeros(4, 4), "positions": positions}
+    state.run_preprocess(batch, inputs)
+    assert torch.equal(positions[:, 1:3], frame)
+    assert (positions[:, [0, 3]] == -1).all()
+    assert "mrope_positions" not in state.intermediate_buffer.buffers[0]
+
+
+@pytest.mark.parametrize("shape", [(3, 2), (1, 1)])
+def test_streaming_mrope_rejects_mismatched_slice_before_copy(shape):
+    state = _make_state(max_num_reqs=1, has_preprocess=True)
+    _add(state, "image", 0)
+    batch = _DummyInputBatch([0], num_computed_tokens_cpu=[0], req_ids=["image"])
+    positions = torch.full((3, 2), -1)
+
+    def preprocess(ids, embeds, **kwargs):
+        return ids, embeds, {"mrope_positions": torch.zeros(shape)}
+
+    state.model.preprocess = preprocess
+    inputs = {"input_ids": torch.arange(2), "inputs_embeds": torch.zeros(2, 4), "positions": positions}
+    with pytest.raises(ValueError, match="scheduled request slice"):
+        state.run_preprocess(batch, inputs)
+    assert (positions == -1).all()
+
+
 def test_run_preprocess_carries_each_requests_own_failure_reason() -> None:
     from vllm_omni.model_executor.models.glm_tts.glm_tts import GLMTTSForConditionalGeneration
 

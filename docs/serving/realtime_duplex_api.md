@@ -543,6 +543,107 @@ Successful `response.done` events establish protocol completion, not correct
 recognition or complete sentences. This overlay is a comparison tool, not a
 confirmed fix for recognition errors or post-commit drain timeouts.
 
+### MiniCPM-o 5.5
+
+Use a vLLM build that provides `vllm.model_executor.models.minicpmo5_5.MiniCPMO5_5`.
+Set `MODEL_PATH` to a checkpoint with
+`text_model_type="qwen3_5_moe_text"`. The Thinker-only profile uses two GPUs
+and returns text over the duplex endpoint.
+
+```bash
+vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
+    --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml
+```
+
+In the [client example](#open-a-session), pass the served model name to
+`DuplexClient` and use `create_duplex_session_config(modalities=("text",))`.
+This deployment supports realtime duplex only. Send 16 kHz audio in
+one-second units. Each unit can include a video frame. The session accepts
+audio and video inputs. It rejects `input.text.append`.
+The deployment uses unsliced frames with 16x downsampling and Canvas M-RoPE.
+Keep a session within the configured context length. Sliding-window eviction
+is disabled for the hybrid attention and recurrent state. Omit
+`sliding_window_mode` or set it to `"off"`. The session uses the checkpoint's
+`duplex_slot_protocol` setting by default. If you override `slot_protocol`
+in `extra_body`, set it at session creation. It controls the boundary tokens
+between consecutive units and must stay constant for the session.
+
+By default, a free decision starts speech when the probability of Speak
+among Listen and Speak exceeds 0.3. An unfinished turn continues speaking
+until turn EOS. Set `ls_speak_threshold`, `force_listen_count` or
+`max_new_speak_tokens_per_chunk` in the session's `extra_body` to customize
+this behavior. The token budget includes the decision and chunk terminator.
+
+Set `top_k` and `top_p` on the session. Non-null session values take
+precedence over the same keys in `extra_body`. Clearing a field with
+`null` restores the corresponding `extra_body` value or the model default
+(`top_k=100`, `top_p=0.8`).
+
+The session option `extra_body.sampling_dtype` defaults to `"model"`.
+It preserves the LM head dtype for chunk termination and text sampling,
+including top-p filtering, and retains ties at the top-k cutoff.
+Set it to `"float32"` for compatibility with the previous sampler, which
+upcasts both draws and uses greedy text selection at `top_k=1`.
+Both modes compute Listen/Speak probabilities in FP32. The default uses
+the Python threshold, while compatibility mode rounds it to FP32.
+
+To enable function calling, declare `tools` when creating the session.
+Use the checkpoint's trusted `fc_protocol.py` and keep the slot protocol
+enabled. The tool list stays fixed for the session. For example, include
+these fields in the session payload.
+
+```json
+{
+  "instructions": "Use the lookup tool to answer questions about orders.",
+  "tools": [{
+    "type": "function",
+    "name": "lookup",
+    "description": "Look up an order by ID.",
+    "parameters": {
+      "type": "object",
+      "properties": {"order_id": {"type": "string"}},
+      "required": ["order_id"]
+    }
+  }]
+}
+```
+
+On `response.output_item.done`, check for an item of type `function_call`.
+Validate the name and JSON arguments before running the function. Send a
+string result with `await client.send_function_call_output(call_id, result)`
+and continue streaming audio. The next input unit carries the result.
+A call may complete during a listening unit. Tool sessions default to
+greedy decoding with a spoken budget of 24 tokens and non-spoken budgets
+of 45 tokens while listening and 25 while speaking. Set `agent_prefix`
+in `extra_body` to place a voice instruction before the reference audio.
+
+For speech output, select `minicpmo_5_5_audio.yaml` and request both
+`audio` and `text`. This profile places the Talker and vocoder on a third
+GPU. It needs the checkpoint's `assets/token2wav_causal_vocoder` directory
+and the causal StepAudio2 implementation from `minicpmo-utils`. Supply a
+reference WAV in `ref_audio`, for example the checkpoint's `assets/ref_audio_en.wav`.
+
+The Talker resets its cache at each new turn. Its default 4,096 positions
+cover both text conditions and generated audio codes. A long uninterrupted
+answer can exhaust this budget even when the Thinker has room. If the
+checkpoint supports longer turns, set both `max_model_len` and
+`hf_overrides.tts_config.max_position_embeddings` on stage 1 to the
+validated length. This allocates more rotary positions without rescaling
+them. Check speech quality beyond the checkpoint's original context.
+
+Each speaking unit produces up to 25 audio codes, including the last
+unit in a turn. The Talker can stop early on the first or last unit.
+It carries the attention cache across units and applies the codec
+repetition penalty only within the current unit.
+
+The vocoder keeps three codes of lookahead per turn. A short first unit
+can produce no audio until more codes arrive. Nonempty, nonfinal units
+shorter than one second are left-padded with silence. The final unit
+flushes all remaining speech without padding the waveform to one second.
+Stage 2 enables the three-code silence prefix and turn-start smoothing
+by default. For checkpoints trained with the earlier empty-buffer policy,
+set `additional_config.tts_silence_prefix` to `false` on that stage.
+
 ### Multiple Frontends
 
 For a local multi-replica deployment, `--api-server-count K` distributes duplex

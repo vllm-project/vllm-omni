@@ -552,6 +552,12 @@ _OMNI_MODELS = {
         "ming_flash_omni",
         "MingFlashOmniForConditionalGeneration",
     ),
+    "MiniCPMO55Code2Wav": ("minicpmo_5_5", "code2wav", "MiniCPMO55Code2Wav"),
+    "MiniCPMO55OmniForConditionalGeneration": (
+        "minicpmo_5_5",
+        "thinker",
+        "MiniCPMO55OmniForConditionalGeneration",
+    ),
     # MiniCPM-o 4.5 Omni models
     "MiniCPMO45OmniForConditionalGeneration": (
         "minicpmo_4_5",

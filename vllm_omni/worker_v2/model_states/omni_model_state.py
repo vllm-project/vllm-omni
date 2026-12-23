@@ -966,6 +966,11 @@ class OmniModelState(DefaultModelState):
             ids_slice = input_ids[start : start + n_tok]
             emb_slice = embeds[start : start + n_tok]
             new_ids, new_emb, updates = self.model.preprocess(ids_slice, emb_slice, **info)
+            if (block := updates.pop("mrope_positions", None)) is not None:
+                positions = model_inputs["positions"]
+                if positions.ndim != 2 or block.shape != (positions.shape[0], n_tok):
+                    raise ValueError("M-RoPE positions must cover exactly the scheduled request slice")
+                positions[:, start : start + n_tok].copy_(block)
             if error := updates.pop("request_error", None):
                 if self._preprocess_error is None:
                     self._preprocess_error = (

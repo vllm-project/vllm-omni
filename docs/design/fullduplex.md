@@ -2829,6 +2829,46 @@ cancels its tasks and releases its recordings.
   `InlineDuplexClient`), `tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py`
   (admission, resume, takeover, expiry).
 
+## MiniCPM-o 5.5 duplex
+
+The [deployment profiles](../serving/realtime_duplex_api.md#minicpm-o-55)
+use the MiniCPM-o 4.5 transport and session lifecycle. The 5.5 plugin owns
+the prompt layout and turn policy. It reserves one unsliced grid per frame
+and counts slot boundaries before scheduling the append. Consecutive frames
+share one video slot. Each append opens a spoken slot that the next append
+closes after the pending terminator. A cached append already contains these
+boundaries. Reference audio placeholders must be distinct from unit markers
+when Stage 0 scans the prompt.
+
+With tools enabled, the Thinker closes the spoken slot in the current
+unit and continues decoding a non-spoken slot. Only the spoken tokens
+condition the Talker. The session accumulates a tool call across unit
+boundaries, decodes arguments against the declared schema and publishes
+the completed call through the Realtime tool ledger. The next accepted
+audio append carries queued tool events after the user audio slot.
+
+The worker packs patches in row-major order and computes NaViT bucket indices
+with integer division. Floating-point bucket boundaries can change the
+position assigned to a patch. Canvas maps the resulting grid into three
+rotary axes and carries the position delta into decode. The worker writes
+only the scheduled slice for that request. The Talker uses its own 1D rotary
+configuration. Sliding-window eviction would require replaying both the
+Canvas and recurrent state.
+
+Forced listening counts from the start of the session. A new turn does
+not reset that count. At a free decision the sampler compares Listen and
+Speak. Within a speaking unit, it applies the turn penalty before checking
+chunk termination and drawing text. The repetition window excludes protocol
+markers and retains reasoning tags.
+
+Each completed speaking unit supplies a Talker condition. Even a unit with
+no text can start with audio BOS. A turn end closes the text condition and
+finishes within one codec unit. The Talker retains its KV cache across units
+and starts a fresh repetition window for each unit. The causal vocoder owns
+the lookahead, so the connector forwards only fresh codes. The StepAudio2
+solver can return views into shared scratch buffers. Before serving another
+request the vocoder copies any such views into the current turn's state.
+
 ## Realtime-Venus delegation speech condition
 
 Realtime-Venus selects the native duplex engine by default through
