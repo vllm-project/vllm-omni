@@ -138,7 +138,7 @@ def test_only_assigned_tiles_are_uploaded_and_each_clip_gathers(monkeypatch, ran
     vae.model.parallel_tiling = True
     group = object()
     vae._native_parallel_state = lambda: {"sp_rank": rank, "sp_size": 3, "sp_process_group": group}
-    collectives = []
+    collectives: list[str] = []
     gathered: list[int] = []
 
     def agree(failed, *, group):
@@ -178,7 +178,7 @@ def test_parallel_tile_failure_before_blend(monkeypatch, failure):
     group = object()
     vae.model.parallel_tiling = True
     vae._native_parallel_state = lambda: {"sp_rank": 0, "sp_size": 2, "sp_process_group": group}
-    collectives = []
+    collectives: list[str] = []
 
     def fail_encode(value):
         raise RuntimeError("local tile encode failed")
@@ -215,7 +215,7 @@ def test_parallel_tile_failure_after_gather(monkeypatch, failure, rank):
     process_group = object()
     vae.model.parallel_tiling = True
     vae._native_parallel_state = lambda: {"sp_rank": rank, "sp_size": 2, "sp_process_group": process_group}
-    collectives = []
+    collectives: list[str] = []
     failure_agreement = 2 if failure == "blend" else 3
 
     def fail(*args, **kwargs):
@@ -367,7 +367,7 @@ def test_gathered_tile_storage_released_before_next_clip(monkeypatch):
     vae.model.parallel_tiling = True
     vae._native_parallel_state = lambda: {"sp_rank": 0, "sp_size": 2, "sp_process_group": object()}
     monkeypatch.setattr("vllm_omni.diffusion.models.minimax_h3.vae.dist.all_reduce", lambda *args, **kwargs: None)
-    buffers = []
+    buffers: list[weakref.ReferenceType[torch.Tensor]] = []
     encode = vae.model.encode
 
     def check_lifetime(value):
@@ -457,7 +457,7 @@ def test_enabled_encode_falls_back_to_whole_video_preparation(monkeypatch):
     vae.model.stack_tiling = True
     monkeypatch.setenv("VLLM_OMNI_H3_VAE_STREAM_TILE", "1")
     monkeypatch.setenv("VLLM_OMNI_VAE_ENCODE_LEGACY_PREP", "0")
-    messages = []
+    messages: list[str] = []
     monkeypatch.setattr("vllm_omni.diffusion.models.minimax_h3.vae.logger.info_once", messages.append)
     expected = vae._stream_prepare_video_tensor(frames, torch.device("cpu"))
 
