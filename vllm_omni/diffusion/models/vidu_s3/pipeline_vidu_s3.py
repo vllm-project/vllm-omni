@@ -757,8 +757,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     optional_pinning=pin_memory,
                 )
             except PinnedHostAllocationError as exc:
-                if not pin_memory:
-                    raise
                 logger.warning(
                     "Vidu S3 realtime cpu_offload host pinning failed; falling back to pageable CPU masters "
                     "(set pin_cpu_memory: false to skip pinning): %s",

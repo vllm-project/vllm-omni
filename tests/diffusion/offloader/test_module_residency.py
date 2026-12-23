@@ -412,7 +412,9 @@ def test_unpin_masters_releases_pinned_backing_and_preserves_aliases(patched_run
         (torch.OutOfMemoryError("CUDA out of memory"), True),
         (RuntimeError("CUDA error: out of memory"), True),
         (RuntimeError("aclrtMallocHost failed"), True),
-        (RuntimeError("CUDA error: OS call failed or operation not supported on this OS"), True),
+        (RuntimeError("hipHostMalloc failed"), True),
+        (RuntimeError("Cannot allocate memory (ENOMEM)"), True),
+        (RuntimeError("CUDA error: OS call failed or operation not supported on this OS"), False),
         (RuntimeError("unexpected pin error"), False),
         (RuntimeError("CUDA error: device-side assert triggered"), False),
         (RuntimeError("pin_memory failed: CUDA error: device-side assert triggered"), False),
@@ -462,24 +464,50 @@ def test_required_pin_memory_propagates_raw_allocation_error(patched_runtime, mo
 
 
 def test_try_stage_modules_flushes_host_cache_on_second_module_pin_failure(patched_runtime, monkeypatch, mocker):
+    import weakref
+
     first = nn.Linear(4, 2, bias=False)
     second = nn.Linear(4, 2, bias=False)
     calls = 0
+    first_master_ref: weakref.ReferenceType[torch.Tensor] | None = None
+    first_released_at_flush: list[bool] = []
 
     def fail_second(tensor: torch.Tensor, device=None) -> torch.Tensor:
         del device
-        nonlocal calls
+        nonlocal calls, first_master_ref
         calls += 1
         if calls == 2:
             raise RuntimeError("aclrtMallocHost failed")
-        return tensor.detach().clone()
+        pinned = tensor.detach().clone()
+        first_master_ref = weakref.ref(pinned)
+        return pinned
+
+    def record_flush() -> None:
+        assert first_master_ref is not None
+        first_released_at_flush.append(first_master_ref() is None)
 
     monkeypatch.setattr(torch.Tensor, "pin_memory", fail_second)
-    empty_host_cache = mocker.patch.object(residency_module, "_empty_host_cache")
+    empty_host_cache = mocker.patch.object(residency_module, "_empty_host_cache", side_effect=record_flush)
 
     assert PinnedModuleStager.try_stage_modules([first, second], torch.device("cpu")) is None
     assert calls == 2
     assert empty_host_cache.call_count >= 1
+    assert first_released_at_flush[-1] is True
+
+
+def test_empty_host_cache_prefers_public_api_with_private_fallback(monkeypatch, mocker):
+    public_api = mocker.Mock()
+    private_api = mocker.Mock()
+    monkeypatch.setattr(torch.accelerator, "empty_host_cache", public_api, raising=False)
+    monkeypatch.setattr(torch._C, "_host_emptyCache", private_api, raising=False)
+
+    residency_module._empty_host_cache()
+    public_api.assert_called_once_with()
+    private_api.assert_not_called()
+
+    monkeypatch.setattr(torch.accelerator, "empty_host_cache", None, raising=False)
+    residency_module._empty_host_cache()
+    private_api.assert_called_once_with()
 
 
 def test_unpin_masters_while_loaded_synchronizes_before_releasing(patched_runtime, monkeypatch, mocker):

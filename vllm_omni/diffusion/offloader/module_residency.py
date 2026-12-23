@@ -125,17 +125,11 @@ _HOST_PIN_ERROR_MARKERS = (
     "out of memory",
     "cannot allocate memory",
     "not enough memory",
-    "memory allocation",
-    "failed to allocate",
     "bad_alloc",
-    "host memory",
     "mallochost",
-    "os call failed",
-    "mlock",
-    "rlimit",
+    "hostmalloc",
     "enomem",
 )
-_UNPIN_FLUSH_BYTES = 64 * 1024 * 1024
 
 
 def _is_host_pinning_allocation_error(exc: BaseException) -> bool:
@@ -148,12 +142,11 @@ def _is_host_pinning_allocation_error(exc: BaseException) -> bool:
 
 
 def _empty_host_cache() -> None:
-    empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None)
+    empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None) or getattr(
+        torch._C, "_host_emptyCache", None
+    )
     if callable(empty_host_cache):
         empty_host_cache()
-    empty_c_host_cache = getattr(torch._C, "_host_emptyCache", None)
-    if callable(empty_c_host_cache):
-        empty_c_host_cache()
 
 
 def _power_of_two_backing(size: int) -> int:
@@ -533,12 +526,17 @@ class PinnedModuleStager:
         prepared: list[tuple[nn.Module, list[_StorageGroup]]] = []
         for module in modules:
             try:
-                groups = _copy_groups_to_cpu(
-                    _collect_source_groups((module,)),
-                    pin_memory=True,
-                    pack_pinned=False,
-                    non_blocking=False,
-                    optional_pinning=True,
+                prepared.append(
+                    (
+                        module,
+                        _copy_groups_to_cpu(
+                            _collect_source_groups((module,)),
+                            pin_memory=True,
+                            pack_pinned=False,
+                            non_blocking=False,
+                            optional_pinning=True,
+                        ),
+                    )
                 )
             except PinnedHostAllocationError:
                 prepared.clear()
@@ -548,7 +546,6 @@ class PinnedModuleStager:
                     type(module).__name__,
                 )
                 return None
-            prepared.append((module, groups))
         return {id(module): cls(module, device, _prepared_groups=groups) for module, groups in prepared}
 
     @staticmethod
@@ -602,28 +599,24 @@ class PinnedModuleStager:
         """Replace pinned CPU masters with pageable copies to release locked host memory."""
         if self.loaded:
             current_omni_platform.synchronize()
-        pending_flush_bytes = 0
+        unpinned = False
         try:
             for group in self._groups:
                 if not group.master.is_pinned():
                     continue
-                group_bytes = group.master.nbytes
                 with torch.inference_mode(False), torch.no_grad():
                     pageable = torch.empty(group.master.shape, dtype=group.master.dtype, device="cpu")
                     pageable.copy_(group.master)
                 group.master = pageable
+                unpinned = True
                 if not self.loaded:
                     for binding in group.bindings:
                         _set_storage_preserving_inference(
                             binding.target,
                             _view_preserving_inference(pageable, binding),
                         )
-                pending_flush_bytes += group_bytes
-                if pending_flush_bytes >= _UNPIN_FLUSH_BYTES:
-                    _empty_host_cache()
-                    pending_flush_bytes = 0
         finally:
-            if pending_flush_bytes > 0:
+            if unpinned:
                 _empty_host_cache()
 
     def set_cache_retention(self, cache_retention: BoundedAllocatorCache | None) -> None:

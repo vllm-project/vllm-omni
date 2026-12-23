@@ -161,7 +161,7 @@ def test_realtime_offload_falls_back_to_pageable_when_second_stage_pinning_fails
         nonlocal pin_calls
         pin_calls += 1
         if pin_calls == 4:
-            raise RuntimeError("CUDA error: OS call failed or operation not supported on this OS")
+            raise RuntimeError("CUDA error: out of memory")
         if device_type == "cpu":
             pinned = tensor.detach().clone()
             pinned_backings.append(pinned)
