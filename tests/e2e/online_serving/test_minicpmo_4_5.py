@@ -310,6 +310,8 @@ def test_text_to_audio_001(omni_server, openai_client) -> None:
     openai_client.send_omni_request(request_config)
 
 
+# Merge selection (`-m 'advanced_model and cuda'`) reuses module-scoped
+# ``omni_server`` only while the next collected item's param value matches.
 @pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
