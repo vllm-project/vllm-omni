@@ -877,8 +877,20 @@ class Flux2KleinPipeline(
         height = height or self.default_sample_size * self.vae_scale_factor
         width = width or self.default_sample_size * self.vae_scale_factor
 
-        if mask_image is not None and (image is None or (isinstance(image, list) and len(image) == 0)):
-            raise ValueError("image must be provided when using mask_image for inpainting")
+        mask_condition = None
+        if mask_image is not None:
+            if not condition_images:
+                raise ValueError("image must be provided when using mask_image for inpainting")
+            mask_condition = self.mask_processor.preprocess(
+                mask_image, height=height, width=width, resize_mode=resize_mode, crops_coords=crops_coords
+            )
+            source_height, source_width = condition_images[0].shape[-2:]
+            mask_height, mask_width = mask_condition.shape[-2:]
+            if (source_height, source_width) != (mask_height, mask_width):
+                raise OmniClientError(
+                    f"The output size ({mask_width}x{mask_height}) must match the preprocessed source image size "
+                    f"({source_width}x{source_height}) for inpainting."
+                )
 
         # 5. prepare latent variables
         num_channels_latents = self.transformer.config.in_channels // 4
@@ -951,12 +963,7 @@ class Flux2KleinPipeline(
             latent_ids = torch.cat([latent_ids, image_latent_ids], dim=1)
 
         mask = None
-        if mask_image is not None:
-            mask_condition = self.mask_processor.preprocess(
-                mask_image, height=height, width=width, resize_mode=resize_mode, crops_coords=crops_coords
-            )
-            if condition_images and condition_images[0].shape[-2:] != mask_condition.shape[-2:]:
-                raise OmniClientError("The output size must match the preprocessed source image size for inpainting.")
+        if mask_condition is not None:
             mask = self.prepare_mask_latents(
                 mask_condition,
                 batch_size * num_images_per_prompt,

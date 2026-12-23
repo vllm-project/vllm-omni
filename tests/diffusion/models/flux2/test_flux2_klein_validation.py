@@ -146,10 +146,11 @@ def test_edit_encodes_only_the_source_image(edit_pipeline, inpaint):
     torch.testing.assert_close(output, expected)
 
 
-def test_inpaint_rejects_swapped_source_and_output_dimensions(edit_pipeline):
-    edit_pipeline.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, 16)
-    edit_pipeline.predict_noise_maybe_with_cfg.return_value = torch.zeros(1, 32, 8)
+@pytest.mark.parametrize("with_reference", [False, True])
+def test_inpaint_rejects_swapped_source_and_output_dimensions(edit_pipeline, with_reference):
     media = {"image": Image.new("RGB", (128, 64)), "mask_image": Image.new("L", (128, 64))}
+    if with_reference:
+        media["reference_image"] = Image.new("RGB", (64, 64))
     req = OmniDiffusionRequest(
         prompt={"prompt": "paint", "multi_modal_data": media},
         sampling_params=OmniDiffusionSamplingParams(
@@ -158,5 +159,8 @@ def test_inpaint_rejects_swapped_source_and_output_dimensions(edit_pipeline):
         request_id="swapped",
     )
 
-    with pytest.raises(OmniClientError, match="inpainting"):
+    with pytest.raises(OmniClientError, match="inpainting") as exc:
         edit_pipeline.forward(DiffusionRequestBatch([req]))
+    edit_pipeline.vae.encode.assert_not_called()
+    assert "128x64" in str(exc.value)
+    assert "64x128" in str(exc.value)
