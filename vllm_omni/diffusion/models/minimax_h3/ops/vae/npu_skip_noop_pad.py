@@ -73,8 +73,6 @@ def _eligible(module: nn.Conv3d, x: torch.Tensor) -> bool:
 def _apply_padding(self: nn.Conv3d, x: torch.Tensor) -> torch.Tensor:
     if not _eligible(self, x):
         return self._omni_noop_spatial_pad(x)
-    # The all-zero spatial F.pad is gone. Keep the original left temporal
-    # zero pad and let the checkpoint's own forward perform the convolution.
     return F.pad(x, (0, 0, 0, 0, 2 * self.padding[0], 0), mode=self.pad_mode_t)
 
 
@@ -84,8 +82,6 @@ def install_npu_skip_noop_pad(model: nn.Module, *, device: torch.device) -> int:
     The caller keeps downsampling's outer right/bottom pad and the original
     Conv3D forward. T=1 images, decoder, and quant_conv are out of scope.
     """
-    # Keep the device argument for compatibility with the VAE installer. The
-    # operation is valid on every device because the skipped pad is a copy.
     encoder = getattr(model, "encoder", None)
     if not isinstance(encoder, nn.Module):
         return 0
