@@ -88,6 +88,8 @@ def _plan(model: Any, x: torch.Tensor, world_size: int, max_tasks: int) -> dict[
 def _unsupported(model: Any, x: torch.Tensor, plan: Mapping[str, Any]) -> bool:
     return any(
         (
+            # Ref2VA klvae.py: encode_temporal handles isolated frames and
+            # stacked or parallel execution outside the tiled inference loop.
             model.training,
             not model.encoder_tiling,
             model.encoder_parallel,
@@ -95,9 +97,13 @@ def _unsupported(model: Any, x: torch.Tensor, plan: Mapping[str, Any]) -> bool:
             model.isolated_first_frame,
             model.isolated_last_frame,
             model.isolated_key_frame,
+            # Each call to encode must return a single FP32 tile. Training
+            # encoders with loss_info can also return auxiliary data.
             not callable(getattr(model, "encode", None)),
             hasattr(model.encoder, "loss_info"),
             x.dtype != torch.float32,
+            # A useful window has multiple clips and ranks. Stacking needs
+            # at least one task per rank and uniformly sized spatial tiles.
             x.shape[2] <= 0,
             plan["chunks"] <= 1,
             plan["world_size"] <= 1,

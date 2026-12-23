@@ -290,13 +290,17 @@ round-robin scheduling by adding:
   --additional-config '{"h3_vae_encode_tile_balance_max_tasks":168}'
 ```
 
-The positive integer bounds each gather window in complete temporal clips; a
-single clip may exceed it. `168` holds two clips for the common 84-tile grid;
-larger windows can improve balance at the cost of retaining more encoded tiles
-until the gather. The encoder stage consumes this setting. The scheduler keeps
-the checkpoint's spatial blend and temporal order, applies only to NPU
-reference-video encoding, and leaves control-latent encoding and VAE decode
-unchanged. Omit the key to retain the checkpoint scheduler.
+For staged Ref2VA, set the key on the Stage 0 encoder
+(`vllm_config.additional_config`). It encodes the reference video before
+passing conditioning to the diffusion stage. When the diffusion pipeline
+encodes references locally, its own VAE reads the same key from
+`od_config.additional_config`. A decode-only VAE ignores the setting.
+
+Each window contains whole clips, with a minimum of one clip even if it
+exceeds the task limit. At 28 tiles per clip, 168 tasks hold six clips.
+Each rank encodes its share, then restores the original spatial blend and
+temporal order. Gathered tiles go out of scope after each window.
+Omit the key to use the checkpoint scheduler.
 
 #### Cache-DiT
 

@@ -156,6 +156,57 @@ def test_windows_rotate_remainders_and_cover_each_task_once():
     assert sorted(task_ids) == list(range(30))
 
 
+@pytest.mark.parametrize(
+    ("attribute", "value"),
+    [
+        ("training", True),
+        ("encoder_tiling", False),
+        ("encoder_parallel", True),
+        ("stack_tiling", True),
+        ("isolated_first_frame", True),
+        ("isolated_last_frame", True),
+        ("isolated_key_frame", True),
+        ("encode", None),
+        ("encoder", SimpleNamespace(loss_info={})),
+    ],
+)
+def test_checkpoint_modes_use_native_encoding(attribute, value):
+    model = Model()
+    model.parallel_tiling = True
+    setattr(model, attribute, value)
+    adapter = SimpleNamespace(
+        _device_target=Device("npu"),
+        decode_only=False,
+        model=model,
+        _native_parallel_state=lambda: {"sp_size": 2, "sp_rank": 0, "sp_process_group": object()},
+    )
+    assert balance.install_video_tile_balance(adapter, 8)
+    x = torch.zeros(1, 1, 8, 4, 4)
+    with balance.video_encode_tile_balance_context():
+        assert torch.equal(model.encode_temporal(x), x + 1)
+    assert not model.seen
+
+
+@pytest.mark.parametrize(
+    ("frames", "world_size", "uneven_axis"),
+    [
+        pytest.param(0, 2, None, id="empty-input"),
+        pytest.param(4, 2, None, id="one-clip"),
+        pytest.param(8, 1, None, id="single-rank"),
+        pytest.param(8, 5, None, id="empty-rank"),
+        pytest.param(8, 2, "x_len", id="uneven-columns"),
+        pytest.param(8, 2, "y_len", id="uneven-rows"),
+    ],
+)
+def test_unsupported_tile_geometry(frames, world_size, uneven_axis):
+    model = Model()
+    x = torch.zeros(1, 1, frames, 4, 4)
+    plan = balance._plan(model, x, world_size=world_size, max_tasks=8)
+    if uneven_axis:
+        plan[uneven_axis] = [1, 3]
+    assert balance._unsupported(model, x, plan)
+
+
 def test_tail_padding_is_clip_local_and_temporal_order_is_preserved():
     model = Model()
     x = torch.arange(1 * 1 * 5 * 4 * 4, dtype=torch.float32).reshape(1, 1, 5, 4, 4)
