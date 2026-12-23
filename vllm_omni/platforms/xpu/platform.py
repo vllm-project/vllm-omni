@@ -3,6 +3,7 @@
 
 import sys
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig
@@ -152,6 +153,18 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         # parallel that is mid-request, after the DeepSymm IPC rings exist, and has hung in oneCCL's
         # coll_init with every GPU idle (see warmup_device_communicators), so create them at startup.
         return True
+
+    @classmethod
+    def get_inductor_compile_options(cls) -> dict[str, Any]:
+        # Inductor autotunes each pointwise kernel once per rank, at the first
+        # (warm-up) shape. On Intel XPU the candidates often time within the
+        # noise floor there, so each rank picks a different config, and at the
+        # real shape the slow picks run 2-4x slower; in a multi-card run the
+        # slowest rank sets the step time. Without autotuning inductor uses its
+        # size heuristic: one config, the same on every rank and run. Only block
+        # size / num_warps change, not the per-element math. Caller options win
+        # on the same key, so a model can still turn autotuning back on.
+        return {"triton.autotune_pointwise": False}
 
     @classmethod
     def get_default_stage_config_path(cls) -> str:
