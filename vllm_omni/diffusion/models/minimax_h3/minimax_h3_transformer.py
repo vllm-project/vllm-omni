@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
+    from .npu.ulysses_laser import LaserRequest
     from .startup_lora import MiniMaxH3StartupLoRA
 
 logger = init_logger(__name__)
@@ -1779,6 +1780,7 @@ class MiniMaxH3DiTModel(nn.Module):
         endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
+        laser_request: LaserRequest | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -2109,6 +2111,30 @@ class MiniMaxH3DiTModel(nn.Module):
             exchange = InputExchange.agree(
                 exchange, self.blocks, hidden, get_sp_group().ulysses_group, get_tp_group().device_group
             )
+        laser_exchange = None
+        if (
+            laser_request is not None
+            and num_requests == 1
+            and reference_kv_state is None
+            and reference_isolation is None
+            and vdn_window is None
+            and attention_layout is None
+            and exchange is None
+            and not getattr(block_video_layout, "pre_rearranged", False)
+        ):
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            from .npu.ulysses_laser import LaserExchange
+
+            laser_exchange = LaserExchange.for_step(
+                laser_request,
+                get_sp_group().ulysses_group,
+                self.blocks,
+                hidden,
+                block_packed_total,
+                block_max_seqlen,
+                cu_seqlens,
+            )
         handover = {}
         for block_index, block in enumerate(self.blocks):
             defer_gate = block_index < last_block and block_index not in hints
@@ -2129,6 +2155,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 vdn_window=vdn_window,
                 **handover,
                 **({"input_exchange": exchange} if exchange is not None else {}),
+                **({"laser_exchange": laser_exchange} if laser_exchange is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )

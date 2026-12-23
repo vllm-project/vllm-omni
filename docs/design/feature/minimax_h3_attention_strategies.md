@@ -94,6 +94,35 @@ This validates the small-model two-GPU strategy cases with resident, model-level
 and ordinary layerwise CPU offload. Full-checkpoint distributed generation
 quality and latency have not been measured.
 
+### Dense Laser inputs on Ascend
+
+For single-request T2VA, the primary BF16 video DiT can automatically overlap
+Ulysses with Laser input preparation on Ascend A2/A3. This is the fixed
+`FLASH_ATTN` path, not a scheduled attention strategy. It requires eager
+inference, TP1, strict Ulysses over four HCCL ranks, the default transport,
+56 heads of width 128 and `MINDIE_SD_FA_TYPE=ascend_laser_attention`.
+Quantized, packed-QKV, head-chunked, grouped, reference-KV, graph-captured
+and multi-document execution keep their existing paths.
+
+Before the first exchange of a step, ranks agree on the layout and eligibility.
+The check uses the pinned MindIE-SD 3.3.4 manual selector and verifies the
+resolved Laser wrapper. A rank veto, including an unset Laser override or
+unknown SDK, keeps the standard path for the rest of that request. Conflicting
+local shard sizes, global lengths or verification states fail before exchanging
+Q/K/V, even when a rank vetoes the optimization.
+
+Each rank prepares Q while K travels, then K while V travels. The wrapper
+receives contiguous, independently zero-padded BNSD inputs, but its logical
+lengths are the full packed Q length and the **valid** K/V prefix. Using the
+physical K/V length would change Laser's padding mask. V converts to FP16
+only after BF16 scaling. Scratch belongs to one forward on one stream.
+
+On first use the standard exchange and local attention run first. Only their
+output is retained while running the overlapping path. All ranks must agree
+on shape, stride, dtype and output bits before reusing the optimization in
+that request. The first layer returns the reference through the normal
+reverse exchange. A mismatch also releases the step's scratch buffers immediately.
+
 ### Dense QKV on Ascend 950
 
 For the unquantized BF16 video DiT with fixed dense FlashAttention, strict

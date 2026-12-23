@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
     from .npu.sp_input_exchange import InputExchange
+    from .npu.ulysses_laser import LaserExchange
     from .reference_isolation import MiniMaxH3ReferenceIsolation
     from .reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
@@ -414,6 +415,7 @@ class MiniMaxH3Attention(nn.Module):
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
         local_heads: bool = False,
+        laser_exchange: LaserExchange | None = None,
     ) -> torch.Tensor:
         """Build packed metadata and run the selected attention executor.
 
@@ -546,6 +548,8 @@ class MiniMaxH3Attention(nn.Module):
             extra=extra,
             video_layout=video_layout,
         )
+        if laser_exchange is not None:
+            return laser_exchange.run(attention, q, k, v, metadata).squeeze(0)
         run = attention._run_local_attention if local_heads else attention
         return run(q, k, v, metadata).squeeze(0)
 
@@ -599,6 +603,7 @@ class MiniMaxH3Attention(nn.Module):
         vdn_window: VDNLayout | None = None,
         attention_layout: int | None = None,
         input_exchange: InputExchange | None = None,
+        laser_exchange: LaserExchange | None = None,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
@@ -665,6 +670,7 @@ class MiniMaxH3Attention(nn.Module):
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
+            **({"laser_exchange": laser_exchange} if laser_exchange is not None else {}),
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             local_heads=projected is not None,
         )
@@ -953,6 +959,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
         defer_gate: bool = False,
         input_exchange: InputExchange | None = None,
+        laser_exchange: LaserExchange | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         """x: [T, H]; t_emb: [M, t_dim]; combined_indices: [T]
         (= inverse_indices * modality_num + token_tags.clamp(min=0)).
@@ -1006,6 +1013,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
+            **({"laser_exchange": laser_exchange} if laser_exchange is not None else {}),
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             **({"input_exchange": input_exchange} if input_exchange is not None else {}),
         )

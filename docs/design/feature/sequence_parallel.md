@@ -100,6 +100,16 @@ Each HCCL collective incurs a fixed cost (about 0.2 ms on one HCCS domain).
 When only a chunk count is supplied, NPU skips equal splitting below 3 MiB
 per peer per tensor. Graph capture disables both forms of overlap.
 
+### NPU component-wise HCCL overlap
+
+The [MiniMax-H3 video DiT](minimax_h3_attention_strategies.md#dense-laser-inputs-on-ascend)
+can overlap the standard three forward exchanges with Laser input preparation.
+Unlike head chunking, it keeps all local heads in one attention call. It uses
+`Work.wait()` before consuming each receive buffer and keeps the send buffer
+alive through that wait. At most one exchange is outstanding. Submission,
+wait and kernel errors propagate without retrying a collective. The existing
+reverse exchange is unchanged.
+
 ## Packed QKV exchanges
 
 Set `VLLM_OMNI_PACKED_QKV=1` before worker startup to opt into a packed
