@@ -69,6 +69,7 @@ _TOOL_CALL_ERROR_CODES = frozenset(
 )
 
 __all__ = [
+    "AUDIO_DELTA_TYPES",
     "DUPLEX_FIRST_UNIT_MS",
     "DUPLEX_UNIT_MS",
     "PCM16_BYTES_PER_SAMPLE",
@@ -204,12 +205,12 @@ class DuplexSessionClosedError(DuplexClientError):
 # ---------------------------------------------------------------------------
 # Configuration
 
-_BYTES_PER_SAMPLE = {"pcm16": 2, "pcm_f32le": 4}
+_BYTES_PER_SAMPLE = {"pcm16": 2, "pcm_f32le": 4, "g711_ulaw": 1, "g711_alaw": 1}
 
 
 @dataclass(frozen=True)
 class AudioFormat:
-    """One PCM wire format: encoding name plus sample rate."""
+    """One wire audio format: encoding name plus sample rate."""
 
     encoding: str
     sample_rate_hz: int
@@ -247,6 +248,8 @@ class SessionConfig:
     voice: str | None = None
     auto_response: bool = True
     temperature: float | None = None
+    top_p: float | None = None
+    top_k: int | None = None
     overlap_policy: str | None = None
     playback_commit_policy: str | None = None
     turn_detection: dict[str, object] | None = None
@@ -282,6 +285,10 @@ class SessionConfig:
             payload["voice"] = self.voice
         if self.temperature is not None:
             payload["temperature"] = self.temperature
+        if self.top_p is not None:
+            payload["top_p"] = self.top_p
+        if self.top_k is not None:
+            payload["top_k"] = self.top_k
         if self.overlap_policy is not None:
             payload["overlap_policy"] = self.overlap_policy
         if self.playback_commit_policy is not None:
@@ -505,7 +512,7 @@ _EVENT_TYPES: dict[str, type[DuplexEvent]] = {
     "error": ErrorEvent,
 }
 
-_AUDIO_DELTA_TYPES = frozenset(name for name, event_cls in _EVENT_TYPES.items() if event_cls is AudioDelta)
+AUDIO_DELTA_TYPES = frozenset(name for name, event_cls in _EVENT_TYPES.items() if event_cls is AudioDelta)
 
 _FATAL_RESUME_CODES = frozenset(
     {
@@ -712,6 +719,9 @@ class DuplexClientBase(ABC):
     async def _teardown(self) -> None:
         """Release the transport; must be idempotent."""
 
+    def _abort_transport(self) -> None:
+        """Discard pending network I/O on deadline expiry, if the transport supports it."""
+
     # -- lifecycle ----------------------------------------------------------
 
     async def __aenter__(self) -> DuplexClientBase:
@@ -729,7 +739,9 @@ class DuplexClientBase(ABC):
                 ("session.created",),
                 timeout_s=self._handshake_timeout_s,
             )
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, (asyncio.CancelledError, TimeoutError)):
+                self._abort_transport()
             await self._teardown_quietly()
             raise
         finally:
@@ -739,6 +751,7 @@ class DuplexClientBase(ABC):
         return self
 
     async def __aexit__(self, exc_type, exc, traceback) -> None:
+        expired = isinstance(exc, (asyncio.CancelledError, TimeoutError))
         try:
             if exc_type is None and not self._closed.is_set():
                 await self.close()
@@ -751,10 +764,16 @@ class DuplexClientBase(ABC):
                 # whether or not the close reaches the server.
                 self._closing = True
                 try:
-                    await self.send({"type": "session.close"})
-                except DuplexClientError:
+                    async with asyncio.timeout(0 if expired else None):  # type: ignore[attr-defined]
+                        await self.send({"type": "session.close"})
+                except (DuplexClientError, TimeoutError):
                     pass
+        except asyncio.CancelledError:
+            expired = True
+            raise
         finally:
+            if expired:
+                self._abort_transport()
             await self._teardown_quietly()
 
     async def close(self, *, timeout_s: float = 20.0) -> None:
@@ -846,7 +865,7 @@ class DuplexClientBase(ABC):
         close the unit yet.
 
         ``stacked_video_frames`` is the optional parallel track of composites
-        (see ``vllm_omni.experimental.fullduplex.video_stacking``): entry ``k``
+        (see ``vllm_omni.clients.video_stacking``): entry ``k``
         tiles the sub-frames captured *inside* unit ``k`` and rides the same
         append right after the base frame. ``None`` entries send the base
         frame alone.
@@ -1278,6 +1297,11 @@ class DuplexClient(DuplexClientBase):
             raise DuplexConnectionError("send failed: transport is not connected")
         await self._ws.send(json.dumps(payload))
 
+    def _abort_transport(self) -> None:
+        abort = getattr(getattr(self._ws, "transport", None), "abort", None)
+        if callable(abort):
+            abort()
+
     async def _teardown(self) -> None:
         for task in (self._heartbeat_task, self._reader_task):
             if task is not None and not task.done():
@@ -1289,6 +1313,9 @@ class DuplexClient(DuplexClientBase):
         if self._ws is not None:
             try:
                 await self._ws.close()
+            except asyncio.CancelledError:
+                self._abort_transport()
+                raise
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1573,6 +1600,7 @@ class EventCollector:
         self.response_ids: list[str] = []
         self.output_sample_rate_hz = 24_000
         self.client_appends: list[ClientAppendStamp] = []
+        self.commit_sent_at_s: float | None = None
         self._append_sent_at_s: list[float] = []
         self._response_created_at_s: dict[str, float] = {}
 
@@ -1630,13 +1658,14 @@ class EventCollector:
         if stored_event.get("type") == "response.created" and response_id and response_id not in self.response_ids:
             self.response_ids.append(response_id)
             self._response_created_at_s[response_id] = received_at
-        if stored_event.get("type") in _AUDIO_DELTA_TYPES:
+        if stored_event.get("type") in AUDIO_DELTA_TYPES:
             chunk = wrapped.audio
             if chunk and response_id:
                 self.response_audio.setdefault(response_id, []).append(chunk)
             sample_rate_hz = wrapped.sample_rate_hz
             if sample_rate_hz:
                 self.output_sample_rate_hz = sample_rate_hz
+            stored_event["_client_pcm_bytes"] = len(chunk) if chunk else 0
 
     def count(self, event_type: str) -> int:
         return sum(event.get("type") == event_type for event in self.events)
@@ -1732,7 +1761,7 @@ class EventCollector:
                 and first_text_received_at_s is None
             ):
                 first_text_received_at_s = received_at_s
-            if event.get("type") not in _AUDIO_DELTA_TYPES:
+            if event.get("type") not in AUDIO_DELTA_TYPES:
                 continue
             delta = event.get("delta") or event.get("audio")
             if not isinstance(delta, str) or not delta:
@@ -1823,7 +1852,7 @@ class EventCollector:
             if event_request_metrics is not None:
                 response_request_metrics.update(event_request_metrics)
 
-            if event.get("type") not in _AUDIO_DELTA_TYPES:
+            if event.get("type") not in AUDIO_DELTA_TYPES:
                 continue
             delta = event.get("delta") or event.get("audio")
             if not isinstance(delta, str) or not delta:

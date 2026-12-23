@@ -26,6 +26,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+import torch
 from vllm.sampling_params import SamplingParams
 
 from tests.engine.duplex.test_playback_finalization import _assert_released
@@ -71,6 +72,17 @@ LISTEN_TOKEN_ID = 7
 # --------------------------------------------------------------------------- #
 # Fakes                                                                       #
 # --------------------------------------------------------------------------- #
+
+
+class AbortOnCancelPlugin(MiniCPMO45DuplexPlugin):
+    """Exercise the shared epoch-cancellation contract with MiniCPM projection.
+
+    Resident MiniCPM interruption has its own real-plugin scenarios in
+    ``test_resident_interruption.py``.
+    """
+
+    def interruption_payload(self) -> None:
+        return None
 
 
 class RecordingStagePort(DuplexStagePort):
@@ -222,21 +234,38 @@ class Harness:
         stage_work: Sequence[tuple[int, int, int, int, int]] = (),
         output_chunk: tuple[int, int] | None = None,
         model_turn_id: int | None = None,
+        capture_payload: bytes | None = None,
+        segment_unit_bearing: bool = True,
     ) -> bool:
         session = self.session
         fence = session.fence if epoch is None else session.fence.__class__(SESSION_ID, epoch=epoch)
+        identity = DuplexRequestIdentity(session_id=SESSION_ID, fence=fence)
+        final_stage_id = self.port.stage_count - 1
+        request_id = getattr(output, "request_id", None)
+        if not isinstance(request_id, str):
+            raise AssertionError("stage output is missing request_id")
+        if capture_payload is not None or (segment_unit_bearing and session.config.action_capture):
+            # The orchestrator queues a capture step ahead of the step's ordinary output.
+            self.runner.submit_capture_step(
+                stage_id,
+                request_id,
+                DuplexOutputContext(
+                    identity=identity,
+                    final_stage_id=final_stage_id,
+                    segment_finished=segment_finished,
+                    segment_capture_payload=capture_payload,
+                    segment_unit_bearing=segment_unit_bearing,
+                ),
+            )
         context = DuplexOutputContext(
-            identity=DuplexRequestIdentity(session_id=SESSION_ID, fence=fence),
-            final_stage_id=self.port.stage_count - 1,
+            identity=identity,
+            final_stage_id=final_stage_id,
             segment_finished=segment_finished,
             segment_token_ids=tuple(segment_token_ids),
             segment_output_metadata=dict(segment_output_metadata or {}),
             perf_chunks={(row[1], row[2]) for row in stage_work} | ({output_chunk} if output_chunk else set()),
             model_turn_id=model_turn_id,
         )
-        request_id = getattr(output, "request_id", None)
-        if not isinstance(request_id, str):
-            raise AssertionError("stage output is missing request_id")
         # The orchestrator hands spans over with the raw output, before the session output.
         self.runner.on_stage_work(stage_work)
         return self.runner.on_stage_output(stage_id, output, metrics, request_id=request_id, context=context)
@@ -261,9 +290,11 @@ async def open_harness(
     log_stats: bool = False,
     plugin: DuplexModelPlugin | None = None,
     model: str = "openbmb/MiniCPM-o-4_5",
+    action_capture: bool = False,
+    seed: int | None = None,
 ) -> Harness:
     if plugin is None:
-        plugin = MiniCPMO45DuplexPlugin(_fake_encode_audio)
+        plugin = AbortOnCancelPlugin(_fake_encode_audio)
     port = RecordingStagePort(stage_count=stage_count)
     output: asyncio.Queue[Any] = asyncio.Queue()
     results: asyncio.Queue[Any] = asyncio.Queue()
@@ -288,6 +319,8 @@ async def open_harness(
         modalities=list(modalities),
         instructions="You are a concise assistant.",
         extra_body=body,
+        action_capture=action_capture,
+        seed=seed,
     )
     await manager.handle(
         OpenDuplexSessionMessage(
@@ -1441,7 +1474,7 @@ async def test_empty_silent_commit_acks_without_opening_response() -> None:
         # resolve_commit only admits empty silent commits after non-speech was seen.
         projector = h.runner._require_projector()
         projector.input_audio_buffer_had_non_speech = True
-        events = await h.run(commands.Commit())
+        events = await h.run(commands.Commit(event_id="evt-silent"))
         assert "error" not in types(events), types(events)
         assert "input_audio_buffer.committed" in types(events), types(events)
         assert "response.listen" in types(events), types(events)
@@ -1450,7 +1483,103 @@ async def test_empty_silent_commit_acks_without_opening_response() -> None:
         committed = next(event for event in events if event.type == "input_audio_buffer.committed")
         assert committed.details.get("empty") is True
         assert committed.details.get("no_response") is True
+        assert committed.details.get("realtime_event_id") == "evt-silent"
         assert h.port.submissions == []
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_trailing_commit_after_consumed_speech_units_is_a_user_turn() -> None:
+    """A commit sent after the whole feed still closes the user turn.
+
+    Each paced append is consumed as its own unit, so nothing is pending when
+    the commit arrives. The commit is a turn marker then: it adds the user
+    item and acks without ``empty``/``no_response``, and it must not re-submit
+    audio the model already consumed.
+    """
+    h = await open_harness()
+    try:
+        for _ in range(3):
+            await h.run(append_audio())
+            request_id = h.port.submissions[-1].context.request_id
+            await h.deliver_and_settle(
+                listen_output(request_id),
+                stage_id=0,
+                segment_finished=True,
+                segment_token_ids=[11, 12, LISTEN_TOKEN_ID],
+                segment_output_metadata={"meta.listen_token_id": LISTEN_TOKEN_ID},
+            )
+        submitted_before = len(h.port.submissions)
+        events = await h.run(commands.Commit(event_id="evt-commit"))
+        assert "response.listen" not in types(events), "a speech commit must not be answered as silence"
+        committed = find(events, "input_audio_buffer.committed")
+        assert committed.details.get("empty") is not True
+        assert committed.details.get("no_response") is not True
+        assert committed.details.get("realtime_event_id") == "evt-commit"
+        assert h.session.history[-1]["role"] == "user"
+        assert len(h.port.submissions) == submitted_before
+        assert h.runner.model_state.speech_since_commit is False
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_overlap_terminal_that_discards_nothing_keeps_speech_since_commit() -> None:
+    """A response terminal that discards no input must not erase the commit marker.
+
+    Overlap speech consumed unit-by-unit stays committable: at the terminal the
+    non-promoted-overlap branch runs with an empty buffer, and clearing the
+    marker there made the next trailing commit land as client-marked silence.
+    """
+    h = await open_harness()
+    try:
+        await _open_active_response(h)
+        # The response is still running; overlap speech has accumulated and a
+        # commit waits behind the active response.
+        h.session.accumulate_overlap_speech(1000)
+        h.runner.model_state.deferred_response_create = True
+        context = await _append_turn(h)
+        turn_id = context.fence.turn_id
+        events = await _send_model_result_and_settle(h, _terminal_listen_result(context.request_id, turn_id))
+        assert "response.listen" in types(events)
+        assert h.runner.model_state.audio_buffer.has_pending() is False
+        assert h.runner.model_state.speech_since_commit is True
+
+        commit_events = await h.run(commands.Commit(event_id="evt-commit"))
+        committed = find(commit_events, "input_audio_buffer.committed")
+        assert committed.details.get("empty") is not True
+        assert committed.details.get("no_response") is not True
+        assert h.session.history[-1]["role"] == "user"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_commit_after_only_silence_units_stays_silent() -> None:
+    """Silence-only input keeps the silent commit semantics.
+
+    Non-speech appends never set the commit marker, so the commit drops the
+    turn: no user item enters the history and no response is scheduled.
+    """
+    h = await open_harness()
+    try:
+        for _ in range(2):
+            await h.run(append_audio(is_speech=False, value=0.0))
+            request_id = h.port.submissions[-1].context.request_id
+            await h.deliver_and_settle(
+                listen_output(request_id),
+                stage_id=0,
+                segment_finished=True,
+                segment_token_ids=[11, 12, LISTEN_TOKEN_ID],
+                segment_output_metadata={"meta.listen_token_id": LISTEN_TOKEN_ID},
+            )
+        events = await h.run(commands.Commit(event_id="evt-commit"))
+        assert "response.listen" not in types(events), types(events)
+        assert "response.created" not in types(events), types(events)
+        find(events, "input_audio_buffer.committed")
+        assert len(h.session.history) == 0
+        assert h.runner.model_state.audio_buffer.has_pending() is False
     finally:
         await close_harness(h)
 
@@ -1460,7 +1589,7 @@ async def test_commit_projects_the_user_item_and_does_not_resubmit_consumed_audi
     h = await open_harness()
     try:
         await h.run(append_audio())
-        events = await h.run(commands.Commit())
+        events = await h.run(commands.Commit(event_id="evt-commit"))
         assert types(events) == [
             "input_audio_buffer.speech_stopped",
             "conversation.item.added",
@@ -1469,6 +1598,7 @@ async def test_commit_projects_the_user_item_and_does_not_resubmit_consumed_audi
             "conversation.item.done",
         ]
         committed = find(events, "input_audio_buffer.committed")
+        assert committed.details.get("realtime_event_id") == "evt-commit"
         assert committed.item_id == find(events, "conversation.item.added").item_id
         # The unit already reached Stage0; a commit is only a turn marker here.
         assert len(h.port.submissions) == 1
@@ -2287,6 +2417,80 @@ async def test_listen_decision_is_consumed_and_never_forwarded_to_tts() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("create_response", [True, False], ids=["submit", "retain"])
+async def test_idle_manual_commit_promises_processing_only_on_submission(create_response: bool) -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        events = await h.run(commands.Commit(create_response=create_response))
+        committed = find(events, "input_audio_buffer.committed")
+        assert "duplex.input.processed" not in types(events)
+        if create_response:
+            assert committed.details["processing_required"] is True
+            [submission] = h.port.submissions
+            payload = submission.prompt["model_intermediate_buffer"]["duplex"]["payload"]
+            assert payload["realtime_item_id"] == committed.item_id
+        else:
+            assert "processing_required" not in committed.details
+            assert not h.port.submissions
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_committed_input_ack_waits_for_its_actual_model_unit() -> None:
+    h = await open_harness()
+    try:
+        await h.run(append_audio(samples=16001))
+        events = await h.run(commands.Commit())
+        committed = find(events, "input_audio_buffer.committed")
+        assert committed.details["processing_required"] is True
+        assert "duplex.input.processed" not in types(events)
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert payload["realtime_item_id"] == committed.item_id
+        request_id = h.stage0_request_id()
+
+        # Delayed output of a pre-commit unit cannot acknowledge the commit.
+        old_events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            segment_output_metadata={"meta.listen_token_id": LISTEN_TOKEN_ID},
+        )
+        assert types(old_events) == ["response.listen"]
+        metadata = {
+            "meta.listen_token_id": LISTEN_TOKEN_ID,
+            "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode("utf-8")), dtype=torch.uint8),
+        }
+        events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            segment_output_metadata=metadata,
+        )
+        assert types(events) == ["duplex.input.processed", "response.listen"]
+        assert events[0].to_realtime()["event"] == {
+            "type": "input.processed",
+            "session_id": SESSION_ID,
+            "epoch": 0,
+            "item_id": committed.item_id,
+            "model_listen": True,
+        }
+        assert h.session.active_response_id is None
+
+        stale = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            epoch=1,
+            segment_finished=True,
+            segment_output_metadata=metadata,
+        )
+        assert "duplex.input.processed" not in types(stale)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage_count", [2, 3], ids=["two-stage-text", "three-stage-audio"])
 async def test_listen_decision_on_a_resumable_request_closes_the_bounded_response(
     stage_count: int, reference_audio_uri: str
@@ -3059,20 +3263,34 @@ async def test_silent_capped_three_stage_reply_rejects_late_playback_ack(ending:
 async def test_short_three_stage_unit_before_first_audio(reference_audio_uri: str, cancel_before_audio: bool) -> None:
     h = await open_harness(stage_count=3, modalities=("text", "audio"), extra_body={"ref_audio": reference_audio_uri})
     try:
-        await h.run(append_audio())
+        await h.run(append_audio(samples=16001))
+        committed = find(await h.run(commands.Commit()), "input_audio_buffer.committed")
         session = h.session
         request_id, turn_id, epoch = h.stage0_request_id(), session.turn_id, session.epoch
         output = listen_output(request_id)
         output.finished = False
         output.outputs[0].text = "hello"
-        output.outputs[0].token_ids = [8, 100, 9, LISTEN_TOKEN_ID]
+        output.outputs[0].token_ids = [LISTEN_TOKEN_ID]
+        output.outputs[0].cumulative_token_ids = [LISTEN_TOKEN_ID, 8, 100, 9, LISTEN_TOKEN_ID]
         output.multimodal_output["special_token_ids"] = {
             "speak_token_id": 8,
             "turn_eos_token_id": 9,
             "listen_token_id": LISTEN_TOKEN_ID,
         }
-        assert not h.deliver(output, stage_id=0, segment_finished=True)
-        await h.settle()
+        assert not h.deliver(
+            output,
+            stage_id=0,
+            model_turn_id=turn_id,
+            segment_finished=True,
+            segment_token_ids=[LISTEN_TOKEN_ID],
+            segment_output_metadata={
+                "segment_output_token_count": 4,
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode()), dtype=torch.uint8),
+            },
+        )
+        processed = find(await h.settle(), "duplex.input.processed").to_realtime()["event"]
+        assert processed["item_id"] == committed.item_id
+        assert processed["model_listen"] is False
         assert session.active_response_id is None
         assert not session._playback.by_response
 
@@ -3086,6 +3304,8 @@ async def test_short_three_stage_unit_before_first_audio(reference_audio_uri: st
             stage_id=2,
             epoch=epoch,
         )
+        created = find(events, "response.created").to_realtime()["response"]["metadata"]["duplex_event"]
+        assert created["model_turn_id"] == processed["model_turn_id"] == turn_id
         response_id = find(events, "response.output_audio.delta").response_id
         assert response_id is not None
         assert find(events, "response.done").response_id == response_id
@@ -3471,91 +3691,216 @@ async def test_turn_mode_skips_silent_chunks() -> None:
         assert types(events) == ["response.listen"]
         assert events[0].details["reason"] == "silence_or_noise"
         assert h.port.submissions == []
-    finally:
-        await close_harness(h)
-
-
-@pytest.mark.asyncio
-async def test_turn_mode_keeps_silent_chunks_with_video_frames() -> None:
-    """Engine vision-follow buffers silent+frames; MiniCPM commit stays speech-gated."""
-    from dataclasses import replace
-
-    h = await open_harness(auto_response=False)
-    try:
-        h.session.capabilities = replace(
-            h.session.capabilities,
-            required_input_modalities=frozenset({"video"}),
-            optional_input_modalities=frozenset({"audio"}),
-        )
-        # Minimal 1x1 JPEG (base64) — wire validation only checks non-empty str.
-        frame = (
-            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS"
-            "Ew8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJ"
-            "CQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy"
-            "MjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAA"
-            "AAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAA"
-            "AAAAAAD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGfAP/EABQQ"
-            "AQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAQUCf//EABQRAQAAAAAAAAAAAAAAAAAA"
-            "AAD/2gAIAQMBAT8Bf//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQIBAT8Bf//E"
-            "ABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEABj8Cf//EABQQAQAAAAAAAAAAAAAA"
-            "AAAAAAD/2gAIAQEAAT8hf//Z"
-        )
-        cmd = commands.AppendAudio(
-            audio=pcm_f32(160, value=0.0),
-            format="pcm_f32le",
-            sample_rate_hz=16000,
-            is_speech=False,
-            video_frames=(frame,),
-        )
-        events = await h.run(cmd)
-        assert "response.listen" not in types(events)
-        assert h.runner.model_state.audio_buffer.has_pending()
-        events = await h.run(commands.Commit(create_response=True))
-        # MiniCPM prepare_commit is speech-gated (no frames-only Stage0).
-        assert "input_audio_buffer.committed" in types(events), types(events)
+        projector = h.runner._require_projector()
+        assert projector.input_audio_buffer_had_non_speech is True
+        assert projector.input_audio_buffer_has_audio is False
+        commit_events = await h.run(commands.Commit(event_id="evt-silent"))
+        assert "error" not in types(commit_events), types(commit_events)
+        committed = find(commit_events, "input_audio_buffer.committed")
+        assert committed.details.get("empty") is True
+        assert committed.details.get("no_response") is True
+        assert committed.details.get("realtime_event_id") == "evt-silent"
         assert h.port.submissions == []
     finally:
         await close_harness(h)
 
 
-@pytest.mark.asyncio
-async def test_turn_mode_keeps_silent_vision_while_response_in_progress() -> None:
-    """TTS still playing: vision-follow must buffer, not drop as silence_or_noise."""
-    from dataclasses import replace
+def _video_without_audio_caps(session) -> None:
+    session.capabilities = replace(
+        session.capabilities,
+        required_input_modalities=frozenset({"video"}),
+        optional_input_modalities=frozenset({"audio"}),
+        drops_vad_silence_with_video=True,
+    )
 
+
+def _vad_silent_mic_with_jpeg() -> commands.AppendAudio:
+    """Detector-classified silence: Silero stamped ``vad`` onto a sticky-JPEG mic chunk."""
+    return commands.AppendAudio(
+        audio=pcm_f32(160, value=0.0),
+        format="pcm_f32le",
+        sample_rate_hz=16000,
+        is_speech=False,
+        video_frames=("frame",),
+        hints={"vad": {"is_speech": False, "backend": "silero"}},
+    )
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_keeps_silent_chunks_with_video_frames() -> None:
+    """Legacy non-VAD vision-follow: is_speech=false + silent PCM + JPEG still buffers."""
     h = await open_harness(auto_response=False)
     try:
-        h.session.capabilities = replace(
-            h.session.capabilities,
-            required_input_modalities=frozenset({"video"}),
-            optional_input_modalities=frozenset({"audio"}),
-        )
-        h.session._response.active_response_id = "resp-tts"
-        frame = (
-            "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS"
-            "Ew8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJ"
-            "CQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy"
-            "MjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAA"
-            "AAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAA"
-            "AAAAAAD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGfAP/EABQQ"
-            "AQAAAAAAAAAAAAAAAAAAAAD/2gAIAQMBAT8Bf//EABQRAQAAAAAAAAAAAAAAAAAA"
-            "AAD/2gAIAQIBAT8Bf//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEABj8Cf//E"
-            "ABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAT8hf//Z"
-        )
+        _video_without_audio_caps(h.session)
         events = await h.run(
             commands.AppendAudio(
                 audio=pcm_f32(160, value=0.0),
                 format="pcm_f32le",
                 sample_rate_hz=16000,
                 is_speech=False,
-                video_frames=(frame,),
+                video_frames=("frame",),
             )
         )
-        listen_reasons = [
-            getattr(event, "details", {}) or {} for event in events if getattr(event, "type", None) == "response.listen"
-        ]
-        assert all(details.get("reason") != "silence_or_noise" for details in listen_reasons)
+        assert "response.listen" not in types(events)
         assert h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_keeps_video_only_chunks() -> None:
+    """Frames-only observations still buffer."""
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        events = await h.run(
+            commands.AppendAudio(
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("frame",),
+            )
+        )
+        assert "response.listen" not in types(events)
+        assert h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_drops_vad_mic_silence_with_sticky_jpeg() -> None:
+    """Detector-classified VAD silence plus a sticky JPEG is not vision-follow."""
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        events = await h.run(_vad_silent_mic_with_jpeg())
+        listen = find(events, "response.listen")
+        assert listen.details["reason"] == "silence_or_noise"
+        assert not h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_dropped_vad_silence_with_jpeg_is_not_committable() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        events = await h.run(
+            commands.AppendAudio(
+                audio=pcm_f32(160, value=0.0),
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=False,
+                video_frames=("frame",),
+                hints={"vad": {"is_speech": False, "backend": "silero"}},
+                event_id="append-silent",
+            )
+        )
+        listen = find(events, "response.listen")
+        assert listen.details["reason"] == "silence_or_noise"
+        assert listen.details["input_event_id"] == "append-silent"
+        projector = h.runner._require_projector()
+        assert projector.input_audio_buffer_has_audio is False
+        commit_events = await h.run(commands.Commit(event_id="evt-commit"))
+        assert types(commit_events) == ["error"]
+        assert commit_events[0].code == "input_audio_buffer_empty"
+        assert commit_events[0].related_event_id == "evt-commit"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_keeps_silent_vision_while_response_in_progress() -> None:
+    """TTS still playing: explicit is_speech=false + silent PCM + JPEG must buffer."""
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        h.session._response.active_response_id = "resp-tts"
+        events = await h.run(
+            commands.AppendAudio(
+                audio=pcm_f32(160, value=0.0),
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=False,
+                video_frames=("frame",),
+            )
+        )
+        reasons = []
+        for event in events:
+            details = getattr(event, "details", None) or {}
+            if isinstance(details, dict) and details.get("reason"):
+                reasons.append(details["reason"])
+        assert "silence_or_noise" not in reasons
+        assert h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_turn_mode_drops_sticky_mic_silence_while_response_in_progress() -> None:
+    """TTS still playing: VAD mic silence plus a JPEG must drop, not accumulate as the next turn."""
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        h.session._response.active_response_id = "resp-tts"
+        events = await h.run(_vad_silent_mic_with_jpeg())
+        reasons = []
+        for event in events:
+            details = getattr(event, "details", None) or {}
+            if isinstance(details, dict) and details.get("reason"):
+                reasons.append(details["reason"])
+        assert "silence_or_noise" in reasons
+        assert not h.runner.model_state.audio_buffer.has_pending()
+
+        events = await h.run(
+            commands.AppendAudio(
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                video_frames=("frame",),
+            )
+        )
+        assert h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_overlap_drop_preserves_uncommitted_video() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        h.session._response.active_response_id = "resp-tts"
+        await h.run(commands.AppendAudio(video_frames=("frame",), is_speech=False))
+        await h.run(_vad_silent_mic_with_jpeg())
+        events = await h.run(commands.Commit(is_speech=False, create_response=True))
+        assert "input_audio_buffer.committed" in types(events)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_overlap_drop_reports_discarded_append_id_without_listen() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        _video_without_audio_caps(h.session)
+        h.session._response.active_response_id = "resp-tts"
+        events = await h.run(
+            commands.AppendAudio(
+                audio=pcm_f32(160, value=0.0),
+                format="pcm_f32le",
+                sample_rate_hz=16000,
+                is_speech=False,
+                video_frames=("frame",),
+                hints={"vad": {"is_speech": False, "backend": "silero"}},
+                event_id="sil-1",
+            )
+        )
+        decision = find(events, "overlap.decision").to_realtime()
+        assert decision["action"] == "drop"
+        assert decision["reason"] == "silence_or_noise"
+        assert decision["metadata"]["input_event_id"] == "sil-1"
+        assert "response.listen" not in types(events)
+        assert not h.runner.model_state.audio_buffer.has_pending()
     finally:
         await close_harness(h)
 
@@ -4333,7 +4678,7 @@ async def test_stale_epoch_append_does_not_own_request_start() -> None:
 class _ScriptedDetector:
     """A turn detector that answers each appended chunk with a pre-decided result."""
 
-    def __init__(self, results: list[object]) -> None:
+    def __init__(self, results: Sequence[object]) -> None:
         self._results = list(results)
         self.resets = 0
 
@@ -4354,22 +4699,23 @@ class _ScriptedDetector:
         self.resets += 1
 
 
-def _speech_then_stop() -> _ScriptedDetector:
+def _speech_then_stop(*, continuation: bool = False) -> _ScriptedDetector:
     from vllm_omni.engine.duplex.turn_detection import TurnDetectionResult
 
-    return _ScriptedDetector(
-        [
-            TurnDetectionResult(is_speech=True, speech_active=True, speech_started=True, speech_probability=0.9),
-            TurnDetectionResult(
-                is_speech=False,
-                speech_active=False,
-                speech_stopped=True,
-                speech_probability=0.05,
-                should_commit=True,
-                create_response=True,
-            ),
-        ]
+    results = [TurnDetectionResult(is_speech=True, speech_active=True, speech_started=True, speech_probability=0.9)]
+    if continuation:
+        results.append(TurnDetectionResult(is_speech=True, speech_active=True))
+    results.append(
+        TurnDetectionResult(
+            is_speech=False,
+            speech_active=False,
+            speech_stopped=True,
+            speech_probability=0.05,
+            should_commit=True,
+            create_response=True,
+        )
     )
+    return _ScriptedDetector(results)
 
 
 def _final_submissions(h: Harness) -> list[object]:
@@ -4416,7 +4762,181 @@ async def test_server_vad_speech_stopped_still_commits_a_turn_mode_session() -> 
         events = await h.run(append_audio(is_speech=False, value=0.0))
         assert "input_audio_buffer.speech_stopped" in types(events)
         assert "input_audio_buffer.committed" in types(events)
+        committed = find(events, "input_audio_buffer.committed")
+        assert "realtime_event_id" not in committed.details
         assert len(_final_submissions(h)) == 1, "the detector's stop commits the turn and starts the response"
+    finally:
+        await close_harness(h)
+
+
+def _aura_frame(color: str) -> str:
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new("RGB", (8, 8), color).save(image, format="PNG")
+    return b64(image.getvalue())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tail_ms", "frames_before_speech"), [(0, False), (200, False), (1000, False), (0, True)])
+async def test_aura_vad_observation_during_speech_yields_to_the_spoken_turn(
+    tail_ms: int, frames_before_speech: bool
+) -> None:
+    from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
+
+    h = await open_harness(
+        auto_response=False, plugin=AuraDuplexPlugin(_fake_encode_audio), model="aura", stage_count=4
+    )
+    try:
+        h.session.config.overlap_policy = "barge_in_on_speech"
+        detector = _speech_then_stop(continuation=bool(tail_ms))
+        h.runner.control._detector = detector
+        mic = replace(append_audio(samples=3200, event_id="first"), video_frames=(_aura_frame("red"),))
+        observation = commands.AppendAudio(video_frames=(_aura_frame("blue"),) * 2, is_speech=False)
+        if frames_before_speech:
+            await h.run(observation)
+        started = find(await h.run(mic), "input_audio_buffer.speech_started")
+        if not frames_before_speech:
+            await h.run(observation)
+        events = await h.run(commands.Commit(is_speech=False, create_response=True, event_id="idle"))
+        ack = find(events, "input_audio_buffer.committed")
+        assert ack.details["realtime_event_id"] == "idle"
+        assert ack.details.get("no_response") is True
+        assert "response.created" not in types(events)
+        assert not h.port.submissions
+        assert h.session.pending_input_bytes == len(mic.audio) + len(mic.video_frames[0])
+        assert detector.resets == 0
+
+        tail = pcm_f32(tail_ms * 16)
+        if tail_ms:
+            await h.run(replace(mic, audio=tail, video_frames=(_aura_frame("lime"),), event_id="last"))
+        pause = replace(mic, audio=pcm_f32(8000, value=0.0), video_frames=(_aura_frame("blue"),), event_id="pause")
+        events = await h.run(pause)
+        spoken = find(events, "input_audio_buffer.committed")
+        assert spoken.item_id == started.item_id
+        assert spoken.details["input_event_id"] == ("last" if tail_ms else "first")
+        assert types(events).count("response.created") == 1
+        assert len(h.port.submissions) == 1
+        prompt = h.port.submissions[0].prompt
+        audio, _ = prompt["multi_modal_data"]["audio"]
+        assert audio.tobytes() == mic.audio + tail
+        video = prompt["additional_information"]["deferred_multi_modal_data"]["video"][0][0]
+        expected = (0, 255, 0) if tail_ms else (255, 0, 0)
+        assert [tuple(image[0, 0]) for image in video] == [expected, expected]
+        assert not h.runner.model_state.audio_buffer.has_pending()
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["missing", "admission", "runner"])
+async def test_empty_observation_does_not_commit_speech(refusal: str) -> None:
+    from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
+
+    mic = replace(append_audio(samples=3200, event_id="mic"), video_frames=(_aura_frame("red"),))
+    limit = len(mic.audio) + len(mic.video_frames[0])
+    h = await open_harness(
+        auto_response=False,
+        plugin=AuraDuplexPlugin(_fake_encode_audio),
+        model="aura",
+        stage_count=4,
+        runtime_config=DuplexSessionRuntimeConfig(max_pending_input_bytes_per_session=limit),
+    )
+    try:
+        observation = commands.AppendAudio(video_frames=(_aura_frame("blue"),), is_speech=False, event_id="frame")
+        if refusal == "runner":
+            h.runner.control._detector = _speech_then_stop()
+        started = find(await h.run(mic), "input_audio_buffer.speech_started")
+        if refusal != "missing":
+            config = h.manager.runtime_config
+            if refusal == "runner":
+                h.manager.runtime_config = replace(
+                    config, max_pending_input_bytes_per_session=limit + len(observation.video_frames[0])
+                )
+            h.submit(observation)
+            h.manager.runtime_config = replace(config, max_pending_input_bytes_per_session=limit - 1)
+            assert find(await h.settle(), "error").code == "input_backpressure"
+            h.manager.runtime_config = config
+            assert not h.runner._require_projector().input_audio_buffer_has_independent_video
+
+        events = await h.run(commands.Commit(is_speech=False, create_response=True, event_id="camera"))
+        assert types(events) == ["error"]
+        assert events[0].code == "input_audio_buffer_empty" and events[0].related_event_id == "camera"
+        assert not h.port.submissions
+        assert h.session.pending_input_bytes == limit
+
+        spoken = await h.run(commands.Commit(create_response=True, event_id="speech"))
+        ack = find(spoken, "input_audio_buffer.committed")
+        assert ack.item_id == started.item_id
+        assert ack.details["input_event_id"] == "mic" and ack.details["realtime_event_id"] == "speech"
+        assert len(h.port.submissions) == 1
+        prompt = h.port.submissions[0].prompt
+        assert prompt["multi_modal_data"]["audio"][0].tobytes() == mic.audio
+        video = prompt["additional_information"]["deferred_multi_modal_data"]["video"][0][0]
+        assert [tuple(image[0, 0]) for image in video] == [(255, 0, 0)] * 2
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("create_response", [False, True])
+async def test_observation_commit_preserves_the_buffered_speech_id(create_response: bool) -> None:
+    from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
+
+    h = await open_harness(
+        auto_response=False, plugin=AuraDuplexPlugin(_fake_encode_audio), model="aura", stage_count=4
+    )
+    try:
+        await h.run(replace(append_audio(event_id="mic"), video_frames=(_aura_frame("red"),)))
+        await h.run(commands.AppendAudio(video_frames=(_aura_frame("blue"),), is_speech=False))
+        observation = await h.run(commands.Commit(is_speech=False, create_response=create_response))
+        assert not find(observation, "input_audio_buffer.committed").details.get("input_event_id")
+        spoken = await h.run(commands.Commit(is_speech=True, create_response=False))
+        assert find(spoken, "input_audio_buffer.committed").details["input_event_id"] == "mic"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [commands.CancelInput(), commands.BargeIn()])
+async def test_discarding_turn_clears_its_input_id(cancel) -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio(event_id="discarded"))
+        await h.run(cancel)
+        await h.run(append_audio())
+        ack = find(await h.run(commands.Commit(create_response=True)), "input_audio_buffer.committed")
+        assert not ack.details.get("input_event_id")
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_short_overlap_ack_retires_only_its_own_speech_id() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio(event_id="first"))
+        await h.run(commands.Commit(create_response=True))
+        h.session.config.overlap_policy = "turn_controller"
+        await h.run(append_audio(samples=160, event_id="short"))
+        events = await h.run(commands.Commit(create_response=True))
+        ack = find(events, "input_audio_buffer.committed")
+        assert ack.details["overlap_ack"] and ack.details["input_event_id"] == "short"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_server_vad_commit_echoes_the_last_speech_append_event_id() -> None:
+    """A VAD ack names the speech append that filled the committed buffer."""
+    h = await open_harness(auto_response=False)
+    try:
+        h.runner.control._detector = _speech_then_stop()
+        await h.run(append_audio(event_id="append-a"))
+        events = await h.run(append_audio(is_speech=False, value=0.0, event_id="append-silence"))
+        committed = find(events, "input_audio_buffer.committed")
+        assert committed.details.get("input_event_id") == "append-a"
+        assert "realtime_event_id" not in committed.details
     finally:
         await close_harness(h)
 
@@ -4572,6 +5092,37 @@ async def test_cancelling_output_keeps_the_pending_semantic_turn(command) -> Non
         events += await h.run(append_audio(samples=9600, value=0.0, is_speech=None))
         assert "input_audio_buffer.speech_started" not in types(events)
         assert types(events).count("input_audio_buffer.committed") == 1
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_coalesced_deferred_commits_do_not_promise_individual_processing_acks() -> None:
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        await h.run(commands.Commit(create_response=True))
+        request_id = h.stage0_request_id()
+        await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hello"))
+        await h.run(commands.AckPlayback(response_id=h.session.active_response_id, played_ms=1000))
+
+        item_ids = []
+        for _ in range(2):
+            await h.run(append_audio(samples=3200))
+            events = await h.run(commands.Commit(create_response=True))
+            committed = find(events, "input_audio_buffer.committed")
+            assert committed.details["overlap_deferred"] is True
+            assert "processing_required" not in committed.details
+            item_ids.append(committed.item_id)
+
+        assert len(h.port.submissions) == 1
+        await h.deliver_and_settle(
+            tts_output(request_id, samples=24000, text="hello", tts_is_last_chunk=True, finished=True),
+            segment_finished=True,
+        )
+        assert len(h.port.submissions) == 2
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert [segment["item_id"] for segment in payload["committed_audio_segments"]] == item_ids
     finally:
         await close_harness(h)
 

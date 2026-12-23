@@ -274,7 +274,12 @@ async def test_short_overlap_commit_keeps_identity_and_listen_only_speech(policy
         )
         await h.settle()
         # An in-progress VAD utterance defers barge-in until commit.
-        await h.run(replace(append_audio(samples=8000), hints={"vad": {"speech_started": False}}))
+        await h.run(
+            replace(
+                append_audio(samples=8000),
+                hints={"vad": {"speech_started": False, "speech_active": True}},
+            )
+        )
         events = await h.run(Commit(final=True, create_response=True, event_id="second-commit"))
         committed = next(e.to_realtime() for e in events if e.type == "input_audio_buffer.committed")
         assert committed["item_id"] != item_id
@@ -500,15 +505,21 @@ def test_joyai_system_prompt_extra_replaces_silence_persona():
 
 
 def test_delegate_action_precedes_session_instructions_in_system_prompt():
-    from vllm_omni.experimental.fullduplex.joyvl.decision.prompts import SILENT_SYSTEM_PROMPT
     from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.delegation import (
         delegation_system_section,
         delegation_tool_definition,
     )
 
-    runtime = {"instructions": "Answer delegated results aloud.", "realtime_tools": [delegation_tool_definition()]}
+    instructions = "Answer delegated results aloud."
+    runtime = {"instructions": instructions, "realtime_tools": [delegation_tool_definition()]}
+    prompt = JoyAIDuplexPlugin._system_prompt(runtime)
+    assert "Do NOT delegate" not in prompt
+    assert prompt.count("</delegation>") == 1
+    assert prompt.endswith(instructions)
+    assert "Do NOT delegate" in JoyAIDuplexPlugin._system_prompt({})
+    runtime["joyai_system_prompt"] = "Watch the camera."
     assert JoyAIDuplexPlugin._system_prompt(runtime) == "\n\n".join(
-        (SILENT_SYSTEM_PROMPT, delegation_system_section(), "Answer delegated results aloud.")
+        ("Watch the camera.", delegation_system_section(), instructions)
     )
 
 
@@ -980,11 +991,15 @@ async def test_rejected_mixed_append_preserves_buffer_and_byte_accounting():
 
 
 @pytest.mark.asyncio
-async def test_silent_audio_camera_commit_uses_visual_entry_and_releases_bytes():
+@pytest.mark.parametrize("with_vad", [False, True])
+async def test_silent_audio_camera_commit_uses_visual_entry_and_releases_bytes(with_vad: bool):
     h = await open_joyai(asr=True, modalities=("text",))
     try:
+        if with_vad:
+            h.runner.control._detector = _ScriptedDetector([TurnDetectionResult(is_speech=False, speech_active=False)])
         await h.run(AppendAudio(audio=bytes(16000 * 2), format="pcm16", sample_rate_hz=16000, video_frames=(frame(),)))
-        await h.run(Commit(final=True, create_response=True))
+        events = await h.run(Commit(final=True, create_response=True))
+        assert any(event.type == "input_audio_buffer.committed" for event in events), events
         assert len(h.port.submissions) == 1
         assert h.port.submissions[0].context.stage_id == 1
         assert "audio" not in h.port.submissions[0].prompt["multi_modal_data"]
@@ -1563,6 +1578,8 @@ async def test_async_chunk_prewarm_request_crosses_engine_wire(mocker, monkeypat
     # joyai_vl_interaction_duplex.yaml: the Talker is orchestrator-fed, Code2Wav is prewarmed.
     orchestrator.async_chunk = True
     clients[1].custom_process_input_func = joyai_action_to_tts
+    # FakeStageClient defaults to a custom input processor; Code2Wav has none, so it takes async chunks.
+    clients[2].custom_process_input_func = None
 
     async def process_inputs(stage_id, *, request_id, params, **kwargs):
         return _processed_request(request_id, params)
@@ -1601,6 +1618,8 @@ async def test_async_chunk_turn_without_speech_aborts_prewarmed_code2wav(mocker,
     orchestrator, clients, rpc_q, _ = _build(stages=3, plugin=plugin)
     orchestrator.async_chunk = True
     clients[1].custom_process_input_func = joyai_action_to_tts
+    # FakeStageClient defaults to a custom input processor; Code2Wav has none, so it takes async chunks.
+    clients[2].custom_process_input_func = None
 
     async def process_inputs(stage_id, *, request_id, params, **kwargs):
         return _processed_request(request_id, params)

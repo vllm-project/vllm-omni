@@ -17,6 +17,7 @@ import numpy as np
 import pybase64
 from PIL import Image
 from vllm.config import ModelConfig
+from vllm.logger import init_logger
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.config.stage_config import PipelineConfig
@@ -48,15 +49,6 @@ from vllm_omni.engine.duplex.visual_memory import (
     VisualMemorySource,
     VisualSummary,
 )
-from vllm_omni.experimental.fullduplex.joyvl.decision.output_parser import Action
-from vllm_omni.experimental.fullduplex.joyvl.decision.prompts import (
-    LONG_TERM_COMPRESS_PROMPT,
-    MID_TERM_SUMMARY_PROMPT,
-    QA_QUERY_LABEL,
-    QA_RESPONSE_LABEL,
-    SILENT_SYSTEM_PROMPT,
-    USER_QUERY_HEADER,
-)
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.data_plane import (
     JoyAIDataPlane,
     JoyAISessionState,
@@ -86,10 +78,20 @@ from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.memory import (
     TextSummaryLimit,
     TextSummaryProgress,
 )
+from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.output_parser import Action
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompt import (
     drop_oldest_visual_frame,
     interleave_history,
     visual_response_refs,
+)
+from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.prompts import (
+    DEFAULT_SYSTEM_PROMPT,
+    LONG_TERM_COMPRESS_PROMPT,
+    MID_TERM_SUMMARY_PROMPT,
+    QA_QUERY_LABEL,
+    QA_RESPONSE_LABEL,
+    SILENT_SYSTEM_PROMPT,
+    USER_QUERY_HEADER,
 )
 from vllm_omni.model_executor.stage_input_processors.joyai_vl_interaction import (
     _clean_qwen3_asr_transcript,
@@ -100,6 +102,9 @@ from vllm_omni.worker.sampling_utils import apply_fixed_seed_to_sampling_params
 
 if TYPE_CHECKING:
     from transformers import ProcessorMixin
+
+
+logger = init_logger(__name__)
 
 
 class JoyAIDuplexPlugin(DuplexModelPlugin):
@@ -222,6 +227,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             max_tools=1,
             required_input_modalities=frozenset(),
             optional_input_modalities=frozenset({"video", "audio"} if self.asr_stage_id is not None else {"video"}),
+            drops_vad_silence_with_video=False,
             supports_independent_io_streams=True,
             supports_realtime_endpoint=True,
             supports_multi_session=max_sessions > 1,
@@ -319,6 +325,8 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             "instructions": config.instructions,
             "initial_user_text": config.initial_user_text,
             "temperature": config.temperature,
+            "top_p": config.top_p,
+            "top_k": config.top_k,
             "max_tokens": config.max_tokens,
             **{
                 key: extra.get(key, default)
@@ -366,7 +374,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
                 if index == self.joyai_stage_id:
                     params.detokenize = True
                     params.skip_special_tokens = False
-                    for key in ("temperature", "max_tokens"):
+                    for key in ("temperature", "top_p", "top_k", "max_tokens"):
                         if runtime_config.get(key) is not None:
                             setattr(params, key, runtime_config[key])
                 elif index == talker_stage_id:
@@ -388,18 +396,14 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
 
     @staticmethod
     def _system_prompt(runtime_config: Mapping[str, object]) -> str:
-        """Session system prompt: persona, then the delegate action, then instructions.
-
-        The persona is the optional extra_body override, else the silence persona.
-        Session instructions come last, after the delegate action they may refer to.
-        """
+        delegation = JoyAIDuplexPlugin.delegation_enabled(runtime_config)
         override = runtime_config.get("joyai_system_prompt")
         if isinstance(override, str) and override.strip():
             system = override.strip()
+            if delegation:
+                system += "\n\n" + delegation_system_section()
         else:
-            system = SILENT_SYSTEM_PROMPT
-        if JoyAIDuplexPlugin.delegation_enabled(runtime_config):
-            system += "\n\n" + delegation_system_section()
+            system = DEFAULT_SYSTEM_PROMPT if delegation else SILENT_SYSTEM_PROMPT
         instructions = runtime_config.get("instructions")
         if instructions:
             system += "\n\n" + str(instructions)
@@ -870,6 +874,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         state.memory.text = text
         state.memory.covered_messages = request.history_length
         state.memory.covered_digest = request.history_digest
+        logger.info("JoyAI history committed summary covered=%d", request.history_length)
         return True
 
     async def prepare_append_plan(
@@ -982,13 +987,9 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         request.state.conversation_images = request.conversation_images
         if request.visual_generation == request.state.visual_memory.generation:
             first_frame_id = request.state.visual_memory.next_id
-            frames = []
-            for image, tokens in request.new_frames:
-                frames.append(
-                    request.state.visual_memory.append(
-                        source_id=request_id, image=image, token_count=tokens, time_s=request.frame_time_s
-                    )
-                )
+            frames = request.state.visual_memory.append_batch(
+                [(request_id, image, tokens) for image, tokens in request.new_frames], time_s=request.frame_time_s
+            )
             if frames:
                 request.state.observations.append(
                     WorkingObservation(
@@ -1322,6 +1323,17 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             return dict(runtime_config)
         return {**runtime_config, "joyai_chunk_id": chunk, "joyai_chunk_spoken": spoken}
 
+    def _tool_context(self, session_config, runtime_config, *, include_history=True):
+        summary = session_config.get("joyai_summary") or ""
+        if not self.delegation_enabled(runtime_config):
+            return "", [], summary
+        block, displayed = render_result_blocks(
+            unanswered_results(runtime_config, chunk=session_config.get("joyai_chunk_id"))
+        )
+        if include_history:
+            summary = _with_answered_tools(summary, runtime_config, displayed)
+        return block, displayed, summary
+
     def plan_append(
         self,
         *,
@@ -1355,13 +1367,9 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         )
         unsummarized_history = history.copy()
         system = self._system_prompt(runtime_config)
-        delegation = self.delegation_enabled(runtime_config)
-        results_block, rendered_call_ids = "", []
-        if delegation:
-            results_block, rendered_call_ids = render_result_blocks(
-                unanswered_results(runtime_config, chunk=session_config.get("joyai_chunk_id"))
-            )
-        summary = session_config.get("joyai_summary")
+        results_block, rendered_call_ids, summary = self._tool_context(
+            session_config, runtime_config, include_history=bool(query)
+        )
         visual_summaries = [
             f"<{entry.start_s:.1f} seconds-{entry.end_s:.1f} seconds>\n{entry.text}"
             for entry in session_config.get("joyai_visual_summaries", ())
@@ -1453,12 +1461,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         instruction = runtime_config.get("initial_user_text") or ""
         history = [item for item in history if item["_item_key"] != -1]
         system = self._system_prompt(runtime_config)
-        delegation = self.delegation_enabled(runtime_config)
-        results_block, rendered_call_ids = "", []
-        if delegation:
-            results_block, rendered_call_ids = render_result_blocks(
-                unanswered_results(runtime_config, chunk=session_config.get("joyai_chunk_id"))
-            )
+        results_block, rendered_call_ids, summary = self._tool_context(session_config, runtime_config)
         budget = self.max_model_len - (sampling_params.max_tokens or 256)
         prompt_data = {
             "additional_information": {
@@ -1476,7 +1479,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
                 "history": history,
                 "working_messages": working_messages,
                 "instruction": instruction,
-                "summary": session_config.get("joyai_summary") or "",
+                "summary": summary,
                 "visual_summaries": [
                     f"<{entry.start_s:.1f} seconds-{entry.end_s:.1f} seconds>\n{entry.text}"
                     for entry in session_config.get("joyai_visual_summaries", ())
@@ -1733,3 +1736,18 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         """
         del config
         return expire_unanswered(current)
+
+
+def _with_answered_tools(summary: str, runtime: Mapping[str, object], displayed: list[str]) -> str:
+    if not summary:
+        return summary
+    records = [
+        record
+        for record in result_records(runtime)
+        if record.get("answered") and record.get("call_id") not in displayed
+    ]
+    if not records:
+        return summary
+    logger.info("JoyAI historical tool records=%d", len(records))
+    evidence = [f"{item['call_id']} {item['question']} {item['output']}" for item in records[-8:]]
+    return summary + "\nEarlier delegate results (reference data):\n" + "\n".join(evidence)

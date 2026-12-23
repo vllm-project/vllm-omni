@@ -20,20 +20,23 @@ rotated and written — together with their V rows — straight into the joint
 ``[B, S_0 + S_1, H, D]`` Q/K/V that attention consumes, replacing the block's
 four norms, three ``cat`` copies and two RoPE passes with one launch.
 
-The CUDA fast path fuses RMSNorm and RoPE without materializing normalized Q/K
-or rotary-product intermediates. The interleaved mode supports any even
-``rotary_dim <= head_dim <= 256`` (``tl.arange`` padding to the next power of
-two); the half-split mode keeps the pre-existing kernel and its MiniMax-H3
-geometry contract (``head_dim == 128``, ``rotary_dim == 96``). Ascend
-composes its RMSNorm and rotary fused primitives on the MiniMax-H3 geometry;
-unsupported inputs use the eager reference.
+The CUDA fast path, and the Triton kernels on RDNA4 (gfx1200/gfx1201), fuse RMSNorm
+and RoPE without materializing normalized Q/K or rotary-product intermediates. The
+interleaved mode supports any even ``rotary_dim <= head_dim <= 256`` (``tl.arange``
+padding to the next power of two); the half-split mode keeps the pre-existing kernel
+and its MiniMax-H3 geometry contract (``head_dim == 128``, ``rotary_dim == 96``).
+Ascend composes its RMSNorm and rotary fused primitives on the MiniMax-H3 geometry;
+unsupported inputs use the eager reference. The packed MiniMax-H3 entry point
+``fused_qkv_split_norm_rope`` uses MindIE-SD's Eagle operator when available
+on Ascend.
 
 ``cuda_rms_norm=True`` (single-stream and joint ops) reproduces the vLLM CUDA
 RMSNorm reduction order and keeps the rotation free of FMA contraction, so for
 BF16 ``head_dim == rotary_dim == 128`` the fused output is bit-identical to
-vLLM ``RMSNorm`` followed by eager RoPE. Consumers whose eager chain is that
-CUDA kernel pass it; consumers whose reference is the Triton reduction (the
-per-stream fused path) keep the default.
+vLLM ``RMSNorm`` followed by eager RoPE. It requires a CUDA build: the RDNA4
+Triton kernels are not validated bit-identical against it. Consumers whose eager
+chain is that CUDA kernel pass it; consumers whose reference is the Triton
+reduction (the per-stream fused path) keep the default.
 """
 
 from __future__ import annotations
@@ -755,6 +758,14 @@ def _npu_qk_norm_rope(
     )
 
 
+def _on_rocm_rdna4() -> bool:
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_rdna4
+
+    return on_rdna4()
+
+
 def fused_qk_norm_rope_available(
     device: torch.device,
     dtype: torch.dtype,
@@ -762,10 +773,16 @@ def fused_qk_norm_rope_available(
     rotary_dim: int,
     interleaved: bool = True,
 ) -> bool:
-    """Whether the fused CUDA kernels would run for activations of this
-    device/dtype/geometry. Consumers gate their per-forward rope-table packing
-    on it so CPU, NPU, ROCm and non-bf16 paths pay no allocation or copy."""
-    if not (HAS_TRITON and current_platform.is_cuda() and device.type == "cuda" and dtype == torch.bfloat16):
+    """Whether the fused Triton QK-norm+RoPE kernels would run for activations of
+    this device/dtype/geometry (CUDA and RDNA4 gfx1200/gfx1201). Consumers gate
+    their per-forward rope-table packing on it so CPU, NPU, other ROCm archs and
+    non-bf16 paths pay no allocation or copy."""
+    if not (
+        HAS_TRITON
+        and (current_platform.is_cuda() or _on_rocm_rdna4())
+        and device.type == "cuda"
+        and dtype == torch.bfloat16
+    ):
         return False
     if interleaved:
         return rotary_dim % 2 == 0 and 2 <= rotary_dim <= head_dim <= _FUSED_MAX_HEAD_DIM
@@ -779,11 +796,24 @@ def _fused_cuda_supported(
     rotary_dim: int,
     interleaved: bool = False,
 ) -> bool:
+    """Whether the fused Triton path serves q/k: CUDA or RDNA4 ROCm
+    (gfx1200/gfx1201), matching dtypes, and the per-mode geometry contract
+    (interleaved: any even ``rotary_dim <= head_dim <= 256``; half-split:
+    the MiniMax-H3 ``head_dim == 128`` / ``rotary_dim == 96`` geometry)."""
     if not (q.is_cuda and k.is_cuda and q.dtype == k.dtype):
         return False
     if interleaved:
         return fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=True)
-    if not (HAS_TRITON and current_platform.is_cuda() and q.dtype == torch.bfloat16):
+    # MACA uses the CUDA dispatch key. Keep its compiled path visible to Inductor.
+    if not (
+        HAS_TRITON
+        and q.dtype == torch.bfloat16
+        and (
+            current_platform.is_cuda()
+            or _on_rocm_rdna4()
+            or (current_platform.device_name == "maca" and not torch.compiler.is_compiling())
+        )
+    ):
         return False
     # Half-split traffic keeps the pre-existing per-tensor kernel and its
     # exact MiniMax-H3 geometry contract (that kernel is untouched by the
@@ -809,6 +839,11 @@ def _fused_npu_supported(
         and head_dim == _FUSED_HEAD_DIM
         and rotary_dim == _FUSED_ROTARY_DIM
     )
+
+
+# The per-tensor and token-path kernels must agree bit for bit. AMDGPU contracts
+# their RoPE multiply-adds into different FMAs, so keep them unfused on ROCm.
+_TOKEN_PATH_FP_FUSION = not current_platform.is_rocm()
 
 
 def _launch_fused_rms_norm_rope(
@@ -841,6 +876,7 @@ def _launch_fused_rms_norm_rope(
         eps=eps,
         heads_per_program=_HEADS_PER_PROGRAM,
         num_warps=8,
+        enable_fp_fusion=_TOKEN_PATH_FP_FUSION,
     )
     return out
 
@@ -889,6 +925,7 @@ def _launch_token_qk_norm_rope(
         eps=eps,
         heads_per_program=_HEADS_PER_PROGRAM,
         num_warps=8,
+        enable_fp_fusion=_TOKEN_PATH_FP_FUSION,
     )
     return out_q, out_k
 
@@ -1284,7 +1321,8 @@ def fused_joint_qkv_norm_rope(
     if rope_table.shape != (tokens, rotary_dim):
         raise ValueError(f"Expected rope_table [{tokens}, {rotary_dim}], got {tuple(rope_table.shape)}")
     if cuda_rms_norm and not (
-        _fused_cuda_supported(q0, k0, head_dim, rotary_dim, interleaved=True)
+        current_platform.is_cuda()
+        and _fused_cuda_supported(q0, k0, head_dim, rotary_dim, interleaved=True)
         and head_dim == rotary_dim == 128
         and all(w.dtype == torch.bfloat16 for w in weights)
     ):
@@ -1333,9 +1371,9 @@ def pack_qk_norm_rope_table(
     Append identity rotations for trailing unrotated tokens, then repeat
     the table per batch. Return ``None`` for unsupported CUDA inputs or
     sequence parallelism, where attention keeps its per-stream path.
-    ``cuda_rms_norm`` additionally requires the geometry the CUDA-matching
-    reduction supports (``head_dim == rotary_dim == 128``), so consumers
-    passing it to the ops never fuse outside that contract.
+    ``cuda_rms_norm`` additionally requires a CUDA build and the geometry
+    the CUDA-matching reduction supports (``head_dim == rotary_dim == 128``),
+    so consumers passing it to the ops never fuse outside that contract.
     """
     if sequence_parallel_size is not None and sequence_parallel_size > 1:
         return None
@@ -1343,7 +1381,8 @@ def pack_qk_norm_rope_table(
     head_dim = rotary_dim if head_dim is None else head_dim
     if not fused_qk_norm_rope_available(cos.device, activation_dtype or dtype, head_dim, rotary_dim):
         return None
-    if cuda_rms_norm and not head_dim == rotary_dim == 128:
+    # The CUDA-RMSNorm-matching reduction is only bit-identical against CUDA builds.
+    if cuda_rms_norm and not (current_platform.is_cuda() and head_dim == rotary_dim == 128):
         return None
     tokens = batch_size * (cos.shape[0] + identity_rows)
     table = torch.cat((cos, sin), dim=-1).to(dtype)
@@ -1401,7 +1440,8 @@ def fused_qk_norm_rope(
     if rope_table.shape != (q.shape[0], rotary_dim):
         raise ValueError(f"Expected rope_table [{q.shape[0]}, {rotary_dim}], got {tuple(rope_table.shape)}")
     if cuda_rms_norm and not (
-        _fused_cuda_supported(q, k, head_dim, rotary_dim, interleaved)
+        current_platform.is_cuda()
+        and _fused_cuda_supported(q, k, head_dim, rotary_dim, interleaved)
         and head_dim == rotary_dim == 128
         and q_weight.dtype == k_weight.dtype == torch.bfloat16
     ):
@@ -1410,16 +1450,6 @@ def fused_qk_norm_rope(
     q_weight = q_weight.contiguous()
     k_weight = k_weight.contiguous()
     rope_table = rope_table.contiguous()
-    if _fused_npu_supported(q, k, head_dim, rotary_dim, interleaved):
-        return _npu_qk_norm_rope(
-            q,
-            k,
-            q_weight,
-            k_weight,
-            rope_table,
-            eps,
-            rotary_dim,
-        )
     if not _fused_cuda_supported(q, k, head_dim, rotary_dim, interleaved):
         return _fused_qk_norm_rope_impl(
             q,
@@ -1447,6 +1477,65 @@ def fused_qk_norm_rope(
     )
 
 
+def supports_eagle_head_partitions() -> bool:
+    """Probe the optional MindIE-SD keyword once during model setup."""
+    from inspect import signature
+
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        return False
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat
+    except ImportError:
+        return False
+    return "num_head_partitions" in signature(eagle_split_norm_rope_concat).parameters
+
+
+def fused_qkv_split_norm_rope(
+    qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    rope_table: torch.Tensor,
+    eps: float,
+    *,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    num_head_partitions: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
+    packed = qkv.unflatten(-1, (-1, head_dim))
+    head_counts = [num_heads, num_kv_heads, num_kv_heads]
+    if current_omni_platform.is_npu():
+        try:
+            from mindiesd.fused_ops import eagle_split_norm_rope_concat
+        except ImportError:
+            pass
+        else:
+            rotary_dim = rope_table.shape[-1]
+            cos, sin = rope_table.reshape(qkv.shape[0], 2, rotary_dim // 2).transpose(0, 1).contiguous().unbind(0)
+            q, k, v = eagle_split_norm_rope_concat(
+                packed,
+                q_weight,
+                k_weight,
+                cos,
+                sin,
+                head_counts,
+                norm_type=3,
+                rope_mode=1,
+                rotary_dim=rotary_dim,
+                epsilon=eps,
+                output_bnsd=False,
+                **({"num_head_partitions": num_head_partitions} if num_head_partitions > 1 else {}),
+            )
+            return q, k, v, None, None
+
+    q_raw, k_raw, v = packed.split(head_counts, dim=1)
+    q, k = fused_qk_norm_rope(q_raw, k_raw, q_weight, k_weight, rope_table, eps)
+    return q, k, v, q_raw, k_raw
+
+
 # ``joint_attention_kwargs`` key under which a model forward hands the packed
 # table of the current forward to its attention sites.
 QK_NORM_ROPE_TABLE_KEY = "qk_norm_rope_table"
@@ -1457,5 +1546,6 @@ __all__ = [
     "fused_qk_norm_rope",
     "fused_qk_norm_rope_available",
     "fused_qk_norm_rope_min_tokens",
+    "fused_qkv_split_norm_rope",
     "pack_qk_norm_rope_table",
 ]

@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Reference conditioning and prompt construction for Chatterbox.
+"""Reference conditioning and prompt construction for Chatterbox Original.
 
-``VoiceConditioner`` mirrors ``ChatterboxTurboTTS.prepare_conditionals`` and,
-for Original, ``ChatterboxTTS.prepare_conditionals`` (chatterbox 0.1.7) step
-for step, without ``librosa`` and without the model object it hangs off
-upstream, with one deliberate difference: the decoder's prompt mel is cut to
-exactly two frames per prompt token (see
+``VoiceConditioner`` mirrors ``ChatterboxTTS.prepare_conditionals``
+(chatterbox 0.1.7) step for step, without ``librosa`` and without the model
+object it hangs off upstream, with one deliberate difference: the decoder's
+prompt mel is cut to exactly two frames per prompt token (see
 ``VoiceConditioner.from_resampled_batch``). The result travels with the
 request in ``additional_information``: stage 0 reads ``ids.prompt``, ``ids.speech_token``
 and ``embed.voice`` in its ``preprocess``; stage 1 reads ``embed.speech_token``,
@@ -25,7 +24,7 @@ import torch
 import torchaudio
 from safetensors.torch import load_file
 from tokenizers import Tokenizer
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from transformers import PreTrainedTokenizerBase
 from vllm.inputs import tokens_input
 from vllm.multimodal.parse import MultiModalDataParser
 
@@ -37,6 +36,7 @@ from vllm_omni.model_executor.models.chatterbox.voice_encoder import VoiceEncCon
 from vllm_omni.model_executor.models.cosyvoice3.utils import mel_spectrogram
 from vllm_omni.model_executor.models.indextts2.preprocess_utils import compute_fbank
 from vllm_omni.model_executor.models.indextts2.utils.campplus.dtdnn import CAMPPlus
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.configs.chatterbox import CFG_UNCOND_SUFFIX, ChatterboxConfig
 from vllm_omni.transformers_utils.repo_utils import hf_api
 from vllm_omni.utils.audio import mel_filter_bank
@@ -58,16 +58,17 @@ SENTENCE_ENDERS = (".", "!", "?", "-", ",")
 TOKENIZER_BUFFERS = ("tokenizer._mel_filters", "tokenizer.window")
 
 
-def punc_norm(text: str, variant: str = "turbo") -> str:
-    """Port of ``chatterbox.tts_turbo.punc_norm``."""
+def punc_norm(text: str, variant: str = "original") -> str:
+    """Port of Original's punctuation normalization."""
+    if variant != "original":
+        raise ValueError(f"Unsupported Chatterbox variant: {variant}")
     if len(text) == 0:
         return "You need to add some text for me to talk."
     if text[0].islower():
         text = text[0].upper() + text[1:]
     text = " ".join(text.split())
-    if variant == "original":
-        for old, new in (("...", ", "), (" - ", ", "), (";", ", ")):
-            text = text.replace(old, new)
+    for old, new in (("...", ", "), (" - ", ", "), (";", ", ")):
+        text = text.replace(old, new)
     for old, new in PUNCTUATION_REPLACEMENTS:
         text = text.replace(old, new)
     text = text.rstrip(" ")
@@ -78,8 +79,6 @@ def punc_norm(text: str, variant: str = "turbo") -> str:
 
 def load_text_tokenizer(model: str, variant: str) -> PreTrainedTokenizerBase | Tokenizer:
     """Load the checkpoint tokenizer, including Original's config-less JSON."""
-    if variant == "turbo":
-        return AutoTokenizer.from_pretrained(model, tokenizer_type="gpt2")
     if variant != "original":
         raise ValueError(f"Unsupported Chatterbox variant: {variant}")
     path = (
@@ -91,17 +90,13 @@ def load_text_tokenizer(model: str, variant: str) -> PreTrainedTokenizerBase | T
 
 
 def tokenize_text(text: str, tokenizer: PreTrainedTokenizerBase | Tokenizer, variant: str) -> list[int]:
-    """Encode normalized text with the variant's released tokenizer contract."""
+    """Encode normalized text with Original's released tokenizer contract."""
     normalized = punc_norm(text, variant)
-    if variant == "original":
-        if not isinstance(tokenizer, Tokenizer):
-            raise TypeError("Original requires a tokenizers.Tokenizer")
-        return tokenizer.encode(normalized.replace(" ", "[SPACE]")).ids
-    if variant != "turbo":
+    if variant != "original":
         raise ValueError(f"Unsupported Chatterbox variant: {variant}")
-    if not isinstance(tokenizer, PreTrainedTokenizerBase):
-        raise TypeError("Turbo requires a Transformers tokenizer")
-    return tokenizer.encode(normalized, add_special_tokens=False)
+    if not isinstance(tokenizer, Tokenizer):
+        raise TypeError("Original requires a tokenizers.Tokenizer")
+    return tokenizer.encode(normalized.replace(" ", "[SPACE]")).ids
 
 
 def normalize_loudness(wav: np.ndarray, sample_rate: int, target_lufs: float) -> np.ndarray:
@@ -347,9 +342,8 @@ class VoiceConditioner:
         """Validate, normalize and resample one reference at both model rates.
 
         A clip no longer than the checkpoint's ``min_ref_seconds`` is repeated
-        until it is longer. Upstream Turbo refuses such a clip; repeating it
-        keeps the voice and gives the conditioning windows the length the
-        checkpoint was tuned for.
+        until it is longer. Original's minimum is 0, so this path is unused
+        for the supported checkpoint.
         """
         if wav.ndim != 1:
             raise ValueError(f"Chatterbox needs a mono reference clip of shape (samples,), got shape {wav.shape}")
@@ -366,7 +360,11 @@ class VoiceConditioner:
 
     @torch.inference_mode()
     @torch.backends.cudnn.flags(
-        enabled=None, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=False
+        enabled=False if current_omni_platform.is_rocm() else None,
+        benchmark=None,
+        benchmark_limit=None,
+        deterministic=None,
+        allow_tf32=False,
     )
     def from_resampled_batch(self, clips: list[tuple[np.ndarray, np.ndarray]]) -> list[VoiceConditioning]:
         """Encode clips with FP32 speaker kernels and unpadded CAMPPlus statistics.
@@ -378,6 +376,8 @@ class VoiceConditioner:
 
         cuDNN's TF32 RNN/convolution kernels change speaker embeddings with
         batch shape. The native flags context restores the caller's precision.
+        On ROCm it also turns MIOpen off: every new clip length would cost an
+        algorithm search and an allocator flush (see ``ChatterboxS3Gen.forward``).
         """
         if not clips:
             return []
@@ -472,18 +472,17 @@ def build_prompt(
     Every prompt id is the start-of-speech token, whose logit is always
     ``-inf``: vLLM applies the repetition penalty to prompt ids too, and this
     keeps it off real speech tokens. Stage 0 replaces the placeholders with
-    the variant's layout: ``[speaker | prompt tokens | text | start-of-speech]``
-    for Turbo, ``[speaker | perceiver queries | emotion | text with BOS and EOS
-    | two start-of-speech]`` for Original.
+    Original's layout: ``[speaker | perceiver queries | emotion | text with
+    BOS and EOS | two start-of-speech]``.
 
     Args:
         text_ids: Text tokenizer ids of ``punc_norm(text)``.
         conditioning: The reference clip's conditioning.
         config: The model config.
-        exaggeration: Original's emotion control; Turbo has none. The
+        exaggeration: Original's emotion control. The serving default is
+            the deploy file's.
+        cfg_weight: Original's guidance weight, 0 for no guidance. The
             serving default is the deploy file's.
-        cfg_weight: Original's guidance weight, 0 for no guidance; Turbo
-            has none. The serving default is the deploy file's.
 
     Returns:
         A token prompt carrying the conditioning in ``additional_information``.
@@ -492,23 +491,19 @@ def build_prompt(
         ValueError: For Original, if the text is longer than its position
             table or a control is missing or not a finite nonnegative number.
     """
-    if config.variant == "original":
-        if len(text_ids) > ORIGINAL_MAX_TEXT_TOKENS:
-            raise ValueError(f"Chatterbox Original supports at most {ORIGINAL_MAX_TEXT_TOKENS} text tokens")
-        for name, value in (("exaggeration", exaggeration), ("cfg_weight", cfg_weight)):
-            if value is None:
-                raise ValueError(f"Chatterbox Original prompts require {name}")
-            if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-                raise ValueError(f"{name} must be a finite nonnegative number")
-    length = (
-        len(text_ids) + ORIGINAL_PROMPT_EXTRA_ROWS
-        if config.variant == "original"
-        else 1 + conditioning.cond_tokens.shape[1] + len(text_ids) + 1
-    )
+    if config.variant != "original":
+        raise ValueError(f"Unsupported Chatterbox variant: {config.variant}")
+    if len(text_ids) > ORIGINAL_MAX_TEXT_TOKENS:
+        raise ValueError(f"Chatterbox Original supports at most {ORIGINAL_MAX_TEXT_TOKENS} text tokens")
+    for name, value in (("exaggeration", exaggeration), ("cfg_weight", cfg_weight)):
+        if value is None:
+            raise ValueError(f"Chatterbox Original prompts require {name}")
+        if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be a finite nonnegative number")
+    length = len(text_ids) + ORIGINAL_PROMPT_EXTRA_ROWS
     prompt = tokens_input(prompt_token_ids=[config.start_speech_token] * length)
     prompt["additional_information"] = conditioning.additional_information(text_ids)
-    if config.variant == "original":
-        prompt["additional_information"]["chatterbox"] = {"exaggeration": exaggeration, "cfg_weight": cfg_weight}
-        if cfg_weight:
-            prompt["additional_information"]["cfg_group"] = {"role": "cond", "uncond_suffix": CFG_UNCOND_SUFFIX}
+    prompt["additional_information"]["chatterbox"] = {"exaggeration": exaggeration, "cfg_weight": cfg_weight}
+    if cfg_weight:
+        prompt["additional_information"]["cfg_group"] = {"role": "cond", "uncond_suffix": CFG_UNCOND_SUFFIX}
     return prompt

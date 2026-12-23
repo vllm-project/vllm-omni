@@ -50,6 +50,7 @@ from vllm_omni.clients.inline_duplex import InlineDuplexClient
 from vllm_omni.engine.duplex import commands as duplex_commands
 from vllm_omni.engine.duplex import events as duplex_events
 from vllm_omni.engine.duplex.messages import DuplexSessionError
+from vllm_omni.engine.duplex.realtime_events import RealtimeProjectionState, project_internal_event
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -700,6 +701,47 @@ async def test_terminal_listen_keeps_spoken_decision(make_rig):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fmt,rate,width", [("pcm16", 16_000, 2), ("g711_ulaw", 8_000, 1), ("g711_alaw", 8_000, 1)])
+async def test_terminal_listen_flushes_resampled_audio(make_rig, fmt, rate, width):
+    rig = make_rig()
+    rig.client.config.output_audio = AudioFormat(fmt, rate)
+    payload = rig.client.config.to_session_payload(model=rig.client.model)
+    state = RealtimeProjectionState(session_id=SESSION_ID, default_payload=payload)
+    response_id = "resp-1"
+    events = project_internal_event(state, {"type": "response.created", "response_id": response_id})
+    events += project_internal_event(
+        state,
+        {
+            "type": "response.output_audio.delta",
+            "response_id": response_id,
+            "model_speak": True,
+            "format": "pcm16",
+            "sample_rate_hz": 24_000,
+            "audio": _b64(b"\x00\x01" * 2400),
+        },
+    )
+    standalone = project_internal_event(state, {"type": "response.listen"})
+    assert [event.type for event in standalone] == ["response.listen"]
+    events += standalone
+    events += project_internal_event(
+        state, {"type": "response.listen", "response_id": response_id, "reason": "continuation_limit"}
+    )
+    done = project_internal_event(state, {"type": "response.done", "response_id": response_id, "status": "incomplete"})
+
+    async with rig.client as client:
+        for seq, event in enumerate(events + done, start=2):
+            rig.feed({**event.to_realtime(), "server_event_seq": seq})
+        response = await anext(client.responses())
+        assert response.response_id == response_id
+        audio = b"".join([piece async for piece in response.audio()])
+        assert len(audio) == rate // 10 * width  # 100 ms, including the resampler tail.
+        assert response.played_ms == pytest.approx(100)
+        assert sum(isinstance(event, duplex_events.AudioDone) for event in done) == 1
+        assert not any(isinstance(event, duplex_events.AudioDelta) for event in done)
+        rig.feed(SESSION_CLOSED)
+
+
+@pytest.mark.asyncio
 async def test_error_event_surfaces_on_response_path(make_rig):
     # A rejected send produces no response; a consumer waiting in responses()
     # must see the rejection instead of waiting forever.
@@ -891,6 +933,66 @@ async def test_aexit_sends_session_close_on_error_path():
     # The server must not be left holding the session for the disconnect
     # grace period; the error path still announces the close.
     assert "session.close" in sock.sent_types()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expires_first", ["handshake", "request"])
+async def test_handshake_deadline_aborts_before_transport_close(monkeypatch, expires_first):
+    from types import SimpleNamespace
+
+    sock = FakeSocket()
+    client, _ = make_client(sock, handshake_timeout_s=0.05 if expires_first == "handshake" else 5)
+    aborted = asyncio.Event()
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    monkeypatch.setattr(sock, "transport", SimpleNamespace(abort=aborted.set), raising=False)
+
+    async def close():
+        closing.set()
+        if not aborted.is_set():
+            await release.wait()
+
+    monkeypatch.setattr(sock, "close", close)
+    timeout = 0.05 if expires_first == "request" else 5
+    task = asyncio.create_task(asyncio.wait_for(client.__aenter__(), timeout))
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        assert aborted.is_set()
+        with pytest.raises(TimeoutError):
+            await task
+        assert sock.sent_types() == ["session.update"]
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_graceful_close_aborts_websocket(monkeypatch):
+    from types import SimpleNamespace
+
+    sock = FakeSocket()
+    sock.feed(SESSION_CREATED)
+    client, _ = make_client(sock)
+    closing = asyncio.Event()
+    aborted = asyncio.Event()
+    monkeypatch.setattr(sock, "transport", SimpleNamespace(abort=aborted.set), raising=False)
+
+    async def stalled_close():
+        closing.set()
+        await aborted.wait()
+
+    monkeypatch.setattr(sock, "close", stalled_close)
+
+    async def session():
+        async with client:
+            sock.feed({"type": "session.closed"})
+
+    task = asyncio.create_task(session())
+    await asyncio.wait_for(closing.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert aborted.is_set()
 
 
 def test_target_url_forces_autostart_off():

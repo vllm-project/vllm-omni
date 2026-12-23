@@ -33,13 +33,17 @@ from vllm.logger import init_logger
 from vllm_omni.config.stage_config import (
     PipelineConfig,
 )
+from vllm_omni.diffusion.models.invoker_render.pipeline_config import INVOKER_RENDER_PIPELINE
 from vllm_omni.diffusion.models.mossimage_pipeline_config import MOSS_IMAGE_PIPELINE
+from vllm_omni.diffusion.models.motubrain2_pipeline_config import MOTUBRAIN2_PIPELINE
 from vllm_omni.diffusion.models.physis.h3.pipeline_config import PHYSIS_H3_PIPELINE
 from vllm_omni.diffusion.models.physis.ltx.pipeline_config import PHYSIS_LTX_PIPELINE
 from vllm_omni.diffusion.models.physis.wan.pipeline_config import PHYSIS_WAN_PIPELINE
 from vllm_omni.diffusion.models.pi0_pipeline_config import PI0_PIPELINE
 from vllm_omni.diffusion.models.pi05_pipeline_config import PI05_PIPELINE
 from vllm_omni.model_executor.models.abot_world.pipeline import ABOT_WORLD_PIPELINE
+from vllm_omni.model_executor.models.ace_music_flash.pipeline import ACE_MUSIC_V1_FLASH_PIPELINE
+from vllm_omni.model_executor.models.alpamayo2_edge.pipeline import ALPAMAYO2_EDGE_PIPELINE
 from vllm_omni.model_executor.models.alpamayo2_super.pipeline import ALPAMAYO2_SUPER_PIPELINE
 from vllm_omni.model_executor.models.audex.pipeline import (
     AUDEX_S2S_PIPELINE,
@@ -60,17 +64,28 @@ from vllm_omni.model_executor.models.bagel.pipeline import (
 )
 from vllm_omni.model_executor.models.breeze_tts_2.pipeline import BREEZE_TTS_2_PIPELINE
 from vllm_omni.model_executor.models.causvid_wan.pipeline import CAUSVID_WAN_PIPELINE
-from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_ORIGINAL_PIPELINE, CHATTERBOX_TURBO_PIPELINE
+from vllm_omni.model_executor.models.chatterbox.pipeline import CHATTERBOX_ORIGINAL_PIPELINE
 from vllm_omni.model_executor.models.confucius4_tts.pipeline import CONFUCIUS4_TTS_PIPELINE
 from vllm_omni.model_executor.models.cosmos3.pipeline import (
     COSMOS3_OMNI_DEPLOY_PIPELINE,
     COSMOS3_POLICY_PIPELINE,
 )
-from vllm_omni.model_executor.models.cosmos3_nano_sim_bimanual.pipeline import COSMOS3_NANO_SIM_BIMANUAL_PIPELINE
+from vllm_omni.model_executor.models.cosmos3_nano_sim_auto.pipeline import COSMOS3_NANO_SIM_AUTO_PIPELINE
+from vllm_omni.model_executor.models.cosmos3_nano_sim_bimanual.pipeline import (
+    COSMOS3_NANO_SIM_BIMANUAL_PIPELINE,
+    COSMOS3_NANO_SIM_TRANSFER_PIPELINE,
+)
 from vllm_omni.model_executor.models.cosyvoice3.pipeline import resolve_cosyvoice3_pipeline
 from vllm_omni.model_executor.models.covo_audio.pipeline import COVO_AUDIO_PIPELINE
 from vllm_omni.model_executor.models.dreamzero.pipeline import DREAMZERO_PIPELINE
-from vllm_omni.model_executor.models.fish_omni.pipeline import FISH_OMNI_PIPELINE
+from vllm_omni.model_executor.models.fish_omni.pipeline import resolve_fish_omni_pipeline
+from vllm_omni.model_executor.models.fish_realtime.pipeline import (
+    FISH_ATD_PIPELINE,
+    FISH_REALTIME_DUPLEX_DRAMA3_PIPELINE,
+    FISH_REALTIME_DUPLEX_PIPELINE,
+    FISH_REALTIME_DUPLEX_QWEN3_TTS_PIPELINE,
+    FISH_REALTIME_THINKER_PIPELINE,
+)
 from vllm_omni.model_executor.models.fish_speech.pipeline import FISH_SPEECH_PIPELINE
 from vllm_omni.model_executor.models.gepard.pipeline import GEPARD_PIPELINE
 from vllm_omni.model_executor.models.glm_image.pipeline import GLM_IMAGE_PIPELINE
@@ -93,11 +108,12 @@ from vllm_omni.model_executor.models.joyai_vl_interaction.pipeline import (
     JOYAI_VL_INTERACTION_ASR_PIPELINE,
     JOYAI_VL_INTERACTION_PIPELINE,
 )
-from vllm_omni.model_executor.models.kimi_audio.pipeline import KIMI_AUDIO_PIPELINE
 from vllm_omni.model_executor.models.lance.pipeline import LANCE_PIPELINE
 from vllm_omni.model_executor.models.lfm3_audio.pipeline import LFM3_AUDIO_PIPELINE, LFM3_AUDIO_TEXT_PIPELINE
 from vllm_omni.model_executor.models.lfm3_omni.pipeline import LFM3_OMNI_PIPELINE, LFM3_OMNI_TEXT_PIPELINE
 from vllm_omni.model_executor.models.lingbot_world.pipeline import LINGBOT_WORLD_PIPELINE
+from vllm_omni.model_executor.models.longcat_audiodit2.pipeline import LONGCAT_AUDIODIT2_PIPELINE
+from vllm_omni.model_executor.models.magenta_realtime_3.pipeline import MAGENTA_REALTIME_3_PIPELINE
 from vllm_omni.model_executor.models.mammoth_moda2.pipeline import (
     MAMMOTH_MODA2_AR_PIPELINE,
     MAMMOTH_MODA2_PIPELINE,
@@ -124,8 +140,13 @@ from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import (
     MINICPMO_4_5_PIPELINE,
     MINICPMO_4_5_THINKER_ONLY_PIPELINE,
 )
-from vllm_omni.model_executor.models.minimax_h3.pipeline import MINIMAX_H3_DECODE_PIPELINE, MINIMAX_H3_PIPELINE
+from vllm_omni.model_executor.models.minimax_h3.pipeline import (
+    MINIMAX_H3_DECODE_PIPELINE,
+    MINIMAX_H3_PIPELINE,
+    MINIMAX_H3_S0_ONLY_PIPELINE,
+)
 from vllm_omni.model_executor.models.minimax_music3.pipeline import MINIMAX_MUSIC3_PIPELINE
+from vllm_omni.model_executor.models.miso_tts.pipeline import MISO_TTS_PIPELINE
 from vllm_omni.model_executor.models.moss_tts.pipeline import (
     MOSS_TTS_LOCAL_PIPELINE,
     MOSS_TTS_PIPELINE,
@@ -153,8 +174,10 @@ from vllm_omni.model_executor.models.sage_interaction.pipeline import SAGE_INTER
 from vllm_omni.model_executor.models.step_audio2.pipeline import (
     STEP_AUDIO2_ASR_PIPELINE,
     STEP_AUDIO2_PIPELINE,
+    STEP_AUDIO2_THINK_PIPELINE,
 )
 from vllm_omni.model_executor.models.taomate_h3.pipeline import TAOMATE_H3_PIPELINE
+from vllm_omni.model_executor.models.taomate_r1.pipeline import TAOMATE_R1_PIPELINE
 from vllm_omni.model_executor.models.vibevoice.pipeline import VIBEVOICE_PIPELINE
 from vllm_omni.model_executor.models.voxcpm2.pipeline import VOXCPM2_PIPELINE
 from vllm_omni.model_executor.models.voxtral_tts.pipeline import VOXTRAL_TTS_PIPELINE
@@ -173,6 +196,8 @@ PipelineResolverFunc: TypeAlias = Callable[[PretrainedConfig | None], PipelineCo
 # --- Multi-stage omni pipelines (LLM-centric; audio / video I/O) ---
 OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "abot_world": ABOT_WORLD_PIPELINE,
+    "ace_music_v1_flash": ACE_MUSIC_V1_FLASH_PIPELINE,
+    "alpamayo2_edge": ALPAMAYO2_EDGE_PIPELINE,
     "alpamayo2_super": ALPAMAYO2_SUPER_PIPELINE,
     "arktts": AUDIO8_TTS_PIPELINE,
     "audex_s2s": AUDEX_S2S_PIPELINE,
@@ -191,10 +216,11 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "breeze": BREEZE_TTS_2_PIPELINE,
     "causvid_wan": CAUSVID_WAN_PIPELINE,
     "chatterbox": CHATTERBOX_ORIGINAL_PIPELINE,
-    "chatterbox_turbo": CHATTERBOX_TURBO_PIPELINE,
     "confucius4": CONFUCIUS4_TTS_PIPELINE,
     "confucius4_tts": CONFUCIUS4_TTS_PIPELINE,
+    "cosmos3_nano_sim_auto": COSMOS3_NANO_SIM_AUTO_PIPELINE,
     "cosmos3_nano_sim_bimanual": COSMOS3_NANO_SIM_BIMANUAL_PIPELINE,
+    "cosmos3_nano_sim_transfer": COSMOS3_NANO_SIM_TRANSFER_PIPELINE,
     # Cosmos3 policy / omni-deploy topologies share HF metadata with video
     # Cosmos3 checkpoints (which stay on the single-stage diffusion fallback),
     # so these entries are only reachable through a deploy yaml's ``pipeline:``
@@ -204,8 +230,13 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "cosyvoice3": resolve_cosyvoice3_pipeline,
     "covo_audio": COVO_AUDIO_PIPELINE,
     "dreamzero": DREAMZERO_PIPELINE,
-    "fish_omni": FISH_OMNI_PIPELINE,
+    "fish_atd": FISH_ATD_PIPELINE,
+    "fish_omni": resolve_fish_omni_pipeline,
+    "fish_omni_thinker": FISH_REALTIME_THINKER_PIPELINE,
     "fish_qwen3_omni": FISH_SPEECH_PIPELINE,
+    "fish_realtime_duplex": FISH_REALTIME_DUPLEX_PIPELINE,
+    "fish_realtime_duplex_drama3": FISH_REALTIME_DUPLEX_DRAMA3_PIPELINE,
+    "fish_realtime_duplex_qwen3_tts": FISH_REALTIME_DUPLEX_QWEN3_TTS_PIPELINE,
     "gepard": GEPARD_PIPELINE,
     "glm_image": GLM_IMAGE_PIPELINE,
     "glm_tts": GLM_TTS_PIPELINE,
@@ -220,9 +251,9 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "hunyuan_video_15": HUNYUAN_VIDEO_15_PIPELINE,
     "indextts2": INDEXTTS2_PIPELINE,
     "indextts2_5": INDEXTTS25_PIPELINE,
+    "invoker_render": INVOKER_RENDER_PIPELINE,
     "joyai_vl_interaction": JOYAI_VL_INTERACTION_PIPELINE,
     "joyai_vl_interaction_asr": JOYAI_VL_INTERACTION_ASR_PIPELINE,
-    "kimi_audio": KIMI_AUDIO_PIPELINE,
     "lance": LANCE_PIPELINE,
     "lfm3_audio": LFM3_AUDIO_PIPELINE,
     "lfm3_audio_text": LFM3_AUDIO_TEXT_PIPELINE,
@@ -231,6 +262,8 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "lingbot_world": LINGBOT_WORLD_PIPELINE,
     # Public Ming-3.0-tts-tiny still serializes the former config name.
     "lingv3_tts": MING3_TTS_PIPELINE,
+    "longcat_audiodit": LONGCAT_AUDIODIT2_PIPELINE,
+    "magenta_realtime_3": MAGENTA_REALTIME_3_PIPELINE,
     "mammoth_moda2": MAMMOTH_MODA2_PIPELINE,
     "mammoth_moda2_ar": MAMMOTH_MODA2_AR_PIPELINE,
     "mimo_audio": MIMO_AUDIO_PIPELINE,
@@ -247,12 +280,15 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "minicpmo_4_5_thinker_only": MINICPMO_4_5_THINKER_ONLY_PIPELINE,
     "minimax_h3_disaggregated": MINIMAX_H3_PIPELINE,
     "minimax_h3_disaggregated_decode": MINIMAX_H3_DECODE_PIPELINE,
+    "minimax_h3_s0_only": MINIMAX_H3_S0_ONLY_PIPELINE,
     "minimax_music3": MINIMAX_MUSIC3_PIPELINE,
+    "miso_tts": MISO_TTS_PIPELINE,
     "moss_image": MOSS_IMAGE_PIPELINE,
     "moss_tts_delay": MOSS_TTS_PIPELINE,
     "moss_tts_local": MOSS_TTS_LOCAL_PIPELINE,
     "moss_tts_nano": MOSS_TTS_NANO_PIPELINE,
     "moss_tts_realtime": MOSS_TTS_REALTIME_PIPELINE,
+    "motubrain2": MOTUBRAIN2_PIPELINE,
     # Alias: the Nemotron-Labs-Audex-2B repo-root config.json reports
     # ``model_type: nemotron_labs_audex``; bare ``vllm-omni serve <repo>``
     # auto-detects through it and must land on the default (TTS) pipeline.
@@ -270,9 +306,14 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "pi0": PI0_PIPELINE,
     "pi05": PI05_PIPELINE,
     "qwen2_5_omni": QWEN2_5_OMNI_PIPELINE,
+    # Upstream get_config unwraps thinker-nested checkpoints, so the same
+    # checkpoint now infers `qwen2_5_omni_thinker`; alias the full pipeline.
+    "qwen2_5_omni_thinker": QWEN2_5_OMNI_PIPELINE,
     "qwen2_5_omni_thinker_only": QWEN2_5_OMNI_THINKER_ONLY_PIPELINE,
     "qwen3_omni_moe": resolve_qwen3_omni_pipeline,
     "qwen3_omni_moe_resumable": QWEN3_OMNI_RESUMABLE_PIPELINE,
+    # Same upstream thinker unwrap applies to Qwen3-Omni-MoE checkpoints.
+    "qwen3_omni_moe_thinker": resolve_qwen3_omni_pipeline,
     "qwen3_omni_moe_thinker_only": QWEN3_OMNI_THINKER_ONLY_PIPELINE,
     "qwen3_tts": QWEN3_TTS_PIPELINE,
     "qwen3_tts_fused": QWEN3_TTS_FUSED_PIPELINE,
@@ -280,7 +321,9 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "sage_interaction": SAGE_INTERACTION_PIPELINE,
     "step_audio_2": STEP_AUDIO2_PIPELINE,
     "step_audio_2_asr": STEP_AUDIO2_ASR_PIPELINE,
+    "step_audio_2_think": STEP_AUDIO2_THINK_PIPELINE,
     "taomate_h3": TAOMATE_H3_PIPELINE,
+    "taomate_r1": TAOMATE_R1_PIPELINE,
     "vibevoice": VIBEVOICE_PIPELINE,
     "voxcpm2": VOXCPM2_PIPELINE,
     "voxtral_tts": VOXTRAL_TTS_PIPELINE,

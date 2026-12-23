@@ -6,44 +6,53 @@
 
 - Vendor: JD (Joy Future Academy)
 - Model: [`jdopensource/JoyAI-VL-Interaction-Preview`](https://huggingface.co/jdopensource/JoyAI-VL-Interaction-Preview) (8B, Qwen3-VL architecture with weights retrained for streaming interaction)
-- Task: Per-tick proactive interaction over a live video stream — the model decides
-  on its own each second to speak, stay silent, or delegate a hard question
-- Mode: Online serving — an OpenAI-compatible interaction orchestrator in front of
-  a plain `vllm serve` backend
+- Task: Decide when to speak, stay silent or delegate a question based on camera observations.
+- Mode: Online serving with `vllm serve --omni` and the shared Realtime API
 - Maintainer: Community
 
 ## When to use this recipe
 
-Use this to stand up the streaming-interaction serving layer (`vllm_omni/experimental/fullduplex/`).
-The model is served unchanged by `vllm serve`; this layer adds session state, 3-tier
-summary memory, the per-tick decision, and pluggable ASR / TTS / delegation. For the
-framework internals and how to add another full-duplex model, see
-[`vllm_omni/experimental/fullduplex/README.md`](../../vllm_omni/experimental/fullduplex/README.md).
+Use the duplex profile for continuous camera observations, session memory and
+client-side tool delegation. For one request at a time, use the
+[native multi-stage pipeline](#native-multi-stage-pipeline).
+
+Clients migrating from the retired JoyVL HTTP server should open one Realtime
+session per interaction and send the observation events below. Replace the
+per-frame `x-session-id` and `interaction` response handling with session and
+response events:
+
+- **Text-only output** (matching the retired HTTP server): request
+  `"modalities": ["text"]` in `session.update` (or `modalities=("text",)` in
+  `SessionConfig`) so JoyAI completes directly with text, skips Talker/Code2Wav,
+  and does not wait for audio playback acknowledgements before the next observation.
+- **Custom persona / system prompt**: pass standing tasks in `session.instructions`,
+  or override the default system prompt via `session.extra_body.joyai_system_prompt`.
+- **Reset**: close the current Realtime session (`session.close` or disconnect) and
+  open a new session.
 
 ## Environment
 
 - OS: Linux
 - Python: 3.10+
-- Hardware: 1x GPU. The default `T_s=100` frame window + `--max-model-len 131072` wants
-  ≈48GB+; for ~24GB, lower `--chunk-frames`, `--max-model-len`, and the image limit together,
-  and/or load the weights in fp8 (see "Smaller GPU: fp8 weights" below — ~9.9 GiB vs 16.8 GiB)
+- Hardware: The bundled profiles place all stages on one GPU (80 GB+ recommended;
+  67.1 GiB peak measured for the 3-stage visual duplex profile on a 96 GB card). See
+  the [RTX PRO 6000 recipe](./JoyAI-VL-Interaction-RTX-PRO-6000.md) for a tested
+  configuration.
 - vLLM / vLLM-Omni: versions from your current checkout
 
 ## Unified Realtime Session (text/video)
 
-An opt-in profile connects JoyAI to the shared Session runtime and Realtime
-client. It uses the existing JoyAI → Qwen3-TTS CustomVoice → Code2Wav pipeline.
+The duplex profile connects JoyAI to the shared Session runtime and Realtime
+client, using the JoyAI → Qwen3-TTS CustomVoice → Code2Wav pipeline.
 
 The native turn and duplex profiles use Model Runner V2 for every stage on CUDA,
-including Qwen3-ASR in the speech-input profile. Other platforms retain Model
-Runner V1. The visual duplex profile (`joyai_vl_interaction_duplex.yaml`)
+including Qwen3-ASR in the speech-input profile. The visual duplex profile (`joyai_vl_interaction_duplex.yaml`)
 streams JoyAI text, per-sentence Talker handoffs, and Talker codec chunks into
 Code2Wav. The ASR duplex profile keeps `async_chunk: false` and passes complete
 stage outputs so cancelling an in-flight spoken response and reconnecting
 cannot resume stale speech from the preceding observation; the turn profiles
 also pass complete outputs. Session memory and tool delegation use the same
-JoyAI plugin with either runner. To compare against V1 on CUDA, set
-`model_runner: v1` on each stage in a deploy override.
+JoyAI plugin.
 
 The Talker follows Qwen3-TTS's `recompute_preemption: fail` policy: a request
 whose KV is preempted fails explicitly, since replaying its codec IDs cannot
@@ -55,8 +64,29 @@ vllm serve jdopensource/JoyAI-VL-Interaction-Preview --omni \
   --port 8099
 ```
 
-Connect to `ws://localhost:8099/v1/realtime?duplex=1`. Set the task with
-`session.update.instructions` or a user `conversation.item.create` text item.
+Connect to `ws://localhost:8099/v1/realtime?duplex=1` and open the session with
+`session.update` (set the task with `instructions` or a user `conversation.item.create`
+text item).
+
+For **text-only** observations (such as clients migrating from the retired HTTP server),
+request `["text"]` output modalities so responses finish at JoyAI without running
+Talker/Code2Wav or requiring audio playback acknowledgements:
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "modalities": ["text"],
+    "instructions": "Tell me when the pot starts smoking.",
+    "extra_body": {"auto_response": false}
+  }
+}
+```
+
+To enable **spoken audio + text** replies, set `"modalities": ["audio", "text"]`
+(or omit `"modalities"` to use the default). Optionally set
+`"joyai_system_prompt"` inside `extra_body` to replace the default system prompt.
+
 For each camera observation, send these events:
 
 ```json
@@ -64,25 +94,25 @@ For each camera observation, send these events:
 {"type":"input_audio_buffer.commit","final":true,"create_response":true}
 ```
 
-The shared Python `DuplexClient` supports the same flow with
-`SessionConfig(auto_response=False, instructions="Tell me when the pot starts smoking.")`,
-`append_audio(b"", video_frames=[frame])`, and `commit(create_response=True)`.
-The client controls observation cadence; each commit submits the latest pending
-camera frame. A silent decision completes the response with empty output. A spoken
-decision produces text and audio, followed by `response.done`. Playback acknowledgements,
-`response.cancel`, `session.close`, and reconnect use the shared Session lifecycle.
+The shared Python `DuplexClient` supports both modes with
+`append_audio(b"", video_frames=[frame])` and `commit(create_response=True)`:
 
-This first profile runs observations sequentially. JoyAI's action text is projected
-as it is generated, so the assistant transcript appears while the answer is still
-being produced. The Talker streams codec frames to Code2Wav, so speech audio is
-delivered chunk by chunk while synthesis continues. Incoming frames can be buffered
-while an answer is being generated. Prompts retain up to four recent camera frames (thumbnail size at most 448×448) and eight
-recent text messages. Older history/frames are evicted when the expanded
-visual-token count plus the generation budget would exceed the configured
-JoyAI-stage context limit. The active instruction and newest frame are retained;
-an oversized instruction is reported as an error. These bounds provide a small
-working context, with summary memory planned in
-[RFC #8803](https://github.com/vllm-project/vllm-omni/issues/8803).
+- **Text-only**: `SessionConfig(modalities=("text",), auto_response=False, instructions="Tell me when the pot starts smoking.")`
+- **Audio + text** (`SessionConfig` default): `SessionConfig(modalities=("audio", "text"), auto_response=False, instructions="Tell me when the pot starts smoking.")`
+
+The client controls observation cadence; each commit submits the latest pending
+camera frame. A silent decision completes the response with empty output. With
+`modalities=("text",)`, a spoken decision returns assistant text directly and
+completes with `response.done` without waiting for playback acknowledgements. With
+`modalities=("audio", "text")`, a spoken decision produces text and audio followed by
+`response.done`, and playback acknowledgement is required before the next camera
+commit. `response.cancel`, `session.close`, and reconnect use the shared Session
+lifecycle.
+
+The visual profile runs observations sequentially. Text streams as it is generated,
+and the Talker streams codec frames to Code2Wav during synthesis. Incoming frames
+can be buffered while an answer is in progress. The model retains recent
+observations and summarizes older history within its context budget.
 
 The current profile accepts
 text, images, and camera frames, and uses the existing CustomVoice
@@ -113,8 +143,6 @@ Speech output on this profile uses complete stage outputs (`async_chunk: false`)
 for both spoken (ASR → JoyAI) and bypassed text/video observations. This trades
 first-packet streaming for a fail-closed cancellation and reconnect boundary;
 use the visual duplex profile when chunked output is required without ASR.
-Summary memory is a separate follow-up tracked by
-[RFC #8803](https://github.com/vllm-project/vllm-omni/issues/8803).
 
 ### Tool delegation
 
@@ -155,13 +183,15 @@ JoyAI prompts, so the model can answer it in a following observation.
 Two behaviours to plan for in a client:
 
 - A delegating observation publishes **two** terminal responses: the synthesised
-  function-call response and the spoken one. The note's audio belongs to the spoken
-  response, so its playback acknowledgement must name that `response_id`; acking the
-  function-call response is refused with `playback_item_not_found`.
+  function-call response and the note response. When `"audio"` output is enabled, the
+  note's audio belongs to that note response, so its playback acknowledgement must
+  name that `response_id`; acking the function-call response is refused with
+  `playback_item_not_found`.
 - The duplex profile is serial: the next camera commit is admitted only after the
-  note's playback is acknowledged in full. Ask the model to answer once the helper has
-  replied (a short user turn such as "Answer now with the result you received."), which
-  is what makes a delegated answer spoken.
+  note response completes (and, with `"audio"` output, its playback is acknowledged in
+  full). Ask the model to answer once the helper has replied (a short user turn such
+  as "Answer now with the result you received."), which is what makes a delegated
+  answer spoken.
 
 ### Browser client
 
@@ -185,200 +215,9 @@ in VAD mode. Starting speech clears queued reply audio immediately, including
 after reply generation has completed. Use push-to-talk for continuous camera
 observations between utterances.
 
-## Standalone interaction server
+## Native multi-stage pipeline
 
-From repository root:
-
-```bash
-# 1. Serve the model (plain `vllm serve`, NOT --omni; it uses the Qwen3-VL architecture).
-#    The image limit must cover the short-term frame window (chunk_frames, default 100 = T_s);
-#    prefix caching keeps the accumulating window cheap. Lower both for smaller GPUs.
-vllm serve jdopensource/JoyAI-VL-Interaction-Preview \
-  --served-model-name JoyAI-VL-Interaction-Preview --port 8061 \
-  --max-model-len 131072 --enable-prefix-caching \
-  --limit-mm-per-prompt '{"image":256,"video":1}'
-
-# 2. Interaction orchestrator (OpenAI-compatible, :8070)
-python -m vllm_omni.experimental.fullduplex.joyvl.serving.server --port 8070 \
-  --main-backend-url http://127.0.0.1:8061/v1 --main-model JoyAI-VL-Interaction-Preview
-```
-
-### Smaller GPU: fp8 weights
-
-Add `--quantization fp8` to the step-1 `vllm serve` to load the weights in fp8 online
-from the bf16 checkpoint (no separate quantized checkpoint needed; uses vLLM's generic
-fp8 path, since the model is a standard Qwen3-VL VLM):
-
-```bash
-vllm serve jdopensource/JoyAI-VL-Interaction-Preview \
-  --served-model-name JoyAI-VL-Interaction-Preview --port 8061 \
-  --quantization fp8 --max-model-len 131072 --enable-prefix-caching \
-  --limit-mm-per-prompt '{"image":256,"video":1}'
-```
-
-Measured here: model weights **9.9 GiB** vs **16.8 GiB** bf16 (**−41%**), which lets the 8B
-fit a much smaller card. This is a **memory** option, not a speed one: at one request per
-tick (the streaming regime) fp8 was **not** faster (≈19% slower in our test) because
-single-stream decode is memory-latency-bound and pays fp8's dynamic-scale overhead; its
-throughput gain needs batching. Decisions stay coherent, but fp8 can shift the
-speak/silence boundary, so for timing-critical alerting validate output against bf16 first.
-
-Optional one-shot launch (model + orchestrator + JD webui + ASR/TTS/background,
-all env-configurable). The JD webui frontend is external — set `WEBUI_DIR` to point at it:
-
-```bash
-bash examples/online_serving/joyvl_interaction/scripts/start_all.sh
-```
-
-## Using the model
-
-The orchestrator is OpenAI-compatible: send **one user turn per video frame** (~1 fps) to
-`/v1/chat/completions` with an `x-session-id` header, and attach an optional **standing
-instruction** as a text part. Each reply carries an `interaction` block — `action` is
-`silence` / `response` / `delegate` and `text` is what to say:
-
-```bash
-curl -s http://127.0.0.1:8070/v1/chat/completions \
-  -H 'x-session-id: s1' -H 'content-type: application/json' -d '{
-    "messages": [{"role": "user", "content": [
-      {"type": "text", "text": "Alert me if a fire breaks out"},
-      {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,..."}}
-    ]}]}' | jq .interaction
-```
-
-Send the standing instruction once (it persists for the session); subsequent turns send
-just the frame. Ready-made headless client: `cli/run_cli_demo.py`. Reset a session with
-`POST /reset {"session_id": "..."}`.
-
-**What to ask it** — give a standing task and let it act on its own each second:
-
-- **Proactive alerting** — "tell me when someone enters", "alert me if a fire breaks out"
-- **Streaming Q&A** — ask about what's on screen; it answers once it has the evidence
-- **Time & memory** — "how many people have walked past?", "what did you see earlier?"
-  (the 3-tier summary memory lets it recall beyond the live frame window)
-- **Read & translate** — "translate the on-screen text as it appears"
-- **Delegate hard questions** — handed to a background brain (see below)
-- **Live commentary** — `--persona talkative` for continuous, danmaku-style narration
-
-**Personas** (`--persona`): `default` (speak on meaningful events or to answer), `silent`
-(answer only when asked, never delegate), `talkative` (proactively narrate).
-
-**Tuning:** `--chunk-frames` (short-term window `T_s`), `--response-dedup-threshold`
-(lower drops more near-duplicate narration), and `--no-memory` to disable the 3-tier
-summaries. The model stays silent until the first instruction arrives
-(`force_silence_before_query`, on by default).
-
-## Delegation (background brain)
-
-When the model judges a question too hard, it emits `</delegation> <question>` and the
-orchestrator hands it to a **background brain** — any OpenAI-compatible endpoint you
-self-host. Enable it by pointing the orchestrator at one:
-
-```bash
-python -m vllm_omni.experimental.fullduplex.joyvl.serving.server --port 8070 \
-  --main-backend-url http://127.0.0.1:8061/v1 --main-model JoyAI-VL-Interaction-Preview \
-  --delegation-backend-url <brain-endpoint>/v1 \
-  --delegation-model <brain-model> --delegation-kind chat
-```
-
-`--delegation-kind` picks the bridge:
-
-- `chat` — a stronger text/VL model answers (`/chat/completions`)
-- `image` — a text-to-image model generates a picture (`/images/generations`, e.g. Qwen-Image)
-- `edit` — an image-edit model restyles the current frame (e.g. Qwen-Image-Edit)
-- `router` — dispatch each request to chat / image / edit by inspecting it (set
-  `--delegation-image-url` / `--delegation-edit-url` for the latter two)
-- `stub` — canned answers for tests/demos only (no backend needed)
-
-`chat`/`image`/`edit`/`router` each need a backend URL — **without one, delegation stays
-off** (the model's delegate note is still spoken, but nothing is folded back). The brain is
-**bring-your-own**: a larger vLLM you serve, or any OpenAI-compatible API (e.g.
-`--delegation-backend-url https://api.anthropic.com/v1/ --delegation-model claude-...
---delegation-api-key …`). The reference deployment instead drives the `codex` CLI as the
-brain via a separate background-agent service; that agent runs with its own credentials
-and bypasses its sandbox, so it is **not bundled here** — self-host a plain
-OpenAI-compatible endpoint instead.
-
-## Host the WebUI demo
-
-For the full browser experience — live webcam / RTSP input, voice (ASR/TTS), and the
-per-tick decision stream — run JD's official WebUI in front of the orchestrator. Clone the
-model repo and start its WebUI pointed at the orchestrator (`:8070`):
-
-```bash
-git clone https://github.com/jd-opensource/JoyAI-VL-Interaction.git
-cd JoyAI-VL-Interaction/services/webui
-uv venv && uv pip install -e .
-bash scripts/start_server.sh --api-base http://127.0.0.1:8070/v1
-```
-
-Open the printed HTTPS URL, allow the camera (or enter an RTSP URL), and give a standing
-instruction. `examples/online_serving/joyvl_interaction/scripts/start_all.sh` can launch
-the model + orchestrator + WebUI together — point `WEBUI_DIR` at your clone.
-
-## Verification
-
-```bash
-# headless: stream a clip and print the per-tick decision timeline
-# (the CLI reads video frames via OpenCV: `uv pip install opencv-python`)
-python examples/online_serving/joyvl_interaction/cli/run_cli_demo.py \
-  path/to/video.mp4 --query "Alert me if a fire breaks out"
-
-pytest tests/e2e/features/fullduplex   # framework + JoyVL unit tests
-```
-
-## Testing with an RTSP stream (optional)
-
-RTSP is a **webui-side input** — the browser pulls the stream and feeds frames to the
-orchestrator over the normal API; no serving-layer code is involved. To simulate an RTSP
-camera from a local video file (no physical IP camera needed), use the helper scripts in
-[`examples/online_serving/joyvl_interaction/rtsp/`](../../examples/online_serving/joyvl_interaction/rtsp/),
-which wrap [MediaMTX](https://github.com/bluenviron/mediamtx/releases) + `ffmpeg`:
-
-```bash
-cd examples/online_serving/joyvl_interaction/rtsp
-
-# 1. Local RTSP server (MediaMTX, listens on :8554)
-bash ./mediamtx.sh
-
-# 2. Push a local video file as an RTSP stream (another terminal)
-bash ./rtsp.sh ./videos/example.mp4 rtsp://127.0.0.1:8554/fire1
-
-# 3. In the WebUI RTSP box, enter:  rtsp://127.0.0.1:8554/fire1
-#    (replace 127.0.0.1 with the MediaMTX host IP if the webui runs on another machine)
-```
-
-See the directory's `README.md` for streaming a whole video folder (`rtsp_all.sh`) and
-the audio-track caveat.
-
-## Notes
-
-- `--omni` is **not** used: the model keeps the Qwen3-VL architecture (only the
-  weights are retrained), so stock `vllm serve` runs the forward pass; this recipe
-  only adds the interaction/serving layer.
-- On a host without `nvcc` / `ninja`, `vllm serve` of the 8B can crash engine-core in the
-  FlashInfer sampler JIT (`FileNotFoundError: 'ninja'`) during `profile_run`. Set
-  `VLLM_USE_FLASHINFER_SAMPLER=0` (or install `ninja`) to work around it.
-- `force_silence_before_query` is on by default — the model stays silent until an
-  instruction arrives; give a standing task (e.g. "translate the on-screen text")
-  to arm proactive output.
-- **Frame resolution is the main latency knob.** The system/memory prefix is prefix-cached,
-  so per-tick *new* compute is dominated by the new frame's vision tokens. Measured on the
-  8B: ~256×192 frames hit Qwen3-VL's min-pixel floor (~72 vision tokens, ~17 ms/tick) vs
-  ~302 tokens / ~38 ms at 640×480 — about 2× cheaper. Downsample frames to ~256×192 for the
-  tightest latency / highest concurrency; one GPU then sustains ~150–180 concurrent 1 fps
-  streams with p95 < 200 ms. Per-tick latency is already far inside the 1 fps budget, so
-  serving is rarely the bottleneck — resolution is the lever if you need more headroom.
-- Speech is external and pluggable: point `ASR_URL` / `TTS_URL` at the bridges in
-  `examples/online_serving/joyvl_interaction/bridges/` or any compatible service.
-- The decision prompts, sampling, and 3-tier summary memory (`T_s=100`, mid→long every
-  5 chunks, `key_frames=0` = summarize all chunk frames) are aligned to the JoyVL
-  reference adapter so per-tick behavior matches the released model; the framework only
-  supplies the serving structure.
-
-## Native multi-stage pipeline (experimental)
-
-An experimental native speech path is available alongside the existing Day-0 serving path:
+The turn-based profile generates speech for a single request.
 
 ```text
 one request with image/video and text
@@ -409,13 +248,8 @@ Native speech supports the Qwen3-TTS `CustomVoice` task. The request-level `voic
 `Vivian` and `Auto`. Values supplied as `tts_speaker` and `tts_language` inside
 `additional_information` take priority.
 
-This experimental native multi-stage pipeline is request-scoped, stateless, and
-all-sync. It currently does not include:
-
-- continuous frame sessions, persistent standing instructions, or session memory;
-- full-duplex interaction or barge-in;
-- background Agent execution for delegated questions;
-- integration with the existing WebUI.
+Each request is stateless. For persistent instructions, camera observations
+or delegated questions, use the [Realtime profile](#unified-realtime-session-textvideo).
 
 For actions with spoken text, the Talker starts only after the complete JoyAI action is
 available, and Code2Wav starts only after the Talker completes. Silence actions skip both
@@ -481,8 +315,7 @@ cuda_mps: true
 
 ### Audio input: opt-in native ASR profile
 
-A second deploy profile takes spoken input natively, without the external ASR bridge, and
-still serves the text/video requests above from the same deployment:
+The ASR profile accepts spoken input and text/video requests in one deployment.
 
 ```text
 with audio:    Qwen3-ASR transcript -> JoyAI action -> Qwen3-TTS Talker -> Code2Wav
@@ -508,7 +341,7 @@ curl -s http://127.0.0.1:8092/v1/chat/completions -H 'content-type: application/
   }'
 ```
 
-- With audio, JoyAI sees the transcript under the Day-0 `[User Query ...]` header, followed
+- With audio, JoyAI sees the transcript under the `[User Query ...]` header, followed
   by the images/video, so `silence` / `response` / `delegate` behave as above. A `system`
   message and text parts go to Qwen3-ASR as transcription context; set
   `additional_information.joyai_system_prompt` to replace JoyAI's default system prompt.

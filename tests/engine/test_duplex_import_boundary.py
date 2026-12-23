@@ -164,8 +164,12 @@ import vllm_omni  # the package __init__ loads its own baseline graph
 baseline = set(sys.modules)
 
 from vllm_omni.clients.duplex import EventCollector
+from vllm_omni.clients.realtime import RealtimeDuplexClient
+from vllm_omni.clients.video_stacking import unit_subframe_offsets
 
-collector = EventCollector()
+assert unit_subframe_offsets(1) == []
+collector = RealtimeDuplexClient("ws://unused").events
+assert isinstance(collector, EventCollector)
 chunk = base64.b64encode(b"\\x00\\x00" * 2400).decode("ascii")
 collector.add({"type": "response.created", "response_id": "r1"}, received_at_s=1.0)
 collector.add({"type": "response.output_audio.delta", "response_id": "r1", "delta": chunk}, received_at_s=1.1)
@@ -279,8 +283,8 @@ def test_engine_duplex_uses_canonical_contract_module_names() -> None:
     assert not (engine_dir / "duplex_session.py").exists()
     assert not (engine_dir / "duplex_lease.py").exists()
     assert not (engine_dir / "duplex_types.py").exists()
-    # the experimental package retains only the joyvl framework; stale
-    # __pycache__ leftovers may exist, so assert on source files, not the dir
+    for name in ("joyvl", "mage_vl"):
+        assert not list((REPO_ROOT / "vllm_omni" / "entrypoints" / name).rglob("*.py"))
     old_engine_dir = REPO_ROOT / "vllm_omni" / "experimental" / "fullduplex" / "engine"
     assert not list(old_engine_dir.glob("*.py"))
     old_personaplex_dir = REPO_ROOT / "vllm_omni" / "experimental" / "fullduplex" / "personaplex"

@@ -11,11 +11,12 @@ StageEngineCoreClient instances) instead of OmniStage with worker processes.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
@@ -34,12 +35,18 @@ from vllm.tasks import SupportedTask
 
 from vllm_omni.diffusion.data import CuMemTag, OmniACK, OmniSleepTask, OmniWakeTask
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
-from vllm_omni.engine.messages import ErrorMessage, NextStageInputMessage, OutputMessage
+from vllm_omni.engine.messages import (
+    ErrorMessage,
+    NextStageInputMessage,
+    OutputMessage,
+    raise_for_collective_rpc_failure,
+)
+from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
-from vllm_omni.errors import client_error_metadata
+from vllm_omni.errors import OmniClientError, client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
 from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetrics
 from vllm_omni.outputs import OmniRequestOutput
@@ -53,6 +60,21 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniInteractionPrompt, OmniPromptType
 
 logger = init_logger(__name__)
+IDLE_CONTROL_TIMEOUT_S = 120.0
+_IDLE_CONTROL_TIMEOUT_ENV = "VLLM_OMNI_IDLE_SLEEP_CONTROL_TIMEOUT_S"
+
+
+def _idle_control_timeout_s() -> float:
+    raw = os.environ.get(_IDLE_CONTROL_TIMEOUT_ENV)
+    if raw is None:
+        return IDLE_CONTROL_TIMEOUT_S
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{_IDLE_CONTROL_TIMEOUT_ENV} must be a finite positive number, got {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{_IDLE_CONTROL_TIMEOUT_ENV} must be finite and positive, got {raw!r}")
+    return value
 
 
 class _SubmitRevokedError(Exception):
@@ -105,6 +127,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     """
 
     engine: AsyncOmniEngine
+    _idle_timeout_s: float | None = None
+    _idle_loop: asyncio.AbstractEventLoop | None = None
+    _idle_timer: asyncio.TimerHandle | None = None
+    _idle_transition: asyncio.Task[None] | None = None
+    _idle_error: BaseException | None = None
+    _idle_closed: bool = False
 
     def _create_engine(self, **engine_kwargs: Any) -> AsyncOmniEngine:
         return AsyncOmniEngine(**engine_kwargs)
@@ -142,8 +170,167 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self._sleeping_tags: set[str] = set()
         self._stage_sleeping_tags: dict[int, set[str]] = {}
         self._level2_sleeping: bool = False
+        self._pending_level2_sleeps: set[asyncio.Task[list[OmniACK]]] = set()
+        self._admission_epoch: int = 0
         # Paced interaction ingress is stamped before ordered worker delivery.
         self._interaction_reservations: dict[tuple[str, str], float | None] = {}
+
+    def enable_idle_sleep(self, timeout_s: float) -> None:
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("--idle-sleep-timeout must be finite and positive")
+        _idle_control_timeout_s()
+        if self._get_pd_separation_pair() or self.weight_transfer_enabled:
+            raise ValueError("Idle sleep cannot be combined with PD or weight transfer")
+        if os.environ.get("VLLM_OMNI_ENABLE_RUN_ENDPOINT") == "1":
+            raise ValueError("Idle sleep cannot be combined with VLLM_OMNI_ENABLE_RUN_ENDPOINT")
+        if missing := [s.stage_id for s in self.stage_configs if not s.model_config.enable_sleep_mode]:
+            raise ValueError(f"Idle sleep requires enable_sleep_mode for stage(s) {missing}")
+        self._idle_timeout_s = float(timeout_s)
+        self._arm_idle_sleep()
+
+    def _check_idle_lifecycle(self) -> None:
+        if self._idle_timeout_s is not None and asyncio.current_task() is not self._idle_transition:
+            raise OmniClientError("Automatic idle sleep owns the lifecycle", status_code=409)
+        self._check_idle_available()
+
+    def _check_idle_available(self) -> None:
+        if self._idle_closed or self._idle_error is not None:
+            raise OmniEngineDeadError("Idle sleep closed or failed") from self._idle_error
+
+    @property
+    def errored(self) -> bool:
+        return self._idle_error is not None or super().errored
+
+    @property
+    def is_running(self) -> bool:
+        return self._idle_error is None and super().is_running
+
+    async def check_health(self) -> None:  # type: ignore[override]
+        self._check_idle_available()
+        await super().check_health()
+
+    def _arm_idle_sleep(self) -> None:
+        busy = (self._idle_closed, self._idle_error, self._idle_timer, self._idle_transition)
+        if (
+            self._idle_timeout_s is None
+            or any(busy)
+            or self.request_states
+            or bool(getattr(self, "_admitting", 0))
+            or self._paused
+            or self._sleeping_tags
+        ):
+            return
+        self._idle_loop = asyncio.get_running_loop()
+
+        def expire() -> None:
+            if self._idle_timer is timer and not self._idle_closed:
+                self._idle_transition = asyncio.create_task(self._idle_switch(wake=False, timer=timer))
+
+        timer = self._idle_loop.call_later(self._idle_timeout_s, expire)
+        self._idle_timer = timer
+
+    @asynccontextmanager
+    async def _guard_control_rpc(self) -> AsyncGenerator[None, None]:
+        """Reject control RPCs while asleep/transitioning and pin awake state across the RPC."""
+        if self._idle_timeout_s is None or asyncio.current_task() is self._idle_transition:
+            yield
+            return
+        async with self._pause_cond:
+            self._check_idle_available()
+            if self._sleeping_tags or self._paused or self._idle_transition is not None:
+                raise OmniClientError(
+                    "Control RPC rejected while automatic idle sleep is sleeping or transitioning",
+                    status_code=409,
+                )
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            self._admitting = getattr(self, "_admitting", 0) + 1
+        try:
+            yield
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._release_generate_admission()
+            self._arm_idle_sleep()
+
+    async def _wait_for_admission(self, *, admit: bool = False) -> None:
+        """Return directly into synchronous request registration; never hold the lock across RPCs."""
+        wait_start: float | None = None
+        while True:
+            async with self._pause_cond:
+                self._check_idle_available()
+                self._check_frontend_admission()
+                if self._idle_timer is not None:
+                    self._idle_timer.cancel()
+                    self._idle_timer = None
+                if self._idle_timeout_s is not None and self._idle_transition is None and self._sleeping_tags:
+                    self._idle_transition = asyncio.create_task(self._idle_switch(wake=True))
+                transition = self._idle_transition
+                if transition is None:
+                    await self._pause_cond.wait_for(lambda: self._idle_closed or self._generation_admission_ready())
+                    self._check_idle_available()
+                    if admit:
+                        self._admitting = getattr(self, "_admitting", 0) + 1
+                    if wait_start is not None:
+                        prom = getattr(self, "prom_metrics", None)
+                        if prom is not None:
+                            prom.observe_idle_wake_wait(time.monotonic() - wait_start)
+                    return
+            if wait_start is None:
+                wait_start = time.monotonic()
+            try:
+                await asyncio.shield(transition)
+            except asyncio.CancelledError:
+                self._check_idle_available()
+                raise
+
+    async def _idle_switch(self, *, wake: bool, timer: asyncio.TimerHandle | None = None) -> None:
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(_idle_control_timeout_s()):  # type: ignore[attr-defined]
+                self._check_idle_available()
+                if wake:
+                    await self.wake_up()
+                    if self._paused:
+                        await self.resume_generation()
+                else:
+                    async with self._pause_cond:
+                        if self._idle_timer is not timer:
+                            return
+                        self._idle_timer = None
+                        if self.request_states or self._admitting or self._pending_submits:
+                            return
+                        self._begin_admission_pause()
+                    await self.sleep(level=1, mode="wait")
+            logger.info("Automatic idle %s completed in %.3fs", "wake" if wake else "sleep", time.monotonic() - started)
+        except (Exception, asyncio.CancelledError) as exc:
+            if not self._idle_closed:
+                self._idle_error = exc
+                logger.error("Automatic idle transition failed", exc_info=True)
+        finally:
+            if self._idle_transition is asyncio.current_task():
+                self._idle_transition = None
+            self._arm_idle_sleep()
+
+    def _cancel_idle_sleep(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+        if self._idle_transition is not None:
+            self._idle_transition.cancel()
+
+    def shutdown(self, timeout: float | None = None) -> None:
+        if self._idle_timeout_s is not None:
+            self._idle_closed = True
+            loop = self._idle_loop
+            with suppress(RuntimeError):
+                if loop is None or asyncio.get_running_loop() is loop:
+                    self._cancel_idle_sleep()
+                    loop = None
+            if loop is not None and not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._cancel_idle_sleep)
+        super().shutdown(timeout)
 
     # ==================== Generate Method ====================
 
@@ -225,16 +412,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # against a partially-asleep engine would only be rejected EngineCore
         # side. Park here until the full wake instead of erroring (#8678).
         streaming_input = isinstance(prompt, AsyncGenerator)
-        async with self._pause_cond:
-            await self._pause_cond.wait_for(self._generation_admission_ready)
-            if not streaming_input:
-                self._admitting = getattr(self, "_admitting", 0) + 1
-        admitting = not streaming_input
-
-        logger.debug(f"[AsyncOmni] generate() called for request {external_request_id}")
-
+        admitting = False
         input_stream_task: asyncio.Task | None = None
         try:
+            await self._wait_for_admission(admit=not streaming_input)
+            admitting = not streaming_input
+
+            logger.debug(f"[AsyncOmni] generate() called for request {external_request_id}")
             # Backstop: the admission gate above waits out sleeping tags, so
             # this only fires if tags appeared after the gate passed (e.g. a
             # sleep() racing this submit) — fail fast rather than submit into
@@ -406,12 +590,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             # ASGI cancellation also affects subsequent awaits. Shield the
             # bounded engine abort before removing the local request state.
             with anyio.CancelScope(shield=True):
-                await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
+                if request_id in self.request_states:
+                    await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
             logger.info(f"[AsyncOmni] Request {request_id} aborted.")
             raise
         except Exception as e:
             self._record_request_failure_once(request_id, reason="stage_error")
-            await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
+            if request_id in self.request_states:
+                await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
             logger.info(f"[AsyncOmni] Request {request_id} failed (input error): {e}")
             raise
         finally:
@@ -426,10 +612,20 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 with anyio.CancelScope(shield=True):
                     await self._drain_interaction_error_tasks(finished_state)
             self._log_summary_and_cleanup(request_id)
+            self._arm_idle_sleep()
+
+    def _begin_admission_pause(self) -> None:
+        """Close generate() admission and take ownership of the pause."""
+        self._paused = True
+        self._admission_epoch = getattr(self, "_admission_epoch", 0) + 1
 
     def _generation_admission_ready(self) -> bool:
         self._check_frontend_admission()
-        return not self._paused and not getattr(self, "_sleeping_tags", None)
+        return (
+            not self._paused
+            and not getattr(self, "_sleeping_tags", None)
+            and not getattr(self, "_pending_level2_sleeps", None)
+        )
 
     def _on_frontend_shutdown(self) -> None:
         loop = self._output_loop
@@ -790,15 +986,21 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         self, external_request_id: str, *, stage_id: int
     ) -> AsyncGenerator[ClientRequestState, None]:
         """Track one stage call; abort it if the caller is cancelled and always drop its state."""
+        if self._idle_timeout_s is not None:
+            raise OmniClientError(
+                "Stage-by-stage /v1/run requests are not supported when automatic idle sleep is enabled",
+                status_code=409,
+            )
         request_id = f"{self._get_unique_request_id(external_request_id)}-{stage_id}"
         req_state = ClientRequestState(request_id, external_request_id=external_request_id)
-        self._final_output_handler()
-        self.request_states[request_id] = req_state
         try:
+            self._final_output_handler()
+            self.request_states[request_id] = req_state
             yield req_state
         except asyncio.CancelledError:
             with anyio.CancelScope(shield=True):
-                await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
+                if request_id in self.request_states:
+                    await self._abort_internal_requests(request_id, timeout=ABORT_TIMEOUT_S)
             raise
         finally:
             self.request_states.pop(request_id, None)
@@ -859,13 +1061,18 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         failing the entire call. This keeps AsyncOmni usable while the orchestrator
         control plane is still being filled out.
         """
-        results = await self.engine.collective_rpc_async(
-            method=method,
-            timeout=timeout,
-            args=args,
-            kwargs=kwargs,
-            stage_ids=stage_ids,
-        )
+        if self._idle_timeout_s is not None and asyncio.current_task() is self._idle_transition:
+            self._check_idle_available()
+            control_timeout = _idle_control_timeout_s()
+            timeout = control_timeout if timeout is None else min(timeout, control_timeout)
+        async with self._guard_control_rpc():
+            results = await self.engine.collective_rpc_async(
+                method=method,
+                timeout=timeout,
+                args=args,
+                kwargs=kwargs,
+                stage_ids=stage_ids,
+            )
 
         unsupported_results = [
             index for index, result in enumerate(results) if isinstance(result, dict) and result.get("todo")
@@ -899,16 +1106,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             **timeout_kwargs,
         )
 
-        def check_result(result: Any) -> None:
-            if isinstance(result, (list, tuple)):
-                for item in result:
-                    check_result(item)
-            elif isinstance(result, dict):
-                if result.get("error") or result.get("todo") or result.get("supported") is False:
-                    raise RuntimeError(f"{method} failed: {result}")
-
-        for result in results:
-            check_result(result)
+        raise_for_collective_rpc_failure(results, lambda failure: f"{method} failed: {failure}")
         return results
 
     @staticmethod
@@ -1132,7 +1330,16 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             per_stage.setdefault(sid, set()).update(tag_set)
         self._refresh_union_sleeping_tags()
 
-    def _clear_stage_sleep(self, stage_ids: list[int], tags: Iterable[str]) -> None:
+    def _wake_is_current(self, admission_epoch: int) -> bool:
+        return (
+            getattr(self, "_admission_epoch", 0) == admission_epoch
+            and not self._pending_level2_sleeps
+            and not self._level2_sleeping
+        )
+
+    def _clear_stage_sleep(self, stage_ids: list[int], tags: Iterable[str], admission_epoch: int) -> None:
+        if not self._wake_is_current(admission_epoch):
+            raise RuntimeError("wake_up() was superseded by a newer sleep or pause")
         per_stage = getattr(self, "_stage_sleeping_tags", None)
         if per_stage is None:
             self._sleeping_tags = set()
@@ -1172,13 +1379,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         vLLM EngineCore.sleep). Call this API when you need pause *without*
         freeing GPU memory (e.g. weight sync).
         """
+        self._check_idle_lifecycle()
         if wait_for_inflight_requests:
             mode = "wait"
 
         async with self._pause_cond:
             # Keep running EngineCore pause + cache clear even when frontend
             # admission is already paused (sleep or a prior pause_generation).
-            self._paused = True
+            self._begin_admission_pause()
             self._hold_admission_until_resume = True
             # Cancel under the lock, matching sleep(): with the gate closed,
             # a generate that has not passed it cannot register a submit the
@@ -1225,6 +1433,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     async def resume_generation(self, stage_ids: list[int] | None = None) -> None:
         """Resume generation after :meth:`pause_generation`."""
+        self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         if ar_stage_ids:
             logger.info("[%s] Resuming AR stage(s) %s via EngineCore", self._name, ar_stage_ids)
@@ -1321,11 +1530,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         cleared by the orchestrator before resetting their engine cores.
         Call while generation is paused to avoid racing new inputs.
         """
-        ar_stage_ids, _ = self._split_stage_ids_by_type(stage_ids)
-        if 0 in ar_stage_ids:
-            await asyncio.wait_for(self._clear_frontend_mm_cache(), timeout=timeout)
-        if ar_stage_ids:
-            await self._engine_core_rpc("reset_mm_cache", stage_ids=ar_stage_ids, timeout=timeout)
+        async with self._guard_control_rpc():
+            ar_stage_ids, _ = self._split_stage_ids_by_type(stage_ids)
+            if 0 in ar_stage_ids:
+                await asyncio.wait_for(self._clear_frontend_mm_cache(), timeout=timeout)
+            if ar_stage_ids:
+                await self._engine_core_rpc("reset_mm_cache", stage_ids=ar_stage_ids, timeout=timeout)
 
     async def reset_encoder_cache(
         self, *, stage_ids: list[int] | None = None, timeout: float = CACHE_RESET_TIMEOUT_S
@@ -1380,6 +1590,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         compatibility; omni stages own their connector teardown inside the
         stage-side release RPC.
         """
+        self._check_idle_lifecycle()
         _ = reset_connector
         ar_stage_ids, _ = self._split_stage_ids_by_type(stage_ids)
         if not ar_stage_ids:
@@ -1429,14 +1640,17 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # ``_paused = True`` would wedge generate() for good: nothing was
         # slept, so wake_up() has no tags to restore and never reaches the
         # block that clears ``_paused``.
+        self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
+        for stage_id in diffusion_stage_ids:
+            validate_diffusion_stage_sleep(self.engine.stage_configs[stage_id])
 
         # Block admission before any sleep RPC so generate() waits on
         # _pause_cond during the drain/offload window. Wait until generate()
         # coroutines that already passed the pause check have submitted (or
         # failed) so EngineCore does not see ADD frames while sleeping.
         async with self._pause_cond:
-            self._paused = True
+            self._begin_admission_pause()
             # Cancel inside the lock, after the gate closed (matching
             # pause_generation's ordering): a generate that has not passed
             # the gate cannot register a submit this snapshot would miss.
@@ -1482,19 +1696,30 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 self._level2_sleeping = True
 
         if diffusion_stage_ids:
-            acks: list[OmniACK] = []
             try:
-                acks = await self._sleep_diffusion(diffusion_stage_ids, level)
+                sleep = self._sleep_diffusion(diffusion_stage_ids, level)
+                if level == 2:
+                    task = asyncio.create_task(sleep)
+                    self._pending_level2_sleeps.add(task)
+                    task.add_done_callback(self._finish_level2_sleep)
+                    acks = await asyncio.shield(task)
+                else:
+                    acks = await sleep
             finally:
-                # A failed sleep may have released part of a stage, so wake_up must still reach it.
                 self._record_stage_sleep(diffusion_stage_ids, sleep_tags)
-                # Level 2 has discarded weights only where a replica finished its sleep.
-                if level == 2 and any(self._diffusion_ack_error(ack) is None for ack in acks):
-                    self._level2_sleeping = True
             self._raise_on_diffusion_errors("handle_sleep_task", acks)
             final_acks.extend(acks)
 
         return final_acks
+
+    def _finish_level2_sleep(self, task: asyncio.Task[list[OmniACK]]) -> None:
+        """Keep wake blocked unless every stage confirms it retained its weights."""
+        self._pending_level2_sleeps.discard(task)
+        if task.cancelled() or task.exception() is not None:
+            self._level2_sleeping = True
+            return
+        if any(self._diffusion_discarded_weights(ack) for ack in task.result()):
+            self._level2_sleeping = True
 
     async def _sleep_diffusion(self, stage_ids: list[int], level: int) -> list[OmniACK]:
         """Worker-level sleep RPC for diffusion stages only."""
@@ -1505,7 +1730,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         logger.info("[%s] Sleep (diffusion) initiated (Task: %s).", self._name, task_id)
         task = OmniSleepTask(level=level, task_id=task_id)
         rpc_results = await self.collective_rpc(method="handle_sleep_task", args=(task,), stage_ids=stage_ids)
-        return await self._resolve_diffusion_acks(rpc_results)
+        acks = await self._resolve_diffusion_acks(rpc_results)
+        if level == 2 and len(acks) < total_workers:
+            raise RuntimeError(f"Expected {total_workers} diffusion sleep acknowledgements, got {len(acks)}")
+        return acks
 
     async def _resolve_diffusion_acks(self, rpc_results: list[Any]) -> list[OmniACK]:
         """Resolve the ACKs of a diffusion worker RPC."""
@@ -1526,6 +1754,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         errors = [error for ack in acks if (error := cls._diffusion_ack_error(ack))]
         if errors:
             raise RuntimeError(f"{method} failed: {'; '.join(errors)}")
+
+    @classmethod
+    def _diffusion_discarded_weights(cls, ack: OmniACK | dict[str, Any]) -> bool:
+        """A failed level-two sleep can still leave some ranks without weights."""
+        if cls._diffusion_ack_error(ack) is None:
+            return True
+        metadata = ack.get("metadata") if isinstance(ack, dict) else getattr(ack, "metadata", None)
+        return not metadata or metadata.get("weights_discarded") is not False
 
     @staticmethod
     def _diffusion_ack_error(ack: OmniACK | dict[str, Any]) -> str | None:
@@ -1556,11 +1792,15 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         requests. Diffusion-only ``sleep`` uses ``_paused`` only as a race
         guard; this method restores admission after a successful wake.
         """
+        self._check_idle_lifecycle()
         self._final_output_handler()
+        admission_epoch = getattr(self, "_admission_epoch", 0)
 
+        if self._pending_level2_sleeps:
+            raise RuntimeError("wake_up() is blocked while sleep(level=2) is pending")
         if getattr(self, "_level2_sleeping", False):
             raise NotImplementedError(
-                "wake_up() after sleep(level=2) is not yet implemented: weights were "
+                "wake_up() after sleep(level=2) is not yet implemented: weights may have been "
                 "discarded from GPU and reloading from disk is not yet supported. "
                 "Use sleep(level=1) instead, which offloads weights to CPU RAM "
                 "and supports fast DMA restore. AR-only callers that rewrite every "
@@ -1600,34 +1840,23 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 )
                 for sid in ar_stage_ids
             )
-            self._clear_stage_sleep(ar_stage_ids, requested_tags)
+            self._clear_stage_sleep(ar_stage_ids, requested_tags, admission_epoch)
 
         for sid in diffusion_stage_ids:
             final_acks.extend(await self._wake_diffusion([sid], requested_tags))
-            self._clear_stage_sleep([sid], requested_tags)
+            self._clear_stage_sleep([sid], requested_tags, admission_epoch)
         if diffusion_stage_ids:
             await asyncio.sleep(0.1)
 
-        # Only clear the level-2 flag once all tags are warm, in case partial
-        # wake support (e.g. tags=["kv_cache"] only) is added in the future.
-        if not getattr(self, "_sleeping_tags", None):
-            self._level2_sleeping = False
         logger.info(
             "[%s] Wake-up complete for stage(s) %s.",
             self._name,
             ar_stage_ids + diffusion_stage_ids,
         )
-        # generate() coroutines parked on the full wake (sleeping tags in the
-        # admission-gate predicate) may now pass the gate (#8678).
         async with self._pause_cond:
-            self._pause_cond.notify_all()
-        # Diffusion-only sleep uses `_paused` as a race guard. Restore
-        # generate() admission after memory is back. AR/mixed sleep and
-        # pause_generation keep the trainer hold until resume_generation.
-        if not getattr(self, "_hold_admission_until_resume", False):
-            async with self._pause_cond:
+            if self._wake_is_current(admission_epoch) and not getattr(self, "_hold_admission_until_resume", False):
                 self._paused = False
-                self._pause_cond.notify_all()
+            self._pause_cond.notify_all()
         return final_acks
 
     async def _wake_diffusion(self, stage_ids: list[int], requested_tags: list[str]) -> list[OmniACK]:

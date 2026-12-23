@@ -5,7 +5,8 @@
 A duplex append whose envelope carries ``duplex.perf_chunk = [epoch, seq]`` is
 measured: every engine step that includes the request records one host-side span,
 from ``schedule()`` returning the batch to ``update_from_output()`` finishing it,
-tagged with the chunk the request was working on. The spans ride back to the API
+tagged with the chunk the request was working on. In-process input hooks can
+also report earlier work consumed by that step. The spans ride back to the API
 process on ``OmniEngineCoreOutput.stage_work`` as ``[epoch, seq, start_ns,
 duration_ns]`` rows, the producing step's chunk last. Requests without a chunk id
 are never touched. Until a stage first sees a chunk id, each step checks only
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -27,6 +29,7 @@ PERF_CHUNK_KEY = "perf_chunk"
 # Set on a stage Request when an update or a connector payload names its chunk.
 _REQUEST_CHUNK_ATTR = "_omni_duplex_perf_chunk"
 _REQUEST_SPANS_ATTR = "_omni_duplex_stage_work"
+_INPUT_WORK_KEY = "_omni_duplex_input_work"
 # Steps whose update never arrives (engine reset) must not grow the table forever.
 _MAX_IN_FLIGHT_STEPS = 64
 # Set once an update or connector payload in this process carries a chunk id.
@@ -52,6 +55,27 @@ def perf_chunk_from_buffer(buffer: object) -> tuple[int, int] | None:
     return parse_perf_chunk(duplex.get(PERF_CHUNK_KEY)) if isinstance(duplex, Mapping) else None
 
 
+@dataclass
+class DuplexInputWork:
+    chunk: tuple[int, int]
+    spans: set[tuple[int, int]] = field(default_factory=set)
+
+
+def duplex_input_work(buffer: dict) -> DuplexInputWork | None:
+    """Collect local prefetch intervals (start, end) on this measured append only.
+
+    The in-process input hooks run before admission. Keep the spans with the
+    queued update so dropped appends cannot leave work on a reused request.
+    """
+    chunk = perf_chunk_from_buffer(buffer)
+    if chunk is None:
+        return None
+    work = buffer.get(_INPUT_WORK_KEY)
+    if not isinstance(work, DuplexInputWork) or work.chunk != chunk:
+        buffer[_INPUT_WORK_KEY] = work = DuplexInputWork(chunk)
+    return work
+
+
 def set_request_perf_chunk(request: Request, chunk: tuple[int, int] | None) -> None:
     """Record the chunk an update or payload hands to ``request``; None keeps the previous one."""
     global _perf_chunk_seen
@@ -74,8 +98,7 @@ class DuplexStageWorkRecorder:
     def __init__(self, clock: Callable[[], int] = time.monotonic_ns) -> None:
         self._clock = clock
         self._active = False
-        # id(scheduler_output) -> (begin_ns, {req_id: (request, chunk)})
-        self._in_flight: dict[int, tuple[int, dict[str, tuple[Request, tuple[int, int]]]]] = {}
+        self._in_flight: dict[int, tuple[int, dict[str, tuple[Request, tuple[int, int], DuplexInputWork | None]]]] = {}
 
     def step_begin(self, scheduler_output: SchedulerOutput, requests: Mapping[str, Request]) -> None:
         if not self._active:
@@ -94,7 +117,9 @@ class DuplexStageWorkRecorder:
             request = requests.get(req_id)
             chunk = request_perf_chunk(request) if request is not None else None
             if chunk is not None:
-                entries[req_id] = (request, chunk)
+                buffer = getattr(request, "model_intermediate_buffer", None)
+                work = buffer.pop(_INPUT_WORK_KEY, None) if isinstance(buffer, dict) else None
+                entries[req_id] = (request, chunk, work)
         if not entries:
             return
         if len(self._in_flight) >= _MAX_IN_FLIGHT_STEPS:
@@ -108,7 +133,11 @@ class DuplexStageWorkRecorder:
         begin_ns, entries = record
         end_ns = self._clock()
         by_id = {}
-        for request, chunk in entries.values():
+        for request, chunk, work in entries.values():
+            if isinstance(work, DuplexInputWork) and work.chunk == chunk:
+                for start, end in sorted(work.spans):
+                    if start < begin_ns:
+                        _add_span(request, chunk, start, min(end, begin_ns))
             _add_span(request, chunk, begin_ns, end_ns)
             by_id[request.request_id] = request
         for client_outputs in engine_core_outputs.values():
