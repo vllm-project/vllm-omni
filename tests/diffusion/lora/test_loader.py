@@ -636,6 +636,24 @@ def test_wan_invalid_second_alpha_leaves_both_transformers_unchanged(mocker: Moc
     assert "adapter0" not in pipeline.lora_loaded
 
 
+def test_wan_only_loads_checkpoint_for_active_transformer(mocker: MockerFixture):
+    pipeline = DummyWanPipeline(1, HEAD_DIM)
+    mocker.patch.object(pipeline, "transformer", None)
+    low = pipeline.transformer_2.blocks[0].attn.to_out.weight
+    original = low.detach().clone()
+    key = "transformer.blocks.0.attn.to_out.0"
+    state_dict, delta = make_dummy_lora_state_dict(key)
+    state_dict[f"{key}.alpha"] = torch.tensor(1.0)
+    load = mocker.patch("vllm_omni.diffusion.lora.loader._load_lora_state_dict", return_value=state_dict)
+
+    pipeline.load_lora_weights(["high.safetensors", "low.safetensors"], "adapter0")
+
+    load.assert_called_once_with("low.safetensors")
+    assert_close(low, original + delta / RANK)
+    pipeline.unload_lora_weights("adapter0")
+    assert_close(low, original)
+
+
 def test_prepare_lora_delta_disambiguates_prefix_overlapping_stacked_names():
     """A fused name can be a prefix of another fused name.
 

@@ -641,8 +641,7 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                 f".safetensors files, one per transformer."
             )
 
-        # Normalize every active checkpoint before fusing the first transformer.
-        prepared = []
+        prepared_adapters = []
         for lora_path, target_module_name in zip(lora_paths, target_modules):
             module = get_transformer_from_pipeline(self, transformer_name=target_module_name)
             if module is None:
@@ -679,10 +678,10 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                 ],
             )
 
-            prepared.append((target_module_name, module, state_dict))
+            prepared_adapters.append((target_module_name, module, state_dict))
 
         module_to_lora_sd = {}
-        for target_module_name, module, state_dict in prepared:
+        for target_module_name, module, state_dict in prepared_adapters:
             self.load_lora_into_module(state_dict, module, prefix=self.transformer_name, lora_bias_suffix="bias")
             module_to_lora_sd[target_module_name] = state_dict
 
