@@ -2325,7 +2325,127 @@ can expose function tokens. Model-local postprocess feedback alone does not
 expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
 
-Inside a call, and while a tool response is injected, Nemotron decodes back to
+Nemotron's Realtime E2E follow-up check waits for the matching tool-result
+acceptance item, then requires non-silent PCM (RMS at least the configured
+minimum), the configured expected text and a
+successful completion on the same response. An unrelated response or an
+`incomplete` continuation-limit ending cannot satisfy the check. Checking the
+returned value is stronger than checking a generic phrase such as "random
+number"; event correlation alone still does not establish semantic correctness
+when later user questions overlap the pending result.
+
+`tests/e2e/online_serving/test_nvidia_nemotronlabs_voicechat.py::test_delayed_tool_result_preserves_overlapping_user_input`
+boots the native MRv2 deployment and streams the checkpoint's `tool_call.wav`
+at its 80 ms cadence. Its two cases delay the random-number result by 10 seconds
+or the weather result by 25 seconds while later speech continues. The test
+requires actual speech overlapping the pending tool, completed audible replies
+grounded in the returned values (31 and 8 degrees), and a distinct later clothing
+answer grounded in the weather. Wrong tool arguments and random-number leakage
+into the temperature fail the test. Set `NEMOTRON_VOICECHAT_MODEL_PATH` to a local
+checkpoint containing that recording and `NEMOTRON_VOICECHAT_LLM_PATH` to the local
+LLM, then run `pytest tests/e2e/online_serving/test_nvidia_nemotronlabs_voicechat.py`.
+Each case retains wire events, output audio, workload settings and response timing
+under pytest's temporary directory. Client E2E timing is explicitly measured
+from `response.created` to `response.done`; it is not user end-of-speech latency.
+
+Nemotron can leave its text channel on PAD after a spoken answer without
+emitting EOS. Its data plane therefore also ends an automatic response when a
+sentence has finished, rendered speech has been observed, audio has covered
+the text, and both text PAD and near-silent codec output persist for 20 native
+80 ms frames (1.6 seconds). Near-silence means frame RMS at most `1e-4`;
+the observed idle codec RMS was about `2.5e-5`. PAD alone never ends speech. Pending native EOS and active function calls
+exclude this fallback. Native EOS keeps its existing audio-coverage ordering.
+A late EOS cannot end the same response twice. After a silence-derived end,
+idle codec frames are suppressed until native
+BOS or new text resumes speech. Suppression preserves frame accounting and
+does not release the resident model request. Audio-only clients use the same
+boundary policy without receiving text deltas. This policy can divide a
+  multi-sentence answer at a sustained near-silent sentence pause. Speech-end
+  detection does not guarantee that the model uses a delayed tool result in
+  its answer.
+Nemotron permits up to 128 automatic silence units (10.24 seconds) so codec
+backlog after burst input can drain before this boundary is tested. A plugin
+may size this budget with `auto_response_max_continuation_units`; `None` keeps
+the shared 64-unit default. Explicit response budgets are unchanged. Exhausting
+the model-sized budget without an end signal still reports `incomplete` with
+reason `continuation_limit`.
+
+Nemotron sessions declaring tools keep streaming input by default
+(`tool_input_policy: realtime`). To queue overlapping speech on the
+server-owned clock, set `extra_body.tool_input_policy` to `buffer`.
+`NativeToolInput` retains audio, commits and `response.create` in wire order.
+User audio in `conversation.item.create` reserves the wire bytes and one implicit
+commit together. The mailbox applies earlier format updates, then charges the
+decoded speech bytes before acknowledging the item. Clearing queued items or
+deleting one releases the corresponding audio and turn reservations.
+After replay begins, deletion returns `item_in_progress` until the implicit
+commit seals the item. This keeps partial PCM out of the next message.
+These parts replay in order alongside ordinary microphone frames.
+Audio keeps its byte reservation. Each buffered commit or `response.create`
+holds one pending turn until replay or discard. A model-owned mode selects ordinary input,
+back-to-back silent call generation, a frozen timeline awaiting a result, or
+80 ms silent reply draining. Only one eligible Stage-0 frame is in flight.
+The scheduler allows two frame periods of microphone jitter before inserting
+idle silence. It checks the result boundary on each Stage-0 completion so that
+two consecutive tool calls cannot share a generated-frame budget.
+If that frame produces no eligible completion metadata within 60 seconds, the
+session closes with `tool_reply_stalled` and releases retained admission charges.
+This frame deadline does not run while the native timeline is frozen awaiting
+an external tool result. Nemotron does not advertise text input: text appends,
+including the Realtime text-append aliases, are rejected at admission with
+`native_text_append_unsupported` before reaching this queue.
+Tool results and control commands bypass the retained audio queue. EOTR alone
+does not release it: a speech boundary must cover content produced after that
+result, so an older acknowledgement finishing in the codec cannot release
+later microphone audio. Cancellation and teardown release retained charges;
+input-buffer clear discards queued input without cancelling the tool.
+Clearing or cancelling releases only the discarded commands' turn reservations.
+Later mailbox entries retain their quota until replay or discard.
+It also retires a refused microphone frame's pending retry, while preserving
+the retry allowance already spent by a live tool or still-inflight frame.
+The shared buffer limits call generation and reply decoding to 512 generated
+frames each. This safety limit counts frames, so its duration depends on the
+model cadence (40.96 seconds at 80 ms per frame). A capacity refusal retries
+the generated frame once after one frame period without spending its allowance.
+A second refusal closes the session and releases queued input. The same bounded
+retry applies to refused microphone replay when an already admitted command can
+resubmit the rolled-back PCM. A complete rolled-back frame goes first when
+another microphone packet is queued.
+
+A weight-sync refusal discards a raw microphone frame for the client to resend.
+Once the server acknowledges a user audio item, it owns the replay. It keeps
+each refused frame and its byte reservation ahead of later input, including
+a partial final frame flushed by the implicit commit. An ordinary capacity
+refusal gets one retry after a frame period. A second refusal closes the
+session with `tool_reply_stalled` and releases the queued input. Weight sync
+pauses submission until the gate reopens and neither spends nor resets that
+retry. Resuming a frame does not repeat the commit or require a client resend.
+Generated frames also wait for the gate to reopen without spending the capacity
+retry.
+Accepted forced result tokens receive their own
+exact frame allowance, retained after
+worker queue retirement. Returning to the tool wait ends that allowance.
+Failure to finish closes with
+`tool_reply_stalled`. Idle draining keeps the model's existing continuation
+allowance and incomplete status. Paced silence pauses at the playback lead
+limit until an acknowledgement or a configuration update permits more audio.
+Fast call generation bypasses that limit. A non-retryable continuation failure
+closes the session without waiting for more client input.
+The model clock pauses during external tool
+execution, matching the reference's two-phase call policy; queued speech adds
+latency. No packet is dropped or compressed in this mode.
+
+Rejected call registration and abandonment without a replacement result release
+the input barrier once all ledger settlements have been applied in mailbox order.
+An unapplied abandonment remains pending until its recovery hook runs, so queued
+audio cannot overtake a replacement result.
+
+The explicit input clock (`silence_continuation: false`) requires realtime
+input. Requesting buffered input with it is refused. Tool input policy is fixed
+when a tool-enabled session opens. Models that do not opt in keep their
+existing scheduling and input handling.
+
+Inside a call in realtime mode, and while a tool response is injected, Nemotron decodes back to
 back. The thinker publishes `nvc_function_fast_path` on frames decoded while its
 function head is inside a tool call, using the current frame's function decision
 before MRv2 sampling commits the call state (value 1), and on frames that
@@ -2723,3 +2843,42 @@ change. These tests verify model input only. The online tests separately check
 what the model says. Use isolated servers and capture window replay or summary
 commit logs alongside transcripts. Elapsed streaming time alone cannot prove
 that compression ran.
+
+## Independent early CPU frame preparation
+
+MiniCPM-o Stage 0 accepts the boolean additional-config option
+`minicpmo_duplex_early_cpu_preprocessing` (default `false`). In native duplex,
+the option enables the existing append-admission CPU frame prefetch hook and
+its CPU-budgeted worker pools even when the encoders remain in the Thinker.
+The engine binds the hook only for `UniProcExecutor` (including subclasses)
+when the visible CPU budget is at least four cores. On unsupported executors
+or smaller CPU budgets, the option logs a warning once and falls back to
+scheduled CPU preparation.
+This does not move GPU encoder work to the CPU or change the unit payload,
+session ownership or language KV placement. Prepared frames remain keyed by
+session, epoch and append sequence. Pending or mismatched futures use the
+existing scheduled fallback, and the pending-work bound remains unchanged.
+Existing platform-specific prefetch activation remains available without the
+option. Enabling the option in turn mode or on non-Thinker stages logs a
+warning once and leaves the duplex hook unbound.
+
+## Local P/D phase rotation
+
+The boolean Stage 0 additional-config option
+`minicpmo_duplex_split_prefill_decode` defaults to `false`. It applies only
+to the MiniCPM-o 4.5 native-duplex Thinker (enabling it on turn mode, Talker
+or other models logs a warning once and keeps normal scheduling). When
+enabled, ready prefill and decode requests run in separate local scheduler
+steps while all running and queued requests use native duplex. An ordinary
+chat request in either group, or an active seeded-isolation step, suspends
+rotation for the step. Model weights, language KV and the audio/vision
+encoders remain in the same Thinker worker.
+CPU frame preprocessing and local P/D rotation are independent options.
+
+The scheduler alternates runnable prefill and decode work when both exist;
+otherwise it serves the available phase. It respects upstream prefill
+throttling, pause state, KV admission capacity and asynchronous output
+placeholders. Temporary holds are restored after scheduling, including on
+failure. This introduces no separate encoder worker, KV transfer or encoder
+staging policy. Validate BusyRTF, client latency, throughput and correction
+quality together; a lower recorded BusyRTF alone is not a serving speedup.
