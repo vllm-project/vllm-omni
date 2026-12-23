@@ -506,15 +506,11 @@ class SessionControl:
                 public = {"id": session.session_id}
             self._out.emit({"type": "session.updated", "session": public})
 
-        # A lead-only change is re-evaluated by the append guard and
-        # must not strand the last ACK feedback frame on an idle mic.
-        extra = payload.get("extra_body")
-        lead_only = (
-            set(payload) == {"extra_body"}
-            and isinstance(extra, dict)
-            and set(extra) == {"silence_continuation_max_lead_units"}
-        )
-        if session.config is candidate_config and not lead_only:
+        # Invalidate queued ACKs on a real transition, including off/on.
+        # Compatible updates still recheck the current lead limit at append.
+        was_enabled = previous_config.extra_body.get("silence_continuation") is not False
+        enabled = session.config.extra_body.get("silence_continuation") is not False
+        if was_enabled != enabled:
             self._ctx.run.ack_config_revision = session.config_revision
 
     async def _on_conversation_item_create(self, event: dict[str, object]) -> None:

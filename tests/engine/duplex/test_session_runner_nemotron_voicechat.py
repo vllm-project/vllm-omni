@@ -1707,9 +1707,25 @@ async def test_refused_fast_append_keeps_client_paced_decoding(harness, monkeypa
     assert decode_pcm_f32le(submitted_payloads(h)[-1]) == client_frame.audio
 
 
+_ACK_UPDATES = [
+    None,  # disable, then re-enable
+    {"silence_continuation_max_lead_units": 3},
+    {"silence_continuation": True},
+    {"silence_continuation": True, "silence_continuation_max_lead_units": 3},
+]
+
+
+async def _update_continuation(h, update):
+    if update is None:
+        for enabled in (False, True):
+            await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation": enabled}}))
+    else:
+        await h.run(commands.UpdateSession(patch={"extra_body": update}))
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("paced_ack", "lead_only"), [(False, False), (True, False), (True, True)])
-async def test_queued_append_rechecks_continuation_updates(harness, monkeypatch, paced_ack, lead_only):
+@pytest.mark.parametrize(("paced_ack", "update"), [(False, None), *((True, patch) for patch in _ACK_UPDATES)])
+async def test_queued_append_rechecks_continuation_updates(harness, monkeypatch, paced_ack, update):
     h = harness
     await h.run(append_audio(samples=1280))
     entered, release = asyncio.Event(), asyncio.Event()
@@ -1729,18 +1745,14 @@ async def test_queued_append_rechecks_continuation_updates(harness, monkeypatch,
     )
     try:
         await asyncio.wait_for(entered.wait(), timeout=2)
-        if lead_only:
-            await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation_max_lead_units": 3}}))
-        else:
-            for enabled in (False, True):
-                await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation": enabled}}))
+        await _update_continuation(h, update)
         release.set()
         await delivery
         await h.settle()
-        assert len(h.port.submissions) == 1 + int(lead_only)
+        assert len(h.port.submissions) == 1 + int(update is not None)
         client_frame = append_audio(samples=1280, value=0.25)
         await h.run(client_frame)
-        assert len(h.port.submissions) == 2 + int(lead_only)
+        assert len(h.port.submissions) == 2 + int(update is not None)
         assert submitted_payloads(h)[-1].get("fast_path") is not True
         assert decode_pcm_f32le(submitted_payloads(h)[-1]) == client_frame.audio
     finally:
@@ -1749,8 +1761,8 @@ async def test_queued_append_rechecks_continuation_updates(harness, monkeypatch,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("toggle", [False, True])
-async def test_deferred_ack_rechecks_revision_on_playback_resume(harness, monkeypatch, toggle):
+@pytest.mark.parametrize("update", _ACK_UPDATES)
+async def test_deferred_ack_rechecks_revision_on_playback_resume(harness, monkeypatch, update):
     h = harness
     await h.run(append_audio(samples=1280))
     blocked = True
@@ -1759,15 +1771,11 @@ async def test_deferred_ack_rechecks_revision_on_playback_resume(harness, monkey
     assert len(h.port.submissions) == 1
     assert h.runner._deferred_silence is not None
     assert h.runner._deferred_silence.ack_revision is not None
-    if toggle:
-        for enabled in (False, True):
-            await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation": enabled}}))
-    else:
-        await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation_max_lead_units": 3}}))
+    await _update_continuation(h, update)
     blocked = False
     await h.runner._rearm_deferred_silence()
     await h.settle()
-    assert len(h.port.submissions) == (1 if toggle else 2)
+    assert len(h.port.submissions) == (1 if update is None else 2)
     assert h.runner._deferred_silence is None
 
 
