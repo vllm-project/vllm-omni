@@ -77,7 +77,6 @@ from vllm_omni.diffusion.models.interface import (
     SupportAudioOutput,
     SupportImageInput,
 )
-from vllm_omni.diffusion.offloader.config import offload_enabled
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder, mux_video_audio_bytes
 from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
@@ -1351,7 +1350,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
         "LoRA": od_config.lora_path is not None,
         "CFG batching": od_config.enable_cfg_batching,
         "graph compilation": not od_config.enforce_eager or od_config.diffusion_use_graph,
-        "generic offloading": offload_enabled(od_config),
+        "generic offloading": od_config.offload_enabled,
     }
     if bad := [k for k, v in unsupported.items() if v]:
         raise ValueError(f"Vidu S3 does not support: {', '.join(bad)}")

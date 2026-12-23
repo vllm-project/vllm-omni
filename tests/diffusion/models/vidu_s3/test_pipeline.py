@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import threading
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -307,6 +307,21 @@ def test_pipeline_rejects_unsupported_options(od_config, attribute, value, messa
     setattr(od_config, attribute, value)
     with pytest.raises(ValueError, match=message):
         ViduS3Pipeline(od_config=od_config)
+
+
+@pytest.mark.parametrize(
+    "offload",
+    [
+        {"enable_cpu_offload": True},
+        {"enable_layerwise_offload": True},
+        {"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]}},
+        {"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}},
+    ],
+)
+def test_pipeline_rejects_generic_offloading(od_config, offload):
+    config = replace(od_config, model_config={**od_config.model_config, "dac_device": "cpu"}, **offload)
+    with pytest.raises(ValueError, match="generic offloading"):
+        ViduS3Pipeline(od_config=config)
 
 
 def test_pipeline_rejects_text_encoder_device_with_tensor_parallelism(tmp_path):
@@ -2717,16 +2732,6 @@ def test_avatar_dac_device_config(avatar_audio_pipeline, tmp_path, monkeypatch):
             ViduS3Pipeline(od_config=mini_cfg)
 
     mini_cfg.model_config["dac_device"] = "cpu"
-    for offload_flag in ("enable_cpu_offload", "enable_layerwise_offload"):
-        offload_cfg = OmniDiffusionConfig(
-            model=mini_cfg.model,
-            dtype=torch.bfloat16,
-            enforce_eager=True,
-            model_config={"model_variant": "avatar-mini", "dac_device": "cpu"},
-            **{offload_flag: True},
-        )
-        with pytest.raises(ValueError, match="generic offloading"):
-            ViduS3Pipeline(od_config=offload_cfg)
     pipeline = ViduS3Pipeline(od_config=mini_cfg)
     pipeline.device = pipeline.text_encoder_device = _DeviceDouble("npu", 0)
     pipeline._load_avatar_audio()
