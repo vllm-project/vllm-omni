@@ -78,7 +78,7 @@ class _Thinker:
 
 
 def _context():
-    return SimpleNamespace(bridge_states={})
+    return SimpleNamespace(bridge_states={}, enabled=False)
 
 
 def _handoff(tts_input):
@@ -250,20 +250,6 @@ def test_final_only_output_hands_over_the_whole_reply_once() -> None:
     assert ids == list(range(100, 123))
     assert hidden[:, 1].tolist() == ids
     assert meta["turn_chunk_close"] is True
-
-
-def test_without_request_state_whole_replies_go_through_llm2tts() -> None:
-    thinker = _Thinker([5, TTS_BOS])
-    for token_id in range(100, 113):
-        partial = thinker.step([token_id])
-    assert llm2tts_chunked([partial], None, False, None) == []
-
-    thinker.step([TTS_EOS])
-    final = thinker.snapshot(finished=True, consolidated=True)
-    chunked = llm2tts_chunked([final], None, False, None)
-    whole = llm2tts([final], None, False, None)
-    assert [_handoff(tts_input)[0] for tts_input in chunked] == [_handoff(tts_input)[0] for tts_input in whole]
-    assert "turn_chunk" not in chunked[0]["model_intermediate_buffer"]["meta"]
 
 
 def test_each_streaming_input_segment_hands_over_its_own_whole_reply() -> None:

@@ -160,7 +160,7 @@ def test_mrv2_output_empty_condition_and_length_cap() -> None:
 
 
 _OPEN_BLOCK = {"meta": {"turn_chunk": True, "turn_chunk_close": False, "turn_chunk_max_codes": 200}}
-_CLOSING_BLOCK = {"meta": {"turn_chunk": True, "turn_chunk_close": True, "turn_chunk_max_codes": 200}}
+_CLOSING_BLOCK = {"meta": {"turn_chunk": True, "turn_chunk_close": True}}
 
 
 def test_mrv2_single_frame_open_turn_chunk_block_stops_at_its_code_cap() -> None:

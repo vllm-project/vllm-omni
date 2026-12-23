@@ -1838,14 +1838,9 @@ def llm2tts_chunked(
     """
     if not source_outputs:
         raise ValueError("source_outputs cannot be empty")
-    if getattr(_streaming_context, "enabled", False):
+    if _streaming_context.enabled:
         return llm2tts(source_outputs, prompt, requires_multimodal_data, _streaming_context)
-    bridge_states = getattr(_streaming_context, "bridge_states", None)
-    if not isinstance(bridge_states, dict):
-        if all(getattr(llm_output, "finished", False) for llm_output in source_outputs):
-            return llm2tts(source_outputs, prompt, requires_multimodal_data, _streaming_context)
-        return []
-    chunk_states = bridge_states.setdefault(_TURN_CHUNK_STATE, {})
+    chunk_states = _streaming_context.bridge_states.setdefault(_TURN_CHUNK_STATE, {})
     talker_context = None
     if target_model_config is not None:
         from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import (

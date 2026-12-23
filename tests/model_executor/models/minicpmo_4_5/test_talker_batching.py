@@ -485,7 +485,12 @@ def test_turn_chunk_next_block_resumes_with_the_confirmed_penalty_window() -> No
         _omni_prompt_len=43,
         _omni_num_computed_tokens=40,
         request_id="req-chunk",
-        meta={"turn_chunk": True, "turn_chunk_close": False, "streaming_condition_seq": 1},
+        meta={
+            "turn_chunk": True,
+            "turn_chunk_close": False,
+            "turn_chunk_max_codes": 200,
+            "streaming_condition_seq": 1,
+        },
         tts_token_ids=token_ids,
         tts_hidden_states=hidden_states,
     )
@@ -496,7 +501,7 @@ def test_turn_chunk_next_block_resumes_with_the_confirmed_penalty_window() -> No
     assert state["finished"] is False
     assert state["step"] == 0
     assert state["recent_codes"] == confirmed[-16:]
-    assert state["max_tokens"] == 500
+    assert state["max_tokens"] == 200
     assert state["host_condition_seq"] == 1
     assert "req-chunk" not in talker._request_codec_device_states
     assert "req-chunk" not in talker._request_codec_device_inputs

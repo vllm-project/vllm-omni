@@ -183,8 +183,12 @@ def test_terminal_update_after_parked_closing_block_is_a_stop(meta, status):
     session = _make_request()
     session.resumable = True
     session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
-    session.model_intermediate_buffer = {"meta": meta}
+    sched.num_waiting_for_streaming_input = 1
     sched.requests = {session.request_id: session}
+    update = _make_update([0, 0])
+    update.model_intermediate_buffer = {"meta": meta}
+    sched._update_request_as_session(session, update)
+    session.status = RequestStatus.WAITING_FOR_STREAMING_REQ
 
     sched.add_request(_make_request())
 

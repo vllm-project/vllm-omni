@@ -130,7 +130,6 @@ _CODEC_PENALTY_WINDOW = 16
 # without it a request that never samples codec EOS keeps emitting frames for
 # twice as long as upstream would, which is audible as a long silent tail.
 _OFFLINE_CODEC_MAX_NEW_TOKENS = 2048
-_TURN_CHUNK_CODEC_MAX_NEW_TOKENS = 500
 # Native duplex Talker must finish after one MiniCPMTTS.generate_chunk:
 # 25 codec frames (``codec_chunk_frames``) plus the terminating sample.
 # Without this, the single-vocab Sampler keeps the stage-1 request alive
@@ -148,18 +147,11 @@ _DUPLEX_TURN_END_BOUNDARY_MASK_STEPS = 5
 def _turn_chunk_open_block_cap(info: Mapping[str, Any] | None) -> int | None:
     """Codes an open turn-chunked block may take, or None for any other condition.
 
-    generate_with_buffer's per-block ceiling, lowered to the cap the bridge
-    (``llm2tts_chunked``) counted against the Talker context for this block.
+    The bridge (``llm2tts_chunked``) sets it on open blocks only and counts it against the Talker context.
     """
-    if not isinstance(info, Mapping) or info.get("native_duplex") is True:
-        return None
-    meta = info.get("meta")
-    if not isinstance(meta, Mapping) or meta.get("turn_chunk") is not True or meta.get("turn_chunk_close") is True:
-        return None
-    block_cap = meta.get("turn_chunk_max_codes")
-    if not isinstance(block_cap, int) or isinstance(block_cap, bool) or block_cap <= 0:
-        return _TURN_CHUNK_CODEC_MAX_NEW_TOKENS
-    return min(block_cap, _TURN_CHUNK_CODEC_MAX_NEW_TOKENS)
+    meta = info.get("meta") if isinstance(info, Mapping) else None
+    block_cap = meta.get("turn_chunk_max_codes") if isinstance(meta, Mapping) else None
+    return block_cap if isinstance(block_cap, int) else None
 
 
 def _native_duplex_chunk_budget(meta: Mapping[str, Any] | None) -> tuple[int, int]:
