@@ -216,12 +216,14 @@ def test_cachedit_public_api_is_explicit():
         "CacheDiTEnableResult",
         "CacheDiTConfig",
         "CacheDiTRequestSpec",
+        "ForwardPattern",
         "QwenImage21CachedAdapter",
         "RequestScopedCacheDiTRuntime",
         "SensenovaCachedAdapter",
         "cache_summary",
         "cached_step_count",
         "enable_cache_for_dit",
+        "is_cached",
         "set_separate_cfg",
     }
     assert not hasattr(cd_backend, "enable_cache_for_wan22")
