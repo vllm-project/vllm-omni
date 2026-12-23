@@ -26,6 +26,17 @@ def plugin():
     return plugin
 
 
+def test_muted_delegate_unit_does_not_open_a_speaking_turn(plugin):
+    special_token_ids = {"listen_token_id": 1, "chunk_eos_token_id": 2, "chunk_tts_eos_token_id": 3}
+    unit = {
+        "segment_token_ids": (9304, 9400, 31, 2),
+        "segment_output_metadata": {"special_token_ids": special_token_ids},
+        "output": SimpleNamespace(outputs=[], multimodal_output={}),
+    }
+    assert MiniCPMO45DuplexPlugin(lambda *args: "").output_carries_speech(**unit)
+    assert not plugin.output_carries_speech(**unit)
+
+
 def result(plugin, current, text="42"):
     return plugin.runtime_config_for_function_output(
         DuplexSessionConfig(model="venus"),

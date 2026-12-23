@@ -2202,8 +2202,8 @@ changing it. A chunk's `done_ns` is the end of its last stage span: the wait for
 the next input is not engine time. A turn's `speak_open_ns` is the `submitted_ns`
 of the append that made the model speak: the first chunk in that model turn whose
 stage-0 output carried speech to the next stage. A unit forwarded without any does
-not count. MiniCPM-o 4.5 and the plugins derived from it report it. Elsewhere, and
-when that chunk was dropped, it is null. Given the snapshot's `stages`, the helper also
+not count. MiniCPM-o 4.5 and Sage report it. Elsewhere, and when that chunk was
+dropped, it is null. Given the snapshot's `stages`, the helper also
 withholds numbers for a turn that emitted audio but has no spans from some stage
 (`missing_stage_ids`). The server still answers while the session closes. Times are
 comparable only when every stage runs on the API server's
