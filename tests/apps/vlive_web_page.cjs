@@ -472,7 +472,7 @@ test('the model gets the form ready, the user sends it, and Start then gives an 
     else click(name);
   }
   send({ type: 'response.done', response: { status: 'completed' } });
-  await page.getByText('Press Send to confirm, or say what to change').waitFor();
+  await page.getByText('Check the name and city, then press Send or say what to change').waitFor();
   await log(page, 'typed “Paris” into City').waitFor();
   assert.equal(await log(page, '0.00 s').count(), 0);
   assert.deepEqual(fake.results, [...Array(5).fill(`Done. ${form.reminder}`), `The form is ready, but not sent. Only the user can send it now. ${form.reminder}`]);
@@ -487,7 +487,7 @@ test('the model gets the form ready, the user sends it, and Start then gives an 
   send({ type: 'response.created', response: {} });
   click('Send');
   send({ type: 'response.done', response: { status: 'completed' } });
-  await page.getByText('Press Send to confirm').waitFor();
+  await page.getByText('Check the name and city').waitFor();
   await page.waitForFunction((old) => document.getElementById('screen').toDataURL() === old, ready);
   const stage = await page.locator('#screen').boundingBox();
   const button = boxes.find((box) => box.name === 'Send');
@@ -499,7 +499,7 @@ test('the model gets the form ready, the user sends it, and Start then gives an 
   await page.mouse.move(5, 5);
   await page.mouse.up();
   await page.waitForTimeout(500);
-  assert.equal(await page.locator('#status').textContent(), 'Press Send to confirm, or say what to change');
+  assert.equal(await page.locator('#status').textContent(), 'Check the name and city, then press Send or say what to change');
   await page.mouse.click(...place(boxes.find((box) => box.name === 'Small')));
   await page.getByText('Waiting for you to speak').waitFor();
   await page.mouse.click(...place(boxes.find((box) => box.name === 'Large')));

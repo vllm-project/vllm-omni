@@ -39,7 +39,8 @@ Open <http://localhost:7870> in Chrome or another Chromium browser, press **Star
 square every time it moves." To switch, say "Now keep clicking the red square instead, every time it moves."
 
 For the order form, say "My name is Ada, I live in Paris and I want a large. Then send it." The page then shows that the
-form is ready. Click **Send** to confirm, or say what is wrong, such as "Sorry, make that Lyon."
+form is ready. Check the name and city, then click **Send** to confirm, or say what is wrong, such as "Sorry, make
+that Lyon."
 
 ## What happens in one round
 

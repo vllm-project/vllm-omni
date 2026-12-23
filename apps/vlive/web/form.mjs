@@ -52,7 +52,7 @@ export class Form {
 
   get prompt() {
     if (this.sent) return 'The order is sent';
-    return this.ready ? 'Press Send to confirm, or say what to change' : '';
+    return this.ready ? 'Check the name and city, then press Send or say what to change' : '';
   }
 
   get turn() {
