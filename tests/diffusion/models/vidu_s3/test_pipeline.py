@@ -3848,40 +3848,85 @@ def test_enable_vae_fast_path_rejects_non_bool(tmp_path, monkeypatch, bad_value)
         )
 
 
-def test_vidu_s3_npu_runtime_settings_does_not_mutate_in_ensure_loaded(avatar_audio_pipeline, monkeypatch):
+@pytest.mark.parametrize(
+    ("initial_internal_format", "initial_jit_compile", "fail"),
+    [(True, True, False), (True, False, True), (False, False, False)],
+)
+@pytest.mark.parametrize(
+    "entrypoint",
+    ["load_weights", "forward", "prepare_encode", "encode_prompt", "denoise_step", "post_decode"],
+)
+def test_vidu_s3_npu_runtime_patches_scope_and_restore_settings(
+    avatar_audio_pipeline,
+    monkeypatch,
+    initial_internal_format,
+    initial_jit_compile,
+    fail,
+    entrypoint,
+):
     import sys
 
     from vllm_omni.platforms.npu.models import vidu_s3 as npu_vidu_s3
 
+    internal_writes: list[bool] = []
     jit_calls: list[bool] = []
-    config = SimpleNamespace(allow_internal_format=True)
-    jit_false = False
-    fake_torch_npu = SimpleNamespace(
-        npu=SimpleNamespace(
-            config=config,
-            is_jit_compile_false=lambda: jit_false,
-            set_compile_mode=lambda *, jit_compile: jit_calls.append(jit_compile),
-        )
+    state = {"internal": initial_internal_format, "jit": initial_jit_compile}
+
+    class _FakeConfig:
+        @property
+        def allow_internal_format(self) -> bool:
+            return state["internal"]
+
+        @allow_internal_format.setter
+        def allow_internal_format(self, value: bool) -> None:
+            internal_writes.append(value)
+            state["internal"] = value
+
+    def _set_compile_mode(*, jit_compile: bool) -> None:
+        jit_calls.append(jit_compile)
+        state["jit"] = jit_compile
+
+    fake_npu = SimpleNamespace(
+        config=_FakeConfig(),
+        is_jit_compile_false=lambda: not state["jit"],
+        set_compile_mode=_set_compile_mode,
     )
-    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+    fake_native = SimpleNamespace(_npu_getOption=lambda name: b"enable" if state["internal"] else b"disable")
+    monkeypatch.setattr(torch, "npu", fake_npu, raising=False)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(_C=fake_native))
 
-    npu_vidu_s3.configure_runtime_settings()
-    assert config.allow_internal_format is False and jit_calls == [False]
-    jit_false = True
-    npu_vidu_s3.configure_runtime_settings()
-    assert jit_calls == [False]
+    other = torch.nn.Linear(2, 2)
+    other_forward = other.forward
+    npu_vidu_s3.apply_vidu_s3_patches(other)
+    assert other.forward == other_forward
 
-    configured: list[str] = []
-    monkeypatch.setattr(npu_vidu_s3, "configure_runtime_settings", lambda: configured.append("called"))
     pipeline, _ = avatar_audio_pipeline
-    pipeline.loaded = False
-    pipeline.device = pipeline.text_encoder_device = _DeviceDouble("npu", 0)
-    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(npu=True))
+    observed: list[tuple[bool, bool]] = []
 
-    def _fail_validate():
-        raise FileNotFoundError("missing")
+    def _stub(*args, **kwargs):
+        observed.append((state["internal"], state["jit"]))
+        if fail:
+            raise RuntimeError("boom")
+        return "ok"
 
-    monkeypatch.setattr(pipeline.checkpoint, "validate", _fail_validate)
-    with pytest.raises(FileNotFoundError, match="missing"):
-        pipeline.ensure_loaded()
-    assert configured == []
+    setattr(pipeline, entrypoint, _stub)
+    npu_vidu_s3.apply_vidu_s3_patches(pipeline)
+    wrapped = getattr(pipeline, entrypoint)
+    npu_vidu_s3.apply_vidu_s3_patches(pipeline)
+    assert getattr(pipeline, entrypoint) is wrapped
+    assert state == {"internal": initial_internal_format, "jit": initial_jit_compile}
+    assert internal_writes == [] and jit_calls == []
+
+    target = pipeline if entrypoint == "forward" else getattr(pipeline, entrypoint)
+    if fail:
+        with pytest.raises(RuntimeError, match="boom"):
+            target()
+    else:
+        assert target() == "ok"
+
+    assert observed == [(False, False)]
+    assert state == {"internal": initial_internal_format, "jit": initial_jit_compile}
+    if not initial_internal_format:
+        assert internal_writes == []
+    if not initial_jit_compile:
+        assert jit_calls == []
