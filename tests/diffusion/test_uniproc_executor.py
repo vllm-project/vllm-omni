@@ -306,6 +306,30 @@ def test_close_wins_fatal_prefetch_race_settles_pending_rpc_once(executor, monke
     assert streams["A"].get_nowait().error == "DiffusionEngine is closed."
 
 
+def test_close_failure_clears_shutdown_claim_for_retry(executor, monkeypatch):
+    exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=False)
+    engine.scheduler._native_prefetch_enabled = True
+    engine.scheduler._kv_loading_request_ids = set()
+    calls = 0
+
+    def poll(drain_request_ids=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("drain failed")
+        return None
+
+    monkeypatch.setattr(engine.scheduler, "native_kv_poll_output", poll)
+    with pytest.raises(RuntimeError, match="drain failed"):
+        engine.close()
+    assert not engine._shutdown_complete
+    engine.close()
+    assert engine._shutdown_complete
+    assert calls == 2
+    worker.shutdown.assert_called_once_with()
+
+
 def test_preloop_control_rpc_rejects_closed_engine(executor, monkeypatch):
     exec_, worker = executor
     engine = _make_engine(exec_, monkeypatch, step=False)

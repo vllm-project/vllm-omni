@@ -2487,18 +2487,23 @@ class DiffusionEngine:
                 return
             self._shutting_down = True
 
-        if getattr(self.scheduler, "_native_prefetch_enabled", False):
-            # No new schedules after the busy loop exits. Finish outstanding
-            # writes before shutting down consumers and releasing reservations.
-            if not self._uni_executor_unavailable():
-                self._poll_native_kv(drain_request_ids=list(self.scheduler._kv_loading_request_ids))
-            self.executor.shutdown()
-            self.scheduler.close()
-        else:
-            self.scheduler.close()
-            self.executor.shutdown()
-        if self._request_cancellations is not None:
-            self._request_cancellations.close()
+        try:
+            if getattr(self.scheduler, "_native_prefetch_enabled", False):
+                # No new schedules after the busy loop exits. Finish outstanding
+                # writes before shutting down consumers and releasing reservations.
+                if not self._uni_executor_unavailable():
+                    self._poll_native_kv(drain_request_ids=list(self.scheduler._kv_loading_request_ids))
+                self.executor.shutdown()
+                self.scheduler.close()
+            else:
+                self.scheduler.close()
+                self.executor.shutdown()
+            if self._request_cancellations is not None:
+                self._request_cancellations.close()
+        except BaseException:
+            with self._cv:
+                self._shutting_down = False
+            raise
         with self._cv:
             self._shutdown_complete = True
 
