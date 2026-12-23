@@ -70,8 +70,8 @@ def _render(changed_files: list[str]) -> str:
             "image-build",
         ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Omni · Qwen3-Omni Test", None, None),
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready/Omni · Qwen3-Omni Test", "Omni · Qwen3-Omni Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Omni · Qwen3-Omni Test", "Omni · Qwen3-Omni Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Omni · Qwen3-Omni Test (Ready)", "Omni · Qwen3-Omni Test (Ready)", "image-build"),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test\n/ci-npu ready-platforms-test", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-npu Simple Test", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", "ready-platforms-test", "image-build-a3"),
@@ -461,7 +461,8 @@ def test_ready_declaration_rejects_mismatched_webhook_head(monkeypatch):
 @pytest.mark.parametrize("pytest_exit", [0, 1, 124])
 def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_path, monkeypatch, pytest_exit):
     doc = yaml.safe_load(CUDA_READY_YAML.read_text())
-    step = next(step for step in _leaf_steps(doc["steps"]) if step.get("label") == "Omni · MiniCPM-o 4.5 Duplex Test")
+    label = "Omni · MiniCPM-o 4.5 Duplex Test (Ready)"
+    step = next(step for step in _leaf_steps(doc["steps"]) if step.get("label") == label)
     # Build 19334 runs the workload under /bin/sh. Exercise that entrypoint,
     # without starting a real server or loading model weights.
     calls_path = tmp_path / "pytest-call.json"
