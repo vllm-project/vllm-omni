@@ -1,12 +1,48 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Any
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+from collections.abc import Callable
+from typing import Any, Protocol, TypeVar
 
 import torch
 import torch.nn as nn
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+_CompiledCallable = TypeVar("_CompiledCallable")
+
+
+class DiffusionCompilerBackend(Protocol):
+    """Backend contract used by diffusion model orchestration.
+
+    This is intentionally narrower than vLLM's graph-level compiler manager.
+    Diffusion backends compile modules or callables owned by a model pipeline,
+    and may invalidate captures for one pipeline scope when model state moves.
+    """
+
+    def compile_module(
+        self,
+        module: nn.Module,
+        *,
+        name: str,
+        config: Any,
+    ) -> nn.Module:
+        """Compile a module while preserving the caller's module contract."""
+        ...
+
+    def compile_callable(
+        self,
+        fn: Callable[..., _CompiledCallable],
+        *,
+        name: str,
+        config: Any,
+    ) -> Callable[..., _CompiledCallable]:
+        """Compile a callable used by a diffusion pipeline boundary."""
+        ...
+
+    def invalidate_graphs(self, scope: object | None = None) -> None:
+        """Invalidate captures owned by a pipeline or transformer scope."""
+        ...
 
 
 def _matches_repeated_block(
