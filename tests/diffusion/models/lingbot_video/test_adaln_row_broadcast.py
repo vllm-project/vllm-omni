@@ -3,10 +3,25 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.fixture(autouse=True)
+def _force_torch_sdpa():
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig
+
+    od_config = SimpleNamespace(
+        diffusion_attention_config=AttentionConfig(default="TORCH_SDPA"),
+        parallel_config=SimpleNamespace(ring_degree=1),
+    )
+    with set_current_diffusion_config(od_config):
+        yield
 
 
 def _tiny_block():
@@ -203,15 +218,35 @@ def test_transformer_cp_padding_keeps_token_wise():
     assert seen[0][1] == (8, 6 * 16)
 
 
-def test_transformer_end_to_end_row_broadcast_matches_token_wise():
+@pytest.mark.parametrize("use_mask", [True, False])
+def test_transformer_end_to_end_row_broadcast_matches_token_wise(use_mask):
     torch.manual_seed(1234)
     model = _tiny_transformer()
     h1, t1, e1, m1 = _inputs(batch=1, text_len=3)
+    if not use_mask:
+        m1 = None
     h2 = h1.repeat(2, 1, 1, 1, 1)
     t2 = t1.repeat(2)
     e2 = e1.repeat(2, 1, 1)
-    m2 = m1.repeat(2, 1)
+    m2 = torch.ones(2, 3, dtype=torch.long)
     with torch.no_grad():
         single = model(h1, t1, e1, encoder_attention_mask=m1, return_dict=False)[0]
         packed = model(h2, t2, e2, encoder_attention_mask=m2, return_dict=False)[0]
     torch.testing.assert_close(packed[0], single[0], atol=1e-5, rtol=1e-4)
+
+
+def test_transformer_end_to_end_masked_text_matches_token_wise():
+    torch.manual_seed(1234)
+    model = _tiny_transformer()
+    h0, _, _, _ = _inputs(batch=1, text_len=3)
+    h2 = h0.repeat(2, 1, 1, 1, 1)
+    t2 = torch.tensor([300.0, 700.0])
+    e2 = torch.randn(2, 3, 8)
+    m2 = torch.tensor([[1, 1, 0], [1, 1, 1]], dtype=torch.long)
+
+    with torch.no_grad():
+        packed = model(h2, t2, e2, encoder_attention_mask=m2, return_dict=False)[0]
+        for i, text_len in enumerate((2, 3)):
+            m1 = torch.ones(1, text_len, dtype=torch.long)
+            single = model(h0, t2[i : i + 1], e2[i : i + 1, :text_len], encoder_attention_mask=m1, return_dict=False)[0]
+            torch.testing.assert_close(packed[i], single[0], atol=1e-5, rtol=1e-4)
