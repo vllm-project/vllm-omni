@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import os
 import weakref
+from collections import deque
 from collections.abc import Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
@@ -513,7 +514,16 @@ class MiniMaxH3ImagePipeline(
         self.processor = Qwen3VLProcessor.from_pretrained(str(root), subfolder="processor", local_files_only=True)
 
         dit_group, rank, dit_world = _dit_rank_world()
+        self._dit_group = dit_group
         self._dit_rank = rank
+        self._dit_world = dit_world
+        self._resolved_weight_roots: dict[str, Path] = {}
+        fadvise_lag = additional.get("minimax_h3_safetensors_fadvise_lag", 1)
+        if fadvise_lag is not None and (type(fadvise_lag) is not int or fadvise_lag < 0):
+            raise ValueError(
+                f"minimax_h3_safetensors_fadvise_lag must be a nonnegative int or None, got {fadvise_lag!r}"
+            )
+        self._safetensors_fadvise_lag: int | None = fadvise_lag
         tile_parallel = (od_config.additional_config or {}).get("vae_tile_parallel", True)
         if type(tile_parallel) is not bool:
             raise ValueError(f"vae_tile_parallel must be a bool, got {tile_parallel!r}")
@@ -639,10 +649,149 @@ class MiniMaxH3ImagePipeline(
     # -- weights --------------------------------------------------------------
 
     def on_weight_source_resolved(self, prefix: str, weights_dir: str, weight_files: tuple[str, ...] | None) -> None:
+        if os.path.isdir(weights_dir):
+            component = prefix.rstrip(".")
+            if component:
+                getattr(self, "_resolved_weight_roots", {})[component] = Path(weights_dir)
         if prefix == "transformer." and self._online_adaln:
             self.transformer.adaln_cache.bind_online_checkpoint(
                 weights_dir, num_layers=self.transformer.arch.num_layers, weight_files=weight_files
             )
+
+    @staticmethod
+    def _evict_single_file_page_cache(path: str) -> bool:
+        """Advise the OS kernel to drop clean page-cache pages for one finished safetensors shard."""
+        if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+            return False
+        fd = -1
+        try:
+            fd = os.open(path, os.O_RDONLY)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            return True
+        except OSError:
+            return False
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _trim_host_heap() -> None:
+        try:
+            import ctypes
+            import gc
+
+            gc.collect()
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+    @classmethod
+    def _evict_safetensors_page_cache(cls, dirs: Iterable[Path]) -> int:
+        """Evict clean page-cache pages for safetensors files under ``dirs``."""
+        if not hasattr(os, "posix_fadvise") or not hasattr(os, "POSIX_FADV_DONTNEED"):
+            return 0
+        seen_paths: set[str] = set()
+        evicted = 0
+        for directory in dirs:
+            if not directory.is_dir():
+                continue
+            try:
+                for path in sorted(directory.glob("*.safetensors")):
+                    sp = str(path)
+                    if sp in seen_paths or not path.is_file():
+                        continue
+                    seen_paths.add(sp)
+                    if cls._evict_single_file_page_cache(sp):
+                        evicted += 1
+            except OSError:
+                pass
+        if evicted > 0:
+            logger.info(
+                "MiniMax-H3-Image: posix_fadvise(DONTNEED) evicted page cache for %d safetensors shards",
+                evicted,
+            )
+        cls._trim_host_heap()
+        return evicted
+
+    @staticmethod
+    def _build_component_shard_tracker(
+        component_dirs: Iterable[Path],
+    ) -> tuple[dict[str, str], dict[str, int]]:
+        """Build tensor-to-shard and per-shard countdown maps from ``model.safetensors.index.json``."""
+        tensor_to_shard: dict[str, str] = {}
+        shard_remaining: dict[str, int] = {}
+        for sub in component_dirs:
+            idx_path = sub / "model.safetensors.index.json"
+            if not idx_path.is_file():
+                continue
+            try:
+                weight_map = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+                if not isinstance(weight_map, dict):
+                    continue
+                for tensor_name, filename in weight_map.items():
+                    if not isinstance(tensor_name, str) or not isinstance(filename, str):
+                        continue
+                    shard_path = str(sub / filename)
+                    tensor_to_shard[tensor_name] = shard_path
+                    shard_remaining[shard_path] = shard_remaining.get(shard_path, 0) + 1
+                if tensor_to_shard:
+                    break
+            except Exception:
+                tensor_to_shard.clear()
+                shard_remaining.clear()
+        return tensor_to_shard, shard_remaining
+
+    def _component_weight_dirs(self, component: str) -> list[Path]:
+        dirs: list[Path] = []
+        resolved = getattr(self, "_resolved_weight_roots", {}).get(component)
+        if resolved is not None and resolved.is_dir():
+            dirs.append(resolved)
+        for src in getattr(self, "weights_sources", ()):
+            prefix = getattr(src, "prefix", None)
+            if not isinstance(prefix, str) or prefix.rstrip(".") != component:
+                continue
+            mp = getattr(src, "model_or_path", None)
+            sub = getattr(src, "subfolder", None)
+            if isinstance(mp, str) and os.path.isdir(mp):
+                candidate = Path(mp) / sub if isinstance(sub, str) and sub else Path(mp) / component
+                if candidate.is_dir() and candidate not in dirs:
+                    dirs.append(candidate)
+        root = getattr(self, "model_root", None)
+        if isinstance(root, Path):
+            candidate = root / component
+            if candidate.is_dir() and candidate not in dirs:
+                dirs.append(candidate)
+        return dirs
+
+    def _component_barrier_group(self, component: str) -> tuple[int, Any]:
+        if component == "text_encoder":
+            te_world = int(getattr(self, "text_encoder_tp_size", getattr(self, "_dit_world", 1)))
+            if te_world <= 1:
+                return 1, None
+            te_group = getattr(self, "text_encoder_group", None)
+            if te_group is None:
+                dit_world = int(getattr(self, "_dit_world", 1))
+                return (dit_world, getattr(self, "_dit_group", None)) if te_world == dit_world else (1, None)
+            group = getattr(te_group, "cpu_group", None) or getattr(te_group, "device_group", None) or te_group
+            return te_world, group
+        dit_world = int(getattr(self, "_dit_world", 1))
+        return dit_world, getattr(self, "_dit_group", None)
+
+    def _all_safetensors_dirs(self) -> list[Path]:
+        dirs: list[Path] = []
+        for component in ("text_encoder", "transformer", "vae"):
+            for d in self._component_weight_dirs(component):
+                if d not in dirs:
+                    dirs.append(d)
+        pdd_p = getattr(self, "pdd_heads_path", None)
+        if pdd_p is not None:
+            parent = Path(pdd_p).parent
+            if parent.is_dir() and parent not in dirs:
+                dirs.append(parent)
+        return dirs
 
     def post_load_weights(self) -> None:
         self.transformer.post_load_weights()
@@ -683,17 +832,80 @@ class MiniMaxH3ImagePipeline(
                 raise ValueError(f"unexpected MiniMax-H3-Image weight {item[0]!r}")
             return component
 
+        fadvise_lag = getattr(self, "_safetensors_fadvise_lag", 1)
+        evict_enabled = fadvise_lag is not None and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+        dit_world = int(getattr(self, "_dit_world", 1))
+        dit_rank = int(getattr(self, "_dit_rank", 0))
+        dit_group = getattr(self, "_dit_group", None)
+        is_evictor = evict_enabled and dit_rank == 0
+
         loaded: set[str] = set()
         seen: set[str] = set()
         for component, group in groupby(weights, key=component_of):
             if component in seen:
                 raise ValueError(f"MiniMax-H3-Image weight source {component!r} is not contiguous")
             seen.add(component)
-            names = getattr(self, component).load_weights(
-                (name[len(component) + 1 :], tensor) for name, tensor in group
-            )
+            comp_world, comp_group = self._component_barrier_group(component)
+            comp_dirs = self._component_weight_dirs(component) if evict_enabled else []
+            t2s, s_rem = self._build_component_shard_tracker(comp_dirs) if is_evictor else ({}, {})
+            evicted_streaming = [0]
+            effective_lag = int(fadvise_lag) if (fadvise_lag is not None and comp_world > 1) else 0
+            pending_evict: deque[str] = deque()
+
+            def _streaming_group_iter(
+                _grp=group,
+                _comp=component,
+                _t2s=t2s,
+                _s_rem=s_rem,
+                _ev=evicted_streaming,
+                _do_ev=is_evictor,
+                _lag=effective_lag,
+                _pend=pending_evict,
+            ):
+                prefix_len = len(_comp) + 1
+                for full_name, tensor in _grp:
+                    sub_name = full_name[prefix_len:]
+                    yield sub_name, tensor
+                    if not _do_ev:
+                        continue
+                    shard_path = _t2s.get(sub_name)
+                    if shard_path is None:
+                        continue
+                    rem = _s_rem[shard_path] - 1
+                    _s_rem[shard_path] = rem
+                    if rem == 0:
+                        if _lag <= 0:
+                            if self._evict_single_file_page_cache(shard_path):
+                                _ev[0] += 1
+                        else:
+                            _pend.append(shard_path)
+                            if len(_pend) > _lag:
+                                old_shard = _pend.popleft()
+                                if self._evict_single_file_page_cache(old_shard):
+                                    _ev[0] += 1
+
+            names = getattr(self, component).load_weights(_streaming_group_iter())
             loaded.update(f"{component}.{name}" for name in names)
+            if evicted_streaming[0] > 0:
+                logger.info(
+                    "MiniMax-H3-Image: streaming posix_fadvise(DONTNEED) evicted %d %s shards during load (lag=%d)",
+                    evicted_streaming[0],
+                    component,
+                    effective_lag,
+                )
+            if evict_enabled:
+                if comp_world > 1 and comp_group is not None and torch.distributed.is_initialized():
+                    torch.distributed.barrier(group=comp_group)
+                if is_evictor:
+                    self._evict_safetensors_page_cache(comp_dirs)
+                else:
+                    self._trim_host_heap()
         self.post_load_weights()
+        if evict_enabled:
+            if dit_world > 1 and dit_group is not None and torch.distributed.is_initialized():
+                torch.distributed.barrier(group=dit_group)
+            if is_evictor:
+                self._evict_safetensors_page_cache(self._all_safetensors_dirs())
         loaded.update(f"vae.{name}" for name, _ in self.vae.named_parameters())
         return loaded
 
