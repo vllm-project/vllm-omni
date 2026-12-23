@@ -253,6 +253,12 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
     rope = torch.cat((angles.sin(), angles.cos()), dim=-1).to("npu")
     norms = [_norm_pair(128, num_modality=num_modality, out_dtype=torch.float32)[1].to("npu") for _ in range(2)]
     norms[1].weight.neg_()
+
+    def projection(output):
+        if num_modality == 1:
+            return lambda x: output
+        return lambda x, d: output
+
     attention = SimpleNamespace(
         num_modality=num_modality,
         tp_group=SimpleNamespace(world_size=1),
@@ -263,8 +269,8 @@ def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
         kv_size=3072,
         config=SimpleNamespace(params_dtype=torch.bfloat16),
         pre_norm=lambda x, d: x,
-        linear_g=(lambda x: gates) if num_modality == 1 else (lambda x, d: gates),
-        linear_qkv=(lambda x: packed) if num_modality == 1 else (lambda x, d: packed),
+        linear_g=projection(gates),
+        linear_qkv=projection(packed),
         q_norm=norms[0],
         k_norm=norms[1],
     )

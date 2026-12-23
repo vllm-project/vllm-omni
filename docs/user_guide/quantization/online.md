@@ -42,8 +42,11 @@ MXFP4 are documented for the Ascend NPU path.
 ### MAGI-2 Preview
 
 On Ascend NPU, start from the BF16 checkpoint with DiT tensor parallelism set to 1.
-Omit the option or set `{"transformer":null}` to keep BF16, or append one of the following options
-to the serve command. Only the non-expert DiT linear projections are quantized.
+Omit the quantization flag for BF16. With single-device layerwise offload,
+`{"transformer":null}` also keeps the initial load on CPU. For HSDP, omit the
+flag because an explicit null can change the initial device and broadcast loading.
+
+Append one of the following options to quantize only the non-expert DiT linear projections.
 The experts, attention kernel, text encoder and VAEs keep their original precision.
 
 **MXFP8** requires Ascend 950 (A5). Both modes were tested on Ascend 950PR.
@@ -55,13 +58,11 @@ The experts, attention kernel, text encoder and VAEs keep their original precisi
 The shorthand `{"transformer":{"method":"mxfp8"}}` also requests expert quantization,
 which MAGI-2 Preview currently rejects.
 
-**INT8**
+**INT8** validation covers projection accuracy and short requests only.
 
 ```bash
 --diffusion-quantization-config '{"transformer":{"method":"int8"}}'
 ```
-
-INT8 validation covers projection accuracy and short requests only.
 
 For both formats, disable HSDP and AllGather DLO. To use rank-local distributed
 layerwise offload, pass `--enable-distributed-layerwise-offload --dlo-no-use-allgather`.
