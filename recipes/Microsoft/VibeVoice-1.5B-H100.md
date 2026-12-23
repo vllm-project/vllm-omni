@@ -185,7 +185,7 @@ WebSocket incremental-text input is outside this recipe's qualification.
 VIBEVOICE_MODEL=vibevoice/VibeVoice-1.5B-hf \
     pytest -s -v tests/e2e/offline_inference/test_vibevoice_tts.py \
     tests/e2e/online_serving/test_vibevoice_tts.py \
-    -m 'advanced_model and cuda and H100' --run-level=advanced_model
+    -m 'slow and cuda and H100' --run-level=full_model
 ```
 
 Expected offline behavior: four requests of different lengths stop naturally
@@ -196,7 +196,7 @@ non-empty audio. All cases verify the public `audio` field and 24 kHz sample rat
 Online tests cover optional references, 2/4-speaker scripts, PCM/WAV/SSE
 framing, uploads, queuing beyond four requests and recovery after disconnects.
 These are functional checks, not ASR/SIM quality gates. CI routes both modules
-to a single-H100 step in `.buildkite/cuda/test-merge.yml` (L3).
+to the single-H100 `TTS · H100` step in `.buildkite/cuda/test-weekly.yml`.
 
 ### Historical offline evaluation (2026-10-15, Model Runner V1 / vLLM 0.31.0)
 

@@ -24,7 +24,7 @@ AUDIO_TOKEN_ID = 151654
 SAMPLES_PER_TOKEN = 3200
 
 pytestmark = [
-    pytest.mark.advanced_model,
+    pytest.mark.slow,
     pytest.mark.tts,
     pytest.mark.parametrize("omni_runner", [(MODEL, get_deploy_config_path("vibevoice.yaml"))], indirect=True),
 ]

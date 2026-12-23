@@ -353,7 +353,7 @@ are not complete V2 serving replacements.
 The LFM3-Omni and LFM3-Audio serving E2E tests run in the CUDA Merge matrix.
 Drama jobs are removed from CUDA Weekly and AMD CI. These exclusions do not
 count as passing V2 model tests. VibeVoice uses the eager V2 AR runner with
-synchronous sampling; its offline and online tests run in the CUDA Merge matrix.
+synchronous sampling; its offline and online tests run in the CUDA Weekly matrix.
 
 Retiring V1 dispatch also reduces the following Weekly CI coverage:
 
