@@ -2,7 +2,7 @@
 
 Serve [`nvidia/personaplex-7b-v1`](https://huggingface.co/nvidia/personaplex-7b-v1)
 (a Moshi-based full-duplex speech-to-speech model) with the native vLLM-Omni engine
-through the unified full-duplex framework (`/v1/realtime?duplex=1`, alias `/v1/duplex`).
+through the unified full-duplex framework (`/v1/realtime?duplex=1`).
 
 > Requires a GPU and Hugging Face access to the gated repo
 > (`HF_TOKEN` with access to `nvidia/personaplex-7b-v1`).
@@ -19,10 +19,10 @@ HF_TOKEN=... CUDA_VISIBLE_DEVICES=0 python -m vllm_omni.entrypoints.cli.main ser
   --deploy-config vllm_omni/deploy/personaplex.yaml
 ```
 
-This exposes `WS /v1/realtime?duplex=1` (alias `WS /v1/duplex`): the OpenAI
-Realtime session protocol projected onto vLLM-Omni duplex sessions (client API and
-wire protocol: [`docs/serving/realtime_duplex_api.md`](../../../docs/serving/realtime_duplex_api.md)).
-There is no `/v1/chat/completions` route: PersonaPlex answers speech only.
+The server exposes `WS /v1/realtime?duplex=1`. See the
+[Realtime Duplex API guide](../../../docs/serving/realtime_duplex_api.md)
+for the client API and wire protocol.
+PersonaPlex answers speech only and does not serve `/v1/chat/completions`.
 
 PersonaPlex is a pure-lockstep model: every session is native duplex, audio flows
 continuously in both directions in 80 ms frames, the model decides when to speak,

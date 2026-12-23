@@ -8,6 +8,9 @@ from typing import Any
 
 import torch
 
+FAST_PATH_CALL = 1
+FAST_PATH_RESPONSE = 2
+
 
 def scalar_bool(value: object) -> bool:
     """Normalize a Python or tensor scalar to bool.

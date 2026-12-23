@@ -36,6 +36,7 @@ from vllm_omni.engine.duplex.session import helpers
 from vllm_omni.engine.duplex.session.context import DuplexSessionContext
 from vllm_omni.engine.duplex.session.emitter import SessionEmitter
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncInProgressError
 
 logger = init_logger(__name__)
 
@@ -78,6 +79,21 @@ class AppendAttempt:
     before_append: Callable[[], bool] | None = None
     #: Input eligibility consumed before this append; restored only on capacity rejection.
     unanswered_source_ids: tuple[int, ...] = ()
+    capacity_refused: bool = False
+    weight_sync_refused: bool = False
+    item_capacity_refusals: int = 0
+    on_item_refusal: Callable[[AppendAttempt], None] | None = None
+
+    @property
+    def item_retry_pending(self) -> bool:
+        return self.on_item_refusal is not None and self.capacity_refused
+
+    def still_owns_audio(self) -> bool:
+        if self.pcm_reservation is not None:
+            return self.pcm_reservation.active
+        return self.retained_committed_payload is not None and (
+            self.ctx.model_state.committed_audio_payload is self.retained_committed_payload
+        )
 
     # ------------------------------------------------------------------ #
     # Compensation                                                       #
@@ -95,7 +111,13 @@ class AppendAttempt:
         ):
             self.ctx.session.release_input_bytes(model_state.clear_committed_audio())
 
-    def abandon(self, *, reason: str = "runtime_append_failed", response_taken_over: bool = False) -> None:
+    def abandon(
+        self,
+        *,
+        reason: str = "runtime_append_failed",
+        response_taken_over: bool = False,
+        discard_pcm: bool = False,
+    ) -> None:
         """Give back everything this append reserved but never used.
 
         That includes the response it precreated: once the append is off,
@@ -103,9 +125,17 @@ class AppendAttempt:
         is owed a ``response.done``. It is left alone only when somebody else
         ends it: the runner that cancelled this append on purpose
         (``response_taken_over``) or the close already under way.
+
+        ``discard_pcm`` consumes the reserved audio instead of rolling it back
+        into the buffer: for an input the client sends again, so that a later
+        drain cannot submit it a second time.
         """
         if self.pcm_reservation is not None:
-            self.pcm_reservation.rollback()
+            if discard_pcm and self.pcm_reservation.active:
+                self.pcm_reservation.commit()
+                self.ctx.session.release_input_bytes(self.pcm_reservation.byte_count)
+            else:
+                self.pcm_reservation.rollback()
         self.discard_retained_audio()
         if response_taken_over:
             return
@@ -130,7 +160,7 @@ class AppendAttempt:
             append_ok = done.result()
         except Exception:
             append_ok = False
-        if not append_ok:
+        if not append_ok and not self.item_retry_pending:
             self.discard_retained_audio()
 
     def clear_pending_silence(self, done: asyncio.Task[bool]) -> None:
@@ -194,19 +224,31 @@ class AppendAttempt:
     async def _submit(self) -> bool:
         session = self.ctx.session
         model_state = self.ctx.model_state
-        # Mark before await so a concurrent commit cannot merge this PCM into
-        # the next turn while Stage0/1 are still running.
-        if self.retained_committed_payload is not None and (
+        consumes_retained = self.retained_committed_payload is not None and (
             model_state.committed_audio_payload is self.retained_committed_payload
-        ):
+        )
+        # The retain's first submission is the model's first look at that audio;
+        # only a later one resubmits audio it already consumed.
+        replays_retained = (
+            consumes_retained and model_state.committed_audio_consume_started and not self.item_retry_pending
+        )
+        self.capacity_refused = False
+        self.weight_sync_refused = False
+        if consumes_retained:
+            # Mark before await so a concurrent commit cannot merge this PCM into
+            # the next turn while Stage0/1 are still running.
             mark = getattr(model_state, "mark_committed_audio_consume_started", None)
             if callable(mark):
                 mark()
             else:
                 model_state.committed_audio_consume_started = True
+        payload = self.payload
+        if replays_retained:
+            payload = dict(self.payload)
+            payload["retained_committed_unit"] = True
         try:
             append_ok, emitted_response = await self.model.append_runtime_input(
-                self.payload,
+                payload,
                 operation_id=(
                     self.pcm_reservation.operation_id if self.pcm_reservation is not None else self.operation_id
                 ),
@@ -244,10 +286,21 @@ class AppendAttempt:
         except asyncio.CancelledError:
             raise
         except DuplexInputCapacityError as exc:
-            self.abandon(reason=exc.code)
-            if not self.ctx.run.closing and session.state == DuplexSessionState.OPEN and session.epoch == self.epoch:
-                session.restore_unanswered_user_sources(self.unanswered_source_ids)
-            self.out.emit_error(exc.code, str(exc), retryable=True)
+            self.capacity_refused = True
+            self.weight_sync_refused = isinstance(exc, DuplexWeightSyncInProgressError)
+            if self.on_item_refusal is not None:
+                if not self.weight_sync_refused:
+                    self.item_capacity_refusals += 1
+                self.on_item_refusal(self)
+            else:
+                self.abandon(reason=exc.code, discard_pcm=self.weight_sync_refused)
+                if (
+                    not self.ctx.run.closing
+                    and session.state == DuplexSessionState.OPEN
+                    and session.epoch == self.epoch
+                ):
+                    session.restore_unanswered_user_sources(self.unanswered_source_ids)
+                self.out.emit_error(exc.code, str(exc), retryable=True)
             # Already queued successors keep their failed predecessor. A new
             # client commit may retry admission without a poisoned append tail.
             if self.ctx.tasks.append_tail is asyncio.current_task():

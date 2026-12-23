@@ -2,12 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-import gc
 import hashlib
 import math
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
 
 import msgspec
 import numpy as np
@@ -75,6 +74,7 @@ from vllm.multimodal.inputs import (
 )
 from vllm.multimodal.parse import (
     MultiModalDataItems,
+    MultiModalDataParser,
 )
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
@@ -90,7 +90,12 @@ from vllm.tokenizers import get_tokenizer
 from vllm.utils.tensor_schema import TensorSchema
 
 from vllm_omni.inputs.mm_processor import OmniMultiModalProcessor
-from vllm_omni.model_executor.mm_request_rng import MM_RNG_ITEM_KEY, RandomDrawSpec, RequestRNGProvider
+from vllm_omni.model_executor.mm_request_rng import (
+    MM_RNG_ITEM_KEY,
+    RandomDrawSpec,
+    RequestRNGProvider,
+    validate_vae_generator_seed,
+)
 from vllm_omni.model_executor.models.hunyuan_image3._hunyuan_v1_vendored import (
     HunYuanMLP,
     HunYuanModel,
@@ -100,6 +105,7 @@ from vllm_omni.model_executor.models.hunyuan_image3._hunyuan_v1_vendored import 
 )
 from vllm_omni.model_executor.models.hunyuan_image3.autoencoder_kl_3d import AutoencoderKLConv3D
 from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import LightProjector, Siglip2VisionTransformer
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
@@ -997,6 +1003,31 @@ class HunyuanImage3Processor:
         return image.crop((crop_left, crop_top, crop_left + tw, crop_top + th))
 
 
+class HunyuanImage3DataParser(MultiModalDataParser):
+    """Extends MultiModalDataParser with img2img subparser for it2i via chat endpoint."""
+
+    def _get_subparsers(self):
+        parsers = super()._get_subparsers()
+        parsers["img2img"] = self._parse_img2img_data
+        return parsers
+
+    def _parse_img2img_data(self, data):
+        """Parse img2img data, preserving the 'img2img' modality name.
+
+        The base _parse_image_data creates ImageProcessorItems with
+        modality='image' (hardcoded), which breaks mm_hashes/modality
+        matching for it2i requests. We create a ProcessorBatchItems with
+        modality='img2img' so get_processor_data() returns
+        {'img2imgs': ...} matching the mm_items key.
+        """
+        from vllm.multimodal.parse import ProcessorBatchItems
+
+        result = self._parse_image_data(data)
+        if result is None:
+            return None
+        return ProcessorBatchItems(result.data, "img2img")
+
+
 class HunyuanImage3ProcessingInfo(BaseProcessingInfo):
     """Processing information for HunyuanImage3 model."""
 
@@ -1011,7 +1042,10 @@ class HunyuanImage3ProcessingInfo(BaseProcessingInfo):
         )
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
-        return {"image": None}
+        return {"image": None, "img2img": None}
+
+    def get_data_parser(self) -> HunyuanImage3DataParser:
+        return HunyuanImage3DataParser()
 
 
 class HunyuanImage3DummyInputsBuilder(BaseDummyInputsBuilder[HunyuanImage3ProcessingInfo]):
@@ -1045,18 +1079,10 @@ class HunyuanImage3DummyInputsBuilder(BaseDummyInputsBuilder[HunyuanImage3Proces
 class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3ProcessingInfo]):
     """Multimodal processor for HunyuanImage3 model."""
 
-    @staticmethod
-    def _validate_vae_generator_seed(seed: object) -> int:
-        # The per-image transport field is torch.long, even on platforms whose
-        # Generator also accepts unsigned 64-bit seeds.
-        if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or not -(2**63) <= seed < 2**63:
-            raise VLLMValidationError("Hunyuan vae_generator_seed must be a signed 64-bit integer")
-        return int(seed)
-
     def apply(self, inputs: ProcessorInputs, timing_ctx: TimingContext) -> MultiModalInput:
         seed = inputs.hf_processor_mm_kwargs.get("vae_generator_seed")
         if seed is not None:
-            self._validate_vae_generator_seed(seed)
+            validate_vae_generator_seed(seed, "Hunyuan")
         return super().apply(inputs, timing_ctx)
 
     def _get_mm_hashes(self, inputs: ProcessorInputs) -> MultiModalHashes:
@@ -1081,12 +1107,17 @@ class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3Proc
         tok_kwargs: Mapping[str, object],
     ) -> BatchFeature:
         image_processor = self.info.get_image_processor(**mm_kwargs)
-        images = mm_data.get("images", [])
+        _modalities = mm_kwargs.get("modalities") or tok_kwargs.get("modalities") or []
+        is_img2img = "img2img" in _modalities
+        images = mm_data.get("img2imgs", mm_data.get("img2img", mm_data.get("images", [])))
+        if not isinstance(images, list):
+            images = [images]
         logger.debug(f"process image count: {len(images)}")
         batch_feature = image_processor(prompt, images, **tok_kwargs)
         vae_generator_seed = mm_kwargs.get("vae_generator_seed")
         if vae_generator_seed is not None and images:
             batch_feature["vae_generator_seed"] = torch.full((len(images),), int(vae_generator_seed), dtype=torch.long)
+        batch_feature["_input_modality"] = "img2img" if is_img2img else "image"
         return batch_feature
 
     def _apply_hf_processor_main(self, mm_items: MultiModalDataItems, hf_kwargs: Mapping[str, object]) -> BatchFeature:
@@ -1118,28 +1149,29 @@ class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3Proc
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
         config = {}
+        modality = hf_inputs.get("_input_modality", "image")
 
         if "vit_pixel_values" in hf_inputs:
-            config["vit_pixel_values"] = MultiModalFieldConfig.batched("image")
+            config["vit_pixel_values"] = MultiModalFieldConfig.batched(modality)
         if "vit_pixel_attention_mask" in hf_inputs:
-            config["vit_pixel_attention_mask"] = MultiModalFieldConfig.batched("image")
+            config["vit_pixel_attention_mask"] = MultiModalFieldConfig.batched(modality)
         if "vit_spatial_shapes" in hf_inputs:
-            config["vit_spatial_shapes"] = MultiModalFieldConfig.batched("image")
+            config["vit_spatial_shapes"] = MultiModalFieldConfig.batched(modality)
         # `vae_pixel_values` is a 1-D concatenation of variable-shape per-image
         # VAE tensors (see `process_image`). `vae_pixel_size` carries the
         # per-image flat length so vLLM can split the buffer back per image.
         if "vae_pixel_values" in hf_inputs and "vae_pixel_size" in hf_inputs:
-            config["vae_pixel_values"] = MultiModalFieldConfig.flat_from_sizes("image", hf_inputs["vae_pixel_size"])
+            config["vae_pixel_values"] = MultiModalFieldConfig.flat_from_sizes(modality, hf_inputs["vae_pixel_size"])
         if "vae_pixel_size" in hf_inputs:
-            config["vae_pixel_size"] = MultiModalFieldConfig.batched("image")
+            config["vae_pixel_size"] = MultiModalFieldConfig.batched(modality)
         if "vae_token_grid_hw" in hf_inputs:
-            config["vae_token_grid_hw"] = MultiModalFieldConfig.batched("image", keep_on_cpu=True)
+            config["vae_token_grid_hw"] = MultiModalFieldConfig.batched(modality, keep_on_cpu=True)
         if "base_size" in hf_inputs:
-            config["base_size"] = MultiModalFieldConfig.batched("image")
+            config["base_size"] = MultiModalFieldConfig.batched(modality)
         if "ratio_index" in hf_inputs:
-            config["ratio_index"] = MultiModalFieldConfig.batched("image")
+            config["ratio_index"] = MultiModalFieldConfig.batched(modality)
         if "vae_generator_seed" in hf_inputs:
-            config["vae_generator_seed"] = MultiModalFieldConfig.batched("image", keep_on_cpu=True)
+            config["vae_generator_seed"] = MultiModalFieldConfig.batched(modality, keep_on_cpu=True)
         return config
 
     def _get_prompt_updates(
@@ -1219,9 +1251,43 @@ class HunyuanImage3MultiModalProcessor(OmniMultiModalProcessor[HunyuanImage3Proc
                 embed_token_ids=[img_token_id, joint_img_sep_token_id],
             )
 
+        if "img2img" in mm_items:
+            return []
         return [
             PromptReplacement(modality="image", target=[img_token_id], replacement=get_replacement_image),
         ]
+
+    def _get_mm_prompt_updates(
+        self,
+        mm_items: MultiModalDataItems,
+        hf_processor_mm_kwargs: Mapping[str, object],
+        out_mm_kwargs: MultiModalKwargsItems,
+    ):
+        result = super()._get_mm_prompt_updates(
+            mm_items,
+            hf_processor_mm_kwargs,
+            out_mm_kwargs,
+        )
+        if "img2img" in mm_items:
+            count = mm_items.get_all_counts().get("img2img", 0)
+            if "img2img" not in result:
+                result["img2img"] = [[] for _ in range(count)]
+        return result
+
+    def _maybe_apply_prompt_updates(
+        self,
+        mm_items: MultiModalDataItems,
+        mm_res,
+    ):
+        if "img2img" in mm_items:
+            filtered = MultiModalDataItems()
+            for k, v in mm_items.items():
+                if k != "img2img":
+                    filtered[k] = v
+            if "img2img" in (mm_res.prompt_updates or {}):
+                del mm_res.prompt_updates["img2img"]
+            return super()._maybe_apply_prompt_updates(filtered, mm_res)
+        return super()._maybe_apply_prompt_updates(mm_items, mm_res)
 
 
 def _hunyuan_image3_unpack_packed_topk(
@@ -1372,7 +1438,7 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=False,
-            quant_config=quant_config,
+            quant_config=current_omni_platform.resolve_expert_quant_config(quant_config, f"{prefix}.experts"),
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
@@ -1416,6 +1482,16 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         return final_hidden_states.view(orig_shape)
 
 
+class PreparedRotaryFactors(NamedTuple):
+    positions: torch.Tensor
+    cos: torch.Tensor
+    sin: torch.Tensor
+    signed_sin: torch.Tensor
+
+
+RotaryInput: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor] | PreparedRotaryFactors
+
+
 class HunyuanImage3RotaryEmbedding(nn.Module):
     """Custom interleaved 2D Rotary Embedding for HunyuanImage3.
 
@@ -1441,12 +1517,8 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
         inv_freq = 1.0 / (rope_theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
-    def forward(
-        self,
-        positions: torch.Tensor,
-        query: torch.Tensor,
-        key: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def cos_sin(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return FP32 cosine and sine factors of shape (num_tokens, 1, head_dim)."""
         if positions.dim() == 2 and positions.shape[0] == 3:
             y_pos = positions[1].float()
             x_pos = positions[2].float()
@@ -1456,9 +1528,6 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
             x_pos = positions.float()
 
         num_tokens = y_pos.shape[0]
-        dtype = query.dtype
-        query_shape = query.shape
-        key_shape = key.shape
 
         inv_freq = self.inv_freq.to(device=y_pos.device, dtype=torch.float32)
 
@@ -1471,10 +1540,49 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
         # Interleave: [y*θ₀, x*θ₁, y*θ₂, x*θ₃, ...]
         freqs = torch.stack([y_freqs, x_freqs], dim=-1).reshape(num_tokens, -1)
 
-        emb = torch.cat([freqs, freqs], dim=-1)
-        cos = emb.cos().to(dtype).unsqueeze(1)
-        sin = emb.sin().to(dtype).unsqueeze(1)
+        cos = freqs.cos()
+        sin = freqs.sin()
+        return torch.cat((cos, cos), dim=-1).unsqueeze(1), torch.cat((sin, sin), dim=-1).unsqueeze(1)
 
+    def prepare_factors(self, positions: torch.Tensor, dtype: torch.dtype) -> PreparedRotaryFactors:
+        cos, sin = self.cos_sin(positions)
+        typed_cos, typed_sin = cos.to(dtype), sin.to(dtype)
+        lower, upper = typed_sin.chunk(2, dim=-1)
+        signed_sin = torch.cat((-lower, upper), dim=-1)
+        return PreparedRotaryFactors(positions, typed_cos, typed_sin, signed_sin)
+
+    def _query_factors(self, positions: RotaryInput, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(positions, PreparedRotaryFactors):
+            if positions.cos.dtype == dtype:
+                return positions.cos, positions.sin
+            positions = positions.positions
+        cos, sin = positions if isinstance(positions, tuple) else self.cos_sin(positions)
+        return cos.to(dtype), sin.to(dtype)
+
+    def apply_packed(
+        self, positions: RotaryInput, qkv: torch.Tensor, q_size: int, kv_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        qk = qkv[..., : q_size + kv_size].view(qkv.shape[0], -1, self.head_dim)
+        cos, sin = self._query_factors(positions, qkv.dtype)
+        if isinstance(positions, PreparedRotaryFactors) and positions.cos.dtype == qkv.dtype:
+            signed_sin = positions.signed_sin
+        else:
+            lower, upper = sin.chunk(2, dim=-1)
+            signed_sin = torch.cat((-lower, upper), dim=-1)
+        left, right = qk.chunk(2, dim=-1)
+        rotated = qk * cos + torch.cat((right, left), dim=-1) * signed_sin
+        q, k = rotated.flatten(1).split((q_size, kv_size), dim=-1)
+        return q.contiguous(), k.contiguous(), qkv[..., q_size + kv_size :]
+
+    def forward(
+        self,
+        positions: RotaryInput,
+        query: torch.Tensor,
+        key: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cos, sin = self._query_factors(positions, query.dtype)
+        num_tokens = cos.shape[0]
+        query_shape, key_shape = query.shape, key.shape
         query = query.view(num_tokens, -1, self.head_dim)
         key = key.view(num_tokens, -1, self.head_dim)
 
@@ -1566,7 +1674,9 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         super().__init__()
 
         config = vllm_config.model_config.hf_config
-        quant_config = vllm_config.quant_config
+        quant_config = current_omni_platform.prepare_model_quant_config(
+            vllm_config.quant_config, model_config=vllm_config.model_config
+        )
 
         # Use mRoPE to preserve 2D positional encoding for image tokens.
         if isinstance(config.rope_parameters, dict):
@@ -1581,7 +1691,12 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         self.config = config
         self.quant_config = quant_config
         self.vllm_config = vllm_config
-        self.model = HunyuanModel(vllm_config=vllm_config, prefix="model")
+        self.model = HunyuanModel(
+            vllm_config=vllm_config,
+            prefix="model",
+            moe_block_cls=HunyuanImage3SparseMoeBlock,
+            quant_config=quant_config,
+        )
         if get_pp_group().is_last_rank:
             self.unpadded_vocab_size = config.vocab_size
             self.lm_head = ParallelLMHead(
@@ -1717,75 +1832,6 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         self._eos_token_id: int = tokenizer.eos_token_id
 
         self._replace_rotary_embeddings()
-        self._patch_moe_blocks()
-
-    def _patch_moe_blocks(self):
-        """Replace stock ``HunYuanSparseMoeBlock`` instances with
-        :class:`HunyuanImage3SparseMoeBlock`, which routes in fp32 to match
-        the HF reference (``modeling_hunyuan_image_3.HunyuanMoE``).
-
-        Stock vLLM builds the router gate as a default-dtype (bf16)
-        ``ReplicatedLinear`` and lets ``SharedFusedMoE``'s ``topk_softmax``
-        kernel consume bf16 logits, which is the largest deterministic
-        precision gap remaining vs HF after the prompt/preprocessing
-        alignment fixes. See ``HunyuanImage3SparseMoeBlock`` docstring for
-        the full rationale.
-
-        Must run before weight loading (still inside ``__init__``) so the
-        replacement gate's fp32 ``params_dtype`` is honored when the
-        checkpoint is loaded.
-        """
-        if not _is_moe(self.config):
-            return
-        enable_eplb = getattr(self.vllm_config.parallel_config, "enable_eplb", False)
-        ccfg = self.vllm_config.compilation_config
-        replaced = 0
-        for layer_id, layer in enumerate(self.model.layers):
-            mlp = getattr(layer, "mlp", None)
-            if isinstance(mlp, HunYuanSparseMoeBlock) and not isinstance(mlp, HunyuanImage3SparseMoeBlock):
-                # Pop the OLD experts' registration from
-                # ``static_forward_context`` first — otherwise the new
-                # ``SharedFusedMoE`` built inside
-                # :class:`HunyuanImage3SparseMoeBlock` will trip
-                # ``ValueError: Duplicate layer name`` (see
-                # vllm/model_executor/layers/fused_moe/layer.py:327).
-                old_prefix = f"model.layers.{layer_id}.mlp.experts"
-                ccfg.static_forward_context.pop(old_prefix, None)
-                if old_prefix in ccfg.static_all_moe_layers:
-                    ccfg.static_all_moe_layers.remove(old_prefix)
-
-                # Free the OLD MoE block's GPU buffers BEFORE allocating
-                # the replacement. The parent ``SharedFusedMoE`` pre-
-                # allocates the full ``[num_experts, ...]`` expert weight
-                # tensors at ``__init__`` (~750 MiB per layer per worker
-                # on this 80B model with TP=2), so without this drop we
-                # transiently double the MoE footprint and OOM near the
-                # gpu_memory_utilization cap.
-                layer.mlp = None
-                del mlp
-                gc.collect()
-                torch.accelerator.empty_cache()
-
-                layer.mlp = HunyuanImage3SparseMoeBlock(
-                    config=self.config,
-                    quant_config=self.quant_config,
-                    layer_id=layer_id,
-                    prefix=f"model.layers.{layer_id}.mlp",
-                    enable_eplb=enable_eplb,
-                )
-                replaced += 1
-        logger.info(
-            "Replaced %d HunYuanSparseMoeBlock layers with "
-            "HunyuanImage3SparseMoeBlock (fp32 router matching HF reference)",
-            replaced,
-        )
-        if replaced == 0:
-            logger.warning(
-                "HunyuanImage3: _patch_moe_blocks replaced 0 layers. "
-                "Routing will run in bf16 instead of fp32 — output will "
-                "diverge from the HF reference more than necessary. "
-                "Check that model.layers[*].mlp is HunYuanSparseMoeBlock."
-            )
 
     def _replace_rotary_embeddings(self):
         """Replace vLLM's standard MRotaryEmbedding with the custom
@@ -1822,6 +1868,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
                 "The custom interleaved 2D mRoPE is not active — model outputs "
                 "will be incorrect. Check that model.layers[*].self_attn.rotary_emb exists."
             )
+        self.model.shared_rotary_emb = custom_rope
 
     def _parse_and_validate_image_input(
         self,

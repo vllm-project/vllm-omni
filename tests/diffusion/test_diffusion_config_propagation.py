@@ -106,11 +106,22 @@ class TestParallelConfigPropagation:
             {"ulysses_a2a_backend": "nccl"},
         ],
     )
-    def test_ulysses_ce_overlap_rejects_invalid_config(self, overrides):
+    def test_ulysses_ce_overlap_rejects_invalid_config(self, overrides, monkeypatch):
+        from vllm_omni.platforms import current_omni_platform
+
+        # The nccl rule is the CUDA rule; NPU allows the default transport (covered separately).
+        monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
         values = dict(ulysses_degree=2, ulysses_a2a_backend="copy_engine", ulysses_overlap_chunks=2)
         values.update(overrides)
         with pytest.raises(ValueError, match="ulysses_overlap_chunks"):
             DiffusionParallelConfig(**values)
+
+    def test_ulysses_ce_overlap_allows_default_transport_on_npu(self, monkeypatch):
+        from vllm_omni.platforms import current_omni_platform
+
+        monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+        config = DiffusionParallelConfig(ulysses_degree=2, ulysses_a2a_backend="nccl", ulysses_overlap_chunks=2)
+        assert config.ulysses_overlap_chunks == 2
 
     def test_unknown_a2a_backend_raises_value_error(self):
         with pytest.raises(ValueError, match="ulysses_a2a_backend must be one of"):
@@ -320,6 +331,13 @@ def test_invalid_vae_fast_path_is_rejected():
 def test_vae_stack_tiles_roundtrip():
     assert _roundtrip_diffusion_config(model="x").vae_stack_tiles is True
     assert _roundtrip_diffusion_config(model="x", vae_stack_tiles=False).vae_stack_tiles is False
+
+
+@pytest.mark.parametrize("flag", ["vae_tile_auto_batch", "vae_tile_graph"])
+def test_vae_tile_runner_flags_roundtrip(flag):
+    assert getattr(_roundtrip_diffusion_config(model="x"), flag) is False
+    od = _roundtrip_diffusion_config(model="x", vae_use_tiling=True, **{flag: True})
+    assert getattr(od, flag) is True
 
 
 def test_vae_encode_fast_path_roundtrip():
