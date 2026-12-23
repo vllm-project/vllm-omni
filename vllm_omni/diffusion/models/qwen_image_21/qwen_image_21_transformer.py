@@ -27,6 +27,12 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.base import CachedTransformer
+from vllm_omni.diffusion.cache.cachedit import (
+    CacheDiTAdapterConfig,
+    ForwardPattern,
+    QwenImage21CachedAdapter,
+    is_cached,
+)
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -864,12 +870,20 @@ class QwenImage21TransformerBlock(nn.Module):
         sp_prefix_len: int = 0,
         sp_decode: bool = False,
         sp_prefix_sharded: bool = False,
-        kv_cache: dict[str, dict[str, torch.Tensor]] | None = None,
+        kv_cache: (list[dict[str, dict[str, torch.Tensor]]] | dict[str, dict[str, torch.Tensor]] | None) = None,
         cache_branch: str = "cond",
         cache_write_len: int | None = None,
         prepared_modulation: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         _pointwise_validated: bool = False,
     ) -> torch.Tensor:
+        if isinstance(kv_cache, list):
+            # The cache-dit block wrapper drives the whole stack with one call and
+            # forwards the full per-layer cache list.  Select this block's layer
+            # before handing the dictionary to the attention layer.
+            layer_index = getattr(self, "_layer_index", None)
+            if layer_index is None:
+                raise RuntimeError("QwenImage21TransformerBlock has no layer index for its KV cache")
+            kv_cache = kv_cache[layer_index]
         if prepared_modulation is None:
             mod1, mod2 = modulation.chunk(2, dim=-1)
             img_modulated, img_gate1 = self._modulate(self.img_norm1(hidden_states), mod1, target_token_mask)
@@ -1055,6 +1069,15 @@ class QwenImage21Transformer2DModel(CachedTransformer):
     # -- typically a transformer layer
     # used for torch compile optimizations
     _repeated_blocks = ["QwenImage21TransformerBlock"]
+    # vLLM-Omni owns this transformer implementation (the cache-dit Qwen-Image 2.1
+    # normalization pass targets the diffusers transformer classes).  Cache-DiT wraps
+    # the whole block stack instead; each block resolves its own per-layer KV cache.
+    _cache_dit_adapter_config = CacheDiTAdapterConfig(
+        block_forward_patterns={"transformer_blocks": ForwardPattern.Pattern_3},
+        has_separate_cfg=False,
+        cached_adapter_cls=QwenImage21CachedAdapter,
+        check_forward_pattern=False,
+    )
     _layerwise_offload_blocks_attrs = ["transformer_blocks"]
     packed_modules_mapping = {
         "to_qkv": ["to_q", "to_k", "to_v"],
@@ -1194,6 +1217,12 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 for i in range(num_layers)
             ]
         )
+        for index, block in enumerate(self.transformer_blocks):
+            block._layer_index = index
+        # cache-dit replaces `transformer_blocks` with a one-element wrapper that drives
+        # the real blocks internally.  Keep a tuple (not a registered ModuleList) so code
+        # that needs a block attribute still works while the cache is installed.
+        self._original_transformer_blocks = tuple(self.transformer_blocks)
 
         self.norm_out = QwenImage21AdaLayerNormContinuous(
             self.inner_dim, self.inner_dim, eps=eps, prefix=f"{prefix}.norm_out"
@@ -1222,7 +1251,16 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         # (od_config.cuda_graph_persistent_decode, set via CLI or stage YAML)
         # overrides the checkpoint-level constructor default when not None.
         self._enforce_eager = bool(od_config.enforce_eager)
-        self.enable_cuda_graph_decode = getattr(od_config, "enable_cuda_graph_decode", True) and not self._enforce_eager
+        # Cache-DiT wraps the whole block stack and forward() bypasses decode
+        # graphs while that wrapper is active. Fold the bypass into the
+        # effective flag so offloaders do not pin fixed DiT staging for graphs
+        # that cannot replay.
+        cache_dit_wraps_blocks = getattr(od_config, "cache_backend", None) == "cache_dit"
+        self.enable_cuda_graph_decode = (
+            getattr(od_config, "enable_cuda_graph_decode", True)
+            and not self._enforce_eager
+            and not cache_dit_wraps_blocks
+        )
         persistent_decode = getattr(od_config, "cuda_graph_persistent_decode", None)
         if persistent_decode is None:
             persistent_decode = cuda_graph_persistent_decode
@@ -1397,6 +1435,20 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                     raise ValueError(f"Prefix K/V shard has {int(tensor.shape[1])} rows, expected {shard_len}.")
                 entry[name] = sp_gather(tensor, dim=1)[:, :prefix_len]
 
+    @property
+    def num_transformer_blocks(self) -> int:
+        """Number of real transformer layers, independent of cache-dit's block wrapper."""
+        original = getattr(self, "_original_transformer_blocks", None)
+        return len(original) if original is not None else len(self.transformer_blocks)
+
+    def _cache_dit_wrapped_blocks(self) -> bool:
+        """Return whether cache-dit is driving this transformer's block stack."""
+        original = getattr(self, "_original_transformer_blocks", None)
+        replaced = bool(original) and bool(self.transformer_blocks) and self.transformer_blocks[0] is not original[0]
+        # The identity check sees cache-dit's temporary wrapper while the forward
+        # runs; is_cached also covers the enabled state outside the swapped list.
+        return replaced or is_cached(self)
+
     def _resolve_attn_path(
         self,
         attn_path_hint: str,
@@ -1416,7 +1468,10 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             raise ValueError(f"Unknown attn_path hint {attn_path_hint!r}; expected 'auto', 'piecewise' or 'mask'.")
         if has_padding or sp_padding:
             return "mask"
-        backend = self.transformer_blocks[0].attn.attn.attn_backend
+        blocks = getattr(self, "_original_transformer_blocks", None) or self.transformer_blocks
+        if not blocks:
+            return "mask"
+        backend = blocks[0].attn.attn.attn_backend
         if backend is not None and backend.supports_piecewise_spans:
             return "piecewise"
         return "mask"
@@ -1487,7 +1542,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
 
         is_decode = kv_cache is not None and len(kv_cache) > 0 and "key" in kv_cache[0].get(cache_branch, {})
 
-        if is_decode and self._decode_graph_manager is not None:
+        if is_decode and self._decode_graph_manager is not None and not self._cache_dit_wrapped_blocks():
             graph_output = self._decode_graph_manager.try_decode(
                 hidden_states=hidden_states,
                 timestep=timestep,
@@ -1723,8 +1778,10 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 pointwise_validated = pointwise_eligible(
                     joint_hidden_states, prepared_modulation[1], prepared_modulation[3]
                 )
-        for index_block, block in enumerate(self.transformer_blocks):
-            block_kv_cache = kv_cache[index_block] if kv_cache is not None else None
+        for block in self.transformer_blocks:
+            # Every block receives the full per-layer list and selects its own layer.
+            # This is also what the cache-dit block wrapper hands to all real blocks
+            # when it collapses `transformer_blocks` into one cached unit.
             joint_hidden_states = block(
                 hidden_states=joint_hidden_states,
                 modulation=modulation,
@@ -1734,7 +1791,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 sp_prefix_len=sp_prefix_len,
                 sp_decode=sp_active and is_decode,
                 sp_prefix_sharded=sp_prefix_sharded,
-                kv_cache=block_kv_cache,
+                kv_cache=kv_cache,
                 cache_branch=cache_branch,
                 cache_write_len=cache_write_len,
                 prepared_modulation=prepared_modulation,
@@ -1752,6 +1809,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             and cache_write_len is not None
             and kv_cache is not None
             and self._decode_graph_manager is not None
+            and not self._cache_dit_wrapped_blocks()
         ):
             # Allocate graph scratch buffers; the request keeps its own prefix K/V.
             self._decode_graph_manager.register_prefill(
