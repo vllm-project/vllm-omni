@@ -1092,6 +1092,12 @@ async def test_short_result_after_ack_close_drives_decode_without_microphone(har
     h = harness
     await h.run(append_audio(samples=1280))
     assert h.runner.session.active_response_id is None
+    before = len(h.port.submissions)
+    await deliver(h, **last_result_payload(pads))
+    assert len(h.port.submissions) == before + 1
+
+
+def last_result_payload(pads: int) -> dict[str, int]:
     thinker = sampler_shell()
     session = thinker._sessions["one"]
     session.update(
@@ -1115,9 +1121,7 @@ async def test_short_result_after_ack_close_drives_decode_without_microphone(har
     key = "nvc_ack_continuation" if pads else "nvc_function_fast_path"
     flag = int(output.multimodal_outputs[key][0])
     assert flag == (1 if pads else 2)
-    before = len(h.port.submissions)
-    await deliver(h, **{key: flag})
-    assert len(h.port.submissions) == before + 1
+    return {key: flag}
 
 
 def thinker_ack_client_payload(*, remaining: int) -> dict[str, object]:
@@ -1704,8 +1708,8 @@ async def test_refused_fast_append_keeps_client_paced_decoding(harness, monkeypa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("paced_ack", [False, True])
-async def test_queued_append_is_invalidated_even_if_continuation_is_reenabled(harness, monkeypatch, paced_ack):
+@pytest.mark.parametrize(("paced_ack", "lead_only"), [(False, False), (True, False), (True, True)])
+async def test_queued_append_rechecks_continuation_updates(harness, monkeypatch, paced_ack, lead_only):
     h = harness
     await h.run(append_audio(samples=1280))
     entered, release = asyncio.Event(), asyncio.Event()
@@ -1721,24 +1725,50 @@ async def test_queued_append_is_invalidated_even_if_continuation_is_reenabled(ha
     # Hold the synthetic append after planning but before its wire-order task
     # starts, so both real session updates can run through the owner mailbox.
     delivery = asyncio.create_task(
-        deliver(h, **thinker_ack_client_payload(remaining=2)) if paced_ack else deliver_decoded_frame(h, fast_path=True)
+        deliver(h, **last_result_payload(1)) if paced_ack else deliver_decoded_frame(h, fast_path=True)
     )
     try:
         await asyncio.wait_for(entered.wait(), timeout=2)
-        for enabled in (False, True):
-            await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation": enabled}}))
+        if lead_only:
+            await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation_max_lead_units": 3}}))
+        else:
+            for enabled in (False, True):
+                await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation": enabled}}))
         release.set()
         await delivery
         await h.settle()
-        assert len(h.port.submissions) == 1
+        assert len(h.port.submissions) == 1 + int(lead_only)
         client_frame = append_audio(samples=1280, value=0.25)
         await h.run(client_frame)
-        assert len(h.port.submissions) == 2
+        assert len(h.port.submissions) == 2 + int(lead_only)
         assert submitted_payloads(h)[-1].get("fast_path") is not True
         assert decode_pcm_f32le(submitted_payloads(h)[-1]) == client_frame.audio
     finally:
         release.set()
         await asyncio.gather(delivery, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("toggle", [False, True])
+async def test_deferred_ack_rechecks_revision_on_playback_resume(harness, monkeypatch, toggle):
+    h = harness
+    await h.run(append_audio(samples=1280))
+    blocked = True
+    monkeypatch.setattr(h.runner.model, "silence_continuation_playback_backpressured", lambda: blocked)
+    await deliver(h, **last_result_payload(1))
+    assert len(h.port.submissions) == 1
+    assert h.runner._deferred_silence is not None
+    assert h.runner._deferred_silence.ack_revision is not None
+    if toggle:
+        for enabled in (False, True):
+            await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation": enabled}}))
+    else:
+        await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation_max_lead_units": 3}}))
+    blocked = False
+    await h.runner._rearm_deferred_silence()
+    await h.settle()
+    assert len(h.port.submissions) == (1 if toggle else 2)
+    assert h.runner._deferred_silence is None
 
 
 @pytest.mark.asyncio

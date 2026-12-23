@@ -222,6 +222,8 @@ class _DeferredSilenceContinuation:
     # cannot clear or replace one stored while it was waiting.
     defer_generation: int
     playback_backpressured: bool = False
+    ack_revision: int | None = None
+    ack_request_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2848,6 +2850,8 @@ class DuplexSessionRunner:
         expected_model_turn_id: int | None,
         append_tail: asyncio.Task[bool] | None,
         seen_generation: int,
+        ack_revision: int | None = None,
+        ack_request_id: str | None = None,
     ) -> None:
         """Remember a continuation blocked only by audio that is not decoded yet."""
         if self._deferred_silence_is_newer(seen_generation):
@@ -2870,10 +2874,22 @@ class DuplexSessionRunner:
             expected_model_turn_id=expected_model_turn_id,
             append_tail=append_tail,
             defer_generation=self._silence_defer_generation,
+            ack_revision=ack_revision,
+            ack_request_id=ack_request_id,
         )
 
     def _active_deferred_silence(self) -> _DeferredSilenceContinuation | None:
         deferred = self._deferred_silence
+        if (
+            deferred is not None
+            and deferred.ack_revision is not None
+            and (
+                deferred.ack_revision != self.run.ack_config_revision
+                or deferred.ack_request_id != self.session.active_request_id
+            )
+        ):
+            self._deferred_silence = None
+            return None
         if deferred is None or not deferred.playback_backpressured:
             return deferred
         session = self.session
@@ -2918,6 +2934,17 @@ class DuplexSessionRunner:
             return
         self._deferred_silence = None
         if self._real_input_waiting() or self.session.state != DuplexSessionState.OPEN:
+            return
+        if deferred.ack_revision is not None:
+            request_id = self.session.active_request_id
+            if request_id is not None:
+                self.run.ack_path_active = True
+                self.run.ack_path_config_revision = deferred.ack_revision
+                await self.model._continue_ack_path(
+                    request_id=request_id,
+                    expected_epoch=deferred.expected_epoch,
+                    model_turn_id=deferred.expected_model_turn_id,
+                )
             return
         await self.model.maybe_continue_response(
             expected_epoch=deferred.expected_epoch,
@@ -3007,7 +3034,9 @@ class DuplexSessionRunner:
             if pending_silence is not None and not pending_silence.done():
                 return False
 
-        def defer_if_playback_backpressured() -> bool:
+        def stale_or_deferred() -> bool:
+            if ack_revision is not None and ack_revision != self.run.ack_config_revision:
+                return True
             if fast_path or not self.model.silence_continuation_playback_backpressured():
                 return False
             self._silence_defer_generation += 1
@@ -3018,11 +3047,13 @@ class DuplexSessionRunner:
                 append_tail=None,
                 defer_generation=self._silence_defer_generation,
                 playback_backpressured=True,
+                ack_revision=ack_revision,
+                ack_request_id=request_id,
             )
             return True
 
         append_tail = self.tasks.append_tail
-        if defer_if_playback_backpressured():
+        if stale_or_deferred():
             return False
         if not fast_path and (append_tail is None or append_tail.done()) and self._real_input_waiting():
             self._defer_silence_continuation(
@@ -3031,6 +3062,8 @@ class DuplexSessionRunner:
                 expected_model_turn_id=expected_model_turn_id,
                 append_tail=append_tail,
                 seen_generation=seen_generation,
+                ack_revision=ack_revision,
+                ack_request_id=request_id,
             )
             return False
         chunk_period_s = max(0.0, float(session.capabilities.chunk_period_ms or 1000) / 1000.0)
@@ -3057,7 +3090,7 @@ class DuplexSessionRunner:
         if delay_s > 0:
             await asyncio.sleep(delay_s)
         # A session.update may have turned continuation off while this one waited.
-        disabled = not self._silence_continuation_enabled()
+        disabled = not self._silence_continuation_enabled() or ack_revision not in (None, self.run.ack_config_revision)
         waiting_for_input = not fast_path and (append_tail is None or append_tail.done()) and self._real_input_waiting()
         tail_moved = self.tasks.append_tail is not append_tail
         stale = self.model.silence_continuation_is_stale(
@@ -3075,6 +3108,8 @@ class DuplexSessionRunner:
                     expected_model_turn_id=expected_model_turn_id,
                     append_tail=append_tail,
                     seen_generation=seen_generation,
+                    ack_revision=ack_revision,
+                    ack_request_id=request_id,
                 )
             elif not self._deferred_silence_is_newer(seen_generation):
                 self._clear_deferred_silence_if_same(
@@ -3084,12 +3119,10 @@ class DuplexSessionRunner:
                     append_tail=append_tail,
                 )
             return False
-        if defer_if_playback_backpressured():
+        if stale_or_deferred():
             return False
 
         def _still_valid() -> bool:
-            if ack_revision is not None and session.config_revision != ack_revision:
-                return False
             if fast_path and (not self.run.fast_path_active or session.config_generation != config_generation):
                 return False
             if not self._silence_continuation_enabled():
@@ -3097,7 +3130,7 @@ class DuplexSessionRunner:
                 # while this unit waited behind the append in flight.
                 return False
             if not fast_path:
-                if defer_if_playback_backpressured():
+                if stale_or_deferred():
                     return False
                 # The anchor changed (a real append was accepted) after this
                 # continuation was planned; the unit is outdated. A fast-path
@@ -3141,7 +3174,7 @@ class DuplexSessionRunner:
             on_append_accepted=_on_append_accepted,
             before_append=_still_valid,
         )
-        if fast_path:
+        if fast_path or ack_revision is not None:
             # Creating a wire-order task is not acceptance: its validity guard
             # or the preceding append can still refuse it. A refused fast unit
             # must release client input instead of leaving the session dropping.
