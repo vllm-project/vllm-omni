@@ -565,7 +565,7 @@ steps:
       timeout_in_minutes: 40
       commands:
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 259
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 260
           tests/diffusion/ar_diffusion
           tests/diffusion/layers
           tests/diffusion/test_diffusion_model_runner.py
