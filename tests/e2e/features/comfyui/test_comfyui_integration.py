@@ -815,6 +815,7 @@ def mock_async_omni(
     mock_instance.get_vllm_config = mocker.AsyncMock(return_value=None)
     mock_instance.get_supported_tasks = mocker.AsyncMock(return_value=server_case.supported_tasks)
     mock_instance.get_tokenizer = mocker.AsyncMock(return_value=server_case.tokenizer)
+    mock_instance.get_diffusion_od_config.return_value.additional_config = {}
 
     mock_async_omni_cls.return_value = mock_instance
     yield mock_async_omni_cls

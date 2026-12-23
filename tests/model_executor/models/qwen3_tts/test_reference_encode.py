@@ -171,8 +171,11 @@ def test_talker_reference_encoder_loading(mocker, variant, stage, silence, cuda,
     assert tokenizer_config.called == build.called == extractor.called == needs_encoder
     if load_format == "dummy":
         return
-    mocker.patch.object(talker, "_init_silence_mask")
+    silence_mask = mocker.patch.object(talker, "_init_silence_mask")
+    talker.validate_weight_reload()
     loaded = talker.load_weights([])
+    talker.process_weights_after_loading()
+    silence_mask.assert_called_once_with()
     assert loader.called == needs_encoder
     assert ("encoder.weight" in loaded) == needs_encoder
     if needs_encoder:
