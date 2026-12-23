@@ -34,7 +34,11 @@ from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 from vllm.v1.worker.workspace import use_workspace_lane
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
-from vllm_omni.data_entry_keys import OmniPayload, flatten_payload
+from vllm_omni.data_entry_keys import (
+    SHARED_SINGLETON_PAYLOAD_KEYS,
+    OmniPayload,
+    flatten_payload,
+)
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
 )
@@ -1298,9 +1302,10 @@ def _slice_pooler_value(
             values = value
         elif 0 <= req_index < len(value):
             values = [value[req_index]]
-        elif not strict_list_index and len(value) == 1:
-            # Singleton lists carry request-invariant passthrough data (e.g.,
-            # Qwen3-Omni TTS BOS/EOS/PAD embeddings) shared across the batch.
+        elif not strict_list_index and len(value) == 1 and payload_key in SHARED_SINGLETON_PAYLOAD_KEYS:
+            # Explicitly declared shared passthrough fields wrap request-invariant
+            # tensors in a singleton list so token-axis slicing does not trigger
+            # at total_tokens == 1. Request-owned singletons never broadcast.
             values = [value[0]]
         else:
             # Never substitute value[0] for a misaligned per-request list or an

@@ -11,6 +11,7 @@ tokens. It inherits intermediate buffers and lifecycle hooks from
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -72,6 +73,9 @@ def check_exact_input_shape(model: Any, input_ids: torch.Tensor | None, num_toke
         )
 
 
+_MISALIGNED_GENERATION_VALUE = object()
+
+
 def _materialize_generation_value(
     value: Any,
     req_index: int,
@@ -79,6 +83,7 @@ def _materialize_generation_value(
     *,
     top_level: bool = True,
     copy_cpu: bool = True,
+    payload_key: str | None = None,
 ) -> Any:
     """Recursively select and own one request's generation payload."""
     if isinstance(value, torch.Tensor):
@@ -86,27 +91,103 @@ def _materialize_generation_value(
             value = value[req_index]
         return value.detach().to(device="cpu", copy=copy_cpu and value.device.type == "cpu").contiguous()
     if isinstance(value, dict):
-        return {
-            key: _materialize_generation_value(item, req_index, num_reqs, top_level=False, copy_cpu=copy_cpu)
-            for key, item in value.items()
-        }
+        out: dict[Any, Any] = {}
+        for key, item in value.items():
+            sub_key = f"{payload_key}.{key}" if payload_key else str(key)
+            materialized = _materialize_generation_value(
+                item,
+                req_index,
+                num_reqs,
+                top_level=False,
+                copy_cpu=copy_cpu,
+                payload_key=sub_key,
+            )
+            if materialized is not _MISALIGNED_GENERATION_VALUE:
+                out[key] = materialized
+        if value and not out:
+            return _MISALIGNED_GENERATION_VALUE
+        return out
     if isinstance(value, list):
+        if not value:
+            return []
         # Tensor lists (e.g. variable-length waveforms) carry one item per
         # request even inside a dict. Scalar lists remain payload metadata.
         per_request = top_level or all(item is None or isinstance(item, torch.Tensor) for item in value)
-        if per_request and len(value) == num_reqs:
-            # The selected item no longer has a batch axis.
-            return _materialize_generation_value(value[req_index], 0, -1, top_level=False, copy_cpu=copy_cpu)
-        return [
-            _materialize_generation_value(item, req_index, num_reqs, top_level=False, copy_cpu=copy_cpu)
+        if per_request and num_reqs > 0:
+            if len(value) == num_reqs:
+                # The selected item no longer has a batch axis.
+                return _materialize_generation_value(
+                    value[req_index],
+                    0,
+                    -1,
+                    top_level=False,
+                    copy_cpu=copy_cpu,
+                    payload_key=payload_key,
+                )
+            # Fail closed when a per-request list does not align with the batch
+            # instead of slicing req 0's tensor across rows or broadcasting index 0.
+            if req_index == 0:
+                logger.error(
+                    "Generation multimodal payload list misaligned for %s: expected %d entries, got %d; dropping key.",
+                    payload_key or "<unknown>",
+                    num_reqs,
+                    len(value),
+                )
+            return _MISALIGNED_GENERATION_VALUE
+        copied_items = [
+            _materialize_generation_value(
+                item,
+                req_index,
+                num_reqs,
+                top_level=False,
+                copy_cpu=copy_cpu,
+                payload_key=payload_key,
+            )
             for item in value
         ]
+        if any(item is _MISALIGNED_GENERATION_VALUE for item in copied_items):
+            return _MISALIGNED_GENERATION_VALUE
+        return copied_items
     if isinstance(value, tuple):
-        return tuple(
-            _materialize_generation_value(item, req_index, num_reqs, top_level=False, copy_cpu=copy_cpu)
+        copied_tuple = tuple(
+            _materialize_generation_value(
+                item,
+                req_index,
+                num_reqs,
+                top_level=False,
+                copy_cpu=copy_cpu,
+                payload_key=payload_key,
+            )
             for item in value
         )
+        if any(item is _MISALIGNED_GENERATION_VALUE for item in copied_tuple):
+            return _MISALIGNED_GENERATION_VALUE
+        return copied_tuple
     return value
+
+
+def _materialize_generation_payload_list(
+    multimodal_outputs: Mapping[str, Any],
+    num_reqs: int,
+    *,
+    copy_cpu: bool,
+) -> list[dict[str, Any] | None]:
+    """Extract and flatten owned per-request generation payloads."""
+    pooler: list[dict[str, Any] | None] = []
+    for i in range(num_reqs):
+        payload: dict[str, Any] = {}
+        for key, value in multimodal_outputs.items():
+            materialized = _materialize_generation_value(
+                value,
+                i,
+                num_reqs,
+                copy_cpu=copy_cpu,
+                payload_key=str(key),
+            )
+            if materialized is not _MISALIGNED_GENERATION_VALUE:
+                payload[key] = materialized
+        pooler.append(flatten_payload(payload))
+    return pooler
 
 
 class OmniGenerationAsyncOutput(AsyncModelRunnerOutput):
@@ -654,11 +735,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             )
             return [None] * num_reqs
 
-        pooler: list[dict[str, Any] | None] = []
-        for i in range(num_reqs):
-            payload = {key: _materialize_generation_value(value, i, num_reqs) for key, value in mm.items()}
-            pooler.append(flatten_payload(payload) if isinstance(payload, dict) else payload)
-        return pooler
+        return _materialize_generation_payload_list(mm, num_reqs, copy_cpu=True)
 
     @staticmethod
     def _build_pooler_output_from_cpu(
@@ -693,11 +770,4 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             else:
                 return [dict(zip(multimodal_outputs, row, strict=True)) for row in zip(*columns, strict=True)]
 
-        pooler: list[dict[str, Any] | None] = []
-        for i in range(num_reqs):
-            payload = {
-                key: _materialize_generation_value(value, i, num_reqs, copy_cpu=False)
-                for key, value in multimodal_outputs.items()
-            }
-            pooler.append(flatten_payload(payload) if isinstance(payload, dict) else payload)
-        return pooler
+        return _materialize_generation_payload_list(multimodal_outputs, num_reqs, copy_cpu=False)

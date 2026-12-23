@@ -1317,6 +1317,56 @@ def test_pooler_misaligned_per_request_list_drops_key_not_request_zero(caplog) -
 
 @pytest.mark.parametrize("async_chunk", [False, True])
 @pytest.mark.cpu
+def test_pooler_singleton_request_list_does_not_broadcast_unregistered_key(async_chunk, caplog) -> None:
+    """Dense-path singleton broadcast is restricted to SHARED_SINGLETON_PAYLOAD_KEYS."""
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    tts_bos = torch.full((1, 1, 2), 3.0)
+    tts_eos = torch.full((1, 1, 2), 4.0)
+    tts_pad = torch.full((1, 1, 2), 5.0)
+    r0_audio = torch.full((2,), 7.0)
+    mm = {
+        "codes": {"audio": [r0_audio]},
+        "embed": {"tts_bos": [tts_bos], "tts_eos": [tts_eos], "tts_pad": [tts_pad]},
+    }
+    q_loc = np.array([0, 1, 2])
+    counts = np.array([1, 1])
+
+    with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_ar_model_runner"):
+        if async_chunk:
+            payloads, _ = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+                mm,
+                q_loc,
+                counts,
+                2,
+                2,
+                req_ids=["r0", "r1"],
+                engine_output_type="latent",
+            )
+            assert payloads is not None
+        else:
+            payloads = OmniARModelRunner._build_pooler_output_from_cpu(
+                hidden,
+                mm,
+                q_loc,
+                counts,
+                2,
+                req_ids=["r0", "r1"],
+                engine_output_type="latent",
+            )
+
+    assert payloads[0] is not None and payloads[1] is not None
+    torch.testing.assert_close(payloads[0]["codes.audio"], r0_audio)
+    assert "codes.audio" not in payloads[1]
+    for payload in payloads:
+        assert payload is not None
+        torch.testing.assert_close(payload["embed.tts_bos"], tts_bos)
+        torch.testing.assert_close(payload["embed.tts_eos"], tts_eos)
+        torch.testing.assert_close(payload["embed.tts_pad"], tts_pad)
+    assert any("codes.audio" in record.getMessage() and "r1" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("async_chunk", [False, True])
+@pytest.mark.cpu
 def test_sparse_audio_uses_sparse_index_and_drops_out_of_range_keys(async_chunk, caplog) -> None:
     """Sparse routing indexes by sparse order and fails closed on out-of-range lists."""
     audio_r1 = torch.full((4,), 1.0)

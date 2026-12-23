@@ -4286,7 +4286,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             # Do not evict state here: _pending_requests is a per-step prefix,
             # not the full batch. Cleanup is driven by on_requests_finished ->
             # _flush_deferred_cleanup (fed by vLLM scheduler._free_request via
-            # gpu_ar_model_runner.py).
+            # omni_ar_model_runner.py).
             real = info_dict.get("text_token_ids")
             token_ids = input_ids.tolist() if real is None else real[0]
             # Fail-fast: unsplit multichar Chinese IDs in input_ids means the

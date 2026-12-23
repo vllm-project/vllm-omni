@@ -288,6 +288,59 @@ def test_generation_payloads_keep_per_request_audio_and_shared_sample_rate(sr):
         assert int(payload["sr"]) == 24000
 
 
+@pytest.mark.parametrize(
+    ("key", "bad_list"),
+    [
+        ("model_outputs", [torch.zeros(4)]),
+        ("model_outputs", [torch.tensor(1.0)]),
+        ("model_outputs", [torch.tensor([[1.0, 2.0], [3.0, 4.0]])]),
+        ("model_outputs", [torch.zeros(4), torch.ones(4), torch.full((4,), 2.0)]),
+    ],
+)
+@pytest.mark.parametrize("from_cpu", [False, True])
+def test_generation_payloads_reject_misaligned_per_request_lists(caplog, key, bad_list, from_cpu):
+    mm = {key: bad_list, "codes": {"audio": [torch.ones(3)]}, "sr": 24000, "meta": {"dims": [16, 32], "empty": []}}
+    with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_generation_model_runner"):
+        if from_cpu:
+            payloads = OmniGenerationModelRunner._build_pooler_output_from_cpu(mm, num_reqs=2)
+        else:
+            payloads = OmniGenerationModelRunner._build_pooler_output(
+                OmniOutput(text_hidden_states=torch.empty(0), multimodal_outputs=mm),
+                num_reqs=2,
+            )
+
+    assert len(payloads) == 2
+    for payload in payloads:
+        assert payload is not None
+        assert key not in payload
+        assert "codes.audio" not in payload
+        assert int(payload["sr"]) == 24000
+        assert payload["meta.dims"] == [16, 32]
+        assert payload["meta.empty"] == []
+    assert any(key in record.getMessage() for record in caplog.records)
+    assert any("codes.audio" in record.getMessage() for record in caplog.records)
+
+
+def test_sample_tokens_cpu_sync_drops_misaligned_scalar_list_instead_of_broadcasting(caplog):
+    output = OmniOutput(
+        text_hidden_states=torch.empty(0),
+        multimodal_outputs={"model_outputs": [torch.tensor(9.0)], "sr": 24000},
+    )
+    runner = _make_runner(output, num_reqs=2)
+    runner._reserve_native_data_plane_outputs = MagicMock()
+    runner._finalize_native_data_plane_output = MagicMock(side_effect=lambda value: value)
+
+    with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_generation_model_runner"):
+        result = OmniGenerationModelRunner.sample_tokens(runner)
+
+    assert isinstance(result, OmniModelRunnerOutput)
+    assert len(result.multimodal_outputs) == 2
+    for row in result.multimodal_outputs:
+        assert set(row) == {"sr"}
+        assert int(row["sr"]) == 24000
+    assert any("model_outputs" in record.getMessage() for record in caplog.records)
+
+
 def test_sample_tokens_cpu_sync_owns_outputs_and_runs_connector_last():
     waveform = torch.arange(4, dtype=torch.float32)
     output = OmniOutput(text_hidden_states=torch.empty(0), multimodal_outputs={"codes": {"audio": [waveform]}})
