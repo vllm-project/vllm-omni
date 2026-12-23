@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
 import vllm_omni.diffusion.executor.multiproc_executor as executor_module
 from vllm_omni.diffusion.data import AsyncDiffusionOutput, AsyncOutputKind, DiffusionOutput
@@ -1013,6 +1014,32 @@ class TestRpcErrorKeepsClientStatus:
         with pytest.raises(RuntimeError, match="worker crashed") as excinfo:
             fut.result(timeout=1.0)
         assert type(excinfo.value) is RuntimeError
+
+    def test_client_error_status_survives_message_queue(self):
+        """The status is serialized through the production queue, not a mocked one."""
+        worker_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0])
+        executor = _make_executor()
+        executor._result_mq = MessageQueue.create_from_handle(worker_mq.export_handle(), 0)
+        futures = {rpc_id: concurrent.futures.Future() for rpc_id in ("1", "2")}
+        executor._rpc_futures.update(futures)
+        pump = threading.Thread(target=executor._result_pump, daemon=True)
+        pump.start()
+        try:
+            client_error = OmniClientError("bad overlap", status_code=422, error_type="X")
+            worker_mq.enqueue(AsyncDiffusionOutput.rpc_error("1", client_error))
+            worker_mq.enqueue(AsyncDiffusionOutput.rpc_error("2", RuntimeError("worker crashed")))
+
+            with pytest.raises(OmniClientError, match="bad overlap") as excinfo:
+                futures["1"].result(timeout=10.0)
+            assert excinfo.value.status_code == 422
+            assert excinfo.value.error_type == "X"
+            with pytest.raises(RuntimeError, match="worker crashed") as excinfo:
+                futures["2"].result(timeout=10.0)
+            assert type(excinfo.value) is RuntimeError
+        finally:
+            executor._pump_stop.set()
+            pump.join(timeout=5.0)
+            worker_mq.shutdown()
 
     def test_execute_request_preserves_client_error_metadata(self):
         from vllm_omni.errors import OmniClientError
