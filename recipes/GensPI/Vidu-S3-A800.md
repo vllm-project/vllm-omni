@@ -263,10 +263,9 @@ the evidence branch
 | `BufferedMP4Encoder` instead of `ChunkedMP4Encoder` | `avatar-mini` | `81a9097` + encoder swap | 37 | 3 | 13.27 | 13.19–14.53 | 67.29 | ok | inf (bit-identical) |
 | checkout before #11949 | `avatar-mini` | `937701818` | 37 | 3 | 15.89 | 15.71–16.95 | 68.91 | ok | 40.46 dB |
 
-Short revisions expand to the full hashes in the revision map above. The two
-`base` rows come from different legs of the same window: the `avatar-mini` row
-is the closing control leg at `9697ddd0b`, the `editing-mini` row the opening
-leg at `81a9097`.
+The two `base` rows come from different legs of the same window: the
+`avatar-mini` row is the closing control leg at `9697ddd0b`, the `editing-mini`
+row the opening leg at `81a9097`.
 
 The harness arm ids, in the order the table lists them, are `base`,
 `no-cond-cache`, `no-resident`, `refiner-graph`, `sm80-tile`, `no-stream-mp4`
