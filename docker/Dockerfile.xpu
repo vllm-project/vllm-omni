@@ -64,21 +64,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     "vllm==${VLLM_VERSION#v}+xpu" 'torch==2.15.0+xpu' 'triton==3.9.0+xpu' \
     /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl ".[dev]"
 
-RUN EXPECTED_VERSION="${VLLM_VERSION#v}" EXPECTED_COMMIT="${VLLM_COMMIT}" python3 - <<'PYTHON'
-import importlib.metadata as md
-import os
-import sys
-
-from vllm._version import __commit_id__, __version__
-
-assert (3, 11) <= sys.version_info[:2] < (3, 15), sys.version
-assert md.version("vllm") == os.environ["EXPECTED_VERSION"] + "+xpu"
-assert __version__ == os.environ["EXPECTED_VERSION"], __version__
-commit = (__commit_id__ or "").removeprefix("g")
-assert len(commit) >= 8 and os.environ["EXPECTED_COMMIT"].startswith(commit), __commit_id__
-assert md.version("torch") == "2.15.0+xpu"
-assert md.version("triton") == "3.9.0+xpu"
-PYTHON
+RUN EXPECTED_VERSION="${VLLM_VERSION#v}" EXPECTED_COMMIT="${VLLM_COMMIT}" python3 -c \
+    'import importlib.metadata as md; import os; import sys; \
+    from vllm._version import __commit_id__, __version__; \
+    assert (3, 11) <= sys.version_info[:2] < (3, 15), sys.version; \
+    assert md.version("vllm") == os.environ["EXPECTED_VERSION"] + "+xpu"; \
+    assert __version__ == os.environ["EXPECTED_VERSION"], __version__; \
+    commit = (__commit_id__ or "").removeprefix("g"); \
+    assert len(commit) >= 8 and os.environ["EXPECTED_COMMIT"].startswith(commit), __commit_id__; \
+    assert md.version("torch") == "2.15.0+xpu"; \
+    assert md.version("triton") == "3.9.0+xpu"'
 
 FROM vllm-omni AS vllm-omni-openai
 
