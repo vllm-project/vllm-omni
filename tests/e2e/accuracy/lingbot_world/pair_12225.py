@@ -2,6 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Temporary #12225 diagnostic: 24 paired sessions, post- against pre-#10621 time math.
 
+Two runs, one per invocation, each 3 scenes x 8 seeds:
+
+* default, the holdout: `post` and `pre` on seeds 50..57, which no earlier run
+  used (the first pair run, #15044, used 42..49);
+* `--repeat-current`: `post` alone on the original seeds 42..49, an independent
+  repeat of the frozen `post` capture of #15044.
+
 Both arms are built from one pinned runtime source, fetched once into a
 temporary checkout and copied once per arm. `post` keeps the sampler as it is.
 `pre` restores only the pre-#10621 schedule: continuous warped timesteps, one
@@ -11,8 +18,23 @@ files in both copies.
 
 Both copies also record the noise their workers actually draw (`pair_trace.py`).
 The run counts as comparable only when every session drew its 1 + 120 tensors
-from the case's seed, identically on all four ranks and in both arms. Captures
-videos only: no score gate is applied here. Remove with the diagnostic PR.
+from the case's seed, identically on all four ranks and in both arms (in the one
+arm of `--repeat-current`; its records are uploaded for comparison with those of
+#15044). Captures videos only: no score gate is applied here. Remove with the
+diagnostic PR.
+
+Proposed acceptance rule, frozen before either run and scored offline. With
+8 seeds per scene, the mean of candidate minus reference score must be
+
+* >= -0.020 over all 24 pairs,
+* >= -0.030 within each scene, and
+* >= -0.100 for each single pair.
+
+It is applied to the repeat `post` against the #15044 `post`, and to holdout
+A against B, with the reversed direction as a stress case. The scorer is checked
+on identical inputs with synthetic drops, each tested in isolation: 0.025
+overall, 0.04 in one scene, 0.11 in one pair; each must be rejected. The
+thresholds are not tuned on the holdout.
 """
 
 from __future__ import annotations
@@ -41,7 +63,10 @@ BASE_SHA256 = {
     DMD_BLOCK: "dce51dcd130fda0cef5f52df16d9cadb2a1dcc67b7dc5078e96e5cd11bdb62a5",
 }
 SCENES = ("boardwalk", "blossom", "street")
-SEEDS = (42, 43, 44, 45, 46, 47, 48, 49)
+SEEDS = (50, 51, 52, 53, 54, 55, 56, 57)  # holdout
+# `--repeat-current`: the seeds of #15044, `post` only.
+REPEAT_SEEDS = (42, 43, 44, 45, 46, 47, 48, 49)
+REPEAT_MODES = ("post",)
 REQUIRED_PROFILE = {"platform": "npu", "dies": 4, "num_chunks": 40, "lingbot_profile": "a2_sp4"}
 RANKS = 4
 EXPECTED_DEVICES = [{"name": "Ascend910B3", "total_bytes": 65452113920}] * RANKS
@@ -231,7 +256,7 @@ def patch_source(source: Path, mode: str) -> dict[str, dict[str, str]]:
     return files
 
 
-def pair_profile(checkout: Path) -> dict:
+def pair_profile(checkout: Path, seeds: tuple[int, ...] = SEEDS) -> dict:
     """The fetched NPU profile, settings kept, with the 24 scene-seed sessions."""
     profile = read_json(checkout / PROFILE)
     actual = {name: profile.get(name) for name in REQUIRED_PROFILE}
@@ -241,7 +266,7 @@ def pair_profile(checkout: Path) -> dict:
     templates = {case["id"]: case for case in profile["cases"]}
     if missing := [scene for scene in SCENES if f"{scene}-42" not in templates]:
         raise RuntimeError(f"{PROFILE} has no seed-42 case for: {', '.join(missing)}")
-    cases = [{**templates[f"{scene}-42"], "id": f"{scene}-{seed}", "seed": seed} for scene in SCENES for seed in SEEDS]
+    cases = [{**templates[f"{scene}-42"], "id": f"{scene}-{seed}", "seed": seed} for scene in SCENES for seed in seeds]
     return {**profile, "cases": cases}
 
 
@@ -333,9 +358,9 @@ def schedule_problems(mode: str, record: dict) -> list[str]:
     return [] if expected else [f"schedule is not the {mode}-#10621 form"]
 
 
-def compare_noise(root: Path, cases: list[dict]) -> dict:
+def compare_noise(root: Path, cases: list[dict], modes: tuple[str, ...] = MODES) -> dict:
     arms, errors = {}, []
-    for mode in MODES:
+    for mode in modes:
         arms[mode], problems = load_noise(mode, root / mode, cases)
         errors += problems
         schedules = {json.dumps(record["schedule"]) for record in arms[mode].values()}
@@ -349,18 +374,19 @@ def compare_noise(root: Path, cases: list[dict]) -> dict:
             }
             if len(set(initial.values())) != len(initial):
                 errors.append(f"{mode}/{scene}: different seeds produced the same initial noise")
-    post, pre = arms["post"], arms["pre"]
-    paired = [case["id"] for case in cases if case["id"] in post and case["id"] in pre]
-    for case_id in paired:
-        for name in ("seed", "initial", "renoise", "renoise_shapes"):
-            if post[case_id][name] != pre[case_id][name]:
-                errors.append(f"{case_id}: {name} differs between arms")
-        if post[case_id]["schedule"] == pre[case_id]["schedule"]:
-            errors.append(f"{case_id}: both arms used the same schedule")
+    paired = [case["id"] for case in cases if all(case["id"] in arms[mode] for mode in modes)]
+    if "pre" in modes:
+        post, pre = arms["post"], arms["pre"]
+        for case_id in paired:
+            for name in ("seed", "initial", "renoise", "renoise_shapes"):
+                if post[case_id][name] != pre[case_id][name]:
+                    errors.append(f"{case_id}: {name} differs between arms")
+            if post[case_id]["schedule"] == pre[case_id]["schedule"]:
+                errors.append(f"{case_id}: both arms used the same schedule")
     return {
         "valid": not errors and len(paired) == len(cases),
         "errors": errors,
-        "schedule": {mode: next(iter(arms[mode].values()), {}).get("schedule") for mode in MODES},
+        "schedule": {mode: next(iter(arms[mode].values()), {}).get("schedule") for mode in modes},
     }
 
 
@@ -431,6 +457,11 @@ def main() -> int:
         default=None,
         help=f"Local git repo already at {SOURCE_REVISION}; offline --dry-run only",
     )
+    parser.add_argument(
+        "--repeat-current",
+        action="store_true",
+        help="Capture `post` alone on the original seeds 42..49 instead of the holdout pair on 50..57",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Copy and verify the edits without capturing")
     parser.add_argument("--keep-work", action="store_true", help="Keep the temporary copies for inspection")
     args = parser.parse_args()
@@ -442,9 +473,13 @@ def main() -> int:
     if args.work_dir is None:
         args.work_dir = default_work_dir()
     args.work_dir.mkdir(parents=True, exist_ok=True)
+    modes = REPEAT_MODES if args.repeat_current else MODES
+    seeds = REPEAT_SEEDS if args.repeat_current else SEEDS
     arms: dict[str, dict] = {}
     summary: dict[str, object] = {
         "issue": 12225,
+        "variant": "repeat-current" if args.repeat_current else "holdout",
+        "seeds": list(seeds),
         "source_revision": SOURCE_REVISION,
         "build_commit": BUILD_COMMIT,
         "dry_run": args.dry_run,
@@ -455,13 +490,13 @@ def main() -> int:
     write_json(summary_path, summary)
     checkout = verified_source(args.source.resolve()) if args.source else fetch_source(args.work_dir)
     try:
-        profile = pair_profile(checkout)
+        profile = pair_profile(checkout, seeds)
         cases = profile["cases"]
         summary["cases"] = [case["id"] for case in cases]
         # Saved so the uploaded captures can be scored later with the same profile
         # content that `generation.json` records in its contract.
         write_json(args.output / "npu.json", profile)
-        for mode in MODES:
+        for mode in modes:
             print(f"=== {mode} ===", flush=True)
             try:
                 arms[mode] = run_mode(mode, checkout, profile, args)
@@ -494,7 +529,7 @@ def main() -> int:
             or arm.get("deploy_sha256") != reference.get("deploy_sha256")
         ]
         try:
-            noise = compare_noise(args.output / "noise", cases)
+            noise = compare_noise(args.output / "noise", cases, modes)
         except Exception as error:  # a missing or malformed record is a failed run
             noise = {"valid": False, "errors": [f"{type(error).__name__}: {error}"]}
         summary["noise"] = noise
