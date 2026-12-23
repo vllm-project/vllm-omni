@@ -233,8 +233,7 @@ still fails there. A Qwen3-Omni duplex turn can only get a stop string from the
 Thinker's deployment sampling defaults; the shipped configs don't set one.
 
 Nothing reads an entry that the worker published for a skipped stage: the terminal
-entry, or the full payload if the engine finished first. The same is true on the
-connector path when a text-only request never starts its Talker.
+entry, or the full payload if the engine finished first.
 `SharedMemoryConnector` unlinks such entries on a best-effort basis when the
 request is released. Other connectors don't get that release, so an unread entry can
 affect later requests. Examples:
