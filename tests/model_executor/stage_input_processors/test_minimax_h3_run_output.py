@@ -207,7 +207,7 @@ def _publish_encoder_output(original, monkeypatch):
     # conditioning keys are published to the client.
     mm_cpu = build_mm_cpu(output.multimodal_outputs or {})
     num_tokens = original.hidden_states.shape[0]
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     batch = SimpleNamespace(
         query_start_loc_np=np.array([0, num_tokens]),
         num_scheduled_tokens=np.array([num_tokens]),

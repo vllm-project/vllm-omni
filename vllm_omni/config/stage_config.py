@@ -46,6 +46,7 @@ _STAGE_RUNNER_FIELDS = (
     "use_v2_model_runner",
     "supports_native_mrv2_data_plane",
     "supports_duplex_mrv2",
+    "supports_resumable_speech",
     "supports_live_sessions",
 )
 
@@ -499,6 +500,7 @@ class StagePipelineConfig:
     sync_process_input_func: str | None = None
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    supports_resumable_speech: bool = False
     # Sampling keys this stage's V2 runner does not
     # support. Checked against ``default_sampling_params`` at deploy-merge time
     # and request sampling at the frontend admission boundary. An unsupported
@@ -820,6 +822,8 @@ class StageDeployConfig:
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
     vae_stack_tiles: bool | None = None
+    vae_tile_auto_batch: bool | None = None
+    vae_tile_graph: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
     vae_spatial_temporal_chunk_size: int | None = None
@@ -1776,6 +1780,7 @@ def resolve_stage_runner_args(deploy: DeployConfig, ps: StagePipelineConfig) -> 
     return {
         "use_v2_model_runner": ps.execution_type is not StageExecutionType.DIFFUSION,
         "supports_native_mrv2_data_plane": ps.supports_native_mrv2_data_plane,
+        "supports_resumable_speech": ps.supports_resumable_speech,
     }
 
 

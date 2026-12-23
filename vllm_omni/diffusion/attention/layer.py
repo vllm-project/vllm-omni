@@ -1391,21 +1391,40 @@ class Attention(nn.Module):
             return 0
         groups = sp_group.ulysses_world_size * chunks
         partitions = attn_metadata.extra.get("qkv_head_partitions", 1) if attn_metadata is not None else 1
+        chunk_sizes = getattr(strategy, "ce_overlap_chunk_sizes", None)
+        if query.shape[0] != partitions:
+            return 0
         if partitions > 1:
+            if chunk_sizes is not None:
+                return 0
             if query.device.type != "npu" or partitions != groups or partitions != strategy.qkv_head_partitions:
                 return 0
             if not all(x.is_contiguous() for x in (query, key, value)):
                 return 0
         total_heads = query.shape[2] * partitions
-        if query.shape[0] != partitions or total_heads % groups:
+        world = sp_group.ulysses_world_size
+        if chunk_sizes is not None:
+            if query.device.type != "npu" or len(chunk_sizes) != chunks:
+                return 0
+            expected = sum(chunk_sizes)
+            if expected * world != total_heads:
+                logger.warning_once(
+                    "Ulysses chunk sizes %s require %d heads per rank, but this layer has %g "
+                    "(%d heads across %d ranks). Falling back to the standard exchange.",
+                    chunk_sizes,
+                    expected,
+                    total_heads / world,
+                    total_heads,
+                    world,
+                )
+                return 0
+        elif total_heads % groups:
             return 0
         if query.device.type == "npu":
-            # Each extra chunk adds one collective per tensor, and HCCL charges ~0.2 ms of fixed cost
-            # per collective here. Splitting only pays when every chunk's per-peer slice is big enough
-            # to dominate that cost; below the crossover the overlap hides less than it adds.
-            per_peer = query.shape[1] * (total_heads // groups) * query.shape[3]
-            if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
-                return 0
+            if chunk_sizes is None:
+                per_peer = query.shape[1] * (total_heads // groups) * query.shape[3]
+                if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
+                    return 0
         elif query.is_cuda and _is_nvidia_cuda():
             pass
         else:
@@ -1453,6 +1472,7 @@ class Attention(nn.Module):
             tuple(query.shape),
             query.dtype,
             chunks,
+            getattr(strategy, "ce_overlap_chunk_sizes", None),
         )
         exact = VERDICTS.get(verdict_key)
         if exact is not None:
@@ -1499,6 +1519,7 @@ class Attention(nn.Module):
             value,
             lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata),
             chunks=chunks,
+            chunk_sizes=getattr(strategy, "ce_overlap_chunk_sizes", None),
         )
         # The runner reuses its output buffer on the next call, so model code gets its own copy.
         return output.clone()
@@ -1552,6 +1573,8 @@ class Attention(nn.Module):
                 raise ValueError("Block-sparse attention does not support paged KV or this sequence parallel mode")
             if self._sparse_ulysses_degree > 1 and not sparse_ulysses:
                 raise ValueError("Block-sparse Ulysses requires an active sharded region and initialized Ulysses group")
+        if use_paged_attention and current_omni_platform.is_rocm() and self._effective_kv_cache_dtype() == "fp8":
+            raise NotImplementedError("ROCm FP8 attention is not supported with paged KV")
         if use_paged_attention and not getattr(self.attn_backend, "supports_paged_kv", False):
             backend_name = (
                 self.attn_backend.get_name() if self.attn_backend is not None else type(self.attention).__name__
@@ -1948,6 +1971,8 @@ class Attention(nn.Module):
                     self.backend_explicit if effective_impl is self.attention else effective_spec is not None
                 )
                 paged_kv = self.is_paged_kv_active()
+                if current_omni_platform.is_rocm() and attn_metadata.extra.get("kv_cache_dtype") == "fp8":
+                    raise NotImplementedError("ROCm FP8 attention does not support a dense 4D attn_mask")
                 if backend_explicit or self.sdpa_fallback is None or paged_kv:
                     raise NotImplementedError(
                         f"Attention backend '{backend_name}' does not support a dense 4D attn_mask "
