@@ -1289,7 +1289,6 @@ class ModelChannel:
             return None, False
         close_reason: str | None = None
         emitted_response = False
-        projection_generation = session.config_generation
         published_request_ids: set[str] = set()
         request_id, _ = duplex_data_plane_request_info(result) if isinstance(result, dict) else (None, None)
         if self._ctx.plugin.data_plane.is_terminal(request_id):
@@ -1348,15 +1347,8 @@ class ModelChannel:
             close_reason = close_reason or close_reason_for_result
             if self._ctx.run.closing or (expected_epoch is not None and session.epoch != expected_epoch):
                 return None, emitted_response
-        if published_request_ids:
-            bootstrap_request_id = next(iter(published_request_ids))
-            run = self._ctx.run
-            if (
-                run.ack_path_active
-                and run.ack_path_config_generation == projection_generation
-                and bootstrap_request_id == session.active_request_id
-            ):
-                run.ack_path_config_generation = session.config_generation
+        bootstrap_request_id = session.active_request_id
+        if bootstrap_request_id is not None and bootstrap_request_id in published_request_ids:
             self._bootstrap_ack_path(
                 request_id=bootstrap_request_id,
                 expected_epoch=expected_epoch,
@@ -1722,6 +1714,21 @@ class ModelChannel:
             session.complete_model_turn(model_turn_id)
         await self._release_ephemeral_request(data_plane_request_id, whole_turn=True)
 
+    def _apply_call_runtime(self, request_id: object, runtime: Mapping[str, object] | None) -> None:
+        if runtime is None:
+            return
+        session = self._ctx.session
+        run = self._ctx.run
+        previous = session.config_generation
+        session.replace_runtime_config(runtime)
+        if (
+            request_id is not None
+            and request_id == session.active_request_id
+            and run.ack_path_active
+            and run.ack_path_config_generation == previous
+        ):
+            run.ack_path_config_generation = session.config_generation
+
     async def _expose_function_call(
         self,
         function_call: Mapping[str, object],
@@ -1738,11 +1745,7 @@ class ModelChannel:
         call inside that response; without it the call gets its own response.
         """
         session = self._ctx.session
-        note_decision = getattr(self._ctx.plugin, "note_function_call_decision", None)
-        if callable(note_decision):
-            decision_runtime = note_decision(session.runtime_config)
-            if decision_runtime is not None:
-                session.replace_runtime_config(decision_runtime)
+        self._apply_call_runtime(request_id, self._ctx.plugin.note_function_call_decision(session.runtime_config))
         call_id, name = function_call.get("call_id"), function_call.get("name")
         if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
             self._out.emit_error("invalid_function_call", _MISSING_CALL_ID)
@@ -1793,8 +1796,7 @@ class ModelChannel:
             )
             await self._close_from_runtime("tool_call_lifecycle")
             return
-        if updated_runtime is not None:
-            session.replace_runtime_config(updated_runtime)
+        self._apply_call_runtime(request_id, updated_runtime)
         event: dict[str, object] = {
             "type": "function_call.done",
             "session_id": session.session_id,
@@ -1875,14 +1877,6 @@ class ModelChannel:
         data_plane_request_id = model_result.get("data_plane_request_id")
         if isinstance(data_plane_request_id, str) and data_plane.is_terminal(data_plane_request_id):
             return close_reason, emitted_response
-        if model_result.get("function_call_rejected") is True:
-            model_result = dict(model_result)
-            model_result.pop("function_call_rejected", None)
-            note_decision = getattr(self._ctx.plugin, "note_function_call_decision", None)
-            if callable(note_decision):
-                decision_runtime = note_decision(session.runtime_config)
-                if decision_runtime is not None:
-                    session.replace_runtime_config(decision_runtime)
         auto_response = self._out.auto_responds()
         draining = session.is_draining_request(
             data_plane_request_id if isinstance(data_plane_request_id, str) else None
@@ -1895,6 +1889,24 @@ class ModelChannel:
         )
         if isinstance(data_plane_request_id, str) and not active_request_matches and not draining:
             return close_reason, emitted_response
+        if model_result.get("function_call_rejected") is True:
+            model_result = dict(model_result)
+            model_result.pop("function_call_rejected", None)
+            self._apply_call_runtime(
+                data_plane_request_id, self._ctx.plugin.note_function_call_decision(session.runtime_config)
+            )
+            run = self._ctx.run
+            if (
+                isinstance(model_result.get("error_code"), str)
+                and data_plane_request_id is not None
+                and data_plane_request_id == session.active_request_id
+                and run.ack_path_active
+                and run.ack_path_config_generation == session.config_generation
+            ):
+                self._out.emit_error(
+                    str(model_result["error_code"]), str(model_result.get("error") or "Invalid tool call")
+                )
+                return close_reason, True
         if isinstance(model_result.get("error_code"), str):
             self._fail_response_from_model_error(model_result)
             if model_result.get("end_of_turn") is True and not session.capabilities.supports_core_resumable_request:

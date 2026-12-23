@@ -77,9 +77,8 @@ _NEMOTRON_SNAPSHOT_KEYS = frozenset(
 )
 
 
-# NemotronVoiceChat thinker per-frame client keys (its
-# ``omni_client_multimodal_output_keys``): each step carries that frame's
-# function-channel token, while a tool result is queued its consumed
+# Drain these values on DELTA. Function tokens, consumed generations,
+# fast-path flags and nvc_ack_continuation belong only to the current frame.
 _NEMOTRON_PER_FRAME_KEYS = frozenset(
     {
         "nvc_function_token",

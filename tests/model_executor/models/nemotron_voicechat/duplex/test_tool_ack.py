@@ -70,12 +70,6 @@ def test_phrases_are_read_per_tool() -> None:
     assert _tool_ack_phrases(tools) == {"generate_random_number": ["One moment."]}
 
 
-def test_ack_phrases_reject_mixed_type_entries() -> None:
-    tools = [{"name": "generate_random_number", "ack_messages": ["One moment.", None, 123]}]
-    with pytest.raises(NemotronVoiceChatClientRuntimeConfigError, match="ack_messages entries must be strings"):
-        _tool_ack_phrases(tools)
-
-
 def test_publishing_a_call_marks_it_outstanding_and_queues_ack() -> None:
     runtime = {
         "nvc_tool_ack_tokens": {"generate_random_number": [[1, 100, 12, 2], [1, 101, 12, 2]]},
@@ -85,13 +79,12 @@ def test_publishing_a_call_marks_it_outstanding_and_queues_ack() -> None:
     )
     assert updated is not None
     assert updated["nvc_outstanding_tool_calls"] == ["call_1"]
-    batch = updated["nvc_tool_ack_batch"]
+    (batch,) = updated["nvc_tool_ack_batches"]
     assert updated["nvc_tool_ack_generation"] == 1
     assert batch["generation"] == 1
     assert batch["call_id"] == "call_1"
     assert batch["name"] == "generate_random_number"
     assert batch["tokens"] in ([1, 100, 12, 2], [1, 101, 12, 2])
-    assert updated["nvc_tool_ack_batches"] == [batch]
     assert updated["nvc_tool_ack_tokens"] == runtime["nvc_tool_ack_tokens"]
 
 
@@ -101,7 +94,6 @@ def test_publishing_an_unconfigured_tool_still_marks_it_outstanding() -> None:
         updated = _plugin().note_published_function_call(runtime, call_id="call_1", history_len=3, name=name)
         assert updated is not None
         assert updated["nvc_outstanding_tool_calls"] == ["call_1"]
-        assert "nvc_tool_ack_batch" not in updated
         assert "nvc_tool_ack_batches" not in updated
 
 
@@ -138,7 +130,6 @@ def test_plugin_reports_pending_ack_without_exposing_queue_shape() -> None:
     assert plugin.has_pending_tool_ack({}) is False
     assert plugin.has_pending_tool_ack({"nvc_tool_ack_batches": []}) is False
     assert plugin.has_pending_tool_ack({"nvc_tool_ack_batches": [{"call_id": "call_1"}]}) is True
-    assert plugin.has_pending_tool_ack({"nvc_tool_ack_batch": {"call_id": "call_1"}}) is True
 
 
 def test_sync_adopts_each_published_batch_once() -> None:
@@ -235,8 +226,6 @@ def _abandonment(reason: ToolCallAbandonReason) -> ToolCallAbandonment:
     [ToolCallAbandonReason.TIMEOUT, ToolCallAbandonReason.CLIENT_CANCELLED],
 )
 def test_full_queue_abandonment_retires_call_and_resumes_sampling(reason: ToolCallAbandonReason) -> None:
-    import torch
-
     plugin = _plugin()
     plugin._tokenizers = {"tok": (None, _Tokenizer())}
     ack = {"generation": 1, "call_id": "call_1", "name": "lookup", "tokens": [101, 102]}
@@ -248,7 +237,6 @@ def test_full_queue_abandonment_retires_call_and_resumes_sampling(reason: ToolCa
         "nvc_tokenizer_ref": "tok",
         "nvc_outstanding_tool_calls": ["call_1"],
         "nvc_tool_ack_batches": [ack],
-        "nvc_tool_ack_batch": ack,
         "nvc_function_response_generation": _MAX_PENDING_FUNCTION_RESPONSE_BATCHES,
         "nvc_function_response_batches": response_batches,
     }
@@ -259,29 +247,31 @@ def test_full_queue_abandonment_retires_call_and_resumes_sampling(reason: ToolCa
     assert updated is not None
     assert updated["nvc_outstanding_tool_calls"] == []
     assert updated["nvc_tool_ack_batches"] == []
-    assert "nvc_tool_ack_batch" not in updated
     assert updated["nvc_function_response_batches"] == response_batches
 
     session = _sampler_session(None, outstanding=[])
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, updated)
     model = _sampler_model(session)
-    logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 999
+    assert _sample_text(model) == 999
 
 
 def _sampler_model(session: dict[str, Any]):
-    import torch
-
     model = object.__new__(NemotronVoiceChatThinkerForConditionalGeneration)
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
     model._use_function_head = True
     model._mrv2_duplex_sampling = True
     model._sessions = {"req-1": session}
     model._duplex_previous_text_tokens = {}
     return model
+
+
+def _sample_text(model, *, function_token: int = 12) -> int:
+    import torch
+
+    model._duplex_sampling_rows = {0: "req-1"}
+    model._nvc_function_sampling_tokens = torch.tensor([function_token], dtype=torch.int64)
+    logits = torch.zeros(1, 1000)
+    logits[0, 999] = 10.0
+    return int(model.sample(logits, None).sampled_token_ids[0, 0].item())
 
 
 def _sampler_session(
@@ -298,14 +288,11 @@ def _sampler_session(
         "function_call_active": active,
         "func_token": 12,
     }
-    if queues is not None:
+    if queues is not None or outstanding is not None:
+        queues = queues or {}
         session["nvc_tool_ack_queues"] = {call: list(tokens) for call, tokens in queues.items()}
         session["nvc_tool_ack_order"] = list(queues)
         session["nvc_outstanding_tool_calls"] = list(queues) if outstanding is None else outstanding
-    elif outstanding is not None:
-        session["nvc_tool_ack_queues"] = {}
-        session["nvc_tool_ack_order"] = []
-        session["nvc_outstanding_tool_calls"] = outstanding
     return session
 
 
@@ -315,17 +302,11 @@ def test_retire_drops_ack_and_outstanding_calls() -> None:
         "nvc_function_response_floor_generation": 1,
         "nvc_function_response_batches": [{"generation": 1, "token_ids": [5]}],
         "nvc_outstanding_tool_calls": ["call_1"],
-        "nvc_tool_ack_batch": {
-            "generation": 1,
-            "call_id": "call_1",
-            "name": "tool",
-            "tokens": [1, 2],
-        },
+        "nvc_tool_ack_batches": [{"generation": 1, "call_id": "call_1", "name": "tool", "tokens": [1, 2]}],
     }
     updated = _plugin().retire_pending_function_output(DuplexSessionConfig(model="nemotron"), runtime)
     assert updated is not None
     assert updated["nvc_outstanding_tool_calls"] == []
-    assert "nvc_tool_ack_batch" not in updated
     assert "nvc_tool_ack_batches" not in updated
     assert updated["nvc_function_response_batches"] == []
 
@@ -339,14 +320,12 @@ def test_queueing_one_result_preserves_the_other_call_ack() -> None:
         "nvc_tokenizer_ref": "tok",
         "nvc_outstanding_tool_calls": ["call_1", "call_2"],
         "nvc_tool_ack_batches": [first, second],
-        "nvc_tool_ack_batch": second,
     }
 
     updated = plugin._queue_function_response(runtime, "20", "call_1")
     assert updated is not None
     assert updated["nvc_outstanding_tool_calls"] == ["call_2"]
     assert updated["nvc_tool_ack_batches"] == [second]
-    assert updated["nvc_tool_ack_batch"] == second
     assert updated["nvc_function_response_generation"] == 1
     assert updated["nvc_function_response_batches"][0]["generation"] == 1
 
@@ -376,25 +355,15 @@ def test_result_reconciliation_removes_only_that_call_ack() -> None:
 
 
 def test_sampler_preserves_ack_on_active_function_frames() -> None:
-    import torch
-
     session = _sampler_session({"call_1": [101, 102]}, active=False)
     model = _sampler_model(session)
-    logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
 
     for function_token in (20, 12):
-        model._duplex_sampling_rows = {0: "req-1"}
-        model._nvc_function_sampling_tokens = torch.tensor([function_token], dtype=torch.int64)
-        out = model.sample(logits, None)
-        assert int(out.sampled_token_ids[0, 0].item()) == 12
+        assert _sample_text(model, function_token=function_token) == 12
         assert session["nvc_tool_ack_queues"]["call_1"] == [101, 102]
 
     session["nvc_tool_ack_generation"] = 1
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([21], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 101
+    assert _sample_text(model, function_token=21) == 101
     assert session["nvc_tool_ack_queues"]["call_1"] == [102]
     assert session["nvc_awaiting_publication"] is True
 
@@ -404,36 +373,24 @@ def test_sampler_preserves_ack_on_active_function_frames() -> None:
         "nvc_function_publication_generation": 0,
     }
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, same_publication)
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert _sample_text(model) == 12
     assert session["nvc_tool_ack_queues"]["call_1"] == [102]
 
     published = {**same_publication, "nvc_function_publication_generation": 1}
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, published)
     assert session["nvc_awaiting_publication"] is False
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 102
+    assert _sample_text(model) == 102
     assert session["nvc_tool_ack_queues"]["call_1"] == []
 
 
 def test_first_eotc_is_padded_until_publication() -> None:
-    import torch
-
     session = _sampler_session(None, outstanding=[], active=True)
     session["nvc_function_publication_generation"] = 0
     session["nvc_publication_fence"] = 0
     session["nvc_awaiting_publication"] = False
     model = _sampler_model(session)
-    logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
 
-    model._nvc_function_sampling_tokens = torch.tensor([21], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert _sample_text(model, function_token=21) == 12
     assert session["nvc_awaiting_publication"] is True
 
     published = {
@@ -443,27 +400,18 @@ def test_first_eotc_is_padded_until_publication() -> None:
     }
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, published)
     assert session["nvc_awaiting_publication"] is False
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 101
+    assert _sample_text(model) == 101
     assert session["nvc_tool_ack_queues"]["call_1"] == [102]
 
 
 def test_prequeued_frame_waits_for_function_call_publication() -> None:
-    import torch
-
     session = _sampler_session(None, outstanding=["call_1"], active=True)
     session["nvc_function_publication_generation"] = 0
     session["nvc_publication_fence"] = 0
     session["nvc_awaiting_publication"] = False
     model = _sampler_model(session)
-    logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
 
-    model._nvc_function_sampling_tokens = torch.tensor([21], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert _sample_text(model, function_token=21) == 12
     assert session["nvc_awaiting_publication"] is True
 
     stale_runtime = {
@@ -472,10 +420,7 @@ def test_prequeued_frame_waits_for_function_call_publication() -> None:
         "nvc_function_publication_generation": 0,
     }
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, stale_runtime)
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert _sample_text(model) == 12
     assert session["nvc_tool_ack_queues"] == {}
 
     published_runtime = {
@@ -485,51 +430,50 @@ def test_prequeued_frame_waits_for_function_call_publication() -> None:
     }
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, published_runtime)
     assert session["nvc_awaiting_publication"] is False
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 101
+    assert _sample_text(model) == 101
     assert session["nvc_tool_ack_queues"]["call_1"] == [102, 103]
 
 
 def test_sampler_prefers_a_forced_result_over_pending_ack() -> None:
-    import torch
-
     session = _sampler_session({"call_1": [101, 102], "call_2": [103]})
     session["forced_function_token"] = 30
     session["forced_function_tokens"] = [30]
     model = _sampler_model(session)
-    logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
 
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert _sample_text(model) == 12
     assert session["func_token"] == 30
 
 
 def test_sampler_speaks_ack_then_pads_while_call_is_outstanding() -> None:
-    import torch
-
     session = _sampler_session({"call_1": [101, 102]}, active=False)
     model = _sampler_model(session)
-    logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
 
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 101
+    assert _sample_text(model) == 101
     assert session["nvc_tool_ack_queues"]["call_1"] == [102]
     assert model._duplex_previous_text_tokens["req-1"] == 101
 
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 102
+    assert _sample_text(model) == 102
     assert session["nvc_tool_ack_queues"]["call_1"] == []
 
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert _sample_text(model) == 12
+
+
+def _ack_data_plane():
+    data_plane = NemotronVoiceChatDataPlaneSession(lambda *_args, **_kwargs: None)
+    data_plane.configure_runtime(
+        {
+            "nvc_text_bos_id": 1,
+            "nvc_text_eos_id": 2,
+            "nvc_text_pad_id": 12,
+            "nvc_function_sotc_id": 20,
+            "nvc_function_eotc_id": 21,
+            "nvc_tokenizer_ref": "test",
+        },
+        tokenizer=SimpleNamespace(decode=lambda *_args, **_kwargs: ""),
+    )
+    plugin = _plugin()
+    plugin.data_plane = data_plane
+    return plugin, data_plane
 
 
 def test_sampler_drains_ack_pads_and_releases_the_paced_ack_path() -> None:
@@ -546,23 +490,8 @@ def test_sampler_drains_ack_pads_and_releases_the_paced_ack_path() -> None:
     model.function_head = FunctionHead()
     model_outputs = torch.zeros(1, 1, dtype=torch.float32)
     info = {"request_id": "req-1"}
-    logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
 
-    data_plane = NemotronVoiceChatDataPlaneSession(lambda *_args, **_kwargs: None)
-    data_plane.configure_runtime(
-        {
-            "nvc_text_bos_id": 1,
-            "nvc_text_eos_id": 2,
-            "nvc_text_pad_id": 12,
-            "nvc_function_sotc_id": 20,
-            "nvc_function_eotc_id": 21,
-            "nvc_tokenizer_ref": "test",
-        },
-        tokenizer=SimpleNamespace(decode=lambda *_args, **_kwargs: ""),
-    )
-    plugin = _plugin()
-    plugin.data_plane = data_plane
+    plugin, data_plane = _ack_data_plane()
     request_id = duplex_resource_request_id(DuplexFence("session-a", epoch=1), "stage0")
     data_plane.begin_request(request_id)
 
@@ -581,17 +510,12 @@ def test_sampler_drains_ack_pads_and_releases_the_paced_ack_path() -> None:
         assert active is bool(expected_flag)
         assert data_plane._requests[request_id].ack_path_steps == expected_steps
 
-        model._duplex_sampling_rows = {0: "req-1"}
-        model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-        sampled = model.sample(logits, None)
-        assert int(sampled.sampled_token_ids[0, 0].item()) == expected_token
+        assert _sample_text(model) == expected_token
 
     assert session["nvc_tool_ack_queues"] == {"call_1": []}
 
 
 def test_next_ack_starts_after_a_completed_phrase_leaves_only_pads() -> None:
-    import torch
-
     plugin = _plugin()
     plugin._tokenizers = {"tok": (None, _Tokenizer())}
     first = {"generation": 1, "call_id": "call_a", "name": "first", "tokens": [101, 102, *([12] * 64)]}
@@ -604,39 +528,26 @@ def test_next_ack_starts_after_a_completed_phrase_leaves_only_pads() -> None:
     session = _sampler_session()
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, runtime)
     model = _sampler_model(session)
-    logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
 
     for expected in (101, 102):
-        out = model.sample(logits, None)
-        assert int(out.sampled_token_ids[0, 0].item()) == expected
-        model._duplex_sampling_rows = {0: "req-1"}
-        model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
+        assert _sample_text(model) == expected
 
     spoken: list[int] = []
     for _ in range(25):
-        out = model.sample(logits, None)
-        token = int(out.sampled_token_ids[0, 0].item())
+        token = _sample_text(model)
         if token != 12:
             spoken.append(token)
-        model._duplex_sampling_rows = {0: "req-1"}
-        model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
         if spoken == [201, 202]:
             break
     assert spoken == [201, 202]
 
     updated = plugin._queue_function_response(runtime, "20", "call_b")
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, updated)
-    model._duplex_sampling_rows = {0: "req-1"}
-    model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-    out = model.sample(logits, None)
-    assert int(out.sampled_token_ids[0, 0].item()) == 12
+    assert _sample_text(model) == 12
     assert "call_a" in session["nvc_outstanding_tool_calls"]
 
 
 def test_result_arriving_mid_ack_hands_the_text_channel_to_the_answer() -> None:
-    import torch
-
     plugin = _plugin()
     plugin._tokenizers = {"tok": (None, _Tokenizer())}
     runtime = {
@@ -649,14 +560,9 @@ def test_result_arriving_mid_ack_hands_the_text_channel_to_the_answer() -> None:
     session = _sampler_session()
     NemotronVoiceChatThinkerForConditionalGeneration._sync_tool_ack(session, runtime)
     model = _sampler_model(session)
-    logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
 
     for expected in (101, 102):
-        out = model.sample(logits, None)
-        assert int(out.sampled_token_ids[0, 0].item()) == expected
-        model._duplex_sampling_rows = {0: "req-1"}
-        model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
+        assert _sample_text(model) == expected
 
     updated = plugin._queue_function_response(runtime, "20", "call_1")
     assert updated is not None
@@ -666,27 +572,11 @@ def test_result_arriving_mid_ack_hands_the_text_channel_to_the_answer() -> None:
 
     for expected in (103, 104, 12, 999):
         NemotronVoiceChatThinkerForConditionalGeneration._sync_forced_function_response(session, updated)
-        model._duplex_sampling_rows = {0: "req-1"}
-        model._nvc_function_sampling_tokens = torch.tensor([12], dtype=torch.int64)
-        out = model.sample(logits, None)
-        assert int(out.sampled_token_ids[0, 0].item()) == expected
+        assert _sample_text(model) == expected
 
 
 def test_closing_a_session_releases_request_owned_ack_budget() -> None:
-    data_plane = NemotronVoiceChatDataPlaneSession(lambda *_: None)
-    data_plane.configure_runtime(
-        {
-            "nvc_text_bos_id": 1,
-            "nvc_text_eos_id": 2,
-            "nvc_text_pad_id": 12,
-            "nvc_function_sotc_id": 20,
-            "nvc_function_eotc_id": 21,
-            "nvc_tokenizer_ref": "test",
-        },
-        tokenizer=SimpleNamespace(decode=lambda *_args, **_kwargs: ""),
-    )
-    plugin = _plugin()
-    plugin.data_plane = data_plane
+    plugin, data_plane = _ack_data_plane()
     request_a = duplex_resource_request_id(DuplexFence("session-a", epoch=1), "stage0")
     request_b = duplex_resource_request_id(DuplexFence("session-b", epoch=1), "stage0")
     data_plane.begin_request(request_a)
@@ -701,35 +591,30 @@ def test_closing_a_session_releases_request_owned_ack_budget() -> None:
     assert request_b in data_plane._requests
 
 
-def test_ack_messages_do_not_change_the_model_visible_tool_prompt() -> None:
+def _prepare_tool_runtime(
+    messages: list[object] | None = None, *, tokenizer: _Tokenizer | None = None
+) -> dict[str, Any]:
     plugin = _plugin()
     plugin.data_plane = SimpleNamespace(configure_runtime=lambda *_args, **_kwargs: None)
-    special = {
-        "nvc_text_bos_id": 1,
-        "nvc_text_eos_id": 2,
-        "nvc_text_pad_id": 12,
-    }
 
     async def tokenizer_runtime(_model_config):
-        return special, _Tokenizer()
+        return {"nvc_text_bos_id": 1, "nvc_text_eos_id": 2, "nvc_text_pad_id": 12}, tokenizer or _Tokenizer()
 
     plugin._tokenizer_runtime = tokenizer_runtime
+    tool: dict[str, object] = {
+        "type": "function",
+        "name": "generate_random_number",
+        "description": "Generate an integer.",
+    }
+    if messages is not None:
+        tool["ack_messages"] = messages
+    config = DuplexSessionConfig(extra_body={"auto_response": True, "realtime_tools": [tool]})
+    return asyncio.run(plugin.prepare_runtime_config(config, model_config=SimpleNamespace(max_model_len=4096)))
 
-    def runtime(include_ack: bool) -> dict[str, object]:
-        tool: dict[str, object] = {
-            "type": "function",
-            "name": "generate_random_number",
-            "description": "Generate an integer.",
-        }
-        if include_ack:
-            tool["ack_messages"] = ["One moment."]
-        config = DuplexSessionConfig(
-            extra_body={"auto_response": True, "realtime_tools": [tool]},
-        )
-        return asyncio.run(plugin.prepare_runtime_config(config, model_config=SimpleNamespace(max_model_len=4096)))
 
-    without_ack = runtime(False)
-    with_ack = runtime(True)
+def test_ack_messages_do_not_change_the_model_visible_tool_prompt() -> None:
+    without_ack = _prepare_tool_runtime()
+    with_ack = _prepare_tool_runtime(["One moment."])
     assert with_ack["nvc_prompt_token_ids"] == without_ack["nvc_prompt_token_ids"]
     ack_tokens = with_ack["nvc_tool_ack_tokens"]
     assert isinstance(ack_tokens, dict)
@@ -739,61 +624,13 @@ def test_ack_messages_do_not_change_the_model_visible_tool_prompt() -> None:
 
 
 def test_prepare_runtime_config_rejects_mixed_ack_message_types() -> None:
-    plugin = _plugin()
-    plugin.data_plane = SimpleNamespace(configure_runtime=lambda *_args, **_kwargs: None)
-    special = {
-        "nvc_text_bos_id": 1,
-        "nvc_text_eos_id": 2,
-        "nvc_text_pad_id": 12,
-    }
-
-    async def tokenizer_runtime(_model_config):
-        return special, _Tokenizer()
-
-    plugin._tokenizer_runtime = tokenizer_runtime
-    config = DuplexSessionConfig(
-        extra_body={
-            "auto_response": True,
-            "realtime_tools": [
-                {
-                    "type": "function",
-                    "name": "generate_random_number",
-                    "ack_messages": ["One moment.", None, 123],
-                }
-            ],
-        }
-    )
     with pytest.raises(NemotronVoiceChatClientRuntimeConfigError, match="ack_messages entries must be strings"):
-        asyncio.run(plugin.prepare_runtime_config(config, model_config=SimpleNamespace(max_model_len=4096)))
+        _prepare_tool_runtime(["One moment.", None, 123])
 
 
 def test_prepare_runtime_config_tokenizes_ack_messages() -> None:
-    plugin = _plugin()
-    plugin.data_plane = SimpleNamespace(configure_runtime=lambda *_args, **_kwargs: None)
     tokenizer = _Tokenizer()
-    special = {
-        "nvc_text_bos_id": 1,
-        "nvc_text_eos_id": 2,
-        "nvc_text_pad_id": 12,
-    }
-
-    async def tokenizer_runtime(_model_config):
-        return special, tokenizer
-
-    plugin._tokenizer_runtime = tokenizer_runtime
-    config = DuplexSessionConfig(
-        extra_body={
-            "auto_response": True,
-            "realtime_tools": [
-                {
-                    "type": "function",
-                    "name": "generate_random_number",
-                    "ack_messages": ["One moment."],
-                }
-            ],
-        }
-    )
-    runtime = asyncio.run(plugin.prepare_runtime_config(config, model_config=SimpleNamespace(max_model_len=4096)))
+    runtime = _prepare_tool_runtime(["One moment."], tokenizer=tokenizer)
     sequences = runtime["nvc_tool_ack_tokens"]["generate_random_number"]
     assert len(sequences) == 1
     tokens = sequences[0]

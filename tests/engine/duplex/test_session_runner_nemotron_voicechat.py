@@ -1364,8 +1364,7 @@ async def test_audio_decoded_alongside_a_fast_step_is_not_delivered(harness):
     assert "response.output_audio.delta" in types(events)
 
 
-@pytest.mark.asyncio
-async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypatch):
+def record_ack_deadlines(monkeypatch):
     paced: list[dict[str, object]] = []
 
     def immediate_deadline(**kwargs):
@@ -1373,6 +1372,12 @@ async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypat
         return 0.0, 0.0
 
     monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    return paced
+
+
+@pytest.mark.asyncio
+async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypatch):
+    paced = record_ack_deadlines(monkeypatch)
     tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
     async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
         await h.run(append_audio(samples=1280))
@@ -1422,13 +1427,7 @@ async def test_ack_playback_continues_paced_when_the_microphone_pauses(monkeypat
 
 @pytest.mark.asyncio
 async def test_publication_bootstraps_ack_playback_without_prior_speech(monkeypatch):
-    paced: list[dict[str, object]] = []
-
-    def immediate_deadline(**kwargs):
-        paced.append(kwargs)
-        return 0.0, 0.0
-
-    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    paced = record_ack_deadlines(monkeypatch)
     tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
     async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
         await h.run(append_audio(samples=1280))
@@ -1476,13 +1475,7 @@ async def test_publication_bootstraps_ack_playback_without_prior_speech(monkeypa
 
 @pytest.mark.asyncio
 async def test_publication_bootstraps_one_ack_frame_for_calls_in_one_toolcall(monkeypatch):
-    paced: list[dict[str, object]] = []
-
-    def immediate_deadline(**kwargs):
-        paced.append(kwargs)
-        return 0.0, 0.0
-
-    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    paced = record_ack_deadlines(monkeypatch)
     tools = [
         {"type": "function", "name": "lookup_a", "ack_messages": ["One moment."]},
         {"type": "function", "name": "lookup_b", "ack_messages": ["One second."]},
@@ -1558,13 +1551,7 @@ async def test_publication_bootstraps_one_ack_frame_for_calls_in_one_toolcall(mo
 
 @pytest.mark.asyncio
 async def test_a_forced_result_does_not_exhaust_another_call_ack_budget(monkeypatch):
-    paced: list[dict[str, object]] = []
-
-    def immediate_deadline(**kwargs):
-        paced.append(kwargs)
-        return 0.0, 0.0
-
-    monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", immediate_deadline)
+    paced = record_ack_deadlines(monkeypatch)
     monkeypatch.setattr(plugin_module, "_ACK_PATH_MAX_STEPS", 2)
     tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
     async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
@@ -1751,17 +1738,19 @@ async def test_delayed_fast_audio_preserves_response_completion_and_prior_speech
 
 
 @pytest.mark.asyncio
-async def test_second_span_keeps_one_ack_continuation(monkeypatch):
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_second_span_keeps_one_ack_continuation(monkeypatch, rejected):
     monkeypatch.setattr(runner_module, "compute_silence_continuation_deadline", lambda **kw: (0.0, 0.0))
     tools = [{"type": "function", "name": name, "ack_messages": ["One moment."]} for name in ("first", "second")]
     async with open_nemotron_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
         await h.run(append_audio(samples=1280))
         decode = h.tokenizer.decode
-        names = iter(("first", "second"))
+        names = iter(("first", None if rejected else "second"))
 
         def decode_call(ids, **kwargs):
             if list(ids) == [7]:
-                return json.dumps([{"name": next(names), "arguments": {}}])
+                name = next(names)
+                return "not-json" if name is None else json.dumps([{"name": name, "arguments": {}}])
             return decode(ids, **kwargs)
 
         h.tokenizer.decode = decode_call
@@ -1769,7 +1758,8 @@ async def test_second_span_keeps_one_ack_continuation(monkeypatch):
         for token in (20, 7):
             await deliver(h, nvc_function_token=[token], nvc_function_fast_path=[1])
         before = len(h.port.submissions)
-        await deliver(h, nvc_function_token=[21], nvc_ack_continuation=[1])
-        assert len(h.session.runtime_config["nvc_outstanding_tool_calls"]) == 2
+        events = await deliver(h, nvc_function_token=[21], nvc_ack_continuation=[1])
+        assert error_codes(events) == (["nemotron_function_call_parse_error"] if rejected else [])
+        assert len(h.session.runtime_config["nvc_outstanding_tool_calls"]) == (1 if rejected else 2)
         assert len(h.port.submissions) == before + 1
         assert not submitted_payloads(h)[-1].get("fast_path")

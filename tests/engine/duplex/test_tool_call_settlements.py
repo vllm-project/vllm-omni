@@ -399,7 +399,6 @@ async def test_keep_policy_removes_a_timed_out_call_and_keeps_a_pending_call(mon
         assert call_a not in outstanding
         assert call_b in outstanding
         assert "nvc_tool_ack_batches" not in runtime
-        assert "nvc_tool_ack_batch" not in runtime
 
         events = await answer(h, call_b)
         assert error_codes(events) == []
@@ -433,7 +432,6 @@ async def test_keep_policy_removes_an_explicitly_cancelled_call_and_keeps_a_pend
         assert call_a not in outstanding
         assert call_b in outstanding
         assert "nvc_tool_ack_batches" not in runtime
-        assert "nvc_tool_ack_batch" not in runtime
 
         events = await answer(h, call_b)
         assert error_codes(events) == []

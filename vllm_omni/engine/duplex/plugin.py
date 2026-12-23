@@ -570,6 +570,10 @@ class DuplexModelPlugin(ABC):
     two halves is impossible by construction.
     """
 
+    def note_function_call_decision(self, runtime_config: Mapping[str, object]) -> dict[str, object] | None:
+        """Record a completed function span, including rejected calls."""
+        return None
+
     def has_pending_tool_ack(self, runtime_config: DuplexSessionRuntimeConfig) -> bool:
         """Whether a newly published call should start model-owned ACK playback."""
         del runtime_config

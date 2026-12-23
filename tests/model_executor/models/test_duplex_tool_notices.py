@@ -157,7 +157,6 @@ def test_nemotron_full_queue_skips_the_notice_but_retires_the_settled_call():
         **NEMOTRON_RUNTIME,
         "nvc_outstanding_tool_calls": ["call_a"],
         "nvc_tool_ack_batches": [ack],
-        "nvc_tool_ack_batch": ack,
         "nvc_function_response_batches": queued,
     }
     timeout = abandonment(ToolCallAbandonReason.TIMEOUT)
@@ -165,7 +164,6 @@ def test_nemotron_full_queue_skips_the_notice_but_retires_the_settled_call():
     assert updated is not None
     assert updated["nvc_outstanding_tool_calls"] == []
     assert updated["nvc_tool_ack_batches"] == []
-    assert "nvc_tool_ack_batch" not in updated
     assert updated["nvc_function_response_batches"] == queued
 
 

@@ -1185,11 +1185,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         order = [call_id for call_id in order if call_id in outstanding and call_id in queues]
 
         raw_batches = runtime_config.get("nvc_tool_ack_batches")
-        if isinstance(raw_batches, list):
-            batches = raw_batches
-        else:
-            batch = runtime_config.get("nvc_tool_ack_batch")
-            batches = [batch] if isinstance(batch, dict) else []
+        batches = raw_batches if isinstance(raw_batches, list) else []
         try:
             watermark = int(session.get("nvc_tool_ack_generation", 0))
         except (TypeError, ValueError):

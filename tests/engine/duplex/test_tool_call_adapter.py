@@ -533,7 +533,6 @@ async def test_keep_policy_retires_old_ack_and_admits_a_result_after_cancel(monk
         runtime = h.session.runtime_config
         assert runtime["nvc_outstanding_tool_calls"] == [call_id]
         assert "nvc_tool_ack_batches" not in runtime
-        assert "nvc_tool_ack_batch" not in runtime
 
         result = await answer(h, call_id)
         assert error_codes(result) == []
