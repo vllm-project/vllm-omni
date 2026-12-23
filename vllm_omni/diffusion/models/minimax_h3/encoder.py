@@ -32,10 +32,13 @@ from __future__ import annotations
 
 import itertools
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.models.minimax_h3.npu.te_graph import BucketedNPUTextEncoderGraph
 
 import torch
 import torch.nn as nn
@@ -1152,6 +1155,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self.image_token_id = 151655
         self.video_token_id = 151656
         self._tp_size = 1
+        self._npu_text_graph: BucketedNPUTextEncoderGraph | None = None
         if not load_model:
             return
 
@@ -1307,6 +1311,28 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self.text_model.block_offloader = offloader
         return offloader
 
+    def enable_npu_text_graph(
+        self,
+        *,
+        buckets: Sequence[int] | None = None,
+        warmup_iters: int = 2,
+    ) -> BucketedNPUTextEncoderGraph:
+        from .npu.te_graph import DEFAULT_TE_GRAPH_BUCKETS, BucketedNPUTextEncoderGraph
+
+        if self._npu_text_graph is not None:
+            self._npu_text_graph.reset()
+        self._npu_text_graph = BucketedNPUTextEncoderGraph(
+            self,
+            buckets=DEFAULT_TE_GRAPH_BUCKETS if buckets is None else buckets,
+            warmup_iters=warmup_iters,
+        )
+        return self._npu_text_graph
+
+    def disable_npu_text_graph(self) -> None:
+        if self._npu_text_graph is not None:
+            self._npu_text_graph.reset()
+            self._npu_text_graph = None
+
     def load_to_device(self) -> None:
         if not self.is_loaded:
             return
@@ -1333,6 +1359,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     def offload_to_cpu(self) -> None:
         if not self.is_loaded:
             return
+        if self._npu_text_graph is not None:
+            self._npu_text_graph.reset()
         if self.text_model.block_offloader is not None:
             self.text_model.block_offloader.deactivate()
             return
@@ -1381,6 +1409,22 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self._npu_text_graph is not None:
+            graph_hidden = self._npu_text_graph.encode(
+                input_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                pixel_values_videos=pixel_values_videos,
+                video_grid_thw=video_grid_thw,
+            )
+            if graph_hidden is not None:
+                expected = (int(input_ids.shape[0]), MINIMAX_H3_QWEN3VL_HIDDEN_DIM)
+                if tuple(graph_hidden.shape) != expected:
+                    raise ValueError(
+                        f"unexpected Qwen3-VL hidden shape {tuple(graph_hidden.shape)}, expected {expected}"
+                    )
+                return graph_hidden
+
         device = self.device_target
         ids = input_ids.to(device, torch.long)[None]
         attention_mask = torch.ones_like(ids)
