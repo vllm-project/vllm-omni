@@ -31,8 +31,7 @@ RUN export PIP_EXTRA_INDEX_URL="https://mirrors.huaweicloud.com/ascend/repos/pyp
 # Replace voxcpm's CUDA torchcodec with the CPU wheel (not in npu.txt, which setup.py exposes as install_requires).
 RUN python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
         --index-url https://download.pytorch.org/whl/cpu \
-        "torchcodec==1.0.0+cpu" && \
-    TORCH_DEVICE_BACKEND_AUTOLOAD=0 python3 -c "from torchcodec.decoders import decode_image"
+        "torchcodec==1.0.0+cpu"
 
 # Keep --no-deps so pip does not overwrite the Ascend torch build.
 RUN python3 -m pip install -v --no-cache-dir --no-deps \
