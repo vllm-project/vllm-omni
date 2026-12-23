@@ -1286,7 +1286,7 @@ def test_non_audio_pooler_ignores_invalid_sparse_audio_declaration() -> None:
 
 @pytest.mark.cpu
 def test_pooler_misaligned_per_request_list_drops_key_not_request_zero(caplog) -> None:
-    """A misaligned multi-element list must drop the key rather than leaking req 0."""
+    """A misaligned multi-element list must omit that field for the whole step."""
     hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
     tts_bos = torch.full((1, 1, 2), 3.0)
     mm = {
@@ -1306,13 +1306,12 @@ def test_pooler_misaligned_per_request_list_drops_key_not_request_zero(caplog) -
             engine_output_type="latent",
         )
 
-    torch.testing.assert_close(payloads[0]["codes.audio"], torch.zeros(2))
-    torch.testing.assert_close(payloads[1]["codes.audio"], torch.ones(2))
-    assert "codes.audio" not in payloads[2]
-    assert payloads[2]["sr"] == 24000
     for payload in payloads:
+        assert "codes.audio" not in payload
+        assert payload["sr"] == 24000
         torch.testing.assert_close(payload["embed.tts_bos"], tts_bos)
-    assert any("codes.audio" in record.getMessage() and "r2" in record.getMessage() for record in caplog.records)
+    matching = [record for record in caplog.records if "codes.audio" in record.getMessage()]
+    assert len(matching) == 1
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
@@ -1323,9 +1322,9 @@ def test_pooler_singleton_request_list_does_not_broadcast_unregistered_key(async
     tts_bos = torch.full((1, 1, 2), 3.0)
     tts_eos = torch.full((1, 1, 2), 4.0)
     tts_pad = torch.full((1, 1, 2), 5.0)
-    r0_audio = torch.full((2,), 7.0)
+    r1_audio = torch.full((2,), 7.0)
     mm = {
-        "codes": {"audio": [r0_audio]},
+        "codes": {"audio": [r1_audio]},
         "embed": {"tts_bos": [tts_bos], "tts_eos": [tts_eos], "tts_pad": [tts_pad]},
     }
     q_loc = np.array([0, 1, 2])
@@ -1354,21 +1353,30 @@ def test_pooler_singleton_request_list_does_not_broadcast_unregistered_key(async
                 engine_output_type="latent",
             )
 
-    assert payloads[0] is not None and payloads[1] is not None
-    torch.testing.assert_close(payloads[0]["codes.audio"], r0_audio)
-    assert "codes.audio" not in payloads[1]
     for payload in payloads:
         assert payload is not None
+        assert "codes.audio" not in payload
         torch.testing.assert_close(payload["embed.tts_bos"], tts_bos)
         torch.testing.assert_close(payload["embed.tts_eos"], tts_eos)
         torch.testing.assert_close(payload["embed.tts_pad"], tts_pad)
-    assert any("codes.audio" in record.getMessage() and "r1" in record.getMessage() for record in caplog.records)
+    matching = [record for record in caplog.records if "codes.audio" in record.getMessage()]
+    assert len(matching) == 1
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
+@pytest.mark.parametrize(
+    "bad_outputs",
+    [
+        pytest.param([torch.full((4,), 2.0)], id="short-missing-first"),
+        pytest.param([], id="empty"),
+        pytest.param([torch.full((4,), 1.0), torch.full((4,), 2.0), torch.full((4,), 3.0)], id="too-long"),
+    ],
+)
 @pytest.mark.cpu
-def test_sparse_audio_uses_sparse_index_and_drops_out_of_range_keys(async_chunk, caplog) -> None:
-    """Sparse routing indexes by sparse order and fails closed on out-of-range lists."""
+def test_sparse_audio_uses_sparse_index_and_omits_misaligned_field_for_whole_step(
+    async_chunk, bad_outputs, caplog
+) -> None:
+    """Sparse routing slices aligned lists and omits mismatched fields for the whole step."""
     audio_r1 = torch.full((4,), 1.0)
     audio_r2 = torch.full((4,), 2.0)
     sr = torch.tensor(22050, dtype=torch.int32)
@@ -1408,17 +1416,19 @@ def test_sparse_audio_uses_sparse_index_and_drops_out_of_range_keys(async_chunk,
     torch.testing.assert_close(payloads[1]["model_outputs"], audio_r1)
     torch.testing.assert_close(payloads[2]["model_outputs"], audio_r2)
 
-    # Sparse index 1 with a 1-element list must drop the key instead of shipping index 0.
-    mm_short = {
-        "model_outputs": [audio_r1],
+    # A sparse field whose length disagrees with meta.req_id must be omitted for
+    # EVERY request in the step (never routing a remaining row to index 0), while
+    # preserving independently valid shared metadata such as scalar sr.
+    mm_misaligned = {
+        "model_outputs": bad_outputs,
         "sr": sr,
         "meta": {"req_id": ["r1", "r2"], "sparse_audio": ["1"]},
     }
     caplog.clear()
     with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_ar_model_runner"):
         if async_chunk:
-            _, short_payloads = OmniARModelRunner._build_async_chunk_outputs_from_mm(
-                mm_short,
+            _, bad_payloads = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+                mm_misaligned,
                 q_loc,
                 counts,
                 3,
@@ -1426,23 +1436,152 @@ def test_sparse_audio_uses_sparse_index_and_drops_out_of_range_keys(async_chunk,
                 req_ids=["r0", "r1", "r2"],
                 engine_output_type="audio",
             )
-            assert short_payloads is not None
+            assert bad_payloads is not None
+            assert bad_payloads[0] is None
         else:
-            short_payloads = OmniARModelRunner._build_pooler_output_from_cpu(
+            bad_payloads = OmniARModelRunner._build_pooler_output_from_cpu(
                 None,
-                mm_short,
+                mm_misaligned,
                 q_loc,
                 counts,
                 3,
                 req_ids=["r0", "r1", "r2"],
                 engine_output_type="audio",
             )
+            assert bad_payloads[0] == {}
 
-    assert short_payloads[1] is not None and short_payloads[2] is not None
-    torch.testing.assert_close(short_payloads[1]["model_outputs"], audio_r1)
-    assert "model_outputs" not in short_payloads[2]
-    torch.testing.assert_close(short_payloads[2]["sr"], sr)
-    assert any("model_outputs" in record.getMessage() and "r2" in record.getMessage() for record in caplog.records)
+    for idx in (1, 2):
+        assert bad_payloads[idx] is not None
+        assert "model_outputs" not in bad_payloads[idx]
+        torch.testing.assert_close(bad_payloads[idx]["sr"], sr)
+    matching = [record for record in caplog.records if "model_outputs" in record.getMessage()]
+    assert len(matching) == 1
+
+
+@pytest.mark.parametrize("async_chunk", [False, True])
+@pytest.mark.cpu
+def test_sparse_audio_mismatch_preserves_aligned_siblings_and_skips_invalid_declaration(
+    monkeypatch, async_chunk, caplog
+) -> None:
+    """Valid sparse sibling lists survive a mismatched field; invalid markers log no list error."""
+    from vllm_omni.worker import sparse_audio
+
+    audio_r1 = torch.full((4,), 1.0)
+    audio_r2 = torch.full((4,), 2.0)
+    sr = torch.tensor(22050, dtype=torch.int32)
+    q_loc = np.array([0, 1, 2, 3])
+    counts = np.array([1, 1, 1])
+
+    mm_partial = {
+        "model_outputs": [audio_r1, audio_r2],
+        "sr": [sr, sr],
+        "meta": {"req_id": ["r1", "r2"], "sparse_audio": ["1"], "truncated": [0]},
+    }
+    with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_ar_model_runner"):
+        if async_chunk:
+            inter, client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+                mm_partial,
+                q_loc,
+                counts,
+                3,
+                3,
+                req_ids=["r0", "r1", "r2"],
+                engine_output_type="audio",
+            )
+            assert inter is None
+            assert client is not None and client[0] is None
+            payloads = client
+        else:
+            payloads = OmniARModelRunner._build_pooler_output_from_cpu(
+                None,
+                mm_partial,
+                q_loc,
+                counts,
+                3,
+                req_ids=["r0", "r1", "r2"],
+                engine_output_type="audio",
+            )
+            assert payloads[0] == {}
+
+    assert payloads[1] is not None and payloads[2] is not None
+    torch.testing.assert_close(payloads[1]["model_outputs"], audio_r1)
+    torch.testing.assert_close(payloads[2]["model_outputs"], audio_r2)
+    torch.testing.assert_close(payloads[1]["sr"], sr)
+    torch.testing.assert_close(payloads[2]["sr"], sr)
+    assert "meta.truncated" not in payloads[1] and "meta.truncated" not in payloads[2]
+    assert len([r for r in caplog.records if "meta.truncated" in r.getMessage()]) == 1
+
+    # Row count must match the declared meta.req_id count even when only one
+    # declared ID is in the current batch.
+    mm_declared_count = {
+        "model_outputs": [audio_r2],
+        "sr": sr,
+        "meta": {"req_id": ["r1", "r_other"], "sparse_audio": ["1"]},
+    }
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_ar_model_runner"):
+        if async_chunk:
+            _, declared_payloads = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+                mm_declared_count,
+                q_loc,
+                counts,
+                3,
+                3,
+                req_ids=["r0", "r1", "r2"],
+                engine_output_type="audio",
+            )
+            assert declared_payloads is not None
+            assert declared_payloads[0] is None and declared_payloads[2] is None
+        else:
+            declared_payloads = OmniARModelRunner._build_pooler_output_from_cpu(
+                None,
+                mm_declared_count,
+                q_loc,
+                counts,
+                3,
+                req_ids=["r0", "r1", "r2"],
+                engine_output_type="audio",
+            )
+            assert declared_payloads[0] == {} and declared_payloads[2] == {}
+    assert declared_payloads[1] is not None
+    assert "model_outputs" not in declared_payloads[1]
+    torch.testing.assert_close(declared_payloads[1]["sr"], sr)
+    assert len([r for r in caplog.records if "model_outputs" in r.getMessage()]) == 1
+
+    # Invalid sparse marker fails closed at routing without spurious list-length errors.
+    monkeypatch.setattr(sparse_audio, "_logged_offenders", set())
+    monkeypatch.setattr(sparse_audio, "_fail_closed_last_log_at", None)
+    monkeypatch.setattr(sparse_audio, "_fail_closed_suppressed", 0)
+    mm_invalid = {
+        "model_outputs": [audio_r1],
+        "sr": sr,
+        "meta": {"req_id": ["r1"], "sparse_audio": torch.tensor([1, 1])},
+    }
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_ar_model_runner"):
+        if async_chunk:
+            inter_bad, client_bad = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+                mm_invalid,
+                q_loc,
+                counts,
+                3,
+                3,
+                req_ids=["r0", "r1", "r2"],
+                engine_output_type="audio",
+            )
+            assert inter_bad is None and client_bad is None
+        else:
+            bad_rows = OmniARModelRunner._build_pooler_output_from_cpu(
+                None,
+                mm_invalid,
+                q_loc,
+                counts,
+                3,
+                req_ids=["r0", "r1", "r2"],
+                engine_output_type="audio",
+            )
+            assert bad_rows == [{}, {}, {}]
+    assert not [record for record in caplog.records if record.name == "vllm_omni.worker.omni_ar_model_runner"]
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])

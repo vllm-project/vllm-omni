@@ -972,7 +972,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
             batch_req_ids,
             engine_output_type,
         )
-        payload_mm = _without_sparse_audio_protocol(mm_cpu)
+        payload_mm, expected_list_len = _prepare_pooler_payload_mm(
+            mm_cpu,
+            num_reqs=num_reqs,
+            sparse_mm_index=sparse_mm_index,
+            audio_sparse_output=audio_sparse_output,
+        )
         pooler: list[dict[str, Any]] = []
         for i in range(num_reqs):
             req_id = batch_req_ids[i] if batch_req_ids is not None and i < len(batch_req_ids) else None
@@ -998,6 +1003,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     padded_total_tokens=padded_total_tokens,
                     owned_snapshot=owned_snapshot,
                     strict_list_index=audio_sparse_output,
+                    expected_list_len=expected_list_len,
                     req_id=req_id,
                     payload_key=k,
                 )
@@ -1034,7 +1040,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
             batch_req_ids,
             engine_output_type,
         )
-        payload_mm = _without_sparse_audio_protocol(mm_outputs)
+        payload_mm, expected_list_len = _prepare_pooler_payload_mm(
+            mm_outputs,
+            num_reqs=num_reqs,
+            sparse_mm_index=sparse_mm_index,
+            audio_sparse_output=audio_sparse_output,
+        )
         inter_stage_list: list[dict[str, Any] | None] = []
         client_mm_list: list[dict[str, Any] | None] = []
         for i in range(num_reqs):
@@ -1056,6 +1067,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     total_tokens=total_tokens,
                     padded_total_tokens=padded_total_tokens,
                     strict_list_index=audio_sparse_output,
+                    expected_list_len=expected_list_len,
                     req_id=req_id,
                     payload_key=key,
                 )
@@ -1250,6 +1262,82 @@ def _merge_payload_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[st
 _MISALIGNED_POOLER_VALUE = object()
 
 
+def _filter_aligned_pooler_lists(
+    value: Any,
+    *,
+    expected_list_len: int,
+    strict_list_index: bool,
+    payload_key: str | None = None,
+) -> Any:
+    """Validate batch-level per-request list lengths before slicing.
+
+    A batch-level list whose length disagrees with ``expected_list_len`` (other
+    than explicitly declared dense shared singletons) cannot be unambiguously
+    assigned to any request: omit that field for the whole step so a dropped
+    leading row can never leak into an earlier request, while preserving
+    independently valid shared metadata and aligned fields.
+    """
+    if isinstance(value, dict):
+        if not value:
+            return value
+        filtered: dict[Any, Any] = {}
+        changed = False
+        for key, item in value.items():
+            sub_key = f"{payload_key}.{key}" if payload_key else str(key)
+            checked = _filter_aligned_pooler_lists(
+                item,
+                expected_list_len=expected_list_len,
+                strict_list_index=strict_list_index,
+                payload_key=sub_key,
+            )
+            if checked is _MISALIGNED_POOLER_VALUE:
+                changed = True
+            else:
+                if checked is not item:
+                    changed = True
+                filtered[key] = checked
+        if not filtered:
+            return _MISALIGNED_POOLER_VALUE
+        return filtered if changed else value
+    if isinstance(value, list):
+        if len(value) == expected_list_len:
+            return value
+        if not strict_list_index and len(value) == 1 and payload_key in SHARED_SINGLETON_PAYLOAD_KEYS:
+            return value
+        logger.error(
+            "Multimodal payload list misaligned for key %s: expected %d entries%s, "
+            "got %d; omitting field for this step.",
+            payload_key or "<unknown>",
+            expected_list_len,
+            " (sparse meta.req_id)" if strict_list_index else "",
+            len(value),
+        )
+        return _MISALIGNED_POOLER_VALUE
+    return value
+
+
+def _prepare_pooler_payload_mm(
+    mm_outputs: dict[str, Any],
+    *,
+    num_reqs: int,
+    sparse_mm_index: dict[str, int],
+    audio_sparse_output: bool,
+) -> tuple[dict[str, Any], int]:
+    """Strip sparse protocol keys and omit step-misaligned batch lists."""
+    payload_mm = _without_sparse_audio_protocol(mm_outputs)
+    if num_reqs <= 0 or (audio_sparse_output and not sparse_mm_index):
+        return payload_mm, 0
+    expected_list_len = len(sparse_mm_index) if audio_sparse_output else num_reqs
+    checked_mm = _filter_aligned_pooler_lists(
+        payload_mm,
+        expected_list_len=expected_list_len,
+        strict_list_index=audio_sparse_output,
+    )
+    if not isinstance(checked_mm, dict):
+        return {}, expected_list_len
+    return checked_mm, expected_list_len
+
+
 def _slice_pooler_value(
     value: Any,
     *,
@@ -1261,6 +1349,7 @@ def _slice_pooler_value(
     request_scoped: bool = False,
     owned_snapshot: bool = False,
     strict_list_index: bool = False,
+    expected_list_len: int | None = None,
     req_id: str | None = None,
     payload_key: str | None = None,
 ) -> Any:
@@ -1285,6 +1374,7 @@ def _slice_pooler_value(
                 request_scoped=request_scoped,
                 owned_snapshot=owned_snapshot,
                 strict_list_index=strict_list_index,
+                expected_list_len=expected_list_len,
                 req_id=req_id,
                 payload_key=sub_key,
             )
@@ -1294,12 +1384,33 @@ def _slice_pooler_value(
             return _MISALIGNED_POOLER_VALUE
         return out
     if isinstance(value, list):
-        if not value:
-            return []
         # Lists at the batch level contain request-owned payloads. Their
         # tensors use local axes even when a size coincides with batch tokens.
         if request_scoped:
+            if not value:
+                return []
             values = value
+        elif expected_list_len is not None:
+            if len(value) == expected_list_len and 0 <= req_index < len(value):
+                values = [value[req_index]]
+            elif not strict_list_index and len(value) == 1 and payload_key in SHARED_SINGLETON_PAYLOAD_KEYS:
+                # Explicitly declared shared passthrough fields wrap request-invariant
+                # tensors in a singleton list so token-axis slicing does not trigger
+                # at total_tokens == 1. Request-owned singletons never broadcast.
+                values = [value[0]]
+            else:
+                logger.error(
+                    "Multimodal payload list misaligned for request %s: expected %d entries, "
+                    "got %d (index %d); dropping key %s.",
+                    req_id or f"row-{req_index}",
+                    expected_list_len,
+                    len(value),
+                    req_index,
+                    payload_key or "<unknown>",
+                )
+                return _MISALIGNED_POOLER_VALUE
+        elif not value:
+            return []
         elif 0 <= req_index < len(value):
             values = [value[req_index]]
         elif not strict_list_index and len(value) == 1 and payload_key in SHARED_SINGLETON_PAYLOAD_KEYS:
