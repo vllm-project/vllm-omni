@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import janus
 import pytest
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.engine import orchestrator as orchestrator_module
 from vllm_omni.engine.async_engine_utils import OutputQueueSink
@@ -25,6 +26,8 @@ from vllm_omni.engine.messages import ShutdownRequestMessage
 from vllm_omni.engine.orchestrator import (
     _event_driven_orch_enabled,
 )
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.outputs import OmniRequestOutput
 
 from .test_orchestrator import (
     FakeOutputProcessor,
@@ -33,6 +36,7 @@ from .test_orchestrator import (
     RecordingOutputProcessor,
     _build_harness,
     _build_request_output,
+    _build_stage_pools,
     _engine_core_outputs,
     _enqueue_add_request,
     _get_output_message,
@@ -140,6 +144,57 @@ async def test_reader_reconcile_picks_up_swapped_client(orchestrator_factory) ->
         assert output_msg.finished is True
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
+async def test_replacement_serves_after_old_client_queues_death(stage_type, orchestrator_factory, monkeypatch) -> None:
+    request_id = "after-replacement"
+    output_type = "text" if stage_type == "llm" else "image"
+    old = FakeStageClient(stage_type=stage_type, final_output=True, final_output_type=output_type)
+    new = FakeStageClient(stage_type=stage_type, final_output=True, final_output_type=output_type)
+    processor = FakeOutputProcessor(request_outputs=[_build_request_output(request_id, token_ids=[3], finished=True)])
+    pools = _build_stage_pools([[old]], output_processors=[processor])
+    pool = pools[0]
+
+    def fail_read():
+        asyncio.get_running_loop().call_soon(lambda: pool.add_client("new", new, replica_id=0))
+        raise EngineDeadError("old replica died")
+
+    async def fail_llm_read():
+        fail_read()
+
+    monkeypatch.setattr(old, "get_output_async", fail_llm_read)
+    monkeypatch.setattr(old, "get_diffusion_output_nowait", fail_read)
+    fixture = orchestrator_factory([old], stage_pools=pools)
+    try:
+        await _wait_for(lambda: pool.clients[0] is not old)
+        assert pool.clients[0] is new
+        prompt = (
+            SimpleNamespace(request_id=request_id, prompt_token_ids=[1]) if stage_type == "llm" else {"prompt": "draw"}
+        )
+        params = _sampling_params() if stage_type == "llm" else OmniDiffusionSamplingParams()
+        await _enqueue_add_request(
+            fixture,
+            request_id=request_id,
+            prompt=prompt,
+            original_prompt={"prompt": "draw"},
+            sampling_params_list=[params],
+            final_stage_id=0,
+        )
+        await _wait_for(lambda: len(new.add_request_calls) == 1)
+        if stage_type == "llm":
+            new.push_engine_core_outputs(_engine_core_outputs(request_id, 1.0))
+        else:
+            new.push_diffusion_output(
+                OmniRequestOutput.from_diffusion(request_id=request_id, images=[], final_output_type="image")
+            )
+        msg = await _get_output_message(fixture)
+        assert msg.request_id == request_id
+        assert msg.finished
+        assert new.shutdown_calls == 0
+    finally:
+        await _shutdown_orchestrator(fixture)
 
 
 @pytest.mark.asyncio
