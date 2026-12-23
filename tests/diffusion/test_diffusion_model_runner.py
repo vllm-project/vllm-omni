@@ -1025,6 +1025,10 @@ def test_compile_strategy_respects_granularity(monkeypatch, granularity):
         compile_calls.append(options)
         return forward
 
+    # The expected kwargs are platform-independent; XPU would add its inductor options.
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "get_inductor_compile_options", lambda: {})
     monkeypatch.setattr(torch, "compile", compile_forward)
     DiffusionModelRunner._compile_transformer(runner, "transformer")
     assert model._attention_strategy_runner.compiled
