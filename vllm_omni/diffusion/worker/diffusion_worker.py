@@ -2200,6 +2200,9 @@ class WorkerProc:
         # Step-execution async path: offload D2H + SHM packing for finished
         # requests carrying device-resident tensors onto the background thread
         # so the worker main loop can start the next step immediately.
+        # Keep playback-controlled streaming outputs inline so DiffusionEngine
+        # can validate output_nbytes, update retained-byte accounting, and track
+        # the outstanding terminal chunk acknowledgement synchronously.
         if (
             self.od_config.step_execution
             and self._async_output_queue is not None
@@ -2209,6 +2212,8 @@ class WorkerProc:
             for ro in output.runner_outputs:
                 if (
                     ro.finished
+                    and ro.streaming_media_duration <= 0
+                    and ro.streaming_next_media_duration <= 0
                     and isinstance(ro.result, DiffusionOutput)
                     and ro.result.error is None
                     and not ro.result.aborted

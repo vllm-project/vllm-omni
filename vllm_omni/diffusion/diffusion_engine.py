@@ -1494,36 +1494,44 @@ class DiffusionEngine:
         for request_id in scheduled_request_ids:
             req_output = runner_output.get_request_output(request_id)
             playback = (self._streaming_playback or {}).get(request_id)
-            if playback is not None and req_output is not None and req_output.result is not None:
-                result = req_output.result
-                if not result.error and not result.aborted:
-                    output_bytes = result.output_nbytes()
-                    violation = None
-                    if output_bytes > playback.max_output_bytes:
-                        violation = "Decoded streaming output exceeds streaming_max_output_bytes"
-                    elif req_output.streaming_next_media_duration > playback.buffer_seconds:
-                        violation = "streaming_buffer_seconds must fit a complete media chunk"
-                    if violation is not None:
-                        self.scheduler.finish_requests(request_id, DiffusionRequestStatus.FINISHED_ERROR)
-                        self._cleanup_stepwise_requests([request_id])
-                        self._remove_diffusion_kv_requests([request_id])
-                        req_output.result = DiffusionOutput(error=violation)
-                        finished_ids.add(request_id)
-                    else:
-                        with self._cv:
-                            playback.generated_seconds += req_output.streaming_media_duration
-                            playback.next_media_duration = req_output.streaming_next_media_duration
-                            if req_output.streaming_media_duration > 0 and playback.boundary_at is not None:
-                                playback.next_ready_at = playback.boundary_at + req_output.streaming_media_duration
-                                playback.pending_boundary = True
-                            playback.outstanding_chunk = result.chunk_index
-                            playback.retained_bytes = output_bytes
-                            playback.finished = request_id in finished_ids
-                            result.streaming_metrics = {
-                                "lead_seconds": playback.generated_seconds - playback.played_seconds,
-                                "wait_seconds": playback.wait_seconds,
-                                "retained_bytes": output_bytes,
-                            }
+            if playback is not None and req_output is not None:
+                if req_output.result is None and req_output.async_output_id is not None:
+                    materialized = self._materialize_async_diffusion_output(
+                        DiffusionOutput(async_output_id=req_output.async_output_id)
+                    )
+                    materialized.async_output_id = None
+                    req_output.result = materialized
+                    req_output.async_output_id = None
+                if req_output.result is not None:
+                    result = req_output.result
+                    if not result.error and not result.aborted:
+                        output_bytes = result.output_nbytes()
+                        violation = None
+                        if output_bytes > playback.max_output_bytes:
+                            violation = "Decoded streaming output exceeds streaming_max_output_bytes"
+                        elif req_output.streaming_next_media_duration > playback.buffer_seconds:
+                            violation = "streaming_buffer_seconds must fit a complete media chunk"
+                        if violation is not None:
+                            self.scheduler.finish_requests(request_id, DiffusionRequestStatus.FINISHED_ERROR)
+                            self._cleanup_stepwise_requests([request_id])
+                            self._remove_diffusion_kv_requests([request_id])
+                            req_output.result = DiffusionOutput(error=violation)
+                            finished_ids.add(request_id)
+                        else:
+                            with self._cv:
+                                playback.generated_seconds += req_output.streaming_media_duration
+                                playback.next_media_duration = req_output.streaming_next_media_duration
+                                if req_output.streaming_media_duration > 0 and playback.boundary_at is not None:
+                                    playback.next_ready_at = playback.boundary_at + req_output.streaming_media_duration
+                                    playback.pending_boundary = True
+                                playback.outstanding_chunk = result.chunk_index
+                                playback.retained_bytes = output_bytes
+                                playback.finished = request_id in finished_ids
+                                result.streaming_metrics = {
+                                    "lead_seconds": playback.generated_seconds - playback.played_seconds,
+                                    "wait_seconds": playback.wait_seconds,
+                                    "retained_bytes": output_bytes,
+                                }
             if request_id in finished_ids:
                 # This entire request is finished (this is the last chunk)
                 self._emit_finished_request(
