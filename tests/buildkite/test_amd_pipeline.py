@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1558
+R2_01_EXPECTED_COUNT = 1559
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -787,6 +787,28 @@ def test_nightly_units_promotion_execution_guard(
     )
 
 
+def test_rocm_fp8_v4_long_selection() -> None:
+    step = _find_step("ROCm FP8 - AITER MHA v4 long context", AMD_NIGHTLY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
+    dependencies = _load_yaml(AMD_SOURCE_DEPENDENCIES)["source_file_dependencies"]
+    assert "rocm_fp8_long_context" in step["source_file_dependencies"]
+    assert "tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_long.py" in dependencies["rocm_fp8_long_context"]
+    assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "full_model"
+    assert split(step["commands"][-1]) == [
+        "bash",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        "1",
+        "2",
+        "30m",
+        "rocm-fp8-v4-long",
+        "tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_long.py",
+        "-m",
+        "full_model and diffusion and rocm and MI325 and cards_1",
+    ]
+    assert step["artifact_paths"] == ["artifacts/rocm-fp8-v4-long/**/*"]
+
+
 def test_pi05_nightly_collection_guard_uses_the_runtime_selector_and_fails_closed(tmp_path: Path) -> None:
     step = _find_step("Simple · Pi0.5 CPU Test", AMD_NIGHTLY_PIPELINE)
     collect_command = next(command for command in step["commands"] if "--collect-only" in command)
@@ -856,7 +878,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        252,
+        264,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -960,6 +982,25 @@ def test_migrated_amd_gpu_jobs_select_exact_rocm_collections() -> None:
         assert collect_argv[bash_at + 2] == str(expected_count)
         if "Shard %N/%t" in label:
             assert '$${BUILDKITE_PARALLEL_JOB:-0}" == "0"' in collect_commands[0]
+
+
+def test_rocm_fp8_dispatch_selection() -> None:
+    step = _find_step("ROCm FP8 - FlashAttention dispatch", AMD_READY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
+    assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "core_model"
+    assert split(step["commands"][-1]) == [
+        "bash",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        "1",
+        "18",
+        "30m",
+        "rocm-fp8-dispatch",
+        "tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py",
+        "-m",
+        "core_model and diffusion and rocm and MI325 and cards_1",
+    ]
+    assert step["artifact_paths"] == ["artifacts/rocm-fp8-dispatch/**/*"]
 
 
 def test_diffusion_model_ready_excludes_platform_only_collection() -> None:
@@ -1183,6 +1224,25 @@ def test_longcat_image_edit_tiny_diffusion_has_cold_start_headroom() -> None:
     longcat_edit_settings = settings_source.split('"LongCatImageEditPipeline":', 1)[1].split('"FluxPipeline":', 1)[0]
 
     assert "offline_init_timeout_s=900" in longcat_edit_settings
+
+
+def test_rocm_fp8_v4_rotation_selection() -> None:
+    step = _find_step("ROCm FP8 - AITER QK rotation", AMD_READY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
+    assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "core_model"
+    assert split(step["commands"][-1]) == [
+        "bash",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        "1",
+        "3",
+        "30m",
+        "rocm-fp8-v4-rotation",
+        "tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_rotation.py",
+        "-m",
+        "core_model and diffusion and rocm and MI325 and cards_1",
+    ]
+    assert step["artifact_paths"] == ["artifacts/rocm-fp8-v4-rotation/**/*"]
 
 
 def test_wan_sdpa_alignment_cpu_case_stays_shared_and_cuda_kernel_stays_nvidia() -> None:
@@ -1453,6 +1513,25 @@ def test_ready_jobs_restore_bf16_aiter_module_without_publishing(label: str, pyt
     assert all("VLLM_ROCM_USE_AITER=0" not in command for command in step["commands"])
 
 
+def test_rocm_fp8_v4_dense_selection() -> None:
+    step = _find_step("ROCm FP8 - AITER MHA v4 dense", AMD_READY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
+    assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "core_model"
+    assert split(step["commands"][-1]) == [
+        "bash",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        "1",
+        "6",
+        "30m",
+        "rocm-fp8-v4-dense",
+        "tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8.py",
+        "-m",
+        "core_model and diffusion and rocm and MI325 and cards_1",
+    ]
+    assert step["artifact_paths"] == ["artifacts/rocm-fp8-v4-dense/**/*"]
+
+
 def test_ready_flashattention_publishes_bf16_aiter_module_on_success() -> None:
     step = _find_step("ROCm · FlashAttention/AITER GPU Coverage", AMD_READY_PIPELINE)
     pytest_commands = [command for command in step["commands"] if "pytest" in command]
@@ -1544,7 +1623,7 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
             "Blocking",
             [
                 "tests/e2e/offline_inference/test_yue2.py",
-                "13",
+                "11",
                 "tts",
                 "rocm-tts-full-model-additions",
                 "tests/e2e/online_serving/test_chatterbox_expansion.py",
@@ -2584,6 +2663,8 @@ def test_bagel_online_weekly_has_exact_rocm_owners() -> None:
     assert expansion.count("init_timeout=BAGEL_COLD_INIT_TIMEOUT_S") == 9
     multi_replica = Path("tests/e2e/online_serving/test_bagel_multi_replicas.py").read_text(encoding="utf-8")
     assert '@hardware_test(res={"cuda": "H100", "rocm": "MI300"}, num_cards=4)' in multi_replica
+    assert "stage_init_timeout=1800" in multi_replica
+    assert "init_timeout=2400" in multi_replica
 
 
 _BAGEL_OFFLINE_WEEKLY_NODES = (
@@ -6249,6 +6330,7 @@ _WORKER_ONE_CARD_NODES = (
     "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[False]",
     "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[True]",
     "tests/worker/test_talker_cuda_graph.py::test_narrow_metadata_group_refresh_and_cache_reuse_cuda",
+    "tests/worker_v2/test_eager_frame_kernels.py::test_settled_decode_reuses_startup_kernel",
     "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]",
     "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]",
     "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]",
@@ -6287,7 +6369,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     ]
     assert command.count('--run-level "core_model"') == 2
     assert quoted == _WORKER_ONE_CARD_NODES
-    assert len(_WORKER_ONE_CARD_NODES) == 16
+    assert len(_WORKER_ONE_CARD_NODES) == 17
     for path in _WORKER_ONE_CARD_FILES:
         assert sum(node.startswith(path + "::") for node in quoted) >= 1
         assert command.count(f"\n  {path} \\\n") == 2
@@ -6296,7 +6378,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
         assert "MI325" not in Path(path).read_text(encoding="utf-8")
     assert "diff -u /tmp/worker-ready-expected.txt" in command
     assert "--junitxml=" in command
-    assert "Expected exactly 16 executed one-card worker GPU tests" in command
+    assert "Expected exactly 17 executed one-card worker GPU tests" in command
     assert "pytest.log" not in command
     assert "pytest-summary.txt" not in command
     assert "PIPESTATUS" not in command
@@ -6312,7 +6394,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     assert talker.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 2
     eager = Path("tests/worker_v2/test_eager_frame_kernels.py").read_text(encoding="utf-8")
     assert eager.count('res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1') == 3
-    assert eager.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 4
+    assert eager.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 5
 
     r2_01 = _find_step(
         "ROCm · Model Executor GPU Coverage (R2-01) · Shard %N/%t",
@@ -6504,6 +6586,7 @@ def test_pause_keep_two_ranks_ready_pins_the_mi325_node() -> None:
     assert "timeout --signal=TERM --kill-after=1m 30m" in command
     assert "export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=1200" in command
     assert "VLLM_ROCM_USE_AITER=0" not in command
+    _assert_build_scoped_aiter_mha_cache(step, "test_pause_keep_two_ranks.py", publishes=False)
     assert _marker_expressions(step) == [
         _PAUSE_KEEP_READY_MARKER,
         _PAUSE_KEEP_READY_MARKER,
@@ -6938,7 +7021,7 @@ def test_device_reduction_ready_renders_blocking() -> None:
     [
         (
             "ROCm · One-Card Worker GPU Test",
-            "Expected exactly 16 executed one-card worker GPU tests",
+            "Expected exactly 17 executed one-card worker GPU tests",
         ),
         (
             "ROCm · One-Card Worker Copy Test",
@@ -7201,9 +7284,9 @@ class _JunitGuardJob:
             command_fragment="pytest -s -v",
         ),
         _JunitGuardJob(
-            expected_tests=16,
+            expected_tests=17,
             step_label="ROCm · One-Card Worker GPU Test",
-            expected_message="Expected exactly 16 executed one-card worker GPU tests",
+            expected_message="Expected exactly 17 executed one-card worker GPU tests",
             artifact_env="WORKER_READY_ARTIFACT_DIR",
             job_id_prefix="worker-ready-guard",
             pipeline_path=AMD_READY_PIPELINE,
