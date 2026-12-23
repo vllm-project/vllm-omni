@@ -19,8 +19,10 @@ TESTS = Path(__file__).resolve().parent
 
 def _node() -> str:
     node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node.js is required for the vLive browser demo tests")
+    # Older versions lack mock timers, or fail in them when the page clears a timer that isn't set.
+    checks = "require('node:test').mock.timers.enable({ apis: ['setTimeout'] }); clearTimeout(null);"
+    if node is None or subprocess.run([node, "-e", checks], capture_output=True).returncode:
+        pytest.skip("The vLive browser demo tests need a recent Node.js (20.18 or 22 LTS)")
     assert node is not None
     return node
 
