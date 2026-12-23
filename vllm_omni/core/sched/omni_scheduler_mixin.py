@@ -38,7 +38,7 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import (
     OmniSchedulingCoordinator,
     uses_full_payload_input_coordinator,
     uses_native_mrv2_data_plane,
-    uses_native_qwen3_omni_resumable,
+    uses_native_resumable_speech,
 )
 from vllm_omni.core.sched.output import (
     OmniChunkCommit,
@@ -392,7 +392,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         # prompt from the token stream, which cannot rebuild that state.
         self.recompute_preemption_fails = getattr(model_config, "recompute_preemption", "allow") == "fail"
         self._native_data_plane = uses_native_mrv2_data_plane(model_config)
-        self._native_resumable = uses_native_qwen3_omni_resumable(model_config)
+        self._native_resumable = uses_native_resumable_speech(model_config)
         self._pending_chunk_commits: list[OmniChunkCommit] = []
         self._resume_chunk_receivers: set[str] = set()
         self.chunk_transfer_adapter = (
@@ -1613,6 +1613,9 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         cudagraph_stats: CUDAGraphStat | None,
         perf_stats: PerfStats | None,
     ) -> None:
+        pending = getattr(self, "_pending_kv_connector_stats", None)
+        if pending is not None:
+            kv_connector_stats = pending.aggregate(kv_connector_stats) if kv_connector_stats is not None else pending
         stats = self.make_stats(
             spec_decoding_stats,
             kv_connector_stats,
@@ -1620,7 +1623,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             perf_stats,
         )
         if stats is None:
+            self._pending_kv_connector_stats = (
+                kv_connector_stats if kv_connector_stats is not None and self.collect_stats else None
+            )
             return
+        self._pending_kv_connector_stats = None
         if (output := next(iter(engine_core_outputs.values()), None)) is None:
             engine_core_outputs[0] = output = EngineCoreOutputs()
         output.scheduler_stats = stats

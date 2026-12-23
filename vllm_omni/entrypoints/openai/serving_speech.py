@@ -10,7 +10,6 @@ import json
 import math
 import os
 import re
-import struct
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -43,7 +42,7 @@ from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.stage_config import StagePipelineConfig
-from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, StreamingAudioResampler
+from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, StreamingAudioResampler, create_wav_header
 from vllm_omni.entrypoints.openai.errors import InvalidPresetVoiceReferenceError, InvalidVoiceReferenceError
 from vllm_omni.entrypoints.openai.protocol.audio import (
     AudioResponse,
@@ -229,47 +228,6 @@ def _coerce_sample_rate(value: object) -> int | None:
     if hasattr(value, "item"):
         value = value.item()
     return int(cast(int | float | str, value))
-
-
-def _create_wav_header(sample_rate: int, num_channels: int = 1, bits_per_sample: int = 16) -> bytes:
-    """Create a WAV header with placeholder size values for streaming.
-
-    Uses 0xFFFFFFFF as placeholder for data size fields, which is accepted
-    by most audio clients and matches OpenAI's streaming WAV implementation.
-
-    Args:
-        sample_rate: Audio sample rate in Hz
-        num_channels: Number of audio channels (1 for mono, 2 for stereo)
-        bits_per_sample: Bits per sample (typically 16)
-
-    Returns:
-        44-byte WAV header as bytes
-    """
-    byte_rate = sample_rate * num_channels * bits_per_sample // 8
-    block_align = num_channels * bits_per_sample // 8
-
-    # Use 0xFFFFFFFF as placeholder for unknown size (streaming)
-    placeholder_size = 0xFFFFFFFF
-
-    # ref https://docs.fileformat.com/audio/wav/
-    header = struct.pack(
-        "<4sI4s4sIHHIIHH4sI",
-        b"RIFF",  # ChunkID
-        placeholder_size,  # ChunkSize (placeholder)
-        b"WAVE",  # Format
-        b"fmt ",  # Subchunk1ID
-        16,  # Subchunk1Size (16 for PCM)
-        1,  # AudioFormat (1 for PCM)
-        num_channels,  # NumChannels
-        sample_rate,  # SampleRate
-        byte_rate,  # ByteRate
-        block_align,  # BlockAlign
-        bits_per_sample,  # BitsPerSample
-        b"data",  # Subchunk2ID
-        placeholder_size,  # Subchunk2Size (placeholder)
-    )
-
-    return header
 
 
 def _infer_audio_num_channels(audio: np.ndarray) -> int:
@@ -2089,7 +2047,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                     # For WAV format, emit header before first audio chunk
                     if response_format == "wav" and first_chunk:
                         num_channels = _infer_audio_num_channels(np.asarray(chunk_np))
-                        wav_header = _create_wav_header(
+                        wav_header = create_wav_header(
                             sample_rate=output_sample_rate,
                             num_channels=num_channels,
                             bits_per_sample=16,
@@ -2169,7 +2127,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                     output_sample_rate = target_sample_rate or sample_rate_val
                     wav_header = None
                     if response_format == "wav" and first_chunk:
-                        wav_header = _create_wav_header(
+                        wav_header = create_wav_header(
                             sample_rate=output_sample_rate,
                             num_channels=1,
                             bits_per_sample=16,
@@ -2467,18 +2425,11 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
         request_id = request_id or f"speech-{random_uuid()}"
 
-        # If this is a streaming request with real async chunks, we need to
-        # coerce cumulative outputs to delta outputs; this ensures we don't
-        # emit redundant MM data & drain after emitting. Qwen3-TTS full-payload
-        # (async_chunk=False) has no incremental audio chunks, so keep
-        # FINAL_ONLY semantics and let the streaming response send the final
-        # waveform once. Scoped to qwen3_tts: other async_chunk=False models
-        # keep the DELTA coercion they stream with today.
         # list() makes a copy to avoid mutating the params.
         sampling_params_list = list(self.engine_client.default_sampling_params_list)
         async_chunk = getattr(self.model_config, "async_chunk", True)
-        qwen3_full_payload = self._tts_model_type == "qwen3_tts" and not bool(async_chunk)
-        is_streaming_request = request.is_streaming() and not qwen3_full_payload
+        full_payload_tts = adapter is not None and adapter.sequential_full_payload and not bool(async_chunk)
+        is_streaming_request = request.is_streaming() and not full_payload_tts
         sampling_params_list = coerce_param_message_types(sampling_params_list, is_streaming_request)
 
         # Validate and normalize request-owned sampling before adapters build

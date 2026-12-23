@@ -10,7 +10,11 @@ import torch.nn.functional as F
 
 from tests.helpers.mark import hardware_marks
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
+]
 
 
 @pytest.fixture(autouse=True)
@@ -523,3 +527,75 @@ def test_refiner_cuda_graph_matches_eager_on_capture_and_replay(quantized: bool,
     assert torch.allclose(graphed1, eager1, atol=1e-2, rtol=1e-2)
     assert torch.allclose(graphed2, eager2, atol=1e-2, rtol=1e-2)
     assert not torch.equal(graphed1, graphed2)
+
+
+def _pack_w4a8_matrix(out_dim: int, in_dim: int, generator: torch.Generator, *, poison_tail: bool = False):
+    padded = (in_dim + 127) // 128 * 128
+    signed = torch.randint(-7, 8, (out_dim, padded), generator=generator, dtype=torch.int32)
+    groups = torch.randint(1, 17, (out_dim, padded // 16), generator=generator, dtype=torch.uint8)
+    nibbles = (signed.abs() + 8 * (signed < 0)).reshape(out_dim, -1, 128)
+    packed = (nibbles[..., :64] + 16 * nibbles[..., 64:]).reshape(out_dim, -1).to(torch.uint8)
+    channel = torch.rand(out_dim, generator=generator) * 0.002 + 2e-4
+    smooth = torch.rand(padded, generator=generator) + 0.25
+    if poison_tail and padded > in_dim:
+        smooth[in_dim:] = float("nan")
+    return packed, groups, channel, smooth
+
+
+@pytest.mark.parametrize(("k", "n"), [(128, 64), (153, 192), (4096, 256), (16320, 128)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_gelu_w4a8_linear_matches_eager_with_nan_smooth_tail(k: int, n: int, dtype: torch.dtype):
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import w4a8_linear
+    from vllm_omni.diffusion.models.vidu_s3.layers import W4A8Linear
+
+    def _unpack_ref(packed: torch.Tensor, gs: torch.Tensor, k_orig: int) -> torch.Tensor:
+        out_dim, padded_groups_2 = packed.shape
+        blocks = padded_groups_2 // 64
+        low = packed.view(out_dim, blocks, 64) & 0xF
+        high = (packed.view(out_dim, blocks, 64) >> 4) & 0xF
+        nibbles = torch.cat((low, high), dim=-1)
+        mag = (nibbles & 7).to(torch.int32)
+        signed = torch.where((nibbles & 8) != 0, -mag, mag)
+        scales = gs.to(torch.int32).repeat_interleave(16, dim=-1).view(out_dim, blocks, 128)
+        return (signed * scales).reshape(out_dim, blocks * 128)[:, :k_orig]
+
+    gen = torch.Generator().manual_seed(41)
+    layer = W4A8Linear(k, n, bias=True, dtype=dtype).to("cuda").eval().requires_grad_(False)
+    packed, gs, cs, smooth = _pack_w4a8_matrix(n, k, gen, poison_tail=True)
+    layer.weight.copy_(packed)
+    layer.group_scale.copy_(gs)
+    layer.channel_scale.copy_(cs)
+    layer.inv_smooth.copy_(smooth)
+    layer.bias.copy_(torch.randn(n, generator=gen, dtype=dtype) * 0.1)
+
+    m = 96 if k <= 153 else 8
+    x = (torch.randn((m, k), generator=gen) * 1.5).to("cuda", dtype)
+    w_int = _unpack_ref(packed.cpu(), gs.cpu(), k).to("cuda")
+    sm_valid = smooth[:k].to("cuda")
+
+    def _oracle(t: torch.Tensor, *, apply_gelu: bool) -> torch.Tensor:
+        t_in = F.gelu(t) if apply_gelu else t
+        scaled = t_in.float() * sm_valid
+        row_s = scaled.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) * (1.0 / 127.0)
+        q = (scaled / row_s).round().clamp(-127, 127).to(torch.int32)
+        out_f = (q.to(torch.float64) @ w_int.t().to(torch.float64)).float() * row_s * cs.to("cuda")[None, :]
+        return out_f.to(dtype)
+
+    tol = 1e-5 if dtype == torch.float32 else (1e-2 if dtype == torch.bfloat16 else 4e-3)
+    w_actual = w4a8_linear(x, layer.weight, layer.group_scale, layer.channel_scale, layer.inv_smooth)
+    torch.testing.assert_close(w_actual, _oracle(x, apply_gelu=False), rtol=tol, atol=tol)
+
+    x_3d = torch.randn((2, m, k * 2), generator=gen).to("cuda", dtype)[:, :, ::2]
+    x_3d[:, 1] = float("nan")
+    out_3d = w4a8_linear(x_3d, layer.weight, layer.group_scale, layer.channel_scale, layer.inv_smooth, apply_gelu=True)
+    assert out_3d.shape == (2, m, n)
+    assert torch.isfinite(out_3d[:, 0]).all()
+    torch.testing.assert_close(out_3d[:, 0], _oracle(x_3d[:, 0], apply_gelu=True), rtol=tol, atol=tol)
+
+    actual = layer.forward_gelu(x)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, _oracle(x, apply_gelu=True) + layer.bias, rtol=tol, atol=tol)
+    torch.testing.assert_close(actual, layer(F.gelu(x)), rtol=tol, atol=tol)
+
+    empty = layer.forward_gelu(x[:0])
+    assert empty.shape == (0, n) and empty.dtype == dtype

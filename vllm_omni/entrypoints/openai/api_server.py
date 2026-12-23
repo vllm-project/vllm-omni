@@ -80,7 +80,7 @@ from vllm.entrypoints.speech_to_text.transcription.serving import (
 from vllm.entrypoints.speech_to_text.translation.serving import (
     OpenAIServingTranslation,
 )
-from vllm.exceptions import VLLMClientError
+from vllm.exceptions import VLLMClientError, VLLMValidationError
 from vllm.logger import configure_logging_from_args, init_logger
 from vllm.renderers.chat_utils import ChatTemplateConfig, load_chat_template
 from vllm.renderers.online_derenderer import OnlineDerenderer
@@ -154,6 +154,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _supports_segmentation,
     _update_if_not_none,
 )
+from vllm_omni.entrypoints.openai.live.serving import init_live_app_state, serve_live_session
 from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, _parse_lora_requests
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
 from vllm_omni.entrypoints.openai.protocol.audio import (
@@ -163,6 +164,8 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
 )
 from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
 from vllm_omni.entrypoints.openai.protocol.images import (
+    _INT64_MAX,
+    _INT64_MIN,
     ImageData,
     ImageGenerationRequest,
     ImageGenerationResponse,
@@ -233,14 +236,18 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     VIDEO_SYNC_TIMEOUT_S,
     VideoRequestResources,
     _cleanup_video,
+    _delete_latent_source,
+    _latent_source_sweep,
     _lidar_storage_key,
     _parse_video_form,
     _persist_uploaded_reference,
     _run_video_generation_job,
     _status_code_for_video_failure,
+    _video_expiry,
     validate_latent_continuation_source,
     video_response_from_request,
 )
+from vllm_omni.entrypoints.openai.video.proxy_ingress import live_proxy_spec
 from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
     VIDEO_SEGMENTATION_MAX_BYTES,
     extract_video_segmentation,
@@ -248,6 +255,7 @@ from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
     supports_video_segmentation,
 )
 from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
+from vllm_omni.entrypoints.positronic import router as positronic_router
 from vllm_omni.entrypoints.serve import weight_transfer_api
 from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
 from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest
@@ -272,6 +280,7 @@ from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingName
 
 logger = init_logger(__name__)
 router = APIRouter()
+router.include_router(positronic_router)
 
 VIDEO_ABORT_TIMEOUT_S = ABORT_TIMEOUT_S
 
@@ -503,14 +512,6 @@ async def omni_run_server_worker(
 
         await omni_init_app_state(engine_client, app.state, args)
 
-        if os.getenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP") or os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP"):
-            if getattr(engine_client, "session_only", False):
-                logger.info("Skipping prefill precapture on the session-only frontend")
-            else:
-                from vllm_omni.platforms.npu.worker.prefill_startup import precapture_prefill
-
-                await precapture_prefill(engine_client, shared_dir=getattr(args, "_omni_api_server_shared_dir", None))
-
         # Complete the configured video request before serve_http can expose
         # /health or admit user traffic. Failure unwinds the engine context.
         video_warmup_request = getattr(args, "video_output_warmup", None)
@@ -540,8 +541,11 @@ async def omni_run_server_worker(
         shutdown_unsupported_routes(app, run_endpoint_restrictions())
 
         # Start background processes
-        await STORAGE_MANAGER.start(on_expire=VIDEO_STORE.remove_many)
+        await STORAGE_MANAGER.start(on_expire=_video_expiry(getattr(app.state, "openai_serving_video", None)))
         server_lifecycle.push_async_callback(STORAGE_MANAGER.stop)
+        await server_lifecycle.enter_async_context(
+            _latent_source_sweep(getattr(app.state, "openai_serving_video", None))
+        )
 
         # Conditionally register profiler endpoints based on stage YAML configs
         stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None
@@ -727,14 +731,6 @@ async def build_async_omni(
         logger.debug("Forkserver setup complete!")
 
     async with AsyncExitStack() as stack:
-        deploy_config = getattr(args, "deploy_config", None)
-        if deploy_config and not getattr(args, "_omni_api_server_shared_dir", None):
-            from vllm_omni.platforms import current_omni_platform
-
-            if current_omni_platform.is_npu():
-                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
-
-                stack.enter_context(npu_prefill_startup_environment(deploy_config))
         async_omni = await stack.enter_async_context(
             build_async_omni_from_stage_config(
                 args,
@@ -1139,6 +1135,8 @@ async def omni_init_app_state(
     state.log_stats = not args.disable_log_stats
     state.args = args
     state.sleeping_stages = set()
+    state.live_session_config = None
+    state.live_session_deploy_config = None
 
     # For omni models
     state.stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None
@@ -1207,6 +1205,7 @@ async def omni_init_app_state(
                 engine_client=engine_client,
                 model_name=model_name,
                 stage_configs=diffusion_stage_configs,
+                proxy_spec=live_proxy_spec(engine_client, diffusion_stage_configs),
                 allowed_local_media_path=getattr(args, "allowed_local_media_path", "") or "",
             )
             if "x2v" in supported_tasks
@@ -1326,6 +1325,7 @@ async def omni_init_app_state(
         lora_modules=lora_modules,
     )
     await state.openai_serving_models.init_static_loras()
+    init_live_app_state(engine_client, state)
 
     _init_chat_services(
         engine_client,
@@ -1623,6 +1623,8 @@ async def create_chat_completion(request: OmniChatCompletionRequest, raw_request
         generator = await handler.create_chat_completion(request, raw_request)
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
+    except VLLMValidationError as exc:
+        return _error_response_to_json_response(create_error_response(exc))
     except Exception as e:
         logger.exception("Chat completion failed: %s", e)
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=str(e)) from e
@@ -1700,6 +1702,8 @@ async def create_batch_chat_completion(request: BatchChatCompletionRequest, raw_
         result = await handler.create_batch_chat_completion(request, raw_request)
     except (EngineGenerateError, EngineDeadError) as exc:
         return _create_engine_error_json_response(raw_request, exc)
+    except VLLMValidationError as exc:
+        return _error_response_to_json_response(create_error_response(exc))
     except Exception as e:
         logger.exception("Batched chat completion failed: %s", e)
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=str(e)) from e
@@ -2155,18 +2159,10 @@ async def realtime_websocket(websocket: WebSocket):
     await realtime_handler.handle_websocket(websocket)
 
 
-@router.websocket("/v1/duplex")
-async def duplex_websocket(websocket: WebSocket):
-    """Alias of ``/v1/realtime?duplex=1``: the same Realtime duplex session protocol."""
-    if await _reject_multi_api_duplex(websocket):
-        return
-    handler = getattr(websocket.app.state, "openai_serving_duplex", None)
-    if handler is None:
-        await websocket.accept()
-        await websocket.send_json({"type": "error", "error": "Duplex API is not available", "code": "unsupported"})
-        await websocket.close()
-        return
-    await handler.handle_realtime_session(websocket)
+@router.websocket("/v1/live/sessions")
+async def live_sessions_websocket(websocket: WebSocket):
+    """WebSocket endpoint for the OpenAI Live API (native full-duplex models)."""
+    await serve_live_session(websocket)
 
 
 @router.websocket("/v1/realtime/robot/openpi")
@@ -2716,7 +2712,7 @@ async def edit_images(
     url_array: list[str] | None = Form(None, alias="url[]"),
     prompt: str = Form(...),
     model: str | None = Form(None),
-    n: int | None = Form(None),
+    n: int | None = Form(None, ge=1, le=10),
     size: str = Form("auto"),
     response_format: str = Form("b64_json"),
     output_format: str | None = Form("png"),
@@ -2729,12 +2725,12 @@ async def edit_images(
     reference_image: str | UploadFile | None = None,
     # vllm-omni extensions for diffusion control
     negative_prompt: str | None = Form(None),
-    num_inference_steps: int | None = Form(None),
-    guidance_scale: float | None = Form(None),
-    guidance_scale_2: float | None = Form(None),
+    num_inference_steps: int | None = Form(None, ge=1, le=200),
+    guidance_scale: float | None = Form(None, ge=0.0, le=20.0),
+    guidance_scale_2: float | None = Form(None, ge=0.0, le=20.0),
     strength: float | None = Form(None),
-    true_cfg_scale: float | None = Form(None),
-    seed: int | None = Form(None),
+    true_cfg_scale: float | None = Form(None, ge=0.0, le=20.0),
+    seed: int | None = Form(None, ge=_INT64_MIN, le=_INT64_MAX),
     generator_device: str | None = Form(None),
     # vllm-omni extension for per-request LoRA.
     lora: str | None = Form(None),  # Json string
@@ -3554,6 +3550,7 @@ async def create_video_sync(
                 reference_video=reference_video,
                 reference_audio=reference_audio,
                 latent_edit_input=latent_edit_input,
+                cache_latents=False,
             ),
             timeout=VIDEO_SYNC_TIMEOUT_S,
         )
@@ -3676,6 +3673,8 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
     """
     job = await VIDEO_STORE.get(video_id)
     if job is None:
+        if await _delete_latent_source(raw_request.app.state.openai_serving_video, video_id, marked_only=True):
+            return VideoDeleteResponse(id=video_id, deleted=True)
         raise HTTPException(status_code=404, detail="Video not found")
 
     if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
@@ -3705,20 +3704,24 @@ async def delete_video(video_id: str, raw_request: Request) -> VideoDeleteRespon
 
         job = await VIDEO_STORE.get(video_id)
         if job is None:
+            await _delete_latent_source(handler, video_id)
             return VideoDeleteResponse(id=video_id, deleted=True)
         if job.status in (VideoGenerationStatus.QUEUED, VideoGenerationStatus.IN_PROGRESS):
+            await _delete_latent_source(handler, video_id)
             await VIDEO_STORE.pop(video_id)
             return VideoDeleteResponse(id=job.id, deleted=True)
 
     if job.status is VideoGenerationStatus.FAILED:
         # Partial artifacts may exist before their descriptors are published.
         await _cleanup_video(video_id)
+        await _delete_latent_source(raw_request.app.state.openai_serving_video, video_id)
         await VIDEO_STORE.pop(video_id)
         return VideoDeleteResponse(id=job.id, deleted=True)
 
     if job.file_name is None:
         raise HTTPException(status_code=409, detail="Video output not yet available. Please try again later.")
 
+    await _delete_latent_source(raw_request.app.state.openai_serving_video, video_id)
     if job.lidar is not None:
         await STORAGE_MANAGER.delete(_lidar_storage_key(video_id))
     await STORAGE_MANAGER.delete(video_id)

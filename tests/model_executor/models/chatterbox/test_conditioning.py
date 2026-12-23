@@ -50,7 +50,7 @@ def conditioners(tmp_path_factory: pytest.TempPathFactory) -> dict[str, VoiceCon
     directory = write_model_dir(tmp_path_factory.mktemp("conditioner"))
     write_voice_encoder(directory, seed=0)
     built = {}
-    for variant in ("turbo", "original"):
+    for variant in ("original",):
         config = ChatterboxConfig(variant)
         write_s3gen_checkpoint(directory, config, seed=1)
         built[variant] = VoiceConditioner(directory, config, torch.device("cpu"))
@@ -177,11 +177,11 @@ def test_voice_encoder_mel_puts_a_1_khz_tone_in_its_slaney_band() -> None:
 
 
 def test_build_prompt_follows_the_conditioning_length() -> None:
-    """A clip shorter than the 15 s window gives fewer than 375 prompt tokens."""
+    """Original's placeholder span is the text plus its fixed prompt rows."""
     cfg = ChatterboxConfig()
-    for cond_tokens in (150, 375):
-        prompt = build_prompt([5, 6, 7], random_voice(cond_tokens, 125), cfg)
-        assert prompt["prompt_token_ids"] == [cfg.start_speech_token] * (1 + cond_tokens + 3 + 1)
+    for cond_tokens in (80, 150):
+        prompt = build_prompt([5, 6, 7], random_voice(cond_tokens, 125), cfg, exaggeration=0.5, cfg_weight=0.5)
+        assert prompt["prompt_token_ids"] == [cfg.start_speech_token] * 41
         info = prompt["additional_information"]
         assert info["ids"]["prompt"] == [5, 6, 7]
         assert len(info["ids"]["speech_token"]) == cond_tokens
@@ -214,7 +214,7 @@ def test_voice_encoder_padded_batch_matches_individual_references() -> None:
 
 def test_tokenize_batch_uses_one_quantization_and_isolates_rows(conditioners: dict[str, VoiceConditioner]) -> None:
     """Both clips go through one quantization; each keeps its own length, and its own tensor."""
-    conditioner = conditioners["turbo"]
+    conditioner = conditioners["original"]
     wavs = [torch.randn(length) for length in (16000, 24000)]
     calls, hook = tokenizer_calls(conditioner)
     try:
@@ -238,7 +238,7 @@ def test_prepare_batch_encodes_every_reference_together_and_keeps_order(
     prompt lengths show the order; one clip encoded alone shows a result in
     the batch is that clip's own.
     """
-    conditioner = conditioners["turbo"]
+    conditioner = conditioners["original"]
     rng = np.random.default_rng(4)
     count = 17
     references = [
@@ -266,7 +266,7 @@ def test_prepare_batch_encodes_every_reference_together_and_keeps_order(
 
 def test_a_refused_reference_leaves_the_rest_of_its_batch(conditioners: dict[str, VoiceConditioner]) -> None:
     """A clip the conditioner refuses gets its error in its place; the others are encoded in one batch."""
-    conditioner = conditioners["turbo"]
+    conditioner = conditioners["original"]
     rng = np.random.default_rng(5)
     good = [((0.05 * rng.standard_normal(6 * 24000 + 960 * index)).astype(np.float32), 24000) for index in range(2)]
     stereo = (np.zeros((6 * 24000, 2), dtype=np.float32), 24000)
@@ -320,30 +320,7 @@ def test_original_text_helper_loads_local_tokenizer_and_normalizes_spaces(tmp_pa
 
 def test_a_reference_that_is_not_mono_is_refused_by_its_shape(conditioners: dict[str, VoiceConditioner]) -> None:
     with pytest.raises(ValueError, match=re.escape("got shape (2, 24000)")):
-        conditioners["turbo"].resample(np.zeros((2, 24000), dtype=np.float32), 24000)
-
-
-def test_turbo_repeats_a_reference_of_five_seconds_or_less_and_normalizes_it(
-    conditioners: dict[str, VoiceConditioner],
-) -> None:
-    """Upstream refuses a clip of five seconds or less; here it is repeated past five seconds.
-
-    Every clip is then normalized to -27 LUFS, as upstream normalizes its clips.
-    """
-    conditioner = conditioners["turbo"]
-    wav = (0.05 * np.random.default_rng(1).standard_normal(5 * 24000 + 1)).astype(np.float32)
-
-    wav24, wav16 = conditioner.resample(wav, 24000)
-    assert wav24.shape == wav.shape
-    assert abs(pyloudnorm.Meter(24000).integrated_loudness(wav24) - (-27.0)) < 1e-3
-    assert wav16.shape == (round(wav24.shape[0] * 16000 / 24000),)
-
-    # Exactly five seconds is repeated once; two seconds, three times.
-    five, _ = conditioner.resample(wav[:-1], 24000)
-    assert five.shape == (2 * 5 * 24000,) and np.array_equal(five[: 5 * 24000], five[5 * 24000 :])
-    two, _ = conditioner.resample(wav[: 2 * 24000], 24000)
-    assert two.shape == (3 * 2 * 24000,) and np.array_equal(two[: 2 * 24000], two[4 * 24000 :])
-    assert abs(pyloudnorm.Meter(24000).integrated_loudness(two) - (-27.0)) < 1e-3
+        conditioners["original"].resample(np.zeros((2, 24000), dtype=np.float32), 24000)
 
 
 def test_original_takes_a_short_reference_as_it_is(conditioners: dict[str, VoiceConditioner]) -> None:
@@ -372,7 +349,7 @@ def test_the_prompt_mel_is_cut_to_two_frames_per_prompt_token(
     The tokenizer and the mel are the real ones on the clip's first ten
     seconds; the prompt keeps whole token pairs of mel frames.
     """
-    conditioner = conditioners["turbo"]
+    conditioner = conditioners["original"]
     config = conditioner.config
     rng = np.random.default_rng(3)
     wav24 = (0.1 * rng.standard_normal(samples)).astype(np.float32)
