@@ -20,6 +20,7 @@ from .parallel import (
     scatter_heads_gather_seqlen,
     scatter_seqlen_gather_heads,
 )
+from .stage_timing import phase_timer
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,10 @@ class VarlenHandler:
     cu_seqlens_k: torch.Tensor | None
     max_seqlen_q: int | None = None
     max_seqlen_k: int | None = None
+    # Per-packed-sample video regions (start token offset, latent [T,H,W]) and
+    # optional request-level FA block sparsity (0.0 keeps the dense FIA path).
+    video_spans: tuple[tuple[int, tuple[int, int, int]], ...] | None = None
+    fa_sparsity: float = 0.0
 
     def resolved(self, q_tokens: int, k_tokens: int) -> tuple[torch.Tensor, torch.Tensor, int, int]:
         if self.cu_seqlens_q is None:
@@ -61,6 +66,12 @@ def packed_attention_with_sink(
     """Run the selected platform layer after Ulysses head exchange."""
 
     bounds_q, bounds_k, max_q, max_k = varlen.resolved(q.shape[0], k.shape[0])
+    sparse_kwargs = {}
+    if varlen.fa_sparsity > 0.0:
+        sparse_kwargs = {
+            "video_spans": varlen.video_spans,
+            "fa_sparsity": float(varlen.fa_sparsity),
+        }
     return varlen_attention_with_sink(
         q,
         k,
@@ -71,6 +82,7 @@ def packed_attention_with_sink(
         max_seqlen_k=max_k,
         softcap=softcap,
         sink=sink,
+        **sparse_kwargs,
     )
 
 
@@ -91,14 +103,17 @@ def ulysses_packed_attention_with_sink(
     if isinstance(split_sizes, torch.Tensor):
         split_sizes = [int(v) for v in split_sizes.detach().cpu().tolist()]
     if group.world_size > 1:
-        q, k, v = scatter_heads_gather_seqlen((q, k, v), split_sizes, group)
+        with phase_timer("attn_alltoall_pre"):
+            q, k, v = scatter_heads_gather_seqlen((q, k, v), split_sizes, group)
         if sink is not None:
             if sink.shape[-1] % group.world_size:
                 raise ValueError("attention sink heads must divide across Ulysses ranks")
             sink = torch.chunk(sink, group.world_size, dim=-1)[group.rank].contiguous()
-    output = packed_attention_with_sink(q, k, v, varlen, softcap=softcap, sink=sink)
+    with phase_timer("attn_compute"):
+        output = packed_attention_with_sink(q, k, v, varlen, softcap=softcap, sink=sink)
     if group.world_size > 1:
-        output = scatter_seqlen_gather_heads(output.contiguous(), split_sizes, group)
+        with phase_timer("attn_alltoall_post"):
+            output = scatter_seqlen_gather_heads(output.contiguous(), split_sizes, group)
         assert isinstance(output, torch.Tensor)
     return output
 

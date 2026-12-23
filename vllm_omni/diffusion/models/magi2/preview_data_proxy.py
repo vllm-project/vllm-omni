@@ -85,6 +85,7 @@ class ModelInput:
     ref_image_feat: torch.Tensor | None = None
     ref_image_feat_len: torch.Tensor | None = None
     ref_image_special_token_embedding: torch.Tensor | None = None
+    fa_sparsity: float = 0.0
 
 
 def _to_int(value: int | torch.Tensor) -> int:
@@ -566,6 +567,8 @@ class Magi2DataProxy:
         batch_size = data.x_t.shape[0]
         if data.audio_x_t.shape[0] != batch_size or data.txt_feat.shape[0] != batch_size:
             raise ValueError("video, audio, and text batch sizes must match")
+        if not 0.0 <= float(data.fa_sparsity) < 1.0:
+            raise ValueError(f"fa_sparsity must be in [0, 1), got {data.fa_sparsity}")
 
         ref_values = (
             data.ref_image_feat,
@@ -655,6 +658,23 @@ class Magi2DataProxy:
             )
 
         packed = SimplePackedData(items)
+        # Each packed sample starts with its video tokens (VIDEO -> AUDIO ->
+        # TEXT -> refs). Expose those block-aligned regions for optional
+        # request-level FA block sparsity; leave None so the attention op
+        # falls back to dense FIA whenever the layout is not representable.
+        video_spans: list[tuple[int, tuple[int, int, int]]] | None = []
+        token_offset = 0
+        for item in items:
+            shape = (
+                item.t // item.t_patch_size,
+                item.h // item.patch_size,
+                item.w // item.patch_size,
+            )
+            if item.video_token_num <= 0 or math.prod(shape) != item.video_token_num or item.video_token_num % 128:
+                video_spans = None
+                break
+            video_spans.append((token_offset, shape))
+            token_offset += item.total_token_num
         # Ascend consumes host lengths; avoid a device round-trip in every layer.
         cu_seqlens_device = torch.device("cpu") if current_omni_platform.is_npu() else data.x_t.device
         cu_seqlens = packed.cu_seqlen.to(device=cu_seqlens_device, dtype=torch.int32)
@@ -663,6 +683,8 @@ class Magi2DataProxy:
             cu_seqlens_k=cu_seqlens,
             max_seqlen_q=packed.max_seqlen,
             max_seqlen_k=packed.max_seqlen,
+            video_spans=tuple(video_spans) if video_spans else None,
+            fa_sparsity=float(data.fa_sparsity),
         )
         return PackedModelInput(
             token_sequence=packed.token_sequence,

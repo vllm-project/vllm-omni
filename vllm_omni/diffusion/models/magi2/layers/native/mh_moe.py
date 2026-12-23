@@ -155,12 +155,32 @@ class Magi2MultiHeadMoEConfig:
     score_func: RoutingScore = "sigmoid"
     route_norm: bool = True
     route_scale: float = 1.0
+    head_parallel_size: int = 1
+    gather_weight: bool = False
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.head_parallel_size, bool)
+            or not isinstance(self.head_parallel_size, int)
+            or self.head_parallel_size < 1
+        ):
+            raise ValueError(f"head_parallel_size must be an integer >= 1, got {self.head_parallel_size!r}")
+        if not isinstance(self.gather_weight, bool):
+            raise ValueError(f"gather_weight must be a bool, got {self.gather_weight!r}")
+        if self.gather_weight and self.head_parallel_size <= 1:
+            raise ValueError(
+                "gather_weight (--mhmoe-gather-weight) requires mhmoe_head_parallel_size > 1 "
+                f"(HEAD parallel); got mhmoe_head_parallel_size={self.head_parallel_size}"
+            )
 
 
 class Magi2MultiHeadMoE(nn.Module):
     """Checkpoint-compatible head-routed experts with a pure-Torch fallback."""
 
     _compute_topk_probs_and_indices = staticmethod(compute_topk_probs_and_indices)
+    # Only backends that implement the HEAD-parallel token exchange (the NPU
+    # fused_mhmoe adapter) opt in; all other platforms reject G > 1 explicitly.
+    head_parallel_supported = False
 
     _EP_SHARDED_PARAMETER_NAMES = frozenset(
         {"gate", "W_gate", "W_up", "W_down", "router.expert_bias", "router.expert_bias_ema"}
@@ -182,22 +202,76 @@ class Magi2MultiHeadMoE(nn.Module):
         self.d_head = config.hidden_size // config.num_heads
         self.d_expert = config.expert_intermediate_size
         self.ep_group = ep_group or get_magi2_ep_group()
-        self.padded_num_heads = math.ceil(self.num_heads / self.ep_group.world_size) * self.ep_group.world_size
-        self.local_num_heads = self.padded_num_heads // self.ep_group.world_size
-        self.local_flatten_num_experts = self.local_num_heads * self.num_experts
-        self.ep_pad_heads = self.padded_num_heads - self.num_heads
-        self.local_head_start = self.ep_group.rank * self.local_num_heads
-        self.has_real_moe_heads = self.local_head_start < self.num_heads
+        self.head_parallel_size = int(config.head_parallel_size)
+        weight_shard = bool(config.gather_weight)
+        if weight_shard and self.head_parallel_size <= 1:
+            raise ValueError(
+                "gather_weight requires head_parallel_size > 1 (HEAD parallel); "
+                f"got head_parallel_size={self.head_parallel_size}"
+            )
+        if self.head_parallel_size > 1:
+            if not getattr(type(self), "head_parallel_supported", False):
+                raise ValueError(
+                    "head_parallel_size > 1 requires the fused_mhmoe HEAD-parallel token "
+                    f"exchange backend; {type(self).__name__} does not implement it"
+                )
+            world_size = self.ep_group.world_size
+            if world_size % self.head_parallel_size:
+                raise ValueError(
+                    f"head_parallel_size ({self.head_parallel_size}) must divide world_size ({world_size})"
+                )
+            if self.num_heads % self.head_parallel_size:
+                raise ValueError(
+                    f"head_parallel_size ({self.head_parallel_size}) must divide num_heads ({self.num_heads})"
+                )
+            self.padded_num_heads = self.num_heads
+            self.local_num_heads = self.num_heads // self.head_parallel_size
+            self.local_flatten_num_experts = self.local_num_heads * self.num_experts
+            position_size = world_size // self.head_parallel_size
+            if self.local_flatten_num_experts % position_size:
+                raise ValueError(
+                    f"local_flatten_num_experts ({self.local_flatten_num_experts}) must divide "
+                    f"position_size ({position_size})"
+                )
+            group_id = self.ep_group.rank // position_size
+            position = self.ep_group.rank % position_size
+            self.local_head_start = group_id * self.local_num_heads
+            self.ep_pad_heads = 0
+            self.has_real_moe_heads = True
+            # T5/S04: each position of a head group holds 1/P of the group's
+            # routed expert rows (384 of 768 for the production grid); router
+            # gate and bias stay at the full group row count for local routing.
+            self.weight_shard_enabled = bool(weight_shard)
+            self.position = position
+            if self.weight_shard_enabled:
+                self.routed_weight_rows = self.local_flatten_num_experts // position_size
+                self.routed_weight_start = (
+                    group_id * self.local_flatten_num_experts + position * self.routed_weight_rows
+                )
+            else:
+                self.routed_weight_rows = self.local_flatten_num_experts
+                self.routed_weight_start = group_id * self.local_flatten_num_experts
+        else:
+            self.padded_num_heads = math.ceil(self.num_heads / self.ep_group.world_size) * self.ep_group.world_size
+            self.local_num_heads = self.padded_num_heads // self.ep_group.world_size
+            self.local_flatten_num_experts = self.local_num_heads * self.num_experts
+            self.ep_pad_heads = self.padded_num_heads - self.num_heads
+            self.local_head_start = self.ep_group.rank * self.local_num_heads
+            self.has_real_moe_heads = self.local_head_start < self.num_heads
+            self.weight_shard_enabled = False
+            self.position = 0
+            self.routed_weight_rows = self.local_flatten_num_experts
+            self.routed_weight_start = self.local_head_start * self.num_experts
 
         self.gate = nn.Parameter(torch.empty(self.local_flatten_num_experts, self.d_head, dtype=torch.float32))
         self.W_gate = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
+            torch.empty(self.routed_weight_rows, self.d_head, self.d_expert, dtype=config.params_dtype)
         )
         self.W_up = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
+            torch.empty(self.routed_weight_rows, self.d_head, self.d_expert, dtype=config.params_dtype)
         )
         self.W_down = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_expert, self.d_head, dtype=config.params_dtype)
+            torch.empty(self.routed_weight_rows, self.d_expert, self.d_head, dtype=config.params_dtype)
         )
         self.router = nn.Module()
         # Both tensors are released checkpoint entries.  Non-trainable
@@ -213,41 +287,79 @@ class Magi2MultiHeadMoE(nn.Module):
             requires_grad=False,
         )
 
+        routed_parameters = frozenset({"W_gate", "W_up", "W_down"})
         for name in self._EP_SHARDED_PARAMETER_NAMES:
             target: nn.Module | Magi2MultiHeadMoE = self
             parts = name.split(".")
             for part in parts[:-1]:
                 target = getattr(target, part)
             parameter = getattr(target, parts[-1])
-            parameter.mmap_weight_transform = self.ep_slice
+            if self.weight_shard_enabled and parts[-1] in routed_parameters:
+                parameter.mmap_weight_transform = self.routed_ep_slice
+            else:
+                parameter.mmap_weight_transform = self.ep_slice
 
     def prepare_bf16_weights(self) -> None:
         """No derived weight layout is required by the native or NPU backend."""
 
-    def ep_slice(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
-        """Slice flattened ``(head,expert)`` checkpoint rows for this rank."""
+    @staticmethod
+    def _slice_expert_rows(
+        checkpoint_tensor: torch.Tensor,
+        start: int,
+        rows: int,
+    ) -> torch.Tensor:
+        """Slice ``rows`` flattened expert rows starting at ``start`` with zero padding."""
 
-        if checkpoint_tensor.shape[0] == self.local_flatten_num_experts:
-            return checkpoint_tensor
-        start = self.local_head_start * self.num_experts
-        end = min(start + self.local_flatten_num_experts, checkpoint_tensor.shape[0])
-        if start >= checkpoint_tensor.shape[0]:
+        total_rows = checkpoint_tensor.shape[0]
+        if start >= total_rows:
             return torch.zeros(
-                (self.local_flatten_num_experts, *checkpoint_tensor.shape[1:]),
+                (rows, *checkpoint_tensor.shape[1:]),
                 dtype=checkpoint_tensor.dtype,
                 device=checkpoint_tensor.device,
             )
+        end = min(start + rows, total_rows)
         local = checkpoint_tensor[start:end]
-        if local.shape[0] < self.local_flatten_num_experts:
+        if local.shape[0] < rows:
             # Uneven EP/head partitions require materialized zero padding;
             # divisible production layouts keep the mmap-backed slice above.
             padding = torch.zeros(
-                (self.local_flatten_num_experts - local.shape[0], *local.shape[1:]),
+                (rows - local.shape[0], *local.shape[1:]),
                 dtype=local.dtype,
                 device=local.device,
             )
             local = torch.cat((local, padding), dim=0)
         return local
+
+    def ep_slice(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
+        """Slice flattened ``(head,expert)`` router rows for this rank's head group."""
+
+        if checkpoint_tensor.shape[0] == self.local_flatten_num_experts:
+            return checkpoint_tensor
+        return self._slice_expert_rows(
+            checkpoint_tensor,
+            self.local_head_start * self.num_experts,
+            self.local_flatten_num_experts,
+        )
+
+    def routed_ep_slice(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
+        """Slice this position's routed expert rows (1/P of the head group when sharded)."""
+
+        if checkpoint_tensor.shape[0] == self.routed_weight_rows:
+            return checkpoint_tensor
+        return self._slice_expert_rows(
+            checkpoint_tensor,
+            self.routed_weight_start,
+            self.routed_weight_rows,
+        )
+
+    def prefetch_moe_self(self) -> None:
+        """Hook for low-memory backends to prefetch this layer's weights (T5)."""
+
+    def prefetch_moe_next(self) -> None:
+        """Hook for low-memory backends to prefetch the next layer's weights (T5)."""
+
+    def ensure_fused_adapter(self) -> None:
+        """Hook for low-memory backends to register layers before forward (T5)."""
 
     def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head).float()
@@ -272,6 +384,23 @@ class Magi2MultiHeadMoE(nn.Module):
         return torch_mh_moe_forward(x_heads, gather_ids, sorted_probs, offsets, self.W_gate, self.W_up, self.W_down)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.head_parallel_size > 1:
+            # HEAD parallel: every rank keeps its local sequence shard with all
+            # global heads and the backend exchanges head blocks inside
+            # fused_mhmoe.  No head padding, EP dispatch or head-axis allgather
+            # happens in vllm-omni.
+            if x.shape[-1] != self.num_heads * self.d_head:
+                raise ValueError(
+                    f"HEAD-parallel MHMoE input has width {x.shape[-1]}, expected {self.num_heads * self.d_head}"
+                )
+            x_heads = x.view(-1, self.num_heads, self.d_head)
+            output = self._local_forward(x_heads)
+            if tuple(output.shape) != tuple(x_heads.shape):
+                raise ValueError(
+                    f"HEAD-parallel MHMoE output must match input shape {tuple(x_heads.shape)}, "
+                    f"got {tuple(output.shape)}"
+                )
+            return output.reshape(-1, self.num_heads * self.d_head)
         if self.ep_group.world_size > 1 and self.ep_group.replicated_sequence:
             # TP column-parallel ``split_linear`` already emits exactly this
             # rank's contiguous MoE-head slice.  Compute it once and leave it

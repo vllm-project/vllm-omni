@@ -1093,6 +1093,76 @@ def test_diffusion_moe_lora_opt_in_precedence_and_transport(tmp_path, stage_valu
     assert restored.enable_moe_lora is expected
 
 
+@pytest.mark.parametrize(
+    "stage_value,cli_value,expected",
+    [
+        (None, None, 1),
+        (1, None, 1),
+        (4, None, 4),
+        (None, 4, 4),
+        (4, 2, 2),
+        (2, None, 2),
+    ],
+)
+def test_diffusion_mhmoe_head_parallel_size_precedence_and_transport(tmp_path, stage_value, cli_value, expected):
+    import yaml
+
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    stage_deploy = {"stage_id": 0}
+    if stage_value is not None:
+        stage_deploy["mhmoe_head_parallel_size"] = stage_value
+    deploy_path = tmp_path / "mhmoe_head_parallel.yaml"
+    deploy_path.write_text(yaml.safe_dump({"pipeline": "hunyuan_image3_dit", "stages": [stage_deploy]}))
+    cli = {} if cli_value is None else {"mhmoe_head_parallel_size": cli_value}
+    stage = _from_pipeline_key(
+        "hunyuan_image3_dit",
+        deploy_config_path=str(deploy_path),
+        cli_overrides=cli,
+    ).stage_by_id(0)
+
+    assert stage.diffusion_config.mhmoe_head_parallel_size == expected
+    assert _project_omni_stage_engine_args(stage)["mhmoe_head_parallel_size"] == expected
+    serialized = _serialize_stage_config(stage)
+    restored = omni_config_module._DiffusionConfigProjection.from_kwargs(**serialized["diffusion_config"])
+    assert restored.mhmoe_head_parallel_size == expected
+
+
+@pytest.mark.parametrize(
+    "stage_value,cli_value,expected",
+    [
+        (None, None, False),
+        (True, None, True),
+        (False, None, False),
+        (None, True, True),
+        (True, False, False),
+        (False, True, True),
+    ],
+)
+def test_diffusion_mhmoe_gather_weight_precedence_and_transport(tmp_path, stage_value, cli_value, expected):
+    import yaml
+
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    stage_deploy = {"stage_id": 0}
+    if stage_value is not None:
+        stage_deploy["mhmoe_gather_weight"] = stage_value
+    deploy_path = tmp_path / "mhmoe_gather_weight.yaml"
+    deploy_path.write_text(yaml.safe_dump({"pipeline": "hunyuan_image3_dit", "stages": [stage_deploy]}))
+    cli = {} if cli_value is None else {"mhmoe_gather_weight": cli_value}
+    stage = _from_pipeline_key(
+        "hunyuan_image3_dit",
+        deploy_config_path=str(deploy_path),
+        cli_overrides=cli,
+    ).stage_by_id(0)
+
+    assert stage.diffusion_config.mhmoe_gather_weight is expected
+    assert _project_omni_stage_engine_args(stage)["mhmoe_gather_weight"] is expected
+    serialized = _serialize_stage_config(stage)
+    restored = omni_config_module._DiffusionConfigProjection.from_kwargs(**serialized["diffusion_config"])
+    assert restored.mhmoe_gather_weight is expected
+
+
 def test_global_llm_lora_fields_apply_to_single_stage_pipeline():
     pipeline = PipelineConfig(
         model_type="single_stage",
