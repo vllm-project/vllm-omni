@@ -101,6 +101,18 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.platforms.npu",
     ): "Not covered by an RFC #6691 group (new in #10297): the MiniMax H3 VAE operator install imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
     (
+        "vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image",
+        "vllm_omni.platforms.npu._310p",
+    ): "Not covered by an RFC #6691 group (new in #11379): the MiniMax-H3-Image pipeline asks platforms.npu._310p.is_310p for the SoC to skip the NPU attention on 310P; expose the 310P check as a semantic capability on the platform interface instead",
+    (
+        "vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image",
+        "vllm_omni.platforms.npu.models.minimax_h3_image_kernels",
+    ): "NPU group 1 (new module from #11379): move the MiniMax-H3-Image NPU attention and DiT weight preparation out of platforms/npu/models to the minimax_h3 consumer package",
+    (
+        "vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image",
+        "vllm_omni.platforms.npu.models.minimax_h3_image_vae",
+    ): "NPU group 1 (new module from #11379): move the MiniMax-H3-Image Triton VAE tile assembly out of platforms/npu/models to the minimax_h3 consumer package",
+    (
         "vllm_omni.diffusion.models.minimax_h3.vae_mxfp8",
         "vllm_omni.platforms.npu",
     ): "Not covered by an RFC #6691 group (new in #10298): the MiniMax H3 VAE MXFP8 gate imports platforms.npu.is_a5 at module level; expose the A5 check as a semantic capability on the platform interface instead",
@@ -256,6 +268,10 @@ NEUTRAL_IMPORT_ALLOWLIST: dict[tuple[str, str], str] = {
         "vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code_predictor_vllm",
         "vllm_omni.platforms.npu.layers.predictor_frame_graph",
     ): "NPU group 1 (new module from #9068, under platforms/npu/layers): move the Qwen3-TTS predictor frame NPUGraph capture to the Qwen3-TTS consumer package",
+    (
+        "vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker",
+        "vllm_omni.platforms.npu.layers.mimi_encoder_graph",
+    ): "NPU group 1 (new module from #12480, under platforms/npu/layers): move the Mimi encoder NPUGraph capture next to the Qwen3-TTS package's own CUDA mimi_encoder_graph",
     (
         "vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker",
         "vllm_omni.platforms.npu.models.qwen3_tts",
