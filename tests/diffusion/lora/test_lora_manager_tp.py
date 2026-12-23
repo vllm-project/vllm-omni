@@ -50,6 +50,14 @@ def _patch_tp(monkeypatch, tp_size: int, tp_rank: int) -> None:
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: tp_rank)
 
 
+def _cpu_unquantized_gemm(_layer, inputs, weight, bias=None):
+    return torch.nn.functional.linear(inputs, weight, bias)
+
+
+def _patch_cpu_gemm(monkeypatch) -> None:
+    monkeypatch.setattr(linear, "dispatch_unquantized_gemm", lambda *_args, **_kwargs: _cpu_unquantized_gemm)
+
+
 def _build_pipeline(qkv_layer=None, fc1_layer=None) -> torch.nn.Module:
     pipeline = torch.nn.Module()
     pipeline.transformer = torch.nn.Module()
@@ -113,6 +121,7 @@ def test_qkv_fused_lora_global_b_shards_per_rank(
     v_local = kv_heads_per_rank * v_width
     local_slices = (q_local, k_local, v_local)
 
+    _patch_cpu_gemm(monkeypatch)
     for tp_rank in range(tp_size):
         _patch_tp(monkeypatch, tp_size, tp_rank)
         with set_current_vllm_config(VllmConfig()):
@@ -167,7 +176,7 @@ def test_qkv_fused_lora_global_b_shards_per_rank(
         x = torch.randn(2, hidden_size)
         with torch.no_grad():
             base_out, _ = lora_layer.base_layer(x)
-            wrapped_out, _ = lora_layer(x)
+            wrapped_out = lora_layer.apply(x)
             buffer = x @ lora_a.t()
             expected_delta = torch.cat(
                 [buffer @ (expected_b * scale).t() for expected_b in expected_b_locals],
@@ -192,6 +201,7 @@ def test_merged_column_fused_lora_still_binds_global_rows(monkeypatch, output_si
     lora_a = torch.randn(rank, hidden_size) * 0.1
     lora_b = torch.randn(sum(output_sizes), rank) * 0.05
 
+    _patch_cpu_gemm(monkeypatch)
     for tp_rank in range(tp_size):
         _patch_tp(monkeypatch, tp_size, tp_rank)
         with set_current_vllm_config(VllmConfig()):
@@ -240,7 +250,7 @@ def test_merged_column_fused_lora_still_binds_global_rows(monkeypatch, output_si
         x = torch.randn(2, hidden_size)
         with torch.no_grad():
             base_out, _ = lora_layer.base_layer(x)
-            wrapped_out, _ = lora_layer(x)
+            wrapped_out = lora_layer.apply(x)
             buffer = x @ lora_a.t()
             expected_delta = torch.cat(
                 [buffer @ (expected_b * scale).t() for expected_b in expected_b_locals],
