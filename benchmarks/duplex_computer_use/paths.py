@@ -279,15 +279,14 @@ class DuplexPath:
     def on_text_click(self, point: tuple[float, float]) -> None:
         self._unattributed["speak"].append(self.world.click(point, "text"))
 
-    async def _on_click_call(self, event: DuplexEvent, call: Mapping[str, object]) -> None:
-        """Apply a call of the declared ``click`` tool, and answer it unless the server held it back."""
+    async def _on_click_call(self, call: Mapping[str, object]) -> None:
+        """Apply a call of the declared ``click`` tool and answer it."""
         point = parse_click_arguments(call.get("arguments")) if call.get("name") == "click" else None
         if point is None:
             self.world.note("unusable_action", text=str(call.get("arguments")))
         else:
             self.world.click(point, "tool")
-        if event.type == "response.output_item.done":
-            await self.client.send_function_call_output(str(call["call_id"]), CALL_RESULT)
+        await self.client.send_function_call_output(str(call["call_id"]), CALL_RESULT)
 
     def _on_receipt(self, receipt: Mapping[str, object]) -> None:
         """Tie clicks to the newest frame the model had finished when their unit completed.
@@ -345,8 +344,7 @@ class SagePath(DuplexPath):
             decoded = None
         query = decoded.get("query") if isinstance(decoded, dict) else None
         self._unattributed["delegate"].append(self.on_delegate(str(query or "")))
-        if event.type == "response.output_item.done":
-            await self.client.send_function_call_output(str(call["call_id"]), CALL_RESULT)
+        await self.client.send_function_call_output(str(call["call_id"]), CALL_RESULT)
 
     def on_text_click(self, point: tuple[float, float]) -> None:
         self.world.note("unusable_action", text=f"spoken click at {point}")
@@ -457,7 +455,7 @@ class NativeToolPath(DuplexPath):
     itself after a call result, so everything assumed about such a model belongs in this class. It
     gets the session settings of :class:`DuplexPath`, and the client never sends ``response.create``.
     Left open: its default instructions, and which unit receipt a call belongs to, so a click gets
-    no frame. A repeat the server held back is not applied, because no client would receive it.
+    no frame.
     """
 
     instructions = (
@@ -470,8 +468,8 @@ class NativeToolPath(DuplexPath):
         return config
 
     async def on_event(self, event: DuplexEvent) -> None:
-        if event.type == "response.output_item.done" and (call := _function_call(event)) is not None:
-            await self._on_click_call(event, call)
+        if (call := _function_call(event)) is not None:
+            await self._on_click_call(call)
         else:
             await super().on_event(event)
 
@@ -551,8 +549,8 @@ class QwenVadPath(DuplexPath):
             if not self._busy and not self._speaking:
                 self._arm(self.options.reprompt_s)
         elif (call := _function_call(event)) is not None:
-            self._called |= event.type == "response.output_item.done"
-            await self._on_click_call(event, call)
+            self._called = True
+            await self._on_click_call(call)
         else:
             await super().on_event(event)
 
@@ -605,14 +603,11 @@ PATHS: dict[str, type[DuplexPath]] = {
 
 
 def _function_call(event: DuplexEvent) -> dict[str, object] | None:
-    """The call in an event: a published one, or a repeat the server held back."""
-    if event.type == "response.output_item.done":
-        item = event.raw.get("item")
-        return item if isinstance(item, dict) and item.get("type") == "function_call" else None
-    if event.type == "duplex.function_call.suppressed":
-        details = event.raw.get("event")
-        return details if isinstance(details, dict) else None
-    return None
+    """The call the server published in an event. A repeat it held back is only in the trace."""
+    if event.type != "response.output_item.done":
+        return None
+    item = event.raw.get("item")
+    return item if isinstance(item, dict) and item.get("type") == "function_call" else None
 
 
 def _loggable(event: DuplexEvent) -> dict[str, object]:

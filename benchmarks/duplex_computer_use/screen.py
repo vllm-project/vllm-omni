@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import random
 
 import regex as re
@@ -26,7 +27,8 @@ _CLICK_ATTEMPT = re.compile(r"click\W*(?:(?:at|x|y)\W*)*\d", re.IGNORECASE)
 
 def parse_clicks(text: str) -> list[tuple[float, float]]:
     """Every complete ``click(x, y)`` in ``text``, in pixels."""
-    return [to_pixels(float(x), float(y)) for x, y in _CLICK.findall(text)]
+    points = [to_pixels(float(x), float(y)) for x, y in _CLICK.findall(text)]
+    return [point for point in points if all(map(math.isfinite, point))]
 
 
 def is_unreadable_click(text: str) -> bool:
@@ -38,9 +40,10 @@ def parse_click_arguments(arguments: object) -> tuple[float, float] | None:
     """The point of a ``click`` tool call, or None when the arguments do not hold one."""
     try:
         decoded = json.loads(arguments) if isinstance(arguments, str) else arguments
-        return to_pixels(float(decoded["x"]), float(decoded["y"]))
-    except (ValueError, KeyError, TypeError):
+        point = to_pixels(float(decoded["x"]), float(decoded["y"]))
+    except (ValueError, KeyError, TypeError, OverflowError):
         return None
+    return point if all(map(math.isfinite, point)) else None
 
 
 def to_pixels(x: float, y: float) -> tuple[float, float]:

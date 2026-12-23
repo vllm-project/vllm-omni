@@ -47,6 +47,9 @@ def test_click_parser_reads_complete_clicks_only():
     assert parse_click_arguments('{"x": 1000, "y": 500}') == (640.0, 240.0)
     for bad in ('{"x": 1}', "[1, 2]", "nonsense", None, '{"x": "left", "y": 2}'):
         assert parse_click_arguments(bad) is None
+    for huge in ("9" * 400, "1e999", "NaN"):
+        assert parse_click_arguments(f'{{"x": {huge}, "y": 2}}') is None
+    assert parse_clicks(f"click({'9' * 400}, 2)") == []
 
 
 @pytest.mark.parametrize("text", ["click 5 00, 37 5", "click at 500, 300", "click(x: 500, y: 300)"])
@@ -399,18 +402,25 @@ def test_a_call_without_a_click_is_answered_but_not_applied(path, monkeypatch):
     assert outputs == ["cr1", "cr2"]
 
 
-def test_native_tool_path_ignores_a_repeat_the_server_held_back(monkeypatch):
-    def act(server: _ScriptedServer, frame: str) -> str | None:
-        decision = _click_with_tool(server, frame)
-        if decision and server.clicked:
-            arguments = json.dumps(dict(zip("xy", server.clicked, strict=True)))
-            server.emit("duplex.function_call.suppressed", event={"name": "click", "arguments": arguments})
-        return decision
+@pytest.mark.parametrize(
+    ("path", "act"), [("sage", _click_in_delegate), ("native-tools", _click_with_tool), ("qwen-vad", None)]
+)
+def test_a_repeat_the_server_held_back_is_not_a_click(path, act, monkeypatch):
+    server = _NativeServer(act) if act else _TurnServer()
+    respond = server.respond
 
-    server = _NativeServer(act)
-    world, summary = _play("native-tools", server, monkeypatch)
-    assert summary["clicks"]["outcomes"] == {"hit": 4, "during_speech": 1}
+    def respond_and_hold_back_a_repeat(*, text: str | None = None, call: tuple[str, dict] | None = None) -> None:
+        respond(text=text, call=call)
+        if call is not None:
+            repeat = {"name": call[0], "arguments": json.dumps(call[1])}
+            server.emit("duplex.function_call.suppressed", event=repeat)
+
+    monkeypatch.setattr(server, "respond", respond_and_hold_back_a_repeat)
+    world, summary = _play(path, server, monkeypatch)
     assert "duplex.function_call.suppressed" in {row["event"]["type"] for row in world.trace if "event" in row}
+    assert [row["hits"] for row in summary["kinds"].values()] == [1, 2, 1]
+    assert all(row["first_click_right"] == 1.0 for row in summary["kinds"].values())
+    assert "stale_position" not in summary["clicks"]["outcomes"]
 
 
 def test_silent_model_misses_everything_without_failing(monkeypatch):
