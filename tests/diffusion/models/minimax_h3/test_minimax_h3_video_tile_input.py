@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Synthetic CPU coverage for rank-local input; collectives are simulated."""
 
+import weakref
 from dataclasses import dataclass
 from functools import partial
 
@@ -63,6 +64,7 @@ class _Checkpoint(nn.Module):
         self.clip_length = 4
         self.token_drop = 0
         self.vae_ratio = 1
+        self.use_3d_conv = True
         self.encoder_tiling = True
         self.parallel_tiling = False
         self.stack_tiling = False
@@ -83,8 +85,9 @@ class _Checkpoint(nn.Module):
         self.blends.append((extent, dim))
         return b
 
-    def encode_base(self, value):
-        return DiagonalGaussianDistribution(self.encoder(value)).sample()
+    def encode_base(self, value, process_image=False):
+        assert self.use_3d_conv and value.ndim == 5 and not process_image
+        return DiagonalGaussianDistribution(self.encode_temporal(value)).sample()
 
 
 def _vae(crop_mode="top_left"):
@@ -316,6 +319,71 @@ def test_native_overlap_preserves_trim_and_tail_padding(monkeypatch):
     latent = vae._stream_encode_video_tiles(frames, device)
     torch.testing.assert_close(latent, expected.half(), rtol=0, atol=0)
     assert DiagonalGaussianDistribution.calls == 1
+
+
+def test_streaming_preserves_checkpoint_posterior_scaling(monkeypatch):
+    def scaled_encode_base(self, value, process_image=False):
+        moments = self.encode_temporal(value)
+        return DiagonalGaussianDistribution(moments).sample() * self.scale
+
+    monkeypatch.setattr(_Checkpoint, "encode_base", scaled_encode_base)
+    vae, frames = _vae(), _frames()
+    vae.model.scale = 2
+    actual = vae._stream_encode_video_tiles(frames, torch.device("cpu"))
+    expected = (_reference(vae, frames).squeeze(0) * 2).half()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert DiagonalGaussianDistribution.calls == 1
+
+
+def test_checkpoint_requiring_pixel_access_uses_ordinary_preparation(monkeypatch):
+    def encode_base(self, value, process_image=False):
+        return self.encode_temporal(value.contiguous())
+
+    monkeypatch.setattr(_Checkpoint, "encode_base", encode_base)
+    vae = _vae()
+    assert vae._stream_encode_video_tiles(_frames(), torch.device("cpu")) is None
+    assert not hasattr(vae.model, "encode_temporal")
+
+
+def test_tensor_input_keeps_upstream_preparation(monkeypatch):
+    vae = _vae()
+    frames = torch.from_numpy(_frames())
+    monkeypatch.setenv("VLLM_OMNI_H3_VAE_STREAM_TILE", "1")
+    monkeypatch.setenv("VLLM_OMNI_VAE_ENCODE_LEGACY_PREP", "0")
+    prepared = vae._stream_prepare_video_tensor(frames, torch.device("cpu"))
+
+    def encode_videos(videos, *, use_fp16_latent):
+        torch.testing.assert_close(videos[0], prepared, rtol=0, atol=0)
+        return [videos[0][:, :, :8, :10].half()]
+
+    vae.model.encode_videos = encode_videos
+    _, shape = vae.encode_video(frames)
+    assert shape == (8, 8, 10)
+    assert vae.model.inputs == []
+
+
+def test_gathered_tile_storage_released_before_next_clip(monkeypatch):
+    vae, frames = _vae(), _frames(8)
+    vae.model.parallel_tiling = True
+    vae._native_parallel_state = lambda: {"sp_rank": 0, "sp_size": 2, "sp_process_group": object()}
+    monkeypatch.setattr("vllm_omni.diffusion.models.minimax_h3.vae.dist.all_reduce", lambda *args, **kwargs: None)
+    buffers = []
+    encode = vae.model.encode
+
+    def check_lifetime(value):
+        assert all(buffer() is None for buffer in buffers)
+        return encode(value)
+
+    def gather(tasks, tile_count):
+        buffer = torch.cat(tasks * 2)
+        buffers.append(weakref.ref(buffer))
+        return buffer.chunk(tile_count)
+
+    vae.model.encode = check_lifetime
+    vae.model._all_gather_tiled_results = gather
+    assert vae._stream_encode_video_tiles(frames, torch.device("cpu")) is not None
+    assert len(buffers) == 2
+    assert all(buffer() is None for buffer in buffers)
 
 
 def test_missing_posterior_lookup_falls_back():

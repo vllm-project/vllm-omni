@@ -728,9 +728,11 @@ sample. The flag follows the legacy preparation flag syntax. It defaults to
 value, `0`, `false`, or `off`. Other values, including `1`, `true`, and `on`,
 enable it on CPU and Ascend NPUs. CUDA, ROCm, XPU, and other devices use
 ordinary preparation, as do unsupported checkpoint configurations.
-The streamed path uses the callable `DiagonalGaussianDistribution` from the
-checkpoint's `encode_base` module. If that name is unavailable, encoding uses
-ordinary preparation.
+Streaming applies to host NumPy inputs. Tensor inputs retain ordinary
+preparation. Each clip releases its tile buffers before the next encode.
+The checkpoint's `encode_base` applies its own posterior to the stitched
+moments. A checkpoint that needs pixel data outside `encode_temporal`
+falls back to ordinary preparation.
 `VLLM_OMNI_VAE_ENCODE_LEGACY_PREP=1` takes precedence. Workers log the reason
 when they skip the streamed path or fall back after a local encoding failure.
 

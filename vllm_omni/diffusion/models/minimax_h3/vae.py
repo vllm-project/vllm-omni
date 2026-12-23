@@ -9,7 +9,9 @@ import json
 import os
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from copy import copy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -1289,9 +1291,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
 
         The supported CNN path has no class-token aggregation or isolated
         frames. All other checkpoint contracts retain ordinary preparation.
-        Each clip keeps the native tile gather order. The checkpoint's
-        ``encode_base`` must expose a callable ``DiagonalGaussianDistribution``
-        in its module globals. If it is unavailable, use ordinary preparation.
+        The checkpoint's own ``encode_base`` handles posterior sampling
+        after the streamed clips are stitched in native order.
         """
         model = self.model
         if device.type not in ("cpu", "npu"):
@@ -1316,11 +1317,9 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         ):
             logger.info_once("MiniMax H3 video tile streaming skipped: unsupported checkpoint encoder layout.")
             return None
-        encode_base = getattr(model, "encode_base", None)
-        encode_base = getattr(encode_base, "__func__", encode_base)
-        sample = getattr(encode_base, "__globals__", {}).get("DiagonalGaussianDistribution")
-        if not callable(sample):
-            logger.info_once("MiniMax H3 video tile streaming skipped: checkpoint posterior sampler unavailable.")
+        encode_base = getattr(getattr(model, "encode_base", None), "__func__", None)
+        if not callable(encode_base) or not getattr(model, "use_3d_conv", False):
+            logger.info_once("MiniMax H3 video tile streaming skipped: unsupported checkpoint video encoder.")
             return None
         clip_length, prep_pad, mean, std = metadata
         processor = model.processor
@@ -1397,7 +1396,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         last_real = min(used, len(frames)) - 1
         clips: list[torch.Tensor] = []
         ratio = int(model.vae_ratio)
-        for start in range(0, total, clip_length):
+
+        def encode_clip(start: int) -> torch.Tensor | None:
+            # Gathered tiles can be views into one large buffer. Only the
+            # stitched clip should survive until the next encode and gather.
             tasks = []
             if local_error is None:
                 with local_work():
@@ -1432,14 +1434,43 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                             value = value[..., :, : -(x_overlap[col] // ratio)]
                         columns.append(value)
                     rows.append(torch.cat(columns, dim=-1))
-                clips.append(torch.cat(rows, dim=-2))
+                return torch.cat(rows, dim=-2)
+            # A stitch failed after gather. Join the peers' next pre-gather
+            # agreement (or their final agreement for the last clip).
+            should_fall_back()
+            return None
+
+        for start in range(0, total, clip_length):
+            clip = encode_clip(start)
+            if clip is None:
+                return None
+            clips.append(clip)
         latent = None
-        if local_error is None:
-            with local_work():
-                moments = torch.cat(clips, dim=2)
-                if model.token_drop > 0:
-                    moments = moments[:, :, : -int(model.token_drop)]
-                latent = sample(moments).sample().squeeze(0).contiguous().half()
+        with local_work():
+            moments = torch.cat(clips, dim=2)
+            if model.token_drop > 0:
+                moments = moments[:, :, : -int(model.token_drop)]
+            # Use the checkpoint's own posterior and scaling. A shallow copy
+            # shares the weights without patching a live model across requests.
+            # The native video branch reads ndim and delegates to encode_temporal.
+            video = SimpleNamespace(ndim=5)
+            consumed = False
+
+            def encode_temporal(value):
+                nonlocal consumed
+                if value is not video or consumed:
+                    raise ValueError("unsupported checkpoint temporal encoder input")
+                consumed = True
+                return moments
+
+            adapter = copy(model)
+            if adapter is model:
+                raise ValueError("cannot isolate the checkpoint temporal encoder")
+            adapter.encode_temporal = encode_temporal
+            sampled = encode_base(adapter, video, False)
+            if not consumed:
+                raise ValueError("checkpoint bypassed the temporal encoder")
+            latent = sampled.squeeze(0).contiguous().half()
         return None if should_fall_back() else latent
 
     @torch.inference_mode()
