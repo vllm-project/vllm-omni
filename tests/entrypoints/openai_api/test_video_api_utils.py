@@ -311,18 +311,49 @@ async def test_decode_image_url_keeps_data_urls_local(monkeypatch):
         (video_api_utils.decode_video_url, "video/mp4"),
         (video_api_utils.decode_audio_url, "audio/wav"),
     ],
+    ids=["image", "video", "audio"],
 )
 @pytest.mark.parametrize(
     ("suffix", "message"),
     [
         ("", "missing ',' separator"),
-        (",", "media data is empty"),
+        (",", "data is empty"),
         (",not-base64!", "not valid base64"),
     ],
+    ids=["missing-separator", "empty-payload", "invalid-base64"],
 )
 async def test_rejects_malformed_media_data_url(decode, mime, suffix, message):
     with pytest.raises(InvalidInputReferenceError, match=message):
         await decode(f"data:{mime};base64{suffix}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mime", ["image/png", "image"])
+async def test_decode_image_url_accepts_image_media_types(mime):
+    encoded_image = base64.b64encode(_png_bytes()).decode()
+
+    image = await video_api_utils.decode_image_url(f"data:{mime};base64,{encoded_image}")
+
+    assert image.size == (2, 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("decode", "mime", "field", "media_type"),
+    [
+        (video_api_utils.decode_image_url, "imagex/png", "image_reference.image_url", "image"),
+        (video_api_utils.decode_image_url, "image/", "image_reference.image_url", "image"),
+        (video_api_utils.decode_video_url, "videox/mp4", "video_reference.video_url", "video"),
+        (video_api_utils.decode_audio_url, "audiox/wav", "audio_reference.audio_url", "audio"),
+    ],
+)
+async def test_rejects_media_data_url_with_other_media_type(decode, mime, field, media_type):
+    encoded_image = base64.b64encode(_png_bytes()).decode()
+
+    with pytest.raises(InvalidInputReferenceError) as exc_info:
+        await decode(f"data:{mime};base64,{encoded_image}")
+
+    assert str(exc_info.value) == f"Invalid {field}: data URL media type must be {media_type}/*."
 
 
 def test_decode_base64_image_rejects_oversized_data_url_before_decode(monkeypatch):
@@ -347,6 +378,14 @@ def test_decode_base64_image_allows_disabled_size_limit(monkeypatch):
     assert image.size == (2, 1)
 
 
+def test_decode_base64_image_accepts_raw_base64():
+    encoded = base64.b64encode(_png_bytes()).decode()
+
+    image = video_api_utils._decode_base64_image(encoded, source="image_reference.image_url")
+
+    assert image.size == (2, 1)
+
+
 def test_decode_base64_video_rejects_oversized_data_url_before_decode(monkeypatch):
     monkeypatch.setattr(video_api_utils, "MAX_VIDEO_INPUT_BYTES", 4)
     encoded = base64.b64encode(b"12345").decode()
@@ -356,6 +395,14 @@ def test_decode_base64_video_rejects_oversized_data_url_before_decode(monkeypatc
             f"data:video/mp4;base64,{encoded}",
             source="video_reference.video_url",
         )
+
+
+def test_decode_base64_video_rejects_oversized_raw_base64_before_decode(monkeypatch):
+    monkeypatch.setattr(video_api_utils, "MAX_VIDEO_INPUT_BYTES", 4)
+    encoded = base64.b64encode(b"12345").decode()
+
+    with pytest.raises(InvalidInputReferenceError, match="exceeds"):
+        video_api_utils._decode_base64_video(encoded, source="video_reference.video_url")
 
 
 def test_decode_image_bytes_rejects_image_over_pixel_limit_before_conversion(monkeypatch):
