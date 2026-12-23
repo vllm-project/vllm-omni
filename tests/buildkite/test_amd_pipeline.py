@@ -1016,7 +1016,7 @@ def test_rocm_fp8_dispatch_selection() -> None:
         "bash",
         ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
         "1",
-        "51",
+        "67",
         "30m",
         "rocm-fp8-dispatch",
         "tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py",
