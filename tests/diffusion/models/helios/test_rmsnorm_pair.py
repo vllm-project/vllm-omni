@@ -33,12 +33,13 @@ def test_pair_matches_two_separate_norms_on_one_rank(monkeypatch):
 
 def test_pair_issues_a_single_collective(monkeypatch):
     shapes = []
+
+    def fake_all_reduce(tensor):
+        shapes.append(tuple(tensor.shape))
+        return tensor
+
     monkeypatch.setattr(helios_transformer, "get_tensor_model_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(
-        helios_transformer,
-        "tensor_model_parallel_all_reduce",
-        lambda tensor: shapes.append(tuple(tensor.shape)) or tensor,
-    )
+    monkeypatch.setattr(helios_transformer, "tensor_model_parallel_all_reduce", fake_all_reduce)
     helios_transformer.distributed_rms_norm_pair(
         torch.randn(1, 5, 16), torch.ones(16), torch.randn(1, 5, 16), torch.ones(16), 1e-6
     )
@@ -104,12 +105,13 @@ def test_gqa_mismatched_shapes_fall_back_to_two_norms(monkeypatch):
 def test_equal_shapes_keep_the_single_collective(monkeypatch):
     """The merged path stays the default when Q and K share a shape."""
     shapes = []
+
+    def fake_all_reduce(tensor):
+        shapes.append(tuple(tensor.shape))
+        return tensor
+
     monkeypatch.setattr(helios_transformer, "get_tensor_model_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(
-        helios_transformer,
-        "tensor_model_parallel_all_reduce",
-        lambda tensor: shapes.append(tuple(tensor.shape)) or tensor,
-    )
+    monkeypatch.setattr(helios_transformer, "tensor_model_parallel_all_reduce", fake_all_reduce)
     query = torch.randn(1, 5, 16)
     key = torch.randn(1, 5, 16)
     out_q, out_k = helios_transformer.distributed_rms_norm_pair(query, torch.ones(16), key, torch.ones(16), 1e-6)
