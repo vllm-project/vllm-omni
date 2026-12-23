@@ -287,7 +287,7 @@ For Ref2VA inputs that span multiple temporal clips, opt in to cross-clip
 round-robin scheduling by adding:
 
 ```bash
-  --additional-config '{"h3_vae_encode_tile_balance_max_tasks":168}'
+  --additional-config '{"h3_vae_encode_tile_balance_max_tasks":56}'
 ```
 
 For staged Ref2VA, set the key on the Stage 0 encoder
@@ -297,7 +297,10 @@ encodes references locally, its own VAE reads the same key from
 `od_config.additional_config`. A decode-only VAE ignores the setting.
 
 Each window contains whole clips, with a minimum of one clip even if it
-exceeds the task limit. At 28 tiles per clip, 168 tasks hold six clips.
+exceeds the task limit. At 28 tiles per clip, a limit of 56 gives two clips
+per window and seven tiles per rank on eight devices. Larger windows
+increase the AllGather payload. On eight 950DT devices with a 1344×768
+reference, 56 completed while 168 timed out in AllGather.
 Each rank encodes its share, then restores the original spatial blend and
 temporal order. Gathered tiles go out of scope after each window.
 Omit the key to use the checkpoint scheduler.
