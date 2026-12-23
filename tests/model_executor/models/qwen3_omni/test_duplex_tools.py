@@ -347,7 +347,7 @@ def test_cancel_puts_a_submitted_tool_pair_back():
     dropped = plugin.runtime_config_after_response(
         {"qwen_tool_turns": [], "qwen_tool_turns_inflight": [pair]},
         committed=True,
-    )
+    ).runtime_config
     assert dropped["qwen_tool_turns"] == []
     assert "qwen_tool_turns_inflight" not in dropped
 
@@ -365,7 +365,7 @@ def test_playback_keeps_the_pair_until_that_response_stores_text():
         is None
     )
     assert plugin.runtime_config_after_response(runtime, committed=False, response_id="resp-b") is None
-    dropped = plugin.runtime_config_after_response(runtime, committed=True, response_id="resp-a")
+    dropped = plugin.runtime_config_after_response(runtime, committed=True, response_id="resp-a").runtime_config
     assert dropped["qwen_tool_turns"] == []
     assert "qwen_tool_turns_inflight" not in dropped
     assert "qwen_tool_response_id" not in dropped
@@ -390,7 +390,7 @@ def test_failed_response_releases_the_owner_so_the_retry_can_drop_the_pair():
         response_id="resp-b",
     )
     assert bound["qwen_tool_turns_inflight"][0]["response_id"] == "resp-b"
-    stored = plugin.runtime_config_after_response(bound, committed=True, response_id="resp-b")
+    stored = plugin.runtime_config_after_response(bound, committed=True, response_id="resp-b").runtime_config
     assert stored["qwen_tool_turns"] == []
     assert "qwen_tool_turns_inflight" not in stored
     failed_again = plugin.runtime_config_after_response(
@@ -1003,5 +1003,4 @@ def test_inflight_pair_is_spliced_into_the_next_prompt():
         committed=True,
         response_id="resp-a",
     )
-    assert dropped is not None
-    assert "qwen_tool_turns_inflight" not in dropped
+    assert "qwen_tool_turns_inflight" not in dropped.runtime_config

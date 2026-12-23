@@ -1923,7 +1923,7 @@ async def test_response_create_after_function_call_output_opens_one_follow_up(au
 @pytest.mark.parametrize("raw_ack", [False, True])
 @pytest.mark.parametrize("calibration_enabled", [False, True])
 @pytest.mark.parametrize("settlement_fails", [False, True])
-async def test_late_playback_ack_stores_the_answer_and_drops_the_tool_pair(
+async def test_late_playback_ack_stores_the_answer_with_its_tool_pair(
     monkeypatch, raw_ack, calibration_enabled, settlement_fails
 ):
     async def calibrate(snapshot):
@@ -1985,9 +1985,8 @@ async def test_late_playback_ack_stores_the_answer_and_drops_the_tool_pair(
         await h.run(append_audio())
         await h.run(Commit(final=True, create_response=True))
         prompt = h.port.submissions[-1].prompt["prompt"]
-        assert "sunny" in prompt
-        assert "get_weather" not in prompt
-        assert "18C" not in prompt
+        assert prompt.index("get_weather") < prompt.index("18C") < prompt.index("sunny")
+        assert prompt.count("18C") == 1
     finally:
         await h.manager.shutdown()
 
@@ -2057,8 +2056,7 @@ async def test_interrupted_tool_answer_calibration_settles_without_another_ack(c
         await h.run(append_audio())
         await h.run(Commit(final=True, create_response=True))
         prompt = h.port.submissions[-1].prompt["prompt"]
-        assert ("get_weather" in prompt) is (not heard)
-        assert ("18C" in prompt) is (not heard)
+        assert prompt.count("get_weather") == prompt.count("18C") == 1
         if heard:
             assert heard in prompt
     finally:
@@ -2100,8 +2098,7 @@ async def test_commit_snapshots_tool_runtime_after_calibration_wait(monkeypatch,
         assert len(h.port.submissions) == 2
         submission = h.port.submissions[-1]
         prompt = submission.prompt["prompt"]
-        assert ("get_weather" in prompt) is (not heard)
-        assert ("18C" in prompt) is (not heard)
+        assert prompt.count("get_weather") == prompt.count("18C") == 1
         assert bool(submission.context.runtime_config.get("qwen_tool_turns")) is (not heard)
         assert bool(h.session.runtime_config.get("qwen_tool_turns_inflight")) is (not heard)
         assert not h.session.runtime_config.get("qwen_tool_turns")
@@ -2303,15 +2300,15 @@ async def test_user_turn_before_playback_ack_still_sees_the_tool_pair():
             h.session.runtime_config
         )
         await h.run(AckPlayback(response_id=response_id, played_ms=1000))
-        # The item was reserved, so this ACK still stores the answer and drops
-        # the pair. The next prompt must not splice it again beside that text.
+        # The item was reserved, so this ACK still stores the answer with its
+        # pair. The next prompt must show the pair once.
         assert [message["content"] for message in h.session.history if message.get("role") == "assistant"] == ["sunny"]
         assert not h.session.runtime_config.get("qwen_tool_turns_inflight")
         await h.run(append_audio(value=-0.25))
         await h.run(Commit(final=True, create_response=True))
         later = h.port.submissions[-1].prompt["prompt"]
         assert "sunny" in later
-        assert "18C" not in later
+        assert later.count("18C") == 1
     finally:
         await h.manager.shutdown()
 

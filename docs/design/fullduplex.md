@@ -1002,7 +1002,7 @@ process RSS limits.
 
 `incremental` accepts text/audio/images and declared tools.
 See [tool result retention](#tool-result-retention) for the lifetime of settled calls.
-`full_history` and `recent` retain the original image/tool rendering path.
+`full_history` and `recent` retain the original image rendering path.
 
 ## Architecture
 
@@ -2919,14 +2919,16 @@ or emit another result event. History stays local to one session.
 
 | Path | When evidence becomes historical | How the next input is constructed |
 | --- | --- | --- |
-| Qwen incremental | The answer that used the result enters history | Replay the call and result as dialogue steps in that turn. Count their tokens when fitting or compressing the turn. |
+| Qwen | The answer that used the result enters history | Replay the call and result as dialogue steps in that turn. `incremental` also counts their tokens when fitting or compressing the turn. |
 | JoyAI delegation | The existing ledger has recorded an answer | On a query with dialogue memory, include the last eight answered records as reference data. Keep pending delivery and chunk reuse independent. |
 | Venus native window | The source unit leaves the window | Rebuild after the preserved prefix with at most eight whole result frames and 1024 tokens total. The scheduler accounts for the change in archive length. Stage 0 reconstructs embeddings from session-local token IDs. |
 
-For Qwen incremental, each request retains the last Session source ID in
+For Qwen, each request retains the last Session source ID in
 its input snapshot. If the request asks about Paris and a camera frame
 arrives before the model calls a weather tool, the question still owns the
-call. Deleting that frame keeps the result. Deleting the question removes it.
+call. Deleting that frame keeps the result. Deleting the question also removes
+a finished call and its result. A result that still waits then no longer starts
+an answer on its own, but the next question still sees it.
 A summarized or clipped frame can still be a valid source. Qwen inserts the call and result
 before any later original messages, even when the frame itself is absent.
 A pending result can supply the entire current input, even after compression
@@ -2957,10 +2959,18 @@ For example, an answer based on nine lookups retains all nine pairs while its
 turn fits. Clipping the turn removes all nine from the prompt. With
 `incremental`, the summarizer sees those pairs together with the question and
 answer. Once the summary commits, later prompts use the summary, which can
-omit exact values. There is no separate count limit for completed Qwen tool
-results. The Session retains source records, so their memory use can grow
-with the conversation. `full_history` and `recent` keep their existing
-original-message selection.
+omit exact values. `incremental` has no separate count limit for completed
+tool results. The Session retains source records, so their memory use can grow
+with the conversation. `full_history` and `recent` show each result whole until
+it has been answered. After that they cut it to 64 characters and note how many
+were left out, so the model can still see that the call was made. They show the
+newest finished pairs, up to 8,192 characters of JSON text. Older pairs leave the
+prompt and their questions and answers stay. The pairs behind one answer stay or
+leave together. The newest answer with calls keeps them even if they exceed the
+limit, and arguments are never cut.
+`recent` also drops a pair when its window clips the answer that used it. Both
+start a new group at a system message, so a pair whose question comes before
+one is shown next to its answer.
 
 Venus uses explicit replacement instead of page reanchoring to retain noncontiguous
 evidence. This trades additional prefill for exact replay. The low watermark
