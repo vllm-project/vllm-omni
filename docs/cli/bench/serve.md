@@ -812,6 +812,15 @@ With no measurable replies the percentiles are `null`.
 `session.stats` (RFC #8325): OmniInteract and Omni-DuplexEval ask once before close; Seed-TTS asks per turn.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
 flatten keys are omitted. Compare them only on a single-host deployment that collected stats.
+
+For MiniCPM-o 4.5 duplex with a separate encoder, Stage 0 includes the host-side
+audio and vision dispatch intervals of prefetched embeddings used by the turn.
+Queueing and embedding transfer add no separate spans. Work that overlaps a
+scheduled step counts once. Earlier builds that omitted this work can report a
+lower busy RTF and a higher stall ratio for the same execution. When launching
+an external encoder separately, use the same revision as the Thinker so both
+processes support timed requests.
+
 Qwen3-Omni duplex reports no per-token timing, so TPOT and ITL are unavailable. A turn-based model acknowledges a proactive request right away but does not speak again when the
 event later happens, so proactive and 1QnA scenarios score low by construction.
 

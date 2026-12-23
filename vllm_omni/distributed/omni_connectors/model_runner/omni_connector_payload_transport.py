@@ -77,6 +77,10 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     #  Local payload cache (RFC §2.4 – Model Runner ownership)
     # ------------------------------------------------------------------ #
 
+    def get_local_stage_payload(self, req_id: str) -> OmniPayload | None:
+        """Read a stage payload without removing it."""
+        return cast(OmniPayload | None, self._local_stage_payload_cache.get(req_id))
+
     def pop_local_stage_payload(self, req_id: str) -> OmniPayload | None:
         """Remove and return a stage payload (consume after use)."""
         return cast(OmniPayload | None, self._local_stage_payload_cache.pop(req_id, None))
@@ -94,7 +98,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 f"SchedulingMetadataUpdate, got {type(update).__name__}"
             )
         if self._payload_finished(payload):
-            update = replace(update or SchedulingMetadataUpdate(), input_terminal=True)
+            update = replace(
+                update or SchedulingMetadataUpdate(),
+                input_terminal=True,
+                skip_generation=(payload.get("meta") or {}).get("skip_generation") is True,
+            )
         return update
 
     # ------------------------------------------------------------------ #
@@ -105,6 +113,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         ("meta", "is_segment_finished"),
         ("meta", "replace_streaming_prompt"),
         ("meta", "finished"),
+        ("meta", "skip_generation"),
         ("meta", "override_keys"),
         ("meta", "next_stage_prompt_len"),
         ("meta", "left_context_size"),
@@ -2073,6 +2082,20 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         sink(output)
         return True
 
+    def _register_external_req_id(self, request: Any) -> tuple[str | None, str]:
+        raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
+        request_id = self._resolve_external_req_id(request, raw_req_id)
+        if raw_req_id and raw_req_id != request_id:
+            self._request_ids_mapping.setdefault(raw_req_id, request_id)
+        return raw_req_id, request_id
+
+    def _handle_client_send_error(self, request: Any, exc: OmniClientError) -> None:
+        raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
+        if raw_req_id is None:
+            raise exc
+        self._on_permanent_send_failure(raw_req_id)
+        self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(exc))
+
     def send_chunks(
         self,
         entries: list[tuple[Any, Any | None]],
@@ -2095,10 +2118,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         if batch_func is None:
             built = []
             for request, pooling_output in entries:
-                raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
-                request_id = self._resolve_external_req_id(request, raw_req_id)
-                if raw_req_id and raw_req_id != request_id:
-                    self._request_ids_mapping.setdefault(raw_req_id, request_id)
+                _, request_id = self._register_external_req_id(request)
                 try:
                     payload = self._build_custom_process_payload(
                         request_id=request_id,
@@ -2107,10 +2127,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                         propagate_errors=propagate_errors,
                     )
                 except OmniClientError as exc:
-                    if raw_req_id is None:
-                        raise
-                    self._on_permanent_send_failure(raw_req_id)
-                    self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(exc))
+                    self._handle_client_send_error(request, exc)
                     continue
                 built.append((request, payload))
             return self._publish_chunk_cohort(built, wait_for_delivery=wait_for_delivery)
@@ -2119,11 +2136,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         pooling_outputs = [pooling_output for _, pooling_output in entries]
         is_finished: list[bool] = []
         for request in requests:
-            raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
-            if raw_req_id:
-                request_id = self._resolve_external_req_id(request, raw_req_id)
-                if raw_req_id != request_id:
-                    self._request_ids_mapping.setdefault(raw_req_id, request_id)
+            self._register_external_req_id(request)
             finished_fn = getattr(request, "is_finished", None)
             req_finished = bool(finished_fn()) if callable(finished_fn) else False
             is_finished.append(req_finished or bool(getattr(request, "is_segment_finished", False)))
@@ -2137,12 +2150,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             )
         except OmniClientError as exc:
             if len(entries) == 1:
-                request = requests[0]
-                raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
-                if raw_req_id is None:
-                    raise
-                self._on_permanent_send_failure(raw_req_id)
-                self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(exc))
+                self._handle_client_send_error(requests[0], exc)
                 return 0
             if not getattr(batch_func, "supports_per_item_error_retry", False):
                 logger.error(
@@ -2170,10 +2178,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                         is_finished=[req_finished],
                     )
                 except OmniClientError as item_exc:
-                    if raw_req_id is None:
-                        raise
-                    self._on_permanent_send_failure(raw_req_id)
-                    self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(item_exc))
+                    self._handle_client_send_error(request, item_exc)
                     continue
                 except Exception:
                     logger.exception(
@@ -2198,10 +2203,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     continue
                 item_payload = single_payloads[0]
                 if isinstance(item_payload, OmniClientError):
-                    if raw_req_id is None:
-                        raise item_payload
-                    self._on_permanent_send_failure(raw_req_id)
-                    self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(item_payload))
+                    self._handle_client_send_error(request, item_payload)
                     continue
                 built.append((request, item_payload))
             return self._publish_chunk_cohort(built, wait_for_delivery=wait_for_delivery)
@@ -2233,11 +2235,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         built = []
         for request, payload in zip(requests, payloads):
             if isinstance(payload, OmniClientError):
-                raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
-                if raw_req_id is None:
-                    raise payload
-                self._on_permanent_send_failure(raw_req_id)
-                self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(payload))
+                self._handle_client_send_error(request, payload)
                 continue
             built.append((request, payload))
         return self._publish_chunk_cohort(built, wait_for_delivery=wait_for_delivery)

@@ -350,8 +350,8 @@ def test_give_up_enqueued_from_the_runner_keeps_idle_producer_runnable():
     assert outputs[4].outputs[0].stop_reason == reason
 
 
-def test_audex_late_terminal_client_error_routes_to_originating_client_after_free():
-    """A late Audex terminal OmniClientError reaches client 1 after scheduler free."""
+def test_late_terminal_client_error_routes_to_originating_client_after_free():
+    """A late terminal OmniClientError reaches client 1 after scheduler free."""
     import threading
     from collections import defaultdict
     from unittest.mock import Mock
@@ -363,10 +363,19 @@ def test_audex_late_terminal_client_error_routes_to_originating_client_after_fre
     from vllm.v1.structured_output import StructuredOutputManager
 
     from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
-    from vllm_omni.model_executor.stage_input_processors.audex import thinker2code2wav_async_chunk
+    from vllm_omni.errors import OmniClientError
     from vllm_omni.outputs import OmniModelRunnerOutput
     from vllm_omni.worker_v2.delivery import OmniDeliveryManager
     from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+
+    def rejecting_terminal_processor(transfer_manager, multimodal_output, request, is_finished=False):
+        del multimodal_output
+        transfer_manager.request_payload[request.external_req_id] = {"seen": True}
+        if is_finished or request.is_finished():
+            raise OmniClientError(f"no valid stream tokens for request {request.external_req_id}")
+        return None
+
+    rejecting_terminal_processor._requires_full_token_history = True  # type: ignore[attr-defined]
 
     config = VllmConfig()
     config.model_config = SimpleNamespace(
@@ -434,51 +443,51 @@ def test_audex_late_terminal_client_error_routes_to_originating_client_after_fre
         _pending_streaming_prefills={},
         _deferred_shm_releases=set(),
         _can_send=True,
-        _custom_process_func=thinker2code2wav_async_chunk,
+        _custom_process_func=rejecting_terminal_processor,
         _custom_process_batch_func=None,
-        _omni_connector=SimpleNamespace(config={"extra": {"codec_chunk_frames": 25}}),
+        _omni_connector=SimpleNamespace(config={}),
         _omni_connector_output_sink=scheduler.enqueue_omni_connector_output,
         _delivery_manager=OmniDeliveryManager(delivery_timeout_s=1.0, shutdown_timeout_s=1.0),
     )
 
     request = Request(
-        request_id="req-audex-c1",
+        request_id="req-late-c1",
         prompt_token_ids=[1, 2, 3],
         sampling_params=SamplingParams(max_tokens=1, stop_token_ids=[99]),
         pooling_params=None,
         arrival_time=1.0,
         client_index=1,
     )
-    request.external_req_id = "ext-audex-c1"
+    request.external_req_id = "ext-late-c1"
     scheduler.add_request(request)
 
-    # Step 1: schedule and finish on a non-codec stop token; scheduler frees request.
+    # Step 1: schedule and finish on a stop token; scheduler frees request.
     sched_out_1 = scheduler.schedule()
     assert len(sched_out_1.scheduled_new_reqs) == 1
     assert sched_out_1.scheduled_new_reqs[0].client_index == 1
     plane.register_request(sched_out_1.scheduled_new_reqs[0])
     plane.complete_outputs(
-        req_ids=["req-audex-c1"],
+        req_ids=["req-late-c1"],
         inter_stage_outputs=None,
         sampled_token_ids=[[99]],
     )
     scheduler.update_from_output(
         sched_out_1,
         OmniModelRunnerOutput(
-            req_ids=["req-audex-c1"],
+            req_ids=["req-late-c1"],
             sampled_token_ids=[[99]],
             prompt_logprobs_dict={},
             pooler_output=[],
         ),
     )
-    assert "req-audex-c1" not in scheduler.requests
+    assert "req-late-c1" not in scheduler.requests
 
     # Step 2: scheduler hands terminal to the data plane; builder raises OmniClientError.
     sched_out_2 = scheduler.schedule()
-    assert sched_out_2.data_plane_terminal_req_ids == {"req-audex-c1"}
+    assert sched_out_2.data_plane_terminal_req_ids == {"req-late-c1"}
     plane.request_terminal(sched_out_2.data_plane_terminal_req_ids)
-    assert "ext-audex-c1" not in plane.request_payload
-    assert "req-audex-c1" not in plane._request_ids_mapping
+    assert "ext-late-c1" not in plane.request_payload
+    assert "req-late-c1" not in plane._request_ids_mapping
     outputs_2 = scheduler.update_from_output(
         sched_out_2,
         OmniModelRunnerOutput(req_ids=[], sampled_token_ids=[], prompt_logprobs_dict={}, pooler_output=[]),
@@ -499,8 +508,8 @@ def test_audex_late_terminal_client_error_routes_to_originating_client_after_fre
     assert 0 not in all_outputs
     errors = [eco for eco in all_outputs.get(1, []) if eco.finish_reason == FinishReason.ERROR]
     assert len(errors) == 1
-    assert errors[0].request_id == "req-audex-c1"
-    assert "no codec tokens" in (errors[0].stop_reason or "")
+    assert errors[0].request_id == "req-late-c1"
+    assert "no valid stream tokens" in (errors[0].stop_reason or "")
 
 
 def test_scheduling_coordinator_preserves_client_index_on_recv_handles():

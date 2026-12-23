@@ -39,7 +39,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.platforms import current_omni_platform
 
-from .utils import out_of_memory, resolve_gpu_device
+from .utils import empty_device_cache, out_of_memory, resolve_gpu_device
 
 logger = init_logger(__name__)
 
@@ -396,14 +396,22 @@ def build_avatar_audio(
     try:
         latents = encode_dac()
     except RuntimeError as exc:
-        if audio_vae.device.type != "npu" or not out_of_memory(exc):
+        if audio_vae.device.type == "cpu" or not out_of_memory(exc):
             raise
-        logger.warning("Vidu S3 ran out of memory encoding DAC on %s, retrying on CPU", audio_vae.device)
+        target_device = audio_vae.device
         latents = None
     if latents is None:
         cpu = torch.device("cpu")
         audio_vae.to(cpu)
         audio_vae.device = cpu
+        audio_vae._cpu_fallback = True
+        empty_device_cache(target_device)
+        logger.warning(
+            "Vidu S3 DAC encode failed with OOM (phase=encode, target_device=%s, final_device=%s); "
+            "retrying from raw audio on CPU",
+            target_device,
+            audio_vae.device,
+        )
         latents = encode_dac()
 
     speech = wav2vec(torch.cat([head, body], dim=-1)).transpose(1, 2)

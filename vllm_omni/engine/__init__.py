@@ -187,6 +187,8 @@ class OmniEngineCoreOutput(EngineCoreOutput):
     # spans of measured duplex chunks, the producing step's chunk last.
     stage_work: list[list[int]] | None = None
     segment_generation: int | None = None
+    # An upstream stage explicitly completed this request without a model step.
+    skip_generation: bool = False
 
 
 class OmniEngineCoreOutputs(EngineCoreOutputs):

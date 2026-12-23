@@ -20,12 +20,11 @@ steps:
         - export VLLM_ROCM_USE_AITER=0
         # Match the four-CPU pod quota instead of the host-visible CPU count.
         - export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 NUMEXPR_NUM_THREADS=4
-        # ignore test_teacache_extractors.py because it use rocm gemm kernel from vLLM
-        # that is not supported on CPU
         - >-
           python -u .buildkite/amd/scripts/run_cpu_suite.py
           --timing-profile=.buildkite/amd/cpu-timings/model-executor-v1.json
           model-executor -sv tests/model_executor
+          --basetemp="$${TMPDIR:?}/p"
           -m 'core_model and cpu and not omni'
           --deselect=tests/model_executor/models/personaplex/test_temporal_streaming_hoist.py::test_mimi_streaming_step_matches_legacy_end_to_end
 
@@ -533,6 +532,25 @@ steps:
       grade: Blocking
       commands:
         - timeout 20m pytest -s -v tests/diffusion/test_diffusion_worker.py
+
+    - label: "ROCm FP8 - FlashAttention dispatch"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: NonBlocking
+      timeout_in_minutes: 45
+      source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, diffusion_distributed_attention]
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: core_model
+        VLLM_ROCM_USE_AITER: "1"
+      artifact_paths:
+        - artifacts/rocm-fp8-dispatch/**/*
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          1 35 30m rocm-fp8-dispatch
+          tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py
+          -m 'core_model and diffusion and rocm and MI325 and cards_1'
 
     # MI300 owner for the CUDA READY "Diffusion · Other Test" GPU scope:
     # AR-Diffusion KV, AdaLN and indexed-modulation layers, and the diffusion

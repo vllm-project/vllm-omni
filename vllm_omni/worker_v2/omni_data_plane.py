@@ -6,7 +6,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from queue import Full, Queue
@@ -131,6 +131,30 @@ _DEFAULT_SHUTDOWN_TIMEOUT_S = 5.0
 logger = init_logger(__name__)
 
 
+def _final_stage_id_from_additional_information(payload: object) -> int | None:
+    """Best-effort ``omni_final_stage_id`` from request metadata.
+
+    Missing or malformed metadata returns None so the native send path stays
+    unchanged. Bools are rejected because ``bool`` is a subclass of ``int``.
+    """
+    if payload is None:
+        return None
+    value: object
+    if isinstance(payload, Mapping):
+        value = payload.get("omni_final_stage_id")
+    else:
+        entries = getattr(payload, "entries", None)
+        if not isinstance(entries, Mapping):
+            return None
+        entry = entries.get("omni_final_stage_id")
+        if entry is None:
+            return None
+        value = getattr(entry, "scalar_data", None)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
     """MRv2-owned stage transport and request-side payload state."""
 
@@ -175,6 +199,23 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         self._uncommitted_payloads: dict[str, deque[Any]] = {}
         self._uncommitted_perf_chunks: dict[str, deque[tuple[int, int] | None]] = {}
         self._start_output_worker(max_pending_batches=_NATIVE_OUTPUT_QUEUE_DEPTH)
+
+    def _request_omits_chunk_send_to_next_stage(self, payload: Any) -> bool:
+        """True when this request has no downstream stage consumer.
+
+        ``omni_return_stage_payload`` still ships the stage payload.
+        Missing or malformed metadata keeps sending.
+        """
+        final_stage_id = _final_stage_id_from_additional_information(payload)
+        stage_id = getattr(self, "_stage_id", 0)
+        if (
+            final_stage_id is None
+            or isinstance(stage_id, bool)
+            or not isinstance(stage_id, int)
+            or final_stage_id > stage_id
+        ):
+            return False
+        return not returns_stage_payload(payload)
 
     def _connector_delivery_timeout(self) -> float:
         config = getattr(getattr(self, "_omni_connector", None), "config", None)
@@ -260,9 +301,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             eligible = []
             perf_chunks = getattr(output, "_duplex_perf_chunks", None) or {}
             with self._native_output_lock:
-                uncommitted_perf_chunks = getattr(self, "_uncommitted_perf_chunks", None)
-                if uncommitted_perf_chunks is None:
-                    uncommitted_perf_chunks = self._uncommitted_perf_chunks = {}
+                uncommitted_perf_chunks = self._uncommitted_perf_chunks_map()
                 for index, req_id in enumerate(req_ids):
                     if req_id in self._uncommitted_payloads:
                         payload = inter_stage_outputs[index] if inter_stage_outputs is not None else None
@@ -405,31 +444,14 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             if self._uses_resumable_commits(request_resumable) and self.is_data_transfer_rank():
                 # Only the connector sender can commit materialized outputs.
                 self._uncommitted_payloads.setdefault(req_id, deque())
-                uncommitted_perf_chunks = getattr(self, "_uncommitted_perf_chunks", None)
-                if uncommitted_perf_chunks is None:
-                    uncommitted_perf_chunks = self._uncommitted_perf_chunks = {}
-                uncommitted_perf_chunks.setdefault(req_id, deque())
+                self._uncommitted_perf_chunks_map().setdefault(req_id, deque())
             if req_id not in self._uncommitted_payloads:
                 self._native_outputs_in_flight.pop(req_id, None)
             self._native_terminal_pending.discard(req_id)
             info = getattr(request_data, "additional_information", None)
-            if isinstance(info, dict):
-                final_stage = info.get("omni_final_stage_id")
-            else:
-                entry = getattr(info, "entries", {}).get("omni_final_stage_id")
-                final_stage = getattr(entry, "scalar_data", None)
-            stage_id = getattr(self, "_stage_id", 0)
-            ends_here = (
-                isinstance(final_stage, int)
-                and not isinstance(final_stage, bool)
-                and isinstance(stage_id, int)
-                and not isinstance(stage_id, bool)
-                and final_stage <= stage_id
-            )
+            omits_send = self._request_omits_chunk_send_to_next_stage(info)
             with self._state_lock():
-                skip_chunk_send = (
-                    self._async_chunk and ends_here and not returns_stage_payload(info)
-                ) or req_id in self._failed_send_req_ids()
+                skip_chunk_send = omits_send or req_id in self._failed_send_req_ids()
                 self._native_requests[req_id] = _NativeRequestState(
                     request_id=req_id,
                     external_req_id=external_req_id,
@@ -443,6 +465,12 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     segment_generation=segment_generation,
                     client_index=int(getattr(request_data, "client_index", 0) or 0),
                 )
+
+    def _uncommitted_perf_chunks_map(self) -> dict[str, deque[tuple[int, int] | None]]:
+        perf = getattr(self, "_uncommitted_perf_chunks", None)
+        if perf is None:
+            perf = self._uncommitted_perf_chunks = {}
+        return perf
 
     def _state_lock(self) -> threading.Lock:
         lock = getattr(self, "_native_state_lock", None)
@@ -506,17 +534,17 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._release_output_reservation(commit.request_id)
                 if commit.discard:
                     continue
-                state.accept_tokens(commit.token_ids)
-                state.finished = commit.request_finished
-                snapshot = state.snapshot(
-                    include_token_history=True,
-                    sampled_token_ids=commit.token_ids,
-                    perf_chunk=perf_chunk,
-                )
-                snapshot.is_segment_finished = commit.segment_finished
                 with self._state_lock():
                     skip_send = state.skip_chunk_send
                 if not skip_send:
+                    state.accept_tokens(commit.token_ids)
+                    state.finished = commit.request_finished
+                    snapshot = state.snapshot(
+                        include_token_history=True,
+                        sampled_token_ids=commit.token_ids,
+                        perf_chunk=perf_chunk,
+                    )
+                    snapshot.is_segment_finished = commit.segment_finished
                     self._send_chunk_entries([(snapshot, unflatten_payload(payload) if payload is not None else None)])
                 if commit.segment_finished:
                     ext_id = state.external_req_id
@@ -575,6 +603,26 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         """Emit terminal markers only after all deferred outputs are enqueued."""
         self._raise_output_error()
         with self._native_output_lock:
+            skipped = []
+            for req_id in req_ids - self._native_requests.keys():
+                payload = self.get_local_stage_payload(req_id)
+                if payload is None or not self._payload_finished(payload):
+                    continue
+                if payload["meta"].get("skip_generation") is True:
+                    skipped.append(req_id)
+            relayed = 0
+            if skipped:
+                if self._can_send and self._omni_connector is not None and self.is_data_transfer_rank():
+                    entries = [
+                        (
+                            SimpleNamespace(req_id=rid, additional_information=None),
+                            {"meta": {"finished": torch.tensor(True), "skip_generation": True}},
+                        )
+                        for rid in skipped
+                    ]
+                    with self._native_send_lock:
+                        relayed = self._publish_chunk_cohort(entries, wait_for_delivery=True)
+                self._cleanup_finished_entries(skipped)
             if getattr(self, "_native_resumable", False) and self._can_send:
                 for req_id in req_ids - self._native_requests.keys():
                     handle = self._chunk_receiver_handles.get(req_id)
@@ -590,7 +638,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                                 client_index=int(getattr(handle, "client_index", 0) or 0),
                             )
             self._native_terminal_pending.update(req_id for req_id in req_ids if req_id in self._native_requests)
-            return self._emit_ready_terminals()
+            return relayed + self._emit_ready_terminals()
 
     def abort_requests(self, req_ids: set[str]) -> int:
         """Cancel deferred outputs and terminate each live request once."""
