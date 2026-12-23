@@ -65,36 +65,6 @@ def prestage_in_subprocess(args: TrackingNamespace) -> None:
         raise RuntimeError(f"Pre-download subprocess failed (exit code {process.exitcode})")
 
 
-def run_startup(args: TrackingNamespace, result_queue: multiprocessing.Queue) -> None:
-    """Initialize an Omni instance from the passed args and put the end to end
-    time in the result queue. This should be run in a subprocess for now.
-    """
-    # Measure total startup time
-    start_time = time.perf_counter()
-
-    omni = Omni.from_cli_args(args)
-
-    total_startup_time = time.perf_counter() - start_time
-    omni.close()
-
-    # TODO: it would be nice to report compile time metrics here, but this is nontrivial
-    # since stages run in separate processes; currently upstream vLLM gets around this with
-    # VLLM_ENABLE_V1_MULTIPROCESSING=0 and setting it on the config, but we can't do that very
-    # easily here.
-    result_queue.put({"total_startup_time": total_startup_time})
-
-
-def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, float]:
-    """Create an Omni instance in a subprocess and measure startup time."""
-    result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
-    process = multiprocessing.Process(target=run_startup, args=(args, result_queue))
-    process.start()
-    process.join()
-    if result_queue.empty():
-        raise RuntimeError(f"Startup subprocess failed (exit code {process.exitcode}); see its traceback above")
-    return result_queue.get()
-
-
 def all_replicas_alive(omni: OmniBase) -> bool:
     """Whether no stage replica has died, even one whose stage still has another live replica."""
     try:
@@ -136,15 +106,25 @@ def close_and_time(omni: OmniBase) -> ShutdownResult:
     return {"outcome": outcome, "close_time": close_time}
 
 
-def run_startup_and_shutdown(args: TrackingNamespace, result_queue: multiprocessing.Queue) -> None:
-    """Like ``run_startup``, but also time the shutdown.
+def run_startup(args: TrackingNamespace, result_queue: multiprocessing.Queue) -> None:
+    """Initialize an Omni instance from the passed args, close it, and put the end to end
+    time of both in the result queue. This should be run in a subprocess for now.
 
     The startup time is sent before closing, so that the parent only starts its shutdown
     deadline once startup is done.
     """
+    # Measure total startup time
     start_time = time.perf_counter()
+
     omni = Omni.from_cli_args(args)
-    result_queue.put({"total_startup_time": time.perf_counter() - start_time})
+
+    total_startup_time = time.perf_counter() - start_time
+
+    # TODO: it would be nice to report compile time metrics here, but this is nontrivial
+    # since stages run in separate processes; currently upstream vLLM gets around this with
+    # VLLM_ENABLE_V1_MULTIPROCESSING=0 and setting it on the config, but we can't do that very
+    # easily here.
+    result_queue.put({"total_startup_time": total_startup_time})
     result_queue.put(close_and_time(omni))
 
 
@@ -165,14 +145,14 @@ def wait_for_result(
                 return None
 
 
-def run_startup_and_shutdown_in_subprocess(args: TrackingNamespace) -> dict[str, Any]:
-    """Create and close an Omni instance in a subprocess, with a bounded wait for the shutdown.
+def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, Any]:
+    """Create and close an Omni instance in a subprocess and measure both times.
 
     After startup, the parent waits up to ``SHUTDOWN_TIMEOUT_S`` for ``close()`` and as long again
     for the subprocess to exit, then kills its process tree.
     """
     result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
-    process = multiprocessing.Process(target=run_startup_and_shutdown, args=(args, result_queue))
+    process = multiprocessing.Process(target=run_startup, args=(args, result_queue))
     process.start()
     result = wait_for_result(process, result_queue)
     if result is None:
@@ -212,18 +192,12 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
     """The `startup` subcommand for vllm bench."""
 
     name = "startup"
-    help = "Benchmark the cold and warm startup time of vLLM-Omni pipelines."
+    help = "Benchmark the cold and warm startup time of vLLM-Omni pipelines, and their shutdown time."
 
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser) -> None:
         add_cli_args(parser)
         parser.add_argument("--deploy-config", type=str, default=None, help="Model specific deploy config override.")
-        parser.add_argument(
-            "--measure-shutdown",
-            action="store_true",
-            help="Also time Omni.close() in every measured iteration. Only shutdowns that finish cleanly count "
-            "toward the shutdown latency; the others are reported with their outcome.",
-        )
 
     @staticmethod
     def cmd(args: argparse.Namespace) -> None:
@@ -241,25 +215,23 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
             print("Model doesn't exist locally; running untimed eager initialization to download.")
             prestage_in_subprocess(args)
 
-        run_iteration = run_startup_and_shutdown_in_subprocess if args.measure_shutdown else run_startup_in_subprocess
-
         # Collect cold startup iterations
         print("Measuring cold startup time...\n")
         cold_iterations = []
         for _ in tqdm(range(args.num_iters_cold), desc="Cold startup iterations"):
             with cold_startup():
-                cold_iterations.append(run_iteration(args))
+                cold_iterations.append(run_startup_in_subprocess(args))
 
         # Warmup for warm startup
         print("\nWarming up for warm startup measurement...\n")
         for _ in tqdm(range(args.num_iters_warmup), desc="Warmup iterations"):
-            run_iteration(args)
+            run_startup_in_subprocess(args)
 
         # Collect warm startup iterations
         print("\nMeasuring warm startup time...\n")
         warm_iterations = []
         for _ in tqdm(range(args.num_iters_warm), desc="Warm startup iterations"):
-            warm_iterations.append(run_iteration(args))
+            warm_iterations.append(run_startup_in_subprocess(args))
 
         # Skip phases with no iterations (e.g. --num-iters-warm 0); vLLM's metric helpers need >= 1.
         startup = MetricDesc("total_startup_time", "startup", "Startup time")
@@ -276,11 +248,10 @@ class OmniBenchmarkStartupSubcommand(OmniBenchmarkSubcommandBase):
         if warm_metrics:
             _print_phase("WARM STARTUP", warm_metrics)
         shutdown_results: dict[str, Any] = {}
-        if args.measure_shutdown:
-            for phase, iterations in (("cold", cold_iterations), ("warm", warm_iterations)):
-                shutdown_metrics, per_iteration = summarize_shutdowns(phase, iterations)
-                all_metrics.extend(shutdown_metrics)
-                shutdown_results.update(per_iteration)
+        for phase, iterations in (("cold", cold_iterations), ("warm", warm_iterations)):
+            shutdown_metrics, per_iteration = summarize_shutdowns(phase, iterations)
+            all_metrics.extend(shutdown_metrics)
+            shutdown_results.update(per_iteration)
         print("=" * 60)
 
         # Output JSON results if specified

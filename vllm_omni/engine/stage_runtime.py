@@ -737,21 +737,21 @@ class StageRuntime:
                 return False
             self._close_mps_servers()
             return not self._mps_servers
+        released = not any(pool.shutdown_failed for pool in self.stage_pools)
         for pool in self.stage_pools:
             for client in pool.clients:
                 if client is not None and hasattr(client, "shutdown"):
                     try:
                         client.shutdown()
-                        if not getattr(client, "shutdown_complete", True):
-                            pool.shutdown_failed = True
+                        released = released and getattr(client, "shutdown_complete", True)
                     except Exception:
-                        pool.shutdown_failed = True
+                        released = False
                         logger.warning("[StageRuntime] client shutdown failed", exc_info=True)
         if self._stage_init_executor is not None:
             self._stage_init_executor.shutdown(wait=True, cancel_futures=True)
             self._stage_init_executor = None
         self._close_mps_servers()
-        return not self._mps_servers and not any(pool.shutdown_failed for pool in self.stage_pools)
+        return released and not self._mps_servers
 
     def create_membership_controller(self) -> Any | None:
         """Return a distributed membership controller, if this runtime needs one."""
