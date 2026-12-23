@@ -62,6 +62,10 @@ def _parse_options(config: DuplexSessionConfig, defaults: Mapping[str, object]) 
         values["temperature"] = config.temperature
     if config.max_tokens is not None:
         values["max_new_speak_tokens_per_chunk"] = config.max_tokens
+    elif config.extra_body.get("realtime_tools"):
+        values["max_new_speak_tokens_per_chunk"] = 24
+    else:
+        values.pop("max_new_speak_tokens_per_chunk", None)
     values.update({k: v for k, v in config.extra_body.items() if k in DuplexOptions.model_fields})
     for key, value in (("top_k", config.top_k), ("top_p", config.top_p)):
         if value is not None:
@@ -121,7 +125,7 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         tools = config.extra_body.get("realtime_tools")
         defaults = {"slot_protocol": getattr(hf_config, "duplex_slot_protocol", True)}
         if tools:
-            defaults.update(max_new_speak_tokens_per_chunk=24, temperature=0.0)
+            defaults["temperature"] = 0.0
         opts = _parse_options(config, defaults)
         runtime = await super().prepare_runtime_config(config, model_config=model_config)
         if tools:

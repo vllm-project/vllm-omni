@@ -104,6 +104,6 @@ session closes. A Listen decision alone produces no waveform.
 | --- | --- |
 | [Realtime duplex](../../docs/serving/realtime_duplex_api.md) | Both profiles use the realtime WebSocket endpoint |
 | [Canvas positions and turn policy](../../docs/design/fullduplex.md#minicpm-o-55-duplex) | Unsliced frames, fixed slot protocol per session, sliding window off |
-| Function calling | Declare tools at session creation and return each result before sending the next audio unit |
+| Function calling | Declare tools at session creation and return each result before sending the next observation |
 | Speech synthesis | Three-stage profile only, with a 4,096-position Talker budget per turn |
 | Offline inference, HTTP chat completions and action capture | Outside these profiles |

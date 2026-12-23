@@ -2844,8 +2844,8 @@ MiniCPM-o 5.5 advertises `tool_mode: declared`. Tool sessions require
 continues decoding a non-spoken slot. Only spoken tokens condition the
 Talker. A call can span units. `ToolStream` decodes its arguments against
 the declared schema before the session publishes the call. The next
-accepted audio append carries queued tool events after the user audio
-slot. `reconcile_submitted_runtime` removes only the events in that append.
+accepted observation carries queued tool events after the user input
+slots. `reconcile_submitted_runtime` removes only the events in that append.
 
 The Thinker maps each frame grid to three Canvas M-RoPE axes and carries
 the position delta into decode. During preprocessing it stores the

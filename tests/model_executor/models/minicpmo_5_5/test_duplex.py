@@ -16,6 +16,7 @@ from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas, a
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY, DuplexOptions
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin, frame_grid, vision_slots
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.tools import TOOLS, tool_definitions
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -165,6 +166,28 @@ async def test_session_sampling_overrides_and_reset():
     check(runtime, 100, 0.8)
     config.apply_realtime_update({"top_k": 4, "extra_body": {"top_k": 3, "top_p": 0.9}})
     check(plugin.runtime_config_for_update(config, runtime), 4, 0.9)
+
+
+@pytest.mark.parametrize("reset", [None, "inf"])
+@pytest.mark.parametrize("with_tools,default,overhead", [(False, 20, 0), (True, 24, 50)])
+async def test_session_token_budget_reset(reset, with_tools, default, overhead):
+    plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
+    config = DuplexSessionConfig(modalities=("text",), max_tokens=2)
+    runtime = await plugin.prepare_runtime_config(config)
+    if with_tools:
+        tools = [{"type": "function", "name": "lookup", "parameters": {"type": "object"}}]
+        config.extra_body["realtime_tools"] = tools
+        runtime[TOOLS] = tool_definitions(tools)
+
+    for update, expected in [
+        ({"temperature": 0.5}, 2),
+        ({"max_output_tokens": reset}, default),
+        ({"max_output_tokens": 4, "extra_body": {"max_new_speak_tokens_per_chunk": 7}}, 7),
+    ]:
+        config.apply_realtime_update(update)
+        runtime = plugin.runtime_config_for_update(config, runtime)
+        assert runtime[OPTIONS_KEY]["max_new_speak_tokens_per_chunk"] == expected
+        assert runtime["duplex_stage_max_tokens"]["0"] == expected + overhead
 
 
 def test_session_update_preserves_other_parameters():
