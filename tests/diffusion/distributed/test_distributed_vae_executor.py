@@ -402,3 +402,44 @@ def test_execute_dispatches_single_tail_through_exec_many(monkeypatch):
     result = executor.execute(inputs, op, broadcast_result=False)
     assert calls == [("many", (5, 1, 1, 2, 2)), ("many", (1, 1, 1, 2, 2))]
     torch.testing.assert_close(result, inputs + 1)
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_image_tiles_share_dispatch(monkeypatch, distributed):
+    from tests.helpers.vae_tile_controlled_backend import ControlledBackend, prepare_tiles
+    from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
+
+    calls = []
+
+    def forward(tensor):
+        calls.append(tensor.size(0))
+        return tensor + 1
+
+    runner = VaeTileRunner(
+        runner_id="image",
+        backend=ControlledBackend(),
+        device=torch.device("cpu"),
+        execute_fn=forward,
+        contract=VaeTileContract("decode", True, False, "none", True, 0),
+        limits=VaeTileLimits(batch_size=2),
+    )
+    vae = DummyMixin()
+    vae.distributed_executor.world_size = 1
+    monkeypatch.setattr(vae.distributed_executor, "gather_tensors", lambda x: [x.clone()])
+    monkeypatch.setattr(vae, "is_distributed_enabled", lambda: distributed)
+    inputs = torch.arange(3, dtype=torch.float32).reshape(1, 1, 1, 1, 3)
+
+    def split(x):
+        return [TileTask(i, (i,), tile) for i, tile in enumerate(x.split(1, dim=4))], GridSpec((4,), (3,))
+
+    def merge(outputs, grid):
+        return torch.cat([outputs[(i,)] for i in range(grid.grid_shape[0])], dim=4)
+
+    prepare_tiles(runner, split(inputs)[0])
+    vae.attach_vae_tile_runner(runner)
+    vae.tile_split = split
+    vae.tile_exec = lambda _: pytest.fail("packed input reached native exec")
+    vae.tile_merge = merge
+    result = vae.execute_tiled_decode(inputs, lambda _: pytest.fail("native fallback"))
+    assert calls == [2, 1]
+    torch.testing.assert_close(result, inputs + 1)
