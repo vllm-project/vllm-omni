@@ -73,8 +73,7 @@ def test_ngram_duplex_guard_is_thinker_only_on_both_platforms(thinker_config, de
     assert use_scheduler_ngram(thinker_config) is (model_stage == "llm" and device_type == "npu")
 
 
-def test_ngram_single_token_graphs_preserve_verification(monkeypatch, thinker_config):
-    """Exercise native MRv2 request padding and dispatch without capturing on device."""
+def _ngram_graph_manager(monkeypatch, thinker_config, missing_size=None):
     import torch
     from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu import cudagraph_utils
@@ -88,14 +87,21 @@ def test_ngram_single_token_graphs_preserve_verification(monkeypatch, thinker_co
     thinker_config.uniform_decode_query_len = 8
     thinker_config.compilation_config = SimpleNamespace(
         prefill_cudagraph_capture_token_sizes=[],
-        decode_cudagraph_capture_request_sizes=list(range(1, 9)),
+        decode_cudagraph_capture_request_sizes=[n for n in range(1, 9) if n != missing_size],
         max_cudagraph_capture_size=64,
         max_decode_cudagraph_capture_tokens=64,
         use_breakable_cudagraph=False,
     )
-    manager = cudagraph_utils.CudaGraphManager(
+    return cudagraph_utils.CudaGraphManager(
         thinker_config, torch.device("cpu"), CUDAGraphMode.FULL_DECODE_ONLY, {1: 1, 8: 8}
     )
+
+
+def test_ngram_single_token_graphs_preserve_verification(monkeypatch, thinker_config):
+    """Exercise native MRv2 request padding and dispatch without capturing on device."""
+    from vllm.config import CUDAGraphMode
+
+    manager = _ngram_graph_manager(monkeypatch, thinker_config)
     captures = manager._capture_descs[CUDAGraphMode.FULL]
     original = set(captures)
     assert len(original) == 9
@@ -116,6 +122,67 @@ def test_ngram_single_token_graphs_preserve_verification(monkeypatch, thinker_co
     assert manager.dispatch(8, 8, 1, 0) != manager.dispatch(1, 8, 8, 0)
     assert manager.dispatch(2, 4, None, 0).cg_mode == CUDAGraphMode.NONE
     assert manager.dispatch(9, 9, 1, 0).cg_mode == CUDAGraphMode.NONE
+
+
+@pytest.mark.parametrize(
+    ("enabled", "backends", "missing_size", "dynamic", "extends"),
+    [
+        pytest.param(True, ("fa3",), None, False, True, id="fa3"),
+        pytest.param(False, ("fa3",), None, False, False, id="disabled"),
+        pytest.param(True, ("fia",), None, False, False, id="non-fa3"),
+        pytest.param(True, ("fa3", "fia"), None, False, False, id="mixed"),
+        pytest.param(True, ("fa3",), 4, False, False, id="missing-b4"),
+        pytest.param(True, ("fa3",), 8, False, False, id="missing-b8"),
+        pytest.param(True, ("fa3",), None, True, False, id="dynamic"),
+    ],
+)
+def test_npu_ngram_graphs_at_kv_init(monkeypatch, thinker_config, enabled, backends, missing_size, dynamic, extends):
+    pytest.importorskip("vllm_ascend")
+    from vllm.config import CUDAGraphMode
+    from vllm_ascend.worker.v2.aclgraph_utils import collect_sorted_captured_token_sizes
+
+    from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner, NPUOmniV2RunnerMixin
+
+    manager = _ngram_graph_manager(monkeypatch, thinker_config, missing_size)
+    original = list(manager._capture_descs[CUDAGraphMode.FULL])
+    tables = {key: list(table) for key, table in manager._decode_descs.items()}
+    limits = manager.decode_max_reqs.copy()
+    manager.capture_sizes = collect_sorted_captured_token_sizes(manager._capture_descs)
+    names = {
+        "fa3": ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"),
+        "fia": ("vllm_ascend.attention.fa_v1", "AscendFlashAttentionBackend"),
+    }
+
+    def native_init(self, kv_cache_config):
+        self.attn_groups = []
+        for name in backends:
+            backend = SimpleNamespace(full_cls_name=lambda key=name: names[key])
+            self.attn_groups.append([SimpleNamespace(backend=backend)])
+        self.cudagraph_manager = manager
+
+    monkeypatch.setattr(NPUOmniV2RunnerMixin, "initialize_kv_cache", native_init)
+    runner = object.__new__(NPUOmniARModelRunner)
+    monkeypatch.setattr(runner, "_init_omni_prefix_cache", lambda *, is_profiling: None)
+    thinker_config.additional_config = {"ngram_single_token_graphs": enabled}
+    thinker_config.speculative_config.uses_dynamic_speculative_decoding = lambda: dynamic
+    runner.vllm_config = thinker_config
+    runner._scheduler_ngram = use_scheduler_ngram(thinker_config)
+    runner.num_speculative_steps = 7
+    runner.speculative_config = thinker_config.speculative_config
+    runner.initialize_kv_cache(None)
+
+    captures = manager._capture_descs[CUDAGraphMode.FULL]
+    assert manager.capture_sizes == sorted({d.num_tokens for d in captures})
+    if extends:
+        assert len(captures) == len(original) + 3
+        assert set(original).issubset(captures)
+        assert manager._decode_descs[8, 0, 1] == tables[8, 0, 1]
+        assert [d.num_reqs for d in manager._decode_descs[1, 0, 1][1:]] == [1, 2, 4, 4, 8, 8, 8, 8]
+        assert manager.decode_max_reqs[1] == 8
+    else:
+        assert captures == original
+        assert manager._decode_descs == tables
+        assert manager.decode_max_reqs == limits
 
 
 def test_cuda_ngram_keeps_worker_owned_proposals(thinker_config):
