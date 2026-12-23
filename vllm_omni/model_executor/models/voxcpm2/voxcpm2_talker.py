@@ -13,11 +13,13 @@ from __future__ import annotations
 import copy
 import dataclasses
 import hashlib
+import inspect
 import logging
 import math
 import os
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterable, Sequence
 from functools import lru_cache
 from types import MethodType
@@ -151,6 +153,63 @@ def _vae_npu_graph_runner_for(audio_vae: torch.nn.Module):
         return runner
 
 
+def _bind_weak_method(owner: Any, func: Callable[..., Any]) -> Callable[..., Any]:
+    """Bind ``func`` to ``owner`` without creating a strong self-reference cycle."""
+    try:
+        owner_ref = weakref.ref(owner)
+    except TypeError:
+        return MethodType(func, owner)
+    owner_name = type(owner).__name__
+
+    def _bound(*args: Any, **kwargs: Any) -> Any:
+        target = owner_ref()
+        if target is None:
+            raise ReferenceError(f"{owner_name} has been collected")
+        return func(target, *args, **kwargs)
+
+    sig = inspect.signature(func)
+    params = list(sig.parameters.values())[1:]
+    _bound.__signature__ = sig.replace(parameters=params)  # type: ignore[attr-defined]
+    return _bound
+
+
+def _compile_instance_method(
+    owner: Any,
+    method: Callable[..., Any],
+    **compile_kwargs: Any,
+) -> Callable[..., Any]:
+    """Compile a bound method of ``owner`` without keeping ``owner`` alive strongly."""
+    if inspect.ismethod(method) and method.__self__ is owner:
+        try:
+            owner_ref = weakref.ref(owner)
+        except TypeError:
+            owner_ref = None
+        if owner_ref is not None:
+            unbound = method.__func__
+            compiled = torch.compile(unbound, **compile_kwargs)
+            owner_name = type(owner).__name__
+
+            def _compiled(*args: Any, **kwargs: Any) -> Any:
+                target = owner_ref()
+                if target is None:
+                    raise ReferenceError(f"{owner_name} has been collected")
+                return compiled(target, *args, **kwargs)
+
+            def _eager(*args: Any, **kwargs: Any) -> Any:
+                target = owner_ref()
+                if target is None:
+                    raise ReferenceError(f"{owner_name} has been collected")
+                return unbound(target, *args, **kwargs)
+
+            sig = inspect.signature(unbound)
+            params = list(sig.parameters.values())[1:]
+            _compiled.__signature__ = sig.replace(parameters=params)  # type: ignore[attr-defined]
+            _eager.__signature__ = sig.replace(parameters=params)  # type: ignore[attr-defined]
+            _compiled._torchdynamo_orig_callable = _eager  # type: ignore[attr-defined]
+            return _compiled
+    return torch.compile(method, **compile_kwargs)
+
+
 def _install_dtype_aware_encode(tts: nn.Module, vae_dtype: torch.dtype) -> None:
     """Wrap ``audio_vae.encode`` so every caller is dtype-safe under a bf16 VAE.
 
@@ -164,14 +223,34 @@ def _install_dtype_aware_encode(tts: nn.Module, vae_dtype: torch.dtype) -> None:
     this cast the cache would drift to bf16-precision values with no error
     signal; the explicit float32 restore keeps the pre-PR cache precision.
     """
-    original_encode = tts.audio_vae.encode
+    audio_vae = tts.audio_vae
+    original_encode = audio_vae.encode
+    if inspect.ismethod(original_encode) and original_encode.__self__ is audio_vae:
+        try:
+            vae_ref = weakref.ref(audio_vae)
+        except TypeError:
+            vae_ref = None
+        if vae_ref is not None:
+            unbound_encode = original_encode.__func__
+            vae_name = type(audio_vae).__name__
+
+            def _dtype_aware_encode(audio_data, sample_rate, *args, **kwargs):
+                vae = vae_ref()
+                if vae is None:
+                    raise ReferenceError(f"{vae_name} has been collected")
+                audio_data = audio_data.to(dtype=vae_dtype)
+                result = unbound_encode(vae, audio_data, sample_rate, *args, **kwargs)
+                return result.float()
+
+            audio_vae.encode = _dtype_aware_encode
+            return
 
     def _dtype_aware_encode(audio_data, sample_rate, *args, **kwargs):
         audio_data = audio_data.to(dtype=vae_dtype)
         result = original_encode(audio_data, sample_rate, *args, **kwargs)
         return result.float()
 
-    tts.audio_vae.encode = _dtype_aware_encode
+    audio_vae.encode = _dtype_aware_encode
 
 
 def _remove_weight_norm_from_module(module: nn.Module) -> None:
@@ -809,7 +888,7 @@ def _install_locdit_fused_qkv(
             attn_output = self.o_proj(attn_output)
             return attn_output, (key_states, value_states)
 
-        attn.forward = MethodType(_forward, attn)
+        attn.forward = _bind_weak_method(attn, _forward)
         attn._voxcpm2_fused_qkv = True
         patched += 1
     return patched
@@ -852,7 +931,7 @@ def _install_locdit_fused_mlp(estimator: nn.Module) -> int:
             gate, up = gate_up.chunk(2, dim=-1)
             return self.down_proj(nn.functional.silu(gate) * up)
 
-        mlp.forward = MethodType(_forward, mlp)
+        mlp.forward = _bind_weak_method(mlp, _forward)
         mlp._voxcpm2_fused_mlp = True
         patched += 1
     return patched
@@ -901,7 +980,7 @@ def _install_locdit_zero_dt_cache(estimator: nn.Module) -> bool:
 
         return hidden.transpose(1, 2).contiguous()
 
-    estimator.forward = MethodType(_forward, estimator)
+    estimator.forward = _bind_weak_method(estimator, _forward)
     estimator._voxcpm2_zero_dt_cache = True
     return True
 
@@ -950,7 +1029,7 @@ def _install_locdit_layer_nvtx(estimator: nn.Module) -> int:
                     hidden_states = residual + hidden_states
             return hidden_states, present_key_value
 
-        layer.forward = MethodType(_forward, layer)
+        layer.forward = _bind_weak_method(layer, _forward)
         layer._voxcpm2_layer_nvtx = True
         patched += 1
     return patched
@@ -1751,7 +1830,9 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         if self._compile_vae and not self._enable_vae_cuda_graph and not self._runtime_config.enable_incremental_vae:
             try:
                 if not hasattr(tts.audio_vae, "_compiled"):
-                    tts.audio_vae.decode = torch.compile(tts.audio_vae.decode, mode="reduce-overhead", fullgraph=False)
+                    tts.audio_vae.decode = _compile_instance_method(
+                        tts.audio_vae, tts.audio_vae.decode, mode="reduce-overhead", fullgraph=False
+                    )
                     tts.audio_vae._compiled = True
                     targets.append("AudioVAE")
             except Exception as e:
@@ -1781,8 +1862,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
 
         if not getattr(self, "_projections_compiled", False):
             try:
-                self._compiled_dit_proj = torch.compile(self._dit_proj_fn, mode="default", fullgraph=True)
-                self._compiled_stop_fn = torch.compile(self._stop_fn, mode="default", fullgraph=True)
+                self._compiled_dit_proj = torch.compile(type(self)._dit_proj_fn, mode="default", fullgraph=True)
+                self._compiled_stop_fn = torch.compile(type(self)._stop_fn, mode="default", fullgraph=True)
                 self._projections_compiled = True
                 targets.append("projections")
             except Exception as e:
@@ -1800,6 +1881,18 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
     def _stop_fn(self, lm_h: torch.Tensor) -> torch.Tensor:
         tts = self.tts
         return tts.stop_head(tts.stop_actn(tts.stop_proj(lm_h)))
+
+    def _call_dit_proj(self, lm_h: torch.Tensor, res_h: torch.Tensor) -> torch.Tensor:
+        compiled = getattr(self, "_compiled_dit_proj", None)
+        if compiled is not None:
+            return compiled(self, lm_h, res_h)
+        return self._dit_proj_fn(lm_h, res_h)
+
+    def _call_stop_fn(self, lm_h: torch.Tensor) -> torch.Tensor:
+        compiled = getattr(self, "_compiled_stop_fn", None)
+        if compiled is not None:
+            return compiled(self, lm_h)
+        return self._stop_fn(lm_h)
 
     @staticmethod
     def _nullify_volatile_metadata(ctx: _ForwardContextLike) -> _ForwardContextLike:
@@ -3317,18 +3410,15 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         lm_h = meta.new_lm_hidden
         res_h = res_out.unsqueeze(0) if res_out.ndim == 1 else res_out
 
-        dit_proj = getattr(self, "_compiled_dit_proj", None) or self._dit_proj_fn
-        stop_fn = getattr(self, "_compiled_stop_fn", None) or self._stop_fn
-
         pfc = self._state_tensor(state, "curr_prefix_feat_cond").to(self._side_dtype)
         if pfc.ndim == 2:
             pfc = pfc.unsqueeze(0)
         cond = pfc.transpose(1, 2).contiguous()
 
-        dit_h = dit_proj(lm_h, res_h)
+        dit_h = self._call_dit_proj(lm_h, res_h)
         pred_feat = self._run_cfm_for_state(state, dit_h, cond)
         next_embed = tts.enc_to_lm_proj(tts.feat_encoder(pred_feat.unsqueeze(1))).squeeze(1)
-        stop_logits = stop_fn(lm_h).detach()
+        stop_logits = self._call_stop_fn(lm_h).detach()
         self._commit_decode_state(state, stop_logits, next_embed, pred_feat)
 
         self._perf.stop("decode_step")
@@ -3343,9 +3433,6 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
     ) -> None:
         self._perf.start("decode_step")
         tts = self.tts
-
-        dit_proj = getattr(self, "_compiled_dit_proj", None) or self._dit_proj_fn
-        stop_fn = getattr(self, "_compiled_stop_fn", None) or self._stop_fn
 
         if self._enable_batched_cfm and not self._enable_cfm_cuda_graph:
             states = [state for state, _, _ in req_metas]
@@ -3365,7 +3452,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                     dim=0,
                 )
             with _NvtxRange("voxcpm2.dit_proj"):
-                dit_h = dit_proj(lm_h, batch_out)
+                dit_h = self._call_dit_proj(lm_h, batch_out)
             cond = pfc.transpose(1, 2).contiguous()
             any_seeded = any(state.cfm_generator is not None for state in states)
             if (self._deterministic_cfm_noise or any_seeded) and self._cfm_buffers is not None:
@@ -3392,7 +3479,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             with _NvtxRange("voxcpm2.feat_encoder_feedback"):
                 next_embed = tts.enc_to_lm_proj(tts.feat_encoder(pred_feat.unsqueeze(1))).squeeze(1)
             with _NvtxRange("voxcpm2.stop_fn"):
-                stop_logits = stop_fn(lm_h).detach()
+                stop_logits = self._call_stop_fn(lm_h).detach()
 
             if model_state is not None:
                 model_state.store_decode_batch(states, stop_logits, next_embed, pred_feat, batch_context)
@@ -3416,12 +3503,12 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 pfc = pfc.unsqueeze(0)
             cond = pfc.transpose(1, 2).contiguous()
             with _NvtxRange("voxcpm2.dit_proj"):
-                dit_h = dit_proj(lm_h, res_h)
+                dit_h = self._call_dit_proj(lm_h, res_h)
             pred_feat = self._run_cfm_for_state(state, dit_h, cond)
             with _NvtxRange("voxcpm2.feat_encoder_feedback"):
                 next_embed = tts.enc_to_lm_proj(tts.feat_encoder(pred_feat.unsqueeze(1))).squeeze(1)
             with _NvtxRange("voxcpm2.stop_fn"):
-                stop_logits = stop_fn(lm_h).detach()
+                stop_logits = self._call_stop_fn(lm_h).detach()
             self._commit_decode_state(state, stop_logits, next_embed, pred_feat)
 
         self._perf.stop("decode_step")
