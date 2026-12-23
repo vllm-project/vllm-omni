@@ -348,7 +348,7 @@ class InputClock:
         self._hold_overflowed: set[int] = set()
         self._closed = False
         #: Last time the pipeline produced something (or became busy): the liveness valve's reference.
-        self.last_progress = clock()
+        self.last_progress = self._stage0_progress = clock()
         self._failed_hooks: set[str] = set()
         self._last_warning_at: float | None = None
         self._suppressed_warnings = 0
@@ -568,6 +568,8 @@ class InputClock:
         ordinal = self._accepted.get(unit.epoch, 0) + 1
         self._accepted[unit.epoch] = ordinal
         unit.ordinal = ordinal
+        if not self._undecided:
+            self._stage0_progress = unit.started_at
         self._undecided[(unit.epoch, ordinal)] = unit
         self.pending_stage0_bytes += unit.input_bytes
 
@@ -579,7 +581,7 @@ class InputClock:
 
     def draining_stage0(self) -> bool:
         """Acknowledgement timeouts do not cancel accepted work. Stop waiting if progress stalls."""
-        return bool(self._undecided) and self._clock() - self.last_progress < self.unit_timeout_s
+        return bool(self._undecided) and self._clock() - self._stage0_progress < self.unit_timeout_s
 
     def discard_unsent_tail(self, epoch: int, count: int) -> None:
         """Reclaim output ordinals for media dropped before reaching the worker."""
@@ -717,7 +719,7 @@ class InputClock:
         """
         if epoch is not None and epoch < self._live_epoch:
             return
-        self.last_progress = self._clock()
+        self.last_progress = self._stage0_progress = self._clock()
 
     def on_stage_progress(self, progress: StageProgress) -> None:
         """Account for one stage output whose events have just been emitted."""

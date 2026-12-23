@@ -816,6 +816,9 @@ this way opens as soon as one new camera frame arrives.
   `input_backpressure`, wait for output before resending the rejected input.
   Avatar drains accepted speech on close even if a unit acknowledgement
   timed out. A stalled stage remains subject to the no-progress timeout.
+- With 64 controls awaiting stage acknowledgement, the session rejects
+  prompt changes, reference updates and KV resets with `input_backpressure`.
+  Retry after the stage resumes processing. The rejected change is not applied.
 - One replica serves one session. With `max_sessions` above 1 the server does
   not start unless `replica_policy: least_sessions` and
   `max_sessions_per_replica: 1` place each session on its own replica.

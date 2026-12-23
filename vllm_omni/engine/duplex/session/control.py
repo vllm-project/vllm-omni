@@ -285,6 +285,16 @@ class SessionControl:
             return
         self._out.emit_events([session.signal_turn(turn_event, event)])
 
+    def _controls_full(self, event_id: object) -> bool:
+        ctx = self._ctx
+        if not ctx.plugin.prepares_conditions:
+            return False
+        request_id = ctx.manager.stage_request_id(ctx.session.fence, stage_id=0)
+        if not ctx.stage_port.controls_full(request_id):
+            return False
+        self._out.emit_error("input_backpressure", "Too many pending control updates", event_id=event_id)
+        return True
+
     async def on_session_update(self, payload: dict[str, object], *, realtime_event_id: str | None) -> None:
         session = self._ctx.session
         model_state = self._ctx.model_state
@@ -385,6 +395,9 @@ class SessionControl:
                 "session.update cannot change instructions after the native duplex context is initialized",
                 event_id=realtime_event_id,
             )
+            return
+        update_conditions = "instructions" in payload or candidate_config.instructions != session.config.instructions
+        if update_conditions and self._controls_full(realtime_event_id):
             return
         requests_audio = "audio" in candidate_config.resolved_modalities
         if (
@@ -518,15 +531,15 @@ class SessionControl:
                 public = {"id": session.session_id}
             self._out.emit({"type": "session.updated", "session": public})
 
-        if self._ctx.plugin.prepares_conditions and (
-            "instructions" in payload or previous_config.instructions != session.config.instructions
-        ):
+        if self._ctx.plugin.prepares_conditions and update_conditions:
             await self._model.prepare_conditions(references_updated=False)
 
     async def on_kv_reset(self, *, event_id: str | None) -> bool:
         """Reset the model history in place; return whether the reset was accepted."""
         if not await self._wait_for_append_tail():
             self._out.emit_error("kv_reset_aborted", "The preceding append failed", event_id=event_id)
+            return False
+        if self._controls_full(event_id):
             return False
         try:
             await self._model.reset_kv()
@@ -552,6 +565,8 @@ class SessionControl:
                 self._out.emit_error(
                     "image_update_aborted", "The preceding append failed", event_id=event.get("realtime_event_id")
                 )
+                return
+            if self._controls_full(event.get("realtime_event_id")):
                 return
             if item_payload is None or item_payload.get("role") != "user":
                 self._out.emit_error("invalid_image", "input_image is supported only in user messages")

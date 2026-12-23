@@ -31,6 +31,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionEv
 
 logger = init_logger(__name__)
 
+MAX_PENDING_CONTROLS = 64
 StreamErrorHandler = Callable[[int, str, Exception], Awaitable[None]]
 
 
@@ -41,6 +42,7 @@ class _Stream:
     stage_id: int
     started: bool = False
     num_appends: int = 1
+    pending_controls: int = 0
     pending: deque[tuple[bool, OmniInteractionPrompt]] = field(default_factory=deque)
     sender: asyncio.Task[None] | None = None
 
@@ -56,6 +58,10 @@ class DuplexDiffusionStreams:
     @property
     def open_request_ids(self) -> tuple[str, ...]:
         return tuple(self._streams)
+
+    def controls_full(self, request_id: str) -> bool:
+        stream = self._streams.get(request_id)
+        return stream is not None and stream.pending_controls >= MAX_PENDING_CONTROLS
 
     async def submit(
         self,
@@ -74,6 +80,7 @@ class DuplexDiffusionStreams:
             if replica_id is None:
                 raise RuntimeError(f"diffusion stream {request_id} lost its replica")
             stream.num_appends += 1
+            stream.pending_controls += int(submission.condition_only)
             event = {key: submission.prompt[key] for key in ("prompt", "multi_modal_data") if key in submission.prompt}
             interaction = OmniInteractionPrompt(
                 event_id=f"{request_id}-append{stream.num_appends}", event=cast(OmniInteractionEvent, event)
@@ -88,7 +95,7 @@ class DuplexDiffusionStreams:
         params = OmniDiffusionSamplingParams.from_params(context.stage_sampling_params).clone()
         params.emit_request_lifecycle = True
         request_state.streaming.enabled = True
-        self._streams[request_id] = _Stream(context.stage_id)
+        self._streams[request_id] = _Stream(context.stage_id, pending_controls=int(submission.condition_only))
         stamp_stage_submit(request_state, context.stage_id, refresh=True)
         try:
             return await pool.submit_initial(
@@ -120,7 +127,9 @@ class DuplexDiffusionStreams:
                     result = custom.get(STREAM_UNIT_CONDITION_KEY)
                     if on_condition is not None and isinstance(result, dict):
                         on_condition(request_id, result)
-                    if custom.get(STREAM_UNIT_PREPARED_KEY):
+                    if STREAM_UNIT_PREPARED_KEY in custom:
+                        if custom[STREAM_UNIT_PREPARED_KEY] and stream.pending_controls:
+                            stream.pending_controls -= 1
                         continue
                 output.is_segment_finished = True
             routed.append(output)

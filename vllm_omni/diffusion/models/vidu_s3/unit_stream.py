@@ -389,10 +389,9 @@ class ViduS3UnitStreamMixin:
             stream.pending_text.cancel()
         stream.pending_text = stream.pending_revision = stream.prepared_refs = None
 
-    @staticmethod
-    def _control_result(state: StepRequestState) -> dict:
+    def _control_result(self, state: StepRequestState) -> dict:
         stream = state.extra[UNIT_ROLLOUT_KEY]
-        result: dict[str, object] = {STREAM_UNIT_PREPARED_KEY: True}
+        result: dict[str, object] = {STREAM_UNIT_PREPARED_KEY: not self._current_unit(state).get("poll")}
         if stream.condition_result is not None:
             result[STREAM_UNIT_CONDITION_KEY] = stream.condition_result
             stream.condition_result = None

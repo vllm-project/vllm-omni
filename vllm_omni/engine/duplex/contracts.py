@@ -141,6 +141,9 @@ class DuplexOutputContext:
 class DuplexStagePort(ABC):
     """Narrow stage-management surface the session runner/manager use (implemented by DuplexOrchestrator)."""
 
+    def controls_full(self, request_id: str) -> bool:
+        return False
+
     def discard_pending_input(self, request_id: str) -> int:
         """Drop unsent media, preserving controls and in-flight units."""
         return 0

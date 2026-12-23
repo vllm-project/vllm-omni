@@ -2035,8 +2035,10 @@ stage's appends to `DuplexDiffusionStreams`
   `prepares_conditions` plans them in `plan_condition_update` (new prompt or new
   references) and `plan_kv_reset` (`session.kv.reset`). They travel in order with
   the media units but consume no media and no input-clock credit, so the output
-  timeline goes on. The pipeline acknowledges one with `STREAM_UNIT_PREPARED_KEY`
-  and reports prepared conditions with `STREAM_UNIT_CONDITION_KEY`
+  timeline goes on. A stream allows 64 outstanding controls. The pipeline
+  returns `STREAM_UNIT_PREPARED_KEY` with true for a submitted control and
+  false for an internal poll. Only the former frees a slot. The pipeline
+  reports prepared conditions with `STREAM_UNIT_CONDITION_KEY`
   (`diffusion/data.py`), which reach the plugin as `on_condition_result`.
 - The rendering side belongs to the model, not to the session:
   `diffusion/models/vidu_s3/unit_stream.py` knows units, not duplex, and

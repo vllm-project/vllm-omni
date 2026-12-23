@@ -1052,6 +1052,9 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 return
         await super()._handle_processed_outputs(stage_id, replica_id, outputs)
 
+    def controls_full(self, request_id: str) -> bool:
+        return self._diffusion_streams.controls_full(request_id)
+
     def discard_pending_input(self, request_id: str) -> int:
         return self._diffusion_streams.discard_pending_input(request_id)
 

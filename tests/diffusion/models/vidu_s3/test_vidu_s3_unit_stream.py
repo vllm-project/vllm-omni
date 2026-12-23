@@ -192,7 +192,7 @@ class _Stage:
                 if result.error:
                     raise OmniClientError(result.error)
                 assert not result.finished
-                if (result.custom_output or {}).get(STREAM_UNIT_PREPARED_KEY):
+                if STREAM_UNIT_PREPARED_KEY in (result.custom_output or {}):
                     if STREAM_UNIT_CONDITION_KEY in result.custom_output:
                         self.condition = result.custom_output[STREAM_UNIT_CONDITION_KEY]
                     continue

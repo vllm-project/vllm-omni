@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from tests.engine.vidu_s3_closed_loop import UNIT_SAMPLES, UNUSABLE, Client, ClosedLoop, StageClient, broken_png, png
-from vllm_omni.engine.duplex import commands
+from vllm_omni.engine.duplex import commands, diffusion_stream
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -643,10 +643,38 @@ async def test_a_stalled_stage_bounds_the_backlog(tmp_path, monkeypatch, task) -
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stalled", [False, True])
-async def test_close_drains_after_max_age_until_rendered_or_stalled(tmp_path, monkeypatch, stalled) -> None:
+@pytest.mark.parametrize("task", TASKS)
+async def test_a_stalled_stage_bounds_controls(tmp_path, monkeypatch, task) -> None:
+    loop = ClosedLoop(tmp_path, monkeypatch, task)
+    client = await loop.open()
+    await client.media(1)
+    await loop.run()
+    for number in range(2, diffusion_stream.MAX_PENDING_CONTROLS + 2):
+        await client.prompt(number)
+        await loop.settle()
+    session = client.runner.session
+    previous = session.config.instructions, list(session.history)
+    await client.prompt(999)
+    await client.image(2)
+    await client.send(commands.ResetKV())
+    await loop.settle()
+    await client.collect()
+    assert client.error_codes == ["input_backpressure"] * 3
+    assert (session.config.instructions, list(session.history)) == previous
+    await loop.run()
+    await client.prompt(999)
+    await loop.run()
+    await client.collect()
+    assert session.config.instructions == "prompt 999"
+    assert len(client.error_codes) == 3
+    await loop.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_age, stalled", [(0.5, False), (0.5, True), (60, True), (120, True)])
+async def test_close_drains_after_max_age_until_rendered_or_stalled(tmp_path, monkeypatch, max_age, stalled) -> None:
     loop = ClosedLoop(tmp_path, monkeypatch, "avatar")
-    client = await loop.open(input_clock_unit_max_s=0.5, input_clock_unit_timeout_s=60.0)
+    client = await loop.open(input_clock_unit_max_s=max_age, input_clock_unit_timeout_s=60.0)
     now = 0.0
     monkeypatch.setattr(client.runner._input_clock, "_clock", lambda: now)
     await client.media(6)
@@ -657,7 +685,7 @@ async def test_close_drains_after_max_age_until_rendered_or_stalled(tmp_path, mo
     await loop.settle()
     assert client.alive
     if stalled:
-        now += 60.0
+        now = 60.01
         client.runner._queue_input_clock_expire()
         await loop.settle()
     else:

@@ -1129,7 +1129,6 @@ class DuplexSessionRunner:
                 if (
                     self._drain_close_reason is not None
                     and self._input_clock is not None
-                    and not self._input_clock.has_open_units()
                     and not self._input_clock.draining_stage0()
                 ):
                     reason, self._drain_close_reason = self._drain_close_reason, None
