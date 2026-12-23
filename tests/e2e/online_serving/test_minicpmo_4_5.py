@@ -310,7 +310,6 @@ def test_text_to_audio_001(omni_server, openai_client) -> None:
     openai_client.send_omni_request(request_config)
 
 
-# Keep each deployment contiguous so the module-scoped server is reused.
 @pytest.mark.advanced_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
@@ -417,6 +416,7 @@ def test_text_to_text_001(omni_server, openai_client) -> None:
 
 
 def _check_text_to_text(omni_server, openai_client) -> None:
+    """Check non-streaming text-only chat responses on both Duplex and Turn deployments."""
     messages = dummy_messages_from_mix_data(system_prompt=get_system_prompt(), content_text=get_prompt())
 
     request_config = {
