@@ -164,6 +164,11 @@ contract they protect or use only the applicable evidence checks.
 Apply every category in [general-checks.md](references/process/general-checks.md) before
 lower-priority comments.
 
+Check [implementation boundaries](references/checks/implementation-boundaries.md)
+on every production diff, including model-only changes, deployment config
+edits and small fixes. Trace ownership, device gates and config bundles
+regardless of the primary module or whether the PR makes a performance claim.
+
 If the diff census contains an added, copied, or renamed Python path under
 `examples/`, read and apply the canonical
 [examples policy](../precheck-pr/references/examples-policy.md). Treat a new

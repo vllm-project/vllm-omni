@@ -201,12 +201,22 @@ def resolve_avatar_dac_device(
     device: torch.device,
     text_encoder_device: torch.device,
     dac_device: torch.device | None = None,
+    enable_a5_dac: bool = True,
+    step_execution: bool = False,
 ) -> torch.device:
     """Resolve the initial target device for Avatar's DAC audio encoder."""
     if dac_device is not None:
         return dac_device
+    if device.type == "npu" and text_encoder_device.type == "npu":
+        from vllm_omni.platforms.npu import is_a5
+        from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
+
+        if is_a5(device):
+            return text_encoder_device if enable_a5_dac else torch.device("cpu")
+        if not step_execution and supports_avatar_acceleration(device):
+            return text_encoder_device
     if (
-        is_accelerator_device(text_encoder_device)
+        is_gpu_device(text_encoder_device)
         and text_encoder_device.type == device.type
         and not same_device(text_encoder_device, device)
     ):
@@ -261,9 +271,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         dac_device (str | torch.device):
             Optional explicit device for Avatar's DAC audio encoder (e.g.
             ``"cpu"``, ``"cuda:0"``, ``"npu:0"``). Defaults to ``None`` (auto:
-            resident on ``text_encoder_device`` when split across cards, or CPU
-            with dynamic on-demand accelerator staging on single-card runs).
+            resident on the text encoder device for split GPUs, A5 and offline
+            910B4, otherwise CPU with on-demand staging on GPUs only).
             Setting ``"cpu"`` keeps DAC on CPU without moving T5 or Wav2Vec2.
+        enable_a5_dac (bool):
+            Legacy A5 default, enabled unless set to False. An explicit
+            ``dac_device`` takes precedence.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
             requests. Mini defaults to whether every rank's device has room for
@@ -361,6 +374,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 "ViduS3Pipeline on Ascend NPU uses native Ascend attention and does not support custom "
                 "diffusion_attention_config"
             )
+        self.enable_a5_dac = cfg.get("enable_a5_dac", True)
+        if not isinstance(self.enable_a5_dac, bool):
+            raise ValueError("model_config.enable_a5_dac must be a boolean")
         raw_dac_device = cfg.get("dac_device")
         if raw_dac_device is None:
             self.dac_device: torch.device | None = None
@@ -525,6 +541,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             device=self.device,
             text_encoder_device=self.text_encoder_device,
             dac_device=self.dac_device,
+            enable_a5_dac=self.enable_a5_dac,
+            step_execution=self.od_config.step_execution,
         )
         speech_first = target_device.type != "cpu" and same_device(target_device, self.device)
 
@@ -921,7 +939,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 or dac.device.type != "cpu"
                 or self.dac_device is not None
                 or getattr(dac, "_cpu_fallback", False)
-                or not is_accelerator_device(self.device)
+                or not is_gpu_device(self.device)
             ):
                 return encode()
 
@@ -934,16 +952,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if free_bytes < dac_bytes + DAC_WORKING_BYTES:
                 return encode()
 
-            staged = False
             try:
                 dac.to(self.device)
                 dac.device = self.device
-                staged = True
-                return encode()
             except RuntimeError as exc:
-                if not out_of_memory(exc) or (staged and dac.device.type == "cpu"):
+                if not out_of_memory(exc):
                     raise
-                logger.warning("Vidu S3 ran out of memory on %s, retrying with DAC on CPU", self.device)
+                logger.warning("Vidu S3 ran out of memory staging DAC on %s, retrying on CPU", self.device)
+            else:
+                return encode()
             finally:
                 cpu = torch.device("cpu")
                 dac.to(cpu)

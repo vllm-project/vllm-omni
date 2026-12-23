@@ -15,12 +15,12 @@ The refiner defaults to the released INT8 checkpoint. Set
 `model_config.refiner_precision` to `bf16` only with a complete BF16 export
 in `refiner/<task>/bf16/`.
 
-Avatar Mini and Pro load the DAC audio encoder on CPU and stage it onto the NPU
-during encoding when free memory allows (or keep it resident on a separate
-`text_encoder_device`). Set `stages[0].model_config.dac_device` to `"cpu"` to
-keep DAC on CPU without moving T5 or Wav2Vec2, or to an explicit NPU device such
-as `"npu:0"` to keep DAC resident. If a resident DAC runs out of memory during
-loading or encoding, it retries on CPU and stays there.
+Avatar Mini and Pro load the DAC audio encoder on the A5 text encoder device
+by default. Set `stages[0].model_config.dac_device` to `"cpu"` to keep DAC on CPU
+without moving T5 or Wav2Vec2, or specify an NPU such as `"npu:0"`. An explicit
+device takes precedence over the legacy `enable_a5_dac` option. With no explicit
+device, `enable_a5_dac: false` still keeps DAC on CPU. If DAC runs out of memory
+during loading or encoding, it retries on CPU and stays there.
 
 ## Prepare the environment
 

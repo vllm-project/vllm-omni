@@ -35,6 +35,7 @@ from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     apply_normalized_diffusion_request_extra_args,
+    bound_diffusion_stage_args,
     normalize_diffusion_request_args,
 )
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
@@ -720,6 +721,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if serves_diffusion:
             try:
                 normalized_extra_args, diffusion_request_args = self._normalize_diffusion_request_args(request)
+                bound_diffusion_stage_args(stage_configs, getattr(request, "sampling_params_list", None))
             except ValueError as exc:
                 return self._create_error_response(str(exc), status_code=400)
 
@@ -896,11 +898,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 height, width = self._resolve_height_width_from_extra_body(extra_body)
 
                 num_inference_steps = extra_body.get("num_inference_steps")
-                if num_inference_steps is not None:
-                    try:
-                        num_inference_steps = int(num_inference_steps)
-                    except Exception:
-                        num_inference_steps = None
 
                 negative_prompt = extra_body.get("negative_prompt")
                 engine_prompt_image: dict[str, Any] | None = None
@@ -937,6 +934,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # detect image-generation requests and apply their own prompt
                 # rewrites (e.g. query-token expansion, placeholder injection).
                 mm_processor_kwargs["modalities"] = ["img2img"] if is_img2img else ["image"]
+                image_seed = extra_body.get("seed")
+                if image_seed is None:
+                    image_seed = getattr(request, "seed", None)
+                if is_img2img and image_seed is not None:
+                    mm_processor_kwargs["vae_generator_seed"] = image_seed
                 tprompt["mm_processor_kwargs"] = mm_processor_kwargs
                 if engine_prompt_image is not None:
                     tprompt["multi_modal_data"] = engine_prompt_image
@@ -1049,10 +1051,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     if hasattr(sp, "num_inference_steps") and num_inference_steps is not None:
                         sp.num_inference_steps = num_inference_steps
                     if isinstance(sp, OmniDiffusionSamplingParams):
-                        quality = extra_body.get("quality")
+                        has_stage_seed = idx < len(getattr(request, "sampling_params_list", ())) and sp.seed is not None
                         self._set_if_supported(
                             sp,
-                            quality=quality,
+                            quality=extra_body.get("quality"),
+                            seed=None if has_stage_seed else extra_body.get("seed"),
                         )
                         apply_normalized_diffusion_request_extra_args(sp, normalized_extra_args)
                     else:
