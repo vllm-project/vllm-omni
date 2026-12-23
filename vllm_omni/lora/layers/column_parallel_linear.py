@@ -59,6 +59,7 @@ class OmniMergedColumnParallelLinearWithLoRA(
     def _add_lora_delta(self, x: torch.Tensor, output: torch.Tensor) -> torch.Tensor:
         if (
             self._shared_lora_a
+            and getattr(self, "_omni_lora_expand", None) is None
             and self._diffusion_lora_active_slices == (True, True)
             and self._diffusion_lora_epilogue_scale is None
             and not torch.is_grad_enabled()

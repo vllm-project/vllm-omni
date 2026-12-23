@@ -526,3 +526,22 @@ async def test_timeout_logging_distinguishes_inner_and_outer_timeouts(monkeypatc
     assert output.duplex_retries == 1
     assert len(logged) == 1
     assert expected in logged[0]
+
+
+async def test_input_clock_counts_one_failed_budget_after_retries(monkeypatch):
+    from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
+
+    async def timeout(*args, admission, **kwargs):
+        admission.units_expected = 2
+        raise asyncio.TimeoutError
+
+    _install_fakes(monkeypatch, _FakeClock(), timeout)
+    output = await patch._async_request_duplex_eval(_request(), pbar=None)
+    assert not output.success and output.duplex_retries == 1
+    successful = {"units_expected": 1, "unit_lags_s": [0.3], "units_missed": 0}
+    metrics = duplex_stream_metrics([successful, output.duplex_session_metrics])
+    assert metrics["sessions_failed"] == 1
+    assert metrics["units_on_time"] == 1
+    assert metrics["units_expected"] == 3
+    assert metrics["units_completed"] == 1
+    assert metrics["unit_miss_rate"] == pytest.approx(2 / 3)

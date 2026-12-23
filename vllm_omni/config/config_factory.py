@@ -40,6 +40,7 @@ from vllm_omni.config.stage_config import (
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.io_support import get_diffusion_output_type
 from vllm_omni.diffusion.utils.hf_utils import _looks_like_dreamzero
+from vllm_omni.model_executor.models.qwen3_tts.prefill_grid import configure_talker_prefill_grid
 
 logger = init_logger(__name__)
 
@@ -94,6 +95,21 @@ def _name_match_candidate(model: str) -> str:
     not resolve to the ``qwen3_tts`` pipeline.
     """
     return model.rstrip("/").rsplit("/", 1)[-1]
+
+
+def _is_removed_chatterbox_turbo_name(model: str) -> bool:
+    """True when the basename contains ``chatterbox-turbo`` or ``chatterbox_turbo`` as a token."""
+    name = _name_match_candidate(model).lower()
+    for marker in ("chatterbox-turbo", "chatterbox_turbo"):
+        start = 0
+        while (index := name.find(marker, start)) != -1:
+            before = index == 0 or not name[index - 1].isalnum()
+            end = index + len(marker)
+            after = end == len(name) or not name[end].isalnum()
+            if before and after:
+                return True
+            start = index + 1
+    return False
 
 
 def _match_pipeline_key(model: str, keys: Iterable[str]) -> str | None:
@@ -363,7 +379,10 @@ class StageConfigFactory:
         # so "cosyvoice3" (length 10) beats "cosyvoice" (length 9). Only
         # the basename is scanned so URI segments such as the bucket name
         # cannot select an unrelated pipeline.
-        return _match_pipeline_key(model, OMNI_PIPELINES.keys())
+        matched = _match_pipeline_key(model, OMNI_PIPELINES.keys())
+        if matched == "chatterbox" and _is_removed_chatterbox_turbo_name(model):
+            return None
+        return matched
 
     @classmethod
     def get_pipeline_config(
@@ -500,6 +519,7 @@ class StageConfigFactory:
         strategy_specs: Mapping[Any, Any] | None = None,
     ) -> VllmOmniConfig | None:
         """Build the structured Omni config for a model/deploy pair."""
+        implicit_deploy = deploy_config_path is None
         user_deploy_config = cls._load_user_deploy_config(deploy_config_path)
         pipeline_cfg = cls.get_pipeline_config(
             model=model,
@@ -532,13 +552,16 @@ class StageConfigFactory:
             {**cli_overrides, "model": model},
             trust_remote_code,
         )
-        return VllmOmniConfig.from_pipeline_config(
+        config = VllmOmniConfig.from_pipeline_config(
             pipeline_cfg,
             user_deploy_config=user_deploy_config,
             deploy_config_path=deploy_config_path,
             cli_overrides=registry_cli_overrides,
             strategy_specs=strategy_specs,
         )
+        if implicit_deploy and not strategy_specs and pipeline_cfg.model_type == "qwen3_tts":
+            configure_talker_prefill_grid(pipeline_cfg, config)
+        return config
 
     @classmethod
     def create_legacy_stage_configs_from_model(
@@ -636,7 +659,9 @@ class StageConfigFactory:
 
         pipeline_cfg, deploy_cfg = inject_forced_aligner_stage(pipeline_cfg, deploy_cfg, cli_overrides)
 
-        stages = merge_pipeline_deploy(pipeline_cfg, deploy_cfg)
+        stages = merge_pipeline_deploy(
+            pipeline_cfg, deploy_cfg, cli_overrides=cli_overrides, allow_auto_lingbot_profile=not strategy_specs
+        )
 
         # Overlay declarative parallel strategies (opt-in) before CLI overrides.
         applied = cls._apply_strategy_specs(stages, strategy_specs)
