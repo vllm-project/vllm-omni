@@ -14,6 +14,28 @@ Use this recipe when you want a known-good starting point for serving Voxtral TT
 models with vLLM-Omni and validate the deployment with the existing TTS client
 examples in this repository.
 
+### Seed
+
+No default seed is currently set in the bundled deploy config. To produce repeatable output:
+
+- include `seed` in the `/v1/audio/speech` request, or
+- set a default seed for all requests: copy `vllm_omni/deploy/voxtral_tts.yaml`, add
+  `tts_local_seed` to stage 0's default sampling params, and start the server with
+  `--deploy-config <path-to-your-copy>`:
+
+  ```yaml
+  stages:
+    - stage_id: 0
+      ...
+      default_sampling_params:
+        ...
+        extra_args:
+          ...
+          tts_local_seed: 42
+  ```
+
+The seed in the deploy config file will be overridden by the seed in the request if provided. Note that a seed only controls the request's randomness, so the output may still differ under concurrent batching.
+
 ## References
 
 - Upstream model card: <https://huggingface.co/mistralai/Voxtral-4B-TTS-2603>
@@ -158,7 +180,9 @@ curl -X POST http://127.0.0.1:8091/v1/audio/speech \
   }' \
   --output voxtral_stream.pcm
 ```
+
 Convert the raw PCM output to WAV
+
 ```bash
 ffmpeg -f s16le -ar 24000 -ac 1 -i voxtral_stream.pcm voxtral_stream.wav -y
 ffprobe -hide_banner voxtral_stream.wav
