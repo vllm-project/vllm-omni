@@ -1237,6 +1237,7 @@ def get_samples(args, tokenizer, **kwargs):
             candidates_per_prompt=getattr(args, "candidates_per_prompt", 1),
             asr_repeats=getattr(args, "asr_repeats", 1),
             asr_url=getattr(args, "asr_url", None),
+            asr_timeout=getattr(args, "asr_timeout", None),
             per_eval=getattr(args, "per_eval", False),
             workload_metadata={
                 "model": args.model,
@@ -4836,7 +4837,9 @@ def _finalize_wildsong(
     if samples[0].per_eval:
         if output_dir is None:
             raise ValueError("--per-eval requires --result-dir")
-        score_wildsong(rows, output_dir, samples[0].asr_repeats, asr_url=samples[0].asr_url)
+        score_wildsong(
+            rows, output_dir, samples[0].asr_repeats, asr_url=samples[0].asr_url, asr_timeout=samples[0].asr_timeout
+        )
     summary = summarize_wildsong(rows)
     summary.update(
         **(samples[0].workload_metadata or {}),

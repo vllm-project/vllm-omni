@@ -192,13 +192,21 @@ Specify to save benchmark results to a json file
 
 ### WildSongBench music generation
 
-With `--per-eval`, both Chinese and English are transcribed by a separate
+When using `--per-eval`, start the Qwen3-ASR server separately before running the benchmark.
+Neither `bench_music` nor `vllm bench serve` starts the ASR server automatically.
+
+Both Chinese and English are transcribed by the
 `Qwen/Qwen3-ASR-1.7B` service at `http://127.0.0.1:8092/v1/audio/transcriptions`
 by default. Pass `--asr-url` to override the transcription URL and set
 `WILDSONG_ASR_MODEL` to override the served model name.
 Each transcription request sets `temperature=0` and lets the ASR server detect the audio language.
 PER scoring chooses phoneme rules based on the reference lyrics.
 Other decoding parameters, including the output token limit, use the ASR server defaults.
+
+After generation, the client transcribes one WAV at a time, including repeated passes for each candidate.
+`--max-concurrency` and `--omni-request-timeout-s` apply only to generation.
+`--asr-timeout` sets the ASR HTTP timeout in seconds and defaults to `300`.
+The timeout applies to each network operation (connect, read, write, or pool acquisition), not the total scoring time.
 
 Use the shared serving benchmark directly for YuE2 or another model accepting the same music speech contract:
 

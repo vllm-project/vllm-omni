@@ -347,6 +347,9 @@ def add_music_cli_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("Music Benchmark Options")
     group.add_argument("--candidates-per-prompt", type=_positive_int, default=1)
     group.add_argument("--asr-repeats", type=_positive_int, default=1)
+    group.add_argument(
+        "--asr-timeout", type=_positive_finite_float, help="ASR HTTP timeout in seconds per operation (default: 300)"
+    )
     group.add_argument("--asr-url", help="Full ASR transcription endpoint URL for WildSongBench PER")
     group.add_argument("--per-eval", action="store_true")
     parser.add_argument("--wildsong-dataset-revision")

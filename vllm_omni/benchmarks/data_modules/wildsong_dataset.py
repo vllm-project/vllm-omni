@@ -29,6 +29,7 @@ class WildSongSampleRequest(SampleRequest):
     asr_repeats: int = 1
     asr_url: str | None = None
     per_eval: bool = False
+    asr_timeout: float | None = None
     output_dir: str = ""
     workload_metadata: dict[str, Any] | None = None
 
@@ -60,6 +61,7 @@ class WildSongBenchDataset(BenchmarkDataset):
         candidates_per_prompt: int = 1,
         asr_repeats: int = 1,
         asr_url: str | None = None,
+        asr_timeout: float | None = None,
         per_eval: bool = False,
         workload_metadata: dict[str, Any] | None = None,
         output_dir: str | None = None,
@@ -78,6 +80,7 @@ class WildSongBenchDataset(BenchmarkDataset):
         self.candidates_per_prompt = candidates_per_prompt
         self.asr_repeats = asr_repeats
         self.asr_url = asr_url
+        self.asr_timeout = asr_timeout
         self.per_eval = per_eval
         self.workload_metadata = dict(workload_metadata or {})
         self.output_dir = Path(output_dir) if output_dir else None
@@ -118,6 +121,7 @@ class WildSongBenchDataset(BenchmarkDataset):
                         candidates_per_prompt=self.candidates_per_prompt,
                         asr_repeats=self.asr_repeats,
                         asr_url=self.asr_url,
+                        asr_timeout=self.asr_timeout,
                         per_eval=self.per_eval,
                         output_dir=str(self.output_dir) if self.output_dir else "",
                         workload_metadata=self.workload_metadata,

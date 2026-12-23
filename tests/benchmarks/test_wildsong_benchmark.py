@@ -37,6 +37,8 @@ def test_music_wrapper_forwards_https_base_url_with_path(tmp_path: Path, monkeyp
             "localhost",
             "--port",
             "8080",
+            "--asr-timeout",
+            "610.5",
             "--",
             "--base-url",
             "https://music.example/bench",
@@ -50,8 +52,19 @@ def test_music_wrapper_forwards_https_base_url_with_path(tmp_path: Path, monkeyp
     command = run.call_args.args[0]
     assert command[command.index("--host") + 1] == "localhost"
     assert command[command.index("--port") + 1] == "8080"
+    assert command[command.index("--asr-timeout") + 1] == "610.5"
     assert command[-2:] == ["--base-url", "https://music.example/bench"]
     assert command[command.index("--endpoint") + 1] == "/v1/audio/speech"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_music_wrapper_rejects_invalid_asr_timeout(tmp_path, monkeypatch, capsys, value):
+    monkeypatch.setattr(
+        sys, "argv", ["bench_music", "--model", "test", "--output-dir", str(tmp_path / "out"), "--asr-timeout", value]
+    )
+    with pytest.raises(SystemExit):
+        bench_music.main()
+    assert "--asr-timeout must be a finite positive number" in capsys.readouterr().err
 
 
 def _wav_bytes(*, frames: int = 2400, rate: int = 24_000) -> bytes:
@@ -217,7 +230,10 @@ def test_music_benchmark_counts_complete_wav_and_saves_only_measured_audio(tmp_p
     assert audio_path.read_bytes() == measured_audio
 
 
-def test_wildsong_per_uses_lowest_asr_pass_and_candidate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("timeout", [None, 610.5])
+def test_wildsong_per_uses_lowest_asr_pass_and_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mocker, timeout
+) -> None:
     audio_a = tmp_path / "a.wav"
     audio_b = tmp_path / "b.wav"
     audio_a.write_bytes(_wav_bytes())
@@ -263,12 +279,12 @@ def test_wildsong_per_uses_lowest_asr_pass_and_candidate(tmp_path: Path, monkeyp
             ),
         ),
     )
-    monkeypatch.setattr(
-        "vllm_omni.benchmarks.data_modules.wildsong_eval._transcribe_wav",
-        lambda path, url, model: next(transcripts),
-    )
+    post = mocker.patch("vllm_omni.benchmarks.data_modules.wildsong_eval.httpx.post")
+    post.return_value.json.side_effect = [{"text": text} for text in transcripts]
 
-    score(results, tmp_path, asr_repeats=2)
+    score(results, tmp_path, asr_repeats=2, asr_timeout=timeout)
+
+    assert [call.kwargs["timeout"] for call in post.call_args_list] == [300.0 if timeout is None else timeout] * 4
 
     assert results[0]["per"] == 0.0
     assert cast(float, results[1]["per"]) > 0.0

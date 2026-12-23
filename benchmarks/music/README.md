@@ -37,13 +37,14 @@ vllm bench serve --omni \
   --extra-body '{"extra_params":{"cot":"full","cfg_scale":1}}'
 ```
 
-`--num-prompts` counts source prompts before candidate expansion. Both entry points use the same dataset, request backend, timing, WAV output, and optional PER evaluation. Both accept `--candidates-per-prompt`, `--per-eval`, and `--asr-repeats`.
+`--num-prompts` counts source prompts before candidate expansion. Both entry points use the same dataset, request backend, timing, WAV output, and optional PER evaluation. Both accept `--candidates-per-prompt`, `--per-eval`, `--asr-repeats`, and `--asr-timeout`.
 
 Omit `--num-prompts` to run all rows. Use `--dataset-revision` to pin the Hub revision or `--dataset-path` to supply a local JSON/JSONL file with the same `prompt` field. Prompts are taken in dataset order. By default generation requests omit the seed, so YuE2 chooses a random seed for each candidate. Set `--request-seed 831001` to send that exact seed for every candidate and warmup.
 
 Use `--candidates-per-prompt` to set the number of candidates (default 1). `--num-prompts` counts prompts before candidate expansion, and `--max-concurrency` limits in-flight generation requests across all candidates.
 
-Add `--per-eval` for lyric scoring after generation. Start a Qwen3-ASR service accessible from the benchmark client.
+Add `--per-eval` for lyric scoring after generation. When using this option, start a separate Qwen3-ASR server before running the benchmark and make sure the benchmark client can reach it.
+Neither `bench_music` nor `vllm bench serve` starts the ASR server automatically.
 
 ```bash
 vllm serve Qwen/Qwen3-ASR-1.7B --host 127.0.0.1 --port 8092
@@ -56,7 +57,11 @@ The ASR server controls device placement. Use the same ASR checkpoint and servin
 Each ASR request uploads the candidate WAV and sends `model` and a fixed `temperature=0`.
 The request omits `language` so the ASR server detects it from the audio.
 The ASR server supplies the defaults for all other decoding settings, including the output token limit.
-The HTTP client uses a 300-second timeout per ASR request.
+
+After generation, the client transcribes one WAV at a time, including repeated passes for each candidate.
+`--max-concurrency` and `bench_music --request-timeout` (`--omni-request-timeout-s` in `vllm bench serve`) apply only to generation.
+`--asr-timeout` sets the ASR HTTP timeout in seconds and defaults to `300`.
+The timeout applies to each network operation (connect, read, write, or pool acquisition), not the total scoring time.
 
 Append `--per-eval --candidates-per-prompt 2 --asr-repeats 4` to use two candidates and four ASR passes per candidate.
 The evaluator converts English to phonemes and Chinese to tone-marked pinyin syllables. It routes lyrics containing Han characters to Chinese after removing section tags.
