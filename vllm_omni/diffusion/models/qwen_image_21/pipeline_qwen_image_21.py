@@ -57,7 +57,8 @@ from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import (
     QwenImage21Transformer2DModel,
 )
 from vllm_omni.diffusion.models.utils import create_transformers_model
-from vllm_omni.diffusion.offloader.config import offload_enabled
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, offload_enabled, resolve_offload_strategy
+from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.prompt_utils import (
@@ -361,6 +362,25 @@ class QwenImage21Pipeline(
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+
+    @property
+    def _offload_plan(self) -> OffloadPlan | None:
+        """Opt static single-device inference into CPU master reuse."""
+        config = self.od_config
+        if (
+            resolve_offload_strategy(config) is OffloadStrategy.MODEL_LEVEL
+            and (current_omni_platform.is_npu() or (current_omni_platform.is_cuda() and config.enforce_eager))
+            and config.parallel_config.world_size == 1
+            and config.parallel_config.text_encoder_tp_size == 1
+            and config.quantization_config is None
+            and not config.lora_path
+            and config.lora_application == "runtime"
+            and config.weight_transfer_config is None
+            and not config.enable_sleep_mode
+            and config.cache_backend in (None, "none")
+        ):
+            return OffloadPlan(immutable_component_paths=frozenset({"transformer", "text_encoder"}))
+        return None
 
     def release_captured_graphs(self) -> None:
         """Drop decode graphs before sleep level 2 discards their capture storage.

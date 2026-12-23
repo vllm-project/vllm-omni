@@ -7,6 +7,10 @@ description: "Integrate a new full-duplex speech or multimodal model into vLLM-O
 
 ## Overview
 
+Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
+Identify the owner of each optimization and verify its selection and fallback
+against the implemented diff before submission.
+
 ```text
 HF Reference -> Pipeline & Registry -> DuplexModelPlugin -> MRv2 Hooks & Isolation
   (Phase 1)          (Phase 2)             (Phase 3)              (Phase 4)
@@ -17,7 +21,7 @@ HF Reference -> Pipeline & Registry -> DuplexModelPlugin -> MRv2 Hooks & Isolati
 Active architecture (`docs/design/fullduplex.md`):
 
 ```text
-WebSocket (/v1/realtime?duplex=1, alias /v1/duplex) or Python (DuplexClient / InlineDuplexClient)
+WebSocket (/v1/realtime?duplex=1) or Python (DuplexClient / InlineDuplexClient)
   -> OmniDuplexSessionHandler (thin transport: WS I/O, resume/replay; NO session state)
   -> DuplexOmni(AsyncOmni) -> DuplexOmniEngine [loads PipelineConfig.duplex_plugin once]
   -> DuplexOrchestrator [DuplexStagePort]

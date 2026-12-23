@@ -205,12 +205,12 @@ class DuplexSessionClosedError(DuplexClientError):
 # ---------------------------------------------------------------------------
 # Configuration
 
-_BYTES_PER_SAMPLE = {"pcm16": 2, "pcm_f32le": 4}
+_BYTES_PER_SAMPLE = {"pcm16": 2, "pcm_f32le": 4, "g711_ulaw": 1, "g711_alaw": 1}
 
 
 @dataclass(frozen=True)
 class AudioFormat:
-    """One PCM wire format: encoding name plus sample rate."""
+    """One wire audio format: encoding name plus sample rate."""
 
     encoding: str
     sample_rate_hz: int
@@ -1600,6 +1600,7 @@ class EventCollector:
         self.response_ids: list[str] = []
         self.output_sample_rate_hz = 24_000
         self.client_appends: list[ClientAppendStamp] = []
+        self.commit_sent_at_s: float | None = None
         self._append_sent_at_s: list[float] = []
         self._response_created_at_s: dict[str, float] = {}
 

@@ -4,7 +4,7 @@ The vllm bench command launches the vLLM-Omni benchmark to evaluate the performa
 
 ## Notes
 
-vLLM-Omni registers the `openai-chat-omni`, `openai-audio-speech`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` serving benchmark backends. It also adds the `omniinteract` dataset.
+vLLM-Omni registers the `openai-chat-omni`, `openai-audio-speech`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` serving benchmark backends. It also adds the `c3` and `omniinteract` datasets.
 
 `openai-chat-omni` retries explicit `ServiceUnavailableError` responses with
 code 503 up to three times, provided no text, reasoning, tool, audio, or image
@@ -40,6 +40,7 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
 
 - `--dataset-name`
   The name of the dataset used; `random-mm` generates random multimodal inputs (images, videos, audio),
+  `c3` runs bilingual spoken-dialogue disambiguation (`ChengqianMa/C3`),
   `omniinteract` replays official OmniInteract videos, and `videomme` loads Video-MME MCQ videos
   (`lmms-eval/Video-MME`, MiniCPM OmniEvalKit packing).
 
@@ -451,14 +452,17 @@ or heard in the clip, such as the word-repetition prompts in
 `PR_post_event_reminder` and `RTD_Omni`; a clip without an audio track keeps the
 instruction alone. The standalone `generate` command accepts the same choice as `--mix`.
 
-For MiniCPM-o 4.5, add `--extra-body '{"clock":"input"}'` to the Realtime
-command above to measure native unit deadlines. Use realtime pacing, native
-turn detection and a fresh output directory. The client sends one second of
-audio per append with its frames, pads the final partial second and sends
-silence until the reply ends. Only the clip units count.
-`unit_lag_s` measures client send completion to receipt of
-`input_audio_buffer.processed` for each LISTEN or SPEAK unit (linear p50, p90,
-p99). A SPEAK receipt covers audio available at that boundary, subject to
+For MiniCPM-o 4.5, add `--extra-body '{"unit_receipts":true}'` to the Realtime
+command above to measure native unit deadlines on the default clock. This
+experimental option keeps realtime pacing, native turn detection, the final
+commit and silence continuation. Both MiniCPM-o Omni-DuplexEval nightly runs
+request these receipts. Use a fresh output directory.
+
+`unit_lag_s` measures the time from the last required packet's send completion
+to receipt of `input_audio_buffer.unit_done` for each LISTEN or SPEAK unit
+(linear p50, p90, p99). A short final unit also requires the commit. Only
+clip units count. An unmatched send or negative lag counts as a miss and
+is reported in `unit_timing_errors` when present. A SPEAK receipt covers audio available at that boundary, subject to
 [vocoder lookahead](../../serving/realtime_duplex_api.md#input-clocked-sessions).
 `unit_miss_rate` is the fraction of expected units missing or taking longer
 than one unit period. `units_completed` includes late receipts. Only
@@ -467,8 +471,10 @@ unit, one late unit and one missing unit give two completions and two misses.
 `sessions_failed` counts failed sessions with a recorded unit budget.
 Even if only the final drain fails, all units of that session count as misses
 and its lags are excluded from percentiles. Check setup failures separately.
-Compare runs using the same clock mode because the client controls model
-progress in this mode.
+
+The separate `--extra-body '{"clock":"input"}'` mode measures the same fields
+using `input_audio_buffer.processed`. It sends whole, padded units and drives
+model progress explicitly. Keep the clock and packet size fixed across runs.
 
 The MiniCPM-o Omni-DuplexEval nightly (`tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json`)
 runs with `question` on the same 120 `PR_correction` IDs as Qwen3-Omni; the
@@ -1253,6 +1259,134 @@ failures, duplicate question IDs, and missing gold answers. This checks the samp
 it does not establish that a supplied local mirror contains the entire official dataset.
 Use `--videomme-save-eval-items` (or `VIDEOMME_SAVE_EVAL_ITEMS=1`) for per-request
 `videomme_eval_items` rows.
+
+### C3 Spoken Dialogue Benchmark
+
+C3 (`--dataset-name c3`) evaluates bilingual (English and Mandarin Chinese) spoken-dialogue disambiguation across five linguistic phenomena (`phonological`, `semantic`, `omission`, `coreference`, and `multi-turn`) and 25 subtasks (1,079 instances total; 21 LLM-judged automatic subtasks with 1,045 instances by default). Both single-turn utterances and sequential multi-turn dialogues are driven through `--backend openai-chat-omni` on `/v1/chat/completions`, with visible assistant history (`<think>...</think>` stripped) carried across turns.
+
+If `--dataset-path` is omitted, `vllm bench` automatically resolves or downloads the pinned `ChengqianMa/C3` Hugging Face snapshot (`451b53144ab4276a6a020609c16e324bf91e8410`) and verifies its `SHA256SUMS` inventory and 24 kHz mono audio headers before sending traffic. You can also pre-fetch the snapshot explicitly:
+
+```bash
+vllm bench c3 --omni prepare --output-dir /path/to/C3
+```
+
+Start the target omni server (for example `Qwen/Qwen3-Omni-30B-A3B-Instruct` or `openbmb/MiniCPM-o-4_5`):
+
+```bash
+# Qwen3-Omni
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
+
+# MiniCPM-o 4.5 (raise stage-0 audio limit for up-to-16-turn C3 dialogues)
+vllm serve openbmb/MiniCPM-o-4_5 --omni --port 8091 \
+  --trust-remote-code \
+  --stage-overrides '{"0":{"limit_mm_per_prompt":{"audio":16}}}'
+```
+
+Run online serving measurement (plus optional post-timing LLM judging when an OpenAI-compatible judge server such as `Qwen/Qwen3-235B-A22B-Instruct-2507` is running):
+
+```bash
+vllm bench serve --omni \
+  --backend openai-chat-omni \
+  --endpoint /v1/chat/completions \
+  --base-url http://127.0.0.1:8091 \
+  --model Qwen/Qwen3-Omni-30B-A3B-Instruct \
+  --dataset-name c3 \
+  --dataset-path /path/to/C3 \
+  --c3-scope automatic \
+  --c3-language all \
+  --c3-output-dir ./c3-qwen3-omni \
+  --max-concurrency 4 \
+  --num-warmups 0 \
+  --ready-check-timeout-sec 0 \
+  --c3-evaluate \
+  --c3-judge-base-url http://127.0.0.1:30000/v1 \
+  --c3-judge-model Qwen/Qwen3-235B-A22B-Instruct-2507 \
+  --save-result
+```
+
+Key options and behavior:
+
+- **Subset & smoke controls:** Omit `--num-prompts` (or pass `0`) to run all selected C3 instances. For fast smoke checks, pass `--c3-mini`, `--c3-categories /ambiguity/phonological/pause`, `--c3-max-instances-per-subtask 2`, or a positive `--num-prompts N` (which automatically marks the run scope as `partial` so partial runs are never mislabeled as full benchmark tables).
+- **Model profiles & modalities:** `--c3-model-profile auto` detects `qwen3_omni` and `minicpm_o` from `--served-model-name` / `--model` or the model identifier discovered from `/v1/models` (for example setting `chat_template_kwargs.use_tts_template=true` on MiniCPM-o when output `modalities` are specified). Use `--c3-enable-thinking true|false` to toggle model reasoning, `--c3-modalities text,audio` to measure audio generation (`audio_ttfp`, `audio_rtf`) and retain generated audio under `<c3-output-dir>/generated_audio/`, and `--c3-asr-base-url` to transcribe audio-only model replies via `/v1/audio/transcriptions`.
+- **Post-timing & offline scoring:** Judging runs strictly after the timed serving window closes, writing `predictions.json`, `judgments.json`, `RESULTS.md`, and `c3_results.json` under `--c3-output-dir` and projecting `c3_*` accuracy fields into `--save-result` JSON. Multi-turn dialogues aggregate per-turn token counts and latencies into one sample observation, with TTFT taken from turn 0.
+
+To score or re-summarize saved `--c3-output-dir` artifacts offline (for example after swapping judges, supplying a multi-judge `--judge-config`, or adding `--manual-annotations` for the four manual speech-generation subtasks under `--scope full`):
+
+```bash
+vllm bench c3 --omni evaluate \
+  --output-dir ./c3-qwen3-omni \
+  --dataset-path /path/to/C3 \
+  --judge-base-url http://127.0.0.1:30000/v1 \
+  --judge-model Qwen/Qwen3-235B-A22B-Instruct-2507
+
+vllm bench c3 --omni summarize \
+  --output-dir ./c3-qwen3-omni \
+  --dataset-path /path/to/C3
+```
+
+### SOVBench-O Benchmark
+
+SOVBench-O (`--dataset-name sovbench-o`) scores multiple-choice questions over
+audio-video streams that keep advancing as a session progresses. Every turn reveals one
+new clip; the request replays the clips accumulated since the session start (the
+reference replay protocol — advancing a persistent duplex session would be a future
+option), and the dialogue history is built from the model's own previous predictions,
+never the gold answers. The protocol, prompt text, and scorer are ported from the
+reference VLMEvalKit integration in the StreamOV repository: 172 sessions, 969 groups,
+1739 turns (694 Real-time, 97 Recall, 948 Proactive).
+
+One benchmark request covers one whole session: turns are chained in order, and each
+turn is a fresh `/v1/chat/completions` call through `--backend openai-chat-omni`. Media
+follows the reference's session-relative sampling grid: the `--sovbench-fps` grid
+(default 1.0) is computed once over the whole revealed clip prefix and mapped back to
+clip-local frame indices, so the frames the model sees match the reference's
+merged-video sampling. Frames are sent as inline JPEG image parts, so the server needs
+no `--allowed-local-media-path`; pass `--sovbench-use-audio` to also attach each clip's
+16 kHz mono audio. `--sovbench-reference-mode` selects the
+dialogue accumulation: `sample_level_multi_turn` (default, whole session) or
+`group_level_multi_turn` (history resets at each new group while earlier media stays
+available).
+
+Data setup (once):
+
+```bash
+# Annotations (pinned to StreamOV repository commit 3decd08a):
+curl -L -o streamov_bench.jsonl \
+  https://raw.githubusercontent.com/PatrickXM/StreamOV/3decd08ac36e4e9f1e5c918a4dd28d9a2cd63455/streamov_bench/streamov_bench.jsonl
+# Media (~3 GB tar):
+curl -L -o benchvideos.tar \
+  "https://huggingface.co/datasets/PatrickyMing/StreamOV/resolve/main/benchvideos.tar"
+tar xf benchvideos.tar
+```
+
+Run a small, reproducible session subset against a served MiniCPM-o 4.5 (the JSONL
+order is fixed, so `--num-prompts 2` always selects the same two sessions):
+
+```bash
+vllm bench serve --omni \
+  --backend openai-chat-omni \
+  --endpoint /v1/chat/completions \
+  --dataset-name sovbench-o \
+  --sovbench-jsonl /path/to/streamov_bench.jsonl \
+  --sovbench-video-dir /path/to/benchvideos \
+  --model openbmb/MiniCPM-o-4_5 \
+  --num-prompts 2 \
+  --max-concurrency 1 \
+  --save-result \
+  --sovbench-save-eval-items
+```
+
+`--num-prompts N` selects the first N sessions of the JSONL (`0` = all); sessions are
+never oversampled because a duplicate would double-count its turns in the accuracy.
+`--sovbench-max-frames` caps the accumulated image parts per turn when a session's
+replay would not fit the model's image budget, at the cost of replay fidelity.
+
+The result JSON carries `sovbench_o_accuracy` (exact-match over parseable predictions,
+matching the reference scorer; unparsable answers are excluded from the denominator),
+`sovbench_o_total` / `sovbench_o_valid`, and the `sovbench_o_by_turn_type` /
+`sovbench_o_by_group_size` / `sovbench_o_by_session_length` breakdowns. Set
+`SOVBENCH_O_SAVE_EVAL_ITEMS=1` (or pass `--sovbench-save-eval-items`) to also emit the
+per-turn prediction rows under `sovbench_o_eval_items` for independent rescoring.
 
 ### Multi-Modal Benchmark
 
