@@ -91,11 +91,14 @@ def _flush_remaining_codes(
 
     length = len(accumulated)
     chunk_length = length % chunk_size
-    # When the accumulated length aligns with chunk_size boundary (remainder == 0),
-    # we still need to flush the final chunk with full context to give the vocoder
-    # enough attention window — otherwise the tail audio cuts off and produces
-    # voice instability. Fall back to chunk_size as the context length.
-    context_length = chunk_length if chunk_length != 0 else chunk_size
+    if chunk_length == 0:
+        # ``llm2code2wav_async_chunk`` already emitted the last group as a full
+        # chunk when the length reached this multiple, so there is nothing left
+        # to flush. Resending it here would duplicate the final
+        # ``chunk_size`` groups of audio on the client.
+        return _make_finished_sentinel()
+
+    context_length = chunk_length
     end_index = min(length, left_context_size + context_length)
 
     # Align with qwen3_omni talker2code2wav_async_chunk: decoder strip uses explicit frame count.
@@ -126,33 +129,12 @@ def _to_code_tensor(codes: Any) -> torch.Tensor | None:
     return code_tensor
 
 
-def llm2code2wav_async_chunk(
-    transfer_manager: Any,
-    multimodal_output: OmniPayload | dict[str, Any],
-    request: Any,
-    is_finished: bool = False,
-) -> OmniPayloadStruct | None:
-    """
-    Async chunk version: convert stage-0 multimodal_output to code2wav payload (pooling / connector accumulation).
-
-    Accumulates codes in connector per request_id,
-    returns payload only when chunk_size is full or request is finished; returns None when waiting.
-    """
-    # Null guard: chunk_transfer_adapter calls this every emit step
-    # including no-output steps where multimodal_output is None.
-    if multimodal_output is None or not isinstance(multimodal_output, dict):
-        if is_finished:
-            connector = getattr(transfer_manager, "connector", None)
-            raw_cfg = getattr(connector, "config", {}) or {}
-            cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
-            chunk_size = int(cfg.get("codec_chunk_frames", 3))
-            left_context_size = int(cfg.get("codec_left_context_frames", 3))
-            request_id = getattr(request, "external_req_id", None)
-            return _flush_remaining_codes(transfer_manager, request_id, chunk_size, left_context_size)
-        return None
+def _codec_stream_config(transfer_manager: Any) -> tuple[int, int]:
+    """Resolve ``(chunk_size, left_context_size)`` with identical defaults on every path."""
     connector = getattr(transfer_manager, "connector", None)
     raw_cfg = getattr(connector, "config", {}) or {}
     cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
+
     chunk_size = int(cfg.get("codec_chunk_frames", _DEFAULT_CODEC_CHUNK_FRAMES))
     if chunk_size < _MIN_CODEC_CHUNK_FRAMES:
         logger.warning(
@@ -173,6 +155,31 @@ def llm2code2wav_async_chunk(
             _DEFAULT_CODEC_LEFT_CONTEXT_FRAMES,
         )
         left_context_size = _DEFAULT_CODEC_LEFT_CONTEXT_FRAMES
+
+    return chunk_size, left_context_size
+
+
+def llm2code2wav_async_chunk(
+    transfer_manager: Any,
+    multimodal_output: OmniPayload | dict[str, Any],
+    request: Any,
+    is_finished: bool = False,
+) -> OmniPayloadStruct | None:
+    """
+    Async chunk version: convert stage-0 multimodal_output to code2wav payload (pooling / connector accumulation).
+
+    Accumulates codes in connector per request_id,
+    returns payload only when chunk_size is full or request is finished; returns None when waiting.
+    """
+    # Null guard: chunk_transfer_adapter calls this every emit step
+    # including no-output steps where multimodal_output is None.
+    if multimodal_output is None or not isinstance(multimodal_output, dict):
+        if is_finished:
+            chunk_size, left_context_size = _codec_stream_config(transfer_manager)
+            request_id = getattr(request, "external_req_id", None)
+            return _flush_remaining_codes(transfer_manager, request_id, chunk_size, left_context_size)
+        return None
+    chunk_size, left_context_size = _codec_stream_config(transfer_manager)
 
     request_id = getattr(request, "external_req_id", None)
 
