@@ -38,7 +38,7 @@ from vllm_omni.engine.duplex.config import (
     ResponseCreateOptions,
     effective_function_call_retry_policy,
 )
-from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexToolExchange
 from vllm_omni.engine.duplex.events import TurnEvent
 from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError, SessionActionLedger
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
@@ -153,6 +153,8 @@ class HistorySource:
     # even when an L1 rendering happens to retain exactly the same text.
     # It outlives disposable playback bookkeeping.
     hard_cutoff_ms: int | None = None
+    time_s: float = 0.0
+    tool_exchanges: tuple[DuplexToolExchange, ...] = ()
 
 
 @dataclass
@@ -199,6 +201,7 @@ class DuplexRequestResource:
     fence: DuplexFence
     submitted: bool = False
     input_audio_part: dict[str, object] | None = field(default=None, repr=False)
+    tool_history_anchor: tuple[int, int | None] | None = None
 
 
 @dataclass
@@ -531,9 +534,30 @@ class DuplexEngineSession:
         placeholders = {id(message) for message in self._conversation.history_item_placeholders.values()}
         return tuple(message for message in self._conversation.messages if id(message) not in placeholders)
 
-    def tool_history_anchor(self) -> tuple[int, int | None]:
+    def tool_history_anchor(self, request_id: str | None = None) -> tuple[int, int | None]:
+        """Use the submitted history for calls from a snapshot-backed request."""
+        if request_id is not None:
+            for resource in self.request_resources.values():
+                if resource.request_id == request_id and resource.tool_history_anchor is not None:
+                    return resource.tool_history_anchor
         messages = self._visible_history_messages()
         return len(messages), self._history_source(messages[-1]).source_id if messages else None
+
+    def history_source_ids(self) -> set[int]:
+        """Return live source identities without copying message payloads."""
+        return {item.source_id for item in self._conversation.sources.values()}
+
+    def commit_response_tools(self, response_id: str, exchanges: tuple[DuplexToolExchange, ...]) -> None:
+        """Version the stored answer with the tool steps that produced it."""
+        answer = self._conversation.item_ids.get(f"item_{response_id}")
+        if answer is None or answer.get("role") != "assistant":
+            return
+        source = self._history_source(answer)
+        live = self.history_source_ids()
+        tools = tuple(step for step in exchanges if step.source_id is None or step.source_id in live)
+        if tools and tools != source.tool_exchanges:
+            source.tool_exchanges = tools
+            self._track_history_message(answer, changed=True)
 
     def history_for_prompt(self) -> tuple[tuple[dict[str, object], ...], tuple[str | None, ...]]:
         """Capture aligned prompt history/IDs, preserving nested media identity.
@@ -559,6 +583,8 @@ class DuplexEngineSession:
             item_ids=tuple(source.item_id for source in sources),
             source_ids=tuple(source.source_id for source in sources),
             source_revisions=tuple(source.revision for source in sources),
+            source_times_s=tuple(source.time_s for source in sources),
+            tool_exchanges=tuple(source.tool_exchanges for source in sources),
             history_revision=self.history_revision,
         )
 
@@ -588,6 +614,7 @@ class DuplexEngineSession:
         if source is None:
             source = HistorySource(
                 source_id=self._conversation.next_source_id,
+                time_s=max(0.0, self._clock() - self.created_monotonic),
                 message=message,
                 item_id=item_id,
                 hard_cutoff_ms=self._conversation.hard_truncations_ms.get(item_id) if item_id is not None else None,
@@ -602,6 +629,8 @@ class DuplexEngineSession:
                 changed = True
             if not changed:
                 return
+            if message.get("role") != "assistant":
+                source.tool_exchanges = ()
             source.revision += 1
         if message.get("role") != "user":
             self._conversation.unanswered_user_source_ids.discard(source.source_id)
@@ -613,6 +642,12 @@ class DuplexEngineSession:
             self._conversation.unanswered_user_source_ids.discard(source.source_id)
             del self._conversation.sources[id(message)]
             self._conversation.revision += 1
+            for owner in self._conversation.sources.values():
+                if owner.tool_exchanges:
+                    kept = tuple(step for step in owner.tool_exchanges if step.source_id != source.source_id)
+                    if len(kept) != len(owner.tool_exchanges):
+                        owner.tool_exchanges = kept
+                        self._track_history_message(owner.message, changed=True)
 
     def _history_item_metadata_changed(self, item_id: str) -> None:
         message = self._conversation.item_ids.get(item_id)
@@ -1013,7 +1048,6 @@ class DuplexEngineSession:
         """Drop processed input reservations, not appends still queued in the mailbox."""
         cancelled = {"text_chunks": 0, "audio_chunks": 0}
         self.release_buffered_input_bytes()
-        self._input.pending_turns = 0
         self.turn_state = DuplexTurnState.IDLE
         return cancelled
 

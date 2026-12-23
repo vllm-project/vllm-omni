@@ -195,7 +195,7 @@ interchangeably.
 | Incremental text input for speech synthesis | `WS /v1/audio/speech/stream` | Send text events and receive audio | [Streaming Text to Speech](speech_api.md#streaming-text-input-websocket) |
 | Live video understanding | `WS /v1/video/chat/stream` | Send video frames and receive text/audio | [Streaming Video Input](video_stream_api.md) |
 | Turn-based realtime audio | `WS /v1/realtime` | Stream one audio input and receive transcript/audio events | [Realtime Audio](realtime_openai_duplex_api.md) |
-| Continuous speech-to-speech interaction | `WS /v1/realtime?duplex=1` (alias `WS /v1/duplex`) | Listen and speak concurrently with session control | [Full Duplex](full_duplex_api.md) |
+| Continuous speech-to-speech interaction | `WS /v1/realtime?duplex=1` | Listen and speak concurrently with session control | [Full Duplex](full_duplex_api.md) |
 | Generated video chunks | `WS /v1/realtime/video` | Start a diffusion request and receive fragmented MP4 | [Streaming Video Output](streaming_video_output_api.md) |
 | Robot policy inference | `WS /v1/realtime/robot/openpi` | Send MessagePack observations and receive action arrays | [OpenPI Robot Policy](openpi_api.md) |
 
@@ -204,16 +204,16 @@ All six routes are model- or configuration-dependent. In particular,
 pipeline declares a `duplex_plugin` and its deploy configuration sets
 `session_mode: duplex` (with `session_mode: turn` the same model boots the
 ordinary turn-based serving stack instead). On a duplex server a stock
-Realtime client needs no vendor query parameter; `duplex=0` opts out of native
-duplex and selects the turn-based Realtime handler. It runs generation on the
-same stages, alongside live websocket sessions, and opens no duplex session
-or consumes a `duplex_session.max_sessions` slot -- see
-[Full Duplex](full_duplex_api.md).
-Such a server serves the websocket route plus `POST /v1/chat/completions`,
-`/v1/models` and `/health`, and no other turn-based HTTP route. On a server
-that is not duplex, an explicit `?duplex=1` is refused rather than answered by
-the turn-based handler, so a client that requested duplex never silently gets
-the other protocol.
+Realtime client needs no vendor query parameter. When chat is enabled,
+`duplex=0` selects the turn-based Realtime handler. It runs on the same
+stages without consuming a `duplex_session.max_sessions` slot.
+Deployments without a chat handler, including those in
+[session-only mode](full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process),
+return `Realtime API is not available` for `duplex=0`.
+Duplex deployments expose `/v1/models`, `/health` and, when supported,
+`POST /v1/chat/completions`. See [Full Duplex](full_duplex_api.md).
+On a turn-based deployment, an explicit `duplex=1` returns `unsupported`
+and closes the connection with code `1008`.
 
 ## Related Endpoints
 
@@ -227,15 +227,15 @@ the other protocol.
 | Release and restore stage memory | `POST /v1/omni/sleep`, `POST /v1/omni/wakeup` | [Sleep Mode](../features/sleep_mode.md) |
 | Run one stage per call (experimental) | `POST /v1/run` | [Independent Stage Execution](../features/independent_stage_execution.md) |
 
-## Standalone Servers
-
-JoyVL provides a stateful HTTP interaction orchestrator in front of another
-model server. Mage-VL provides a WebSocket service backed by Transformers.
-Both run as separate processes with their own routes. See
-[Standalone Servers](standalone_servers.md) for deployment and module locations.
-
 ## Compatibility Notes
 
+- The standalone JoyVL HTTP and Mage-VL WebSocket servers have been removed.
+  JoyAI clients can migrate to [Realtime duplex](full_duplex_api.md) using
+  camera observations and session events. The former per-frame HTTP session
+  protocol has no direct equivalent on Chat Completions. Mage-VL has no
+  replacement online endpoint. The
+  [offline example](https://github.com/vllm-project/vllm-omni/blob/main/examples/offline_inference/mage_vl/end2end.py)
+  runs Microsoft's reference scripts.
 - A registered path does not mean every model supports it. Unsupported tasks
   return an OpenAI-style error or a WebSocket `error` event.
 - Use JSON for Chat, Speech, Audio Generation, and Image Generation. Use

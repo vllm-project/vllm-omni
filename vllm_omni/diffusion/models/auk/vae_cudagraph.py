@@ -46,6 +46,7 @@ from vllm.utils.math_utils import round_up
 
 from vllm_omni.diffusion.models.auk.auk_vae import AuKVAE, SnakeBeta
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
 
@@ -302,7 +303,7 @@ class AuKVAEDecodeGraph:
             graph = torch.cuda.CUDAGraph()
             if pool is None:
                 pool = current_omni_platform.get_global_graph_pool()
-            with torch.cuda.graph(graph, pool=pool):
+            with pause_gc_during_capture(), torch.cuda.graph(graph, pool=pool):
                 static_wav = decode(static_latents)
         logger.info("Captured AuK codec decode CUDA graph: latent_frames=%d", bucket)
         return _GraphEntry(graph=graph, static_latents=static_latents, static_wav=static_wav)

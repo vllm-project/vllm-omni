@@ -9,6 +9,7 @@ import sys
 import types
 from dataclasses import fields, replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -111,6 +112,7 @@ _OMNI_ONLY_LLM_STAGE_ENGINE_FIELDS = frozenset(
         "silence_ban_frames",
         "subtalker_sampling_params",
         "supports_duplex_mrv2",
+        "supports_resumable_speech",
         "supports_live_sessions",
         "supports_native_mrv2_data_plane",
         "task_type",
@@ -184,6 +186,28 @@ def test_qwen3_omni_preserves_explicit_auto_moe_backend():
     stage_init_utils._maybe_set_qwen3_omni_moe_backend(engine_args)
 
     assert engine_args["moe_backend"] == "auto"
+
+
+@pytest.mark.parametrize("scheduler_owned", [False, True])
+def test_resumable_speech_pipeline_projections(tmp_path, scheduler_owned):
+    from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
+    from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
+        QWEN3_OMNI_PIPELINE,
+        QWEN3_OMNI_RESUMABLE_PIPELINE,
+        QWEN3_OMNI_THINKER_ONLY_PIPELINE,
+    )
+
+    pipeline = QWEN3_OMNI_RESUMABLE_PIPELINE if scheduler_owned else QWEN3_OMNI_PIPELINE
+    deploy = load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml"))
+    legacy, typed = _legacy_and_typed_stages(pipeline, deploy, str(tmp_path))
+    assert not QWEN3_OMNI_THINKER_ONLY_PIPELINE.stages[0].supports_resumable_speech
+    for stage in pipeline.stages:
+        for args in (
+            build_engine_args_dict(legacy[stage.stage_id], str(tmp_path)),
+            build_engine_args_dict_from_omni_stage_config(typed.stage_by_id(stage.stage_id), str(tmp_path)),
+        ):
+            assert args["supports_resumable_speech"] is True
+            assert uses_native_resumable_speech(SimpleNamespace(**args)) is not scheduler_owned
 
 
 def test_qwen3_omni_nvfp4_ci_config_preserves_auto_moe_backend(tmp_path):
