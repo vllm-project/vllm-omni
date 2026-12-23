@@ -184,6 +184,47 @@ def _exclude_text_encoder_subtrees_from_quant(
     return config
 
 
+def _vae_condition_pixels(
+    image: PIL.Image.Image,
+    prompt_image: PIL.Image.Image,
+    vae_image_processor: VaeImageProcessor,
+    width: int,
+    height: int,
+    reuse_rgb_resize: bool,
+) -> torch.Tensor:
+    """RGBA condition-image pixels for the VAE as (1, 4, 1, H, W) uint8.
+
+    The request carries uint8 pixels instead of float32; `QwenImage21Pipeline.prepare_latents` applies
+    VaeImageProcessor.preprocess's x / 255 and 2 x - 1 on the device, bit-identical to the CPU float path.
+    For an RGB image, the VAE's RGBA resize (PIL adds alpha 255 and resamples with premultiplied alpha, which is
+    the identity at alpha 255) equals the prompt image's RGB resize plus alpha 255, so the prompt image's resize is
+    reused instead of a second LANCZOS resize on the request's critical path.
+    """
+    if reuse_rgb_resize and image.mode == "RGB" and prompt_image.mode == "RGB" and prompt_image.size == (width, height):
+        rgb = np.asarray(prompt_image)
+        pixels = np.concatenate([rgb, np.full((*rgb.shape[:2], 1), 255, dtype=np.uint8)], axis=-1)
+    else:
+        pixels = np.asarray(vae_image_processor.resize(image.convert("RGBA"), height=height, width=width))
+    return torch.from_numpy(np.ascontiguousarray(pixels.transpose(2, 0, 1)))[None, :, None]
+
+
+def _normalize_condition_pixels(image: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """uint8 pixels -> VaeImageProcessor.preprocess's float32 (x / 255) * 2 - 1, on `device`.
+
+    The division is tensor / tensor, an IEEE true division like NumPy's on the CPU (a Python-scalar divisor may be
+    lowered to a multiplication by the reciprocal on some backends)."""
+    image = image.to(device=device).float()
+    image = image / torch.full_like(image, 255.0)
+    return 2.0 * image - 1.0
+
+
+def _quantize_decoded_image(image: torch.Tensor) -> torch.Tensor:
+    """(B, C, H, W) VAE output -> (B, H, W, C) uint8 with VaeImageProcessor.postprocess(output_type="pil")'s
+    arithmetic, on the image's device: denormalize in its dtype, then float32 x 255, round half to even, uint8."""
+    image = VaeImageProcessor.denormalize(image)
+    return (image.permute(0, 2, 3, 1).float() * 255).round().to(torch.uint8).contiguous()
+
+
 def get_qwen_image_21_pre_process_func(
     od_config: OmniDiffusionConfig,
 ):
@@ -200,6 +241,10 @@ def get_qwen_image_21_pre_process_func(
     # The Qwen-Image 2.1 VAE is RGBA (in/out_channels=4): condition images get an
     # opaque alpha channel unless the input already carries one.
     vae_image_processor = VaeImageProcessor(vae_scale_factor=vae_scale_factor)
+    # The prompt image's RGB resize can stand in for the VAE's RGBA resize when both resample alike.
+    reuse_rgb_resize = all(
+        image_processor.config.get(key) == vae_image_processor.config.get(key) for key in ("resample", "reducing_gap")
+    )
     sample_sigmas = (getattr(od_config, "extras", None) or {}).get("sample_sigmas")
 
     def _to_pil(image: Any) -> PIL.Image.Image:
@@ -275,9 +320,12 @@ def get_qwen_image_21_pre_process_func(
                 OUTPUT_RESOLUTION * OUTPUT_RESOLUTION, image_width / image_height
             )
             input_image_sizes.append((input_width, input_height))
-            prompt_images.append(image_processor.resize(img, height=input_height, width=input_width))
+            prompt_image = image_processor.resize(img, height=input_height, width=input_width)
+            prompt_images.append(prompt_image)
             vae_images.append(
-                vae_image_processor.preprocess(img.convert("RGBA"), height=input_height, width=input_width).unsqueeze(2)
+                _vae_condition_pixels(
+                    img, prompt_image, vae_image_processor, input_width, input_height, reuse_rgb_resize
+                )
             )
 
         # The generated image derives its aspect ratio from the last condition image.
@@ -311,6 +359,12 @@ def get_qwen_image_21_post_process_func(
     image_processor = VaeImageProcessor(vae_scale_factor=vae_scale_factor)
 
     def to_pil(image: torch.Tensor) -> list[PIL.Image.Image]:
+        if isinstance(image, torch.Tensor) and image.dtype == torch.uint8 and image.ndim == 4:
+            # (B, H, W, C) uint8, already denormalized and quantized on the device by _decode_latents.
+            arrays = image.cpu().numpy()
+            if arrays.shape[-1] == 1:
+                return [PIL.Image.fromarray(array[..., 0], mode="L") for array in arrays]
+            return [PIL.Image.fromarray(array) for array in arrays]
         if (
             isinstance(image, torch.Tensor)
             and image.device.type == "cuda"
@@ -937,6 +991,8 @@ class QwenImage21Pipeline(
         if vae_images is not None:
             all_image_latents = []
             for image in vae_images:
+                if image.dtype == torch.uint8:
+                    image = _normalize_condition_pixels(image, device)
                 image = image.to(device=device, dtype=dtype)
                 encoded = image if image.shape[1] == self.latent_channels else self._encode_vae_image(image, generator)
                 if batch_size > encoded.shape[0]:
@@ -1217,6 +1273,9 @@ class QwenImage21Pipeline(
         )
         latents = latents * latents_std + latents_mean
         image = self.vae.decode(latents, return_dict=False)[0][:, :, 0]
+        if output_type == "pil" and image.ndim == 4 and image.is_floating_point():
+            # Only the uint8 image crosses to the engine process; the CPU only wraps it in PIL images.
+            image = _quantize_decoded_image(image)
         if output_type == "pil" and image.is_cuda and self.transformer.enable_cuda_graph_decode:
             image = image.cpu()
         return DiffusionOutput(
