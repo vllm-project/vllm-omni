@@ -4155,8 +4155,11 @@ def test_qwen3_tts_default_prefill_grid(monkeypatch: pytest.MonkeyPatch, platfor
         assert talker.scheduler_config.max_num_batched_tokens == 512
     else:
         assert compilation is None or compilation.prefill_cudagraph_capture_token_sizes is None
-    decoder = config.stage_by_id(1).compilation_config
-    assert decoder is None or decoder.prefill_cudagraph_capture_token_sizes is None
+    if platform == "cuda":
+        assert len(config.stage_configs) == 1
+    else:
+        decoder = config.stage_by_id(1).compilation_config
+        assert decoder is None or decoder.prefill_cudagraph_capture_token_sizes is None
 
 
 @pytest.mark.parametrize(
@@ -4189,3 +4192,41 @@ def test_qwen3_tts_explicit_deploy_unchanged(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(platforms.current_omni_platform, "device_name", "npu")
     config = create_tts_config(monkeypatch, path=str(_DEPLOY_DIR / "qwen3_tts.yaml"))
     assert config.stage_by_id(0).compilation_config.prefill_cudagraph_capture_token_sizes is None
+
+
+def test_qwen3_tts_cuda_default_selects_fused_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
+    config = create_tts_config(monkeypatch)
+    assert len(config.stage_configs) == 1
+    talker = config.stage_by_id(0)
+    assert talker.scheduler_config.max_num_batched_tokens == 1024
+    assert talker.runtime_config.additional_config["talker_stream_decode"] is True
+    assert talker.runtime_config.additional_config["talker_stream_first_audio"] is True
+    assert talker.runtime_config.additional_config["ref_code_context_frames"] == 16
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"enforce_eager": True},
+        {"stage_0_enforce_eager": True},
+        {"enable_prefix_caching": True},
+        {"stage_0_enable_prefix_caching": True},
+        {"async_chunk": False},
+        {"distributed_executor_backend": "mp"},
+        {"stage_0_distributed_executor_backend": "ray"},
+        {"tensor_parallel_size": 2},
+        {"pipeline_parallel_size": 2},
+        {"data_parallel_size": 2},
+        {"stage_1_max_num_seqs": 8},
+        {"forced_aligner": "Qwen/Qwen3-ForcedAligner-0.6B"},
+    ],
+)
+def test_qwen3_tts_cuda_default_falls_back_to_two_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+) -> None:
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
+    config = create_tts_config(monkeypatch, overrides)
+    assert config.pipeline_config.model_type == "qwen3_tts"
+    assert len(config.stage_configs) >= 2

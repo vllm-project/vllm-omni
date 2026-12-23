@@ -262,7 +262,8 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         # Power-of-two frame counts below the priming chunk: see prime_stream_decoder.
         self.stream_prime_pieces: dict[int, Any] = {}
         self.stream_sample_rate = 0
-        self.stream_chunk_frames = 25
+        self.stream_chunk_frames = 16
+        self.stream_chunk_ramp: tuple[int, ...] = (1, 1, 2, 4, 8)
         # The runners bypass only the outer whole-MTP graph when explicit
         # generators are present, so seeded requests can still share one raw
         # batched MTP call with independent per-row streams.

@@ -578,6 +578,11 @@ class MTPState:
         # Reuse the mapping assembled by preprocess for MTP and codec staging.
         rows_req_idx, rows_req_id = batch.slots, batch.req_ids
         has_stream = isinstance(stream_out, torch.Tensor) and bsz > 0
+        if has_stream:
+            stream_out = torch.empty_like(stream_out)
+            multimodal_outputs["model_outputs"] = stream_out
+            valid_out = torch.zeros_like(valid_out)
+            multimodal_outputs["meta"]["codec_frame_valid"] = valid_out
         meta_np = batch.meta.reshape(-1)
         meta_np[3 * bsz : 4 * bsz] = [req_id in fa_requests for req_id in rows_req_id]
         if has_stream:
@@ -587,7 +592,11 @@ class MTPState:
             # request's stream starts after its reference codes, which prime
             # the decoder state first (as Code2Wav's first-chunk context does).
             if self._audio_buffer is None:
-                self._audio_buffer = StreamingAudioBuffer(int(stream.spf), int(model.stream_chunk_frames))
+                self._audio_buffer = StreamingAudioBuffer(
+                    int(stream.spf),
+                    int(model.stream_chunk_frames),
+                    tuple(getattr(model, "stream_chunk_ramp", ())),
+                )
             self._frame_requests = set(rows_req_id)
             slots = meta_np[bsz : 2 * bsz]
             owners, next_pos = self._stream_slots()
@@ -659,10 +668,12 @@ class MTPState:
             assert isinstance(stream_out, torch.Tensor)
             assert frame_codes is not None
             decode = model.stream_graphs if model.stream_graphs is not None else stream
-            # The next Talker step does not read the PCM, so the codec runs
-            # beside it; only the output copies wait for it.
-            side = self._decode_stream
-            side.wait_stream(torch.cuda.current_stream())
+            current_stream = torch.cuda.current_stream()
+            side = self._decode_stream if (bsz == 1 and not primes) else current_stream
+            if side is self._decode_stream:
+                side.wait_stream(current_stream)
+            elif self._codec_inputs_done is not None:
+                side.wait_event(self._codec_inputs_done)
             for t in (frame_codes, meta, last_tokens, valid, stream_out):
                 t.record_stream(side)
             with torch.cuda.stream(side):

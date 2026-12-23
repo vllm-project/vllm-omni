@@ -248,7 +248,7 @@ def test_qwen3_tts_deployment_selection_preserves_output_and_transport_contract(
         assert "custom_process_next_stage_input_func" not in talker.yaml_engine_args
         assert not talker.yaml_extras.get("output_connectors")
         assert talker.yaml_engine_args["supports_running_prefix_cache_reset"] is False
-        assert talker.yaml_engine_args["additional_config"]["ref_code_context_frames"] == 72
+        assert talker.yaml_engine_args["additional_config"]["ref_code_context_frames"] == 16
     else:
         assert not talker.final_output
         assert talker.yaml_engine_args["engine_output_type"] == "latent"
