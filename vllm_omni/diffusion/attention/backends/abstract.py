@@ -13,6 +13,7 @@ from vllm_omni.diffusion.attention.capabilities import (
     ExecutionContext,
     ExecutionPathResult,
 )
+from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -33,6 +34,7 @@ class BlockSparseAdapter(ABC):
     provider: str
     kernel_variant: str
     compilation_mode: CompilationMode
+    supported_platforms: tuple[str, ...] = ("cuda",)
     dependency_version: str  # Populated by prepare().
 
     @staticmethod
@@ -111,6 +113,13 @@ class AttentionBackend(ABC):
     # tensors instead of materializing a padding mask. Models may use this to
     # avoid a slower masked-attention plan when tail padding is not semantic.
     supports_prefix_kv_slicing: bool = False
+
+    # Providers declare local execution ownership; tracing is backend-owned.
+    strategy_capabilities: MethodCapabilities | None = None
+
+    @classmethod
+    def validate_strategy_preset(cls, spec) -> None:
+        """Check provider options that have additional restrictions in a scheduled layout."""
 
     @classmethod
     def get_block_sparse_adapter(cls) -> type[BlockSparseAdapter] | None:
@@ -296,6 +305,18 @@ class VideoTokenSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageTokenSpan:
+    """Physical reference-image rows in the packed attention sequence."""
+
+    start: int
+    latent_grid: tuple[int, int]
+
+    @property
+    def length(self) -> int:
+        return self.latent_grid[0] * self.latent_grid[1]
+
+
+@dataclass(frozen=True, slots=True)
 class VideoTokenLayout:
     """Video-grid slices in a packed multimodal sequence.
 
@@ -316,6 +337,9 @@ class VideoTokenLayout:
     latent_grid: tuple[int, int, int] | None = None
     used_len: int | None = None
     video_spans: tuple[VideoTokenSpan, ...] = ()
+    pre_rearranged: bool = False
+    rf_permutation: tuple[int, ...] = ()
+    image_spans: tuple[ImageTokenSpan, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +370,14 @@ class AttentionMetadata:
     # a replicated tensor among processes appended to the front or rear of value, depends the joint_strategy
     joint_strategy: str = "front"
     # the strategy to joint the query, key, and value, can be "front" or "rear"
+    joint_sharded: bool = False
+    # the joint q/k/v are sequence-sharded across SP ranks (each rank holds its own rows) instead of
+    # replicated on every rank. Ulysses then sends them through the same all-to-all as the query, so
+    # every rank still attends over the full joint sequence with its own head slice.
+    joint_valid_len: int = 0
+    # the real length of a sequence-sharded joint when each rank pads its rows to an equal
+    # all-to-all chunk. The exchange then yields `chunk_len * SP` rows of which only the first
+    # `joint_valid_len` are real (the padding sits at the global tail). 0 means already exact.
     extra: dict[str, Any] = field(default_factory=dict)
     # Opaque backend-specific per-forward parameters (e.g. block masks, KV indices).
     # Backends MUST silently ignore unknown keys.
@@ -364,9 +396,6 @@ class AttentionMetadata:
     #     assertion used by capability planning. "none" means a present mask
     #     is semantically a no-op; absent means its contents are runtime-dependent.
     #   "npu_attn_varlen": bool — model opt-in for the NPU packed varlen path
-    #     (TND npu_fusion_attention driven by cu_seqlens, mask never read).
-    #     Requires the [real, pad] two-document packing contract; see
-    #     FlashAttentionImpl._forward_varlen_packed_npu.
     #   "laser_input_scale": float — model opt-in input pre-scale for the NPU
     #     ascend_laser_attention path. The kernel stores unscaled QK^T in an
     #     fp16 workspace, so outlier activations overflow 65504 into NaN rows;
@@ -390,6 +419,8 @@ class AttentionMetadata:
     cross_kv_rows_validated: bool = False
     cross_query_mask: torch.Tensor | None = None
     cross_pair_mask_validated: bool = False
+    # Synthetic trailing Q/K/V rows after pure Ulysses gathers the sequence.
+    ulysses_suffix_padding: int = 0
 
     @classmethod
     def for_cross_kv_mask(cls, mask: torch.Tensor, *, kv_slice: slice | None = None) -> "AttentionMetadata":

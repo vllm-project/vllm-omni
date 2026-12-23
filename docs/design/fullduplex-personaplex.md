@@ -2,9 +2,9 @@
 
 ## Status and target
 
-On vLLM 0.34, use the [PersonaPlex MRv2 duplex profile](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/personaplex_duplex_mrv2.yaml).
-Stage 0 MRv2 requires duplex mode with `async_chunk` enabled. The default
-V1 profile is retained for historical reference.
+On vLLM 0.34, the [default PersonaPlex profile](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/personaplex.yaml)
+uses MRv2 on CUDA. Stage 0 requires duplex mode with `async_chunk` enabled.
+The published duplex results use CUDA.
 
 PersonaPlex (`nvidia/personaplex-7b-v1`, a Moshi finetune) was served by the
 [Unified Full-Duplex Framework](fullduplex.md) through one model plugin,
@@ -22,6 +22,18 @@ selected by `PipelineConfig.duplex_plugin`. The historical serving path was:
   -> plugin.data_plane: DELTA audio passed through, cumulative text sliced -> deltas
   -> response.output_audio.delta + response.output_audio_transcript.delta
 ```
+
+The data plane also projects Stage 0 cumulative text tokens into assistant
+transcript deltas while leaving the same output available for Stage 1 audio
+generation. SentencePiece word boundaries are preserved and EPAD/PAD frames
+are omitted. The projector skips invalid IDs and non-renderable control,
+unknown and byte pieces. It clears request offsets on stream or session close.
+
+Realtime concatenates the raw transcript deltas without further normalization.
+The `personaplex-native` WebUI records each caption's start in that same
+string so the final transcript updates only the last row. It trims whitespace
+only for display. A two-second gap on the output audio timeline starts a new
+row while playback continues under the same response ID.
 
 The pre-framework pair (engine runtime extension plus serving adapter) and
 the standalone `/api/chat` / `/v1/audio/duplex` server are gone; the plugin is
@@ -196,18 +208,16 @@ output processor does not consolidate, so audio from several engine steps can
 arrive together as a list of chunks; the projector joins them into one
 waveform before it counts and encodes the samples.
 
-Text keeps the cumulative path: one text cursor per request, and only the new
-suffix is emitted. Stage 1 runs with `skip_tokenizer_init` and its outputs
-carry only `model_outputs` and `sr`, so in practice the text is empty and no
-transcript deltas are sent. The projector yields one internal result per new
-chunk:
+Stage 0 supplies captions. The projector tracks a token offset per request
+and emits only the new text. Stage 1 runs with `skip_tokenizer_init` and
+supplies audio independently. Each new audio chunk yields a result like this:
 
 ```python
 {
     "stage_role": "tts",
     "is_listen": False,
     "data_plane_request_id": request_id,
-    "text": text_delta,
+    "text": "",
     "audio_data": encoded_audio_delta,
     "audio_format": response_format,
     "sample_rate_hz": 24000,
@@ -218,9 +228,9 @@ chunk:
 }
 ```
 
-The runner turns each result into the Realtime
-`response.output_audio.delta` / `response.output_audio_transcript.delta` pair
-under one `response_id`. PersonaPlex keeps one visible response open while
+The runner emits `response.output_audio_transcript.delta` for text and
+`response.output_audio.delta` for audio under one `response_id`.
+PersonaPlex keeps one visible response open while
 continuous output arrives; session close or cancellation terminates it through
 the generic Realtime lifecycle. A codec segment finishing is not a
 conversational turn boundary.
