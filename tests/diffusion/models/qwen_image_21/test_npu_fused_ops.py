@@ -259,6 +259,9 @@ def test_mlp_automatic_fusion_and_fallback(monkeypatch, eligible):
         (2, 512, 2, 32),
         (1, 256, 2, 16),
         (1, 257, 2, 8),
+        (1, 256, 2, 4),
+        (1, 256, 2, 2),
+        (1, 256, 2, 1),
     ],
 )
 def test_qk_norm_rope_matches_reference(batch, seq, freq_ndim, num_heads):
