@@ -417,8 +417,16 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
                 helper = self._duplex_data_plane_helper()
-            if (self._colocated_npu_duplex or self._duplex_early_cpu_preprocessing) and helper._vision_prefetch_workers:
+            external_encoder = getattr(self.thinker, "uses_encoder_engine", False) is True
+            if external_encoder:
+                self.create_omni_model_state = self._create_encoder_model_state
+            if (
+                self._colocated_npu_duplex or self._duplex_early_cpu_preprocessing or external_encoder
+            ) and helper._vision_prefetch_workers:
                 self.early_input_prefetch = helper.prefetch_vision_cpu
+            if external_encoder and getattr(helper, "pipelines_audio", False) is True:
+                self.input_ready = helper.input_ready
+                self.flush_encoder_inputs = helper.flush_encoder_inputs
 
     @property
     def tts_model(self) -> nn.Module | None:
@@ -1026,6 +1034,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             "prepend_text_token_ids": prepend_ids,
         }
 
+    def _create_encoder_model_state(self, vllm_config, encoder_cache, device):
+        from .duplex.encoder_model_state import MiniCPMOEncoderModelState
+
+        return MiniCPMOEncoderModelState(vllm_config, self, encoder_cache, device)
+
+    def close(self) -> None:
+        """Release the encoder before the runner tears down its device."""
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        close = getattr(helper, "close", None)
+        if callable(close):
+            close()
+
     def _duplex_data_plane_helper(self):
         helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
         if helper is not None:
@@ -1034,7 +1054,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         model_path = getattr(getattr(self.vllm_config, "model_config", None), "model", None)
         device = str(self._module_device(self.thinker if self.thinker is not None else self))
-        helper = MiniCPMO45Stage0DuplexRuntime(
+        runtime = MiniCPMO45Stage0DuplexRuntime
+        if getattr(self.thinker, "uses_encoder_engine", False) is True:
+            from .duplex.encoder_client import ExternalEncoderRuntime
+
+            runtime = ExternalEncoderRuntime
+        helper = runtime(
             self,
             model_path=model_path,
             device=device,
@@ -1077,6 +1102,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self._num_aux_hidden_states = len(stored)
 
     def get_multimodal_embeddings(self, **kwargs):
+        if getattr(self.thinker, "uses_encoder_engine", False) is True:
+            return self._duplex_data_plane_helper().multimodal_embeddings(kwargs)
         # Delegate to the active stage submodule when it implements MM encoding.
         mm_fn = getattr(self.model, "get_multimodal_embeddings", None)
         if mm_fn is not None:
@@ -1430,6 +1457,17 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 live_states.pop(str(request_id), None)
         if hasattr(self.model, "on_requests_finished"):
             self.model.on_requests_finished(finished_req_ids)
+        release_encoder = getattr(helper, "release_encoder_state", None)
+        if release_encoder is not None and finished_sessions:
+            for session_key in finished_sessions:
+                try:
+                    release_encoder(session_key)
+                except Exception:
+                    logger.warning(
+                        "Failed to release MiniCPM-o encoder state for session %s",
+                        session_key,
+                        exc_info=True,
+                    )
 
     def sample(
         self,
@@ -2548,9 +2586,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # MiniCPM-o checkpoint prefixes → stage mapping:
         #   thinker: vpm, resampler, llm, apm, audio_projection_layer
         #   talker:  tts (native MiniCPMTTS AR codec producer)
+        skip_thinker_encoders = getattr(self.thinker, "uses_encoder_engine", False) is True
         for k, v in weights:
-            if k.startswith(("vpm.", "resampler.", "llm.", "apm.", "audio_projection_layer.")):
+            if k.startswith("llm."):
                 thinker_weights.append((k, v))
+            elif k.startswith(("vpm.", "resampler.", "apm.", "audio_projection_layer.")):
+                if not skip_thinker_encoders:
+                    thinker_weights.append((k, v))
             elif k.startswith("tts."):
                 talker_weights.append((k, v))
             else:

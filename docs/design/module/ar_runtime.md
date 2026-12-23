@@ -150,11 +150,12 @@ monitoring. These startup passes leave EPLB load recording disabled.
 
 ## MiniCPM-o native duplex phase rotation
 
-The opt-in boolean `minicpmo_duplex_split_prefill_decode` (implemented in
+The boolean `minicpmo_duplex_split_prefill_decode` (implemented in
 `vllm_omni/core/sched/pd_rotation.py` via `LocalPDRotator`) schedules ready
 MiniCPM-o 4.5 duplex Thinker prefill and decode requests in separate local
-steps. It defaults to false; enabling it on turn mode, Talker, or other
-models logs a warning once and leaves normal scheduling active.
+steps. The [single-GPU CUDA duplex deployment](../fullduplex.md#minicpm-o-encoder-placement)
+enables it by default. It defaults to false elsewhere. Enabling it on turn
+mode, Talker, or other models logs a warning once and leaves normal scheduling active.
 Because admission is shared, an ordinary chat request in the running list
 or any of the three waiting queues bypasses rotation for the entire step.
 Seeded isolation (`solo`, `drain`, or deferred admission steps) also bypasses
