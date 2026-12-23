@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """VoxCPM2 serving adapter (AR base-LM + diffusion side-computation)."""
 
+import itertools
+import os
 import time
+import zlib
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
@@ -35,6 +38,128 @@ def _text_normalizer():
     except Exception:
         logger.warning("VoxCPM2 TextNormalizer unavailable, TN disabled")
         return None
+
+
+def _load_wav_mono(path: str) -> tuple[bytes, int] | None:
+    """Decode a WAV clip to mono float32 PCM bytes plus its sample rate.
+
+    Supports 16/24/32-bit sample widths and mixes multi-channel input down
+    to mono. Returns ``None`` with a warning when the file is unreadable,
+    empty, or uses an unsupported sample width.
+    """
+    try:
+        import wave as _wave
+
+        with _wave.open(path, "rb") as w:
+            sr = w.getframerate()
+            channels = w.getnchannels()
+            sample_width = w.getsampwidth()
+            frames = w.readframes(w.getnframes())
+        if sample_width == 2:
+            x = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sample_width == 4:
+            x = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+        elif sample_width == 3:
+            raw = np.frombuffer(frames, dtype=np.uint8).reshape(-1, 3).astype(np.int32)
+            x = raw[:, 0] | (raw[:, 1] << 8) | (raw[:, 2] << 16)
+            x = np.where(x >= 1 << 23, x - (1 << 24), x).astype(np.float32) / 8388608.0
+        else:
+            raise ValueError(f"unsupported sample width {sample_width}")
+        if channels > 1:
+            x = x.reshape(-1, channels).mean(axis=1).astype(np.float32)
+        if sr <= 0 or x.size == 0:
+            raise ValueError("no frames" if x.size == 0 else f"invalid sample rate {sr}")
+        return np.ascontiguousarray(x, dtype=np.float32).tobytes(), sr
+    except Exception as exc:
+        logger.warning("Failed to read anchor WAV %s: %s", path, exc)
+        return None
+
+
+@lru_cache(maxsize=1)
+def _anchor_pool() -> tuple[tuple[str, bytes, int], ...] | None:
+    """Env-configured pool of screened anchor clips for zero-shot requests.
+
+    When ``VLLM_OMNI_SPEECH_ANCHOR_POOL`` names a directory of WAV clips,
+    zero-shot requests (no request reference audio, no uploaded voice, no
+    resolvable voice profile) are anchored round-robin across the pool,
+    giving per-request voice variety at anchored quality. Loaded once and
+    cached for the process lifetime; ``None`` when unset, unreadable, or
+    containing no readable WAV clips (zero-shot then stays free-running).
+    """
+    pool_dir = os.environ.get("VLLM_OMNI_SPEECH_ANCHOR_POOL")
+    if not pool_dir:
+        return None
+    try:
+        names = sorted(name for name in os.listdir(pool_dir) if name.lower().endswith(".wav"))
+    except Exception as exc:
+        logger.warning("Anchor pool directory %s unreadable: %s", pool_dir, exc)
+        return None
+    clips: list[tuple[str, bytes, int]] = []
+    for name in names:
+        clip = _load_wav_mono(os.path.join(pool_dir, name))
+        if clip is not None:
+            clips.append((name, clip[0], clip[1]))
+    if not clips:
+        logger.warning("Anchor pool directory %s has no readable WAV clips", pool_dir)
+        return None
+    logger.info("Anchor pool loaded: %d clip(s) from %s (round-robin)", len(clips), pool_dir)
+    return tuple(clips)
+
+
+_ANCHOR_POOL_CURSOR = itertools.count()
+
+
+def _next_anchor_pool_clip() -> tuple[int, str, bytes, int] | None:
+    """Pick the next pool clip round-robin, or ``None`` when no pool is active."""
+    pool = _anchor_pool()
+    if not pool:
+        return None
+    idx = next(_ANCHOR_POOL_CURSOR) % len(pool)
+    name, clip_bytes, clip_sr = pool[idx]
+    logger.debug("Anchor pool: using %s", name)
+    return idx, name, clip_bytes, clip_sr
+
+
+def anchor_cache_created_at(ref_text: str | None) -> int:
+    """Cache-key discriminator for anchored prompts.
+
+    ``0`` for audio-only anchors; otherwise a stable per-transcript value,
+    so an audio-only warmed entry can never be reused by a request that
+    carries a transcript (and vice versa).
+    """
+    return 0 if ref_text is None else zlib.crc32(ref_text.encode("utf-8"))
+
+
+def resolve_ref_with_anchor_pool(
+    request_ref_text: str | None,
+    ref_audio: bytes | None,
+    ref_sr: int | None,
+    voice_profile: dict[str, Any] | None,
+    request_voice: str | None = None,
+) -> tuple[bytes | None, int | None, str | None, str | None]:
+    """Apply an anchor-pool clip to a zero-shot request.
+
+    Zero-shot means no request reference audio, no uploaded voice and no
+    resolvable voice profile; the ``default`` voice placeholder is the
+    zero-shot speaker. A request that names a real voice which cannot be
+    loaded raises instead of silently substituting a pool clip. Returns
+    ``(ref_audio, ref_sr, ref_text, anchor_speaker)`` where
+    ``anchor_speaker`` is a unique per-member speaker-cache name
+    (``None`` when no clip was injected). The caller tags anchored prompts
+    with it so the talker encodes each pool member's reference once.
+    """
+    ref_text = request_ref_text
+    anchor_speaker = None
+    if ref_audio is None and voice_profile is None:
+        if request_voice is not None and request_voice.strip().lower() != "default":
+            raise ValueError(f"Voice '{request_voice}' could not be loaded; refusing to substitute an anchor-pool clip")
+        clip = _next_anchor_pool_clip()
+        if clip is not None:
+            idx, name, clip_bytes, clip_sr = clip
+            ref_audio, ref_sr = clip_bytes, clip_sr
+            anchor_speaker = f"default_ref_anchor_{idx}_{name}"
+            ref_text = ref_text or os.environ.get("VLLM_OMNI_SPEECH_ANCHOR_POOL_TEXT") or None
+    return ref_audio, ref_sr, ref_text, anchor_speaker
 
 
 @register_tts_adapter
@@ -103,21 +228,29 @@ class VoxCPM2Adapter(ARTTSAdapter):
             ref_audio = np.ascontiguousarray(wav_np, dtype=np.float32).tobytes()
         elif request.voice is not None:
             voice_profile = self.capabilities.precomputed_speakers.get(request.voice.lower())
+        ref_audio, ref_sr, ref_text, anchor_speaker = resolve_ref_with_anchor_pool(
+            request.ref_text, ref_audio, ref_sr, voice_profile, request_voice=request.voice
+        )
         # Edge digit-run prosody shaping (comma lead-in / sentence-final stop /
         # lone-zero sentinel) BEFORE tokenization, then TextNormalizer on the
         # shaped text; see voxcpm2_digits for the measured rationale.
         text = shape_voxcpm2_edge_digits(request.input)
         text = normalize_voxcpm2_text(text, _text_normalizer())
-        return build_voxcpm2_prompt(
+        prompt = build_voxcpm2_prompt(
             hf_config=self.ctx.engine_client.model_config.hf_config,
             tokenizer=self._tokenizer,
             split_map=self._split_map,
             text=text,
             ref_audio=ref_audio,
             ref_sr=ref_sr,
-            ref_text=request.ref_text,
+            ref_text=ref_text,
             voice_profile=voice_profile,
         )
+        if anchor_speaker is not None:
+            additional = prompt.setdefault("additional_information", {})
+            additional["voice_name"] = anchor_speaker
+            additional["voice_created_at"] = anchor_cache_created_at(ref_text)
+        return prompt
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         """Validate VoxCPM2 request parameters. Returns error message or None."""
@@ -193,8 +326,14 @@ class VoxCPM2Adapter(ARTTSAdapter):
             stream=False,
             model=server.model_name,
         )
+        pool = _anchor_pool()
+        warmup_rounds = len(pool) if pool is not None else 1
+        if warmup_rounds > 1:
+            logger.info("Anchor pool active: pre-warming %d clip(s)", warmup_rounds)
         try:
-            _audio_bytes, _media_type = await server._generate_audio_bytes(warmup_req, request_id="speech-warmup")
+            for i in range(warmup_rounds):
+                request_id = "speech-warmup" if warmup_rounds == 1 else f"speech-warmup-{i}"
+                _audio_bytes, _media_type = await server._generate_audio_bytes(warmup_req, request_id=request_id)
         except Exception as exc:
             logger.warning("Speech warmup failed (non-fatal): %s", exc)
             return
