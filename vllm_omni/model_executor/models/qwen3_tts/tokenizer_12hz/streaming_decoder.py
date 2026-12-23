@@ -776,7 +776,13 @@ class StreamingCodecDecoder(nn.Module):
     # ------------------------------------------------------------------ forward
     @torch.no_grad()
     def forward(
-        self, codes: torch.Tensor, slots: torch.Tensor, pos: torch.Tensor, *, initial: bool = False
+        self,
+        codes: torch.Tensor,
+        slots: torch.Tensor,
+        pos: torch.Tensor,
+        *,
+        initial: bool = False,
+        skip_conv_out: bool = False,
     ) -> torch.Tensor:
         """``codes`` [B, T, NQ] int, ``slots``/``pos`` [B] int32 -> waveform [B, T * spf] float32.
 
@@ -866,6 +872,9 @@ class StreamingCodecDecoder(nn.Module):
                 x.addmm_(s2, u["w2"])
 
         ext = self._im2col(x, self.conv_out, t_rows, slots, pos, bias=self.out_pb, snake=self.out_snake, ext=True)
+        if skip_conv_out:
+            _flip_kernel[(B,)](self.parity, slots)
+            return torch.empty((B, 0), device=dev, dtype=torch.float32)
         wav = torch.empty(B, t_rows, device=dev, dtype=torch.float32)
         if self.conv_out_gemm:
             taps = torch.mm(ext, self.conv_out_taps, out_dtype=torch.float32)
@@ -902,11 +911,19 @@ class StreamingDecodeGraphs:
     """CUDA graphs of ``StreamingCodecDecoder`` for a fixed frame count per batch bucket."""
 
     def __init__(
-        self, sd: StreamingCodecDecoder, batch_sizes: list[int], frames: int = 1, pool=None, *, initial: bool = False
+        self,
+        sd: StreamingCodecDecoder,
+        batch_sizes: list[int],
+        frames: int = 1,
+        pool=None,
+        *,
+        initial: bool = False,
+        skip_conv_out: bool = False,
     ) -> None:
         """``pool`` may be shared with other instances whose replays never overlap with these."""
         self.sd, self.frames = sd, frames
         self.initial = initial
+        self.skip_conv_out = skip_conv_out
         self.graphs: dict[int, tuple] = {}
         dev = sd.device
         pool = torch.cuda.graph_pool_handle() if pool is None else pool
@@ -915,11 +932,11 @@ class StreamingDecodeGraphs:
             codes = torch.zeros(bsz, frames, sd.nq, dtype=torch.int32, device=dev)
             slots = torch.full((bsz,), sd.scratch_slot, dtype=torch.int32, device=dev)
             pos = torch.zeros(bsz, dtype=torch.int32, device=dev)
-            sd(codes, slots, pos, initial=initial)
+            sd(codes, slots, pos, initial=initial, skip_conv_out=skip_conv_out)
             current_omni_platform.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
-                out = sd(codes, slots, pos, initial=initial)
+                out = sd(codes, slots, pos, initial=initial, skip_conv_out=skip_conv_out)
             self.graphs[bsz] = (graph, codes, slots, pos, out)
         self.sizes = sorted(self.graphs)
 
@@ -948,7 +965,13 @@ class StreamingDecodeGraphs:
         n = int(codes.shape[0])
         size = next((b for b in self.sizes if b >= n), None)
         if size is None:
-            return self.sd(codes, slots.to(torch.int32), pos.to(torch.int32), initial=self.initial)
+            return self.sd(
+                codes,
+                slots.to(torch.int32),
+                pos.to(torch.int32),
+                initial=self.initial,
+                skip_conv_out=self.skip_conv_out,
+            )
         graph, s_codes, s_slots, s_pos, out = self.graphs[size]
         if codes.is_contiguous() and slots.stride(0) == 1 and pos.stride(0) == 1:
             # One launch instead of three copies and two padding fills.

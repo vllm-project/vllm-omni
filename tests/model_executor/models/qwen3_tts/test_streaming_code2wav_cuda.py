@@ -7,6 +7,7 @@ import torch
 from tests.helpers.mark import hardware_test
 from tests.model_executor.models.qwen3_tts.test_time_major_decoder import _make_decoder
 from vllm_omni.model_executor.models.qwen3_tts.streaming_code2wav import StreamingCode2Wav
+from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import EuclideanCodebook
 from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.streaming_decoder import StreamingCodecDecoder
 
 pytestmark = [
@@ -143,3 +144,64 @@ def test_initial_full_window_matches_split_priming_and_continuation():
     torch.testing.assert_close(
         whole(codes[:, 72:], slots, pos + 72), split(codes[:, 72:], slots, pos + 72), rtol=0.02, atol=0.02
     )
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@torch.inference_mode()
+def test_fused_and_decomposed_prefix_first_chunk_pcm_match_split():
+    decoder = _make_decoder().to(device="cuda", dtype=torch.bfloat16)
+    decoder.config.head_dim = decoder.config.hidden_size // decoder.config.num_attention_heads
+    for module in decoder.modules():
+        if isinstance(module, EuclideanCodebook):
+            module.embedding_sum.uniform_(-1, 1)
+            module.cluster_usage.fill_(1)
+    torch.manual_seed(7)
+    kwargs = {"terminal": [False], "legacy_decoder": decoder, "chunk_size": 300, "left_context_size": 25}
+
+    for actual_prefix in (16, 13):
+        total = actual_prefix + 5
+        codes = torch.randint(0, decoder.config.codebook_size, (1, decoder.config.num_quantizers, total), device="cuda")
+        graphed = StreamingCode2Wav(
+            decoder,
+            num_slots=2,
+            max_batch_size=1,
+            batch_sizes=[1],
+            frame_sizes=[1, 4],
+            capture=True,
+            prefix_frames=16,
+        )
+        split = StreamingCode2Wav(
+            decoder,
+            num_slots=2,
+            max_batch_size=1,
+            batch_sizes=[1],
+            frame_sizes=[1, 4],
+            capture=False,
+            prefix_frames=16,
+        )
+        first_chunk = codes[:, :, : actual_prefix + 1]
+        follow_chunk = codes[:, :, actual_prefix + 1 :]
+        got_first = graphed.decode(
+            first_chunk, [first_chunk.shape[-1]], request_ids=["r"], caches=[{"prefix_frames": actual_prefix}], **kwargs
+        )[0]
+        ref_first = split.decode(
+            first_chunk, [first_chunk.shape[-1]], request_ids=["r"], caches=[{"prefix_frames": actual_prefix}], **kwargs
+        )[0]
+        torch.testing.assert_close(got_first, ref_first, rtol=0.02, atol=0.02)
+        assert got_first.abs().max() > 0
+
+        got_follow = graphed.decode(
+            follow_chunk,
+            [follow_chunk.shape[-1]],
+            request_ids=["r"],
+            caches=[{"prefix_frames": actual_prefix}],
+            **kwargs,
+        )[0]
+        ref_follow = split.decode(
+            follow_chunk,
+            [follow_chunk.shape[-1]],
+            request_ids=["r"],
+            caches=[{"prefix_frames": actual_prefix}],
+            **kwargs,
+        )[0]
+        torch.testing.assert_close(got_follow, ref_follow, rtol=0.02, atol=0.02)
