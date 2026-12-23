@@ -72,7 +72,7 @@ vllm serve Qwen/Qwen-Image-Edit-2511 \
 
 ### Verification
 
-Open a second terminal on the host, in the repo root. The container command above does not mount the repository directory, while `curl` reads the two bundled test images from `tests/assets/qwen_image_edit/` on the host. With the TP1 server running, send a two-image edit request and decode `b64_json` to `verify.png`:
+Open a second terminal on the host, in the repo root (if not cloned yet, run `git clone https://github.com/vllm-project/vllm-omni.git && cd vllm-omni`). The container command above does not mount the repository directory, while `curl` reads the two bundled test images from `tests/assets/qwen_image_edit/` on the host. With the TP1 server running, send a two-image edit request and decode `b64_json` to `verify.png`:
 
 ```bash
 curl -fsS http://127.0.0.1:8091/v1/images/edits \
