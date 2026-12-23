@@ -2556,3 +2556,651 @@ def test_get_processor_request_state_synchronizes_with_deferred_cleanup():
         plane._clear_send_state_key("ext-key")
     for i in range(200):
         assert "ext-key" not in getattr(plane, f"_dyn_state_{i}")
+
+
+def _wait_for_consumer_chunk(
+    consumer: OmniRunnerDataPlane,
+    req_id: str,
+    *,
+    timeout_s: float = 5.0,
+) -> tuple[dict[str, Any], OmniConnectorOutput]:
+    """Wait for the real recv thread to stage one chunk and drain its readiness output."""
+    deadline = time.monotonic() + timeout_s
+    last_output: OmniConnectorOutput | None = None
+    while time.monotonic() < deadline:
+        output = consumer.get_omni_connector_output()
+        if output is not None:
+            if last_output is None:
+                last_output = output
+            else:
+                last_output.chunk_ready_req_ids.update(output.chunk_ready_req_ids)
+                last_output.chunk_finished_req_ids.update(output.chunk_finished_req_ids)
+                last_output.stage_recv_req_ids.update(output.stage_recv_req_ids)
+                last_output.request_metadata.update(output.request_metadata)
+        if last_output is not None and (
+            req_id in last_output.chunk_ready_req_ids or req_id in last_output.chunk_finished_req_ids
+        ):
+            payload = consumer.pop_local_stage_payload(req_id)
+            if payload is not None:
+                return payload, last_output
+        time.sleep(0.005)
+    raise AssertionError(f"Timed out waiting for chunk for {req_id}; last_output={last_output!r}")
+
+
+def _make_real_shm_stage_pair(
+    *,
+    from_stage: int,
+    to_stage: int,
+    custom_process_func_path: str,
+    producer_extra: dict[str, Any] | None = None,
+    supports_resumable_speech: bool = False,
+    supports_pending_generation: bool = False,
+) -> tuple[OmniRunnerDataPlane, OmniRunnerDataPlane, str]:
+    scope = f"dp-e2e-{uuid.uuid4().hex}"
+    vllm_config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=None,
+    )
+    consumer_cfg = SimpleNamespace(
+        stage_id=to_stage,
+        async_chunk=True,
+        worker_type="generation",
+        session_mode="turn",
+        supports_resumable_speech=supports_resumable_speech,
+        supports_pending_generation=supports_pending_generation,
+        custom_process_next_stage_input_func=None,
+        stage_connector_config={
+            "name": "SharedMemoryConnector",
+            "extra": {
+                "stage_id": to_stage,
+                "role": "receiver",
+                "wakeup_scope": scope,
+                "shm_threshold_bytes": 0,
+                "delivery_timeout_s": 5.0,
+            },
+        },
+    )
+    producer_cfg = SimpleNamespace(
+        stage_id=from_stage,
+        async_chunk=True,
+        worker_type="ar",
+        session_mode="turn",
+        supports_resumable_speech=supports_resumable_speech,
+        supports_pending_generation=False,
+        custom_process_next_stage_input_func=custom_process_func_path,
+        stage_connector_config={
+            "name": "SharedMemoryConnector",
+            "extra": {
+                "stage_id": from_stage,
+                "role": "sender",
+                "wakeup_scope": scope,
+                "shm_threshold_bytes": 0,
+                "delivery_timeout_s": 5.0,
+                **(producer_extra or {}),
+            },
+        },
+    )
+    # Create consumer first so its visibility marker is live before the producer puts.
+    consumer = OmniRunnerDataPlane(vllm_config, consumer_cfg)
+    try:
+        producer = OmniRunnerDataPlane(vllm_config, producer_cfg)
+    except BaseException:
+        consumer.close()
+        raise
+    return producer, consumer, scope
+
+
+def _assert_shm_clean(
+    producer: OmniRunnerDataPlane,
+    consumer: OmniRunnerDataPlane,
+    scope: str,
+    ext_ids: list[str],
+) -> None:
+    from pathlib import Path
+
+    from tests.helpers.shm import atomic_chunk_entries
+
+    assert producer.release_shm_resources(ext_ids) == 0
+    if isinstance(producer._omni_connector, SharedMemoryConnector):
+        producer._omni_connector.reap_consumed()
+        assert not producer._omni_connector._pending_keys
+    if isinstance(consumer._omni_connector, SharedMemoryConnector):
+        assert not consumer._omni_connector._pending_keys
+    shm_root = Path("/dev/shm")
+    if shm_root.is_dir() and getattr(producer._omni_connector, "_atomic_dir", None):
+        assert atomic_chunk_entries(shm_root, scope) == []
+
+
+def test_miso_tts_real_shm_streaming_ordered_frames_eof_and_cleanup():
+    """End-to-end Miso-TTS producer -> SharedMemoryConnector -> consumer streaming and cleanup."""
+    from vllm_omni.model_executor.stage_input_processors.miso_tts import _MISO_NUM_CODEBOOKS
+
+    chunk_frames, left_context, total_frames = 10, 4, 23
+    producer, consumer, scope = _make_real_shm_stage_pair(
+        from_stage=0,
+        to_stage=1,
+        custom_process_func_path="vllm_omni.model_executor.stage_input_processors.miso_tts.talker2mimi_async_chunk",
+        producer_extra={
+            "codec_chunk_frames": chunk_frames,
+            "codec_left_context_frames": left_context,
+        },
+    )
+    req_id = "req-miso-e2e"
+    ext_id = f"ext-miso-{uuid.uuid4().hex[:8]}"
+    try:
+        req = _new_request(req_id, ext_id)
+        req.resumable = False
+        producer.register_request(req)
+        consumer.register_receivers([OmniChunkRecvHandle(request_id=req_id, external_req_id=ext_id)])
+
+        expected = (
+            torch.arange(1, total_frames + 1, dtype=torch.long)
+            .reshape(-1, 1)
+            .expand(-1, _MISO_NUM_CODEBOOKS)
+            .contiguous()
+        )
+        for idx in range(total_frames):
+            producer.reserve_outputs([req_id])
+            producer.publish_output(
+                OmniModelRunnerOutput(
+                    req_ids=[req_id],
+                    sampled_token_ids=[[2 if idx == total_frames - 1 else 1]],
+                    prompt_logprobs_dict={},
+                    inter_stage_outputs=[
+                        {
+                            "codes.audio": [expected[idx]],
+                            "done": [idx == total_frames - 1],
+                        }
+                    ],
+                )
+            )
+            if idx == 4:
+                # An empty wake without a new frame must not duplicate or corrupt chunks.
+                producer.reserve_outputs([req_id])
+                producer.publish_output(
+                    OmniModelRunnerOutput(
+                        req_ids=[req_id],
+                        sampled_token_ids=[[1]],
+                        prompt_logprobs_dict={},
+                        inter_stage_outputs=[{}],
+                    )
+                )
+        producer.drain_outputs()
+        producer.request_terminal({req_id})
+
+        received_payloads: list[dict[str, Any]] = []
+        finished_seen = False
+        while not finished_seen:
+            payload, out = _wait_for_consumer_chunk(consumer, req_id)
+            received_payloads.append(payload)
+            finished_seen = req_id in out.chunk_finished_req_ids
+
+        assert len(received_payloads) == 3
+        assert [bool(p["meta"]["finished"]) for p in received_payloads] == [False, False, True]
+        assert [int(p["meta"]["left_context_size"]) for p in received_payloads] == [0, left_context, left_context]
+
+        reconstructed: list[torch.Tensor] = []
+        for payload in received_payloads:
+            codes = payload["codes"]["audio"].reshape(_MISO_NUM_CODEBOOKS, -1).T
+            ctx = int(payload["meta"]["left_context_size"])
+            reconstructed.append(codes[ctx:])
+        torch.testing.assert_close(torch.cat(reconstructed, dim=0), expected)
+
+        consumer.cleanup_finished_request(req_id)
+        assert req_id not in producer._native_requests
+        assert ext_id not in producer._code_prompt_token_ids
+        assert ext_id not in producer._put_req_chunk
+        assert req_id not in producer._request_ids_mapping
+        assert req_id not in consumer._local_stage_payload_cache
+        assert req_id not in consumer._pending_load_reqs
+        assert req_id not in consumer._request_ids_mapping
+        _assert_shm_clean(producer, consumer, scope, [ext_id])
+    finally:
+        producer.close()
+        consumer.close()
+
+
+def test_qwen3_omni_resumable_two_segment_real_shm_streaming_and_cleanup():
+    """End-to-end two-segment Qwen3-Omni resumable Talker -> SharedMemoryConnector -> Code2Wav."""
+    from vllm_omni.core.sched.output import OmniChunkCommit
+
+    producer, consumer, scope = _make_real_shm_stage_pair(
+        from_stage=1,
+        to_stage=2,
+        custom_process_func_path="vllm_omni.model_executor.stage_input_processors.qwen3_omni.talker2code2wav_async_chunk",
+        producer_extra={
+            "codec_chunk_frames": 2,
+            "codec_left_context_frames": 2,
+            "initial_codec_chunk_frames": 1,
+            "codec_state_slots": 2,
+        },
+        supports_resumable_speech=True,
+    )
+    req_id = "req-qwen3-resumable-e2e"
+    ext_id = f"ext-qwen3-{uuid.uuid4().hex[:8]}"
+    try:
+        consumer.register_receivers([OmniChunkRecvHandle(request_id=req_id, external_req_id=ext_id)])
+
+        # Segment 1: two frames -> initial chunk (val=1) + segment-end chunk (ctx=1, new=2).
+        seg1 = _new_request(req_id, ext_id)
+        seg1.resumable = True
+        seg1.segment_generation = 0
+        producer.register_request(seg1)
+        for token, val in ((101, 1), (102, 2)):
+            producer.reserve_outputs([req_id])
+            producer.publish_output(
+                OmniModelRunnerOutput(
+                    req_ids=[req_id],
+                    sampled_token_ids=[[token]],
+                    prompt_logprobs_dict={},
+                    inter_stage_outputs=[{"codes.audio": torch.full((1, 4), val, dtype=torch.long)}],
+                )
+            )
+        producer.commit_resumable_outputs(
+            [
+                OmniChunkCommit(req_id, [101], segment_finished=False, request_finished=False),
+                OmniChunkCommit(req_id, [102], segment_finished=True, request_finished=False),
+            ]
+        )
+
+        seg1_chunks: list[dict[str, Any]] = []
+        for _ in range(2):
+            payload, out = _wait_for_consumer_chunk(consumer, req_id)
+            assert req_id not in out.chunk_finished_req_ids
+            seg1_chunks.append(payload)
+
+        assert [int(p["meta"]["chunk_seq"]) for p in seg1_chunks] == [0, 1]
+        assert [bool(p["meta"]["is_segment_start"]) for p in seg1_chunks] == [True, False]
+        assert [bool(p["meta"]["is_segment_finished"]) for p in seg1_chunks] == [False, True]
+        assert [bool(p["meta"]["finished"]) for p in seg1_chunks] == [False, False]
+        assert req_id in consumer._paused_chunk_receivers
+        assert ext_id not in producer._code_prompt_token_ids
+        assert ext_id not in producer._ramp_chunk_count
+
+        # Segment 2: resume consumer receiver, publish two more frames, finish request.
+        consumer.resume_chunk_receivers({req_id})
+        seg2 = _new_request(req_id, ext_id)
+        seg2.resumable = True
+        seg2.segment_generation = 1
+        producer.register_request(seg2)
+        for token, val in ((103, 3), (104, 4)):
+            producer.reserve_outputs([req_id])
+            producer.publish_output(
+                OmniModelRunnerOutput(
+                    req_ids=[req_id],
+                    sampled_token_ids=[[token]],
+                    prompt_logprobs_dict={},
+                    inter_stage_outputs=[{"codes.audio": torch.full((1, 4), val, dtype=torch.long)}],
+                )
+            )
+        producer.commit_resumable_outputs(
+            [
+                OmniChunkCommit(req_id, [103], segment_finished=False, request_finished=False),
+                OmniChunkCommit(req_id, [104], segment_finished=False, request_finished=True),
+            ]
+        )
+
+        seg2_chunks: list[dict[str, Any]] = []
+        finished_seen = False
+        while not finished_seen:
+            payload, out = _wait_for_consumer_chunk(consumer, req_id)
+            seg2_chunks.append(payload)
+            finished_seen = req_id in out.chunk_finished_req_ids
+
+        assert [int(p["meta"]["chunk_seq"]) for p in seg2_chunks] == [2, 3]
+        assert [bool(p["meta"]["is_segment_start"]) for p in seg2_chunks] == [True, False]
+        assert int(seg2_chunks[0]["meta"]["left_context_size"]) == 0
+        assert [bool(p["meta"]["finished"]) for p in seg2_chunks] == [False, True]
+
+        # Reconstruct delta frame values across both segments: must match [1, 2, 3, 4].
+        frame_vals: list[int] = []
+        for payload in (*seg1_chunks, *seg2_chunks):
+            codes = payload["codes"]["audio"].reshape(4, -1).T
+            ctx = int(payload["meta"]["left_context_size"])
+            for row in codes[ctx:]:
+                frame_vals.append(int(row[0].item()))
+        assert frame_vals == [1, 2, 3, 4]
+
+        consumer.cleanup_finished_request(req_id)
+        consumer._chunk_receiver_handles.pop(req_id, None)
+        assert req_id not in producer._native_requests
+        assert req_id not in producer._uncommitted_payloads
+        assert ext_id not in producer._put_req_chunk
+        assert req_id not in consumer._pending_load_reqs
+        assert req_id not in consumer._paused_chunk_receivers
+        assert req_id not in consumer._local_stage_payload_cache
+        _assert_shm_clean(producer, consumer, scope, [ext_id])
+    finally:
+        producer.close()
+        consumer.close()
+
+
+def test_ming3_pending_generation_real_shm_admission_and_cleanup():
+    """End-to-end Ming3 Thinker -> SharedMemoryConnector -> Talker 1-slot pending admission & cleanup."""
+    from vllm.v1.core.sched.interface import PauseState
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+    from vllm.v1.request import Request
+
+    from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+
+    class _FakeTokenizer:
+        is_fast = True
+
+        def __len__(self) -> int:
+            return 6
+
+        def convert_ids_to_tokens(self, ids: list[int], **_: Any) -> list[str]:
+            vocab = {
+                1: "这是一段包含足够多汉字的第一句内容",
+                2: "。",
+                3: "第二句收尾",
+                4: "另外一条请求的完整语音内容",
+                5: "。",
+            }
+            return [vocab[token_id] for token_id in ids]
+
+        def convert_tokens_to_string(self, tokens: list[str]) -> str:
+            return "".join(tokens)
+
+    class _FakeBlocks:
+        def get_block_ids(self, allow_none: bool = False) -> tuple[Any, ...]:
+            del allow_none
+            return ()
+
+    class _FakeKV:
+        def new_step_starts(self) -> None:
+            pass
+
+        def allocate_slots(self, request: Any, num_tokens: int, num_lookahead_tokens: int = 0) -> _FakeBlocks:
+            del request, num_tokens, num_lookahead_tokens
+            return _FakeBlocks()
+
+        def estimate_cached_tokens(self, request: Any) -> int:
+            del request
+            return 0
+
+        def take_events(self) -> list[Any]:
+            return []
+
+        def take_new_block_ids(self) -> list[Any]:
+            return []
+
+        def take_boundary_state_offloads(self) -> dict[str, Any]:
+            return {}
+
+    def _make_gen_scheduler() -> OmniGenerationScheduler:
+        sched = OmniGenerationScheduler.__new__(OmniGenerationScheduler)
+        sched.scheduler_config = SimpleNamespace(enable_chunked_prefill=False, async_scheduling=False)
+        sched.use_pp = False
+        sched.max_num_scheduled_tokens = 1024
+        sched.max_num_running_reqs = 1
+        sched.max_num_active_reqs = 1
+        sched.kv_cache_manager = _FakeKV()
+        sched.kv_cache_config = SimpleNamespace(kv_cache_groups=[object()])
+        sched.policy = SchedulingPolicy.FCFS
+        sched.waiting = create_request_queue(sched.policy)
+        sched.kv_holding_waiting = create_request_queue(sched.policy)
+        sched.deferred_waiting = set()
+        sched.skipped_waiting = create_request_queue(sched.policy)
+        sched.running = []
+        sched.requests = {}
+        sched.finished_req_ids = set()
+        sched.finished_req_ids_dict = {}
+        sched.connector = None
+        sched.aux_output_connector = None
+        sched.ec_connector = None
+        sched.encoder_cache_manager = SimpleNamespace(
+            get_freed_mm_hashes=lambda: [],
+            get_manager_metadata=lambda: None,
+        )
+        sched.needs_kv_cache_zeroing = False
+        sched.collect_stats = False
+        sched.perf_metrics = None
+        sched.num_lookahead_tokens = 0
+        sched.num_spec_tokens = 0
+        sched.dynamic_sd_lookup = None
+        sched.reset_preempted_req_ids = set()
+        sched.num_waiting_for_streaming_input = 0
+        sched._retains_state_across_chunks = False
+        sched._supports_pending_generation = True
+        sched._generation_pending_inputs = set()
+        sched._pause_state = PauseState.UNPAUSED
+        sched._pending_finish_reqs = []
+        sched._pending_chunk_error_outputs = []
+        sched._latest_omni_connector_output = None
+        sched._outputs_awaiting_stage_payload = {}
+        sched._native_data_plane = True
+        sched.input_coordinator = OmniSchedulingCoordinator(stage_id=1, scheduler_max_num_seqs=1, async_chunk=True)
+        sched.use_v2_model_runner = True
+        sched.async_scheduling = False
+        sched._last_stats_time = time.monotonic()
+        sched.grammar_compile_error_reqs = {}
+        sched.recompute_kv_load_failures = False
+        sched._first_chunk_express = False
+        sched._pooling_output_decoder = None
+        sched._pending_data_plane_terminal_req_ids = set()
+        sched._discarded_req_ids = set()
+        sched._pending_request_prewarms = {}
+        sched._init_omni_connector_output_inbox()
+
+        def _free_request(request: Request, delay_free_blocks: bool = False) -> tuple[None, None]:
+            del delay_free_blocks
+            rid = request.request_id
+            sched._generation_pending_inputs.discard(rid)
+            sched.requests.pop(rid, None)
+            sched.finished_req_ids.add(rid)
+            sched.input_coordinator.free_finished_request(rid)
+            return None, None
+
+        sched._free_request = _free_request
+
+        def _finish_requests(request_ids: set[str], finished_status: Any) -> list[Any]:
+            finished = []
+            for rid in set(request_ids):
+                request = sched.requests.get(rid)
+                if request is None or request.is_finished():
+                    continue
+                request.status = finished_status
+                del sched.requests[rid]
+                sched.finished_req_ids.add(rid)
+                sched.finished_req_ids_dict.setdefault(request.client_index, set()).add(rid)
+                if request in sched.running:
+                    sched.running.remove(request)
+                sched.waiting.remove_requests([request])
+                sched.kv_holding_waiting.remove_requests([request])
+                sched.deferred_waiting.discard(request)
+                sched.input_coordinator.free_finished_request(rid)
+                finished.append(request)
+            return finished
+
+        sched.finish_requests = _finish_requests
+        sched._update_after_schedule = lambda scheduler_output: None
+        return sched
+
+    def _make_sched_req(rid: str, ext_id: str) -> Request:
+        req = Request(
+            request_id=rid,
+            prompt_token_ids=[0],
+            sampling_params=SamplingParams(max_tokens=100),
+            pooling_params=None,
+            arrival_time=100.0,
+        )
+        req.external_req_id = ext_id
+        return req
+
+    def _drain_into_scheduler(
+        consumer: OmniRunnerDataPlane,
+        sched: OmniGenerationScheduler,
+        expect_ready: set[str],
+        *,
+        timeout_s: float = 5.0,
+    ) -> None:
+        deadline = time.monotonic() + timeout_s
+        seen: set[str] = set()
+        while time.monotonic() < deadline:
+            out = consumer.get_omni_connector_output()
+            if out is not None:
+                seen.update(out.chunk_ready_req_ids)
+                sched.enqueue_omni_connector_output(out)
+            if expect_ready.issubset(seen):
+                return
+            time.sleep(0.005)
+        raise AssertionError(f"Timed out waiting for ready chunks {expect_ready}; saw {seen}")
+
+    producer, consumer, scope = _make_real_shm_stage_pair(
+        from_stage=0,
+        to_stage=1,
+        custom_process_func_path="vllm_omni.model_executor.stage_input_processors.ming3_audio.thinker2talker_async_chunk",
+        supports_pending_generation=True,
+    )
+    producer._ming3_text_tokenizer = _FakeTokenizer()
+    ext0 = f"ext-ming0-{uuid.uuid4().hex[:8]}"
+    ext1 = f"ext-ming1-{uuid.uuid4().hex[:8]}"
+    try:
+        for rid, ext in (("r0", ext0), ("r1", ext1)):
+            req = _new_request(rid, ext)
+            req.resumable = False
+            req.prompt_token_ids = [99]
+            req.additional_information = {"max_text_length": 42, "voice_name": "test_voice"}
+            producer.register_request(req)
+
+        # Producer emits r0 sentence 1 + terminal tail (2 chunks) and r1 single terminal chunk (1 chunk).
+        for tokens in ([1], [2], [3]):
+            producer.reserve_outputs(["r0"])
+            producer.publish_output(
+                OmniModelRunnerOutput(
+                    req_ids=["r0"],
+                    sampled_token_ids=[tokens],
+                    prompt_logprobs_dict={},
+                    inter_stage_outputs=None,
+                )
+            )
+        producer.reserve_outputs(["r1"])
+        producer.publish_output(
+            OmniModelRunnerOutput(
+                req_ids=["r1"],
+                sampled_token_ids=[[4]],
+                prompt_logprobs_dict={},
+                inter_stage_outputs=None,
+            )
+        )
+        producer.drain_outputs()
+        producer.request_terminal({"r0", "r1"})
+
+        sched = _make_gen_scheduler()
+        req0 = _make_sched_req("r0", ext0)
+        req1 = _make_sched_req("r1", ext1)
+        for req in (req0, req1):
+            sched.requests[req.request_id] = req
+            sched.waiting.add_request(req)
+        consumer.register_receivers(
+            [
+                OmniChunkRecvHandle(request_id="r0", external_req_id=ext0),
+                OmniChunkRecvHandle(request_id="r1", external_req_id=ext1),
+            ]
+        )
+
+        # Wait until chunk 0 for both r0 and r1 arrives over real SharedMemoryConnector.
+        _drain_into_scheduler(consumer, sched, {"r0", "r1"})
+
+        # Step 1: 1-slot scheduler admits only r0; popping r0's chunk arms pending-generation recv hold.
+        step1 = sched.schedule()
+        assert step1.num_scheduled_tokens == {"r0": 1}
+        assert [r.req_id for r in step1.scheduled_new_reqs] == ["r0"]
+        r0_chunk0 = consumer.pop_local_stage_payload("r0")
+        assert r0_chunk0 is not None
+        assert r0_chunk0["additional_information"]["text"] == "这是一段包含足够多汉字的第一句内容。"
+        assert bool(r0_chunk0["meta"]["finished"]) is False
+        assert "r0" in consumer._pending_generation_recv_hold
+
+        # While step 1 is in flight, r1 must NOT oversubscribe the single active slot.
+        req0.num_computed_tokens = req0.num_in_flight_tokens = 1
+        assert not sched.schedule().num_scheduled_tokens
+
+        # Step 1 completes with r0 still pending: recv stays held and r0 keeps its running slot.
+        consumer.update_pending_generation_recv_hold(["r0"], {"r0"})
+        assert "r0" in consumer._pending_generation_recv_hold
+        assert "r0" not in consumer._local_stage_payload_cache
+        out1 = OmniModelRunnerOutput(
+            req_ids=["r0"],
+            sampled_token_ids=[[]],
+            prompt_logprobs_dict={},
+            pending_generation_req_ids={"r0"},
+        )
+        sched.update_from_output(step1, out1)
+
+        # Step 2: r0 runs its second sub-step via scheduled_cached_reqs; r1 still waits.
+        step2 = sched.schedule()
+        assert step2.num_scheduled_tokens == {"r0": 1}
+        assert step2.scheduled_new_reqs == []
+        assert step2.scheduled_cached_reqs.req_ids == ["r0"]
+        assert list(sched.waiting) == [req1]
+
+        # Step 2 completes with pending cleared: recv hold releases and r0's slot frees for r1.
+        req0.num_computed_tokens = req0.num_in_flight_tokens = 1
+        consumer.update_pending_generation_recv_hold(["r0"], set())
+        assert "r0" not in consumer._pending_generation_recv_hold
+        out2 = OmniModelRunnerOutput(
+            req_ids=["r0"],
+            sampled_token_ids=[[]],
+            prompt_logprobs_dict={},
+            pending_generation_req_ids=set(),
+        )
+        sched.update_from_output(step2, out2)
+
+        # Wait for r0's terminal chunk 1 to arrive over SHM now that the hold released.
+        _drain_into_scheduler(consumer, sched, {"r0"})
+
+        # Step 3: r0 still owns the 1-slot active window, consumes its terminal tail chunk, and finishes.
+        step3 = sched.schedule()
+        assert step3.num_scheduled_tokens == {"r0": 1}
+        assert list(sched.waiting) == [req1]
+        r0_chunk1 = consumer.pop_local_stage_payload("r0")
+        assert r0_chunk1 is not None
+        assert r0_chunk1["additional_information"]["text"] == "第二句收尾。"
+        assert bool(r0_chunk1["meta"]["finished"]) is True
+        consumer.update_pending_generation_recv_hold(["r0"], set())
+        req0.num_computed_tokens = req0.num_in_flight_tokens = 1
+        sched.update_from_output(
+            step3,
+            OmniModelRunnerOutput(
+                req_ids=["r0"],
+                sampled_token_ids=[[]],
+                prompt_logprobs_dict={},
+                pending_generation_req_ids=set(),
+            ),
+        )
+        assert "r0" not in sched.requests
+        consumer.cleanup_finished_request("r0")
+
+        # Step 4: Once r0 completes and releases its slot/active window, r1 is admitted and finishes cleanly.
+        step4 = sched.schedule()
+        assert step4.num_scheduled_tokens == {"r1": 1}
+        r1_chunk0 = consumer.pop_local_stage_payload("r1")
+        assert r1_chunk0 is not None
+        assert r1_chunk0["additional_information"]["text"] == "另外一条请求的完整语音内容。"
+        assert bool(r1_chunk0["meta"]["finished"]) is True
+        consumer.update_pending_generation_recv_hold(["r1"], set())
+        req1.num_computed_tokens = req1.num_in_flight_tokens = 1
+        sched.update_from_output(
+            step4,
+            OmniModelRunnerOutput(
+                req_ids=["r1"],
+                sampled_token_ids=[[]],
+                prompt_logprobs_dict={},
+                pending_generation_req_ids=set(),
+            ),
+        )
+        assert "r1" not in sched.requests
+        consumer.cleanup_finished_request("r1")
+
+        assert getattr(producer, "_ming3_chunk_state", {}) == {}
+        assert not producer._native_requests
+        assert not consumer._pending_generation_recv_hold
+        assert not consumer._local_stage_payload_cache
+        assert not consumer._pending_load_reqs
+        _assert_shm_clean(producer, consumer, scope, [ext0, ext1])
+    finally:
+        producer.close()
+        consumer.close()
