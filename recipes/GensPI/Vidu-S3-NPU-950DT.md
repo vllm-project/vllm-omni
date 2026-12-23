@@ -17,10 +17,13 @@ in `refiner/<task>/bf16/`.
 
 Avatar Mini and Pro load the DAC audio encoder on the A5 text encoder device
 by default. Set `stages[0].model_config.dac_device` to `"cpu"` to keep DAC on CPU
-without moving T5 or Wav2Vec2, or specify an NPU such as `"npu:0"`. An explicit
-device takes precedence over the legacy `enable_a5_dac` option. With no explicit
-device, `enable_a5_dac: false` still keeps DAC on CPU. If DAC runs out of memory
-during loading or encoding, it retries on CPU and stays there.
+without moving T5 or Wav2Vec2, or specify an NPU such as `"npu:0"`. If DAC runs
+out of NPU memory during loading or encoding, it retries on CPU and stays there.
+
+Remove `enable_a5_dac` from existing configurations before startup. Replace
+`enable_a5_dac: false` with `dac_device: "cpu"`. For the former `true` setting,
+omit `dac_device` to use the default. If you already specify `dac_device`, keep
+that setting and remove the old key.
 
 ## Prepare the environment
 

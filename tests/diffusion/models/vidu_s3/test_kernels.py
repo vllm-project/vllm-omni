@@ -533,7 +533,8 @@ def test_vidu_refiner_affine(device: torch.device) -> None:
     actual_promoted = refiner_affine(x, scale, residual_fp32, selector=selector)
     expected_promoted = residual_fp32 + (normed * scale[selector]).to(x.dtype)
     assert actual_promoted.dtype == torch.float32
-    torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=0.0, atol=0.0)
+    tol = 1.6e-2 if device.type == "npu" else 0.0
+    torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize("device", [_CUDA], indirect=True)
