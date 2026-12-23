@@ -836,6 +836,7 @@ async def _start_qwen2_5_speech(
     request_id: str = _CALL1_REQUEST_ID,
     talker_state: str = "local",
     forced_aligner_tail: bool = False,
+    output_stage_ids: list[int] | None = None,
 ) -> tuple[OrchestratorFixture, list[_SpeechStageClient], list[Any]]:
     tokenizer = make_stop_string_tokenizer()
     clients = [
@@ -868,13 +869,20 @@ async def _start_qwen2_5_speech(
         talker_pool.attach_load_balancer(RoundRobinBalancer())
     elif talker_state == "detached":
         talker_pool.evict_replica(0)
-    await _add_speech_request(orchestrator_fixture, thinker_params, run=run, request_id=request_id)
+    await _add_speech_request(
+        orchestrator_fixture, thinker_params, run=run, request_id=request_id, output_stage_ids=output_stage_ids
+    )
     await _wait_for(lambda: len(clients[0].add_request_calls) == 1)
     return orchestrator_fixture, clients, processors
 
 
 async def _add_speech_request(
-    orchestrator_fixture: OrchestratorFixture, thinker_params: dict[str, Any], *, run: bool = False, request_id: str
+    orchestrator_fixture: OrchestratorFixture,
+    thinker_params: dict[str, Any],
+    *,
+    run: bool = False,
+    request_id: str,
+    output_stage_ids: list[int] | None = None,
 ) -> None:
     pools = orchestrator_fixture.orchestrator.stage_pools
     merged = merge_llm_sampling_params(
@@ -888,6 +896,7 @@ async def _add_speech_request(
         original_prompt={"prompt": "hello"},
         sampling_params_list=params,
         final_stage_id=len(pools) - 1,
+        final_output_stage_ids=output_stage_ids,
         yield_stage_id=0 if run else None,
     )
 
@@ -1026,18 +1035,26 @@ async def test_one_token_reply_needs_an_attached_talker_only_in_chat(orchestrato
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
-async def test_one_token_reply_completes_with_a_forced_aligner_tail(orchestrator_factory, run) -> None:
+@pytest.mark.parametrize(
+    ("run", "output_stage_ids"),
+    [(False, [0, 2, 3]), (False, [0, 3]), (True, [3])],
+    ids=["chat", "chat-without-audio", "run"],
+)
+async def test_one_token_reply_completes_with_a_forced_aligner_tail(
+    orchestrator_factory, run, output_stage_ids
+) -> None:
     orchestrator_fixture, clients, _ = await _start_qwen2_5_speech(
-        orchestrator_factory, {"max_tokens": 1}, run=run, forced_aligner_tail=True
+        orchestrator_factory, {"max_tokens": 1}, run=run, forced_aligner_tail=True, output_stage_ids=output_stage_ids
     )
     clients[0].push_engine_core_outputs(_speech_batch((1,), FinishReason.LENGTH))
     await _wait_for(lambda: all(client.released == [_CALL1_REQUEST_ID] for client in clients))
     await _wait_for(lambda: _CALL1_REQUEST_ID not in orchestrator_fixture.orchestrator.request_states)
     messages = _drain_messages(orchestrator_fixture)
-    stage_ids = [3] if run else [0, 3]
-    assert [(type(message), message.stage_id) for message in messages] == [(OutputMessage, i) for i in stage_ids]
-    assert [message.finished for message in messages] == [i == 3 for i in stage_ids]
+    assert [(type(message), message.stage_id) for message in messages] == [(OutputMessage, i) for i in output_stage_ids]
+    assert [message.finished for message in messages] == [i == 3 for i in output_stage_ids]
+    for audio in [message.engine_outputs.outputs[0] for message in messages if message.stage_id == 2]:
+        assert audio.multimodal_output["audio"].numel() == 0
+        assert audio.multimodal_output["skip_generation"] is True
     assert messages[0].engine_outputs.outputs[0].text == "hello"
     completion = messages[-1].engine_outputs.outputs[0]
     assert completion.text == ("hello" if run else "")
