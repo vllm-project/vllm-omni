@@ -1745,6 +1745,7 @@ class SenseNovaU1Pipeline(
                 continue
 
             param = params_dict[name]
+            self._reject_prequantized_weight(name, loaded_weight, param)
             weight_loader = getattr(param, "weight_loader", None)
             if weight_loader is not None:
                 weight_loader(param, loaded_weight)
@@ -1756,6 +1757,26 @@ class SenseNovaU1Pipeline(
             loaded_params.add(name)
 
         return loaded_params
+
+    @staticmethod
+    def _reject_prequantized_weight(name: str, loaded_weight: torch.Tensor, param: torch.nn.Parameter) -> None:
+        """Raise ``ValueError`` if an 8-bit checkpoint tensor would be cast to another dtype.
+
+        ``loaded_weight`` is the tensor read for checkpoint entry ``name`` and ``param``
+        is the parameter it would be copied into. Pre-quantized SenseNova files keep
+        8-bit weights next to a ``weight_scale`` this loader does not read, so a cast
+        would load garbage without an error. Wider tensors, and 8-bit tensors of the
+        parameter's own dtype as in serialized FP8, pass unchanged.
+        """
+        if loaded_weight.dtype.itemsize > 1 or loaded_weight.dtype == param.dtype:
+            return
+        raise ValueError(
+            f"Checkpoint tensor {name!r} is {loaded_weight.dtype}, but its parameter is {param.dtype}. "
+            "SenseNova cannot load pre-quantized weights such as the FP8 or INT8 files in "
+            "sensenova/SenseNova-U1.6-8B-MoT-Native: copying them would drop their scales. "
+            "Load a folder that holds only BF16 weights, such as sensenova/SenseNova-U1.6-8B-MoT, "
+            "and pass --quantization fp8 for online FP8."
+        )
 
     @staticmethod
     def _load_stacked_weight(
@@ -1772,6 +1793,7 @@ class SenseNovaU1Pipeline(
             if stacked_name not in params_dict:
                 return False
             param = params_dict[stacked_name]
+            SenseNovaU1Pipeline._reject_prequantized_weight(name, loaded_weight, param)
             weight_loader = getattr(param, "weight_loader", None)
             if weight_loader is not None:
                 weight_loader(param, loaded_weight, shard_id)
@@ -1795,6 +1817,7 @@ class SenseNovaU1Pipeline(
             weight_loader = getattr(param, "weight_loader", None) if param is not None else None
             if weight_loader is None:
                 continue
+            SenseNovaU1Pipeline._reject_prequantized_weight(name, loaded_weight, param)
             success = weight_loader(
                 param,
                 loaded_weight,
