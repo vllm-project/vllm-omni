@@ -834,6 +834,21 @@ def test_output_without_the_declared_keys_is_skipped():
     assert HANDLE_KEY not in output.custom_output
 
 
+@pytest.mark.parametrize("custom", [None, ["prompt_embeds"]])
+def test_repeat_rank_leaves_non_dict_custom_output_untouched(custom):
+    from vllm_omni.diffusion.worker.stage_payload import DPStagePayloadRoute
+
+    connector = _FakeConnector()
+    runner = _make_sender(connector)
+    output = SimpleNamespace(custom_output=custom)
+
+    with DPStagePayloadRoute(source_rank=0, repeat_ranks=range(0), receives_input=False).bind():
+        runner._maybe_send_stage_payload([_make_request({})], [output])
+
+    assert output.custom_output is custom
+    assert connector.put_calls == []
+
+
 @pytest.mark.parametrize(
     "connector",
     [
@@ -931,6 +946,24 @@ def test_send_elects_one_tp_sp_leader(monkeypatch, tp_size, accepted):
         assert all(output[HANDLE_KEY] == outputs[0][HANDLE_KEY] for output in outputs)
 
 
+def test_dp_stage_payload_consensus_failure_is_fatal(monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state
+    from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
+    from vllm_omni.diffusion.worker.stage_payload import DPStagePayloadRoute
+
+    def fail_consensus(*args, **kwargs):
+        raise RuntimeError("world group disconnected")
+
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    monkeypatch.setattr(parallel_state, "get_dp_group", lambda: group)
+    monkeypatch.setattr(parallel_state, "get_world_group", lambda: group)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fail_consensus)
+    runner = _make_runner(_FakeConnector(_conditioning()))
+    runner.od_config.dist_timeout = 1
+    with DPStagePayloadRoute(None, range(0), True).bind(), pytest.raises(DistributedExecutionError):
+        runner._maybe_recv_stage_payload(_make_request({}))
+
+
 def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
     from contextlib import nullcontext
     from datetime import timedelta
@@ -939,9 +972,10 @@ def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
 
     from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
     from vllm_omni.diffusion.distributed import parallel_state
+    from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
     from vllm_omni.diffusion.executor.ray_executor import RayDiffusionWorkerWrapper
     from vllm_omni.diffusion.request import OmniDiffusionRequest
-    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerWrapperBase
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerProc, WorkerWrapperBase
     from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
     from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -959,6 +993,7 @@ def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
         parallel_config=DiffusionParallelConfig(data_parallel_size=dp_size, tensor_parallel_size=tp_size),
         enable_distributed_layerwise_offload=True,
         dlo_use_allgather=True,
+        dist_timeout=1,
         stage_id=1,
         stage_input_payload_keys=["encoded"],
         stage_output_payload_keys=["decoded"],
@@ -999,7 +1034,10 @@ def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(current_omni_platform, "reset_peak_memory_stats", lambda: None)
             patch.setattr(runner, "_sample_peak_memory_mb", lambda: 0.0)
-            for turn, (count, missing) in enumerate(((dp_size, False), (1, False), (2, True), (2, False))):
+            turns = [(dp_size, False), (1, False), (2, True), (2, False)]
+            if dp_size == 4:
+                turns.append((3, False))
+            for turn, (count, missing) in enumerate(turns):
                 requests = []
                 for index in range(count):
                     request_id = f"{prefix}-{turn}-{index}"
@@ -1034,6 +1072,33 @@ def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
                     else:
                         assert HANDLE_KEY not in output.custom_output
                         assert "decoded" not in output.custom_output
+
+            if dp_size == 4:
+                dp = parallel_state.get_dp_group()
+                send_object = dp.send_object
+
+                def interrupt_transfer(obj, dst, **kwargs):
+                    send_object(obj, dst=dst, **kwargs)
+                    if dst == 2:
+                        raise RuntimeError("interrupted after metadata")
+
+                patch.setattr(dp, "send_object", interrupt_transfer)
+                patch.setattr(runner.pipeline, "forward", lambda _: pytest.fail("Forward ran after a failed transfer"))
+                request_id = f"{prefix}-interrupted"
+                req = OmniDiffusionRequest({"prompt": request_id}, OmniDiffusionSamplingParams(seed=1), request_id)
+                if producer:
+                    payload = {"encoded": {"value": [torch.tensor([0, 0])]}}
+                    assert producer.put("0", "1", request_id + "_0_0", payload)[0]
+                dist.barrier()
+                proc = object.__new__(WorkerProc)
+                proc.worker = wrapper
+                proc.gpu_id = rank
+                proc.od_config = config
+                proc.result_mq = None
+                proc._wait_chunk_outputs = lambda: True
+                with pytest.raises(DistributedExecutionError, match="interrupted after metadata"):
+                    proc._execute_rpc({"method": "execute_model", "args": (req, config), "exec_all_ranks": True})
+                dist.barrier()
     finally:
         if producer:
             producer.close()
