@@ -107,13 +107,16 @@ export function errorOf(event) {
   return { code: event.error?.code ?? event.code, message: event.error?.message ?? event.message };
 }
 
-export function parsePoint(text) {
-  let point;
+function parseJson(text) {
   try {
-    point = JSON.parse(text);
+    return JSON.parse(text);
   } catch {
     return null;
   }
+}
+
+export function parsePoint(json) {
+  const point = parseJson(json);
   const valid = (value) => Number.isFinite(value) && value >= 0 && value <= RANGE;
   const pair = Array.isArray(point?.x) && !('y' in point) ? point.x : [point?.x, point?.y];
   if (pair.length !== 2 || !pair.every(valid)) return null;
@@ -121,14 +124,9 @@ export function parsePoint(text) {
 }
 
 export function parseText(json) {
-  let text;
-  try {
-    text = JSON.parse(json)?.text;
-  } catch {
-    return null;
-  }
-  if (typeof text !== 'string') return null;
-  text = text.replace(/\s+/g, ' ').trim();
+  const input = parseJson(json)?.text;
+  if (typeof input !== 'string') return null;
+  const text = input.replace(/\s+/g, ' ').trim();
   return text && text.length <= MAX_TEXT ? { text } : null;
 }
 
@@ -145,10 +143,8 @@ export class Agent {
   #plan = [];
   #planned = 0;
   #cut = null;
-  #handBack = false;
   #finishing = false;
   #fruitless = 0;
-  #steps = 0;
   #shownLayout = null;
   #last = null;
   #hits = 0;
@@ -241,7 +237,6 @@ export class Agent {
         }
         this.#waited = false;
         this.#fruitless = 0;
-        this.#steps = 0;
         this.#restart = false;
         this.#last = null;
         this.note('speech_stopped', { ms: event.audio_end_ms, replayed: this.#replayed });
@@ -255,7 +250,6 @@ export class Agent {
         this.#called = false;
         this.#planned = 0;
         this.#cut = this.task.plans && this.#speaking ? 'spoken' : null;
-        this.#handBack = false;
         this.#responseLayout = this.#admittedLayout;
         this.note('response_started', { layout: this.#responseLayout });
         break;
@@ -293,7 +287,7 @@ export class Agent {
 
   #apply(item) {
     if (item.name === 'wait') {
-      if (this.#cut === 'spoken' || (this.#cut && !this.#handBack)) {
+      if (this.#cut && this.#cut !== 'handed_back') {
         this.note('wait', { outcome: this.#cut });
         this.#answer(item, 'Not applied: the steps before this were not finished.');
         return;
@@ -312,7 +306,7 @@ export class Agent {
     else if (this.#speaking && !this.#cut) outcome = 'speaking';
     else if (this.#finished()) outcome = 'finished';
     else if (this.#waited) outcome = 'waiting';
-    else if (this.#cut) outcome = this.#cut;
+    else if (this.#cut) outcome = this.#cut === 'handed_back' ? 'dropped' : this.#cut;
     else if (!input) outcome = 'invalid';
     else if (this.#responseLayout !== this.screen.layout) outcome = 'stale';
     else {
@@ -323,7 +317,6 @@ export class Agent {
     this.note(kind, { by: 'model', outcome, [this.task.target]: target, ...input, layout: this.#responseLayout });
     if (outcome === 'hit') {
       this.#fruitless = 0;
-      this.#steps += 1;
       this.#hits += 1;
       this.#clicked.push(target);
     } else if (!['stale', 'speaking', 'spoken', 'dropped'].includes(outcome)) this.#fruitless += 1;
@@ -337,15 +330,15 @@ export class Agent {
     if (outcome === 'hit') {
       this.#planned += 1;
       this.#responseLayout = this.screen.layout;
-      this.#handBack = this.screen.turn === 'user';
-      if (this.#handBack || this.#steps >= this.task.maxSteps) this.#cut = 'dropped';
+      if (this.screen.turn === 'user') this.#cut = 'handed_back';
+      else if (this.#clicked.length >= this.task.maxSteps) this.#cut = 'dropped';
     } else if (outcome === 'empty' && this.screen.already) this.#planned += 1;
     else if (outcome === 'stale') this.#cut = 'stale';
     else if (outcome === 'empty' || outcome === 'invalid') this.#cut = 'dropped';
   }
 
   get #handedBack() {
-    if (this.#cut) return this.#handBack && this.#cut !== 'spoken';
+    if (this.#cut) return this.#cut === 'handed_back';
     return this.#planned > 1 && this.screen.turn !== 'model';
   }
 
@@ -381,7 +374,7 @@ export class Agent {
       this.#askWhenMoved = false;
       this.#busy = true;
       this.restart();
-    } else if (this.#waited || this.#handedBack || this.screen.sent || this.#fruitless >= MAX_FRUITLESS || this.#steps >= this.task.maxSteps) this.#pause();
+    } else if (this.#waited || this.#handedBack || this.screen.sent || this.#fruitless >= MAX_FRUITLESS || this.#clicked.length >= this.task.maxSteps) this.#pause();
     else if (this.#called) this.#askIn(0);
     else {
       this.#refresh();
