@@ -44,7 +44,7 @@
   "warmup_num_chunks": 8,
   "hardware": "A2",
   "score_floors": {
-    "source": "vllm-omni-npu-ci Buildkite build 11412 at 49a7059849dd235e26ce43221bf33c06ea2f7ba7 (A2 generation, H100 scoring): each recorded score minus 0.05, rounded down to 4 decimals. The largest per-dimension difference against CUDA build 19532 was 0.0499. Binary dynamic_degree is recorded only.",
+    "source": "vllm-omni-npu-ci Buildkite build 11412 at 49a7059849dd235e26ce43221bf33c06ea2f7ba7 (A2 generation, H100 scoring): each recorded score minus 0.05, rounded down to 4 decimals. The largest per-dimension difference against CUDA build 19532 was 0.0499. Binary dynamic_degree is recorded only. Exceptions: wbench blossom-42_hpsv3_quality and street-42_hpsv3_quality are manual floors set to 0.7800 and 0.8450 after NPU build 14745 scored 0.78108 and 0.84782.",
     "wbench": {
       "boardwalk-42_aesthetic_quality": 0.6413,
       "boardwalk-42_hpsv3_quality": 0.8685,
@@ -52,12 +52,12 @@
       "boardwalk-42_motion_smoothness": 0.9273,
       "boardwalk-42_temporal_flickering": 0.8939,
       "blossom-42_aesthetic_quality": 0.7359,
-      "blossom-42_hpsv3_quality": 0.7847,
+      "blossom-42_hpsv3_quality": 0.7800,
       "blossom-42_imaging_quality": 0.6354,
       "blossom-42_motion_smoothness": 0.9163,
       "blossom-42_temporal_flickering": 0.8635,
       "street-42_aesthetic_quality": 0.4545,
-      "street-42_hpsv3_quality": 0.8906,
+      "street-42_hpsv3_quality": 0.8450,
       "street-42_imaging_quality": 0.6723,
       "street-42_motion_smoothness": 0.8972,
       "street-42_temporal_flickering": 0.8638

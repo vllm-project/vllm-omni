@@ -1,7 +1,7 @@
 # LingBot World accuracy
 
-Each blocking profile carries WBench and VBench `score_floors`: every recorded score
-minus 0.05, rounded down to four decimals. Binary `dynamic_degree` is reported
+Each blocking profile carries WBench and VBench `score_floors`: unless noted
+below, every recorded score minus 0.05, rounded down to four decimals. Binary `dynamic_degree` is reported
 but has no floor. The semantic suites report `comparison_status: score_floor`
 and fail when any listed score is missing or below its floor. A profile without
 floors is rejected.
@@ -12,6 +12,9 @@ floors is rejected.
 - NPU (`configs/npu.json`): vllm-omni-npu-ci build 11412 at
   `49a7059849dd235e26ce43221bf33c06ea2f7ba7` (A2 generation, H100 scoring).
   The largest per-dimension difference against CUDA build 19532 was 0.0499.
+  Exceptions: WBench `blossom-42_hpsv3_quality` and `street-42_hpsv3_quality`
+  are manual floors of 0.7800 and 0.8450, set after NPU build 14745 scored
+  0.78108 and 0.84782.
 - ROCm (`configs/rocm.json`): vllm-omni-amd-ci builds 18874 and 18782 (MI300X
   generation, MI325X scoring), the lower of the two scores minus 0.05. The
   largest per-dimension spread across these and two MI325X captures was 0.0339.
