@@ -29,10 +29,13 @@ logger = init_logger(__name__)
 # (precision.py); ignored by the auto-round-lib path.
 _SAGE_ATTN_PRECISION = sage_attn_precision().sage_attn
 
+_xpu_deepklox_sageattn: Callable[..., torch.Tensor] | None
 try:
-    from deepklox.sageattn_interface import sageattn as _xpu_deepklox_sageattn
+    from deepklox.sageattn_interface import sageattn as _deepklox_sageattn
+
+    _xpu_deepklox_sageattn = _deepklox_sageattn
 except ImportError:
-    _xpu_deepklox_sageattn: Callable[..., torch.Tensor] | None = None
+    _xpu_deepklox_sageattn = None
 
 if not hasattr(torch.ops.vllm_omni, "deepklox_sageattn"):
 

@@ -217,7 +217,7 @@ class RingParallelAttention:
         if backend_pref in _sdpa_prefs:
             return _run_sdpa()
         # Local-only backends may still have a ring kernel on the current platform.
-        platform_ring = current_omni_platform.supports_ring_attention_backend(backend_pref)
+        platform_ring = backend_pref is not None and current_omni_platform.supports_ring_attention_backend(backend_pref)
         if backend_pref in _non_ring_prefs and not platform_ring:
             if self.attn_backend_explicit:
                 raise ValueError(

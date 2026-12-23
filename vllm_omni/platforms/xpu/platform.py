@@ -11,7 +11,7 @@ from vllm.logger import init_logger
 from vllm.platforms.xpu import XPUPlatform
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
-from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum, pause_gc_during_capture
+from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum, RingKVComm, pause_gc_during_capture
 from vllm_omni.platforms.xpu import utils as xpu_utils
 from vllm_omni.platforms.xpu.patch import apply_patches
 from vllm_omni.platforms.xpu.utils import supports_xpu_graph
@@ -115,7 +115,7 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         return HAS_DEEPSYMM_RING_ATTN and xpu_utils.is_xe3p()
 
     @classmethod
-    def get_ring_kv_comm(cls, group):
+    def get_ring_kv_comm(cls, group: torch.distributed.ProcessGroup | None) -> RingKVComm | None:
         # DeepSymm's copy-engine relay, selected by VLLM_OMNI_RING_COMM_TRANSPORT (default xccl: None).
         from vllm_omni.platforms.xpu.distributed.ring_pull_comm import get_ring_pull_comm
 

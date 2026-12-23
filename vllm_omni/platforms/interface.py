@@ -6,7 +6,7 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 import torch.nn as nn
@@ -18,6 +18,23 @@ from vllm.platforms.interface import PlatformEnum
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
+
+
+class RingKVComm(Protocol):
+    """The per-step K/V transport the ring attention loop drives (``RingComm`` and platform relays).
+
+    Each step calls ``send_recv(k)``, ``send_recv(v)``, ``commit()``, runs attention, then ``wait()``.
+    """
+
+    rank: int
+    world_size: int
+
+    def send_recv(self, to_send: torch.Tensor) -> torch.Tensor: ...
+
+    def commit(self) -> None: ...
+
+    def wait(self) -> None: ...
+
 
 _gc_pause_lock = threading.Lock()
 _gc_pause_depth = 0
@@ -350,7 +367,7 @@ class OmniPlatform(Platform):
         return False
 
     @classmethod
-    def get_ring_kv_comm(cls, group: object) -> object | None:
+    def get_ring_kv_comm(cls, group: torch.distributed.ProcessGroup | None) -> RingKVComm | None:
         """A platform K/V transport for the ring loop (the ``RingComm`` interface), or None for ``RingComm``."""
         del group
         return None
