@@ -318,7 +318,12 @@ def build_response_prompt(sample: SocialOmniLevel2Sample) -> str:
 
 
 def build_judge_prompt(sample: SocialOmniLevel2Sample, candidate: str) -> str:
-    context = sample.reference_context.removesuffix(sample.reference_response).rstrip()
+    context = sample.reference_context.rstrip()
+    reference = re.findall(r"\w+", sample.reference_response.casefold())
+    if reference:
+        tail = list(re.finditer(r"\w+", context))[-len(reference) :]
+        if [word.group().casefold() for word in tail] == reference:
+            context = context[: tail[0].start()].rstrip()
     return (
         JUDGE_RUBRIC
         + f"\n\n[Observed dialogue context]\n{context}"

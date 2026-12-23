@@ -101,9 +101,12 @@ async def run_socialomni(config: SocialOmniEvalConfig) -> dict[str, Any]:
     warmup = config.max_concurrency if config.warmup is None else config.warmup
     dataset_identity = inspect_socialomni_dataset(config.dataset_root, levels)
     repository = Path(__file__).resolve().parents[2]
-    commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=repository, capture_output=True, text=True, check=False
-    ).stdout.strip()
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repository, capture_output=True, text=True, check=False
+        ).stdout.strip()
+    except FileNotFoundError:
+        commit = None
     versions = {}
     for package in ("vllm", "vllm-omni", "aiohttp"):
         try:

@@ -98,8 +98,10 @@ even when the model predicts NO. Only the judges receive reference material.
 
 Candidate prompts use questions and options from the pinned dataset.
 Judges receive the standard rubric, dialogue transcript, target question,
-reference continuation and candidate. A trailing reference continuation
-is removed from the transcript before judging. This runner uses the released
+reference continuation and candidate. The runner removes a matching sequence of
+whole words at the end of the transcript, ignoring case, punctuation and
+spacing between words. It keeps the original reference intact in the
+reference section. This runner uses the released
 annotations, whereas the hosted evaluation uses curated contexts and a
 200-item core split. Scores across these settings are not interchangeable.
 

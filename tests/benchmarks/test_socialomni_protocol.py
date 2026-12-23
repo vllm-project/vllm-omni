@@ -70,6 +70,21 @@ def _config(**overrides) -> entrypoint.SocialOmniEvalConfig:
     return entrypoint.SocialOmniEvalConfig(**values)
 
 
+@pytest.mark.parametrize(
+    ("transcript", "reference", "expected"),
+    [
+        ("Earlier. Yeah", "Yeah.", "Earlier."),
+        ("Yes! Earlier. YES,   PLEASE!", "Yes please.", "Yes! Earlier."),
+        ("They disagree.", "agree.", "They disagree."),
+    ],
+)
+def test_judge_context_removes_only_trailing_reference(transcript, reference, expected):
+    sample = replace(_level2(), gold_when="YES", reference_context=transcript, reference_response=reference)
+    prompt = build_judge_prompt(sample, "candidate")
+    assert f"[Observed dialogue context]\n{expected}\n\n[Target instruction]" in prompt
+    assert f"[Reference continuation]\n{reference}\n\n[Candidate continuation]" in prompt
+
+
 def test_model_prompts_do_not_leak_reference_material() -> None:
     sample = _level2()
     when = build_when_prompt(sample)
@@ -279,6 +294,7 @@ async def test_complete_protocol_over_http(tmp_path, monkeypatch, failed_judge):
                 }
             )
         )
+        monkeypatch.setenv("PATH", str(tmp_path))
         result = await entrypoint.run_socialomni(
             _config(
                 level="both",
@@ -287,6 +303,7 @@ async def test_complete_protocol_over_http(tmp_path, monkeypatch, failed_judge):
                 warmup=0,
             )
         )
+    assert result["provenance"]["commit"] is None
     assert len(seen) == 7
     assert "paper_core_200" not in result
     assert result["first_200"]["selection"] == "source_order_first_200"
