@@ -21,7 +21,7 @@ from vllm_omni.worker_v2.omni_ar_model_runner import TEACHER_HIDDEN_STATES_KEY, 
 pytestmark = pytest.mark.core_model
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_hidden_state_slices_reach_the_wire_channel_from_cuda() -> None:
     """Opted-in rows are copied to host memory under the teacher key; other requests get none."""
     device = torch.device("cuda")

@@ -28,7 +28,7 @@ The deployment must resolve to `session_mode: duplex`. The option is independent
 of the model plugin, stage count, and stage worker backend.
 
 Enabling this option makes the deployment **session-only**, including when the
-model also supports chat. It serves the duplex WebSocket routes, `/v1/models`,
+model also supports chat. It serves the Realtime WebSocket, `/v1/models`,
 `/health`, and metrics. Chat and other generation routes are unavailable.
 The model's reported `DuplexCapabilities` remain unchanged. Keep the default
 `duplex_engine_backend_as_process=False` to serve chat alongside sessions.
@@ -97,8 +97,14 @@ resume support.
 | Endpoint | Protocol | Recommended use |
 | --- | --- | --- |
 | `WS /v1/realtime?duplex=1` | OpenAI Realtime-style events (the normative contract) | Applications and browser clients |
-| `WS /v1/duplex` | Alias of `/v1/realtime?duplex=1` (same protocol, same handler) | Clients that prefer a dedicated path |
 | Python: `DuplexOmni` / `InlineDuplexClient` | Typed commands and events through local session handles | Embedding the model without a server |
+
+If your client used `/v1/duplex`, change the WebSocket URL to
+`/v1/realtime?duplex=1`. Keep any other query parameters, for example
+`/v1/realtime?duplex=1&autostart=0`. With `autostart=0`, the server waits
+for the first client event even when the URL includes `model`. Send
+`session.update` to start a session or `session.resume` to reconnect.
+The session events are unchanged.
 
 ## Enable Full Duplex
 
@@ -106,7 +112,7 @@ A model is served full duplex when its registered pipeline declares a
 `duplex_plugin` (the model's `DuplexModelPlugin`) and its deploy configuration
 sets `session_mode: duplex`. `vllm serve --omni` constructs `DuplexOmni`
 instead of `AsyncOmni`. It serves
-`/v1/realtime?duplex=1` (and its alias `/v1/duplex`),
+`/v1/realtime` (optionally with `?duplex=1`),
 `POST /v1/chat/completions`, `/v1/models` and `/health`; every other
 turn-based HTTP route (speech, batch, embeddings, video, ...) answers "not
 available". Set `session_mode: turn` to select the ordinary online serving
@@ -146,23 +152,19 @@ WebSocket query parameters cannot switch engines.
 
 !!! warning
 
-    On a deployment that is *not* duplex, `WS /v1/duplex` fails with
-    `Duplex API is not available` and `/v1/realtime?duplex=1` falls back to the
-    ordinary turn-based realtime handler. Confirm that
-    `session.created.session.capabilities` is present before treating the
-    connection as full duplex.
+    Use `/v1/realtime?duplex=1` when your client requires full duplex.
+    A turn-based deployment returns an `unsupported` error and closes the
+    WebSocket with code `1008`. A bare `/v1/realtime` connection uses the
+    deployment's default mode.
 
 **MiniCPM-o 4.5** (`vllm_omni/deploy/minicpmo_4_5.yaml`),
 **Realtime-Venus Omni** (`vllm_omni/deploy/realtime_venus_omni.yaml`, the default), **Qwen3-Omni**
-(`vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml`), and **Nemotron VoiceChat**
+(`vllm_omni/deploy/qwen3_omni_duplex.yaml`), and **Nemotron VoiceChat**
 (`vllm_omni/deploy/nemotron_labs_voicechat_duplex.yaml`) are served
-over this endpoint today. The Qwen3-Omni deployment selects Model Runner V2
-on CUDA, ROCm and XPU. Its NPU and MUSA V1 overrides are unsupported with
-vLLM 0.34. PersonaPlex
-carries its pre-framework duplex code: its pipeline declares no `duplex_plugin`,
-so it runs turn-based until the
-follow-up PR ports it to the plugin contract
-(RFC [vllm-omni#7181](https://github.com/vllm-project/vllm-omni/issues/7181)).
+over this endpoint today. Qwen3-Omni's duplex profile selects Model Runner V2
+on every platform.
+**PersonaPlex** uses `vllm_omni/deploy/personaplex.yaml` and its
+`PersonaPlexDuplexPlugin` on CUDA, with duplex mode and `async_chunk` enabled.
 
 For Nemotron VoiceChat Python clients, use
 `vllm_omni.clients.nemotron_voicechat.create_duplex_session_config()` with
@@ -171,9 +173,10 @@ and automatic responses. Append 1,280-sample (80 ms) input frames; when using
 `stream_pcm`, set `chunk_ms=80`. Pass `instructions` and optional `tools` to
 the preset before opening the session.
 
-JoyAI's native pipeline uses these WebSocket endpoints. Its standalone JoyVL
-HTTP interaction orchestrator remains a separate service; see
-[Standalone Servers](standalone_servers.md).
+For **JoyAI-VL-Interaction**, select `joyai_vl_interaction_duplex.yaml` for
+camera observations or `joyai_vl_interaction_asr_duplex.yaml` to add speech input.
+See the [JoyAI recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/JD/JoyAI-VL-Interaction.md#unified-realtime-session-textvideo)
+for the deployment commands and client events.
 
 ## MiniCPM-o Quick Start
 
@@ -243,3 +246,61 @@ behind the `DuplexClient` API. See the
 See the [MiniCPM-o example](https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/minicpmo)
 and the [full-duplex runtime design](../design/fullduplex.md)
 for model-specific validation and architecture details.
+
+## MiniCPM-o CPU frame preprocessing
+
+For native MiniCPM-o duplex, Stage 0 can prepare incoming video frames on CPU
+threads before their scheduled model step. Set this independent option on
+Stage 0 in your deployment overlay (merged onto the platform defaults under
+`platforms.cuda.stages`):
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      minicpmo_duplex_early_cpu_preprocessing: true
+```
+
+The option defaults to `false` and accepts a boolean. It also works with the
+encoders inside the Thinker process. It changes CPU preparation timing, not
+encoder placement, model precision or the API protocol; turn mode is unchanged.
+Early preparation requires the in-process executor (`uni`, or a subclass of
+`UniProcExecutor`) and a CPU budget of at least four cores. Enabling it on
+turn mode, non-Thinker stages, unsupported executors such as `mp`, or CPU
+budgets below four cores logs a warning once and leaves the hook unbound,
+keeping scheduled preparation.
+Unfinished, failed or mismatched work falls back to scheduled preparation.
+Existing deployment-specific prefetch behavior remains enabled.
+Measure first-audio latency, throughput, busyRTF and output quality for the
+target workload before enabling it in production.
+
+## MiniCPM-o local P/D rotation
+
+In native duplex, the Stage 0 deployment overlay can additionally set:
+
+```yaml
+stages:
+  - stage_id: 0
+    additional_config:
+      minicpmo_duplex_early_cpu_preprocessing: true
+      minicpmo_duplex_split_prefill_decode: true
+```
+
+The second option rotates prefill and decode batches inside the existing
+Thinker/PD worker; it creates no additional P or D service and requires no
+KV transfer. It defaults to `false`; the audio/vision encoders stay inside
+the Thinker. CPU preprocessing can be enabled independently of rotation.
+Encoder staging is not included.
+
+Rotation applies only while the Thinker has exclusively native duplex work.
+If an ordinary `/v1/chat/completions` request is running or queued, the
+Thinker uses its normal scheduling policy for both chat and WebSocket
+requests. Rotation resumes when only native duplex requests remain.
+
+Note that the default CUDA Stage 0 profile enables AR generation coalescing
+(`ar_default_generation_min_batch_size: 4`, `generation_max_wait_ms: 8`),
+which counts combined prefill and decode readiness before rotation splits the
+step into a single phase; under moderate concurrency this can increase stall
+time if the remaining phase drops below the target batch size. Validate
+correction quality as well as busyRTF, first-audio latency and throughput
+before recommending this experimental combination.

@@ -20,7 +20,6 @@ This section describes how to add Sequence Parallel (SP) to a diffusion transfor
 
 ## Overview
 
-
 ### What is Sequence Parallel?
 
 **Terminology Note:** Our "Sequence Parallelism" (SP) corresponds to "Context Parallelism" (CP) in the [diffusers library](https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/_modeling_parallel.py). We use "Sequence Parallelism" to align with vLLM-Omni's terminology.
@@ -40,7 +39,7 @@ from vllm_omni.diffusion.distributed.sp_sharding import sp_shard, sp_gather
 ```
 
 | Method/Class | Purpose | Behavior |
-|--------------|---------|----------|
+| -------------- | --------- | ---------- |
 | `SequenceParallelInput` | Declare input sharding in `_sp_plan` | Auto-shards tensors at module input |
 | `SequenceParallelOutput` | Declare output gathering in `_sp_plan` | Auto-gathers tensors at module output |
 | `sp_shard()` | Manual tensor sharding | Splits tensor across SP workers |
@@ -73,25 +72,33 @@ The same topology remains available through the standard communication path.
 overlaps each group's exchange with attention on the compute stream. On CUDA
 this rides the copy-engine transport described above. Ascend has no copy
 engines, so on NPU the same pipeline uses asynchronous HCCL
-`all_to_all_single` collectives on a side stream instead; it does **not** need
-the symmetric-memory transport or `cann-shmem`, and works with the default
-(`auto`/`nccl`) exchange.
+`all_to_all_single` collectives on a side stream. The default
+(`auto`/`nccl`) exchange works without the symmetric-memory transport or
+`cann-shmem`.
+
+Equal groups are the default. The strategy factory accepts explicit
+`ulysses_overlap_chunk_sizes` only for strict Ulysses without Ring or KV AllGather.
+With explicit sizes, MiniMax-H3 keeps Q/K/V in BSND layout. Each destination
+rank owns the same ordered chunk sizes. The runner uses their
+prefix sums to pack slices within each rank's head block and to restore
+the same slices on return. A layer with a different local head count
+keeps the standard exchange. Chunk sizes are part of the staging layout key.
+
+The first-use equality check distinguishes the order of chunk sizes.
 
 Ordering is asymmetric because the two directions have different primitives.
 Attention completion is propagated to the side stream with an `NPU Event`
 (events recorded on the compute stream are observed faithfully). An HCCL
 work submitted with `async_op=True` is not observed by a later stream event,
 so communication completion is taken from the returned `Work` objects with
-`wait()`, which blocks the host while the device stays busy on the next
-chunk's collective.
+`wait()`. Whether the host blocks during this wait depends on the runtime.
 
 The same exactness guard as the CUDA path applies: the first call for each
 attention kernel and shape runs both the overlapped and the standard exchange
 on every rank and keeps the overlap only if all ranks are bit-identical.
-Because HCCL charges a fixed cost (about 0.2 ms on one HCCS domain) per
-collective, chunking only pays when each chunk's per-peer slice is large
-enough; on NPU the path is skipped below 3 MiB per peer, which keeps small
-shapes on the standard exchange. CUDA-graph capture also disables it.
+Each HCCL collective incurs a fixed cost (about 0.2 ms on one HCCS domain).
+When only a chunk count is supplied, NPU skips equal splitting below 3 MiB
+per peer per tensor. Graph capture disables both forms of overlap.
 
 ## Packed QKV exchanges
 
@@ -137,6 +144,27 @@ serving measurements separately from traces, and include packing/unpacking
 copies when comparing communication costs. Enabling the option on another
 platform does not establish correctness or a performance gain for that backend.
 
+### Fused ROCm staging (experimental)
+
+For packed exchanges on ROCm, also set
+`VLLM_OMNI_ROCM_FUSED_QKV_PACK=1` before worker startup to enable optional
+Triton layout kernels. Both `VLLM_OMNI_PACKED_QKV` and the fusion option
+default to off; use the same values on every Ulysses rank.
+
+One pack kernel replaces three input copies, and one unpack kernel replaces
+three output materializations. The destination-major wire layout, payload,
+ordinary collective, reverse output exchange, precision and attention
+arithmetic stay unchanged. Projection GEMMs are not fused.
+
+The fusion requires BF16, FP16, FP32 or int32 ROCm inference tensors with
+positive strides, no lazy negative/conjugate views, and bounded signed-32-bit
+wire and address spans. Unsupported inputs or missing Triton retain the
+portable packed staging path. The option does not override transport
+selection or head-chunk overlap routing.
+
+Assess fused staging against the same packed exchange with only the fusion
+switch changed.
+
 ---
 
 ## UAA Mode (Experimental)
@@ -181,6 +209,7 @@ Use it when plain Ulysses-SP would otherwise fail because:
 The `_sp_plan` mechanism allows SP **without modifying `forward()` logic**. The framework automatically registers hooks to shard inputs and gather outputs at module boundaries.
 
 **When to use:**
+
 - Standard transformer architectures
 - Tensor operations happen at `nn.Module` boundaries
 - Predictable sharding/gathering patterns
@@ -190,6 +219,7 @@ This is the ideal approach for integrating sequence parallelism into new models,
 MixFusion's packed-layout hooks reuse this mechanism: a model declares `_mixfusion_plan` instead of `_sp_plan`, and the framework applies the hooks at initialization in the same way (see [MixFusion layout abstraction](diffusion_continuous_batching.md#layout-abstraction)).
 
 **How it works:**
+
 1. Declare `_sp_plan` dict in your transformer class
 2. Framework automatically applies hooks when `sequence_parallel_size > 1`
 3. Hooks shard/gather tensors at specified module boundaries
@@ -210,6 +240,7 @@ class StandardTransformer(nn.Module):
 `StandardTransformer` has a transformer blocks list `self.blocks = nn.ModuleList([...])`, and a projection output layer `self.proj_out`. The `_sp_plan` above defines that when SP is enabled, sharding the input tensor to the first transformer block, and gathering the sharded tensor at the final output projection layer.
 
 **Requirements:**
+
 - Tensor operations that need sharding/gathering must happen at **`nn.Module` boundaries**
 - Inline Python operations (e.g., `torch.cat`, `pad_sequence`) **cannot be hooked**
 
@@ -242,7 +273,7 @@ class MyTransformer(nn.Module):
 
 If your `forward()` contains inline tensor operations, **extract them into submodules**.
 
-**Example: Z-Image concatenates image + text features inline**
+#### Example: Z-Image concatenates image + text features inline
 
 ```python
 # ❌ BAD: Inline operation - hooks cannot intercept
@@ -279,6 +310,7 @@ class ZImageTransformer(nn.Module):
 ```
 
 **Other common cases:**
+
 - `pad_sequence()` → `PadSequenceModule`
 - `torch.cat()` → `ConcatModule`
 - `tensor.reshape()` → `ReshapeModule`
@@ -290,7 +322,7 @@ Create a class-level `_sp_plan` dictionary specifying where to shard/gather tens
 
 Typically, there are two patterns for diffusion models:
 
-**Pattern 1: Shard at first block, gather at output projection**
+#### Pattern 1: Shard at first block, gather at output projection
 
 Most common pattern for standard transformers:
 
@@ -310,7 +342,7 @@ class StandardTransformer(nn.Module):
     }
 ```
 
-**Pattern 2: Shard RoPE embeddings separately**
+#### Pattern 2: Shard RoPE embeddings separately
 
 When RoPE is computed in a separate module:
 
@@ -370,7 +402,7 @@ NOTE: be careful to test adequately when refactoring classes that take this styl
 **SequenceParallelInput Parameters:**
 
 | Parameter | Type | Description |
-|-----------|------|-------------|
+| ----------- | ------ | ------------- |
 | `split_dim` | int | Dimension to split (usually `1` for sequence) |
 | `expected_dims` | int \| None | Expected tensor rank for validation (optional) |
 | `split_output` | bool | `False`: shard **input** params; `True`: shard **output** tensors |
@@ -383,14 +415,14 @@ Other references to the same storage also keep the full allocation alive.
 **SequenceParallelOutput Parameters:**
 
 | Parameter | Type | Description |
-|-----------|------|-------------|
+| --- | --- | --- |
 | `gather_dim` | int | Dimension to gather (usually `1` for sequence) |
 | `expected_dims` | int \| None | Expected tensor rank for validation (optional) |
 
 **Module Naming Conventions:**
 
 | Key | Meaning | Python equivalent |
-|-----|---------|-------------------|
+| ----- | --------- | ------------------- |
 | `""` | Root model | `model` |
 | `"blocks.0"` | First element of ModuleList | `model.blocks[0]` |
 | `"blocks.*"` | All elements of ModuleList | `for b in model.blocks` |
@@ -400,7 +432,7 @@ Other references to the same storage also keep the full allocation alive.
 **Dictionary Value Types:**
 
 | Key type | `split_output` | Description |
-|----------|----------------|-------------|
+| --- | --- | --- |
 | `"param_name"` (str) | `False` | Shard **input parameter** by name |
 | `0`, `1`, ... (int) | `True` | Shard **output tuple** by index |
 
@@ -410,8 +442,8 @@ Other references to the same storage also keep the full allocation alive.
 
 For models with dynamic sharding logic that cannot be expressed via `_sp_plan`, manually insert shard/gather calls.
 
-
 **When to use:**
+
 - Dynamic/conditional sharding logic
 - Complex tensor manipulations that can't be encapsulated
 - Temporary workaround during development
@@ -488,6 +520,7 @@ python text_to_image.py \
 **Problem:** RoPE embeddings not sharded, but hidden_states is sharded.
 
 **Solution:** Shard RoPE outputs in `_sp_plan`:
+
 ```python
 _sp_plan = {
     "rope": {
@@ -508,17 +541,18 @@ _sp_plan = {
 2. If the model already uses `_sp_plan` token padding and the attention backend supports `attention_mask`, set `auto_pad=True` and add attention-mask plumbing.
 
 > **Experimental Feature:** `ulysses_mode="advanced_uaa"` is experimental. It is intended to relax Ulysses divisibility constraints, but hybrid Ulysses + Ring still requires equal post-Ulysses sequence lengths inside each ring group.
-
+>
 > **Experimental Feature:** `auto_pad=True` is an experimental feature and may be changed in the future. We plan to improve this solution to involve minimal changes to model files. More details are [here](https://github.com/vllm-project/vllm-omni/issues/1324).
 
 **Constraints of auto_pad:**
 
 | Constraint | Description |
-|------------|-------------|
+| --- | --- |
 | **Attention Backend Compatibility** | The attention backends must support `attention_mask`. Currently only `TORCH_SDPA` and `FLASH_ATTN` (default for diffusion models) are supported. |
 | **Ring Attention Limitation** | Ring attention does not support arbitrary `attention_mask` values, so `auto_pad=True` remains incompatible. Contiguous suffix padding is supported when the model publishes the global `valid_kv_length` prefix. |
 
-1. Enable `auto_pad=True` for all sequence-dimension inputs in `_sp_plan`:
+Enable `auto_pad=True` for all sequence-dimension inputs in `_sp_plan`:
+
 ```python
 _sp_plan = {
     "rope": {
@@ -532,7 +566,8 @@ _sp_plan = {
 }
 ```
 
-2. Create attention mask dynamically when padding is applied:
+Create an attention mask dynamically when padding is applied:
+
 ```python
 from vllm_omni.diffusion.forward_context import get_forward_context
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -556,11 +591,12 @@ output = self.attn(query, key, value, attn_metadata)
 While `auto_pad` enables generation for irregular resolutions, be aware of potential quality impacts:
 
 | Aspect | Impact |
-|--------|--------|
+| --- | --- |
 | **Training Distribution** | Models perform best on aspect ratios seen during training (e.g., 1:1, 16:9, 4:3). Unusual ratios like 700x400 (1.75:1) may produce lower quality results. |
 | **Padding Overhead** | Padded positions consume compute even when masked. For best efficiency, prefer resolutions divisible by `sp_size`. |
 
 **Recommendations for users:**
+
 - Use standard aspect ratios when possible (e.g., 768x432 for 16:9 instead of 700x400)
 - Ensure post-patch dimensions are divisible by `sp_size` for optimal quality
 - Test generation quality when using unusual resolutions
@@ -574,6 +610,7 @@ While `auto_pad` enables generation for irregular resolutions, be aware of poten
 - **Operations happen inline in `forward()`, not at module boundaries:**
 
 **Problem:**
+
 ```python
 def forward(self, x, cap):
     unified = torch.cat([x, cap], dim=1)  # ← Inline operation!
@@ -581,6 +618,7 @@ def forward(self, x, cap):
 ```
 
 **Solution:** Extract into submodule:
+
 ```python
 class ConcatModule(nn.Module):
     def forward(self, x, cap):
@@ -608,7 +646,7 @@ class MyModel(nn.Module):
 Complete examples in the codebase:
 
 | Model | Path | Pattern | Notes |
-|-------|------|---------|-------|
+| ------- | ------ | --------- | ------- |
 | **LongCat** | `vllm_omni/diffusion/models/longcat_image/longcat_image_transformer.py` | Dual-stream | Text components replicated, image components sharded |
 | **Qwen-Image** | `vllm_omni/diffusion/models/qwen_image/qwen_image_transformer.py` | Dual-stream + preprocessing | auto_pad, separate RoPE |
 | **Wan2.2** | `vllm_omni/diffusion/models/wan2_2/wan2_2_transformer.py` | Dual-Transformer + RoPE | Video transformer |
