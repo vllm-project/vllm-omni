@@ -13,6 +13,7 @@ import socket
 
 import pytest
 import torch
+from vllm.model_executor.layers.conv import ConvLayerBase
 from vllm.model_executor.layers.linear import LinearBase
 
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
@@ -70,6 +71,7 @@ def _reinit_parameters(model: torch.nn.Module) -> None:
             module,
             (
                 LinearBase,
+                ConvLayerBase,
                 torch.nn.Linear,
                 torch.nn.Conv1d,
                 torch.nn.Conv2d,
