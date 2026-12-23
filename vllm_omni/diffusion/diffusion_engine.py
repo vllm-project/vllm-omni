@@ -1263,7 +1263,7 @@ class DiffusionEngine:
                 )
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
             try_set_exception(fut, exc)
-            if self._uni_executor_unavailable():
+            if isinstance(exc, Exception) and self._uni_executor_unavailable():
                 self._fail_engine(exc)
         else:
             if task.method == "submit_interaction":
