@@ -3,7 +3,7 @@
 """Shared long-video request limits for encoder and diffusion entry points."""
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from vllm_omni.errors import OmniClientError
 
@@ -26,6 +26,22 @@ def resolve_long_video_mode(extra: Mapping[str, Any], task: str) -> str:
             f"MiniMax H3 continuation supports {', '.join(MINIMAX_H3_CONTINUATION_TASKS)} requests, got {task!r}"
         )
     return mode
+
+
+CONTINUATION_CLOCK = "continuation_clock"
+CONTINUATION_CLOCKS = ("global", "window")
+
+
+def resolve_continuation_clock(extra: Mapping[str, Any], task: str) -> Literal["global", "window"]:
+    clock = extra.get(CONTINUATION_CLOCK, "global")
+    if clock not in CONTINUATION_CLOCKS:
+        raise OmniClientError(f"MiniMax H3 continuation_clock must be one of {', '.join(CONTINUATION_CLOCKS)}")
+    if clock == "window" and resolve_long_video_mode(extra, task) == "continuation":
+        raise OmniClientError(
+            "MiniMax H3 continuation_clock=window cannot be combined with long_video_mode=continuation "
+            "(in-request windows)"
+        )
+    return clock
 
 
 def check_continuation_conditions(task: str, keyframe_frame_indices: Sequence[int]) -> None:

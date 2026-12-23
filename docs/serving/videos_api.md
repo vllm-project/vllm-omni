@@ -507,7 +507,8 @@ DiT worker, and samples the new request as a window whose first
 frames are hidden: they are guided by the cached latents (no decode and
 re-encode, the same guides as in-request
 [latent-tail continuation](gh-file:recipes/MiniMaxAI/MiniMax-H3.md#latent-tail-continuation-with-global-temporal-positions-ab))
-and trimmed after decoding, on the chain's global AV timeline.
+and trimmed after decoding. By default the window sits on the chain's global
+AV timeline; `continuation_clock` below can start it at zero instead.
 
 Everything else in the request describes only the clip it returns, exactly as
 without `continue_from`:
@@ -616,6 +617,17 @@ second=$(curl -s http://localhost:8091/v1/videos \
     -F "extra_params={\"continue_into\":\"$second\"}"
   ```
 
+- `continuation_clock` (default `global`) sets where the window sits on the AV
+  timeline. `global` places it at its frame on the chain's timeline (a temporal
+  RoPE offset of `start * 5 / 3`); `window` starts the request's media
+  positions at zero, as for a standalone clip, while the hidden overlap, its
+  guide and the cached chain timeline stay the same. The offset moves the
+  target, every audio row, video references, latent guides and frame-indexed
+  guides together, so the two clocks differ only in the target's RoPE distance
+  to the text and to static image references. `window` cannot be combined
+  with `long_video_mode=continuation`. A request without `continue_from`
+  already starts at time zero, so there the two clocks give the same
+  positions.
 - The returned length is the requested length rounded to whole 17-frame groups
   (`124` requests return 119 frames), because the hidden overlap occupies the
   first `17n+5` frames of the sampled window.

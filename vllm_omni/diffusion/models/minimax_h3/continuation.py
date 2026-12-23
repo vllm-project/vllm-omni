@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Bounded H3 windows with synchronized latent-tail guides and global AV RoPE positions.
+"""Bounded H3 windows with synchronized latent-tail guides and AV RoPE positions.
 
 :func:`diffuse_continuation` samples a request as the :class:`ContinuationWindow`
 list of :func:`plan_continuation_windows`, with :func:`window_args` building each
@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from vllm.logger import init_logger
@@ -375,8 +375,9 @@ def window_args(
     audio_origin: int = 0,
     pin: str = "none",
     suffix: LatentSuffix | None = None,
+    clock: Literal["global", "window"] = "global",
 ) -> dict[str, Any]:
-    """Denoise arguments for one window: global AV clock, window lengths and any tail guide.
+    """Denoise arguments for one window: AV clock, window lengths and any tail guide.
 
     ``video_tail``/``audio_tail`` guide the window's first frames; with
     ``pin`` set, the window's video rows there are held to them, and its audio
@@ -395,7 +396,7 @@ def window_args(
         "latent_t": _video_t(frames),
         "audio_t": window.audio_end - window.audio_start,
         # Keep fractional RoPE units; audio slice indices alone are rounded.
-        "temporal_offset": window.start * (40.0 / 24.0),
+        "temporal_offset": 0.0 if clock == "window" else window.start * (40.0 / 24.0),
     }
     source = kwargs.get("locked_audio_rows")
     if source is not None:
@@ -425,13 +426,14 @@ def diffuse_continuation(
     timeline_guides: bool = False,
     pin: str = "none",
     suffix: LatentSuffix | None = None,
+    clock: Literal["global", "window"] = "global",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Denoise fresh windows; retain old latents and append only new suffixes.
 
     Guides are extra condition rows sharing the new target's temporal origin,
     not a masked target prefix. Audio boundaries refer to the cumulative frame
     timeline, preventing per-window rounding from accumulating A/V drift.
-    Each window shifts temporal media positions onto that same global timeline
+    Each window may shift temporal media positions onto that same timeline
     before RoPE is evaluated; text and static image references remain fixed.
 
     A ``prefix`` seeds the cumulative latents with an earlier clip's tail: the
@@ -478,6 +480,7 @@ def diffuse_continuation(
             audio_origin=_audio_t(origin),
             pin=pin,
             suffix=suffix if index == len(windows) - 1 else None,
+            clock=clock,
         )
         if text_conditioning is not None:
             args["text_embeddings"], args["text_tags"] = text_conditioning[index]
