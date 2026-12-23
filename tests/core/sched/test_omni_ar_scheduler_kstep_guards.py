@@ -94,9 +94,7 @@ def test_thinker_ngram_limits_drafts_before_accounting(
 def test_dspark_mixed_step_drops_drafts_before_booking(monkeypatch, native_first, draft_owner, mixed):
     scheduler = object.__new__(OmniARScheduler)
     scheduler.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(
-            session_mode="duplex", model_stage="llm", architectures=["MiniCPMO45OmniForConditionalGeneration"]
-        ),
+        model_config=SimpleNamespace(duplex_verifier_method="dspark"),
         scheduler_config=SimpleNamespace(async_scheduling=False),
         speculative_config=SimpleNamespace(method="dspark"),
     )

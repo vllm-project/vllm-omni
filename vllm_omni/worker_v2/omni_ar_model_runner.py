@@ -404,6 +404,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(self, grammar_output: GrammarOutput | None) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        self._pending_duplex_draft = None
         kv_extracted = self._kv_extracted_req_ids
         self._kv_extracted_req_ids = None
 
@@ -727,6 +728,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             num_rejected,
             input_batch.query_start_loc,
         )
+        pending_draft = None
         if draft_inputs is not None:
             if (
                 getattr(self.model, "early_duplex_sample", False) is True
@@ -734,7 +736,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 and self.vllm_config.parallel_config.data_parallel_size == 1
                 and input_batch.is_prefilling_np.any()
             ):
-                self._pending_duplex_draft = (input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+                pending_draft = (input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
             else:
                 self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
@@ -742,7 +744,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
         self._reserve_native_data_plane_outputs(model_runner_output)
         output = self._materialize_native_output(async_output) if materialize_native else async_output
-        return self._finalize_runner_output(output, idle=False)
+        result = self._finalize_runner_output(output, idle=False)
+        self._pending_duplex_draft = pending_draft
+        return result
 
     @torch.inference_mode()
     def take_draft_token_ids(self):

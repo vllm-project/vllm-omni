@@ -475,7 +475,9 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     mock_out = SimpleNamespace(copy_event=None)
     monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=mock_out))
 
+    runner._pending_duplex_draft = tuple(object() for _ in range(5))
     assert runner.sample_tokens(None) is mock_out
+    assert runner._pending_duplex_draft is None
     assert logprobs_mock.call_args.args[0] is compute_prompt_logits
     if requires_multimodal_postprocess:
         runner.model_state.run_postprocess.assert_called_once_with(text_hidden, input_batch, multimodal_outputs)

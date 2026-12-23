@@ -330,7 +330,10 @@ MRv2 also supports DSpark for ordinary chat, including chat served by a duplex
 deployment. For native duplex DSpark, use a dedicated endpoint with
 synchronous MRv2 scheduling on the Thinker. The duplex sampler verifies
 deterministic proposals in order and advances its sampling state only for
-committed tokens. Keep ordinary chat traffic on a separate endpoint.
+committed tokens. When a batch includes action capture, it commits one
+target draw per request so the capture record covers the whole step.
+Mixed ordinary and native duplex batches skip drafts before scheduling
+counters advance.
 Greedy text can differ from decoding without drafts at near-tied tokens.
 
 The default single-card and two-card Ascend YAMLs use synchronous MRv2

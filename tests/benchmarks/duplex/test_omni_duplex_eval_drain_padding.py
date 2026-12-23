@@ -307,3 +307,27 @@ async def test_receipts_bound_silence_while_source_audio_is_queued():
     finally:
         stop.set()
         await asyncio.wait_for(task, timeout=1)
+
+
+async def test_receipts_probe_after_dropped_overlap_and_partial_tail(monkeypatch):
+    monkeypatch.setattr(runner, "_RECEIPT_STALL_S", 0.15)
+    client = _RecordingClient()
+    stop = asyncio.Event()
+    for end in (139_937, 159_937, 179_937):
+        client.events.events.append({"type": "input_audio_buffer.unit_done", "audio_end_us": end, "decision": "listen"})
+    task = asyncio.create_task(runner._pad_silence_until_stopped(client, 20, stop, clip_units=10))
+
+    async def wait_for_probe():
+        while len(client.calls) < 3:
+            await asyncio.sleep(0.01)
+
+    try:
+        await asyncio.wait_for(wait_for_probe(), timeout=2)
+        client.events.events.append(
+            {"type": "input_audio_buffer.unit_done", "audio_end_us": 199_937, "decision": "speak"}
+        )
+        await asyncio.sleep(0.08)
+        assert len(client.calls) == 3
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)

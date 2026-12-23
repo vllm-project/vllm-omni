@@ -97,6 +97,7 @@ _FORCE_CLOSE_GRACE_S = 5.0
 # server that stopped reading must not hold the sample open until the
 # benchmark's per-request timeout — the padding then still starts.
 _FINAL_COMMIT_TIMEOUT_S = 20.0
+_RECEIPT_STALL_S = 2.0
 # Slack over the clip's own duration when bounding the input: paced realtime
 # streaming and the encode of every frame must fit; anything longer is a
 # stalled write on the session socket.
@@ -888,6 +889,9 @@ async def _pad_silence_until_stopped(
     """
     period_ms = max(20, int(period_ms or 0))
     padded = 0
+    last_completed_us = 0
+    last_progress = time.monotonic()
+    warned = False
     while not stop.is_set():
         try:
             if clip_units is not None:
@@ -902,9 +906,22 @@ async def _pad_silence_until_stopped(
                     0,
                 )
                 completed_units = (completed_us + period_us - 1) // period_us
+                now = time.monotonic()
+                if completed_us > last_completed_us:
+                    last_completed_us = completed_us
+                    last_progress = now
                 if padded >= 2 and completed_units < clip_units + padded - 1:
-                    await asyncio.sleep(0.05)
-                    continue
+                    if now - last_progress < _RECEIPT_STALL_S:
+                        await asyncio.sleep(0.05)
+                        continue
+                    if not warned:
+                        logger.warning(
+                            "Duplex drain stalled at %d us of receipts after %d sent periods; probing with silence",
+                            completed_us,
+                            clip_units + padded,
+                        )
+                        warned = True
+                    last_progress = now
             await client.append_silence(period_ms)
             padded += 1
         except (ConnectionClosed, OSError):

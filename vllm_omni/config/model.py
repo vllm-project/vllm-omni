@@ -251,6 +251,20 @@ class OmniModelConfig(ModelConfig):
         return me_models.OmniModelRegistry
 
     @property
+    def duplex_verifier_method(self) -> str | None:
+        """Draft method requiring homogeneous native/ordinary sampling batches."""
+        if (
+            self.model_stage == "llm"
+            and self.session_mode == "duplex"
+            and any(
+                arch in {"MiniCPMO45OmniForConditionalGeneration", "MiniCPMO45OmniLLMForConditionalGeneration"}
+                for arch in self.architectures
+            )
+        ):
+            return "dspark"
+        return None
+
+    @property
     def architectures(self) -> list[str]:
         # Falsy (None or "") means "no stage override": fall back to the
         # checkpoint config's own architectures. The stage-config builder
