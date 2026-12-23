@@ -9,7 +9,7 @@ import pytest
 
 from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call, open_qwen, tts_output
 from tests.model_executor.models.qwen3_omni.test_history_policy import completion, runtime, sync_history
-from vllm_omni.engine.duplex.commands import AckPlayback, CancelResponse, CreateItem, CreateResponse
+from vllm_omni.engine.duplex.commands import AckPlayback, CancelFunctionCall, CancelResponse, CreateItem, CreateResponse
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import PromptGroup, tool_messages
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import _tool_turn
@@ -233,11 +233,11 @@ async def test_calls_of_one_response_stay_in_one_assistant_message(policy):
 
         async def result(call_id):
             item = {"type": "function_call_output", "call_id": call_id, "output": call_id}
-            # A client cannot assign its result to another response.
-            await h.run(CreateItem(item={**normalize_conversation_item(item), "response_id": call_id}))
+            forged = {"response_id": call_id}
+            await h.run(CreateItem(item={**normalize_conversation_item(item), **forged}))
 
         async def answer(*cities):
-            """One response with a call for each city. The first result arrives while it is still open."""
+            """One response with a call for each city. The first result arrives early, the second call is cancelled."""
             await h.run(CreateResponse())
             rid = h.port.submissions[-1].context.request_id
             start = len(h.events)
@@ -250,7 +250,9 @@ async def test_calls_of_one_response_stay_in_one_assistant_message(policy):
                 if i == 1:
                     await result(done[0].call_id)
             await h.deliver_and_settle(tts_output(rid, samples=0, text="", finished=True), stage_id=2)
-            for event in done[1:]:
+            for event in done[1:2]:
+                await h.run(CancelFunctionCall(call_id=event.call_id))
+            for event in done[2:]:
                 await result(event.call_id)
             return [event.call_id for event in done]
 
@@ -260,22 +262,22 @@ async def test_calls_of_one_response_stay_in_one_assistant_message(policy):
 
         await user("Paris and Tokyo?")
         first = await answer("Paris", "Tokyo", "Oslo")
-        # No new message in between: only the response tells these two answers apart.
         second = await answer("Rome")
         assert _calls(prompt()) == [first, *first]
         await user("And Cairo and Lima?")
         third = await answer("Cairo", "Lima")
         assert _calls(prompt()) == [first, *first, second, *second]
         await h.run(CreateResponse())
-        shown = [first, *first, second, *second, third, *third]
-        assert _calls(prompt()) == shown
+        assert _calls(prompt()) == [first, *first, second, *second, third, *third]
         rid = h.port.submissions[-1].context.request_id
         await h.deliver_and_settle(tts_output(rid, samples=0, text="All sunny.", finished=True), stage_id=0)
         await h.deliver_and_settle(tts_output(rid, samples=0, text="", finished=True), stage_id=2)
-        if policy == "incremental":  # The only policy that keeps the calls once an answer has stored its text.
+        if policy == "incremental":
             await user("Thanks.")
             await h.run(CreateResponse())
-            assert _calls(prompt()) == shown
+            # The notice of a cancelled call is only shown until an answer is stored.
+            first, third = first[::2], third[:1]
+            assert _calls(prompt()) == [first, *first, second, *second, third, *third]
         assert not any(event.type == "error" for event in h.events)
     finally:
         await h.manager.shutdown()

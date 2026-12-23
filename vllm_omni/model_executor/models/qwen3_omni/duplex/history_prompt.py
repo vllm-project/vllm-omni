@@ -52,12 +52,7 @@ def tool_turns(config: Mapping[str, object], key: str | None = None) -> list[dic
 
 
 def tool_messages(exchanges: Iterable[DuplexToolExchange]) -> list[dict]:
-    """Use the same template representation before and after playback commits.
-
-    Calls that one response made together stay in one assistant message, as the
-    model wrote them. Split up, they read as one call per answer, and the model
-    goes on that way.
-    """
+    """Show adjacent calls of one response as one assistant message, followed by their results."""
     messages: list[dict] = []
     for _, group in groupby(exchanges, key=lambda exchange: exchange.call.response_id or exchange.call.call_id):
         calls, results = [], []
