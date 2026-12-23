@@ -1772,7 +1772,7 @@ class TestLaunchOmniCoreEngines:
         )
         mocker.patch("vllm_omni.engine.stage_engine_startup.zmq_socket_ctx", return_value=fake_socket_ctx())
         mock_manager_cls = mocker.patch(
-            "vllm_omni.engine.stage_engine_startup.CoreEngineProcManager",
+            "vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager",
             return_value=local_engine_manager,
         )
         mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_engine_startup_with_deadline", autospec=True)
@@ -1804,9 +1804,8 @@ class TestLaunchOmniCoreEngines:
         assert manager_kwargs["start_index"] == 3
         assert manager_kwargs["local_start_index"] == 0
         assert manager_kwargs["handshake_address"] == "tcp://127.0.0.1:26001"
-        # Upstream CoreEngineProcManager takes collect_stats since vLLM v0.35.
-        assert manager_kwargs["collect_stats"] is False
-        assert "log_stats" not in manager_kwargs
+        assert manager_kwargs["log_stats"] is False
+        assert "omni_startup_timing_root" not in manager_kwargs
 
     def test_registers_stage_with_coordinator_when_started(self, mocker: MockerFixture):
         parallel_config = mocker.Mock(
@@ -1853,7 +1852,7 @@ class TestLaunchOmniCoreEngines:
         mocker.patch("vllm_omni.engine.stage_engine_startup.zmq_socket_ctx", return_value=fake_socket_ctx())
         local_engine_manager = mocker.Mock()
         mocker.patch(
-            "vllm_omni.engine.stage_engine_startup.CoreEngineProcManager",
+            "vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager",
             return_value=local_engine_manager,
         )
         mock_wait = mocker.patch(

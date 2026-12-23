@@ -47,7 +47,6 @@ from vllm_omni.engine.stage_init_utils import (
     initialize_diffusion_stage,
     release_device_locks,
 )
-from vllm_omni.engine.startup_timing_config import get_startup_timing_root
 from vllm_omni.entrypoints.utils import inject_omni_kv_config
 from vllm_omni.platforms import current_omni_platform
 
@@ -1093,8 +1092,6 @@ def _launch_omni_core_engines(
     else:
         coordinator = None
 
-    startup_timing_root = get_startup_timing_root()
-
     logger.info(
         "Starting %d local engine(s) for stage %d replica %d (dp_rank=%d)",
         local_engine_count,
@@ -1132,72 +1129,26 @@ def _launch_omni_core_engines(
         with zmq_socket_ctx(handshake_bind_address, zmq.ROUTER, bind=True) as handshake_socket:
             from vllm_omni.engine.stage_engine_core_proc_manager import StageEngineCoreProcManager
 
-            if omni_coordinator_address is not None:
-                # Use the omni subclass so each spawned subprocess instantiates
-                # an OmniCoordClientForStage and heartbeats to the coordinator.
-                with scoped_spawn_device_env(
-                    stage_visible_devices, spawn_device_lock, stage_id=stage_id, replica_id=replica_id
-                ):
-                    local_engine_manager: CoreEngineProcManager = StageEngineCoreProcManager(
-                        local_engine_count=local_engine_count,
-                        start_index=start_index,
-                        local_start_index=local_start_index,
-                        vllm_config=vllm_config,
-                        local_client=True,
-                        handshake_address=handshake_address,
-                        executor_class=executor_class,
-                        log_stats=log_stats,
-                        omni_stage_id=stage_id,
-                        omni_coordinator_address=omni_coordinator_address,
-                        omni_replica_base_id=replica_id,
-                        omni_parallel_stage_init=omni_parallel_stage_init,
-                        omni_startup_timing_root=startup_timing_root,
-                    )
-            else:
-                if omni_parallel_stage_init:
-                    # The upstream CoreEngineProcManager targets EngineCoreProc.run_engine_core,
-                    # which does NOT install the SH/EX phase-lock executor wrapper. Since the
-                    # orchestrator skips its own device lock when parallel_stage_init is on,
-                    # running here would leave same-device init unguarded. Fail closed.
-                    raise RuntimeError(
-                        f"parallel_stage_init is enabled but stage {stage_id} would launch via the "
-                        "upstream CoreEngineProcManager (no omni coordinator), which cannot install "
-                        "the phase-lock guard. Disable parallel_stage_init for this deployment or "
-                        "run with the omni coordinator."
-                    )
-                with scoped_spawn_device_env(
-                    stage_visible_devices, spawn_device_lock, stage_id=stage_id, replica_id=replica_id
-                ):
-                    if startup_timing_root is not None:
-                        # The upstream manager has no child-local hook for
-                        # stage/replica attribution. Use the Omni drop-in only
-                        # when the upstream timing collector is requested.
-                        local_engine_manager = StageEngineCoreProcManager(
-                            local_engine_count=local_engine_count,
-                            start_index=start_index,
-                            local_start_index=local_start_index,
-                            vllm_config=vllm_config,
-                            local_client=True,
-                            handshake_address=handshake_address,
-                            executor_class=executor_class,
-                            log_stats=log_stats,
-                            omni_stage_id=stage_id,
-                            omni_coordinator_address=None,
-                            omni_replica_base_id=replica_id,
-                            omni_startup_timing_root=startup_timing_root,
-                        )
-                    else:
-                        local_engine_manager = CoreEngineProcManager(
-                            local_engine_count=local_engine_count,
-                            start_index=start_index,
-                            local_start_index=local_start_index,
-                            vllm_config=vllm_config,
-                            local_client=True,
-                            handshake_address=handshake_address,
-                            executor_class=executor_class,
-                            # Upstream class: vLLM v0.35 names this collect_stats.
-                            collect_stats=log_stats,
-                        )
+            # Use the Omni manager for every launch. It selects the
+            # stage-specific worker entry point and optionally installs the
+            # coordinator client; timing does not affect that choice.
+            with scoped_spawn_device_env(
+                stage_visible_devices, spawn_device_lock, stage_id=stage_id, replica_id=replica_id
+            ):
+                local_engine_manager: CoreEngineProcManager = StageEngineCoreProcManager(
+                    local_engine_count=local_engine_count,
+                    start_index=start_index,
+                    local_start_index=local_start_index,
+                    vllm_config=vllm_config,
+                    local_client=True,
+                    handshake_address=handshake_address,
+                    executor_class=executor_class,
+                    log_stats=log_stats,
+                    omni_stage_id=stage_id,
+                    omni_coordinator_address=omni_coordinator_address,
+                    omni_replica_base_id=replica_id,
+                    omni_parallel_stage_init=omni_parallel_stage_init,
+                )
 
             yield local_engine_manager, coordinator, addresses
             wait_for_engine_startup_with_deadline(
@@ -1319,7 +1270,6 @@ def launch_stage_replica(
             omni_replica_base_id=replica_id,
             omni_parallel_stage_init=omni_parallel_stage_init,
             omni_handshake_timeout_s=handshake_timeout_s,
-            omni_startup_timing_root=get_startup_timing_root(),
         )
 
     resources = StageReplicaResources(manager=engine_manager, addresses=addresses)
@@ -1412,7 +1362,6 @@ def launch_headless_llm_replica(
         omni_stage_id=stage_id,
         omni_coordinator_address=response.coordinator_router_address,
         omni_replica_base_id=response.replica_id,
-        omni_startup_timing_root=get_startup_timing_root(),
     )
     logger.info(
         "[Headless] Stage %d replica id=%d up (coord=%s)",

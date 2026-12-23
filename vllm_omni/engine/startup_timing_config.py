@@ -45,25 +45,9 @@ def configure_process_startup_timing(report_dir: str | os.PathLike[str] | None) 
     """Enable upstream startup timing in the current child process.
 
     The environment write is intentionally performed only in the spawned
-    process. When timing is requested, fail clearly if the vLLM runtime does
-    not contain the API introduced by vLLM #74339.
+    process. The matching vLLM release owns collector availability and schema.
     """
     if report_dir is None:
         return
 
     os.environ[VLLM_STARTUP_TIMING_DIR] = str(report_dir)
-    try:
-        from vllm.tracing import startup_timing
-    except ImportError as exc:
-        raise RuntimeError(
-            "Omni startup timing requires a vLLM build containing startup_timing "
-            "from vLLM #74339; install the pinned Omni dev build/backport before "
-            "setting VLLM_STARTUP_TIMING_DIR."
-        ) from exc
-
-    missing = [name for name in ("start", "phase", "dump") if not callable(getattr(startup_timing, name, None))]
-    if missing:
-        raise RuntimeError(
-            "Omni startup timing requires vLLM #74339; the loaded vLLM "
-            f"startup_timing module is missing: {', '.join(missing)}"
-        )

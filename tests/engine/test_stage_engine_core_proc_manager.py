@@ -172,11 +172,10 @@ def test_startup_timing_identity_is_passed_to_children_without_frontend_env_muta
         log_stats=False,
         omni_stage_id=4,
         omni_replica_base_id=20,
-        omni_startup_timing_root="/run-1",
     )
     manager._finalizer.detach()
 
-    assert [item["kwargs"]["omni_startup_timing_root"] for item in captured] == ["/run-1", "/run-1"]
+    assert all("omni_startup_timing_root" not in item["kwargs"] for item in captured)
     assert [item["kwargs"]["omni_stage_id"] for item in captured] == [4, 4]
     assert [item["kwargs"]["omni_replica_id"] for item in captured] == [20, 21]
     assert [item["kwargs"]["dp_rank"] for item in captured] == [10, 11]
