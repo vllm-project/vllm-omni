@@ -1735,8 +1735,6 @@ class DistStageRuntime(StageRuntime):
         self._mp_groups: dict[MPGroup, _MPStartup] = {}
 
     def _record_unconfirmed_init(self, devices: tuple[str, ...]) -> None:
-        # Called before the reservation wakes waiters. Once the handshake
-        # closes, this head can no longer observe READY or the worker's exit.
         with self._init_condition:
             self._unconfirmed_gpus.update(devices)
 
@@ -1751,7 +1749,6 @@ class DistStageRuntime(StageRuntime):
             if self._init_cancelled.is_set() or not 0 < join.rank < join.group.nodes or not join.devices:
                 return "rejected"
             startup = self._mp_groups.get(join.group)
-            # A follower already counted by one leader cannot join its replacement.
             if join.joined and (startup is None or join.rank not in startup.followers):
                 return "rejected"
             if startup is None:
@@ -1813,8 +1810,6 @@ class DistStageRuntime(StageRuntime):
                 self._initializing_gpus.update(devices)
                 startup.admitted = True
                 if group is not None:
-                    # A follower can time out after reporting its devices while
-                    # the GPUs are busy. Wait for each rank to poll for its grant.
                     self._init_condition.notify_all()
                     if not self._init_condition.wait_for(
                         lambda: self._init_cancelled.is_set() or len(startup.permitted) == group.nodes - 1,
@@ -1830,7 +1825,6 @@ class DistStageRuntime(StageRuntime):
                 if group is not None:
                     del self._mp_groups[group]
                 if not ready and startup.permitted:
-                    # A follower may have started even before the leader's HELLO.
                     self._unconfirmed_gpus.update(devices)
                 if startup.admitted:
                     self._initializing_gpus.difference_update(devices)
@@ -2198,7 +2192,6 @@ class DistStageRuntime(StageRuntime):
             return client
         except Exception:
             if resources is None:
-                # Admission may fail before the handshake takes ownership of the ports.
                 master.release_route_port_reservations(stage_id, replica_id)
             self._cleanup_launched_resources(
                 stage_id=stage_id,

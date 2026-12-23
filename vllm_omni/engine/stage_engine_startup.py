@@ -55,7 +55,6 @@ from vllm_omni.platforms import current_omni_platform
 logger = init_logger(__name__)
 
 StageRoute = tuple[int, int]
-# Ray assigns workers after INIT. Their placement can overlap any CUDA replica.
 ALL_CUDA_GPUS = "*"
 
 # Sentinel that signals "auto-assign me a replica_id" on the wire. Negative
@@ -598,8 +597,6 @@ class OmniMasterServer:
             return None
 
         if msg.get("query") == "mp_join":
-            # Followers have no EngineCore or StageRoute of their own. Never
-            # block the registration thread while the leader waits for GPUs.
             status = "rejected"
             if self._on_mp_join is not None and msg.get("deployment_id") == self.deployment_id:
                 try:
@@ -610,8 +607,6 @@ class OmniMasterServer:
             reg_socket.send_multipart([identity, msgspec.msgpack.encode(status)])
             return None
 
-        # A launcher can outlive the head it queried during connector setup.
-        # Reply with the current generation before publishing any stale route.
         expected = msg.get("deployment_id")
         if msg.get("query") == "deployment_id" or (expected is not None and expected != self.deployment_id):
             reg_socket.send_multipart([identity, msgspec.msgpack.encode({"deployment_id": self.deployment_id})])
@@ -1064,8 +1059,6 @@ def connect_remote_engine_cores(
                 ),
             )
     finally:
-        # vLLM marks each rank CONNECTED after sending INIT and READY after
-        # initialization. Closing the socket cannot stop a remote worker.
         if on_unconfirmed_init is not None and any(e.state == CoreEngineState.CONNECTED for e in engines_to_handshake):
             on_unconfirmed_init()
         omni_master_server.release_route_port_reservations(

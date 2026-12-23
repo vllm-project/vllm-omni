@@ -2334,7 +2334,6 @@ def test_gpu_admission_after_remote_failure(mocker, failure):
             with pytest.raises(TimeoutError, match="stage-1"):
                 peer.result(timeout=3)
 
-        # Keep the first peer connected. Only an outstanding INIT makes reuse unsafe.
         if sent_init:
             successor, overlapping = register(("GPU-B", "GPU-C"))
             with pytest.raises(RuntimeError, match="GPU-B"):

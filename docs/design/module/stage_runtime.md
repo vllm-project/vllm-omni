@@ -103,7 +103,8 @@ It collects all device reports, reserves the combined GPU set, then waits
 for every follower to poll for its startup permission before starting the
 leader. A device report alone can outlive a follower that timed out in the
 queue. Only the leader registers an EngineCore route. Use the same protocol
-version on all nodes.
+version on all nodes. Follower polls never wait on the registration thread.
+Once a follower joins a leader, its subsequent polls cannot join a replacement.
 
 Ray assigns GPUs to workers after admission. The head therefore serializes
 Ray startup with all other CUDA EngineCore startups under that head. The
@@ -122,6 +123,13 @@ further initialization on the replica's GPUs but continues to admit disjoint
 replicas. An unconfirmed Ray launch blocks all CUDA initialization under
 that head. After the handshake closes, the head cannot confirm worker exit.
 Stop the affected workers and restart the head before reusing those GPUs.
+
+The head checks each vLLM rank before releasing a reservation. A rank in
+`CONNECTED` has received an `INIT` dispatch and has yet to report `READY`.
+The head records unconfirmed devices before waking queued replicas. An MP
+follower can already have permission even before the leader's `HELLO`.
+If admission fails before the handshake takes ownership of the reserved
+ports, the runtime releases them.
 
 For local multi-API serving, the parent runtime owns and launches each stage
 engine once. It supplies a distinct input/output channel for every API
