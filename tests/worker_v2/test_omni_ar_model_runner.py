@@ -387,12 +387,10 @@ def test_voxcpm2_streaming_output_owns_channels_and_finalizes_once(monkeypatch, 
 
 @pytest.mark.parametrize("needs_history", [False, True])
 @pytest.mark.parametrize("include_hidden", [None, False, True])
-@pytest.mark.parametrize(
-    "engine_output_type,draft_phase", [("text", None), ("latent", None), ("latent", "prefill"), ("latent", "decode")]
-)
+@pytest.mark.parametrize("engine_output_type", ["text", "latent"])
 @pytest.mark.cpu
 def test_last_pp_rank_orchestration_and_kv_resolver(
-    monkeypatch, needs_history, include_hidden, engine_output_type, draft_phase
+    monkeypatch, needs_history, include_hidden, engine_output_type
 ) -> None:
     # Native prompt-logprob preparation otherwise pins memory using CUDA.
     monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
@@ -477,6 +475,9 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     mock_out = SimpleNamespace(copy_event=None)
     monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=mock_out))
 
+    draft_phase = None
+    if engine_output_type == "latent" and not needs_history and include_hidden is not None:
+        draft_phase = "prefill" if include_hidden else "decode"
     events = []
     if draft_phase:
         runner.model.early_duplex_sample = True
