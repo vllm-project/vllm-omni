@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Callable
 
 import pytest
 import torch
@@ -21,11 +22,13 @@ from tests.diffusion.models.abot_world.tiny_builder import (
     tiny_abot_iris_builder,
     wan22_vae_original_name,
 )
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     DistributedAutoencoderKLWan,
     OmniAutoencoderKLWan,
     _fix_wan22_residual_vae_keys,
 )
+from vllm_omni.diffusion.models.abot_world import pipeline_abot_world
 from vllm_omni.diffusion.models.abot_world.abot_world_transformer import ABotWorldCausalTransformer3DModel
 from vllm_omni.diffusion.models.abot_world.pipeline_abot_world import (
     _TEXT_ENCODER_CONFIG_FILE,
@@ -36,7 +39,6 @@ from vllm_omni.diffusion.models.abot_world.pipeline_abot_world import (
     _read_config_overrides,
     _umt5_encoder_config,
     _validate_local_model_files,
-    _validate_text_width_contract,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -47,6 +49,17 @@ _WEIGHT_FILES = ("diffusion_pytorch_model.safetensors", "models_t5_umt5-xxl-enc-
 @pytest.fixture(scope="module")
 def tiny_iris(tmp_path_factory: pytest.TempPathFactory) -> str:
     return tiny_abot_iris_builder(model_dir=tmp_path_factory.mktemp("tiny-abot-iris"))
+
+
+@pytest.fixture
+def build_pipeline(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], ABotWorldCausalPipeline]:
+    monkeypatch.setattr(pipeline_abot_world, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(DistributedAutoencoderKLWan, "init_distributed", lambda self: None)
+
+    def build(model_dir: str) -> ABotWorldCausalPipeline:
+        return ABotWorldCausalPipeline(od_config=OmniDiffusionConfig(model=model_dir, dtype=torch.float32))
+
+    return build
 
 
 def _weights(model_dir: str, name: str) -> dict[str, torch.Tensor]:
@@ -123,7 +136,12 @@ def test_vae_loads_with_the_released_latent_contract(tiny_iris: str, monkeypatch
     assert torch.isfinite(decoded).all()
 
 
-def test_text_width_mismatch_between_loadable_components_is_rejected(tiny_iris: str, tmp_path) -> None:
+def test_pipeline_initializes_from_the_checkpoint(tiny_iris: str, build_pipeline) -> None:
+    pipeline = build_pipeline(tiny_iris)
+    assert pipeline.text_encoder.config.d_model == pipeline.transformer.config.text_dim
+
+
+def test_text_width_mismatch_between_loadable_components_is_rejected(tiny_iris: str, tmp_path, build_pipeline) -> None:
     model_dir = shutil.copytree(tiny_iris, tmp_path / "mismatch")
     text_dim = 2 * TEXT_ENCODER_CONFIG["d_model"]
     (model_dir / "config.json").write_text(json.dumps({**TRANSFORMER_CONFIG, "text_dim": text_dim}))
@@ -137,13 +155,9 @@ def test_text_width_mismatch_between_loadable_components_is_rejected(tiny_iris: 
     loaded = transformer.load_weights(load_file(model_dir / "diffusion_pytorch_model.safetensors").items())
     assert {name for name, _ in transformer.named_parameters()} <= loaded
 
-    _validate_text_width_contract(
-        text_encoder_d_model=TEXT_ENCODER_CONFIG["d_model"], transformer_text_dim=TEXT_ENCODER_CONFIG["d_model"]
-    )
-    with pytest.raises(ValueError, match=rf"d_model={TEXT_ENCODER_CONFIG['d_model']}, transformer text_dim={text_dim}"):
-        _validate_text_width_contract(
-            text_encoder_d_model=encoder.config.d_model, transformer_text_dim=transformer.config.text_dim
-        )
+    d_model = encoder.config.d_model
+    with pytest.raises(ValueError, match=rf"d_model={d_model}, transformer text_dim={text_dim}"):
+        build_pipeline(str(model_dir))
 
 
 def test_released_checkpoints_keep_the_original_geometry(tmp_path) -> None:
