@@ -122,10 +122,9 @@ class PikaSpec:
         if resolve_long_video_mode(extra, task) != "full" or extra.get("continuation_prompts") is not None:
             raise ValueError(
                 f"{self.name} generates one window per request (no long_video_mode=continuation or "
-                "continuation_prompts; send long_video_mode=full with long_video)"
+                "continuation_prompts; send long_video_mode=full with long_video, or chain requests with "
+                "continue_from)"
             )
-        if extra.get("continue_from") is not None:
-            raise ValueError(f"{self.name} serves single requests; continue_from is not supported")
         if extra.get("audio_mode", "native") != "native":
             raise ValueError(f"{self.name} requires audio_mode=native")
         if extra.get("regenerate", False):

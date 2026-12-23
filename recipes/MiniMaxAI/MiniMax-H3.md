@@ -1950,8 +1950,13 @@ vllm serve MiniMaxAI/MiniMax-H3 --omni --task-type ref2va --trust-remote-code \
   `seed + 7919`) and its conditioning numerics. `num_inference_steps` (6), `flow_shift` (12) and
   `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, custom `sigmas` or `timesteps`,
   `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, timeline guides, control,
-  latent-mask editing, `audio_mode=lock_source`, `long_video_mode=continuation` and `continue_from` are refused.
-  A request with `long_video: true` must also send `long_video_mode: full`.
+  latent-mask editing, `audio_mode=lock_source` and `long_video_mode=continuation` are refused. A request with
+  `long_video: true` must also send `long_video_mode: full`.
+- `continue_from` and `continue_into` chains run under the same sampler; the rows that `continuation_pin` and
+  `continue_into` hold are replaced in every step's x0 before re-noising. A continued clip can still cut to a new
+  shot at its first new frame: in the public-case study of
+  [#12627](https://github.com/vllm-project/vllm-omni/pull/12627) 9 of 21 continued clips did, including all 5
+  `continue_into` regenerations.
 - `ref2va/` requires `--task-type ref2va` and encodes references in the diffusion stage, so a separate encoder
   stage (`text_encoder: false` or `vae_encoder: false`) is refused. The `fl2va/` adapter is refused at startup.
   Leave `--cache-backend` at `none` and do not set `--lora-scale`.

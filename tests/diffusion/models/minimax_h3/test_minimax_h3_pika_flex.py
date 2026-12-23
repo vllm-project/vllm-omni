@@ -256,7 +256,6 @@ _REJECTED_OVERRIDES = [
     {"lora_request": LoRARequest("other", 3, "/unused")},
     {"num_outputs_per_prompt": 2},
     {"num_outputs_per_prompt": 10},
-    {"extra_args": {"continue_from": "clip-123"}},
     {"extra_args": {"long_video": True}},
     {"sigmas": [1.0, 0.5, 0.0]},
     {"timesteps": [1000, 500]},
@@ -278,6 +277,9 @@ _ACCEPTED_OVERRIDES = [
     {"quality": "lossless"},
     {"num_outputs_per_prompt": 1},
     {"extra_args": {"long_video": True, "long_video_mode": "full"}},
+    {"extra_args": {"continue_from": "clip-123", "continuation_pin": "video"}},
+    {"extra_args": {"continue_from": "clip-123", "continue_into": "clip-456"}},
+    {"extra_args": {"continue_into": "clip-456"}},
 ]
 
 
@@ -1036,7 +1038,7 @@ def test_renoise_sampler_matches_pika_few_step_sample_bitwise():
     torch.testing.assert_close(state.latents[1], _audio_rows(audio), rtol=0, atol=0)
 
 
-def _pika_loop(model, branch, video, audio, seed):
+def _pika_loop(model, branch, video, audio, seed, pins=None):
     return minimax_h3_denoise_loop(
         model=model,
         positive=branch,
@@ -1048,6 +1050,7 @@ def _pika_loop(model, branch, video, audio, seed):
         device=torch.device("cpu"),
         sampler=RENOISE_SAMPLER,
         noise_source=_noise(seed),
+        pins=pins,
     )
 
 
@@ -1097,21 +1100,30 @@ def test_denoise_loop_uses_grid_sigma_x0_and_fresh_noise():
     torch.testing.assert_close(out_audio, rows_a, rtol=0, atol=0)
 
 
-def _pika_state(model, branch, video, audio, seed, request_id):
+def _pika_state(model, branch, video, audio, seed, request_id, pins=None):
     state = _make_state(request_id, model, branch, video, audio, pika_sigmas(12.0), pika_sigmas(3.0), RENOISE_SAMPLER)
     sample = state.extra[pipeline_module._STEP_SAMPLING_STATE]
     sample.history = _noise(seed)
+    state.extra[pipeline_module._STEP_PINS] = pins
     return state
 
 
-def test_pika_step_execution_matches_request_mode_including_interleaving_and_cobatching():
+@pytest.mark.parametrize("pinned", [False, True])
+def test_pika_step_execution_matches_request_mode_including_interleaving_and_cobatching(pinned):
     model = _SegmentMeanModel()
-    expected, solo_states, batch_states = [], [], []
+    expected, solo_states, batch_states, held = [], [], [], []
     for seed in (7, 99):
         branch, video, audio = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=seed)
-        expected.append(_pika_loop(model, branch, video, audio, seed))
-        solo_states.append(_pika_state(model, branch, video, audio, seed, f"solo-{seed}"))
-        batch_states.append(_pika_state(model, branch, video, audio, seed, f"batch-{seed}"))
+        generator = torch.Generator().manual_seed(seed)
+        rows = (
+            (torch.tensor([1, 4]), torch.randn(2, video.shape[1], generator=generator)),
+            (torch.tensor([0, 2]), torch.randn(2, audio.shape[1], generator=generator)),
+        )
+        pins = rows if pinned else None
+        held.append(pins)
+        expected.append(_pika_loop(model, branch, video, audio, seed, pins))
+        solo_states.append(_pika_state(model, branch, video, audio, seed, f"solo-{seed}", pins))
+        batch_states.append(_pika_state(model, branch, video, audio, seed, f"batch-{seed}", pins))
     pipe = _step_pipeline(model)
     for _ in range(6):
         for state in reversed(solo_states):
@@ -1124,6 +1136,15 @@ def test_pika_step_execution_matches_request_mode_including_interleaving_and_cob
             assert state.denoise_completed and state.step_index == 6
             torch.testing.assert_close(state.latents, video, rtol=0, atol=0)
             torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], audio, rtol=0, atol=0)
+    for pins, (video, audio) in zip(held, expected, strict=True):
+        if pins is not None:
+            assert torch.equal(video[pins[0][0]], pins[0][1]) and torch.equal(audio[pins[1][0]], pins[1][1])
+
+
+def test_x0_pins_need_the_grid_sigma_sampler():
+    branch, video, audio = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=1)
+    with pytest.raises(ValueError, match="grid-sigma x0"):
+        pipeline_module.MiniMaxH3Model(_SegmentMeanModel(), branch, (video, audio), pins=(None, None))
 
 
 def test_pika_request_preparation_uses_release_noise_and_pins_anchors(monkeypatch):
@@ -1527,7 +1548,7 @@ def test_base_build_inputs_unchanged_without_pika(monkeypatch):
         audio_condition=None,
         ref_audio_t=None,
     )
-    assert inputs["noise_source"] is None and inputs["sampler"] == "euler"
+    assert inputs["noise_source"] is None and inputs["pins"] is None and inputs["sampler"] == "euler"
     video, audio = pipe._initial_noise(seed=5, latent_t=2, latent_h=4, latent_w=6, audio_t=3)
     torch.testing.assert_close(inputs["video_rows"], video, rtol=0, atol=0)
     torch.testing.assert_close(inputs["audio_rows"], audio, rtol=0, atol=0)
@@ -1557,6 +1578,196 @@ def test_pika_image_encode_policy_allows_cudnn_tf32():
         torch.backends.cudnn.allow_tf32, torch.backends.cudnn.deterministic, torch.backends.cudnn.benchmark = saved
 
 
+def _plain_inputs(pipe, **overrides):
+    spec = pipe._pika_spec
+    return pipe._build_denoise_inputs(
+        task="ref2va",
+        text_embeddings=torch.ones(3, 8),
+        text_tags=torch.ones(3, dtype=torch.long),
+        seed=42,
+        latent_t=2,
+        latent_h=4,
+        latent_w=6,
+        audio_t=3,
+        num_frames=22,
+        num_steps=6,
+        video_shift=12.0,
+        audio_shift=3.0,
+        base_schedule=spec.base_schedule,
+        visual_condition=torch.linspace(-1.001, 1.001, 6 * 96).reshape(6, 96),
+        visual_condition_shape=(1, 4, 6),
+        audio_condition=None,
+        ref_audio_t=None,
+        ref_blocks=[{"kind": "image", "latent_h": 4, "latent_w": 6}],
+        **overrides,
+    )
+
+
+@pytest.mark.parametrize("pin_audio", [False, True])
+def test_pika_continuation_pins_hold_x0_rows_and_skip_latent_edits(pin_audio):
+    from vllm_omni.diffusion.models.minimax_h3.continuation import pin_args
+    from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
+        minimax_h3_pack_audio_latent,
+        minimax_h3_patchify_video_latent,
+    )
+
+    model = _RecordingModel()
+    pipe = _step_pipeline(model)
+    pipe._pika_spec = _spec()
+    generator = torch.Generator().manual_seed(11)
+    tail = torch.randn(1, 24, 1, 4, 6, generator=generator)
+    audio_tail = torch.randn(2, 32, 2, generator=generator) if pin_audio else None
+    inputs = _plain_inputs(pipe, **pin_args({"latent_t": 2, "audio_t": 3}, tail, audio_tail))
+    assert inputs["video_edit"] is None and inputs["audio_edit"] is None
+    video_pin, audio_pin = inputs["pins"]
+    clean = minimax_h3_patchify_video_latent(tail, patch_size=(1, 2, 2))
+    assert torch.equal(video_pin[0], torch.arange(6)) and torch.equal(video_pin[1], clean)
+    if pin_audio:
+        packed = minimax_h3_pack_audio_latent(audio_tail)
+        assert torch.equal(audio_pin[0], torch.tensor([0, 1, 3, 4]))
+        assert torch.equal(audio_pin[1], packed)
+    else:
+        assert audio_pin is None
+    branch = inputs["branch"]
+    update, audio_update = branch.update_mask, branch.audio_update_mask
+    video, audio = minimax_h3_denoise_loop(
+        model=model,
+        positive=branch,
+        initial_video_rows=inputs["video_rows"],
+        initial_audio_rows=inputs["audio_rows"],
+        keyframe_cond_rows=inputs["cond_anchor"],
+        sigmas_video=inputs["sigmas_video"],
+        sigmas_audio=inputs["sigmas_audio"],
+        device=torch.device("cpu"),
+        sampler=inputs["sampler"],
+        noise_source=inputs["noise_source"],
+        pins=inputs["pins"],
+    )
+    assert torch.equal(video[update][:6], clean)
+    if pin_audio:
+        assert torch.equal(audio[audio_update][audio_pin[0]], audio_pin[1])
+    reference = _noise()
+    sv, sa = pika_sigmas(12.0), pika_sigmas(3.0)
+    rows_v, rows_a = inputs["video_rows"][update].clone(), inputs["audio_rows"][audio_update].clone()
+    for i, call in enumerate(model.calls):
+        torch.testing.assert_close(call["video_rows"][update], rows_v, rtol=0, atol=0)
+        torch.testing.assert_close(call["audio_rows"][audio_update], rows_a, rtol=0, atol=0)
+        x0_v = rows_v + sv[i] * call["video_out"][update].float()
+        x0_a = rows_a + sa[i] * call["audio_out"][audio_update].float()
+        x0_v[:6] = clean
+        if pin_audio:
+            x0_a[audio_pin[0]] = audio_pin[1]
+        eps = reference.draw(i, (x0_v if sv[i + 1] else None, x0_a if sa[i + 1] else None))
+        rows_v = renoise_step(x0_v, eps[0], sigma_next=sv[i + 1])
+        rows_a = renoise_step(x0_a, eps[1], sigma_next=sa[i + 1])
+    torch.testing.assert_close(video[update], rows_v, rtol=0, atol=0)
+    torch.testing.assert_close(audio[audio_update], rows_a, rtol=0, atol=0)
+
+
+def test_pika_continue_into_pins_reach_x0_on_the_tail_and_on_split_rows():
+    from vllm_omni.diffusion.models.minimax_h3.continuation import pin_args
+    from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
+        minimax_h3_pack_audio_latent,
+        minimax_h3_patchify_video_latent,
+    )
+
+    model = _RecordingModel()
+    pipe = _step_pipeline(model)
+    pipe._pika_spec = _spec()
+    generator = torch.Generator().manual_seed(13)
+    video_next = torch.randn(1, 24, 1, 4, 6, generator=generator)
+    audio_tail = torch.randn(2, 32, 1, generator=generator)
+    audio_next = torch.randn(2, 32, 1, generator=generator)
+    pins = pin_args({"latent_t": 2, "audio_t": 3}, None, audio_tail, video_next, audio_next)
+    inputs = _plain_inputs(pipe, **pins)
+    assert inputs["video_edit"] is None and inputs["audio_edit"] is None
+    (video_rows, video_held), (audio_rows, audio_held) = inputs["pins"]
+    assert torch.equal(video_rows, torch.arange(6, 12))
+    assert torch.equal(video_held, minimax_h3_patchify_video_latent(video_next, patch_size=(1, 2, 2)))
+    assert torch.equal(audio_rows, torch.tensor([0, 2, 3, 5]))
+    audio = minimax_h3_pack_audio_latent(torch.cat([audio_tail, torch.zeros_like(audio_tail), audio_next], dim=-1))
+    assert torch.equal(audio_held, audio.index_select(0, audio_rows))
+    branch = inputs["branch"]
+    update, audio_update = branch.update_mask, branch.audio_update_mask
+    video, audio_out = minimax_h3_denoise_loop(
+        model=model,
+        positive=branch,
+        initial_video_rows=inputs["video_rows"],
+        initial_audio_rows=inputs["audio_rows"],
+        keyframe_cond_rows=inputs["cond_anchor"],
+        sigmas_video=inputs["sigmas_video"],
+        sigmas_audio=inputs["sigmas_audio"],
+        device=torch.device("cpu"),
+        sampler=inputs["sampler"],
+        noise_source=inputs["noise_source"],
+        pins=inputs["pins"],
+    )
+    assert torch.equal(video[update][video_rows], video_held)
+    assert torch.equal(audio_out[audio_update][audio_rows], audio_held)
+    reference = _noise()
+    sv, sa = pika_sigmas(12.0), pika_sigmas(3.0)
+    rows_v, rows_a = inputs["video_rows"][update].clone(), inputs["audio_rows"][audio_update].clone()
+    for i, call in enumerate(model.calls):
+        torch.testing.assert_close(call["video_rows"][update], rows_v, rtol=0, atol=0)
+        torch.testing.assert_close(call["audio_rows"][audio_update], rows_a, rtol=0, atol=0)
+        x0_v = rows_v + sv[i] * call["video_out"][update].float()
+        x0_a = rows_a + sa[i] * call["audio_out"][audio_update].float()
+        x0_v[video_rows] = video_held
+        x0_a[audio_rows] = audio_held
+        eps = reference.draw(i, (x0_v if sv[i + 1] else None, x0_a if sa[i + 1] else None))
+        rows_v = renoise_step(x0_v, eps[0], sigma_next=sv[i + 1])
+        rows_a = renoise_step(x0_a, eps[1], sigma_next=sa[i + 1])
+    torch.testing.assert_close(video[update], rows_v, rtol=0, atol=0)
+    torch.testing.assert_close(audio_out[audio_update], rows_a, rtol=0, atol=0)
+
+
+def test_pika_x0_pin_must_fit_its_rows():
+    model = _RecordingModel()
+    pipe = _step_pipeline(model)
+    pipe._pika_spec = _spec()
+    inputs = _plain_inputs(pipe)
+    for held in (torch.zeros(5, 96), torch.zeros(6, 1)):
+        with pytest.raises(ValueError, match="does not fit 6 rows"):
+            minimax_h3_denoise_loop(
+                model=model,
+                positive=inputs["branch"],
+                initial_video_rows=inputs["video_rows"],
+                initial_audio_rows=inputs["audio_rows"],
+                keyframe_cond_rows=inputs["cond_anchor"],
+                sigmas_video=inputs["sigmas_video"],
+                sigmas_audio=inputs["sigmas_audio"],
+                device=torch.device("cpu"),
+                sampler=inputs["sampler"],
+                noise_source=inputs["noise_source"],
+                pins=((torch.arange(6), held), None),
+            )
+
+
+@pytest.mark.parametrize("restore", [torch.tensor([0.0] * 6 + [0.5] * 6), torch.zeros(12, 1)])
+def test_pika_edit_pins_take_only_binary_restore_masks(restore):
+    pipe = _step_pipeline(_SegmentMeanModel())
+    pipe._pika_spec = _spec()
+    edit = {
+        "video_edit_clean_rows": torch.zeros(12, 96),
+        "video_edit_mask_rows": torch.ones(12),
+        "video_edit_restore_mask_rows": restore,
+    }
+    with pytest.raises(RuntimeError, match="hold whole rows"):
+        _plain_inputs(pipe, **edit)
+
+
+def test_pika_refuses_real_latent_edits():
+    pipe = _step_pipeline(_SegmentMeanModel())
+    pipe._pika_spec = _spec()
+    edit = {
+        "video_edit_clean_rows": torch.zeros(12, 96),
+        "video_edit_mask_rows": torch.tensor([1.0] * 6 + [0.0] * 6),
+        "video_edit_restore_mask_rows": torch.ones(12),
+    }
+    with pytest.raises(RuntimeError, match="hold whole rows"):
+        _plain_inputs(pipe, **edit)
+
+
 def _pika_pipeline():
     from .test_minimax_h3_latent_cache import _pipeline
 
@@ -1577,14 +1788,61 @@ def _run_pika(pipeline, conditioning, extra, control_media=None):
     return pipeline.forward(DiffusionRequestBatch([request])).output
 
 
-def test_pika_refuses_continue_from():
+def test_pika_chains_continue_from_and_continue_into_under_its_contract():
     from .test_minimax_h3_latent_cache import _conditioning
 
     pipeline, calls = _pika_pipeline()
+    chain = {"continuation_pin": "video"}
     _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h0"})
-    with pytest.raises(OmniClientError, match="continue_from is not supported"):
-        _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h1", "continue_from": "h0"})
-    assert len(calls) == 1 and calls[0]["sampler"] == RENOISE_SAMPLER
+    _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h1", "continue_from": "h0", **chain})
+    _run_pika(pipeline, _conditioning("ref2va", 124), {"latent_cache_key": "h2", "continue_from": "h1", **chain})
+    _run_pika(
+        pipeline,
+        _conditioning("ref2va", 124),
+        {"latent_cache_key": "h1b", "continue_from": "h0", "continue_into": "h2", **chain},
+    )
+    for call in calls:
+        assert call["sampler"] == RENOISE_SAMPLER and call["num_steps"] == 6
+        assert (call["video_shift"], call["audio_shift"]) == (12.0, 3.0)
+    assert [call.get("temporal_offset") for call in calls] == [None, 170.0, 340.0, 170.0]
+    assert calls[1]["video_edit_clean_rows"] is not None and calls[1]["audio_edit_clean_rows"] is None
+    assert [block["frame_index"] for block in calls[3]["guide_blocks"]] == [0, 102]
+
+
+def test_pika_pinned_continue_from_hop_is_the_same_in_request_and_step_execution():
+    from vllm_omni.diffusion.worker.utils import StepRequestState
+
+    from .test_minimax_h3_latent_cache import _clip, _conditioning
+
+    model = _SegmentMeanModel()
+    pipeline, calls = _pika_pipeline()
+    pipeline._latent_clip_cache.put("h0", _clip(124, fill=7.0))
+    extra = {"continue_from": "h0", "continuation_pin": "video"}
+    _run_pika(pipeline, _conditioning("ref2va", 124), {**extra, "latent_cache_key": "h1"})
+    (kwargs,) = calls
+    pipeline.transformer = model
+    pipeline._transformer_for_task = lambda _task: model
+    pipeline._packed_batch_supported = lambda _transformer: True
+    pipeline.od_config.step_execution = True
+    sampling = _sampling(num_inference_steps=6, extra_args={**extra, "latent_cache_key": "h1b"}, seed=7)
+    state = StepRequestState(request_id="step", prompt="prompt", sampling=sampling)
+    pipeline.prepare_encode(state)
+    while not state.denoise_completed:
+        assert pipeline.denoise_step(None, states=[state]) == {"step": None}
+    branch = state.extra[pipeline_module._STEP_BRANCH]
+    (rows, held), audio_pin = state.extra[pipeline_module._STEP_PINS]
+    assert audio_pin is None and rows.numel() and torch.equal(state.latents[branch.update_mask][rows], held)
+    shape = state.extra[pipeline_module._STEP_SHAPE]
+    step_video, step_audio = pipeline._unpack_denoised_rows(
+        branch,
+        state.latents,
+        state.extra[pipeline_module._STEP_AUDIO_ROWS],
+        **{key: shape[key] for key in ("latent_t", "latent_h", "latent_w", "audio_t")},
+    )
+    del pipeline.diffuse
+    pipeline._cache_dit_runtime = None
+    video, audio = pipeline.diffuse(**kwargs)
+    assert torch.equal(step_video, video) and torch.equal(step_audio, audio)
 
 
 @pytest.mark.parametrize(
@@ -1638,7 +1896,7 @@ def test_pika_pipeline_requests_refuse_guides_control_and_latent_edits(media, ex
     pipeline, calls = _pika_pipeline()
     pipeline.partition = "ref2va"
     pipeline.od_config.controlnet_model_path = "/unused/controlnet"
-    with pytest.raises(OmniClientError, match="plain Ref2VA requests only"):
+    with pytest.raises(OmniClientError, match="plain Ref2VA requests and continue_from/continue_into chains only"):
         _run_pika(pipeline, _conditioning("ref2va", 124, **media), extra, control_media)
     assert not calls
 

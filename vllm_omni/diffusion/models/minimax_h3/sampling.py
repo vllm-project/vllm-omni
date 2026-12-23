@@ -21,6 +21,9 @@ from vllm_omni.diffusion.sampler import ModelEvaluation, SamplingState
 from .latent_mask import MiniMaxH3LatentEdit
 from .scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 
+X0Pin = tuple[torch.Tensor, torch.Tensor]
+X0Pins = tuple[X0Pin | None, X0Pin | None]
+
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.schedule import AttentionScheduleTrace
 
@@ -70,10 +73,14 @@ class MiniMaxH3Model:
         attention_sigma_schedule=(),
         attention_schedule_trace: AttentionScheduleTrace | None = None,
         grid_sigma_x0: bool = False,
+        pins: X0Pins | None = None,
     ):
         self.grid_sigma_x0 = bool(grid_sigma_x0)
         if self.grid_sigma_x0 and any(edit is not None for edit in edits):
             raise ValueError("grid-sigma x0 does not support latent edits")
+        if pins is not None and not self.grid_sigma_x0:
+            raise ValueError("x0 pins require grid-sigma x0 (the re-noising sampler)")
+        self.pins = pins
         self.transformer, self.branch, self.rows = transformer, branch, rows
         self.attention_schedule = attention_schedule
         self.attention_sigma_schedule = attention_sigma_schedule
@@ -131,10 +138,19 @@ class MiniMaxH3Model:
     def to_denoised(self, prepared, velocities):
         rows, model_rows, times = prepared.rows, prepared.model_rows, prepared.times
         if self.grid_sigma_x0:
-            return tuple(
+            x0 = tuple(
                 row.index_select(0, index) + sigma * v.float().index_select(0, index)
                 for row, index, sigma, v in zip(rows, self.indices, prepared.sigmas, velocities, strict=True)
             )
+            for x, pin in zip(x0, self.pins or (None, None), strict=True):
+                if pin is not None:
+                    rows, held = pin
+                    if held.shape != (rows.numel(), *x.shape[1:]):
+                        raise ValueError(
+                            f"x0 pin of shape {tuple(held.shape)} does not fit {rows.numel()} rows of {tuple(x.shape)}"
+                        )
+                    x.index_copy_(0, rows.to(x.device), held.to(device=x.device, dtype=x.dtype))
+            return x0
         return tuple(
             minimax_h3_rf_v_to_x0(
                 row.index_select(0, index),
