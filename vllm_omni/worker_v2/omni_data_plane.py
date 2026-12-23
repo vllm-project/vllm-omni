@@ -956,6 +956,21 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         else:
             context = self._native_send_lock
         with context:
+            # Recheck permanent send failures after acquiring send ordering:
+            # an abort/terminal/commit caller may have built snapshots while a
+            # prior complete_outputs() still held _native_send_lock and before
+            # it marked a request failed under _native_state_lock.
+            with self._state_lock():
+                failed_ids = self._failed_send_req_ids()
+                failed_snapshot = frozenset(failed_ids) if failed_ids else None
+            if failed_snapshot:
+                entries = [
+                    (request, payload)
+                    for request, payload in entries
+                    if (getattr(request, "request_id", None) or getattr(request, "req_id", None)) not in failed_snapshot
+                ]
+                if not entries:
+                    return 0
             return self.send_chunks(entries, propagate_errors=True, wait_for_delivery=True)
 
     def _cleanup_finished_entries(self, finished_req_ids: list[str]) -> None:

@@ -2341,8 +2341,17 @@ def test_register_request_updates_resumable_session_final_non_resumable_segment(
     assert "req-final-seg" not in plane._uncommitted_payloads
 
 
-@pytest.mark.parametrize("action", ["abort", "terminal"])
-def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_terminal(action):
+@pytest.mark.parametrize(
+    ("action", "target"),
+    [
+        ("abort", "other"),
+        ("terminal", "other"),
+        ("abort", "bad"),
+        ("abort", "bad_and_other"),
+        ("terminal", "bad"),
+    ],
+)
+def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_terminal(action, target):
     from vllm_omni.errors import OmniClientError
 
     plane = _real_cleanup_plane()
@@ -2354,13 +2363,22 @@ def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_term
     failures: list[OmniConnectorOutput] = []
     plane._omni_connector_output_sink = failures.append
     published: list[tuple[str, bool]] = []
+    queued_req_ids: list[list[str]] = []
+    bad_calls = 0
 
     def processor(transfer_manager, pooling_output, request, is_finished=False):
-        del transfer_manager, pooling_output
+        nonlocal bad_calls
+        del pooling_output
         if request.request_id == "bad":
-            in_send.set()
-            assert release_error.wait(timeout=3)
-            raise OmniClientError("invalid chunk payload")
+            bad_calls += 1
+            if bad_calls == 1:
+                transfer_manager.request_payload[request.external_req_id] = {"stale": True}
+                in_send.set()
+                assert release_error.wait(timeout=3)
+                raise OmniClientError("invalid chunk payload")
+            if getattr(request, "aborted", False):
+                return {"codes": {"audio": torch.tensor([1])}, "meta": {"finished": True}}
+            raise OmniClientError("duplicate rejection for failed request")
         return {"codes": {"audio": torch.tensor([1])}, "meta": {"finished": bool(is_finished)}}
 
     def enqueue(snapshot, payload, **kw):
@@ -2374,9 +2392,10 @@ def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_term
     orig_send_chunk_entries = plane._send_chunk_entries
 
     def traced_send_chunk_entries(entries, *, send_lock_held=False):
-        if not send_lock_held and any(req.request_id == "other" for req, _ in entries):
+        if not send_lock_held:
             # Reached from abort_requests/request_terminal while holding
             # _native_output_lock right before acquiring _native_send_lock.
+            queued_req_ids.append([req.request_id for req, _ in entries])
             caller_holding_output_lock.set()
         return orig_send_chunk_entries(entries, send_lock_held=send_lock_held)
 
@@ -2389,8 +2408,12 @@ def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_term
     other_req.resumable = False
     plane.register_request(bad_req)
     plane.register_request(other_req)
-    plane.reserve_outputs(["bad"])
+    # Keep "bad" unreserved in ("terminal", "bad") so request_terminal queues a
+    # terminal snapshot on _native_send_lock while skip_chunk_send is still False.
+    if not (action == "terminal" and target == "bad"):
+        plane.reserve_outputs(["bad"])
 
+    target_ids = {"bad", "other"} if target == "bad_and_other" else {target}
     errors: list[BaseException] = []
 
     def run_complete():
@@ -2406,9 +2429,9 @@ def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_term
     def run_concurrent_action():
         try:
             if action == "abort":
-                plane.abort_requests({"other"})
+                plane.abort_requests(target_ids)
             else:
-                plane.request_terminal({"other"})
+                plane.request_terminal(target_ids)
         except BaseException as exc:
             errors.append(exc)
 
@@ -2428,14 +2451,28 @@ def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_term
         t2.join(timeout=3)
 
     assert not t1.is_alive(), "complete_outputs deadlocked with concurrent output-lock caller"
-    assert not t2.is_alive(), f"{action} deadlocked with complete_outputs"
+    assert not t2.is_alive(), f"{action}({target}) deadlocked with complete_outputs"
     assert errors == []
-    assert plane._native_requests["bad"].skip_chunk_send is True
-    assert "other" not in plane._native_requests
-    assert published == [("other", True)]
+    assert bad_calls == 1
     assert len(failures) == 1
     assert failures[0].permanent_send_failures["bad"][0] == 1
     assert "invalid chunk payload" in failures[0].permanent_send_failures["bad"][1]
+    assert queued_req_ids == [sorted(target_ids)]
+
+    if "other" in target_ids:
+        assert "other" not in plane._native_requests
+        assert published == [("other", True)]
+    else:
+        assert "other" in plane._native_requests
+        assert published == []
+
+    if "bad" in target_ids:
+        assert "bad" not in plane._native_requests
+        assert "bad" not in plane._failed_send_req_ids()
+        assert "ext-bad" not in plane.request_payload
+        assert "bad" not in plane._request_ids_mapping
+    else:
+        assert plane._native_requests["bad"].skip_chunk_send is True
 
 
 def test_send_chunks_batch_func_raising_omni_client_error_does_not_replay_without_opt_in():
