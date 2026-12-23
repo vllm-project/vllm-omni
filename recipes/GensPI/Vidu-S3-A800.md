@@ -140,11 +140,14 @@ task, along with `model_index.json`, `lightvae/`, and `audio_vae/` for Avatar.
 Two download failures are silent, and both cost more time than the rest of the
 setup put together.
 
-`model_index.json` is a bare file at the repository root, so
-`hf download --include 'model_index.json'` matches nothing and exits 0. Without
-it the server dies at startup with
-`Model '<root>' did not resolve to a registered Omni pipeline or a supported
-diffusion model`. Fetch it directly:
+`model_index.json` is a bare file at the repository root. An include pattern
+such as `--include 'model_index.json'` selects that one file and nothing else —
+`huggingface_hub` matches include patterns with `fnmatchcase` against the
+repo-relative path — and `hf download` still exits 0, so a tree that holds only
+`model_index.json` looks complete. Without the file the server dies at startup
+with `Model '<root>' did not resolve to a registered Omni pipeline or a
+supported diffusion model`. This recipe fetches the one file directly instead of
+relying on include patterns:
 
 ```bash
 curl -L -o "$VIDU_S3_ROOT/model_index.json" \
@@ -210,7 +213,7 @@ verbatim.
 `tokens/frame=1152` with `frames/block=3` is what sets the INT8 GEMM row count:
 one AR block commits three latent frames, so the backbone's quantized projections
 run at M=3456. On `avatar-mini`, a streamed chunk carries three latent frames, except chunk
-zero, which carries four (`pipeline_vidu_s3.py:1170`:
+zero, which carries four (`pipeline_vidu_s3.py`:
 `latent_frames = BODY_FRAMES + int(first) if self.task == "avatar" else 1`, with
 `BODY_FRAMES = 3` in `kv_history.py:10`; `editing-mini` takes the `else` branch
 and carries one latent frame per chunk); the causal VAE expands them to
@@ -240,19 +243,30 @@ first request's JIT and graph-capture cost. Peak memory is the maximum of a
 200 ms `nvidia-smi` sample minus the idle reading taken before the server
 started.
 
-| Arm | Variant | Frames | Timed runs | Median wall (s) | Spread (s) | Peak over idle (GiB) | Exit | PSNR vs base |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| base (recipe defaults) | `avatar-mini` | 37 | 3 | 13.23 | 13.18–14.29 | 67.29 | ok | — |
-| base (recipe defaults) | `editing-mini` | 37 | 3 | 17.06 | 17.05–21.35 | 46.21 | ok | — |
-| `conditioning_cache_size: 0` | `avatar-mini` | 37 | 3 | 13.30 | 13.20–14.57 | 67.29 | ok | inf (bit-identical) |
-| `conditioning_cache_size: 0` | `editing-mini` | 37 | 3 | 16.96 | 16.81–17.88 | 46.21 | ok | inf (bit-identical) |
-| `keep_models_resident: false` | `avatar-mini` | 37 | 3 | 13.23 | 13.21–14.44 | 67.29 | ok | inf (bit-identical) |
-| `keep_models_resident: false` | `editing-mini` | 37 | 3 | 16.81 | 16.77–17.83 | 46.21 | ok | inf (bit-identical) |
-| `refiner_cuda_graph: true` | `avatar-mini` | 37 | 3 | 13.31 | 13.22–23.67 | 72.35 | ok | inf (bit-identical) |
-| `refiner_cuda_graph: true` | `editing-mini` | 37 | 3 | 16.71 | 16.69–19.99 | 49.56 | ok | inf (bit-identical) |
-| SM80 INT8 tile branch | `avatar-mini` | 37 | 3 | 11.24 | 11.20–12.48 | 67.29 | ok | inf (bit-identical) |
-| `BufferedMP4Encoder` instead of `ChunkedMP4Encoder` | `avatar-mini` | 37 | 3 | 13.27 | 13.19–14.53 | 67.29 | ok | inf (bit-identical) |
-| checkout before #11949 | `avatar-mini` | 37 | 3 | 15.89 | 15.71–16.95 | 68.91 | ok | 40.46 dB |
+The raw harness windows and per-arm results behind this table are published on
+the evidence branch
+[`zyforsure/vllm-omni@vidu-s3-sm80-evidence`](https://github.com/zyforsure/vllm-omni/tree/vidu-s3-sm80-evidence):
+`run_all_gpu4.log`, `run_arms_gpu4.log`, `run_final.log`, `arms_results.json`,
+`bench_v2.sh` and `logs-server/env-and-digests.txt`.
+
+| Arm | Variant | Revision | Frames | Timed runs | Median wall (s) | Spread (s) | Peak over idle (GiB) | Exit | PSNR vs base |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| base (recipe defaults) | `avatar-mini` | `9697ddd0b` (closing leg) | 37 | 3 | 13.23 | 13.18–14.29 | 67.29 | ok | — |
+| base (recipe defaults) | `editing-mini` | `81a9097` (opening leg) | 37 | 3 | 17.06 | 17.05–21.35 | 46.21 | ok | — |
+| `conditioning_cache_size: 0` | `avatar-mini` | `81a9097` | 37 | 3 | 13.30 | 13.20–14.57 | 67.29 | ok | inf (bit-identical) |
+| `conditioning_cache_size: 0` | `editing-mini` | `81a9097` | 37 | 3 | 16.96 | 16.81–17.88 | 46.21 | ok | inf (bit-identical) |
+| `keep_models_resident: false` | `avatar-mini` | `81a9097` | 37 | 3 | 13.23 | 13.21–14.44 | 67.29 | ok | inf (bit-identical) |
+| `keep_models_resident: false` | `editing-mini` | `81a9097` | 37 | 3 | 16.81 | 16.77–17.83 | 46.21 | ok | inf (bit-identical) |
+| `refiner_cuda_graph: true` | `avatar-mini` | `81a9097` | 37 | 3 | 13.31 | 13.22–23.67 | 72.35 | ok | inf (bit-identical) |
+| `refiner_cuda_graph: true` | `editing-mini` | `81a9097` | 37 | 3 | 16.71 | 16.69–19.99 | 49.56 | ok | inf (bit-identical) |
+| SM80 INT8 tile branch | `avatar-mini` | `81a9097` + tile patch | 37 | 3 | 11.24 | 11.20–12.48 | 67.29 | ok | inf (bit-identical) |
+| `BufferedMP4Encoder` instead of `ChunkedMP4Encoder` | `avatar-mini` | `81a9097` + encoder swap | 37 | 3 | 13.27 | 13.19–14.53 | 67.29 | ok | inf (bit-identical) |
+| checkout before #11949 | `avatar-mini` | `937701818` | 37 | 3 | 15.89 | 15.71–16.95 | 68.91 | ok | 40.46 dB |
+
+Short revisions expand to the full hashes in the revision map above. The two
+`base` rows come from different legs of the same window: the `avatar-mini` row
+is the closing control leg at `9697ddd0b`, the `editing-mini` row the opening
+leg at `81a9097`.
 
 The harness arm ids, in the order the table lists them, are `base`,
 `no-cond-cache`, `no-resident`, `refiner-graph`, `sm80-tile`, `no-stream-mp4`
@@ -286,16 +300,18 @@ a 17.06 s median.
 explains why.** Both sides of the gap are at `81a9097`, so the
 `81a9097..9697ddd0b` delta cannot be the explanation. The `run_arms` window
 reproduces the gap inside one window at one revision: `no-cond-cache` settled at
-13.30 s (`run_arms_gpu4.log:42-44` 14.97 / 13.60 / 13.30), `no-resident` at 13.22
-(`:246-248` 14.39 / 13.19 / 13.22) and `refiner-graph` at 13.09 (`:450-452`
-23.56 / 13.13 / 13.09), while the `base` control that closed that same window ran
-16.89 / 16.73 / 15.31 (`:838-840`, tree clean — `patch reverted` at `:798` with
-empty `git status`). The `base` arm was slow both as the first arm of `run_final`
-and as the last arm of `run_arms`, so position within a window does not explain it
-either. Against the variant arms' settled 13.09-13.31 s the gap is 2.0-3.7 s. It
-is unexplained by anything retained, and this recipe does not speculate further.
-What it does mean is that the table's `base` row is a `9697ddd0b` reading and
-cannot be used to say what the ablation arms did to latency at `81a9097`.
+13.30 s (14.97 / 13.60 / 13.30), `no-resident` at 13.22 (14.39 / 13.19 / 13.22)
+and `refiner-graph` at 13.09 (23.56 / 13.13 / 13.09), while the `base` control
+that closed that same window ran 16.89 / 16.73 / 15.31 with the tree clean (the
+tile patch reverted, `git status` empty). The `base` arm was slow both as the
+first arm of `run_final` and as the last arm of `run_arms`, so position within a
+window does not explain it either. Against the variant arms' settled
+13.09-13.31 s the gap is 2.0-3.7 s. It is unexplained by anything retained, and
+this recipe does not speculate further. What it does mean is that the table's
+`avatar-mini` base row is a `9697ddd0b` reading and cannot be used to say what
+the ablation arms did to latency at `81a9097`. The `editing-mini` base row is
+the opening leg at `81a9097`, so all four `editing-mini` rows share one revision
+and the editing comparison below is same-revision.
 
 Peak memory shows no such drift. The harness reports `idle_mib=30` and
 `peak_mib=68938` for every `avatar-mini` leg of `base`, and `peak_mib=47344` for
@@ -315,10 +331,11 @@ The two results worth acting on, scoped to what same-revision data supports:
   same-revision fact. Leave it off on an 80 GB card unless you need the graph.
 - `conditioning_cache_size: 0` and `keep_models_resident: false` change no peak
   memory (68938 MiB on every `avatar-mini` leg, 47344 MiB on every `editing-mini`
-  leg), and on `editing-mini` — where the comparison is same-revision — they move
-  the median by at most 0.25 s (16.81 to 17.06 s against the 17.06 s base) inside
-  run-to-run spreads of 1.1-4.3 s. The `refiner_cuda_graph` arm, a different knob,
-  lands at 16.71 s. The first of those is not a surprise once you read the pipeline:
+  leg), and on `editing-mini` — where all four rows are `81a9097` readings, so
+  the comparison is same-revision — they move the median by at most 0.25 s
+  (16.81 to 17.06 s against the 17.06 s base) inside run-to-run spreads of
+  1.1-4.3 s. The `refiner_cuda_graph` arm, a different knob, lands at 16.71 s.
+  The first of those is not a surprise once you read the pipeline:
   under `step_execution`, which the realtime deploy config sets, the cache is
   constructed as `ConditioningCache(0 if od_config.step_execution else capacity)`,
   so the configured `conditioning_cache_size` is already discarded on this path.
@@ -329,11 +346,8 @@ points the other way: at `81a9097` the untouched `base` arm ran 16.52-16.89 s wa
 while all four variant arms at that revision ran 13.19-13.31 s, at identical peak
 memory and byte-identical output. A 3.2 s gap that no ablation explains, on a
 pipeline whose `ConditioningCache` construction predicts none, is an open question
-rather than a null result. An earlier draft of this recipe read the table as
-"neither knob changes median latency, both are free" — that was a cross-revision
-comparison against the `9697ddd0b` base row, and it is withdrawn here. Read the
-two knobs as memory-neutral and latency-unmeasured on `avatar-mini`, not as
-latency-free.
+rather than a null result. Read the two knobs as memory-neutral and
+latency-unmeasured on `avatar-mini`, not as latency-free.
 
 ## Verification
 
@@ -357,16 +371,16 @@ a44ff52eeaee46ee7a8f16d3b77545cd2fa41dd194fca274b0e34c917a931271  21 editing-min
 
 The 18 directories holding those 54 files are the eleven `*-<variant>` directories
 `run_final` wrote plus seven bare-arm directories left by the earlier `run_all`
-and `run_arms` windows (`run_final.log:1258-1279` lists all 19, `avatar-graph`
+and `run_arms` windows (the final window's directory listing in the published
+`run_final.log` records all 19, `avatar-graph`
 included, which holds no render). The 27 avatar renders therefore come from nine
 directories — the six `*-avatar-mini` ones plus three bare-arm ones — and the 21
 editing renders from seven. The per-file hash list was not retained, so which bare
 directories are avatar and which are editing follows from the digest counts and
-the harness `ls`, not from a retained per-file listing. Only `pre-int8-kernels`
+that listing, not from a retained per-file listing. Only `pre-int8-kernels`
 differs, which is the point of that arm.
 
-The revision straddle is narrower than an earlier draft of this recipe claimed.
-`bench_v2.sh:21` writes every arm to `OUT=/work/out/$ARM-$VARIANT`, so `run_final`'s
+The harness writes every arm to `OUT=/work/out/$ARM-$VARIANT`, so `run_final`'s
 opening and closing `base` legs wrote to the same `base-avatar-mini` path and the
 closing leg overwrote the opening one — that directory holds one revision's files,
 not two. What the group does contain is the bare `base` directory (mtime 04:20,
