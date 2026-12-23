@@ -2254,8 +2254,6 @@ class WorkerProc:
                 )
                 raise SystemExit("Request chunk outputs did not drain; refusing to reuse the Worker") from forward_error
 
-            # CHUNK_READY outputs are non-terminal. Once drained, the output
-            # thread cannot use this stager until the next request starts.
             if self._chunk_video_shm is not None:
                 self._chunk_video_shm.discard()
 
@@ -2391,9 +2389,9 @@ class WorkerProc:
                 self._video_shm.discard()
             with self._request_chunk_transport(method, should_reply):
                 result = self.worker.execute_method(method, *args, **kwargs)
-            # A terminal step without a payload never enters the RGB packer.
             if self._video_shm is not None and isinstance(result, BatchRunnerOutput):
-                if any(step.finished and step.result is None for step in result.runner_outputs):
+                steps = result.runner_outputs
+                if not steps or any(step.finished and step.result is None for step in steps):
                     self._video_shm.discard()
         except Exception as e:
             if method == "execute_stepwise" and self._video_shm is not None:

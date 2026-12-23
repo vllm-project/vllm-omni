@@ -341,7 +341,6 @@ def test_streaming_video_shm_prefetch_and_fallback(monkeypatch, low_space):
 def test_streaming_video_shm_large_chunk_uses_available_space(monkeypatch, enough_space):
     from unittest.mock import Mock
 
-    # Exercise a 12-frame 1080p chunk without requiring a large tmpfs in CI.
     rgb = np.empty((12, 1080, 1920, 3), dtype=np.uint8)
     free = 4 * rgb.nbytes if enough_space else 4 * rgb.nbytes - 1
     monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
@@ -382,8 +381,8 @@ def test_streaming_video_shm_reservation_failure_and_nonstreaming(monkeypatch):
         video_shm.close()
 
 
-def _interrupted_video_worker(conn: Connection) -> None:
-    """Deliver SIGTERM only after the worker is waiting for a preparation."""
+def _interrupted_video_worker(conn: Connection, during_submit: bool) -> None:
+    """Interrupt either Thread.start or the next chunk's wait for preparation."""
     waiting = threading.Event()
     interrupted = threading.Event()
 
@@ -392,8 +391,11 @@ def _interrupted_video_worker(conn: Connection) -> None:
         raise SystemExit(0)
 
     def prepare(size):
-        assert waiting.wait(10)
-        os.kill(os.getpid(), signal.SIGTERM)
+        if during_submit:
+            waiting.set()
+        else:
+            assert waiting.wait(10)
+            os.kill(os.getpid(), signal.SIGTERM)
         assert interrupted.wait(10)
         shm = diffusion_ipc.StreamingVideoSHM._prepare(size)
         conn.send(shm.name)
@@ -403,6 +405,18 @@ def _interrupted_video_worker(conn: Connection) -> None:
     rgb = np.zeros((3, 384, 384, 3), dtype=np.uint8)
     with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
         stage._prepare = prepare
+        if during_submit:
+            start = threading.Thread.start
+
+            def interrupt_start(thread):
+                start(thread)
+                assert waiting.wait(10)
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(threading.Thread, "start", interrupt_start)
+                stage.pack(rgb, finished=False)
+            raise AssertionError("expected SIGTERM during submission")
         diffusion_ipc._array_from_shm(stage.pack(rgb, finished=False))
         future = stage._pending
         assert future is not None
@@ -418,10 +432,11 @@ def _interrupted_video_worker(conn: Connection) -> None:
 
 
 @pytest.mark.skipif(not hasattr(os, "posix_fallocate"), reason="requires POSIX prefetch")
-def test_streaming_video_shm_interrupted_wait_unlinks_unpublished_segment():
+@pytest.mark.parametrize("during_submit", [False, True])
+def test_streaming_video_shm_interrupted_wait_unlinks_unpublished_segment(during_submit):
     ctx = mp.get_context("spawn")
     reader, writer = ctx.Pipe(duplex=False)
-    worker = ctx.Process(target=_interrupted_video_worker, args=(writer,))
+    worker = ctx.Process(target=_interrupted_video_worker, args=(writer, during_submit))
     worker.start()
     writer.close()
     try:
@@ -539,7 +554,6 @@ def test_streaming_video_shm_concurrent_producers_with_slow_reader():
         writer.close()
     try:
         for i in range(3):
-            # Both producers must publish before either can make progress.
             assert all(reader.poll(90) for reader, _ in pipes)
             for rank, (reader, _) in enumerate(pipes):
                 handle = reader.recv()

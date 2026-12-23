@@ -826,6 +826,23 @@ def test_step_discards_prefetch_on_empty_terminal_result_and_failure():
     assert proc._video_shm.discard.call_count == 2
 
 
+def test_cleanup_only_step_releases_unpublished_segment(monkeypatch):
+    proc = _make_worker_proc(step_execution=True)
+    proc.worker = MagicMock()
+    proc.worker.execute_method.return_value = BatchRunnerOutput.from_list([])
+    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+    monkeypatch.setattr(diffusion_ipc.os, "posix_fallocate", lambda *_: None, raising=False)
+    rgb = np.ones((3, 384, 384, 3), dtype=np.uint8)
+    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
+        proc._video_shm = stage
+        diffusion_ipc._array_from_shm(stage.pack(rgb, finished=False))
+        prepared = stage._pending.result(timeout=5)
+        proc._execute_rpc({"method": "execute_stepwise", "output_rank": 0})
+        assert stage._pending is None
+        with pytest.raises(FileNotFoundError):
+            diffusion_ipc.shared_memory.SharedMemory(name=prepared.name)
+
+
 def test_step_release_discards_pending_video_shm():
     proc = _make_worker_proc(step_execution=True)
     proc.worker = MagicMock()

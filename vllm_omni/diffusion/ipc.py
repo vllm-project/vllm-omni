@@ -84,7 +84,6 @@ def _allocate_shm(size: int) -> shared_memory.SharedMemory:
     shm = shared_memory.SharedMemory(create=True, size=size)
     try:
         if sys.platform == "linux" or hasattr(os, "posix_fallocate"):
-            # ftruncate alone succeeds even when a later write would SIGBUS.
             reserve = getattr(os, "posix_fallocate", None)
             if reserve is None:
                 raise OSError("Cannot reserve POSIX shared memory")
@@ -121,8 +120,6 @@ class StreamingVideoSHM:
     def _take(self, size: int | None) -> shared_memory.SharedMemory | None:
         if self._pending is None:
             return None
-        # SIGTERM can raise SystemExit during result(). Leave the future
-        # reachable by close() until the helper finishes and we take ownership.
         try:
             shm = self._pending.result()
         except (MemoryError, OSError):
@@ -144,13 +141,27 @@ class StreamingVideoSHM:
     def _prefetch(self, size: int) -> None:
         if self._executor is None or not hasattr(os, "posix_fallocate"):
             return
+        pending: Future[shared_memory.SharedMemory] = Future()
+
+        def prepare() -> None:
+            if not pending.set_running_or_notify_cancel():
+                return
+            try:
+                pending.set_result(self._prepare(size))
+            except BaseException as exc:
+                pending.set_exception(exc)
+
         try:
-            self._pending = self._executor.submit(self._prepare, size)
-        except RuntimeError:
-            # submit() queues work *before* starting the thread. A later
-            # submit must never run an orphaned preparation.
+            self._pending = pending
+            self._executor.submit(prepare)
+        except BaseException as exc:
+            if pending.cancel():
+                self._pending = None
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
+            self.discard()
+            if not isinstance(exc, RuntimeError):
+                raise
             logger.debug("Video SHM executor unavailable", exc_info=True)
 
     def pack(self, array: np.ndarray, *, finished: bool) -> dict[str, Any]:
@@ -167,7 +178,6 @@ class StreamingVideoSHM:
                     self._prefetch(size)
             return handle
         except BaseException:
-            # The outer packer has not recorded this handle yet.
             _unlink_shm_handle(handle)
             raise
 
@@ -210,9 +220,6 @@ def _array_to_shm(array: np.ndarray, *, shm: shared_memory.SharedMemory | None =
             # intra-op thread pool.
             np.copyto(shm_array, array)
             if shrink:
-                # Only an unpublished Linux prefetch can be oversized. Shrink
-                # after the last write, before any reader can open the name.
-                # This keeps the prefaulted pages for e.g. a 13 -> 12 frame transition.
                 os.ftruncate(_shm_fd(shm), array.nbytes)
         finally:
             del shm_array
@@ -801,7 +808,6 @@ def _pack_output_shm(
             video_shm=video_shm,
             **transport_options,
         )
-        # Inline, non-RGB and error tails may never call StreamingVideoSHM.pack.
         if video_shm is not None and (item.finished or item.aborted or item.error is not None):
             video_shm.discard()
     return output
