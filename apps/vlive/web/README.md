@@ -170,6 +170,55 @@ The class takes `{ onMoved }` and has:
 
 Then add it to `TASKS` in `main.mjs` and to the list in `index.html`. The loop in `agent.mjs` stays the same.
 
+## Plug in another model or a pair of models
+
+A model that answers on `/v1/realtime` with the page's tools needs nothing here. For anything else, such as one model
+that talks with the user and another one that plans in the background, use `Steps` in `steps.mjs`. It carries out the
+steps of a plan on the screen, cancels them and says what happened. It never asks a model itself. `Agent` in `agent.mjs`
+uses it for Qwen3-Omni, and `tests/apps/vlive_web_steps.mjs` for a small pretend pair.
+
+```js
+const screen = new task.Screen({ onMoved: () => steps.moved() }); // carries out the next step, if one is waiting
+const steps = new Steps({
+  screen,
+  task,
+  onStep: ({ plan, step, outcome, output }) => {}, // tell the planner what the step did
+  onCut: ({ plan, reason }) => {}, // the rest of this plan won't be applied
+  onEnd: (plan) => {}, // every step of this plan has been reported, but the screen may still be moving
+});
+```
+
+`toolsOf(task)` gives the tools to declare to your planner. Coordinates run from 0 to 1000 in both directions.
+
+| Call | When |
+| --- | --- |
+| `begin(plan, layout)` | You ask the planner. `plan` is a new name of your choice, and `layout` is `screen.layout` at the moment of the screenshot you send. Take it only while `screen.moving` is false, or it shows the old screen. Don't wait for the first step with `begin`, or a plan from before the user's correction looks like a new one. |
+| `add(plan, step)` | A step arrives. It looks like a function call: `{ name, arguments }`, with the arguments as JSON text. Other fields, such as an id, come back untouched. |
+| `end(plan)` | The planner has sent its last step. Call it once. |
+| `speechStarted()`, `speechStopped()` | The user starts or stops talking. |
+| `stop()` | The user pressed **Stop**. Nothing is applied after that. A new session needs a new `Steps`. |
+
+Every step gets one `onStep`. `outcome` is `hit` if it changed something, otherwise the reason why it didn't, and `output`
+says the same in words for the model. A `begin` ends the plan before it: its steps come back as `replaced`, also those
+that arrive later, and it gets no `onCut` or `onEnd`.
+
+`onCut` comes at most once for a plan, and only for tasks with `plans: true`:
+
+| Reason | What happened |
+| --- | --- |
+| `spoken` | The user started to speak. |
+| `stopped` | The user pressed **Stop**. |
+| `dropped` | A step hit nothing or made no sense, or the page has applied `maxSteps` steps since the user last spoke. After `maxSteps`, wait for the user. |
+| `stale` | The screen isn't the one in the screenshot any more, for example because the user clicked. The page notices it at the next step. |
+| `handed_back` | Only the user can go on now, for example after the model clicked **Send**. |
+
+A plan that begins while the user is speaking isn't applied either. Its steps come back as `spoken`, without an `onCut`.
+
+After that, begin a new plan with a new screenshot when it is the planner's turn again.
+
+A `wait` changes nothing on the screen. It comes back as `ok`, or with a reason if a step before it failed. What it means
+is up to you.
+
 ## Limits
 
 - Qwen3-Omni often clicks Send in the order form before you ask. When you add or change something and don't ask to send,

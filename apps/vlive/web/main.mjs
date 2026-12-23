@@ -26,6 +26,7 @@ const OUTCOMES = {
   waiting: ({ kind }) => `${NOUNS[kind]} not applied, the model had chosen to wait`,
   invalid: ({ kind }) => `${NOUNS[kind]} not applied, no valid ${kind === 'click' ? 'x and y' : 'text'}`,
   spoken: ({ kind }) => `${NOUNS[kind]} not applied, you had started to speak`,
+  replaced: ({ kind }) => `${NOUNS[kind]} not applied, a newer plan had started`,
   dropped: ({ kind }) => `${NOUNS[kind]} not applied, the plan had stopped before it`,
   after_stop: ({ kind }) => `${NOUNS[kind]} not applied, the session had stopped`,
 };

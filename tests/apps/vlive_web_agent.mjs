@@ -3,9 +3,10 @@
 import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
 
-import { Agent, errorOf, parsePoint } from '../../apps/vlive/web/agent.mjs';
+import { Agent, errorOf } from '../../apps/vlive/web/agent.mjs';
 import { parseRequest, requestQuestion } from '../../apps/vlive/web/request.mjs';
 import { HEIGHT, HOLD_MS, Screen, WIDTH } from '../../apps/vlive/web/screen.mjs';
+import { parsePoint } from '../../apps/vlive/web/steps.mjs';
 
 let screen, agent, sent, notes, ended, calls, restarts;
 

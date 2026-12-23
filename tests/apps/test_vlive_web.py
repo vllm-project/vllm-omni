@@ -25,7 +25,7 @@ def _node() -> str:
     return node
 
 
-@pytest.mark.parametrize("script", ["vlive_web_agent.mjs", "vlive_web_form.mjs"])
+@pytest.mark.parametrize("script", ["vlive_web_agent.mjs", "vlive_web_form.mjs", "vlive_web_steps.mjs"])
 def test_vlive_web_agent(script):
     subprocess.run([_node(), "--test", str(TESTS / script)], check=True, timeout=60)
 
