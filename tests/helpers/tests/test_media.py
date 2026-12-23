@@ -286,29 +286,35 @@ def test_release_forces_a_new_process_pool(monkeypatch):
 
 
 def test_worker_loads_each_model_size_once(monkeypatch):
-    """The worker-side cache is what removes the repeated whisper.load_model cost."""
-    loaded: list[str] = []
+    """The worker loads each model once on the device selected by the parent."""
+    loaded_sizes: list[str] = []
+    loaded_devices: list[str] = []
 
     class FakeModel:
         def transcribe(self, path, **kwargs):
             return {"text": "London"}
 
-    def load_model(size, device=None):
-        loaded.append(size)
+    def load_model(size, device):
+        loaded_sizes.append(size)
+        loaded_devices.append(device)
         return FakeModel()
 
     monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=load_model))
     monkeypatch.setattr(media, "_serialize_whisper_model_download", lambda model_size: nullcontext())
+    monkeypatch.setattr(media, "_activate_whisper_device", lambda device: None)
+    media._init_whisper_worker(FAKE_WHISPER_DEVICE)
 
     media._whisper_transcribe_in_current_process("/tmp/a.wav", "small")
     media._whisper_transcribe_in_current_process("/tmp/b.wav", "small")
 
-    assert loaded == ["small"]
+    assert loaded_sizes == ["small"]
+    assert loaded_devices == [FAKE_WHISPER_DEVICE]
 
     # The ASR escalation path asks the same worker for a stronger model.
     media._whisper_transcribe_in_current_process("/tmp/c.wav", "large-v3")
 
-    assert loaded == ["small", "large-v3"]
+    assert loaded_sizes == ["small", "large-v3"]
+    assert loaded_devices == [FAKE_WHISPER_DEVICE, FAKE_WHISPER_DEVICE]
 
 
 @pytest.mark.parametrize(
