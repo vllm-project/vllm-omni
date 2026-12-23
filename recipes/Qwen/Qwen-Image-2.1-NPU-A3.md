@@ -173,7 +173,7 @@ Each workload sends one discarded 2-step warmup (`--warmup-num-inference-steps 2
 
 ### Reproducing a workload
 
-Run from the repository root on the host; the client needs only `pip install aiohttp numpy pillow requests tqdm` (no torch/vLLM).
+Run from the repository root on the host (clone with `git clone https://github.com/vllm-project/vllm-omni.git && cd vllm-omni` if needed); the client needs only `pip install aiohttp numpy pillow requests tqdm` (no torch/vLLM).
 
 Create minimal manifests for T2I and edit (`edit.jsonl` reuses `verify.png` from [Verification](#verification)):
 
