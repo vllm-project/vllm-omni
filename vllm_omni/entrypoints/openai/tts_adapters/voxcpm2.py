@@ -98,15 +98,16 @@ def resolve_ref_with_default_anchor(
     """Apply the default anchor to a zero-shot request.
 
     Zero-shot means no request reference audio, no uploaded voice and no
-    resolvable voice profile. Returns ``(ref_audio, ref_sr, ref_text,
-    anchored)``; ``anchored`` marks that the caller must tag the built
-    prompt with the stable ``default_ref_anchor`` speaker-cache key. A
-    request that names a voice which cannot be loaded raises instead of
-    silently substituting the anchor clip.
+    resolvable voice profile; the ``default`` voice placeholder is the
+    zero-shot speaker. Returns ``(ref_audio, ref_sr, ref_text, anchored)``;
+    ``anchored`` marks that the caller must tag the built prompt with the
+    stable ``default_ref_anchor`` speaker-cache key. A request that names a
+    real voice which cannot be loaded raises instead of silently
+    substituting the anchor clip.
     """
     ref_text = request_ref_text
     if ref_audio is None and voice_profile is None:
-        if request_voice is not None:
+        if request_voice is not None and request_voice.strip().lower() != "default":
             raise ValueError(
                 f"Voice '{request_voice}' could not be loaded; refusing to substitute the default anchor clip"
             )

@@ -120,6 +120,17 @@ def test_named_voice_that_cannot_load_raises_instead_of_anchor(monkeypatch, tmp_
         resolve_ref_with_default_anchor(None, None, None, None, request_voice="picked-voice")
 
 
+def test_default_voice_placeholder_is_anchored(monkeypatch, tmp_path):
+    _write_wav(tmp_path / "anchor.wav")
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_DEFAULT_REF_WAV", str(tmp_path / "anchor.wav"))
+    ref_audio, ref_sr, _ref_text, anchored = resolve_ref_with_default_anchor(
+        None, None, None, None, request_voice="default"
+    )
+    assert anchored is True
+    assert ref_audio is not None
+    assert ref_sr == _SR
+
+
 def test_anchor_cache_key_discriminates_transcripts():
     assert anchor_cache_created_at(None) == 0
     assert anchor_cache_created_at("same text") == anchor_cache_created_at("same text")
@@ -150,11 +161,12 @@ def test_loader_mixes_stereo_down_to_mono(monkeypatch, tmp_path):
     assert frames == int(0.1 * _SR)
     mono = np.frombuffer(data, dtype=np.float32)
     assert mono.shape == (frames,)
-    expected = (
-        np.sin(2.0 * np.pi * 220.0 * np.arange(frames) / _SR) * 0.5
-        + np.sin(2.0 * np.pi * 440.0 * np.arange(frames) / _SR) * 0.5
-    ) / 2.0
-    assert mono == pytest.approx(expected.astype(np.float32), abs=1e-4)
+    n = int(0.1 * _SR)
+    t = np.arange(n) / _SR
+    left = (np.sin(2.0 * np.pi * 220.0 * t) * 16000.0).astype(np.int16)
+    right = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype(np.int16)
+    expected = (left.astype(np.float64) + right.astype(np.float64)) / 2.0 / 32768.0
+    assert mono == pytest.approx(expected.astype(np.float32), abs=1e-6)
 
 
 def test_loader_decodes_24bit(monkeypatch, tmp_path):
