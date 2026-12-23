@@ -801,19 +801,14 @@ def test_scopes_list_prompt(mocker: MockerFixture):
     ]
     round_robin_replicas = (0, 1, 0)
 
-    assert [
-        engine._scope_stage0_multimodal_cache_to_replica(f"req-{index}", prompts)
-        for index in range(len(round_robin_replicas))
-    ] == [
-        (
+    for index, replica in enumerate(round_robin_replicas):
+        assert engine._scope_stage0_multimodal_cache_to_replica(f"req-{index}", prompts) == (
             replica,
             [
                 {**prompts[0], "multi_modal_uuids": {"image": [f"stage0:rep{replica}:hash-image-a"]}},
                 {**prompts[1], "multi_modal_uuids": {"image": [f"stage0:rep{replica}:user-uuid"]}},
             ],
         )
-        for replica in round_robin_replicas
-    ]
     assert "multi_modal_uuids" not in prompts[0]
     assert prompts[1]["multi_modal_uuids"] == {"image": ["user-uuid"]}
 
