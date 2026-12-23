@@ -249,6 +249,11 @@ the first schedule of a wave (under `dp_concurrent`, the stable window is
 `min(0.3s, wait/2)`). With the default `request_batch_max_wait_ms == 0`,
 there is no wait. `hsdp_data_parallel` defaults it to 500 ms instead.
 
+The engine processes aborts accepted during the admission wait before scheduling
+that wave. A cancelled request that is still queued gets a terminal abort without
+a `request_started` event or worker dispatch. Other compatible requests can still
+run in the wave.
+
 Before dispatch, both backends reject waves
 whose requests differ in sampling-parameter compatibility or `extra_args`
 (AllGather requires every DP rank to follow the same forward schedule). Each
@@ -431,12 +436,13 @@ engine queues or change scheduler state.
 executor and scheduler, then normally runs a small dummy request to warm up the
 model.
 
-Warmup is skipped only when distributed layerwise offload with AllGather
-is enabled (via `enable_distributed_layerwise_offload` and `dlo_use_allgather`)
-and `max(data_parallel_size, sequence_parallel_size) > 1`, because
-the dummy run sends one request while AllGather needs every shard rank to
-enter the same collective. If initialization or warmup fails, the runtime
-closes scheduler state and worker resources before returning the error.
+Models can skip the dummy request by setting the warmup frame count to zero.
+If the dummy request or any optional warmup profile runs, the engine calls
+`synchronize_device` on every worker after the last warmup and waits for all
+workers before returning. This keeps deferred device work from carrying over
+to the first real request. If all warmups are skipped, no synchronization RPC
+is needed. If warmup or synchronization fails, the engine closes and propagates
+the error.
 
 When supported by the selected pipeline, `diffusion_graph_warmup_profiles` in
 `additional_config` requests up to two text-to-image profiles after the dummy
@@ -488,7 +494,13 @@ streams with an error, closes scheduler state, and shuts down the executor.
   stage. The stage client allows subprocess cleanup before signal fallback.
 - **`uni`**: the executor shuts down the in-process worker, drops the final
   model reference, and empties the accelerator cache so a later engine can reuse
-  the device.
+  the device. If shutdown fails, the executor rejects new requests and keeps
+  the worker so a later shutdown can retry cleanup. It propagates the error
+  to the caller. The inline stage client finishes thread-pool cleanup once,
+  propagates an engine close error, and marks shutdown complete only after
+  the engine reports `shutdown_complete`. If a worker outlives the join
+  timeout, the next client shutdown retries engine cleanup even though
+  the previous `close()` returned without raising.
 
 !!! warning
 

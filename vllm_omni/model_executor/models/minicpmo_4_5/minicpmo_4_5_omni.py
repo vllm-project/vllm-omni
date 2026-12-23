@@ -234,6 +234,26 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         additional_config = getattr(vllm_config, "additional_config", None) or {}
         self.model_stage = vllm_config.model_config.model_stage
         is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
+        early_cpu_preprocessing = additional_config.get("minicpmo_duplex_early_cpu_preprocessing", False)
+        if not isinstance(early_cpu_preprocessing, bool):
+            raise ValueError("minicpmo_duplex_early_cpu_preprocessing must be a boolean")
+        self._duplex_early_cpu_preprocessing = False
+        if early_cpu_preprocessing:
+            if self.model_stage == "llm" and is_duplex:
+                from vllm.v1.executor import Executor
+                from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+                self._duplex_early_cpu_preprocessing = issubclass(Executor.get_class(vllm_config), UniProcExecutor)
+                if not self._duplex_early_cpu_preprocessing:
+                    logger.warning_once(
+                        "minicpmo_duplex_early_cpu_preprocessing requires UniProcExecutor. "
+                        "Using scheduled CPU frame preparation instead."
+                    )
+            else:
+                logger.warning_once(
+                    "minicpmo_duplex_early_cpu_preprocessing applies only to the MiniCPM-o 4.5 "
+                    "native-duplex Thinker (model_stage='llm', session_mode='duplex'); ignoring option."
+                )
         self._colocated_npu_duplex = False
         if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
             if has_colocated_npu_duplex_placement(additional_config):
@@ -397,7 +417,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
                 helper = self._duplex_data_plane_helper()
-            if self._colocated_npu_duplex:
+            if (self._colocated_npu_duplex or self._duplex_early_cpu_preprocessing) and helper._vision_prefetch_workers:
                 self.early_input_prefetch = helper.prefetch_vision_cpu
 
     @property
@@ -827,7 +847,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     tensor = tensor.clone()
                 state.pending_window_unit.embeds = [tensor]
                 state.pending_window_unit.token_ids = ids
-                state.replay_inputs[seq] = (list(state.window_units), start, ids, tensor)
+                lengths = tuple(duplex.get("runtime_config", {}).get("duplex_tool_frame_lengths", ()))
+                state.replay_inputs[seq] = (
+                    list(state.window_units),
+                    start,
+                    ids,
+                    tensor,
+                    lengths,
+                    list(state.archived_tools),
+                )
                 state.replay_samples[seq] = (list(state.generated_tokens), [])
                 if len(state.replay_samples) > 2:
                     del state.replay_samples[min(state.replay_samples)]
@@ -992,6 +1020,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             "track_playback_history": "playback_rollback_floor_seq" in duplex,
             "stage0_window": window if isinstance(window, dict) else None,
             "text_token_ids": text_token_ids if isinstance(text_token_ids, list) else None,
+            "tool_frame_lengths": tuple(runtime_config.get("duplex_tool_frame_lengths", ()))
+            if isinstance(runtime_config, dict)
+            else (),
             "prepend_text_token_ids": prepend_ids,
         }
 
@@ -1008,6 +1039,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             model_path=model_path,
             device=device,
             colocated_npu_duplex=getattr(self, "_colocated_npu_duplex", False),
+            early_cpu_preprocessing=getattr(self, "_duplex_early_cpu_preprocessing", False),
         )
         self._minicpmo45_duplex_data_plane_helper = helper
         return helper

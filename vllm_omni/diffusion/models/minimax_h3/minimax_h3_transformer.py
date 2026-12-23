@@ -170,8 +170,8 @@ def _reference_kv_video_layout(
 ) -> VideoTokenLayout | None:
     """Keep complete reference-video spans in the cached K/V prefix.
 
-    Q has only target rows. Images, partial video spans, and other context
-    retain their existing dense protection because they have no K/V video span.
+    Q has only target rows. Complete image spans retain their sparse geometry
+    after moving to the cached prefix.
     """
     if compact is None:
         return None
@@ -190,9 +190,21 @@ def _reference_kv_video_layout(
         VideoTokenSpan(start=span.start + reference_rows, latent_grid=span.latent_grid, role=span.role)
         for span in compact.video_spans
     )
+    images = []
+    for span in original.image_spans:
+        first = bisect_left(positions, span.start)
+        end = span.start + span.length
+        removed = bisect_left(positions, end) - first
+        if removed == span.length:
+            images.append(replace(span, start=first))
+        elif removed == 0:
+            images.append(replace(span, start=reference_rows + span.start - first))
+        else:
+            raise ValueError("reference KV must cover either all or none of an image span")
     return VideoTokenLayout(
         used_len=compact.used_len + reference_rows,
         video_spans=tuple(sorted(spans, key=lambda span: span.start)),
+        image_spans=tuple(sorted(images, key=lambda span: span.start)),
     )
 
 
@@ -1055,6 +1067,11 @@ class MiniMaxH3DiTModel(nn.Module):
             online_checkpoint=online_adaln,
         )
         self.od_config = od_config
+        self._use_input_exchange = False
+        if current_omni_platform.is_npu() and quant_config is not None and not conflicting_offload:
+            from .npu.sp_input_exchange import supports_input_exchange
+
+            self._use_input_exchange = supports_input_exchange(od_config, quant_config.get_name())
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
             from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import MiniMaxH3CachedAdapter
 
@@ -1656,7 +1673,10 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_embed, _ = self.audio_patch_proj(audio_rows)
 
         text_embed = None if refined_text is None or attention_layout is not None else refined_text.rows
-        if text_embed is None:
+        if text_embed is None and text_embeddings_selected.shape[0] == 0:
+            # A document without text rows: its condition K/V come from a cache.
+            text_embed = torch.empty((0, self.hidden_size), device=device, dtype=_BF16_DTYPE)
+        elif text_embed is None:
             text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
             text_embed, _ = self.condition_proj(text_rows)
             text_embed = self.token_refiner(
@@ -2016,16 +2036,18 @@ class MiniMaxH3DiTModel(nn.Module):
             block_video_layout = None
             if video_layout is not None:
                 if not hasattr(reference_kv_state, "_compact_video_layout"):
-                    reference_kv_state._compact_video_layout = _compact_reference_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        block_max_seqlen,
-                    )
+                    positions = reference_kv_state.global_reference_positions
+                    permutation = video_layout.rf_permutation
+                    if permutation:
+                        physical = positions.tolist()
+                        positions = torch.tensor(sorted(permutation[row] for row in physical), dtype=torch.long)
+                    compact_layout = _compact_reference_video_layout(video_layout, positions, block_max_seqlen)
                     reference_kv_state._reference_kv_video_layout = _reference_kv_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        reference_kv_state._compact_video_layout,
+                        video_layout, positions, compact_layout
                     )
+                    if compact_layout is not None and permutation:
+                        compact_layout = replace(compact_layout, pre_rearranged=True, rf_permutation=permutation)
+                    reference_kv_state._compact_video_layout = compact_layout
                 block_video_layout = reference_kv_state._compact_video_layout
 
         control_scale = float(kwargs.get("control_context_scale", 1.0))
@@ -2068,6 +2090,25 @@ class MiniMaxH3DiTModel(nn.Module):
             self.adaln_cache.prepare(t_emb, key=key)
 
         last_block = len(self.blocks) - 1
+        exchange = None
+        if getattr(self, "_use_input_exchange", False):
+            from vllm.distributed.parallel_state import get_tp_group
+
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            from .npu.sp_input_exchange import InputExchange
+
+            exchange = InputExchange.for_request(
+                block_rope,
+                packed_total=block_packed_total,
+                num_requests=num_requests,
+                has_reference=reference_kv_state is not None or reference_isolation is not None,
+                has_control=control_rows is not None,
+                has_vdn=vdn_window is not None,
+            )
+            exchange = InputExchange.agree(
+                exchange, self.blocks, hidden, get_sp_group().ulysses_group, get_tp_group().device_group
+            )
         handover = {}
         for block_index, block in enumerate(self.blocks):
             defer_gate = block_index < last_block and block_index not in hints
@@ -2087,6 +2128,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
                 **handover,
+                **({"input_exchange": exchange} if exchange is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )

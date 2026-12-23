@@ -69,6 +69,7 @@ _TOOL_CALL_ERROR_CODES = frozenset(
 )
 
 __all__ = [
+    "AUDIO_DELTA_TYPES",
     "DUPLEX_FIRST_UNIT_MS",
     "DUPLEX_UNIT_MS",
     "PCM16_BYTES_PER_SAMPLE",
@@ -204,12 +205,12 @@ class DuplexSessionClosedError(DuplexClientError):
 # ---------------------------------------------------------------------------
 # Configuration
 
-_BYTES_PER_SAMPLE = {"pcm16": 2, "pcm_f32le": 4}
+_BYTES_PER_SAMPLE = {"pcm16": 2, "pcm_f32le": 4, "g711_ulaw": 1, "g711_alaw": 1}
 
 
 @dataclass(frozen=True)
 class AudioFormat:
-    """One PCM wire format: encoding name plus sample rate."""
+    """One wire audio format: encoding name plus sample rate."""
 
     encoding: str
     sample_rate_hz: int
@@ -511,7 +512,7 @@ _EVENT_TYPES: dict[str, type[DuplexEvent]] = {
     "error": ErrorEvent,
 }
 
-_AUDIO_DELTA_TYPES = frozenset(name for name, event_cls in _EVENT_TYPES.items() if event_cls is AudioDelta)
+AUDIO_DELTA_TYPES = frozenset(name for name, event_cls in _EVENT_TYPES.items() if event_cls is AudioDelta)
 
 _FATAL_RESUME_CODES = frozenset(
     {
@@ -1599,6 +1600,7 @@ class EventCollector:
         self.response_ids: list[str] = []
         self.output_sample_rate_hz = 24_000
         self.client_appends: list[ClientAppendStamp] = []
+        self.commit_sent_at_s: float | None = None
         self._append_sent_at_s: list[float] = []
         self._response_created_at_s: dict[str, float] = {}
 
@@ -1656,13 +1658,14 @@ class EventCollector:
         if stored_event.get("type") == "response.created" and response_id and response_id not in self.response_ids:
             self.response_ids.append(response_id)
             self._response_created_at_s[response_id] = received_at
-        if stored_event.get("type") in _AUDIO_DELTA_TYPES:
+        if stored_event.get("type") in AUDIO_DELTA_TYPES:
             chunk = wrapped.audio
             if chunk and response_id:
                 self.response_audio.setdefault(response_id, []).append(chunk)
             sample_rate_hz = wrapped.sample_rate_hz
             if sample_rate_hz:
                 self.output_sample_rate_hz = sample_rate_hz
+            stored_event["_client_pcm_bytes"] = len(chunk) if chunk else 0
 
     def count(self, event_type: str) -> int:
         return sum(event.get("type") == event_type for event in self.events)
@@ -1758,7 +1761,7 @@ class EventCollector:
                 and first_text_received_at_s is None
             ):
                 first_text_received_at_s = received_at_s
-            if event.get("type") not in _AUDIO_DELTA_TYPES:
+            if event.get("type") not in AUDIO_DELTA_TYPES:
                 continue
             delta = event.get("delta") or event.get("audio")
             if not isinstance(delta, str) or not delta:
@@ -1849,7 +1852,7 @@ class EventCollector:
             if event_request_metrics is not None:
                 response_request_metrics.update(event_request_metrics)
 
-            if event.get("type") not in _AUDIO_DELTA_TYPES:
+            if event.get("type") not in AUDIO_DELTA_TYPES:
                 continue
             delta = event.get("delta") or event.get("audio")
             if not isinstance(delta, str) or not delta:
