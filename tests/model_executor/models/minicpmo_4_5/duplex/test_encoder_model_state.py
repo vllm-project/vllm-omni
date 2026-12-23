@@ -18,8 +18,8 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
+from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderRequestError
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_model_state import MiniCPMOEncoderModelState
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import EncoderRequestError
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
@@ -54,8 +54,9 @@ def state(monkeypatch):
     model.embed_input_ids = Mock(side_effect=lambda ids, **_: torch.zeros(len(ids), 2))
     state = MiniCPMOEncoderModelState.__new__(MiniCPMOEncoderModelState)
     state.model = model
+    state.device = torch.device("cpu")
     state.encoder_cache = EncoderCache()
-    state.encoder_runner = EncoderRunner(model, 8, 2, state.encoder_cache, torch.float32, torch.device("cpu"))
+    state.encoder_runner = EncoderRunner(model, 8, 2, state.encoder_cache, torch.float32, state.device)
     state.supports_mm_inputs = True
     state.mm_pruner = state.prompt_embeds_state = None
     state.has_preprocess = False
@@ -153,7 +154,7 @@ def test_unexpected_model_error_is_not_suppressed(state):
 
 
 def test_rejected_chat_batch_is_split_but_transport_failure_is_not_retried(state):
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_transport import EncoderBatchRejectedError
+    from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderBatchRejectedError
 
     rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
     rpc.side_effect = [
@@ -169,6 +170,7 @@ def test_rejected_chat_batch_is_split_but_transport_failure_is_not_retried(state
     state.prepare_inputs_embeds({"bad": [0], "good": [0]}, batch, None)
     state.run_preprocess(batch, {})
     assert state.get_request_errors()[0].tolist() == [True, False]
+    assert state.get_request_errors()[1] == {"bad": "bad image"}
     assert set(cache.encoder_outputs) == {"good"}
     assert rpc.call_count == 3
 
@@ -199,3 +201,18 @@ def test_chat_failure_preserves_duplex_errors_and_skips_future_media(state, monk
     assert mask.tolist() == [True, True, False]
     assert reasons == {"chat": "image failed", "duplex": "audio failed"}
     rpc.assert_called_once()
+
+
+def test_split_retry_reports_transport_failure_to_shared_media_and_stops(state):
+    from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderBatchRejectedError
+
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.side_effect = [EncoderBatchRejectedError("batch"), [torch.ones(1, 2)], EncoderRequestError("timeout")]
+    for name in ("good", "slow", "later"):
+        state.encoder_cache.add_request(name, [_image(name)])
+    state.encoder_cache.add_request("shared", [replace(_image("slow"), data=None)])
+    batch = _batch("good", "slow", "shared", "later")
+    state.prepare_inputs_embeds({"good": [0], "slow": [0], "later": [0]}, batch, None)
+    state.run_preprocess(batch, {})
+    assert state.get_request_errors()[1] == {"slow": "timeout", "shared": "timeout", "later": "batch"}
+    assert rpc.call_count == 3

@@ -426,6 +426,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 self.early_input_prefetch = helper.prefetch_vision_cpu
             if external_encoder and getattr(helper, "pipelines_audio", False) is True:
                 self.input_ready = helper.input_ready
+                self.input_defer_seconds = helper.input_defer_seconds
                 self.flush_encoder_inputs = helper.flush_encoder_inputs
 
     @property

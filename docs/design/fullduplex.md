@@ -78,6 +78,12 @@ external encoders must match the Thinker's model, revision and dtype. The
 revision check uses the resolved commit when available, so a moving branch
 cannot silently pair different checkpoints.
 
+The internal `model_executor/common/duplex/encoder` package owns the ordered
+socket and tensor transport, managed process lifetime and V1 request loop.
+The model supplies its child entry point, handshake capabilities, tensor
+layout, row estimates, session cleanup and batching policy. The shared
+transport treats the operation and model metadata as opaque.
+
 Each encoder runs
 vLLM V1's encoder-only EngineCore, scheduler, MMEncoderModelRunner and
 an EC producer. The unsharded audio and vision towers live
@@ -97,6 +103,9 @@ startup. A timed-out or broken socket invalidates only its own connection.
 Stateless work can try another replica. An interrupted audio batch fails without replay because
 the encoder may already have advanced its cache. New requests reconnect
 to the same configured endpoint. They cannot recover the lost history.
+The client admits only continuations whose first chunk succeeded on that
+connection. It reports lost histories per row before sending a foreground
+or prefetched batch, so other sessions can start or continue normally.
 E drops audio history for rejected batches, including failures before
 scheduler admission. On shutdown the Thinker interrupts pending RPCs
 before joining its workers, stopping the managed E and freeing IPC memory.
@@ -105,7 +114,8 @@ Ordinary multimodal chat requests can share a duplex Thinker. Each chat
 multimodal batch reserves E's full token budget so it runs alone in an encoder
 step while duplex media waits for the next step. When E
 explicitly rejects a stateless batch, the worker retries each request
-separately. Transport failures skip that retry. The worker reports errors
+separately. Split failures follow the media identifier, including shared
+cache references. A transport failure stops further retries. The worker reports errors
 for the rows that need missing media,
 including requests sharing a cache key. Other rows retain their embeddings.
 A later request can supply fresh inputs for an unpopulated cache entry.
@@ -123,7 +133,7 @@ boundaries. This happens before the Thinker's duplex prefill because it builds
 the language input from the returned embeddings. See the
 [launch commands](../serving/full_duplex_api.md#run-independent-minicpm-o-encoder-engines).
 
-The managed encoder uses `MiniCPMOIPCConnector` by default. Stage 0 owns
+The managed encoder uses `EncoderIPCConnector` by default. Stage 0 owns
 separate CUDA IPC buffers for scheduled requests and background vision.
 The producer matches each scheduled cache key to its channel, waits on the
 input event and records an output event before replying. Stage 0 copies the
@@ -135,7 +145,8 @@ while other requests run. The update retains its place in vLLM's waiting
 queue and its KV ownership. At each admission attempt PD checks for completed
 work; when [local P/D phase rotation](#local-pd-phase-rotation) is also
 enabled, deferred updates stay out of prefill rotation so decode steps keep
-running instead of taking an empty step. After 40 ms from the segment's first
+running instead of taking an empty step. Holding decode for a ready follower
+preserves the earlier deferral through admission. After 40 ms from the segment's first
 deferral, or whenever PD has no runnable active work, prefill joins any
 unfinished work directly. This bounds deliberate deferral at scheduling
 opportunities. Consumers wait on CUDA events on their own stream.

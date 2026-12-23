@@ -2937,6 +2937,7 @@ def test_encoder_wait_is_bounded_with_busy_or_idle_pd(route_scheduler_factory, a
     waiting.model_intermediate_buffer = {"duplex": {"seq": 1}}
     scheduler.add_request(waiting)
     scheduler.input_ready = MagicMock(return_value=False)
+    scheduler.input_defer_seconds = 0.070
     scheduler.flush_encoder_inputs = MagicMock()
     step = scheduler.schedule()
     scheduler.flush_encoder_inputs.assert_called_once_with()
@@ -2944,14 +2945,14 @@ def test_encoder_wait_is_bounded_with_busy_or_idle_pd(route_scheduler_factory, a
     scheduler.input_ready.assert_called_once_with("prefill", waiting.model_intermediate_buffer)
     assert list(scheduler.waiting) == [waiting]
     _complete_route_step(scheduler, step)
-    clock.monotonic.return_value = 1.025
+    clock.monotonic.return_value = 1.050
     step = scheduler.schedule()
     assert set(step.num_scheduled_tokens) == {"decode"}
     _complete_route_step(scheduler, step)
     if admit == "idle":
         scheduler.finish_requests(["decode"], RequestStatus.FINISHED_ABORTED)
     elif admit == "deadline":
-        clock.monotonic.return_value = 1.041
+        clock.monotonic.return_value = 1.071
     else:
         scheduler.input_ready.return_value = True
     step = scheduler.schedule()
@@ -2959,7 +2960,7 @@ def test_encoder_wait_is_bounded_with_busy_or_idle_pd(route_scheduler_factory, a
     assert scheduler.input_ready.call_count == (3 if admit == "ready" else 2)
 
 
-@pytest.mark.parametrize("admit", ["ready", "deadline"])
+@pytest.mark.parametrize("admit", ["ready", "deadline", "follower"])
 def test_pd_rotation_defers_pending_encoder_without_empty_step(route_scheduler_factory, admit, monkeypatch):
     from vllm_omni.core.sched import omni_ar_scheduler
     from vllm_omni.core.sched.pd_rotation import LocalPDRotator
@@ -2977,7 +2978,21 @@ def test_pd_rotation_defers_pending_encoder_without_empty_step(route_scheduler_f
     waiting.model_intermediate_buffer = {"duplex": {"seq": 1}}
     scheduler.add_request(waiting)
     scheduler.input_ready = MagicMock(return_value=False)
+    scheduler.input_defer_seconds = 0.040
     scheduler.flush_encoder_inputs = MagicMock()
+
+    if admit == "follower":
+        scheduler.max_num_active_reqs = 2
+        scheduler._pd_rotator.decode_next = False
+        follower = _route_request("ready", max_tokens=2, resumable=True)
+        follower.model_intermediate_buffer = {"duplex": {"seq": 2}}
+        scheduler.add_request(follower)
+        scheduler.input_ready.side_effect = lambda rid, _: rid == "ready"
+        step = scheduler.schedule()
+        assert set(step.num_scheduled_tokens) == {"ready"}
+        assert list(scheduler.waiting) == [waiting]
+        assert not scheduler._pd_rotator.deferred_inputs
+        return
 
     # Even on a prefill turn (decode_next=False), an encoder-deferred waiting
     # request stays out of rotation so decode runs instead of a 0-token step.

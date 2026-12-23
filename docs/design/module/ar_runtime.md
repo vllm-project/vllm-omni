@@ -178,6 +178,9 @@ local KV capacity including the watermark for the first prefill chunk (plus
 speculative padding/lookahead) and, when full-input reservation is enabled,
 the full input. AR generation coalescing runs ahead of rotation on combined
 prefill/decode readiness. Deferred requests retain queue and KV ownership.
+An in-process input readiness provider supplies its own deferral budget.
+MiniCPM-o uses 40 ms per segment. Rotation preserves skipped waiting rows
+during admission even when it temporarily holds every runnable decode.
 The rotator restores their eligibility and admission limits in `finally` and
 commits the next phase preference only when scheduling succeeds.
 See [the duplex design](../fullduplex.md#local-pd-phase-rotation) and the

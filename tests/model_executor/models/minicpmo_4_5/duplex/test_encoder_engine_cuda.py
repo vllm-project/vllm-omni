@@ -15,14 +15,14 @@ from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.model_executor.common.duplex.encoder.engine import EncoderIPCConnector
+from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderRequestError
+from vllm_omni.model_executor.common.duplex.encoder.transport import _capture_encoder_work, _receive
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import _Endpoint
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
     MiniCPMODuplexEncoder,
-    MiniCPMOIPCConnector,
     _EncoderServer,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_transport import _capture_encoder_work, _receive
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import EncoderRequestError
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
 
@@ -57,7 +57,7 @@ class _EchoRuntime:
 
 
 class _FakeEngine:
-    def __init__(self, model: MiniCPMODuplexEncoder, connector: MiniCPMOIPCConnector, mc):
+    def __init__(self, model: MiniCPMODuplexEncoder, connector: EncoderIPCConnector, mc):
         self.model = model
         self.connector = connector
         self.requests: list[Any] = []
@@ -96,7 +96,7 @@ def _run_encoder_server(directory: str, owner_sock: socket.socket) -> None:
         ec_role="ec_producer",
         ec_connector_extra_config={"shared_storage_path": directory},
     )
-    connector = MiniCPMOIPCConnector(
+    connector = EncoderIPCConnector(
         SimpleNamespace(model_config=None, ec_transfer_config=transfer), ECConnectorRole.WORKER
     )
     model = MiniCPMODuplexEncoder.__new__(MiniCPMODuplexEncoder)

@@ -1132,7 +1132,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
                         {"max_num_seqs": 1, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.15},
                     )
                 logger.info(
-                    "MiniCPM-o CUDA duplex: early CPU preprocessing=%s, P/D rotation=%s, managed encoder=%s",
+                    "MiniCPM-o CUDA duplex: configured early CPU preprocessing=%s, P/D rotation=%s, managed encoder=%s",
                     extra["minicpmo_duplex_early_cpu_preprocessing"],
                     extra["minicpmo_duplex_split_prefill_decode"],
                     extra.get("duplex_encoder_config") is not None,

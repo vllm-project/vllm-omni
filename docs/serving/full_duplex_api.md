@@ -209,11 +209,20 @@ The managed encoder uses `max_num_seqs=1`, `max_num_batched_tokens=16384`
 and `gpu_memory_utilization=0.15`. One encoder request can batch multiple
 sessions. Explicit `duplex_encoder_endpoints` selects external encoders.
 Set `duplex_encoder_config` to `null` to keep both towers inside the Thinker.
-Each setting can be changed independently. To disable all three, append
+The placement log shows the configured early CPU preprocessing flag. A
+managed or external encoder can still prefetch frames when that flag is
+`false` and workers are available. For scheduled-only CPU preparation on
+CUDA, use integrated encoding and set the flag to `false`. To disable all
+three defaults, append
 
 ```bash
 --stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":null,"minicpmo_duplex_early_cpu_preprocessing":false,"minicpmo_duplex_split_prefill_decode":false}}}'
 ```
+
+The managed child inherits Stage 0's packed vision, fused layer, vision
+batch size, resampler limit, audio batching and tower attention settings.
+An explicit engine attention setting takes precedence for vision. Packed
+vision defaults to enabled when unset. The encoder-only child runs eagerly.
 
 An explicit `"duplex_encoder_config": {}` selects the underlying E engine
 defaults shown below. A partial object also uses these values for omitted keys.

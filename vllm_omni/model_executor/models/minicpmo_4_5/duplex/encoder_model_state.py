@@ -4,15 +4,12 @@
 
 from dataclasses import replace
 
-import torch
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
+from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderBatchRejectedError, EncoderRequestError
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-
-from .encoder_transport import EncoderBatchRejectedError
-from .stage0 import EncoderRequestError
 
 
 class MiniCPMOEncoderModelState(OmniModelState):
@@ -127,6 +124,7 @@ class MiniCPMOEncoderModelState(OmniModelState):
         elif not inputs:
             return super().prepare_inputs_embeds(inputs, input_batch, req_states)
 
+        retry_errors: dict[str, str] = {}
         reason = "Missing MiniCPM-o encoder input after an earlier failure"
         if inputs:
             try:
@@ -137,14 +135,20 @@ class MiniCPMOEncoderModelState(OmniModelState):
                     for req_id, indices in inputs.items():
                         try:
                             self.execute_mm_encoder({req_id: indices})
-                        except EncoderBatchRejectedError:
-                            continue
-                        except EncoderRequestError:
-                            break
+                        except EncoderRequestError as retry:
+                            features = self.encoder_cache.mm_features[req_id]
+                            for index in indices:
+                                retry_errors[features[index].identifier] = str(retry)
+                            if not isinstance(retry, EncoderBatchRejectedError):
+                                break
                 self._record_missing_keys(inputs)
 
         if self._prune_missing_keys():
-            self._encoder_errors = {row: reason for row, _, _ in self._missing_features(input_batch)}
+            self._encoder_errors = {}
+            for row, _, feature in self._missing_features(input_batch):
+                self._encoder_errors.setdefault(row, reason)
+                if feature.identifier in retry_errors:
+                    self._encoder_errors[row] = retry_errors[feature.identifier]
         return super().prepare_inputs_embeds({}, self._without_failed_media(input_batch), req_states)
 
     def gather_mm_embeddings(self, input_batch, draft_lookahead=0):
@@ -153,12 +157,5 @@ class MiniCPMOEncoderModelState(OmniModelState):
     def run_preprocess(self, input_batch, model_inputs, *args, **kwargs):
         super().run_preprocess(input_batch, model_inputs, *args, **kwargs)
         if self._encoder_errors:
-            if self._preprocess_error is None:
-                self._preprocess_error = (
-                    torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=input_batch.input_ids.device),
-                    {},
-                )
-            mask, reasons = self._preprocess_error
             for row, reason in self._encoder_errors.items():
-                mask[row] = True
-                reasons[input_batch.req_ids[row]] = reason
+                self._record_request_error(input_batch, row, reason)

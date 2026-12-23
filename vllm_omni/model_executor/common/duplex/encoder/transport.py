@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Shared Unix socket, EC connector, and CUDA IPC transport for MiniCPM-o duplex encoders."""
+"""Shared Unix socket, EC connector, and CUDA IPC transport for duplex encoders."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import socket
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -32,14 +32,13 @@ from vllm.logger import init_logger
 
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniMsgpackDecoder, OmniMsgpackEncoder
 
-from .stage0 import EncoderRequestError
+from .errors import EncoderBatchRejectedError, EncoderRequestError
 
 logger = init_logger(__name__)
 
 _codec_local = threading.local()
-_dispatch_spans: ContextVar[list[tuple[int, int]] | None] = ContextVar("minicpmo_encoder_dispatch", default=None)
+_dispatch_spans: ContextVar[list[tuple[int, int]] | None] = ContextVar("encoder_dispatch", default=None)
 
-_DEFAULT_ENCODER_TOKEN_BUDGET = 16384
 _RPC_TIMEOUT_S = 10.0
 _RELEASE_TIMEOUT_S = 1
 _IPC_BUFFER_BYTES = 16 * 1024 * 1024
@@ -57,10 +56,6 @@ def _capture_encoder_work(enabled: bool) -> Iterator[list[tuple[int, int]] | Non
         yield spans
     finally:
         _dispatch_spans.reset(token)
-
-
-class EncoderBatchRejectedError(EncoderRequestError):
-    """The encoder replied with a batch error and the channel is still usable."""
 
 
 def _encoder_revision(revision: str | None) -> str | None:
@@ -86,12 +81,12 @@ def _check_socket_directory(path: Path) -> None:
 
 def _ec_temp_dir(root: str | None = None) -> tempfile.TemporaryDirectory[str]:
     if root is not None:
-        return tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir=root)
+        return tempfile.TemporaryDirectory(prefix="omni-ec-", dir=root)
     try:
-        return tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir="/dev/shm")
+        return tempfile.TemporaryDirectory(prefix="omni-ec-", dir="/dev/shm")
     except OSError as exc:
-        logger.warning("MiniCPM-o encoder falling back from /dev/shm to system temp dir: %s", exc)
-        return tempfile.TemporaryDirectory(prefix="minicpmo-ec-")
+        logger.warning("Encoder falling back from /dev/shm to system temp dir: %s", exc)
+        return tempfile.TemporaryDirectory(prefix="omni-ec-")
 
 
 def _connector(directory: str, role: str):
@@ -106,7 +101,7 @@ def _set_remaining_timeout(channel: socket.socket, deadline: float | None) -> No
     if deadline is not None:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("MiniCPM-o encoder RPC timed out")
+            raise TimeoutError("Encoder RPC timed out")
         channel.settimeout(remaining)
 
 
@@ -126,7 +121,7 @@ def _receive(channel: socket.socket, deadline: float | None = None):
             _set_remaining_timeout(channel, deadline)
             count = channel.recv_into(remaining)
             if not count:
-                raise EOFError("MiniCPM-o encoder channel closed during receive")
+                raise EOFError("Encoder channel closed during receive")
             remaining = remaining[count:]
         return data
 
@@ -162,48 +157,50 @@ def _cuda_ipc_buffer(device, *, handle=None):
         except (RuntimeError, OSError) as exc:
             lib.cudaGetLastError()
             resources.close()
-            logger.warning("MiniCPM-o encoder using tmpfs EC after CUDA IPC setup failure: %s", exc)
+            logger.warning("Encoder using tmpfs EC after CUDA IPC setup failure: %s", exc)
             buffer, handle = None, None
         yield buffer, handle
 
 
-def _stage_vision_inputs(frames, buffer, host_stage: torch.Tensor | None = None):
-    """Copy host patches into the idle output slot before handing it to the encoder."""
-    pixels, layout = tree_flatten([frame["pixel_values"] for frame in frames])
-    if not pixels or not all(isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in pixels):
+@dataclass
+class IpcInputs:
+    """A model supplies the wire operation, CPU tensor views and opaque layout."""
+
+    operation: str
+    tensors: list[torch.Tensor]
+    metadata: tuple
+
+
+def stage_tensors(tensors: list[torch.Tensor], buffer: torch.Tensor, host_stage: torch.Tensor | None = None):
+    """Stage homogeneous CPU tensors into the idle slot in one H2D copy."""
+    if not tensors or not all(isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in tensors):
         return None
-    dtype = pixels[0].dtype
-    if any(t.dtype != dtype for t in pixels) or sum(t.nbytes for t in pixels) > buffer.numel():
+    dtype = tensors[0].dtype
+    if any(t.dtype != dtype for t in tensors) or sum(t.nbytes for t in tensors) > buffer.numel():
         return None
-    shapes = [t.shape for t in pixels]
-    sizes = [t.numel() for t in pixels]
+    shapes = [t.shape for t in tensors]
+    sizes = [t.numel() for t in tensors]
     total = sum(sizes)
     if host_stage is not None and host_stage.numel() >= buffer.numel():
         staged = host_stage.view(dtype)[:total]
         offset = 0
-        for tensor, size in zip(pixels, sizes, strict=True):
+        for tensor, size in zip(tensors, sizes, strict=True):
             if size:
                 staged[offset : offset + size].view(tensor.shape).copy_(tensor)
             offset += size
         buffer.view(dtype)[:total].copy_(staged, non_blocking=True)
-    elif len(pixels) == 1:
-        buffer.view(dtype)[:total].view(shapes[0]).copy_(pixels[0])
+    elif len(tensors) == 1:
+        buffer.view(dtype)[:total].view(shapes[0]).copy_(tensors[0])
     else:
-        flat = torch.cat([p.reshape(-1) for p in pixels])
+        flat = torch.cat([p.reshape(-1) for p in tensors])
         buffer.view(dtype)[:total].copy_(flat)
-    return str(dtype).removeprefix("torch."), shapes, treespec_dumps(layout), [f["tgt_sizes"] for f in frames]
+    return str(dtype).removeprefix("torch."), shapes
 
 
-def _mapped_vision_inputs(descriptor, buffer):
-    dtype, shapes, layout, targets = descriptor
+def mapped_tensors(dtype: str, shapes, buffer: torch.Tensor) -> list[torch.Tensor]:
     sizes = [prod(shape) for shape in shapes]
     views = buffer.view(getattr(torch, dtype))[: sum(sizes)].split(sizes)
-    pixels = tree_unflatten([v.view(s) for v, s in zip(views, shapes, strict=True)], treespec_loads(layout))
-    return [{"pixel_values": p, "tgt_sizes": t} for p, t in zip(pixels, targets, strict=True)]
-
-
-def _audio_rows(features) -> int:
-    return (features["audio_features"].shape[-1] + 3) // 4
+    return [v.view(s) for v, s in zip(views, shapes, strict=True)]
 
 
 def _pack_embeddings(output):
@@ -230,7 +227,7 @@ def _consume(connector, directory, descriptor, ipc_buffer=None, *, record_stream
         try:
             packed = ipc_buffer.view(dtype)[:count].view(shape).clone()
         except torch.OutOfMemoryError as exc:
-            raise EncoderRequestError("Failed to copy MiniCPM-o encoder embeddings") from exc
+            raise EncoderRequestError("Failed to copy encoder embeddings") from exc
         if record_stream is not None:
             packed.record_stream(record_stream)
     else:
@@ -241,17 +238,17 @@ def _consume(connector, directory, descriptor, ipc_buffer=None, *, record_stream
 
 def _load_ec_batch(connector, directory, key, rows):
     if not isinstance(key, str) or len(key) != 32 or any(c not in "0123456789abcdef" for c in key):
-        raise EncoderRequestError("Invalid MiniCPM-o EC key")
+        raise EncoderRequestError("Invalid encoder EC key")
     metadata = ECExampleConnectorMetadata()
     metadata.add_mm_data(MMMeta.make_meta(key, sum(r for r in rows if r is not None)))
-    cache = {}
+    cache: dict[str, torch.Tensor] = {}
     connector.bind_connector_metadata(metadata)
     try:
         connector.start_load_caches(cache)
         return cache[key]
     except (KeyError, OSError, SafetensorError, torch.OutOfMemoryError) as exc:
-        logger.exception("MiniCPM-o failed to read encoder embeddings")
-        raise EncoderRequestError("Failed to read MiniCPM-o encoder embeddings") from exc
+        logger.exception("Encoder failed to read encoder embeddings")
+        raise EncoderRequestError("Failed to read encoder embeddings") from exc
     finally:
         connector.clear_connector_metadata()
         shutil.rmtree(Path(directory) / key, ignore_errors=True)
@@ -333,24 +330,25 @@ class _Channel:
         if self.slot is not None and self.slot.stream is not None:
             self.slot.received.wait(self.slot.stream)
         if not ok:
-            logger.error("MiniCPM-o encoder request failed:\n%s", result)
-            raise EncoderBatchRejectedError("MiniCPM-o encoder request failed")
+            logger.error("Encoder request failed:\n%s", result)
+            raise EncoderBatchRejectedError(str(result) or "Encoder request failed")
         return result
 
-    def call(self, operation, payload):
+    def call(self, operation: str, payload, *, prepare_ipc: Callable[..., IpcInputs] | None = None):
         with self.lock:
             if self.sock.fileno() < 0:
-                raise OSError("MiniCPM-o encoder channel is closed")
+                raise OSError("Encoder channel is closed")
             slot = self.slot
             if slot is not None and slot.stream is not None:
                 with slot.stream:
-                    if operation == "vision":
+                    if prepare_ipc is not None:
+                        inputs = prepare_ipc(payload)
                         if slot.host_stage is not None:
                             slot.sent.synchronize()
-                        descriptor = _stage_vision_inputs(payload, slot.buffer, slot.host_stage)
+                        descriptor = stage_tensors(inputs.tensors, slot.buffer, slot.host_stage)
                         if descriptor is not None:
-                            operation, payload = "vision_ipc", descriptor
-                            logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
+                            operation, payload = inputs.operation, (*descriptor, *inputs.metadata)
+                            logger.info_once("Encoder sending %s inputs via CUDA IPC", operation)
                     slot.sent.record()
             spans = _dispatch_spans.get()
             if spans is None:

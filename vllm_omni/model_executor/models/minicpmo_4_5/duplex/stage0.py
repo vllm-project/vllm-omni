@@ -24,6 +24,7 @@ from vllm.multimodal.image import open_image
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderRequestError
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -141,10 +142,6 @@ def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -
             pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name)
             _MINICPMO45_FRAME_POOLS[key] = pool
     return pool
-
-
-class EncoderRequestError(RuntimeError):
-    """The encoder failed a batch but can still serve other sessions."""
 
 
 class _UnrecoverableWindowError(RuntimeError):
