@@ -197,6 +197,7 @@ class SilenceContinuationScheduler(Protocol):
         expected_epoch: int | None,
         expected_model_turn_id: int | None,
         fast_path: bool = False,
+        ack_revision: int | None = None,
     ) -> bool: ...
 
 
