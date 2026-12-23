@@ -2237,7 +2237,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 update_info = {key: value for key, value in update_info.items() if key != "update_id"}
             try:
                 await self._weight_transfer_rpc("update_weights", (update_info,))
-                self._weight_chunk_received = True
+                is_ipc = any(key in update_info for key in ("ipc_handles", "ipc_handles_pickled", "ipc_handles_wire"))
+                if not is_ipc or update_info.get("names"):
+                    self._weight_chunk_received = True
             except BaseException as exc:
                 await self._fail_weight_update(
                     uncertain=isinstance(exc, (TimeoutError, WeightUpdateUnavailableError, asyncio.CancelledError))
@@ -2260,7 +2262,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     raise WeightUpdateConflictError("This update was committed with another weight version")
                 return {"outcome": "COMMITTED", "weight_version": version, "update_id": update_id}
             if not self._weight_chunk_received:
-                raise WeightUpdateConflictError("Cannot publish a weight update without a chunk")
+                raise WeightUpdateConflictError("Cannot publish a weight update without a nonempty chunk")
             version = str(weight_version) if weight_version is not None else ""
             if not version.strip():
                 version = self._committed_weight_version()

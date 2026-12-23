@@ -101,6 +101,13 @@ method can return `None`. Empty replies, explicit rejection, an error on any
 rank, or a changed participant set prevent publication. Replaying a committed
 finish with a different target version returns HTTP 409.
 
+An IPC session needs at least one acknowledged chunk with a tensor name.
+Packed continuations can carry bytes without starting another tensor.
+If no chunk named a tensor, the frontend returns HTTP 409 before dispatching
+the finish RPC. The session remains active and inference stays blocked.
+The owner can send the intended weights and retry finish, or abort and
+check the recovery status.
+
 Within one frontend lifetime, each version identifies a single publication.
 The frontend remembers the initial version and all versions published by
 named and anonymous sessions. Automatic assignment skips used versions.

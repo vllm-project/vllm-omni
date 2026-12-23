@@ -103,6 +103,12 @@ the lifetime of the frontend. If finish returns HTTP 409 for a reused version,
 keep generation paused. Retry finish with a fresh version for the same active
 session or abort and check recovery status. Do not resend the chunks.
 
+If no acknowledged IPC chunk named a tensor, finish also returns HTTP 409.
+Changing the version alone cannot resolve this conflict. Keep generation
+paused and send the intended tensors in the same session, then retry finish.
+Alternatively, abort and check readiness. A packed continuation can omit
+new names when it carries more bytes of a previously named tensor.
+
 After a lost HTTP response, query `GET /get_weight_version`. Check both the
 committed `weight_version` and `inference_ready` before resuming. A conflict
 returns HTTP 409. If `requires_recovery` is true, generation and new updates are

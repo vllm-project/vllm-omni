@@ -986,6 +986,37 @@ async def test_named_session_rejects_untagged_chunk_before_rpc():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("handles", [{"ipc_handles": []}, {"ipc_handles_pickled": "encoded"}, {"ipc_handles_wire": []}])
+async def test_empty_ipc_chunk_cannot_publish_version(handles):
+    from vllm_omni.errors import WeightUpdateConflictError
+
+    rpc = AsyncMock(return_value=[True])
+    omni = _omni_with_rpc(rpc)
+    await omni.start_weight_update("A")
+    await omni.update_weights({"update_id": "A", "names": [], "dtype_names": [], "shapes": [], **handles})
+
+    rpc.reset_mock()
+    with pytest.raises(WeightUpdateConflictError):
+        await omni.finish_weight_update("18", "A")
+    rpc.assert_not_awaited()
+    assert await omni.get_weight_version() == "0"
+    assert not omni.weight_transfer_status()["inference_ready"]
+
+
+@pytest.mark.asyncio
+async def test_packed_ipc_continuation_without_new_names_can_finish():
+    rpc = AsyncMock(return_value=[True])
+    omni = _omni_with_rpc(rpc)
+    await omni.init_weight_transfer_engine({"packed": True})
+    await omni.start_weight_update()
+    await omni.update_weights({"names": ["w"], "ipc_handles": {"gpu": ()}, "chunk_capacity": 256})
+    tail = {"names": [], "ipc_handles": {}, "last": True}
+    await omni.update_weights(tail)
+    rpc.assert_awaited_with(method="update_weights", args=(tail,), timeout=300.0, stage_ids=[0])
+    assert (await omni.finish_weight_update("18"))["weight_version"] == "18"
+
+
+@pytest.mark.asyncio
 async def test_version_reuse_keeps_new_owner_fenced_until_corrected():
     from vllm_omni.errors import WeightUpdateConflictError
 
