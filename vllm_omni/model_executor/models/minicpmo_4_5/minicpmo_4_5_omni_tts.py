@@ -15,6 +15,7 @@ Pipeline:
 from __future__ import annotations
 
 import random
+import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -915,11 +916,28 @@ class MiniCPMO45TalkerSampler(OmniSampler):
 
     def __init__(self, base_sampler, talker):
         super().__init__(base_sampler)
-        self.talker = talker
+        # Keep a weak reference back to the owning talker so dropping it
+        # releases both without waiting for cyclic GC. Fall back only for
+        # non-weakrefable test doubles (e.g., SimpleNamespace on Python < 3.12).
+        try:
+            self._talker_ref: weakref.ReferenceType[Any] | None = weakref.ref(talker)
+            self._talker_fallback: Any = None
+        except TypeError:
+            self._talker_ref = None
+            self._talker_fallback = talker
         # Per request id, a Torch generator built from sampling_params.seed
         # (None when unseeded). Re-admission after preemption or streaming-input
         # updates preserves the stream; only a finished request drops it.
         self._seeded_generators: dict[str, torch.Generator | None] = {}
+
+    @property
+    def talker(self) -> Any:
+        if self._talker_ref is not None:
+            talker = self._talker_ref()
+            if talker is None:
+                raise ReferenceError("MiniCPMO45TalkerSampler's talker has been collected")
+            return talker
+        return self._talker_fallback
 
     def add_request(self, req_idx: int, sampling_params: Any) -> None:
         req_id = self.req_states.index_to_req_id.get(req_idx)

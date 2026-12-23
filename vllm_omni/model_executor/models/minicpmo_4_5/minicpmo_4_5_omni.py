@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+import inspect
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -187,6 +189,22 @@ def _generator_rewind(generator: torch.Generator) -> Callable[[], None]:
 def _side_channel_column(chunks: dict[int, torch.Tensor], count: int) -> list[Any]:
     """The per-position slices a draw filled its side channel with, as one host read."""
     return torch.stack([chunks[position] for position in range(count)]).reshape(-1).tolist()
+
+
+def _without_owner(fn: Callable[..., Any], owner: object) -> Callable[..., Any]:
+    """Wrap a bound method of ``owner`` without holding a strong reference back to it."""
+    if getattr(fn, "__self__", None) is not owner:
+        return fn
+    method = weakref.WeakMethod(fn)
+
+    def _call(*args: Any, **kwargs: Any) -> Any:
+        bound = method()
+        if bound is None:
+            raise ReferenceError("The model that owns this hook was freed.")
+        return bound(*args, **kwargs)
+
+    _call.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
+    return _call
 
 
 @MULTIMODAL_REGISTRY.register_processor(
@@ -406,7 +424,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         if self.model_stage == "llm" and is_duplex:
             # Only the duplex Thinker exposes the MRv2 batch-preprocess hook.
-            self.preprocess_batch_mrv2 = self._preprocess_batch_mrv2
+            self.preprocess_batch_mrv2 = _without_owner(self._preprocess_batch_mrv2, self)
 
         if self.model_stage == "llm" and getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
             # Build the Stage-0 duplex runtime (remote-code processor and
@@ -419,7 +437,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 helper = self._duplex_data_plane_helper()
             external_encoder = getattr(self.thinker, "uses_encoder_engine", False) is True
             if external_encoder:
-                self.create_omni_model_state = self._create_encoder_model_state
+                self.create_omni_model_state = _without_owner(self._create_encoder_model_state, self)
             if (
                 self._colocated_npu_duplex or self._duplex_early_cpu_preprocessing or external_encoder
             ) and helper._vision_prefetch_workers:
@@ -1066,6 +1084,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             colocated_npu_duplex=getattr(self, "_colocated_npu_duplex", False),
             early_cpu_preprocessing=getattr(self, "_duplex_early_cpu_preprocessing", False),
         )
+        helper._use_weak_owner()
         self._minicpmo45_duplex_data_plane_helper = helper
         return helper
 

@@ -64,6 +64,8 @@ logger = init_logger(__name__)
 
 
 class _ProducerRuntime(MiniCPMO45Stage0DuplexRuntime):
+    _weak_owner_default = True
+
     def _token_embedding_dtype(self):
         return next(self.thinker.parameters()).dtype
 
