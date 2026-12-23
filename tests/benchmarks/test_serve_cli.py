@@ -710,6 +710,8 @@ def test_get_samples_wildsongbench(tmp_path):
             "test-model",
             "--dataset-name",
             "wildsongbench",
+            "--asr-timeout",
+            "650.5",
             "--backend",
             "music",
             "--dataset-path",
@@ -723,6 +725,7 @@ def test_get_samples_wildsongbench(tmp_path):
 
     assert args.num_prompts == 2
     assert len(requests) == 4
+    assert all(request.asr_timeout == 650.5 for request in requests)
     assert [request.prompt_id for request in requests] == [0, 0, 1, 1]
     assert [request.candidate_index for request in requests] == [0, 1, 0, 1]
     assert requests[0].prompt == "hello"

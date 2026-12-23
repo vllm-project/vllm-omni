@@ -24,14 +24,14 @@ def get_asr_model() -> str:
     return os.environ.get("WILDSONG_ASR_MODEL", DEFAULT_ASR_MODEL)
 
 
-def _transcribe_wav(path: Path, url: str, model: str) -> str:
+def _transcribe_wav(path: Path, url: str, model: str, timeout: float) -> str:
     try:
         with path.open("rb") as audio:
             response = httpx.post(
                 url,
                 files={"file": (path.name, audio, "audio/wav")},
                 data={"model": model, "temperature": "0"},
-                timeout=300.0,
+                timeout=timeout,
             )
         response.raise_for_status()
     except httpx.HTTPError as exc:
@@ -69,9 +69,18 @@ def _scoring_error(exc: Exception, logged_hints: set[str]) -> str:
     return f"{error} {hint}"
 
 
-def score(results: list[dict[str, Any]], directory: Path, asr_repeats: int, *, asr_url: str | None = None) -> None:
+def score(
+    results: list[dict[str, Any]],
+    directory: Path,
+    asr_repeats: int,
+    *,
+    asr_url: str | None = None,
+    asr_timeout: float | None = None,
+) -> None:
     logged_hints: set[str] = set()
     generated = [row for row in results if "audio" in row]
+    if asr_timeout is None:
+        asr_timeout = 300.0
     if asr_url is None:
         asr_url = "http://127.0.0.1:8092/v1/audio/transcriptions"
     asr_model = get_asr_model()
@@ -109,7 +118,7 @@ def score(results: list[dict[str, Any]], directory: Path, asr_repeats: int, *, a
             attempt: dict[str, Any] = {"pass_index": pass_index}
             passes.append(attempt)
             try:
-                transcript = _transcribe_wav(directory / row["audio"], asr_url, asr_model)
+                transcript = _transcribe_wav(directory / row["audio"], asr_url, asr_model, asr_timeout)
                 prediction = phonemes(transcript, row["language"], english_g2p)
                 alignment = jiwer.process_words(" ".join(reference), " ".join(prediction))
                 attempt.update(

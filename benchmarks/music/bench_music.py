@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,7 @@ def main() -> int:
     parser.add_argument("--max-concurrency", type=int, default=1)
     parser.add_argument("--candidates-per-prompt", type=int, default=1)
     parser.add_argument("--asr-repeats", type=int, default=1)
+    parser.add_argument("--asr-timeout", type=float, help="ASR HTTP timeout in seconds per operation (default: 300)")
     parser.add_argument("--asr-url", help="Full ASR transcription endpoint URL")
     parser.add_argument("--request-timeout", type=float, default=600)
     parser.add_argument("--request-seed", type=int)
@@ -40,6 +42,8 @@ def main() -> int:
         parser.error("--num-prompts must be positive")
     if args.num_warmups < 0 or args.max_concurrency < 1 or args.candidates_per_prompt < 1:
         parser.error("invalid warmup, concurrency or candidate count")
+    if args.asr_timeout is not None and (not math.isfinite(args.asr_timeout) or args.asr_timeout <= 0):
+        parser.error("--asr-timeout must be a finite positive number")
     if args.asr_repeats < 1 or args.request_timeout <= 0:
         parser.error("invalid ASR repeat count or request timeout")
     if not isinstance(args.extra_params, dict):
@@ -101,6 +105,8 @@ def main() -> int:
     command += ["--extra-body", json.dumps(extra_body)]
     if args.per_eval:
         command.append("--per-eval")
+    if args.asr_timeout is not None:
+        command += ["--asr-timeout", str(args.asr_timeout)]
     if args.asr_url is not None:
         command += ["--asr-url", args.asr_url]
     passthrough = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
