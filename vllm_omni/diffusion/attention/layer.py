@@ -1387,17 +1387,44 @@ class Attention(nn.Module):
             return 0
         if get_ulysses_mode(default="strict") != "strict":
             return 0
-        if query.dim() != 4 or query.shape[0] != 1 or key.shape != query.shape or value.shape != query.shape:
+        if query.dim() != 4 or key.shape != query.shape or value.shape != query.shape:
             return 0
-        if query.shape[2] % (sp_group.ulysses_world_size * chunks):
+        groups = sp_group.ulysses_world_size * chunks
+        partitions = attn_metadata.extra.get("qkv_head_partitions", 1) if attn_metadata is not None else 1
+        chunk_sizes = getattr(strategy, "ce_overlap_chunk_sizes", None)
+        if query.shape[0] != partitions:
+            return 0
+        if partitions > 1:
+            if chunk_sizes is not None:
+                return 0
+            if query.device.type != "npu" or partitions != groups or partitions != strategy.qkv_head_partitions:
+                return 0
+            if not all(x.is_contiguous() for x in (query, key, value)):
+                return 0
+        total_heads = query.shape[2] * partitions
+        world = sp_group.ulysses_world_size
+        if chunk_sizes is not None:
+            if query.device.type != "npu" or len(chunk_sizes) != chunks:
+                return 0
+            expected = sum(chunk_sizes)
+            if expected * world != total_heads:
+                logger.warning_once(
+                    "Ulysses chunk sizes %s require %d heads per rank, but this layer has %g "
+                    "(%d heads across %d ranks). Falling back to the standard exchange.",
+                    chunk_sizes,
+                    expected,
+                    total_heads / world,
+                    total_heads,
+                    world,
+                )
+                return 0
+        elif total_heads % groups:
             return 0
         if query.device.type == "npu":
-            # Each extra chunk adds one collective per tensor, and HCCL charges ~0.2 ms of fixed cost
-            # per collective here. Splitting only pays when every chunk's per-peer slice is big enough
-            # to dominate that cost; below the crossover the overlap hides less than it adds.
-            per_peer = query.shape[1] * (query.shape[2] // (sp_group.ulysses_world_size * chunks)) * query.shape[3]
-            if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
-                return 0
+            if chunk_sizes is None:
+                per_peer = query.shape[1] * (total_heads // groups) * query.shape[3]
+                if per_peer * query.element_size() < _NPU_OVERLAP_MIN_CHUNK_BYTES:
+                    return 0
         elif query.is_cuda and _is_nvidia_cuda():
             pass
         else:
@@ -1445,6 +1472,7 @@ class Attention(nn.Module):
             tuple(query.shape),
             query.dtype,
             chunks,
+            getattr(strategy, "ce_overlap_chunk_sizes", None),
         )
         exact = VERDICTS.get(verdict_key)
         if exact is not None:
@@ -1491,6 +1519,7 @@ class Attention(nn.Module):
             value,
             lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata),
             chunks=chunks,
+            chunk_sizes=getattr(strategy, "ce_overlap_chunk_sizes", None),
         )
         # The runner reuses its output buffer on the next call, so model code gets its own copy.
         return output.clone()
@@ -1544,6 +1573,8 @@ class Attention(nn.Module):
                 raise ValueError("Block-sparse attention does not support paged KV or this sequence parallel mode")
             if self._sparse_ulysses_degree > 1 and not sparse_ulysses:
                 raise ValueError("Block-sparse Ulysses requires an active sharded region and initialized Ulysses group")
+        if use_paged_attention and current_omni_platform.is_rocm() and self._effective_kv_cache_dtype() == "fp8":
+            raise NotImplementedError("ROCm FP8 attention is not supported with paged KV")
         if use_paged_attention and not getattr(self.attn_backend, "supports_paged_kv", False):
             backend_name = (
                 self.attn_backend.get_name() if self.attn_backend is not None else type(self.attention).__name__
@@ -1585,6 +1616,10 @@ class Attention(nn.Module):
             output = try_distributed_sparse_attention(self, query, key, value, attn_metadata)
             if output is not None:
                 return output
+        if attn_metadata is not None:
+            reference_kv = attn_metadata.extra.get("minimax_h3_reference_kv_post_parallel")
+            if reference_kv is not None and getattr(reference_kv[0], "packet_io", False):
+                raise ValueError("kv_packet_io requires the MindIE distributed sparse attention path")
         chunks = self._ulysses_ce_overlap_chunks(strategy, query, key, value, attn_metadata, use_paged_attention)
         if chunks:
             output = self._ulysses_ce_overlap_or_none(strategy, query, key, value, attn_metadata, chunks)
@@ -1617,7 +1652,8 @@ class Attention(nn.Module):
         post_parallel_ref = (
             attn_metadata.extra.get("minimax_h3_reference_kv_post_parallel") if attn_metadata is not None else None
         )
-        if post_parallel_ref is not None:
+        ref_output_order = None
+        if attn_metadata is not None and post_parallel_ref is not None:
             if not isinstance(post_parallel_ref, tuple) or len(post_parallel_ref) != 3:
                 raise TypeError("minimax_h3_reference_kv_post_parallel must be a (state, layer_index, compact) tuple")
             if self.use_ring:
@@ -1633,6 +1669,17 @@ class Attention(nn.Module):
                 compact=bool(compact),
                 parallel_strategy=strategy.name,
             )
+            layout = attn_metadata.video_layout
+            if layout is not None and layout.pre_rearranged:
+                q_order, kv_order, ref_output_order = state.attention_row_orders(
+                    layout.rf_permutation, bool(compact), query.shape[1] - layout.used_len
+                )
+                query = query.index_select(1, q_order)
+                key = key.index_select(1, kv_order)
+                value = value.index_select(1, kv_order)
+                attn_metadata = replace(
+                    attn_metadata, video_layout=replace(layout, pre_rearranged=False, rf_permutation=())
+                )
 
         # Strip synthetic sequence rows after the all-to-all. Restore them
         # before the reverse all-to-all so every rank has the same shard size.
@@ -1708,6 +1755,9 @@ class Attention(nn.Module):
                             self.attention.forward if self.attn_backend.get_name() == "RAINFUSION_ATTN" else None
                         ),
                     )
+
+        if ref_output_order is not None:
+            out = out.index_select(1, ref_output_order)
 
         if sp_padding:
             padding_start = padding_end - sp_padding
@@ -1921,6 +1971,8 @@ class Attention(nn.Module):
                     self.backend_explicit if effective_impl is self.attention else effective_spec is not None
                 )
                 paged_kv = self.is_paged_kv_active()
+                if current_omni_platform.is_rocm() and attn_metadata.extra.get("kv_cache_dtype") == "fp8":
+                    raise NotImplementedError("ROCm FP8 attention does not support a dense 4D attn_mask")
                 if backend_explicit or self.sdpa_fallback is None or paged_kv:
                     raise NotImplementedError(
                         f"Attention backend '{backend_name}' does not support a dense 4D attn_mask "

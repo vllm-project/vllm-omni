@@ -234,6 +234,26 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         additional_config = getattr(vllm_config, "additional_config", None) or {}
         self.model_stage = vllm_config.model_config.model_stage
         is_duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
+        early_cpu_preprocessing = additional_config.get("minicpmo_duplex_early_cpu_preprocessing", False)
+        if not isinstance(early_cpu_preprocessing, bool):
+            raise ValueError("minicpmo_duplex_early_cpu_preprocessing must be a boolean")
+        self._duplex_early_cpu_preprocessing = False
+        if early_cpu_preprocessing:
+            if self.model_stage == "llm" and is_duplex:
+                from vllm.v1.executor import Executor
+                from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+                self._duplex_early_cpu_preprocessing = issubclass(Executor.get_class(vllm_config), UniProcExecutor)
+                if not self._duplex_early_cpu_preprocessing:
+                    logger.warning_once(
+                        "minicpmo_duplex_early_cpu_preprocessing requires UniProcExecutor. "
+                        "Using scheduled CPU frame preparation instead."
+                    )
+            else:
+                logger.warning_once(
+                    "minicpmo_duplex_early_cpu_preprocessing applies only to the MiniCPM-o 4.5 "
+                    "native-duplex Thinker (model_stage='llm', session_mode='duplex'); ignoring option."
+                )
         self._colocated_npu_duplex = False
         if self.model_stage == "llm" and is_duplex and current_omni_platform.is_npu():
             if has_colocated_npu_duplex_placement(additional_config):
@@ -397,7 +417,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
                 helper = self._duplex_data_plane_helper()
-            if self._colocated_npu_duplex:
+            if (self._colocated_npu_duplex or self._duplex_early_cpu_preprocessing) and helper._vision_prefetch_workers:
                 self.early_input_prefetch = helper.prefetch_vision_cpu
 
     @property
@@ -733,7 +753,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             token_offset_meta == 0
             and seq is not None
             and seq > 1
-            and state.replay_inputs
+            and (state.replay_inputs or duplex.get("stage0_window", {}).get("tail_rollback", {}).get("in_place"))
             and full_req_embeds.shape[0] < prompt_len
             and not result.get("stage0_window_replaced")
         ):
@@ -762,9 +782,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 restored = torch.cat(parts_embeds, dim=0).to(device=input_ids.device, dtype=target_dtype)
                 full_req_embeds = state.prepared_inputs_embeds = restored
                 full_input_token_ids = state.prepared_input_token_ids = rebuilt_ids
+        start = duplex.get("open_input_start")
+        first_header = (
+            seq == 1
+            and state.window_enabled
+            and isinstance(start, int)
+            and not duplex.get("stage0_window", {}).get("replay_cut")
+        )
         pad_token_id = helper.stage_padding_token_id()
-        if prompt_len > int(full_req_embeds.shape[0]):
-            pad_len = prompt_len - int(full_req_embeds.shape[0])
+        pad_len = max(0, prompt_len - int(full_req_embeds.shape[0]))
+        header_rows = len(state.context_token_ids) if first_header else 0
+        header_padding = min(pad_len, max(0, start - header_rows)) if first_header else 0
+        if pad_len:
             pad_ids = torch.full(
                 (pad_len,),
                 pad_token_id,
@@ -772,16 +801,24 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 device=input_ids.device,
             )
             pad_embeds = self.get_input_embeddings(pad_ids).to(dtype=full_req_embeds.dtype)
-            # The appended duplex tokens occupy the tail of the request prompt
-            # and the runner schedules the span [num_computed_tokens, prompt_len).
-            # Padding must therefore sit in front of the real chunk embeddings;
-            # otherwise the audio lands outside the scheduled span, is never
-            # forwarded, and generation runs on pad tokens only. Keeping the
-            # embeddings last also places the decode position directly after the
-            # final audio embedding, matching the official listen/speak decision
-            # point.
-            full_req_embeds = torch.cat([pad_embeds, full_req_embeds], dim=0)
-            full_input_token_ids = [pad_token_id] * pad_len + full_input_token_ids
+            if first_header and header_padding < pad_len:
+                full_req_embeds = torch.cat(
+                    (
+                        pad_embeds[:header_padding],
+                        full_req_embeds[:header_rows],
+                        pad_embeds[header_padding:],
+                        full_req_embeds[header_rows:],
+                    ),
+                    dim=0,
+                )
+                full_input_token_ids[header_rows:header_rows] = [pad_token_id] * (pad_len - header_padding)
+                full_input_token_ids[:0] = [pad_token_id] * header_padding
+            else:
+                full_req_embeds = torch.cat([pad_embeds, full_req_embeds], dim=0)
+                full_input_token_ids = [pad_token_id] * pad_len + full_input_token_ids
+            if first_header:
+                state.prepared_inputs_embeds = full_req_embeds
+                state.prepared_input_token_ids = full_input_token_ids
         elif prompt_len < int(full_req_embeds.shape[0]):
             logger.warning(
                 "MiniCPM-o duplex append produced %d embeddings but the scheduler "
@@ -791,14 +828,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 prompt_len,
             )
 
-        start = duplex.get("open_input_start")
         if seq is not None and state.window_enabled and isinstance(start, int) and seq not in state.replay_inputs:
             # Use the positions the runner actually consumes, including reserved
             # padding. A single physical slice can end inside an audio tensor.
-            if seq == 1 and not duplex.get("stage0_window", {}).get("replay_cut"):
-                # Surplus slots sit *before* the model template. Retain exactly
-                # what reached these positions, including the real left padding.
-                prefix_len = duplex["runtime_config"]["duplex_window_prefix_tokens"]
+            if first_header:
+                prefix_len = min(start, header_padding + len(state.context_prefix_token_ids))
                 state.context_prefix_embeds = [full_req_embeds[:prefix_len].clone()]
                 state.context_prefix_token_ids = full_input_token_ids[:prefix_len]
                 state.context_suffix_embeds = [full_req_embeds[prefix_len:start].clone()]
@@ -813,7 +847,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     tensor = tensor.clone()
                 state.pending_window_unit.embeds = [tensor]
                 state.pending_window_unit.token_ids = ids
-                state.replay_inputs[seq] = (list(state.window_units), start, ids, tensor)
+                lengths = tuple(duplex.get("runtime_config", {}).get("duplex_tool_frame_lengths", ()))
+                state.replay_inputs[seq] = (
+                    list(state.window_units),
+                    start,
+                    ids,
+                    tensor,
+                    lengths,
+                    list(state.archived_tools),
+                )
                 state.replay_samples[seq] = (list(state.generated_tokens), [])
                 if len(state.replay_samples) > 2:
                     del state.replay_samples[min(state.replay_samples)]
@@ -975,8 +1017,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             "force_listen": payload.get("force_listen") is True,
             "interruption": payload.get(INTERRUPTION_KEY) is True,
             "interruption_turn_closed": duplex.get("interruption_turn_closed") is True,
+            "track_playback_history": "playback_rollback_floor_seq" in duplex,
             "stage0_window": window if isinstance(window, dict) else None,
             "text_token_ids": text_token_ids if isinstance(text_token_ids, list) else None,
+            "tool_frame_lengths": tuple(runtime_config.get("duplex_tool_frame_lengths", ()))
+            if isinstance(runtime_config, dict)
+            else (),
             "prepend_text_token_ids": prepend_ids,
         }
 
@@ -993,6 +1039,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             model_path=model_path,
             device=device,
             colocated_npu_duplex=getattr(self, "_colocated_npu_duplex", False),
+            early_cpu_preprocessing=getattr(self, "_duplex_early_cpu_preprocessing", False),
         )
         self._minicpmo45_duplex_data_plane_helper = helper
         return helper
