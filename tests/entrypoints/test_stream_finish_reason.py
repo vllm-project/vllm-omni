@@ -293,11 +293,17 @@ async def test_streaming_audio_metrics_resolve_replica_id(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("modalities", "text", "finish_reasons"),
-    [(["text", "audio", "timestamps"], "Hello", ["length"]), (["audio", "timestamps"], "", ["stop"])],
-    ids=["text-requested", "audio-and-timestamps"],
+    ("modalities", "text", "audio_events", "finish_reason"),
+    [
+        (["text", "audio", "timestamps"], "Hello", [("audio", "", None)], "length"),
+        (["audio", "timestamps"], "", [("audio", "", None)], "stop"),
+        (["text", "timestamps"], "Hello", [], "length"),
+    ],
+    ids=["text-requested", "audio-and-timestamps", "text-and-timestamps"],
 )
-async def test_streaming_reply_that_ends_at_an_aligner_without_speech(modalities, text, finish_reasons, mocker):
+async def test_streaming_reply_that_ends_at_an_aligner_without_speech(
+    modalities, text, audio_events, finish_reason, mocker
+):
     serving = build_serving_chat()
     del serving._create_audio_choice
     audio, timestamps = (
@@ -314,7 +320,8 @@ async def test_streaming_reply_that_ends_at_an_aligner_without_speech(modalities
 
     async def result_generator():
         yield make_text_omni_output(text="Hello", finish_reason="length")
-        yield audio
+        if "audio" in modalities:
+            yield audio
         yield timestamps
 
     raw_lines = await collect_stream(
@@ -333,10 +340,15 @@ async def test_streaming_reply_that_ends_at_an_aligner_without_speech(modalities
     assert raw_lines.count("data: [DONE]\n\n") == 1
     chunks = parse_sse_chunks(raw_lines)
     assert len(chunks) == len(raw_lines) - 1
-    assert [chunk.get("modality") for chunk in chunks if chunk.get("modality") != "text"] == ["audio", None]
-    choices = [choice for chunk in chunks for choice in chunk["choices"]]
-    assert "".join(choice["delta"].get("content") or "" for choice in choices) == text
-    assert [choice["finish_reason"] for choice in choices if choice["finish_reason"]] == finish_reasons
+    events = [
+        (chunk.get("modality"), choice["delta"].get("content"), choice["finish_reason"])
+        for chunk in chunks
+        for choice in chunk["choices"]
+    ]
+    text_events = [event for event in events if event[0] == "text"]
+    assert events == [*text_events, *audio_events, (None, None, finish_reason)]
+    assert all(reason is None for _, _, reason in text_events)
+    assert "".join(content or "" for _, content, _ in text_events) == text
 
 
 # ---------------------------------------------------------------------------
