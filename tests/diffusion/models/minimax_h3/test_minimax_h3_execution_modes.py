@@ -116,25 +116,25 @@ def test_continuation_validation_error_reaches_all_ranks_before_encoder_collecti
     )
     encode_media = mocker.patch.object(pipeline, "_encode_local_media")
     broadcast_tensor = mocker.patch.object(module, "_broadcast_tensor")
-    wire: list[dict[str, object]] = []
+    wire: list[object] = []
     rank_group = object()
 
     def broadcast_error(payload, *, src, group):
         assert src == 0
         assert group is rank_group
+        # Rank 0 publishes first; rank 1 can only learn of the error from this payload.
         if not wire:
-            assert payload[0]["type"] == "OmniClientError"
             wire.extend(payload)
         else:
             payload[:] = wire
 
     broadcast = mocker.patch.object(module.dist, "broadcast_object_list", side_effect=broadcast_error)
     message = "not step execution" if step_execution else "overlap must be an integer"
-    for rank in (0, 1):
+    for rank, prefix in ((0, ""), (1, r"\[rank 0\] OmniClientError: .*")):
         # Object payloads ride the CPU group; patch both views so neither falls back to world size 1.
         for name in ("_dit_rank_world", "_dit_cpu_rank_world"):
             monkeypatch.setattr(module, name, lambda rank=rank: (rank_group, rank, 2))
-        with pytest.raises(OmniClientError, match=message) as error:
+        with pytest.raises(OmniClientError, match=prefix + message) as error:
             pipeline._prepare_local_conditioning(request.prompts[0], request.sampling_params)
         assert error.value.status_code == 400
     assert broadcast.call_count == 2
