@@ -79,6 +79,9 @@ logger = init_logger(__name__)
 # then allow up to 1.92 s of acoustic drain during result injection.
 _ACK_FINISH_PAD_FRAMES = 16
 _ACK_RESULT_PACING_FRAMES = 24
+# Allow up to 1.6 s of LISTEN after the result, matching the silence
+# window that can close the ACK before the tool returns.
+_ACK_REPLY_SILENCE_FRAMES = 20
 
 # Mel columns kept ahead of the earliest column a perception chunk consumes,
 # so reflect-pad / preemphasis boundary effects at the trimmed rolling-window
@@ -594,7 +597,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 # Feed the last paced result token back even if the ACK
                 # response has closed and the microphone is idle.
                 needs_feedback = waiting or session.get("nvc_paced_result")
-                needs_more = remaining > (0 if needs_feedback else 1)
+                needs_more = remaining > (0 if needs_feedback else 1) or bool(session.get("nvc_reply_silence_budget"))
                 ack_continuations.append(torch.tensor([int(needs_more and not owns_frame)], dtype=torch.int64))
                 pad = session.get("nvc_text_pad_id")
                 finishing = session.get("nvc_finishing_ack")
@@ -751,12 +754,23 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                     sampled[row_idx] = pad_id
                 if ends_function_call and not spoken_ack and "nvc_function_publication_generation" in session:
                     sampled[row_idx] = pad_id
+            text_token = int(sampled[row_idx].item())
+            if not forced and session.get("nvc_reply_silence_budget"):
+                if active or outstanding or text_token == session.get("nvc_text_eos_id"):
+                    session.pop("nvc_reply_silence_budget")
+                elif text_token != pad_id:
+                    # Starting speech does not drive the next frame with a
+                    # paused mic. Keep pacing through the reply, bounded by
+                    # the plugin step cap and the trailing silence window.
+                    session["nvc_reply_silence_budget"] = _ACK_REPLY_SILENCE_FRAMES
+                else:
+                    session["nvc_reply_silence_budget"] -= 1
             if ends_function_call:
                 session["nvc_publication_fence"] = int(session.get("nvc_function_publication_generation", 0))
                 session["nvc_awaiting_publication"] = True
             session["function_call_active"] = active
             # PAD must also reach the next frame's text fusion, not just the wire.
-            self._duplex_previous_text_tokens[request_id] = int(sampled[row_idx].item())
+            self._duplex_previous_text_tokens[request_id] = text_token
             if getattr(self, "_mrv2_duplex_sampling", False) and function_tokens is not None:
                 # V2 postprocess precedes sampling. Commit both feedback
                 # channels here, after this frame's function/text decision.
@@ -818,6 +832,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             "prompt_len": int(prompt_ids.numel()),
             "func_token": pad_id,
             "last_input_seq": 0,
+            "nvc_text_eos_id": runtime_config.get("nvc_text_eos_id"),
             "nvc_text_pad_id": pad_id,
             "nvc_function_sotc_id": sotc_id,
             "nvc_function_eotc_id": eotc_id,
@@ -1197,9 +1212,12 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 remainder = queues.pop(call_id, None)
                 if session.get("nvc_speaking_call") == call_id:
                     session.pop("nvc_speaking_call")
-                    if remainder and runtime_config.get("nvc_function_response_generation", 0) > session.get(
+                    if runtime_config.get("nvc_function_response_generation", 0) > session.get(
                         "function_response_generation", 0
                     ):
+                        if not remainder:
+                            session["nvc_result_pacing_budget"] = 0
+                            continue
                         words = len(remainder)
                         while words and remainder[words - 1] == session.get("nvc_speaking_pad"):
                             words -= 1
@@ -1309,6 +1327,10 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             session.pop("nvc_paced_result", None)
             session.pop("nvc_result_pacing_budget", None)
         if session.get("forced_function_token") is None and isinstance(queue, list) and queue:
+            # The closing tag can span multiple tokenizer IDs. Use the
+            # actual queue boundary to start paced feedback after an ACK.
+            if len(queue) == 1 and "nvc_result_pacing_budget" in session:
+                session["nvc_reply_silence_budget"] = _ACK_REPLY_SILENCE_FRAMES
             budget = session.get("nvc_result_pacing_budget", 0)
             if budget:
                 session["nvc_paced_result"] = True

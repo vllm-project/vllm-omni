@@ -264,13 +264,13 @@ def _sampler_model(session: dict[str, Any]):
     return model
 
 
-def _sample_text(model, *, function_token: int = 12) -> int:
+def _sample_text(model, *, function_token: int = 12, text_token: int = 999) -> int:
     import torch
 
     model._duplex_sampling_rows = {0: "req-1"}
     model._nvc_function_sampling_tokens = torch.tensor([function_token], dtype=torch.int64)
     logits = torch.zeros(1, 1000)
-    logits[0, 999] = 10.0
+    logits[0, text_token] = 10.0
     return int(model.sample(logits, None).sampled_token_ids[0, 0].item())
 
 
@@ -648,6 +648,43 @@ def test_prepare_runtime_config_tokenizes_ack_messages() -> None:
     assert tokens[-1] == 12
     assert 2 not in tokens
     assert tokens[1 + len(body) :] == [12] * _MIN_ACK_PAD_TOKENS
+
+
+@pytest.mark.parametrize("pads", [0, 1, 64])
+@pytest.mark.parametrize("reply", [False, True])
+def test_paused_mic_keeps_listening_after_split_result_tag(pads: int, reply: bool) -> None:
+    import torch
+
+    session = _sampler_session({"call": [12] * pads})
+    session.update(nvc_speaking_call="call", nvc_speaking_pad=12, nvc_text_eos_id=1)
+    model = _sampler_model(session)
+    model._dtype = torch.float32
+    model.function_head = lambda _: torch.tensor([[12]], dtype=torch.int64)
+    # The real tokenizer splits </TOOL_RESPONSE> across seven IDs.
+    tokens = [1885, 9197, 8568, 10389, 8504, 107284, 1062]
+    runtime = {
+        "nvc_function_response_generation": 1,
+        "nvc_function_response_batches": [{"generation": 1, "token_ids": tokens}],
+    }
+    model._sync_tool_ack(session, runtime)
+    for token in tokens:
+        model._sync_forced_function_response(session, runtime)
+        assert session.pop("forced_function_token") == session["forced_function_tokens"].pop(0) == token
+
+    def needs_frame() -> bool:
+        model._sync_forced_function_response(session, runtime)
+        output = model.make_omni_output(torch.zeros(1, 1), model_intermediate_buffer=[{"request_id": "req-1"}])
+        return "nvc_ack_continuation" in output.multimodal_outputs
+
+    for _ in range(3 if reply else 20):
+        assert needs_frame()
+        assert _sample_text(model, text_token=12) == 12
+    if reply:
+        assert needs_frame()
+        assert _sample_text(model) == 999
+        assert needs_frame()
+        assert _sample_text(model, text_token=1) == 1
+    assert not needs_frame()
 
 
 def test_long_result_returns_to_fast_path_after_speech() -> None:
