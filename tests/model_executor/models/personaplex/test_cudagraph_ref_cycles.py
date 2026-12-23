@@ -152,14 +152,13 @@ def test_mimi_frame_graphs_release_codec_and_graphs_without_gc(monkeypatch: pyte
         # Monkeypatching the instance method is still picked up lazily.
         patched_calls: list[str] = []
         with monkeypatch.context() as mp:
-            mp.setattr(
-                codec,
-                "_encode_frame_eager",
-                lambda pcm, active: (
-                    patched_calls.append("encode"),
-                    torch.ones((pcm.shape[0], 8), dtype=torch.long),
-                )[1],
-            )
+
+            def _patched_encode(pcm: torch.Tensor, active: torch.Tensor) -> torch.Tensor:
+                del active
+                patched_calls.append("encode")
+                return torch.ones((pcm.shape[0], 8), dtype=torch.long)
+
+            mp.setattr(codec, "_encode_frame_eager", _patched_encode)
             out = enc_graph.eager(torch.zeros(1, 1920), torch.ones(1, dtype=torch.bool))
             assert torch.equal(out, torch.ones((1, 8), dtype=torch.long))
         assert patched_calls == ["encode"]
