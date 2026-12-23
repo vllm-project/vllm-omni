@@ -112,7 +112,7 @@ class PrefixCacheRunnerMixin:
             self._prefix_cache_decode_steps = []
 
     def _new_prefix_cache_adapter(self) -> PrefixCacheSchedulerAdapter:
-        return PrefixCacheSchedulerAdapter()
+        return PrefixCacheSchedulerAdapter(track_requests=True)
 
     def _build_prefix_cache_group_view(
         self, cfg: PrefixCacheConfig, adapter: PrefixCacheSchedulerAdapter

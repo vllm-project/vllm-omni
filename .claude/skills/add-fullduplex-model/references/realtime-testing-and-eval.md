@@ -52,7 +52,7 @@ Follow [vllm-omni-test](../../vllm-omni-test/SKILL.md) for markers, naming, and 
    - `plan_append()`: exact `prompt_token_ids` length on `seq == 1` vs `seq > 1` (plus `video_frames` vision tokens if applicable).
    - `decide_output()`: emits `DuplexOutputDecision(DIRECT_RESPONSE)` whenever a non-final stage short-circuits the pipeline (e.g., MiniCPM listen, AURA silence, JoyAI non-forwarded observations, Nemotron stage-0 text/function decisions), and returns `None` otherwise (e.g., Haru, PersonaPlex, normal Qwen turns).
    - `DuplexDataPlane`: cumulative-to-delta slicing (or `audio_output_is_delta=True` chunk joining), no replay, `close_session()` cleans matching request IDs.
-3. **Deploy config & MRv2 worker hook tests** (`tests/config/test_<model>_duplex_*deploy.py`, `tests/worker/`, `tests/worker/test_native_duplex_hooks.py`):
+3. **Deploy config & MRv2 worker hook tests** (`tests/config/test_<model>_duplex_*deploy.py`, `tests/worker/`, including `tests/worker/test_native_duplex_hooks.py`):
    - Deploy YAML resolves `session_mode: duplex` and valid `duplex_session` / stage `max_num_seqs` (note: stage-level `enable_prefix_caching: false` is parsed into `stage.engine_extras["enable_prefix_caching"]`, not a top-level `StageDeployConfig` field).
    - Stage 0 `preprocess` handles `_omni_is_prefill=True` with `span == 1`, `_omni_num_computed_tokens` / `_omni_prompt_len` slicing (or translated offsets in a custom `OmniModelState`), retry idempotency, and `on_requests_finished()` without touching sibling requests.
    - Stage 1/2 interleaved multi-request streaming preserves independent codec histories.

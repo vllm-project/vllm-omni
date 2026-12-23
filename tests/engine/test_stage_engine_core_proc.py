@@ -132,7 +132,7 @@ def test_input_stream_admission_error_does_not_enter_the_scheduler(mocker, unsup
     assert output.finished_requests == {"invalid"}
     assert output.outputs[0].finish_reason == FinishReason.ERROR
     assert output.outputs[0].stop_reason == reason
-    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(output), type=OmniEngineCoreOutputs)
+    decoded: OmniEngineCoreOutputs = msgspec.msgpack.decode(msgspec.msgpack.encode(output), type=OmniEngineCoreOutputs)
     assert decoded.finished_requests == {"invalid"}
     assert decoded.outputs[0].stop_reason == reason
 

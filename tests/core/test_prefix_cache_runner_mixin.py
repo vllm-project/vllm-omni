@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU tests for PrefixCacheRunnerMixin: one-shot construction, policy
-snapshot identity/isolation, and the shared save/materialize gates.
+snapshot identity/isolation, and the shared save gates.
 No vLLM and no GPU required (same shim as test_prefix_cache.py)."""
 
 import sys
@@ -88,6 +88,35 @@ def test_step_begin_builds_once_and_registers_snapshot_policy(monkeypatch):
     assert mgr._policy is r._omni_cache_policy  # the load-time snapshot, same object
     r._prefix_cache_step_begin(_sched())
     assert r.omni_prefix_cache is mgr  # one-shot
+
+
+def test_default_adapter_tracks_blocks_for_default_group_view(monkeypatch):
+    """The default adapter and MRv2FullAttentionGroupView must work together."""
+    import numpy as np
+
+    _patch_pp(monkeypatch, is_last=True)
+    r = _Runner(_cfg())
+    try:
+        arrival = SimpleNamespace(
+            scheduled_new_reqs=[SimpleNamespace(req_id="r", num_computed_tokens=0, block_ids=[[3, 5]])],
+            finished_req_ids=set(),
+            num_scheduled_tokens={"r": 6},
+        )
+        r._prefix_cache_step_begin(arrival)
+        assert r._prefix_cache_adapter is not None and r._prefix_cache_adapter._track
+        assert r._prefix_cache_group_view is not None
+        r._prefix_cache_group_view.bind(
+            SimpleNamespace(
+                req_ids=["r"],
+                num_reqs=1,
+                num_scheduled_tokens=np.array([6]),
+                num_computed_tokens_np=np.array([0]),
+            )
+        )
+        slots = r._prefix_cache_group_view.step_slots_cpu(["r"], {"r": 6})
+        assert slots.tolist() == [12, 13, 14, 15, 20, 21]
+    finally:
+        r._shutdown_omni_prefix_cache()
 
 
 @pytest.mark.parametrize(

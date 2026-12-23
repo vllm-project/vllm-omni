@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm_omni.core.prefix_cache import stage_prefix_cache_config
-from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
 from vllm_omni.core.prefix_cache.group_view import check_mrv2_prefix_cache_layout
 from vllm_omni.core.prefix_cache.interface import (
     ModelCachePolicy,
@@ -121,9 +120,6 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
             super()._snapshot_prefix_cache_model_policy(model)
         else:
             self._omni_cache_policy = ModelCachePolicy(needs_full_hidden_states=False, native_kv_cache_only=True)
-
-    def _new_prefix_cache_adapter(self) -> PrefixCacheSchedulerAdapter:
-        return PrefixCacheSchedulerAdapter(track_requests=True)
 
     def _init_omni_prefix_cache(self, *, is_profiling: bool) -> None:
         # A re-initialized KV cache invalidates every cached slot.
