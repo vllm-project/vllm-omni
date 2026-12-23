@@ -1252,7 +1252,7 @@ def test_longcat_image_edit_tiny_diffusion_has_cold_start_headroom() -> None:
 
 def test_rocm_fp8_v4_rotation_selection() -> None:
     step = _find_step("ROCm FP8 - AITER QK rotation", AMD_READY_PIPELINE)
-    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "Blocking")
     assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
     assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "core_model"
     assert split(step["commands"][-1]) == [
