@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
 
 import torch
@@ -10,7 +12,7 @@ import torch
 if TYPE_CHECKING:
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
 
-__all__ = ["NPUOmniPlatform", "log_ascend_runtime_build"]
+__all__ = ["NPUOmniPlatform", "log_ascend_runtime_build", "npu_runtime_settings"]
 
 
 def log_ascend_runtime_build() -> None:
@@ -48,6 +50,29 @@ def is_a5(device: torch.device | None = None) -> bool:
         return bool(is_950())
     except (ImportError, AttributeError):
         return False
+
+
+@contextmanager
+def npu_runtime_settings(*, disable_internal_format: bool, disable_jit_compile: bool) -> Iterator[None]:
+    """Restore effective process settings after exit, including setup failures.
+
+    TorchNPU's internal-format property is write-only. Its native option getter
+    returns an empty value for the default (enabled). JIT's public getter resolves
+    the effective device-dependent default. Avoid redundant JIT writes, which
+    synchronize the device even when the mode is unchanged.
+    """
+    with ExitStack() as restore:
+        if disable_internal_format:
+            import torch_npu
+
+            previous = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") != b"disable"
+            if previous:
+                restore.callback(setattr, torch.npu.config, "allow_internal_format", previous)
+                torch.npu.config.allow_internal_format = False
+        if disable_jit_compile and not torch.npu.is_jit_compile_false():
+            restore.callback(torch.npu.set_compile_mode, jit_compile=True)
+            torch.npu.set_compile_mode(jit_compile=False)
+        yield
 
 
 def __getattr__(name: str):

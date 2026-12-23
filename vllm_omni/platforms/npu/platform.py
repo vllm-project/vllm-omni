@@ -325,6 +325,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         from vllm_omni.platforms.npu.models.minimax_h3_image import apply_minimax_h3_image_graphs
 
         apply_minimax_h3_image_graphs(model, od_config)
+        if od_config.model_class_name == "ViduS3Pipeline":
+            from vllm_omni.platforms.npu.models.vidu_s3 import apply_vidu_s3_patches
+
+            apply_vidu_s3_patches(model, od_config)
         if od_config.model_class_name == "QwenImage21Pipeline" and is_310p():
             from vllm_omni.platforms.npu._310p.patch.qwen_image_21 import apply_qwen_image_21_patches
 
@@ -368,10 +372,6 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
                 logger.info("310P: serving %s in float16 instead of bfloat16", od_config.model_class_name)
                 od_config.dtype = torch.float16
             logger.info("310P: %s runs with dtype=%s", od_config.model_class_name, od_config.dtype)
-        elif od_config.model_class_name == "ViduS3Pipeline":
-            from vllm_omni.platforms.npu.models.vidu_s3 import configure_runtime_settings
-
-            configure_runtime_settings()
 
         # These patches import the MiniMax encoder package, whose __init__ loads
         # pipeline_minimax_h3 → diffusion.data. Doing that during platform

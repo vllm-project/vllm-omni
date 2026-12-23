@@ -8,15 +8,16 @@ import hashlib
 import json
 import math
 from collections.abc import Iterator
+from functools import wraps
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from vllm.logger import init_logger
 
-from vllm_omni.platforms.npu import is_a5
+from vllm_omni.platforms.npu import is_a5, npu_runtime_settings
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
@@ -40,13 +41,43 @@ def _is_910b(device: torch.device) -> bool:
     return str(torch_npu.npu.get_device_name(device)).startswith("Ascend910B")
 
 
-def configure_runtime_settings() -> None:
-    """Disable TorchNPU internal formats and JIT compilation for Vidu S3 workers."""
-    import torch_npu
+_RUNTIME_ENTRYPOINTS = (
+    "load_weights",
+    "forward",
+    "prepare_encode",
+    "encode_prompt",
+    "denoise_step",
+    "post_decode",
+)
 
-    torch_npu.npu.config.allow_internal_format = False
-    if not torch_npu.npu.is_jit_compile_false():
-        torch_npu.npu.set_compile_mode(jit_compile=False)
+
+def _wrap_with_runtime_settings(fn: Any) -> Any:
+    @wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        with npu_runtime_settings(disable_internal_format=True, disable_jit_compile=True):
+            return fn(*args, **kwargs)
+
+    return _wrapped
+
+
+def apply_vidu_s3_patches(model: nn.Module, od_config: Any = None) -> None:
+    """Wrap Vidu S3 entrypoints with scoped TorchNPU runtime settings.
+
+    NPUOmniPlatform.set_device() enables allow_internal_format for quantized
+    LLM weights, which pushes Vidu S3 Conv1d/Conv3d modules onto slow or
+    unsupported ACLOP paths. Scoping the override to Vidu S3 calls restores
+    the process-wide settings on exit and exception.
+    """
+    del od_config
+    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline
+
+    if not isinstance(model, ViduS3Pipeline) or getattr(model, "_vidu_npu_runtime_wrapped", False):
+        return
+    for name in _RUNTIME_ENTRYPOINTS:
+        original = getattr(model, name, None)
+        if callable(original):
+            setattr(model, name, _wrap_with_runtime_settings(original))
+    model._vidu_npu_runtime_wrapped = True
 
 
 def fused_swiglu(projected: Tensor) -> Tensor:
