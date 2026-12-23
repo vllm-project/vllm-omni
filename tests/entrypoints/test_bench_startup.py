@@ -204,6 +204,18 @@ def hang_with_a_stage(args, result_queue):
     time.sleep(600)
 
 
+def start_slowly(args, result_queue):
+    time.sleep(2.5)
+    exit_cleanly(args, result_queue)
+
+
+def exit_cleanly_with_a_worker(args, result_queue):
+    worker = subprocess.Popen(["sleep", str(args.worker_lifetime)])
+    result_queue.put({"total_startup_time": 2.0, "worker_pid": worker.pid})
+    time.sleep(1.0)
+    result_queue.put({"outcome": "clean", "close_time": 0.5})
+
+
 def crash_with_a_stage(args, result_queue):
     stage = subprocess.Popen(["sh", "-c", "sleep 600 & wait"])
     while not (workers := psutil.Process(stage.pid).children()):
@@ -358,6 +370,24 @@ class TestShutdownTiming:
         result = startup.run_startup_in_subprocess(None)
 
         assert result["shutdown"] == {"outcome": "failed", "close_time": None}
+
+    @pytest.mark.parametrize(("worker_lifetime", "expected"), [(600, "failed"), (1.5, "clean")])
+    def test_worker_that_outlives_the_benchmark_is_not_clean(self, fork, monkeypatch, worker_lifetime, expected):
+        monkeypatch.setattr(startup, "run_startup", exit_cleanly_with_a_worker)
+        monkeypatch.setattr(startup, "LEFTOVER_EXIT_TIMEOUT_S", 3.0)
+
+        result = startup.run_startup_in_subprocess(SimpleNamespace(worker_lifetime=worker_lifetime))
+
+        assert result["shutdown"] == {"outcome": expected, "close_time": 0.5}
+        assert wait_until_gone(result["worker_pid"])
+
+    def test_startup_may_take_longer_than_the_shutdown_timeout(self, fork, monkeypatch):
+        monkeypatch.setattr(startup, "run_startup", start_slowly)
+        monkeypatch.setattr(startup, "SHUTDOWN_TIMEOUT_S", 1.0)
+
+        result = startup.run_startup_in_subprocess(None)
+
+        assert result == {"total_startup_time": 2.0, "shutdown": {"outcome": "clean", "close_time": 0.5}}
 
     def test_stage_that_outlives_a_crashed_benchmark_is_killed(self, fork, monkeypatch):
         monkeypatch.setattr(startup, "run_startup", crash_with_a_stage)

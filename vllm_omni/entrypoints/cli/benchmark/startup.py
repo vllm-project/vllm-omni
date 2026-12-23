@@ -162,12 +162,27 @@ def find_descendants(process: multiprocessing.Process) -> list[psutil.Process]:
         return []
 
 
+def wait_for_exit(processes: list[psutil.Process], timeout: float) -> list[psutil.Process]:
+    """Wait for processes to exit, and return those still running when the timeout expires."""
+    deadline = time.monotonic() + timeout
+    while True:
+        running = []
+        for process in processes:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                if process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+                    running.append(process)
+        if not running or time.monotonic() >= deadline:
+            return running
+        time.sleep(0.05)
+
+
 def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, Any]:
     """Create and close an Omni instance in a subprocess and measure both times.
 
     After startup, the parent waits up to ``SHUTDOWN_TIMEOUT_S`` for ``close()`` and as long again
-    for the subprocess to exit. Unless the shutdown was clean, it then kills whatever is left of the
-    process tree, so that the next iteration does not share the device with a leftover stage.
+    for the subprocess to exit. A process that outlives the subprocess makes the shutdown ``failed``.
+    Unless the shutdown was clean, the parent then kills whatever is left of the process tree, so that
+    the next iteration does not share the device with it.
     """
     result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
     process = multiprocessing.Process(target=run_startup, args=(args, result_queue))
@@ -189,11 +204,13 @@ def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, Any]:
         print(f"Benchmark subprocess {process.pid} did not exit within {SHUTDOWN_TIMEOUT_S:.0f}s; killing it.")
         process.kill()
         process.join()
+    if shutdown["outcome"] == "clean" and wait_for_exit(descendants, LEFTOVER_EXIT_TIMEOUT_S):
+        shutdown["outcome"] = "failed"
     if shutdown["outcome"] != "clean":
         for descendant in descendants:
             with contextlib.suppress(psutil.NoSuchProcess):
                 descendant.kill()
-        psutil.wait_procs(descendants, timeout=LEFTOVER_EXIT_TIMEOUT_S)
+        wait_for_exit(descendants, LEFTOVER_EXIT_TIMEOUT_S)
     return {**result, "shutdown": shutdown}
 
 
