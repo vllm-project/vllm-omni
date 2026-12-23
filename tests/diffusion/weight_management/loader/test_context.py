@@ -47,6 +47,18 @@ def test_registration_preserves_parameter_identity_attrs_and_ties():
     assert nn.Module.register_parameter is original
 
 
+def test_integer_parameter_subclass_stays_non_trainable():
+    class QuantizedParameter(nn.Parameter):
+        pass
+
+    weight = QuantizedParameter(torch.ones(2, dtype=torch.uint8), requires_grad=False)
+    with StructureContext():
+        module = nn.Module()
+        module.weight = weight
+        assert module.weight is weight and type(weight) is QuantizedParameter
+        assert weight.is_meta and weight.dtype == torch.uint8 and not weight.requires_grad
+
+
 def test_movement_keeps_devices_but_applies_dtype_and_memory_format():
     original = nn.Module.to
     with StructureContext():

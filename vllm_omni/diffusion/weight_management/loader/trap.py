@@ -234,7 +234,7 @@ class ReadTrap:
             self._restore()
 
     def _restore(self) -> None:
-        """Restore bindings under the patch lock and retire the reader map."""
+        """Restore bindings and retain retired wrappers for imports spanning multiple startups."""
         if self._finder in sys.meta_path:
             sys.meta_path.remove(self._finder)
         active_error = sys.exc_info()[0] is not None
@@ -252,8 +252,6 @@ class ReadTrap:
                     error = exc
             else:
                 del self._patches[key]
-        # A single import can span more than one startup. Keep each retired
-        # wrapper identifiable until the delegated loader finishes.
         for loader in _IN_FLIGHT:
             loader.retired.update(self._functions)
         self._functions.clear()
@@ -346,7 +344,16 @@ class _ImportLoader:
     def create_module(self, spec: Any) -> ModuleType | None:
         """Delegate custom module creation, or request ordinary Python creation."""
         method = getattr(self._loader, "create_module", None)
-        return method(spec) if method is not None else None
+        if method is None:
+            return None
+        module = None
+        with _PATCH_LOCK:
+            _IN_FLIGHT.add(self)
+        try:
+            module = method(spec)
+            return module
+        finally:
+            self._finish(module)
 
     def exec_module(self, module: ModuleType) -> None:
         """Track loader restoration, execute upstream code, and guard completed globals."""
@@ -357,13 +364,20 @@ class _ImportLoader:
         try:
             self._loader.exec_module(module)
         finally:
-            with _PATCH_LOCK:
-                _IN_FLIGHT.discard(self)
-                if self.retired:
-                    self._restore_aliases(module)
-                if _ACTIVE is not None:
-                    _ACTIVE._patch_classes(module)
-                    _ACTIVE._scan_aliases(module)
+            self._finish(module)
+
+    def _finish(self, module: ModuleType | None) -> None:
+        """Reconcile a module after either loader callback, even if its spec was restored."""
+        with _PATCH_LOCK:
+            _IN_FLIGHT.discard(self)
+            if module is None:
+                self.retired.clear()
+                return
+            if self.retired:
+                self._restore_aliases(module)
+            if _ACTIVE is not None:
+                _ACTIVE._patch_classes(module)
+                _ACTIVE._scan_aliases(module)
 
     def _restore_aliases(self, module: ModuleType) -> None:
         """Undo only retired wrappers, preserving bindings installed by a newer trap."""

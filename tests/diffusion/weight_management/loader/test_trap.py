@@ -549,16 +549,27 @@ def test_retained_readers_follow_the_live_trap_and_its_trust(tmp_path):
                     second.check_violations()
 
 
-@pytest.mark.parametrize("pause", ["find", "exec", "exec_restart", "exec_twice"])
+@pytest.mark.parametrize("pause", ["find", "create", "exec", "exec_restart", "exec_twice"])
 def test_close_during_background_import(monkeypatch, pause):
     started, resume = Event(), Event()
     captured, finish = Event(), Event()
     name = "trap_inflight_import"
 
     class Loader(importlib.abc.Loader):
+        def create_module(self, spec):
+            if pause == "create":
+                module = ModuleType(spec.name)
+                vars(module)["read"] = torch.load
+                started.set()
+                assert resume.wait(10)
+                return module
+            return None
+
         def exec_module(self, module):
-            saved = module.read = torch.load
-            if pause != "find":
+            if pause != "create":
+                module.read = torch.load
+            saved = module.read
+            if pause.startswith("exec"):
                 started.set()
                 assert resume.wait(10)
             module.saved = saved

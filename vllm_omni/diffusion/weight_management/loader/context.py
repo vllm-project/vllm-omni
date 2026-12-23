@@ -36,21 +36,22 @@ def swap_meta_parameter(parameter: nn.Parameter, dtype: torch.dtype | None = Non
     if parameter.is_meta and (dtype is None or parameter.dtype == dtype):
         return
     tensor = torch.empty_like(parameter, device="meta", dtype=dtype or parameter.dtype)
-    if type(parameter) is nn.Parameter:
-        replacement = nn.Parameter(tensor, requires_grad=parameter.requires_grad)
+    parameter_type = type(parameter)
+    if parameter_type.__new__ is nn.Parameter.__new__:
+        replacement = nn.Parameter.__new__(parameter_type, tensor, requires_grad=parameter.requires_grad)
     else:
-        replacement = parameter.__class__.__new__(parameter.__class__, tensor)
+        replacement = parameter_type.__new__(parameter_type, tensor)
         replacement.requires_grad_(parameter.requires_grad)
-        for cls in type(parameter).__mro__:
-            if cls is nn.Parameter:
-                break
-            for slot in vars(cls).values():
-                if isinstance(slot, MemberDescriptorType):
-                    try:
-                        value = slot.__get__(parameter)
-                    except AttributeError:
-                        continue
-                    slot.__set__(replacement, value)
+    for cls in parameter_type.__mro__:
+        if cls is nn.Parameter:
+            break
+        for slot in vars(cls).values():
+            if isinstance(slot, MemberDescriptorType):
+                try:
+                    value = slot.__get__(parameter)
+                except AttributeError:
+                    continue
+                slot.__set__(replacement, value)
     replacement.__dict__.update(parameter.__dict__)
     torch.utils.swap_tensors(parameter, replacement)
 
