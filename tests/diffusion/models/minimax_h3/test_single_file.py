@@ -14,7 +14,7 @@ from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import _Fake
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.host_weight_plan import build_checkpoint_mmap_plan
-from vllm_omni.diffusion.models.minimax_h3 import adaln_cache, qat
+from vllm_omni.diffusion.models.minimax_h3 import adaln_cache, offline_quantization, qat
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
 from vllm_omni.diffusion.models.minimax_h3.single_file import (
@@ -225,7 +225,11 @@ def test_pipeline_loads_file(tmp_path, checkpoint_tensors, base, task, as_symlin
         ("controlnet_model_path", "control.safetensors", "--controlnet-model-path"),
         ("lora_path", "adapter.safetensors", "--lora-path"),
         ("quantization_config", "fp8", "DiT quantization"),
-        ("additional_config", {"offline_quantization": {"path": "offline"}}, "DiT quantization"),
+        (
+            "additional_config",
+            {"offline_quantization": {"path": "offline", "execution_mode": "dequantize"}},
+            "DiT quantization",
+        ),
         ("additional_config", {"transformer_checkpoint": "merged/transformer"}, "transformer_checkpoint"),
         ("additional_config", {"minimax_h3_file_backed_offload": True}, "minimax_h3_file_backed_offload"),
     ],
@@ -234,7 +238,7 @@ def test_rejects_incompatible_options(tmp_path, checkpoint_tensors, monkeypatch,
     config = _config(tmp_path / "h3.safetensors", checkpoint_tensors, enforce_eager=True, **{option: value})
     monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cuda"))
     monkeypatch.setattr(pipeline_module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
-    monkeypatch.setattr(pipeline_module, "resolve_offline_components", lambda config: config or {})
+    monkeypatch.setattr(offline_quantization, "OfflineComponentCheckpoint", lambda *args: args)
     monkeypatch.setattr(pipeline_module, "_resolve_minimax_h3_model_root", pytest.fail)
     with pytest.raises(ValueError, match=f"does not support {name}"):
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
