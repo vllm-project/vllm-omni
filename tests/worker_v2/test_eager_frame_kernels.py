@@ -13,7 +13,7 @@ from tests.helpers.mark import hardware_test
 pytestmark = pytest.mark.core_model
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_settled_decode_reuses_startup_kernel(monkeypatch):
     from vllm_omni.worker_v2.model_states.eager_mtp_kernels import _settled_kernel
     from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
