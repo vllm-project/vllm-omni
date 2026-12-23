@@ -467,6 +467,7 @@ class TestStageConfigFactory:
     @pytest.mark.parametrize(
         "model_class_name",
         [
+            "ABotWorldCausalPipeline",
             "MiniMaxH3Pipeline",
             "WanPipeline",
             "LTX2Pipeline",
@@ -1642,6 +1643,14 @@ class TestResolveScheduler:
 
 
 class TestDeployConfigLoading:
+    @pytest.mark.parametrize(
+        ("deploy_name", "expected_seeds"),
+        [("bagel.yaml", [52, None]), ("bagel_single_stage.yaml", [None])],
+    )
+    def test_bagel_leaves_diffusion_seed_unset(self, deploy_name, expected_seeds):
+        deploy = load_deploy_config(get_deploy_config_path(deploy_name))
+        assert [(stage.default_sampling_params or {}).get("seed") for stage in deploy.stages] == expected_seeds
+
     def test_rejects_legacy_stage_args_schema(self, tmp_path):
         deploy_path = tmp_path / "legacy.yaml"
         deploy_path.write_text("stage_args:\n  - stage_id: 0\n", encoding="utf-8")
@@ -3965,7 +3974,6 @@ class TestPlatformOverrides:
         [
             ("qwen3_tts.yaml", "qwen3_tts"),
             ("moss_tts_local.yaml", "moss_tts_local"),
-            ("chatterbox_turbo.yaml", "chatterbox_turbo"),
             ("chatterbox.yaml", "chatterbox"),
             ("moss_tts_nano.yaml", "moss_tts_nano"),
             ("moss_tts_realtime.yaml", "moss_tts_realtime"),
@@ -4183,7 +4191,9 @@ class TestPlatformOverrides:
         if warning.called:
             assert "legacy transport path" in warning.call_args.args[0]
 
-    @pytest.mark.parametrize("reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane"])
+    @pytest.mark.parametrize(
+        "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
+    )
     def test_runner_selection_rejects_engine_extras_override(self, reserved):
         pipeline = resolve_pipeline_config("higgs_multimodal_qwen3")
         deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0, engine_extras={reserved: False})])
@@ -4192,7 +4202,9 @@ class TestPlatformOverrides:
         with pytest.raises(ValueError, match=f"{reserved!r} must not be set"):
             VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
 
-    @pytest.mark.parametrize("reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane"])
+    @pytest.mark.parametrize(
+        "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
+    )
     def test_runner_selection_rejects_stage_cli_override(self, reserved):
         pipeline = resolve_pipeline_config("higgs_multimodal_qwen3")
         stage = merge_pipeline_deploy(pipeline, DeployConfig())[0]

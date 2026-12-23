@@ -1573,6 +1573,8 @@ class Attention(nn.Module):
                 raise ValueError("Block-sparse attention does not support paged KV or this sequence parallel mode")
             if self._sparse_ulysses_degree > 1 and not sparse_ulysses:
                 raise ValueError("Block-sparse Ulysses requires an active sharded region and initialized Ulysses group")
+        if use_paged_attention and current_omni_platform.is_rocm() and self._effective_kv_cache_dtype() == "fp8":
+            raise NotImplementedError("ROCm FP8 attention is not supported with paged KV")
         if use_paged_attention and not getattr(self.attn_backend, "supports_paged_kv", False):
             backend_name = (
                 self.attn_backend.get_name() if self.attn_backend is not None else type(self.attention).__name__
@@ -1969,6 +1971,8 @@ class Attention(nn.Module):
                     self.backend_explicit if effective_impl is self.attention else effective_spec is not None
                 )
                 paged_kv = self.is_paged_kv_active()
+                if current_omni_platform.is_rocm() and attn_metadata.extra.get("kv_cache_dtype") == "fp8":
+                    raise NotImplementedError("ROCm FP8 attention does not support a dense 4D attn_mask")
                 if backend_explicit or self.sdpa_fallback is None or paged_kv:
                     raise NotImplementedError(
                         f"Attention backend '{backend_name}' does not support a dense 4D attn_mask "
