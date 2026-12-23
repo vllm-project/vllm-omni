@@ -23,7 +23,10 @@ batch sizes each of the 15 dependent steps is launch- and latency-bound:
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from vllm.triton_utils import tl, tldevice, triton
+
+from vllm_omni.platforms import current_omni_platform
 
 
 @triton.jit
@@ -218,6 +221,7 @@ def _cp_sample_kernel(
     HAS_NEXT: tl.constexpr,
     ss_ptr=None,  # [B] fp32: sum of squares of the next-step input row (PDL chain only)
     PDL: tl.constexpr = False,
+    WRITE_SS: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     idx = tl.arange(0, V)
@@ -252,7 +256,7 @@ def _cp_sample_kernel(
         c = tl.arange(0, HID)
         e = tl.load(table_ptr + code.to(tl.int64) * HID + c)
         tl.store(next_ptr + row * HID + c, e)
-        if PDL:
+        if PDL or WRITE_SS:
             ef = e.to(tl.float32)
             tl.store(ss_ptr + row, tl.sum(ef * ef, axis=0))
 
@@ -473,6 +477,110 @@ _PDL_CONFIGS: tuple[tuple[int, dict[str, tuple]], ...] = (
 )  # fmt: skip
 
 
+@triton.jit
+def pipelined_splitk_add_kernel(
+    a_ptr, w_ptr, ws_ptr, cnt_ptr, x_ptr, ss_out_ptr, M,
+    K: tl.constexpr, N: tl.constexpr, RMAX: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, SK: tl.constexpr, STAGES: tl.constexpr,
+    WRITE_SS: tl.constexpr = False,
+):  # fmt: skip
+    """Split-K BF16 GEMM with deterministic GPU reduction, in-place residual add, and optional row sum-of-squares."""
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    pid_m = tl.program_id(2)
+    KS: tl.constexpr = K // SK
+    n = pid_n * BN + tl.arange(0, BN)
+    m = pid_m * BM + tl.arange(0, BM)
+    rmask = m < M
+    kk = tl.arange(0, BK)
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    kb = pid_k * KS
+    for k0 in tl.range(kb, kb + KS, BK, num_stages=STAGES):
+        a = tl.load(a_ptr + m[:, None] * K + (k0 + kk)[None, :], mask=rmask[:, None], other=0.0)
+        w = tl.load(w_ptr + n[None, :] * K + (k0 + kk)[:, None])
+        acc = tl.dot(a, w, acc)
+    tl.store(ws_ptr + pid_k * RMAX * N + m[:, None] * N + n[None, :], acc, mask=rmask[:, None])
+    tl.debug_barrier()
+    mt = tl.num_programs(2)
+    cnt = cnt_ptr + pid_n * mt + pid_m
+    arrived = tl.atomic_add(cnt, 1, sem="acq_rel", scope="gpu")
+    if arrived == SK - 1:
+        tot = tl.zeros([BM, BN], dtype=tl.float32)
+        for s in tl.static_range(SK):
+            tot += tl.load(
+                ws_ptr + s * RMAX * N + m[:, None] * N + n[None, :],
+                mask=rmask[:, None],
+                other=0.0,
+                cache_modifier=".cg",
+            )
+        xp = x_ptr + m[:, None] * N + n[None, :]
+        old = tl.load(xp, mask=rmask[:, None], other=0.0).to(tl.float32)
+        xn = (old + tot).to(x_ptr.dtype.element_ty)
+        tl.store(xp, xn, mask=rmask[:, None])
+        if WRITE_SS:
+            xf = xn.to(tl.float32)
+            tl.store(ss_out_ptr + pid_n * RMAX + m, tl.sum(xf * xf, axis=1), mask=rmask)
+        tl.atomic_xchg(cnt, 0)
+
+
+@triton.jit
+def pipelined_rms_linear_kernel(
+    x_ptr, x_rs, x_ro, w_ptr, ss_in_ptr, out_ptr, M, eps,
+    K: tl.constexpr, N: tl.constexpr, RMAX: tl.constexpr, NT_IN: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, STAGES: tl.constexpr,
+):  # fmt: skip
+    """Pipelined BF16 linear with post-loop RMSNorm scaling from precomputed row sum-of-squares."""
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    m = pid_m * BM + tl.arange(0, BM)
+    rmask = m < M
+    arow = m * x_rs + x_ro
+    n = pid_n * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    for k0 in tl.range(0, K, BK, num_stages=STAGES):
+        a = tl.load(x_ptr + arow[:, None] * K + (k0 + kk)[None, :], mask=rmask[:, None], other=0.0)
+        w = tl.load(w_ptr + n[None, :] * K + (k0 + kk)[:, None])
+        acc = tl.dot(a, w, acc)
+    ss = tl.zeros([BM], dtype=tl.float32)
+    for t in tl.static_range(NT_IN):
+        ss += tl.load(ss_in_ptr + t * RMAX + arow, mask=rmask, other=0.0)
+    y = acc * tl.rsqrt(ss / K + eps)[:, None]
+    tl.store(out_ptr + m[:, None] * N + n[None, :], y.to(out_ptr.dtype.element_ty), mask=rmask[:, None])
+
+
+@triton.jit
+def pipelined_gu_silu_rms_kernel(
+    x_ptr, w_ptr, ss_in_ptr, out_ptr, M, eps,
+    K: tl.constexpr, INTER: tl.constexpr, RMAX: tl.constexpr, NT_IN: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, STAGES: tl.constexpr,
+):  # fmt: skip
+    """Pipelined BF16 gate/up projection with RMSNorm scaling and SiLU(gate) * up."""
+    HALF: tl.constexpr = BN // 2
+    pid_n = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    m = pid_m * BM + tl.arange(0, BM)
+    rmask = m < M
+    n = pid_n * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.zeros([BM, BN], dtype=tl.float32)
+    for k0 in tl.range(0, K, BK, num_stages=STAGES):
+        a = tl.load(x_ptr + m[:, None] * K + (k0 + kk)[None, :], mask=rmask[:, None], other=0.0)
+        w = tl.load(w_ptr + n[None, :] * K + (k0 + kk)[:, None])
+        acc = tl.dot(a, w, acc)
+    ss = tl.zeros([BM], dtype=tl.float32)
+    for t in tl.static_range(NT_IN):
+        ss += tl.load(ss_in_ptr + t * RMAX + m, mask=rmask, other=0.0)
+    y = acc * tl.rsqrt(ss / K + eps)[:, None]
+    g, u = tl.split(tl.permute(tl.reshape(y, [BM, 2, HALF]), (0, 2, 1)))
+    dt = out_ptr.dtype.element_ty
+    g = g.to(dt).to(tl.float32)
+    u = u.to(dt).to(tl.float32)
+    sg = (g / (1.0 + tl.exp(-g))).to(dt).to(tl.float32)
+    j = pid_n * HALF + tl.arange(0, HALF)
+    tl.store(out_ptr + m[:, None] * INTER + j[None, :], (sg * u).to(dt), mask=rmask[:, None])
+
+
 def _pdl_supported(device: torch.device) -> bool:
     """Programmatic dependent launch (``gdc_wait``) needs Hopper or newer and a Triton that exposes it."""
     from vllm_omni.platforms import current_omni_platform
@@ -562,14 +670,61 @@ class FusedCodePredictor:
         self._pdl_configs = _PDL_CONFIGS if _pdl_supported(dev) and self._pdl_shapes_fit() else ()
         if self._pdl_configs:
             self._init_pdl(max_batch)
+        self._splitk_enabled = False
+        self._pipelined_chain_enabled = False
+        self._pipelined_x: torch.Tensor | None = None
         if self.layers[0]["qkv"] is not None:
-            # The cuBLAS path reads the residual stream directly: fold the
-            # RMSNorm weights into the projections (as the PDL chain does) and
-            # apply each row's RMSNorm scale in the consuming kernels instead of
-            # a separate normalization kernel per layer and step.
             for L in self.layers:
-                L["qkv"] = c(L["qkv"].float() * L["ln1"].float()[:, None])
-                L["gu"] = c(L["gu"].float() * L["ln2"].float()[:, None])
+                L["qkv"] = c((L["qkv"].float() * L["ln1"].float()[:, None]).t())
+                L["gu"] = c((L["gu"].float() * L["ln2"].float()[:, None]).t())
+                L["o"] = c(L["o"].t())
+                L["down"] = c(L["down"].t())
+            self.lm_heads = [c(h.t()) for h in self.lm_heads]
+
+            o_n, o_k = self.layers[0]["o"].shape
+            d_n, d_k = self.layers[0]["down"].shape
+            qkv_n = self.layers[0]["qkv"].shape[0]
+            inter = self.layers[0]["gu"].shape[0] // 2
+            if (
+                not self._pdl_configs
+                and current_omni_platform.is_cuda()
+                and dev.type == "cuda"
+                and o_n == self.hidden
+                and d_n == self.hidden
+                and self.hidden % 128 == 0
+                and o_k % 256 == 0
+                and d_k % 384 == 0
+            ):
+                self._splitk_enabled = True
+                self._splitk_o_k = o_k
+                self._splitk_d_k = d_k
+                self._splitk_rmax = 2 * max_batch
+                self._splitk_ws = torch.empty(3 * self._splitk_rmax * self.hidden, device=dev, dtype=torch.float32)
+                self._splitk_cnt = torch.zeros(
+                    (self.hidden // 32) * max(1, (self._splitk_rmax + 15) // 16), device=dev, dtype=torch.int32
+                )
+                if qkv_n % 64 == 0 and inter % 32 == 0 and self.vocab % 32 == 0:
+                    self._pipelined_chain_enabled = True
+                    self._pipelined_qkv_n = qkv_n
+                    self._pipelined_inter = inter
+                    self._pipelined_x = torch.empty(self._splitk_rmax, self.hidden, device=dev, dtype=dt)
+                    self._pipelined_qkv = torch.empty(self._splitk_rmax, qkv_n, device=dev, dtype=dt)
+                    self._pipelined_att = torch.empty(
+                        self._splitk_rmax, self.heads * self.head_dim, device=dev, dtype=dt
+                    )
+                    self._pipelined_act = torch.empty(self._splitk_rmax, inter, device=dev, dtype=dt)
+                    self._pipelined_logits = torch.empty(max_batch, self.vocab, device=dev, dtype=dt)
+                    self._pipelined_ss = [
+                        torch.zeros(self.hidden // 32, self._splitk_rmax, device=dev, dtype=torch.float32)
+                        for _ in range(2)
+                    ]
+                    for L in self.layers:
+                        gu = L["gu"]
+                        gu_i = torch.stack(
+                            (gu[:inter].reshape(-1, 32, self.hidden), gu[inter:].reshape(-1, 32, self.hidden)), 1
+                        )
+                        L["gu_i"] = gu_i.reshape(-1, self.hidden).contiguous()
+                    self._pipelined_lm = [c(h.float() * self.norm_w.float()[None, :]) for h in self.lm_heads]
 
     def _pdl_shapes_fit(self) -> bool:
         L = self.layers[0]
@@ -643,6 +798,16 @@ class FusedCodePredictor:
         for limit, _ in self._pdl_configs:
             limit = min(limit, self.max_batch)
             batches.update((limit, max(1, limit - 1)))
+        if self._pipelined_chain_enabled:
+            limit = min(16, self.max_batch)
+            batches.update((limit, max(1, limit - 1)))
+        if self._splitk_enabled:
+            if not self._pipelined_chain_enabled:
+                limit16 = min(16, self.max_batch)
+                batches.update((limit16, max(1, limit16 - 1)))
+            if self.max_batch > 16:
+                limit32 = min(32, self.max_batch)
+                batches.update((limit32, max(17, limit32 - 1)))
         return sorted(batches)
 
     def _pdl_config(self, batch: int) -> dict | None:
@@ -719,7 +884,7 @@ class FusedCodePredictor:
         L = self.layers[li]
         rows = x.shape[0]
         # qkv / gate-up weights carry the RMSNorm weights; the consuming kernels apply the row scales.
-        qkv = torch.mm(x, L["qkv"])
+        qkv = F.linear(x, L["qkv"])
         att = torch.empty(rows, self.heads * self.head_dim, device=x.device, dtype=x.dtype)
         _cp_attention_kernel[(B, self.heads, nq)](
             qkv, self.cache[li, 0], self.cache[li, 1], L["qn"], L["kn"], self.cos, self.sin, att,
@@ -727,14 +892,98 @@ class FusedCodePredictor:
             NQ=nq, H=self.heads, KVH=self.kv_heads, HD=self.head_dim, MAXP=self.max_pos,
             BK=self._attn_keys, HID=self.hidden, ROW_RMS=True, num_warps=1,
         )  # fmt: skip
-        x.addmm_(att, L["o"])
-        gu = torch.mm(x, L["gu"])
+        if self._splitk_enabled and rows <= 32:
+            bm = 16 if rows <= 16 else 32
+            pipelined_splitk_add_kernel[(self.hidden // 32, 2, triton.cdiv(rows, bm))](
+                att, L["o"], self._splitk_ws, self._splitk_cnt, x, self._dummy, rows,
+                K=self._splitk_o_k, N=self.hidden, RMAX=self._splitk_rmax,
+                BM=bm, BN=32, BK=128, SK=2, STAGES=3, WRITE_SS=False, num_warps=4,
+            )  # fmt: skip
+        else:
+            x.addmm_(att, L["o"].t())
+        gu = F.linear(x, L["gu"])
         inter = gu.shape[1] // 2
         a = torch.empty(rows, inter, device=x.device, dtype=x.dtype)
         _silu_mul_rms_kernel[(rows, triton.cdiv(inter, 1024))](
             gu, x, x.stride(0), a, L["eps2"], N=inter, BN=1024, HID=self.hidden
         )
-        x.addmm_(a, L["down"])
+        if self._splitk_enabled and rows <= 32:
+            bm = 16 if rows <= 16 else 32
+            pipelined_splitk_add_kernel[(self.hidden // 32, 3, triton.cdiv(rows, bm))](
+                a, L["down"], self._splitk_ws, self._splitk_cnt, x, self._dummy, rows,
+                K=self._splitk_d_k, N=self.hidden, RMAX=self._splitk_rmax,
+                BM=bm, BN=32, BK=128, SK=3, STAGES=3, WRITE_SS=False, num_warps=4,
+            )  # fmt: skip
+        else:
+            x.addmm_(a, L["down"].t())
+
+    def call_pipelined(self, B, layer0_code, inp, inv_temperature, top_k, sample_uniforms) -> torch.Tensor:
+        x = self._pipelined_x
+        if self.proj_wt is not None:
+            torch.addmm(self.proj_b, inp, self.proj_wt, out=x[: 2 * B])
+        else:
+            x[: 2 * B].copy_(inp)
+        ss_cur, ss_nxt = self._pipelined_ss
+        torch.sum(x[: 2 * B].float().square(), dim=1, out=ss_cur[0, : 2 * B])
+        nt = 1
+        nt_tiles = self.hidden // 32
+        codes = torch.empty(B, self.groups, device=x.device, dtype=torch.int64)
+        codes[:, 0] = layer0_code.reshape(B)
+        nq, first = 2, 0
+        for step in range(1, self.groups):
+            rows = B * nq
+            bm = 16 if rows <= 16 else 32
+            mt = triton.cdiv(rows, bm)
+            for li, L in enumerate(self.layers):
+                pipelined_rms_linear_kernel[(self._pipelined_qkv_n // 64, mt)](
+                    x, 1, 0, L["qkv"], ss_cur, self._pipelined_qkv, rows, L["eps1"],
+                    K=self.hidden, N=self._pipelined_qkv_n, RMAX=self._splitk_rmax, NT_IN=nt,
+                    BM=bm, BN=64, BK=128, STAGES=3, num_warps=4,
+                )  # fmt: skip
+                _cp_attention_kernel[(B, self.heads, nq)](
+                    self._pipelined_qkv, self.cache[li, 0], self.cache[li, 1], L["qn"], L["kn"],
+                    self.cos, self.sin, self._pipelined_att, first, L["head_eps"], self.scale,
+                    NQ=nq, H=self.heads, KVH=self.kv_heads, HD=self.head_dim, MAXP=self.max_pos,
+                    BK=self._attn_keys, ROW_RMS=False, num_warps=1,
+                )  # fmt: skip
+                pipelined_splitk_add_kernel[(nt_tiles, 2, mt)](
+                    self._pipelined_att, L["o"], self._splitk_ws, self._splitk_cnt, x, ss_nxt, rows,
+                    K=self._splitk_o_k, N=self.hidden, RMAX=self._splitk_rmax,
+                    BM=bm, BN=32, BK=128, SK=2, STAGES=3, WRITE_SS=True, num_warps=4,
+                )  # fmt: skip
+                ss_cur, ss_nxt = ss_nxt, ss_cur
+                nt = nt_tiles
+                pipelined_gu_silu_rms_kernel[(self._pipelined_inter // 32, mt)](
+                    x, L["gu_i"], ss_cur, self._pipelined_act, rows, L["eps2"],
+                    K=self.hidden, INTER=self._pipelined_inter, RMAX=self._splitk_rmax, NT_IN=nt,
+                    BM=bm, BN=64, BK=128, STAGES=3, num_warps=4,
+                )  # fmt: skip
+                pipelined_splitk_add_kernel[(nt_tiles, 3, mt)](
+                    self._pipelined_act, L["down"], self._splitk_ws, self._splitk_cnt, x, ss_nxt, rows,
+                    K=self._splitk_d_k, N=self.hidden, RMAX=self._splitk_rmax,
+                    BM=bm, BN=32, BK=128, SK=3, STAGES=3, WRITE_SS=True, num_warps=4,
+                )  # fmt: skip
+                ss_cur, ss_nxt = ss_nxt, ss_cur
+                nt = nt_tiles
+            bm_b = 16 if B <= 16 else 32
+            pipelined_rms_linear_kernel[(self.vocab // 32, triton.cdiv(B, bm_b))](
+                x, nq, nq - 1, self._pipelined_lm[step - 1], ss_cur, self._pipelined_logits, B, self.eps,
+                K=self.hidden, N=self.vocab, RMAX=self._splitk_rmax, NT_IN=nt,
+                BM=bm_b, BN=32, BK=128, STAGES=3, num_warps=4,
+            )  # fmt: skip
+            has_next = step < self.groups - 1
+            us = sample_uniforms[:, step - 1]
+            _cp_sample_kernel[(B,)](
+                self._pipelined_logits, us, us.stride(0), codes, step, self.groups,
+                self.tables[step - 1] if has_next else self._dummy, x, inv_temperature,
+                V=self.vocab, TOPK=top_k, HID=self.hidden, HAS_NEXT=has_next, ss_ptr=ss_nxt,
+                PDL=False, WRITE_SS=True, num_warps=4,
+            )  # fmt: skip
+            ss_cur, ss_nxt = ss_nxt, ss_cur
+            nt = 1
+            first = step + 1
+            nq = 1
+        return codes
 
     @torch.inference_mode()
     def __call__(
@@ -755,6 +1004,8 @@ class FusedCodePredictor:
         cfg = self._pdl_config(B)
         if cfg is not None:
             return self._call_pdl(cfg, B, layer0_code, inp, inv_temperature, top_k, sample_uniforms)
+        if self._pipelined_chain_enabled and B <= 16:
+            return self.call_pipelined(B, layer0_code, inp, inv_temperature, top_k, sample_uniforms)
         x = torch.addmm(self.proj_b, inp, self.proj_wt) if self.proj_wt is not None else inp.clone()
         codes = torch.empty(B, self.groups, device=dev, dtype=torch.int64)
         codes[:, 0] = layer0_code.reshape(B)
@@ -766,7 +1017,7 @@ class FusedCodePredictor:
             last = x[nq - 1 :: nq] if nq > 1 else x
             hf = torch.empty(B, self.hidden, device=dev, dtype=dt)
             _rms_rows_kernel[(B,)](last, last.stride(0), self.norm_w, hf, self.eps, N=self.hidden)
-            logits = torch.mm(hf, self.lm_heads[step - 1])
+            logits = F.linear(hf, self.lm_heads[step - 1])
             has_next = step < self.groups - 1
             nxt = torch.empty(B, self.hidden, device=dev, dtype=dt) if has_next else self._dummy
             us = u[:, step - 1]
