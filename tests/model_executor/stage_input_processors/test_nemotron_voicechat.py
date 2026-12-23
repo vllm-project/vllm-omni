@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -16,6 +17,17 @@ from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 _PAD = 12
+
+
+@pytest.fixture(autouse=True)
+def isolated_nvc_timeline_carry():
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        _NVC_TIMELINE_CARRY,
+    )
+
+    _NVC_TIMELINE_CARRY.clear()
+    yield
+    _NVC_TIMELINE_CARRY.clear()
 
 
 def _thinker_output(prompt_len: int, generated: list[int]):
@@ -330,7 +342,7 @@ def test_sanitize_tts_model_cfg_disables_pretrained_loads(monkeypatch) -> None:
         sanitize_tts_model_cfg,
     )
 
-    original = {
+    original: dict[str, Any] = {
         "pretrained_lm_name": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
         "pretrained_codec_model": "/some/external/codec.ckpt",
         "tts_config": {
@@ -372,10 +384,12 @@ def test_code2wav_token_only_sizes_placeholder() -> None:
 # =========================
 
 
-def _fake_transfer_manager(codec_chunk_frames: int | None = None):
+def _fake_transfer_manager(codec_chunk_frames: int | None = None, native_talker: bool = False):
     extra = {}
     if codec_chunk_frames is not None:
         extra["codec_chunk_frames"] = codec_chunk_frames
+    if native_talker:
+        extra["native_talker"] = True
     return SimpleNamespace(
         request_payload={},
         connector=SimpleNamespace(config={"extra": extra}),
@@ -390,6 +404,162 @@ def _streaming_request(prompt_len: int, generated: list[int], info: dict | None 
         output_token_ids=generated,
         additional_information=info,
     )
+
+
+def _duplex_request_id(session_id: str, role: str, epoch: int = 0) -> str:
+    from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
+
+    return duplex_resource_request_id(DuplexFence(session_id=session_id, epoch=epoch), role)
+
+
+def test_timeline_carry_survives_stage0_request_replacement() -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        _carry_timeline_state,
+        _save_timeline_state,
+    )
+
+    old_id = _duplex_request_id("session-a", "stage0-turn0")
+    new_id = _duplex_request_id("session-a", "stage0-turn1")
+    _save_timeline_state(
+        old_id,
+        {"nvc_timeline_len": 17, "nvc_duplex_text_tokens": [7, 8, 9], "nvc_request_id": old_id},
+    )
+
+    carried = _carry_timeline_state(_fake_transfer_manager(), new_id)
+
+    assert carried is not None
+    assert carried["nvc_timeline_len"] == 17
+    assert carried["nvc_duplex_text_tokens"] == [7, 8, 9]
+
+
+def test_timeline_carry_is_epoch_scoped() -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        _carry_timeline_state,
+        _save_timeline_state,
+    )
+
+    old_id = _duplex_request_id("session-a", "stage0-turn0", epoch=0)
+    next_epoch_id = _duplex_request_id("session-a", "stage0-turn0", epoch=1)
+    same_epoch_id = _duplex_request_id("session-a", "stage0-turn1", epoch=0)
+    _save_timeline_state(
+        old_id,
+        {"nvc_timeline_len": 17, "nvc_duplex_text_tokens": [7, 8, 9], "nvc_request_id": old_id},
+    )
+
+    assert _carry_timeline_state(_fake_transfer_manager(), next_epoch_id) is None
+    carried = _carry_timeline_state(_fake_transfer_manager(), same_epoch_id)
+    assert carried is not None
+    assert carried["nvc_timeline_len"] == 17
+
+
+def test_timeline_carry_is_cleared_on_duplex_session_release() -> None:
+    from vllm_omni.model_executor.models.nemotron_voicechat.nemotron_voicechat_thinker import (
+        NemotronVoiceChatThinkerForConditionalGeneration,
+    )
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        _NVC_TIMELINE_CARRY,
+        _save_timeline_state,
+    )
+
+    _NVC_TIMELINE_CARRY.clear()
+    kept_id = _duplex_request_id("session-kept", "stage0", epoch=0)
+    released_epoch_0 = _duplex_request_id("session-released", "stage0", epoch=0)
+    released_epoch_1 = _duplex_request_id("session-released", "stage0", epoch=1)
+    _save_timeline_state(kept_id, {"nvc_timeline_len": 1, "nvc_duplex_text_tokens": [1]})
+    _save_timeline_state(released_epoch_0, {"nvc_timeline_len": 2, "nvc_duplex_text_tokens": [2]})
+    _save_timeline_state(released_epoch_1, {"nvc_timeline_len": 3, "nvc_duplex_text_tokens": [3]})
+
+    model = NemotronVoiceChatThinkerForConditionalGeneration.__new__(NemotronVoiceChatThinkerForConditionalGeneration)
+    model.release_session_state("session-released")
+
+    assert ("session-kept", 0) in _NVC_TIMELINE_CARRY
+    assert ("session-released", 0) not in _NVC_TIMELINE_CARRY
+    assert ("session-released", 1) not in _NVC_TIMELINE_CARRY
+
+
+def test_native_talker_continues_carried_timeline_on_live_request() -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        thinker2talker_async_chunk,
+    )
+
+    tm = _fake_transfer_manager(native_talker=True)
+    old_request = _streaming_request(
+        prompt_len=1,
+        generated=[7, 8, 9],
+        info={"duplex": {"data_plane": True}},
+    )
+    old_request.external_req_id = _duplex_request_id("session-a", "stage0-turn0", epoch=0)
+
+    first = thinker2talker_async_chunk(tm, {}, old_request, is_finished=False, new_token_ids=[7, 8, 9])
+    assert first is not None
+    assert first.ids.all == [_PAD, 7]
+
+    live_request = _streaming_request(
+        prompt_len=1,
+        generated=[],
+        info={"duplex": {"data_plane": True}},
+    )
+    live_request.external_req_id = _duplex_request_id("session-a", "stage0-turn1", epoch=0)
+
+    second = thinker2talker_async_chunk(tm, {}, live_request, is_finished=False, new_token_ids=[10])
+
+    assert second is not None
+    assert second.ids.all == [_PAD, 7, 8]
+    assert second.meta.request_id == live_request.external_req_id
+    assert tm.request_payload[live_request.external_req_id]["nvc_timeline_len"] == 3
+
+
+def test_mrv2_terminal_snapshot_does_not_duplicate_the_timeline_tail() -> None:
+    from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
+        _OmniConnectorPayloadTransportMixin as Transport,
+    )
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        thinker2talker_async_chunk,
+    )
+
+    transport = Transport.__new__(Transport)
+    transport._custom_process_func = thinker2talker_async_chunk
+    transport._custom_process_payload_kwarg = None
+    transport._custom_process_supports_is_finished = None
+    transport.request_payload = {}
+    transport._omni_connector = SimpleNamespace(config={"extra": {"native_talker": True}})
+    request_id = _duplex_request_id("session-a", "stage0-turn0", epoch=0)
+
+    def snapshot(history: list[int], sampled: list[int] | None, *, finished: bool = False):
+        request = _streaming_request(1, history, info={"duplex": {"data_plane": True}})
+        request.external_req_id = request_id
+        request.sampled_token_ids = sampled
+        request.is_finished = lambda: finished
+        request.is_segment_finished = finished
+        return request
+
+    histories = ([7], [7, 8], [7, 8, 9])
+    for history, delta in zip(histories, (7, 8, 9), strict=True):
+        payload = transport._build_custom_process_payload(
+            request_id, snapshot(history, [delta]), {}, propagate_errors=True
+        )
+        assert payload is not None
+
+    terminal = transport._build_custom_process_payload(
+        request_id,
+        snapshot([7, 8, 9], None, finished=True),
+        {},
+        propagate_errors=True,
+    )
+    assert terminal is not None
+    assert terminal.ids.all == [_PAD, 7, 8, 9]
+    assert transport.request_payload[request_id]["nvc_duplex_text_tokens"] == [7, 8, 9]
+
+    # A resumable replacement reuses the external Stage-0 ID but starts with a
+    # fresh request-local payload. The session/epoch carry must seed the old
+    # timeline before the new sampled token is appended.
+    transport.request_payload[request_id] = {}
+    payload = transport._build_custom_process_payload(
+        request_id, snapshot([7, 8, 9, 10], [10]), {}, propagate_errors=True
+    )
+    assert payload is not None
+    assert payload.ids.all == [_PAD, 7, 8, 9, 10]
+    assert transport.request_payload[request_id]["nvc_duplex_text_tokens"] == [7, 8, 9, 10]
 
 
 def test_thinker2talker_async_chunk_cumulative_timeline() -> None:
