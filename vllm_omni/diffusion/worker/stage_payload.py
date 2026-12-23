@@ -3,16 +3,18 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.errors import DistributedExecutionError
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
@@ -25,6 +27,11 @@ class _MissingStagePayloadError(RuntimeError):
 
 class StagePayloadWaveError(RuntimeError):
     """The DP wave stopped together before forward because an input was missing."""
+
+
+class _StagePayloadFailure(NamedTuple):
+    kind: Literal["missing", "local", "transport"]
+    message: str
 
 
 class DPStagePayloadRoute(NamedTuple):
@@ -105,7 +112,7 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         from vllm_omni.diffusion.distributed.parallel_state import get_dp_group, get_world_group
 
         dp = get_dp_group()
-        error: tuple[str, bool] | None = None
+        error: _StagePayloadFailure | None = None
         payload = None
         if route.source_rank is None:
             packet: dict[str, Any] = {}
@@ -119,32 +126,48 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
                         for i, value in enumerate(leaves)
                     }
             except Exception as exc:
-                error = (str(exc) or type(exc).__name__, isinstance(exc, _MissingStagePayloadError))
+                error = _StagePayloadFailure(
+                    "missing" if isinstance(exc, _MissingStagePayloadError) else "local", str(exc) or type(exc).__name__
+                )
                 packet = {"error": error}
-            for replica in route.repeat_ranks:
-                dp.send_tensor_dict(packet, dst=replica)
-        else:
-            received = dp.recv_tensor_dict(src=route.source_rank)
-            assert received is not None
-            error = received.get("error")
-            if error is None:
-                payload = tree_unflatten(list(received["leaves"].values()), received["structure"])
-            if isinstance(req.prompt, dict):
-                cast(dict[str, Any], req.prompt).pop(self._STAGE_PAYLOAD_HANDLE_KEY, None)
+        deadline = time.monotonic() + (self.od_config.dist_timeout or 30.0)
+        try:
+            if route.source_rank is None:
+                for replica in route.repeat_ranks:
+                    dp.send_tensor_dict(packet, dst=replica, deadline=deadline)
+            else:
+                received = dp.recv_tensor_dict(src=route.source_rank, deadline=deadline + self._STAGE_PAYLOAD_RETRY_S)
+                if received is None:
+                    raise RuntimeError(f"No stage payload packet from DP rank {route.source_rank}")
+                error = received.get("error")
+                if error is None:
+                    payload = tree_unflatten(list(received["leaves"].values()), received["structure"])
+                if isinstance(req.prompt, dict):
+                    cast(dict[str, Any], req.prompt).pop(self._STAGE_PAYLOAD_HANDLE_KEY, None)
+        except Exception as exc:
+            error = _StagePayloadFailure("transport", str(exc) or type(exc).__name__)
         if error is None:
             try:
                 self._install_stage_payload(req, payload)
             except Exception as exc:
-                error = (str(exc) or type(exc).__name__, False)
+                error = _StagePayloadFailure("local", str(exc) or type(exc).__name__)
         world = get_world_group()
-        errors: list[tuple[str, bool] | None] = [None] * world.world_size
-        torch.distributed.all_gather_object(errors, error, group=world.cpu_group)
+        errors: list[_StagePayloadFailure | None] = [None] * world.world_size
+        try:
+            torch.distributed.all_gather_object(errors, error, group=world.cpu_group)
+        except Exception as exc:
+            raise DistributedExecutionError("Failed to synchronize DP stage payload results") from exc
         failures = [failure for failure in errors if failure is not None]
-        for message, missing in failures:
-            if not missing:
-                raise RuntimeError(message)
+        for failure in failures:
+            if failure.kind == "transport":
+                raise DistributedExecutionError(f"DP stage payload transfer failed: {failure.message}")
+        for failure in failures:
+            if failure.kind == "local":
+                raise RuntimeError(failure.message)
         if failures:
-            message = error[0] if error is not None else "Stage payload unavailable for another request in the DLO wave"
+            message = (
+                error.message if error is not None else "Stage payload unavailable for another request in the DLO wave"
+            )
             raise StagePayloadWaveError(message)
 
     def _install_stage_payload(self, req: OmniDiffusionRequest, payload: dict[str, Any] | None) -> None:
@@ -200,7 +223,6 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         """Publish complete leader outputs; keep inline values if the put fails.
 
         Pipelines must gather sharded outputs before calling this adapter.
-        Ranks serving the same output share its handle within each TP/SP group.
         """
         if all(OmniDiffusionRequest.is_dummy_run_request_id(req.request_id) for req in reqs):
             return
@@ -210,8 +232,11 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         route = _dp_payload_route.get()
         if route is not None and route.source_rank is not None:
             for output in outputs:
+                custom = getattr(output, "custom_output", None)
+                if not isinstance(custom, dict):
+                    continue
                 for key in payload_keys:
-                    output.custom_output.pop(key, None)
+                    custom.pop(key, None)
             return
         from_stage, to_stage = self._kv_transfer_manager.send_stages
         if not from_stage or not to_stage:
