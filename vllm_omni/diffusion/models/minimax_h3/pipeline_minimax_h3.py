@@ -565,6 +565,23 @@ def _suppress_trim_for_requested_content(
     return requested_num_frames
 
 
+def _resolve_requested_output_frames(
+    sampling: object,
+    conditioning: Any,
+    *,
+    continuation: Any,
+    latent_continuation: Any,
+    latent_cache_key: object,
+) -> int | None:
+    """Resolve the trim target, keeping continued and cached clips aligned."""
+    if continuation is not None or latent_continuation is not None or isinstance(latent_cache_key, str):
+        return None
+    return _suppress_trim_for_requested_content(
+        minimax_h3_requested_num_frames(sampling),
+        conditioning=conditioning,
+    )
+
+
 def _trim_minimax_h3_output_frames(
     video: torch.Tensor,
     audio: torch.Tensor | None,
@@ -3050,6 +3067,7 @@ class MiniMaxH3Pipeline(
         video_codec_options: dict[str, str] | None = None,
         frame_counts: list[int] | None = None,
         trim: Mapping[str, Any] | None = None,
+        requested_num_frames: int | None = None,
     ) -> bytes:
         """Decode and encode one output on the worker without full-video materialization.
 
@@ -3082,6 +3100,16 @@ class MiniMaxH3Pipeline(
                 if trim is not None:
                     # A continuation's hidden overlap is decoded for causal context, never encoded.
                     audio_np = audio_np[..., round(audio_np.shape[-1] * trim["audio_fraction"]) :]
+                skip_frames = 0 if trim is None else int(trim["frames"])
+                max_frames = None
+                if requested_num_frames is not None:
+                    aligned_frames = MINIMAX_H3_SHAPE_PLANNER.frame_count_from_video_latent_t(
+                        int(video_latent.shape[2])
+                    )
+                    visible_frames = aligned_frames - skip_frames
+                    if visible_frames > requested_num_frames:
+                        max_frames = requested_num_frames
+                        audio_np = audio_np[..., : round(audio_np.shape[-1] * requested_num_frames / visible_frames)]
                 session = ChunkedVideoMP4Session(
                     value_range=self.video_vae.chunk_value_range,
                     fps=MINIMAX_H3_FPS,
@@ -3091,7 +3119,8 @@ class MiniMaxH3Pipeline(
                     max_pending=max_pending,
                     video_codec_options=video_codec_options,
                     crop=(height, width),
-                    skip_frames=0 if trim is None else int(trim["frames"]),
+                    skip_frames=skip_frames,
+                    max_frames=max_frames,
                 )
                 start_error: BaseException | None = None
                 if self.video_vae.owns_chunk_output:
@@ -4508,13 +4537,12 @@ class MiniMaxH3Pipeline(
             "height": conditioning.height,
             "width": conditioning.width,
             "num_frames": conditioning.num_frames,
-            "requested_num_frames": (
-                _suppress_trim_for_requested_content(
-                    minimax_h3_requested_num_frames(sampling),
-                    conditioning=conditioning,
-                )
-                if continuation is None and latent_continuation is None
-                else None
+            "requested_num_frames": _resolve_requested_output_frames(
+                sampling,
+                conditioning,
+                continuation=continuation,
+                latent_continuation=latent_continuation,
+                latent_cache_key=cache_key,
             ),
             "latent_t": conditioning.latent_t,
             "latent_h": conditioning.height // 16,
@@ -4988,6 +5016,7 @@ class MiniMaxH3Pipeline(
                             batch_frames=context["preencode_batch_frames"],
                             frame_counts=frame_counts,
                             trim=trim,
+                            requested_num_frames=context.get("requested_num_frames"),
                         )
                     )
                     audios.append(None)
@@ -5369,6 +5398,7 @@ class MiniMaxH3Pipeline(
                 batch_frames=shape.get("preencode_batch_frames", 17),
                 frame_counts=frame_counts,
                 trim=trim,
+                requested_num_frames=shape.get("requested_num_frames"),
             )
             audio = None
         else:

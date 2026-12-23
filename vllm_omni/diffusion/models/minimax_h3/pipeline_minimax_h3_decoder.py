@@ -144,6 +144,7 @@ class MiniMaxH3DecoderPipeline(
                         batch_frames=payload["preencode_batch_frames"],
                         frame_counts=frame_counts,
                         trim=payload.get("trim"),
+                        requested_num_frames=payload.get("requested_num_frames"),
                     )
                 )
                 audios.append(None)

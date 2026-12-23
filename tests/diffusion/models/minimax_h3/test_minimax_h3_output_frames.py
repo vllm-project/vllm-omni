@@ -20,6 +20,7 @@ from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
     _STEP_BRANCH,
     _STEP_SHAPE,
     MiniMaxH3Pipeline,
+    _resolve_requested_output_frames,
     _suppress_trim_for_requested_content,
     _trim_minimax_h3_output_frames,
     minimax_h3_requested_num_frames,
@@ -165,3 +166,153 @@ def test_guard_suppresses_trim_for_excess_guide_audio():
 def test_guard_no_trim_needed_when_request_meets_aligned_count():
     cond = _conditioning(keyframes=[0, 106])
     assert _suppress_trim_for_requested_content(107, conditioning=cond) == 107
+
+
+def test_requested_output_frames_suppressed_for_cached_and_continued_requests():
+    cond = _conditioning()
+    sampling = SimpleNamespace(num_frames=97, extra_args={})
+
+    assert (
+        _resolve_requested_output_frames(
+            sampling, cond, continuation=None, latent_continuation=None, latent_cache_key=None
+        )
+        == 97
+    )
+    assert (
+        _resolve_requested_output_frames(
+            sampling, cond, continuation=None, latent_continuation=None, latent_cache_key="job"
+        )
+        is None
+    )
+    assert (
+        _resolve_requested_output_frames(
+            sampling, cond, continuation=object(), latent_continuation=None, latent_cache_key=None
+        )
+        is None
+    )
+    assert (
+        _resolve_requested_output_frames(
+            sampling, cond, continuation=None, latent_continuation=object(), latent_cache_key=None
+        )
+        is None
+    )
+
+
+def test_preencoded_mp4_trims_frames_and_audio(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
+
+    class FakeEncoder:
+        instances: list["FakeEncoder"] = []
+
+        def __init__(self, **kwargs):
+            self.pushes = []
+            self.kwargs = kwargs
+            self.frame_count = 0
+            FakeEncoder.instances.append(self)
+
+        def push(self, frames, *, on_consumed=None):
+            self.pushes.append(frames.copy())
+            self.frame_count += len(frames)
+            if on_consumed is not None:
+                on_consumed()
+
+        def finish(self):
+            return b"mp4"
+
+        def abort(self):
+            raise AssertionError("unexpected abort")
+
+    class FakeAudioVAE:
+        def decode_latent(self, latent):
+            return torch.arange(220, dtype=torch.float32).reshape(1, 1, 220)
+
+    class FakeVideoVAE:
+        @property
+        def decoder_component(self):
+            return self
+
+        owns_chunk_output = True
+        decode_dtype = torch.float32
+        chunk_value_range = (0.0, 1.0)
+
+        def is_distributed_enabled(self):
+            return False
+
+        def decode_with_chunks(self, latent, *, on_chunk):
+            for frames in (12, 10):
+                on_chunk(torch.full((1, 3, frames, 2, 2), 0.25))
+
+    pipeline = object.__new__(mod.MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.audio_vae = FakeAudioVAE()
+    pipeline.video_vae = FakeVideoVAE()
+    pipeline.device = torch.device("cpu")
+    monkeypatch.setattr(mod.MiniMaxH3Pipeline, "_uses_manual_component_offload", lambda self, component: False)
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.ChunkedMP4Encoder", FakeEncoder)
+
+    frame_counts: list[int] = []
+    output = pipeline.decode_to_mp4(
+        torch.zeros(1, 16, 7, 2, 2),
+        torch.zeros(1, 8, 2),
+        height=2,
+        width=2,
+        batch_frames=6,
+        frame_counts=frame_counts,
+        requested_num_frames=15,
+    )
+
+    assert output == b"mp4"
+    assert frame_counts == [15]
+    encoder = FakeEncoder.instances[-1]
+    assert [frames.shape[0] for frames in encoder.pushes] == [12, 3]
+    assert encoder.kwargs["audio_waveform"].shape[-1] == round(220 * 15 / 22)
+
+
+def test_decoder_preencode_path_forwards_requested_num_frames(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
+
+    seen = []
+
+    def encode(self, video_latent, audio_latent, *, frame_counts, **kwargs):
+        seen.append(kwargs)
+        frame_counts.append(7)
+        return b"mp4"
+
+    monkeypatch.setattr(MiniMaxH3DecoderPipeline, "decode_to_mp4", encode)
+    decoder = object.__new__(MiniMaxH3DecoderPipeline)
+    torch.nn.Module.__init__(decoder)
+    decoder.device = torch.device("cpu")
+    decoder.od_config = SimpleNamespace()
+    payload = {
+        "video_latents": [torch.zeros(1)],
+        "audio_latents": [torch.zeros(1)],
+        "preencode_mp4": True,
+        "height": 2,
+        "width": 2,
+        "video_codec_options": None,
+        "preencode_batch_frames": 17,
+        "requested_num_frames": 97,
+    }
+    request = SimpleNamespace(prompts=[{"additional_information": {"minimax_h3_decode": payload}}])
+
+    result = decoder.forward(request)
+
+    assert seen[-1]["requested_num_frames"] == 97
+    assert result.output.frame_counts == [7]
+
+
+def test_decoder_stage_output_carries_requested_num_frames():
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    output = pipeline._decoder_stage_output(
+        [torch.zeros(1)],
+        [torch.zeros(1)],
+        {
+            "height": 2,
+            "width": 2,
+            "preencode_mp4": False,
+            "requested_num_frames": 97,
+        },
+    )
+
+    assert output.output["metadata"]["minimax_h3_decode"]["requested_num_frames"] == 97

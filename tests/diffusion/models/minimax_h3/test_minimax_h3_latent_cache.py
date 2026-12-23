@@ -429,11 +429,12 @@ def _pipeline(*, load_vae_decoder=True):
     return pipeline, calls, mp4
 
 
-def _run(pipeline, conditioning, extra, *, num_outputs=1):
+def _run(pipeline, conditioning, extra, *, num_outputs=1, num_frames=None):
     sampling = SimpleNamespace(
         extra_args=extra,
         quality=None,
         seed=7,
+        num_frames=num_frames,
         num_outputs_per_prompt=num_outputs,
         lora_request=None,
         lora_scale=1.0,
@@ -668,6 +669,23 @@ def test_preencoded_multi_output_and_decoder_stage_outputs_are_trimmed():
         )
     )
     assert output.output["metadata"]["minimax_h3_decode"]["trim"]["frames"] == 22
+
+
+def test_preencode_forwards_requested_frames_and_cached_requests_keep_aligned_output():
+    pipeline, _, _ = _pipeline()
+    captured = []
+
+    def decode_to_mp4(video_latent, audio_latent, **kwargs):
+        captured.append(kwargs)
+        return b"mp4"
+
+    pipeline.decode_to_mp4 = decode_to_mp4
+    _run(pipeline, _conditioning("t2va", 124), {"preencode_mp4": True}, num_frames=97)
+    assert captured[-1]["requested_num_frames"] == 97
+
+    _run(pipeline, _conditioning("t2va", 124), {"preencode_mp4": True, "latent_cache_key": "job"}, num_frames=97)
+    assert captured[-1]["requested_num_frames"] is None
+    assert pipeline._latent_clip_cache.get("job").num_frames == 124
 
 
 def test_step_post_decode_keeps_the_real_tail_caches_and_trims():
