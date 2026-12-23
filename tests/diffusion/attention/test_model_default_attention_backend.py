@@ -35,14 +35,16 @@ class _Configured:
 class _Platform:
     """The platform queries the model default reads."""
 
-    def __init__(self, *, cuda: bool, major: int, omni_enum=None) -> None:
+    def __init__(self, *, cuda: bool, major: int, platform_name: str = "unspecified") -> None:
         self._cuda = cuda
         self._major = major
-        if omni_enum is not None:
-            self._omni_enum = omni_enum
+        self._platform_name = platform_name
 
     def is_cuda(self) -> bool:
         return self._cuda
+
+    def get_platform_name(self) -> str:
+        return self._platform_name
 
     def get_device_capability(self) -> DeviceCapability:
         return DeviceCapability(major=self._major, minor=0)
@@ -62,21 +64,21 @@ def test_models_without_a_default_keep_the_platform_default() -> None:
 
 
 @pytest.mark.parametrize(
-    ("model", "cuda", "major", "omni_enum", "batching", "expected"),
+    ("model", "cuda", "major", "platform_name", "batching", "expected"),
     [
-        ("MiniMaxH3Pipeline", True, 10, None, {}, "FLASHINFER_ATTN"),
-        ("MiniMaxH3Pipeline", True, 10, None, {"step_execution": True}, "FLASHINFER_ATTN"),
-        ("MiniMaxH3Pipeline", True, 10, None, {"step_execution": True, "max_num_seqs": 2}, None),
-        ("MiniMaxH3Pipeline", True, 9, None, {}, None),
-        ("MiniMaxH3Pipeline", False, 10, None, {}, None),
-        ("ViduS3Pipeline", True, 9, None, {}, "TORCH_SDPA"),
-        ("ViduS3Pipeline", True, 10, None, {}, "TORCH_SDPA"),
-        ("ViduS3Pipeline", False, 9, None, {}, "TORCH_SDPA"),
-        ("ViduS3Pipeline", False, 10, None, {}, "TORCH_SDPA"),
-        ("ViduS3Pipeline", False, 9, platforms_mod.OmniPlatformEnum.NPU, {}, "FLASH_ATTN"),
-        ("ViduS3Pipeline", False, 9, platforms_mod.OmniPlatformEnum.ROCM, {}, "TORCH_SDPA"),
-        ("MiniMaxH3ImagePipeline", True, 10, None, {}, None),
-        (None, True, 10, None, {}, None),
+        ("MiniMaxH3Pipeline", True, 10, "cuda", {}, "FLASHINFER_ATTN"),
+        ("MiniMaxH3Pipeline", True, 10, "cuda", {"step_execution": True}, "FLASHINFER_ATTN"),
+        ("MiniMaxH3Pipeline", True, 10, "cuda", {"step_execution": True, "max_num_seqs": 2}, None),
+        ("MiniMaxH3Pipeline", True, 9, "cuda", {}, None),
+        ("MiniMaxH3Pipeline", False, 10, "unspecified", {}, None),
+        ("ViduS3Pipeline", True, 9, "cuda", {}, "TORCH_SDPA"),
+        ("ViduS3Pipeline", True, 10, "cuda", {}, "TORCH_SDPA"),
+        ("ViduS3Pipeline", False, 9, "unspecified", {}, "TORCH_SDPA"),
+        ("ViduS3Pipeline", False, 10, "unspecified", {}, "TORCH_SDPA"),
+        ("ViduS3Pipeline", False, 9, "npu", {}, "FLASH_ATTN"),
+        ("ViduS3Pipeline", False, 9, "rocm", {}, "TORCH_SDPA"),
+        ("MiniMaxH3ImagePipeline", True, 10, "cuda", {}, None),
+        (None, True, 10, "cuda", {}, None),
     ],
 )
 def test_model_default_follows_the_configured_model_and_device(
@@ -84,13 +86,17 @@ def test_model_default_follows_the_configured_model_and_device(
     model: str | None,
     cuda: bool,
     major: int,
-    omni_enum,
+    platform_name: str,
     batching: dict[str, object],
     expected: str | None,
 ) -> None:
     # Build the config before faking the platform: its __post_init__ imports modules that probe the real one.
     config = OmniDiffusionConfig(model_class_name=model, **batching) if model is not None else None
-    monkeypatch.setattr(platforms_mod, "current_omni_platform", _Platform(cuda=cuda, major=major, omni_enum=omni_enum))
+    monkeypatch.setattr(
+        platforms_mod,
+        "current_omni_platform",
+        _Platform(cuda=cuda, major=major, platform_name=platform_name),
+    )
     monkeypatch.setattr(config_mod, "get_current_diffusion_config_or_none", lambda: config)
     assert selector_mod._model_default_backend() == expected
 

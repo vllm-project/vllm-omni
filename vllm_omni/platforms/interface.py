@@ -113,6 +113,11 @@ class OmniPlatform(Platform):
         return self._omni_enum == OmniPlatformEnum.OOT
 
     @classmethod
+    def get_platform_name(cls) -> str:
+        """Return the stable lowercase identifier for this Omni platform."""
+        return cls._omni_enum.value
+
+    @classmethod
     def prepare_model_quant_config(cls, quant_config, *, model_config=None):
         """Adapt the stage quantization configuration before constructing its layers."""
         return quant_config

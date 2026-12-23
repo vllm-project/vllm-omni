@@ -984,11 +984,12 @@ def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(
     assert pipeline.keep_models_resident is kept
 
 
-def test_stage_model_syncs_single_rank_oom_across_ranks(od_config, monkeypatch):
+def test_stage_model_syncs_single_rank_oom_across_ranks(od_config, tmp_path, monkeypatch):
     from vllm_omni.diffusion.distributed import utils as dist_utils
 
     pipeline, _ = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True, by_default=True)
     pipeline.stage_model("backbone")
+    batch = _batch(tmp_path, task="avatar")
     group = SimpleNamespace(world_size=2, cpu_group=object())
     seen_statuses: list[int] = []
 
@@ -1003,7 +1004,7 @@ def test_stage_model_syncs_single_rank_oom_across_ranks(od_config, monkeypatch):
 
     monkeypatch.setattr(pipeline, "run", lambda payload, g: pipeline.stage_model("refiner", group=g))
     with pytest.raises(RuntimeError, match="another rank ran out of memory"):
-        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+        pipeline.forward(batch)
     assert seen_statuses == [0]
     assert pipeline.resident_models == {}
     assert pipeline.keep_models_resident is False
@@ -1012,7 +1013,7 @@ def test_stage_model_syncs_single_rank_oom_across_ranks(od_config, monkeypatch):
     pipeline.keep_models_resident = True
     monkeypatch.setattr(pipeline, "load_refiner", lambda: (_ for _ in ()).throw(RuntimeError("NPU out of memory")))
     with pytest.raises(RuntimeError, match="NPU out of memory"):
-        pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
+        pipeline.forward(batch)
     assert seen_statuses == [1]
     assert pipeline.resident_models == {}
     assert pipeline.keep_models_resident is False
@@ -1488,14 +1489,15 @@ def test_vidu_s3_npu_uses_shared_attention_and_accepts_attention_config(tmp_path
     from vllm_omni.diffusion.models.vidu_s3.dense_backbone import DenseAttention
     from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoEAttention
-    from vllm_omni.platforms.interface import OmniPlatformEnum
 
     class _FakeNpuPlatform(_FakePlatform):
-        _omni_enum = OmniPlatformEnum.NPU
         device_type = "npu"
 
         def __init__(self) -> None:
             super().__init__(npu=True)
+
+        def get_platform_name(self) -> str:
+            return "npu"
 
         def is_out_of_tree(self) -> bool:
             return False
