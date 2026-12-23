@@ -2105,17 +2105,50 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         try:
                             if scheduler_exc is not None:
                                 raise scheduler_exc
+                            result: DiffusionOutput | None = None
                             if should_decode:
-                                with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
-                                    result = pipeline.post_decode(req)
-                                if agree_grouped_step and result is not None and result.error is not None:
+                                decode_exc: Exception | None = None
+                                try:
+                                    with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
+                                        result = pipeline.post_decode(req)
+                                    if result is not None and result.error is None:
+                                        result = self._prepare_output_for_transport(result, req.sampling)
+                                        self._attach_stepwise_metadata(req, result)
+                                except Exception as exc:
+                                    if world_group is not None and isinstance(exc, DiffusionRequestAbortedError):
+                                        raise
+                                    decode_exc = exc
+
+                                local_decode_failed = decode_exc is not None or (
+                                    result is not None and result.error is not None
+                                )
+                                if agree_grouped_step and local_decode_failed:
                                     grouped_aborted = True
-                                if result is not None:
-                                    result = self._prepare_output_for_transport(result, req.sampling)
-                                    self._attach_stepwise_metadata(
-                                        req,
-                                        result,
+                                # Post-decode boundary hooks and stage-payload publishing run collectives,
+                                # so every rank must agree that decode succeeded before entering them.
+                                if world_group is not None:
+                                    _, _, any_decode_failed = sync_chunk_step_decision(
+                                        world_group,
+                                        local_proceed=not local_decode_failed,
+                                        local_failed=local_decode_failed,
                                     )
+                                    if any_decode_failed:
+                                        grouped_aborted = True
+                                        if decode_exc is not None:
+                                            raise decode_exc
+                                        runner_output_list.append(
+                                            RunnerOutput(
+                                                request_id=req.request_id,
+                                                step_index=req.step_index,
+                                                finished=True,
+                                                result=result if local_decode_failed else None,
+                                            )
+                                        )
+                                        continue
+                                elif decode_exc is not None:
+                                    raise decode_exc
+
+                                if result is not None and result.error is None:
                                     if supports_interaction_apply(pipeline) and not req.request_denoise_completed:
                                         if getattr(req.sampling, "streaming_buffer_seconds", None) is not None:
                                             req.pending_chunk_boundary = True
@@ -2126,15 +2159,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                                             with track_prompt_embed_cache_stats(req.prompt_embed_cache_stats):
                                                 pipe.apply_interaction_at_chunk_boundary(req)
                                                 pipe.prepare_next_chunk(req)
-                            else:
-                                result = None
                             # finished should be computed after post_decode() advanced chunk_index
                             finished = (
                                 req.request_denoise_completed
                                 if self.od_config.streaming_output
                                 else req.denoise_completed
                             )
-                            if finished and result is not None:
+                            if finished and result is not None and result.error is None:
                                 self._maybe_send_stage_payload([req], [result])  # type: ignore[list-item]
                             runner_output_list.append(
                                 RunnerOutput(

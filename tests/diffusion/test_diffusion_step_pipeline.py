@@ -38,6 +38,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 )
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.types import (
     ChunkMediaSpec,
@@ -694,7 +695,7 @@ class _GroupedChunkRunner(DiffusionModelRunner):
     _chunk_step_grouping = True
 
 
-class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
+class _RankFailureChunkPipeline(_CoordinatedInteractiveChunkPipeline):
     supports_chunk_step_grouping = True
 
     def __init__(self, failure_stage: str):
@@ -702,22 +703,39 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
         self.failure_stage = failure_stage
         self.released: list[str] = []
         self.step_wait_calls: list[str] = []
+        self.interaction_calls: list[tuple[str, int]] = []
+        self.prepared_chunks: list[tuple[str, int]] = []
 
     def denoise_step(self, input_batch, **kwargs):
         torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
         return super().denoise_step(input_batch, **kwargs)
 
     def step_scheduler(self, state, noise_pred, **kwargs):
-        failure_step = 0 if self.failure_stage == "scheduler" else 2
-        if torch.distributed.get_rank() == 1 and state.request_id == "req-1" and state.step_in_chunk == failure_step:
-            if self.failure_stage == "scheduler":
+        if torch.distributed.get_rank() == 1 and state.request_id == "req-1":
+            if self.failure_stage == "scheduler" and state.step_in_chunk == 0:
                 raise OmniClientError("scheduler failure", status_code=422, error_type="InvalidChunkError")
-            raise RuntimeError("final_scheduler failure")
+            if self.failure_stage == "final_scheduler" and state.step_in_chunk == 2:
+                raise RuntimeError("final_scheduler failure")
         super().step_scheduler(state, noise_pred, **kwargs)
 
     def post_decode(self, state, **kwargs):
         torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
-        return super().post_decode(state, **kwargs)
+        result = super().post_decode(state, **kwargs)
+        if (
+            self.failure_stage == "post_decode"
+            and torch.distributed.get_rank() == 1
+            and state.request_id == "req-1"
+            and state.chunk_index == 1
+        ):
+            raise RuntimeError("post_decode failure")
+        return result
+
+    def apply_interaction_at_chunk_boundary(self, state: StepRequestState) -> None:
+        self.interaction_calls.append((state.request_id, state.chunk_index))
+        super().apply_interaction_at_chunk_boundary(state)
+
+    def prepare_next_chunk(self, state: StepRequestState) -> None:
+        self.prepared_chunks.append((state.request_id, state.chunk_index))
 
     def release_step_request(self, state: StepRequestState) -> None:
         self.released.append(state.request_id)
@@ -734,14 +752,16 @@ def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
             monkeypatch.setattr(parallel_state, "_WORLD", parallel_state.init_world_group([0, 1], rank, "gloo"))
             monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
             monkeypatch.setattr(model_runner_module, "current_omni_platform", _FakePeakMemoryPlatform([0]))
-            for failure_stage in ("scheduler", "final_scheduler"):
+            for failure_stage in ("scheduler", "final_scheduler", "post_decode"):
                 runner = _make_runner(runner_cls=_GroupedChunkRunner)
                 runner.od_config.streaming_output = True
                 pipeline = runner.pipeline = _RankFailureChunkPipeline(failure_stage)
+                runner._interaction_coordinator = pipeline._interaction_coordinator = InteractionCoordinator({})
 
                 failed = runner.execute_stepwise(_make_scheduler_output(_make_step_request(6)))["req-1"]
-                if failure_stage == "final_scheduler":
+                if failure_stage in ("final_scheduler", "post_decode"):
                     assert failed is not None and not failed.finished and failed.result is None
+                    assert pipeline.denoise_calls == 2
                     failed = runner.execute_stepwise(_make_cached_scheduler_output())["req-1"]
                 assert failed is not None and failed.finished and failed.result is not None
                 prefix = "Stepwise chunk execution failed on rank 1: " if rank == 0 else ""
@@ -750,7 +770,9 @@ def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
                     assert pipeline.denoise_calls == 1
                     assert failed.result.error_status_code == 422
                     assert failed.result.error_type == "InvalidChunkError"
-                assert pipeline.decode_calls == 0
+                assert pipeline.decode_calls == (1 if failure_stage == "post_decode" else 0)
+                assert pipeline.interaction_calls == []
+                assert pipeline.prepared_chunks == [("req-1", 0)]
                 assert failed.wait_for_interaction is None
                 assert pipeline.step_wait_calls == []
                 assert not runner.state_cache and runner.input_batch is None
@@ -768,6 +790,9 @@ def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
                         assert recovered.result.error is None
                         decoded_chunks.append(recovered.result.output.item())
                 assert decoded_chunks == [0.0, 1.0]
+                assert pipeline.interaction_calls == [("recovery", 1)]
+                assert pipeline.prepared_chunks == [("req-1", 0), ("recovery", 0), ("recovery", 1)]
+                assert pipeline.step_wait_calls == ["recovery"]
                 assert recovered.finished and pipeline.released == ["req-1", "recovery"]
     finally:
         torch.distributed.destroy_process_group()
@@ -1484,9 +1509,12 @@ class TestRunner:
         waits: list[object] = []
         state = object()
         runner.state_cache = {"req-1": state}
-        runner.pipeline = SimpleNamespace(
-            ar_diffusion_step_wait=lambda request_state: waits.append(request_state) or StepWait()
-        )
+
+        def _step_wait(request_state: object) -> StepWait:
+            waits.append(request_state)
+            return StepWait()
+
+        runner.pipeline = SimpleNamespace(ar_diffusion_step_wait=_step_wait)
         scheduled = _make_cached_scheduler_output(step_id=1)
 
         def apply(result: DiffusionOutput | None, *, finished: bool = False) -> RunnerOutput:
