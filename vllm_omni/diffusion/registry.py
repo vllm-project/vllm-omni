@@ -640,8 +640,10 @@ _NO_CACHE_ACCELERATION = {
     "PhysisLTXPipeline",
     "ABotWorldCausalPipeline",
     # Qwen-Image 2.1's transformer carries its own prefix KV cache (keyed by CFG
-    # branch) across denoising steps, which conflicts with cache_dit / tea_cache
-    # step-skipping hooks.
+    # branch) across denoising steps.  Cache-DiT is allowed through the run
+    # pipeline's explicit supports_cache_dit opt-in (the KV cache is preserved
+    # across skipped blocks); TeaCache and other step-skipping backends remain
+    # disabled.
     "QwenImage21Pipeline",
     # Four-step causal student with a paged KV ring; step-skipping caches do not apply.
     "Cosmos3NanoSimAutoPipeline",

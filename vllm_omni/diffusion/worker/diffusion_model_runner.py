@@ -118,7 +118,7 @@ from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.interfaces import MemoryPools
-    from vllm_omni.diffusion.weight_management.startup import WeightStackHandle
+    from vllm_omni.diffusion.weight_management.startup import WeightRuntime
     from vllm_omni.inputs.data import OmniInteractionPrompt
 
 logger = init_logger(__name__)
@@ -277,7 +277,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.od_config = od_config
         self.device = device
         self.pipeline: Any | None = None
-        self.weight_stack: WeightStackHandle | None = None
+        self.weight_runtime: WeightRuntime | None = None
         self.cache_backend: Any | None = None
         self.offload_backend: Any | None = None
         self.prompt_embed_cache: Any | None = None
@@ -419,10 +419,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             compile_kwargs["dynamic"],
         )
 
-    def close_weight_stack(self) -> None:
-        """Close the active unified weight stack locally and clear model references. Idempotent."""
-        handle = getattr(self, "weight_stack", None)
-        self.weight_stack = None
+    def close_weight_runtime(self) -> None:
+        """Close the active unified weight runtime locally and clear model references. Idempotent."""
+        handle = getattr(self, "weight_runtime", None)
+        self.weight_runtime = None
         try:
             if handle is not None:
                 handle.close()
@@ -437,7 +437,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.cache_backend = get_cache_backend(self.od_config.cache_backend, self.od_config.cache_config)
 
         if self.cache_backend is not None:
-            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION:
+            # A pipeline listed as cache-incompatible may still opt into Cache-DiT
+            # when it has its own prefix-KV handling across skipped blocks. Other
+            # backends (for example TeaCache) stay disabled for that model.
+            cache_dit_opt_in = isinstance(self.cache_backend, CacheDiTBackend) and bool(
+                getattr(self.pipeline, "supports_cache_dit", False)
+            )
+            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION and not cache_dit_opt_in:
                 logger.warning(
                     "Cache backend '%s' is not supported for %s; disabling cache acceleration.",
                     self.od_config.cache_backend,
@@ -481,9 +487,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         from vllm_omni.diffusion.weight_management.interfaces import StartupContext
         from vllm_omni.diffusion.weight_management.startup import run_unified_startup
 
-        if self.weight_stack is not None:
+        if self.weight_runtime is not None:
             raise LifecycleError(
-                "existing unified weight stack must be closed before reloading",
+                "existing unified weight runtime must be closed before reloading",
                 where="DiffusionModelRunner._load_model_unified",
             )
 
@@ -524,7 +530,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         with DeviceMemoryProfiler() as m:
             handle = run_unified_startup(ctx)
 
-        self.weight_stack = handle
+        self.weight_runtime = handle
         self.pipeline = handle.model
         self.offload_backend = None
         self.model_memory_usage = int(m.consumed_memory)
@@ -545,7 +551,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self._install_runtime_services(enable_pec, pec_size)
             handle.mark_in_service()
         except BaseException:
-            self.close_weight_stack()
+            self.close_weight_runtime()
             raise
 
         logger.info("Model runner: Unified initialization complete.")

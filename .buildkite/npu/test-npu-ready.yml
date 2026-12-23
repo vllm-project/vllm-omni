@@ -27,12 +27,15 @@ steps:
             tests/platforms/npu/test_qwen3_omni_audio_warmup.py
             tests/platforms/npu/test_minicpmo_long_prefill.py
             tests/platforms/npu/test_npu_generation_forward_context.py
+            tests/platforms/npu/test_npu_moe_comm_context.py
             tests/platforms/npu/test_code2wav_graph_wrapper.py
+            tests/diffusion/test_vllm_config.py
             -m 'core_model and cpu'
             --run-level 'core_model'
           - >-
             pytest -s -v
             tests/model_executor/models/moss_tts/test_audio_tokenizer_v2_npu.py
+            tests/model_executor/models/qwen3_tts/test_npu_mimi_encoder_graph.py
             -m 'core_model and npu and A3'
             --run-level 'core_model'
 
@@ -41,15 +44,12 @@ steps:
         depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_1
         timeout_in_minutes: 15
-        source_file_dependencies:
-          - "vllm_omni/model_executor/models/moss_tts/"
-          - "tests/model_executor/models/moss_tts/test_codec_cache_commit_npu.py"
-          - "tests/helpers/mark.py"
-          - ".buildkite/npu/test-npu-ready.yml"
+        source_file_dependencies: tts_moss_codec_cache_npu_function
         commands:
           - >-
             pytest -s -v
             tests/model_executor/models/moss_tts/test_codec_cache_commit_npu.py
+            tests/model_executor/models/moss_tts/test_codec_ring_write_npu.py
             -m 'core_model and npu and A2 and cards_1'
             --run-level 'core_model'
 
@@ -82,6 +82,8 @@ steps:
             tests/diffusion/layers/test_activation.py
             tests/diffusion/quantization/test_ascend_online_moe.py
             tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
+            tests/platforms/npu/test_minimax_h3_image_kernels.py
+            tests/platforms/npu/test_minimax_h3_tile_graph_lifetime.py
             tests/diffusion/models/vidu_s3/test_kernels.py
             -m 'core_model and npu and A2'
             --run-level 'core_model'
