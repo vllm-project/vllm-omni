@@ -184,6 +184,24 @@ test('a click by the user moves the squares and shows them to the model', { time
   assert.equal(fake.closed, true);
 });
 
+test('a click before the session opens does not cost the model its first picture', { timeout: 30_000 }, async (t) => {
+  const fake = await open(t, { speech: false, silent: true, clock: false });
+  const { page } = fake;
+  await page.waitForFunction(() => window.socket?.readyState === WebSocket.OPEN);
+  const screenshots = () => fake.types.filter((type) => type === 'conversation.item.create').length;
+  const blue = await findBlue(page, await page.evaluate(() => document.getElementById('screen').toDataURL('image/png')));
+  const box = await page.locator('#screen').boundingBox();
+  await page.mouse.click(box.x + (box.width * blue.x) / 1000, box.y + (box.height * blue.y) / 1000);
+  await log(page, 'You clicked the blue square').waitFor();
+  await page.waitForFunction(() => document.getElementById('marker').hidden);
+  await page.waitForTimeout(100);
+  assert.equal(screenshots(), 0);
+  fake.socket.send(JSON.stringify({ type: 'session.created', session: { capabilities: { tool_mode: 'declared', supports_image_input: true } } }));
+  await page.getByText('Listening').waitFor();
+  await page.waitForTimeout(100);
+  assert.equal(screenshots(), 1);
+});
+
 test('a new session starts clean and ignores the one before', { timeout: 30_000 }, async (t) => {
   const fake = await open(t, { speech: false });
   const { page } = fake;

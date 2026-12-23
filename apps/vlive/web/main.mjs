@@ -88,7 +88,7 @@ function screenMoved() {
   byId('marker').hidden = true;
   note('moved', { layout: screen.layout });
   changedAt = { at: trace.at(-1).at_ms, what: 'the squares moved' };
-  session?.agent.screenMoved();
+  if (session?.ready) session.agent.screenMoved();
 }
 
 canvas.addEventListener('pointerdown', (event) => {
