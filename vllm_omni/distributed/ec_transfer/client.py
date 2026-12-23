@@ -13,7 +13,7 @@ import sys
 import time
 import zlib
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from threading import Lock
@@ -44,21 +44,21 @@ _ALLOWED_ENCODER_CONFIG_KEYS = frozenset(
 )
 
 
-def validate_encoder_config(config: Any) -> None:
+def validate_encoder_config(config: Any, *, key: str = "duplex_encoder_config") -> None:
     """Validate generic options for launching a managed V1 encoder process."""
     if not isinstance(config, dict):
-        raise ValueError("duplex_encoder_config must be an object")
+        raise ValueError(f"{key} must be an object")
     if unknown := config.keys() - _ALLOWED_ENCODER_CONFIG_KEYS:
-        raise ValueError(f"Unsupported duplex_encoder_config options: {sorted(unknown)}")
-    for key in ("max_num_seqs", "max_num_batched_tokens"):
-        if key in config and (type(config[key]) is not int or config[key] <= 0):
-            raise ValueError(f"duplex_encoder_config.{key} must be a positive integer")
+        raise ValueError(f"Unsupported {key} options: {sorted(unknown)}")
+    for option in ("max_num_seqs", "max_num_batched_tokens"):
+        if option in config and (type(config[option]) is not int or config[option] <= 0):
+            raise ValueError(f"{key}.{option} must be a positive integer")
     if "gpu_memory_utilization" in config:
         fraction = config["gpu_memory_utilization"]
         if type(fraction) not in (int, float) or not 0 < fraction <= 1:
-            raise ValueError("duplex_encoder_config.gpu_memory_utilization must be in (0, 1]")
+            raise ValueError(f"{key}.gpu_memory_utilization must be in (0, 1]")
     if "ec_transfer_config" in config and not isinstance(config["ec_transfer_config"], dict):
-        raise ValueError("duplex_encoder_config.ec_transfer_config must be an object")
+        raise ValueError(f"{key}.ec_transfer_config must be an object")
 
 
 def parse_encoder_rpc_timeout(
@@ -136,7 +136,16 @@ def launch_local_encoder(mc, config, module: str):
     if revision := resolve_encoder_revision(mc.revision):
         command.extend(["--revision", revision])
     for name, value in config.items():
-        command.append(f"--{name.replace('_', '-')}={json.dumps(value)}")
+        if value is None:
+            continue
+        flag = f"--{name.replace('_', '-')}"
+        if isinstance(value, bool):
+            if value:
+                command.append(flag)
+        elif isinstance(value, (dict, list)):
+            command.append(f"{flag}={json.dumps(value)}")
+        else:
+            command.append(f"{flag}={value}")
     owner, child = socket.socketpair()
     with owner, child:
         fd = child.fileno()
@@ -273,9 +282,13 @@ class EncoderEndpoint:
             self.retry_after = time.monotonic() + FAILOVER_COOLDOWN_S
             logger.warning("Encoder notification failed", exc_info=True)
 
+    def _on_release(self, session_id: Any) -> None:
+        """Hook invoked under ``self.lock`` before sending a release notification."""
+
     def release(self, session_id: Any) -> None:
         """Notify the server to discard state scoped to *session_id*."""
         with self.lock:
+            self._on_release(session_id)
             self._notify(("release", session_id))
 
 
@@ -351,10 +364,12 @@ class EncoderClient:
         return groups
 
     def route_stateless(self, operation: str, payload: Any, *, early: bool = False) -> Any:
-        pool = self.early if early else self.main
+        pool = self.early if (early and self.early) else self.main
+        if not pool:
+            raise RuntimeError("No encoder endpoints available")
         if len(pool) == 1:
             return pool[0].call(operation, payload)
-        if early:
+        if pool is self.early:
             start = self._prefetch_cursor
             self._prefetch_cursor = (start + 1) % len(pool)
         else:
@@ -382,30 +397,35 @@ class EncoderClient:
                 leaves, spec = tree_flatten(result)
                 packet = {"layout": spec, **{str(i): leaf for i, leaf in enumerate(leaves)}}
             except Exception as exc:  # noqa: BLE001
+                recoverable = isinstance(exc, (EncoderRequestError, OSError, EOFError, ValueError, RuntimeError))
                 if group is None:
                     if isinstance(exc, EncoderRequestError):
                         raise
-                    if isinstance(exc, (OSError, EOFError, ValueError, RuntimeError)):
+                    if recoverable:
                         raise EncoderRequestError(client_safe_error(exc)) from exc
                     raise
                 message = str(exc) if isinstance(exc, EncoderRequestError) else client_safe_error(exc)
-                packet = {
-                    "error": message,
-                    "rejected": isinstance(exc, EncoderBatchRejectedError),
-                }
+                if isinstance(exc, EncoderBatchRejectedError):
+                    kind = "rejected"
+                elif recoverable:
+                    kind = "request"
+                else:
+                    kind = "unexpected"
+                packet = {"error": message, "kind": kind}
         packet = group.broadcast_tensor_dict(packet)
         assert packet is not None
         if "error" in packet:
-            error_cls = EncoderBatchRejectedError if packet["rejected"] else EncoderRequestError
-            raise error_cls(packet["error"])
+            kind = packet["kind"]
+            if kind == "rejected":
+                raise EncoderBatchRejectedError(packet["error"])
+            if kind == "request":
+                raise EncoderRequestError(packet["error"])
+            raise RuntimeError(packet["error"])
         spec = packet.pop("layout")
         return tree_unflatten([packet[str(i)] for i in range(len(packet))], spec)
 
     def call_stateless(self, operation: str, payload: Any, *, early: bool = False) -> Any:
         return self.execute(lambda: self.route_stateless(operation, payload, early=early))
-
-    def call_stateful(self, session_id: Any, operation: str, payload: Any) -> Any:
-        return self.execute(lambda: self.owner(session_id).call(operation, payload))
 
     def map_by_owner(
         self,
@@ -417,29 +437,44 @@ class EncoderClient:
         on_error: Callable[[list[int], EncoderRequestError], None] | None = None,
     ) -> list[Any]:
         """Partition *items* by owning replica, run concurrently when safe, and reassemble in order."""
-        if self.endpoint_count <= 1 or len(items) <= 1:
-            return worker_fn(list(items))
-        groups = self.group_by_owner(items, key_fn)
+        groups = (
+            {0: list(range(len(items)))}
+            if self.endpoint_count <= 1 or len(items) <= 1
+            else self.group_by_owner(items, key_fn)
+        )
         if len(groups) <= 1:
-            return worker_fn(list(items))
-        results: list[Any] = [None] * len(items)
-        futures: dict[int, Future[list[Any]]] = {}
-        if executor is not None and self.tp_group is None:
-            for owner, indices in groups.items():
-                futures[owner] = executor.submit(worker_fn, [items[i] for i in indices])
-        for owner, indices in groups.items():
             try:
-                if owner in futures:
-                    outputs = futures[owner].result()
-                else:
-                    outputs = worker_fn([items[i] for i in indices])
+                return worker_fn(list(items))
             except EncoderRequestError as exc:
                 if on_error is None:
                     raise
-                on_error(indices, exc)
-                continue
-            for i, out in zip(indices, outputs, strict=True):
-                results[i] = out
+                on_error(list(range(len(items))), exc)
+                return [None] * len(items)
+        results: list[Any] = [None] * len(items)
+        futures: dict[int, Future[list[Any]]] = {}
+        try:
+            if executor is not None and self.tp_group is None:
+                for owner, indices in groups.items():
+                    futures[owner] = executor.submit(worker_fn, [items[i] for i in indices])
+            for owner, indices in groups.items():
+                try:
+                    if owner in futures:
+                        outputs = futures[owner].result()
+                    else:
+                        outputs = worker_fn([items[i] for i in indices])
+                except EncoderRequestError as exc:
+                    if on_error is None:
+                        raise
+                    on_error(indices, exc)
+                    continue
+                for i, out in zip(indices, outputs, strict=True):
+                    results[i] = out
+        finally:
+            pending = [fut for fut in futures.values() if not fut.done()]
+            for fut in pending:
+                fut.cancel()
+            if pending:
+                wait(pending)
         return results
 
     def interrupt(self) -> None:

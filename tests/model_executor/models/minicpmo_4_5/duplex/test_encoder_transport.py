@@ -15,18 +15,10 @@ from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runti
 from vllm_omni.core.sched.duplex_stage_work import duplex_input_work
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
 from vllm_omni.distributed.ec_transfer.transport import (
-    EncoderChannel as _Channel,
-)
-from vllm_omni.distributed.ec_transfer.transport import (
-    pack_embeddings as _pack_embeddings,
-)
-from vllm_omni.distributed.ec_transfer.transport import (
-    receive_message as _receive,
-)
-from vllm_omni.distributed.ec_transfer.transport import (
-    send_message as _send,
-)
-from vllm_omni.distributed.ec_transfer.transport import (
+    EncoderChannel,
+    pack_embeddings,
+    receive_message,
+    send_message,
     stage_tensors,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import ExternalEncoderRuntime
@@ -58,17 +50,6 @@ def test_encoder_tracks_streaming_history_per_session():
     with pytest.raises(KeyError):
         encoder.dispatch("audio", [("c", 0, {"tag": 7}), ("unknown", 1, {"tag": 8})])
     assert "c" not in encoder.sessions
-
-
-@pytest.mark.parametrize(
-    "pixels",
-    [[torch.ones(9)], [torch.ones(1), torch.ones(1, dtype=torch.bfloat16)], []],
-)
-def test_ineligible_vision_inputs_leave_ipc_slot_untouched(pixels):
-    slot = torch.full((32,), 17, dtype=torch.uint8)
-    frames = [{"pixel_values": [pixels], "tgt_sizes": []}]
-    assert stage_tensors(vision_inputs(frames).tensors, slot) is None
-    assert (slot == 17).all()
 
 
 def test_encoder_reload_rejected_before_writing_parameters():
@@ -212,13 +193,13 @@ def test_only_consumed_measured_frames_receive_fused_dispatch_time(early_vision,
     local, peer = socket.socketpair()
     with local, peer:
         peer.settimeout(5)
-        channel = _Channel(local, str(tmp_path))
-        _send(peer, (True, (_pack_embeddings([None]), [[10, 20]])))
+        channel = EncoderChannel(local, str(tmp_path))
+        send_message(peer, (True, (pack_embeddings([None]), [[10, 20]])))
         runtime._encode_queued_frames()
-        assert list(_receive(peer)) == ["vision", ["used", "unused", "off"], True]
-        _send(peer, (True, _pack_embeddings([None])))
+        assert list(receive_message(peer)) == ["vision", ["used", "unused", "off"], True]
+        send_message(peer, (True, pack_embeddings([None])))
         channel.call("vision", [])
-        assert list(_receive(peer)) == ["vision", []]
+        assert list(receive_message(peer)) == ["vision", []]
     for sid in ("used", "off"):
         prepared = runtime._take_early_vision_frames((sid, 1, 2), (sid,)).result()
         runtime._encode_processed_vision_batch(prepared)
@@ -302,11 +283,7 @@ def test_early_vision_joins_in_flight_encoding_once(early_vision):
 
 
 @pytest.mark.parametrize("use_host_stage", [False, True])
-def test_pack_single_tensor_and_flat_multi_slice_vision_staging(use_host_stage):
-    single = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
-    packed, _, rows = _pack_embeddings([single])
-    assert packed is single and rows == [2]
-
+def test_flat_multi_slice_vision_staging_round_trip(use_host_stage):
     slot = torch.empty(128, dtype=torch.uint8)
     host_stage = torch.empty(128, dtype=torch.uint8) if use_host_stage else None
     a = torch.arange(6, dtype=torch.bfloat16).view(3, 2).T  # non-contiguous

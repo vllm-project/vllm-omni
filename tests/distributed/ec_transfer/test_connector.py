@@ -89,9 +89,15 @@ def test_wrap_and_create_composes_arbitrary_ec_connector():
     assert connector.fallback._connector_metadata is None
 
     connector.start_load_caches({})
+    assert hasattr(connector, "reset")
+    assert not hasattr(connector, "nonexistent_optional_hook")
     connector.reset()
     connector.shutdown()
     assert connector.fallback.loaded and connector.fallback.reset_called and connector.fallback.shutdown_called
+
+    # Direct unwrapped construction still respects a custom fallback connector.
+    direct = EncoderIPCConnector(SimpleNamespace(model_config=None, ec_transfer_config=base), ECConnectorRole.WORKER)
+    assert isinstance(direct.fallback, _FakeFallbackConnector)
 
 
 def test_ipc_connector_publishes_to_slot_or_delegates_to_fallback(tmp_path):
@@ -156,3 +162,16 @@ def test_ipc_connector_rejects_self_wrap():
     config = SimpleNamespace(model_config=None, ec_transfer_config=transfer)
     with pytest.raises(ValueError, match="wrap itself"):
         EncoderIPCConnector(config, ECConnectorRole.WORKER)
+
+
+def test_ipc_connector_records_unexpected_slot_copy_error_on_work():
+    connector = EncoderIPCConnector.__new__(EncoderIPCConnector)
+    connector._fallback = Mock()
+    work = EncoderWork("patches", [])
+    packed, layout, rows = pack_embeddings([torch.ones(1, 2)])
+    work.descriptor = (work.key, layout, rows)
+    work.slot = Mock(buffer=Mock(numel=Mock(return_value=packed.nbytes), device=packed.device))
+    work.slot.buffer.__getitem__ = Mock(side_effect=TypeError("slot copy failed"))
+    connector.pending_by_key = {work.key: work}
+    connector.save_caches({work.key: packed}, work.key)
+    assert work.error is not None and "slot copy failed" in work.error

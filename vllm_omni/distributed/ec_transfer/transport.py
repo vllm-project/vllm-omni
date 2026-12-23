@@ -312,7 +312,11 @@ class IpcSlot:
 
 
 class EncoderChannel:
-    """An ordered request/reply channel with independent timeout and slot ownership."""
+    """An ordered request/reply channel with independent timeout and slot ownership.
+
+    Host-side EC fallback currently consumes ``ECExampleConnector`` batches from
+    ``directory`` when CUDA IPC is disabled or an output exceeds the IPC slot.
+    """
 
     def __init__(self, sock: socket.socket, directory: str, timeout_s: float = DEFAULT_RPC_TIMEOUT_S):
         self.timeout_s = timeout_s

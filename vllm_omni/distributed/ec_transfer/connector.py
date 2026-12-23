@@ -58,19 +58,19 @@ class EncoderIPCConnector(ECConnectorBase):
         self,
         vllm_config: VllmConfig,
         role: ECConnectorRole,
-        *,
-        fallback: ECConnectorBase | None = None,
     ) -> None:
         super().__init__(vllm_config=vllm_config, role=role)
         self.pending_by_key = None
-        if fallback is not None:
-            self._fallback = fallback
-            return
         transfer = vllm_config.ec_transfer_config
         assert transfer is not None
         extra = dict(transfer.ec_connector_extra_config)
-        fallback_name = extra.pop(FALLBACK_CONNECTOR_KEY, "ECExampleConnector")
-        fallback_module = extra.pop(FALLBACK_MODULE_PATH_KEY, None)
+        raw_connector = transfer.ec_connector
+        fallback_name = extra.pop(
+            FALLBACK_CONNECTOR_KEY,
+            raw_connector if raw_connector and raw_connector != "EncoderIPCConnector" else "ECExampleConnector",
+        )
+        default_module = transfer.ec_connector_module_path if raw_connector != "EncoderIPCConnector" else None
+        fallback_module = extra.pop(FALLBACK_MODULE_PATH_KEY, default_module)
         if fallback_name == "EncoderIPCConnector":
             raise ValueError("EncoderIPCConnector cannot wrap itself as fallback")
         fallback_transfer = copy.copy(transfer)
@@ -80,6 +80,11 @@ class EncoderIPCConnector(ECConnectorBase):
         fallback_config = copy.copy(vllm_config)
         fallback_config.ec_transfer_config = fallback_transfer
         self._fallback = ECConnectorFactory.create_connector(fallback_config, role)
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "_fallback":
+            raise AttributeError(name)
+        return getattr(self._fallback, name)
 
     @property
     def fallback(self) -> ECConnectorBase:

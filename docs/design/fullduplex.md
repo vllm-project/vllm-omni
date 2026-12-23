@@ -138,7 +138,9 @@ the language input from the returned embeddings. See the
 
 The managed encoder wraps its configured EC producer with `EncoderIPCConnector`
 by default, publishing same-GPU batches to the CUDA IPC slot and delegating
-oversized or cross-device transfers to the underlying `ECConnectorBase`. Stage 0 owns
+oversized or cross-device transfers to the underlying `ECConnectorBase`
+(`EncoderChannel` currently consumes `ECExampleConnector` batches on the host
+fallback path). Stage 0 owns
 separate CUDA IPC buffers for scheduled requests and background vision.
 The producer matches each scheduled cache key to its channel, waits on the
 input event and records an output event before replying. Stage 0 copies the

@@ -25,6 +25,7 @@ from vllm_omni.distributed.ec_transfer.transport import (
     pack_embeddings,
     receive_message,
     send_message,
+    stage_tensors,
     thread_codec,
 )
 
@@ -226,3 +227,14 @@ def test_channel_stages_opaque_inputs_or_sends_original_payload(capacity):
             assert operation == "features_ipc" and metadata == "custom"
             torch.testing.assert_close(mapped_tensors(dtype, shapes, channel.slot.buffer)[0], data)
         channel.slot.sent.record.assert_called_once_with()
+
+
+def test_pack_single_tensor_fast_path_and_stage_tensors_rejects_ineligible_inputs():
+    single = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
+    packed, _, rows = pack_embeddings([single])
+    assert packed is single and rows == [2]
+
+    slot = torch.full((32,), 17, dtype=torch.uint8)
+    for tensors in ([torch.ones(9)], [torch.ones(1), torch.ones(1, dtype=torch.bfloat16)], []):
+        assert stage_tensors(tensors, slot) is None
+        assert (slot == 17).all()

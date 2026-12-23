@@ -37,6 +37,7 @@ class LocalPDRotator:
     def __init__(self, *, decode_next: bool = True) -> None:
         self.decode_next = decode_next
         self.deferred_inputs: set[str] = set()
+        self.has_held_running = False
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> LocalPDRotator | None:
@@ -262,6 +263,7 @@ class LocalPDRotator:
             for request in deferred_running:
                 held_steps.append((request, request.next_decode_eligible_step))
                 request.next_decode_eligible_step = _HELD_DECODE_STEP
+            self.has_held_running = bool(held_steps)
             if not admit_prefills and self._has_free_slot(scheduler):
                 saved_max_num_active_reqs = scheduler.max_num_active_reqs
                 saved_prefill_capacity_bound = scheduler.prefill_capacity_bound
@@ -270,6 +272,7 @@ class LocalPDRotator:
             if next_decode is not None:
                 self.decode_next = next_decode
         finally:
+            self.has_held_running = False
             self.deferred_inputs.clear()
             for request, eligible_step in held_steps:
                 if request.next_decode_eligible_step == _HELD_DECODE_STEP:

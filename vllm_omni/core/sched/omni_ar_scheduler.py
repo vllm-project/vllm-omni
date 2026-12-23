@@ -246,7 +246,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         """Return False while a local encoder is still preparing *request* within its deferral bound."""
         if self.input_ready is None or request.status != RequestStatus.WAITING:
             return True
-        if self.input_defer_seconds <= 0:
+        if not (math.isfinite(self.input_defer_seconds) and self.input_defer_seconds > 0):
             return True
         generation = getattr(request, "_omni_segment_generation", 0)
         wait = getattr(request, "_omni_encoder_wait", None)
@@ -268,7 +268,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             return True
         if self._pd_rotator is not None and request.request_id in self._pd_rotator.deferred_inputs:
             return False
-        if not any(getattr(req, "next_decode_eligible_step", 0) <= self.current_step + 1 for req in self.running):
+        has_runnable = any(
+            getattr(req, "next_decode_eligible_step", 0) <= self.current_step + 1 for req in self.running
+        )
+        if not has_runnable and not (self._pd_rotator is not None and self._pd_rotator.has_held_running):
             return True
         return self._encoder_input_ready_for_admission(request)
 

@@ -10,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from huggingface_hub import ResolvedRevision
 
 from vllm_omni.distributed.ec_transfer.client import connect_encoder
 from vllm_omni.distributed.ec_transfer.engine import EncoderWork
@@ -89,6 +90,35 @@ def test_encoder_server_generic_protocol_session_scoping_and_timings(tmp_path, m
         assert release.operation == "release" and release.payload == scoped_session
 
 
+@pytest.mark.parametrize(
+    ("revision", "other_revision"),
+    [
+        (None, "v1"),
+        ("v1", None),
+        (ResolvedRevision("a" * 40), ResolvedRevision("b" * 40)),
+    ],
+)
+def test_encoder_handshake_checks_revision_and_socket_permissions(tmp_path, revision, other_revision):
+    mc = SimpleNamespace(model="generic", revision=revision, dtype=torch.float32)
+    engine = Mock()
+    engine.vllm_config.model_config = mc
+    engine.model_executor.driver_worker.worker.get_model.return_value = SimpleNamespace(
+        encoder_capabilities=lambda: True
+    )
+    tmp_path.chmod(0o700)
+    path = tmp_path / "e"
+    with EncoderServer(path, tmp_path, engine) as server, ExitStack() as stack:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(server.shutdown)
+        with pytest.raises(ValueError, match="revision"):
+            connect_encoder(str(path), SimpleNamespace(model=mc.model, revision=other_revision, dtype=mc.dtype), stack)
+    tmp_path.chmod(0o755)
+    with ExitStack() as stack, pytest.raises(ValueError, match="private"):
+        connect_encoder(str(path), mc, stack)
+
+
 def test_encoder_server_coalesces_releases_and_stops_on_owner_eof(tmp_path, monkeypatch):
     from vllm_omni.distributed.ec_transfer import server as ec_server
 
@@ -114,6 +144,15 @@ def test_encoder_server_coalesces_releases_and_stops_on_owner_eof(tmp_path, monk
             server._watch_owner(child)
             server.run()
         engine.step.assert_not_called()
+
+    # Shutdown sentinel arriving mid-drain fails already-dequeued works instead of hanging callers.
+    engine.vllm_config.scheduler_config.max_num_seqs = 4
+    with EncoderServer(tmp_path / "e3", tmp_path, engine, capabilities=True) as server:
+        pending_work = EncoderWork("dense", [])
+        server.inbox.put(pending_work)
+        server.inbox.put(None)
+        server.run()
+    assert pending_work.result.done() and pending_work.result.result() == (False, "Encoder server shutting down")
 
 
 def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, monkeypatch):
@@ -189,8 +228,45 @@ def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, mon
     ]
     assert len(created_dir) == 1 and not (tmp_path / created_dir[0]).exists()
 
+    # Explicit custom transfer is not mutated, disables IPC, and skips shared_storage_path injection.
+    from vllm.config import ECTransferConfig
 
-def test_run_encoder_step_clears_pending_on_error():
+    custom = ECTransferConfig(
+        ec_connector="CustomBackend",
+        ec_role="ec_producer",
+        ec_connector_extra_config={"endpoint": "rdma://0"},
+    )
+    seen_ipc: list[bool] = []
+    seen_extra: list[dict[str, object]] = []
+    validated: list[str] = []
+
+    def build_custom(_args, wrapped):
+        seen_extra.append(dict(wrapped.ec_connector_extra_config))
+        return engine
+
+    def fake_server(*_a, **kw):
+        seen_ipc.append(kw["ipc"])
+        return server_cm
+
+    owner2, child2 = socket.socketpair()
+    monkeypatch.setattr(ec_server, "EncoderServer", fake_server)
+    monkeypatch.setattr(ec_server.signal, "signal", Mock())
+    try:
+        serve_encoder_engine(
+            SimpleNamespace(ec_transfer_config=None, control_fd=child2.detach(), socket_path=None),
+            build_custom,
+            transfer=custom,
+            validate_transfer=lambda cfg: validated.append(cfg.ec_connector or ""),
+        )
+    finally:
+        owner2.close()
+    assert validated == ["CustomBackend"]
+    assert seen_ipc == [False]
+    assert "shared_storage_path" not in custom.ec_connector_extra_config
+    assert "shared_storage_path" not in seen_extra[0]
+
+
+def test_run_encoder_step_clears_pending_on_error_and_orders_ipc_events():
     from vllm_omni.distributed.ec_transfer.engine import run_encoder_step
 
     work = EncoderWork("dense", [1, 2])
@@ -207,3 +283,27 @@ def test_run_encoder_step_clears_pending_on_error():
         run_encoder_step(engine, model, [work])
     assert not model.pending and not model.pending_by_key
     assert work.result.done() and work.result.result() == (False, "Encoder step failed")
+
+    # IPC events: wait before step, record output before resolving future (including pre-admission error).
+    slot = Mock(buffer=torch.empty(64, dtype=torch.uint8))
+    ok_work = EncoderWork("dense", [], slot=slot)
+    observed: list[bool] = []
+    ok_work.result.add_done_callback(lambda _: observed.append(slot.sent.record.called))
+
+    def finish_step():
+        slot.received.wait.assert_called_once_with()
+        slot.sent.record.assert_not_called()
+        ok_work.descriptor = (ok_work.key, "layout", [1])
+        item = SimpleNamespace(finished=True, request_id=ok_work.key, ec_transfer_params={ok_work.key: {}})
+        return {0: SimpleNamespace(outputs=[item])}, True
+
+    engine.step.side_effect = finish_step
+    run_encoder_step(engine, model, [ok_work])
+    assert observed == [True] and ok_work.result.result() == (True, ok_work.descriptor)
+
+    bad_work = EncoderWork("dense", [], slot=slot)
+    model.prepare_request = Mock(side_effect=AssertionError())
+    run_encoder_step(engine, model, [bad_work])
+    assert bad_work.result.result() == (False, "AssertionError")
+    assert slot.sent.record.call_count == slot.received.wait.call_count == 2
+    model.discard_state.assert_called_with(bad_work)

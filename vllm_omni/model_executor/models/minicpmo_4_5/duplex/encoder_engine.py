@@ -79,6 +79,10 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
         self.pending: list[EncoderWork] = []
         self.pending_by_key: dict[str, EncoderWork] = {}
 
+    @property
+    def encoder_device(self):
+        return self.runtime.device
+
     def encoder_capabilities(self) -> bool:
         return self.runtime.batches_audio_encoder()
 
@@ -248,18 +252,13 @@ def _parse_args():
     return parser.parse_args()
 
 
-def main() -> None:
-    args = _parse_args()
-    transfer = ECTransferConfig(
-        **(
-            args.ec_transfer_config
-            if args.ec_transfer_config is not None
-            else {"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"}
-        )
-    )
+def _validate_transfer(transfer: ECTransferConfig) -> None:
     if not transfer.is_encode_only or transfer.ec_connector != "ECExampleConnector":
         raise ValueError("MiniCPM-o requires an ECExampleConnector ec_producer")
-    serve_encoder_engine(args, _create_engine, transfer=transfer)
+
+
+def main() -> None:
+    serve_encoder_engine(_parse_args(), _create_engine, validate_transfer=_validate_transfer)
 
 
 if __name__ == "__main__":

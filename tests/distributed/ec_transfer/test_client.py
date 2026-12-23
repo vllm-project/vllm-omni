@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import socket
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from threading import Event, RLock
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
+from huggingface_hub import ResolvedRevision
 
 from vllm_omni.distributed.ec_transfer import client as ec_client
 from vllm_omni.distributed.ec_transfer import transport as ec_transport
@@ -17,10 +20,12 @@ from vllm_omni.distributed.ec_transfer.client import (
     EncoderEndpoint,
     client_safe_error,
     create_replica_executor,
+    launch_local_encoder,
     parse_encoder_rpc_timeout,
     validate_encoder_config,
 )
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
+from vllm_omni.distributed.ec_transfer.transport import send_message
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -55,6 +60,8 @@ def _make_client(endpoints, *, tp_group=None):
 def test_validate_encoder_config_rejects_invalid_options(config):
     with pytest.raises(ValueError, match="duplex_encoder_config"):
         validate_encoder_config(config)
+    with pytest.raises(ValueError, match="custom_encoder_config"):
+        validate_encoder_config(config, key="custom_encoder_config")
 
 
 @pytest.mark.parametrize("timeout_s", [0, -1, True, "10", float("nan"), float("inf")])
@@ -76,17 +83,31 @@ def test_tp_client_contacts_encoder_on_leader_only_and_broadcasts_results_and_er
     group.broadcast_tensor_dict.side_effect = lambda packet: dict(packet)
     leader = _make_client([], tp_group=group)
     follower = _make_client([], tp_group=Mock(is_first_rank=False))
-    fn = Mock(side_effect=[[[torch.ones(2, 4)], None], EncoderBatchRejectedError("failed"), KeyError("missing-key")])
+    fn = Mock(
+        side_effect=[
+            [[torch.ones(2, 4)], None],
+            EncoderBatchRejectedError("failed"),
+            OSError("socket dropped"),
+            KeyError("missing-key"),
+        ]
+    )
     expected = leader.execute(fn)
     follower.tp_group.broadcast_tensor_dict.return_value = group.broadcast_tensor_dict.call_args.args[0]
     torch.testing.assert_close(follower.execute(Mock()), expected)
-    for match, error in (("failed", EncoderBatchRejectedError), ("missing-key", EncoderRequestError)):
-        with pytest.raises(error, match=match):
+    for match, error in (
+        ("failed", EncoderBatchRejectedError),
+        ("socket dropped", EncoderRequestError),
+        ("missing-key", RuntimeError),
+    ):
+        with pytest.raises(error, match=match) as leader_exc:
             leader.execute(fn)
         follower.tp_group.broadcast_tensor_dict.return_value = group.broadcast_tensor_dict.call_args.args[0]
-        with pytest.raises(error, match=match):
+        with pytest.raises(error, match=match) as follower_exc:
             follower.execute(Mock())
-    assert fn.call_count == 3
+        if error is RuntimeError:
+            assert not isinstance(leader_exc.value, EncoderRequestError)
+            assert not isinstance(follower_exc.value, EncoderRequestError)
+    assert fn.call_count == 4
 
 
 def test_reconnect_missing_socket_dir_hides_private_path_from_caller(tmp_path):
@@ -180,6 +201,35 @@ def test_map_by_owner_fans_out_concurrently_isolates_errors_and_sets_cuda_affini
     assert out == [None, 10, 30]
     assert failed_indices == [([0], "replica 0 failed")]
 
+    # Single-group / single-replica path invokes on_error consistently instead of raising.
+    single_failed: list[tuple[list[int], str]] = []
+    single_client = _make_client([Mock()])
+    single_out = single_client.map_by_owner(
+        [10, 20],
+        lambda sid: sid,
+        Mock(side_effect=EncoderRequestError("single failed")),
+        on_error=lambda idxs, exc: single_failed.append((idxs, str(exc))),
+    )
+    assert single_out == [None, None]
+    assert single_failed == [([0, 1], "single failed")]
+
+    # Raising on_error=None waits for sibling futures before returning to the caller.
+    started_other, finished_other = Event(), Event()
+
+    def failing_pair(group):
+        owner = EncoderClient.owner_index(group[0], 2)
+        if owner == 0:
+            assert started_other.wait(timeout=5)
+            raise EncoderRequestError("boom")
+        started_other.set()
+        finished_other.set()
+        return [item for item in group]
+
+    with create_replica_executor("cpu", 2, thread_name_prefix="test-wait") as executor:
+        with pytest.raises(EncoderRequestError, match="boom"):
+            client.map_by_owner([2, 1], lambda sid: sid, failing_pair, executor=executor)
+    assert finished_other.is_set()
+
 
 @pytest.mark.parametrize("failure", ["event", "stream", "eof"])
 def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
@@ -262,3 +312,90 @@ def test_managed_endpoint_reconnect_restores_ipc_once_then_warns_on_host_ec(monk
         warn.assert_called_once()
         endpoint.close()
         assert endpoint.channel is None
+
+
+def test_route_stateless_early_falls_back_when_background_disabled_and_endpoint_release():
+    main = Mock()
+    main.call.return_value = "from-main"
+    client = _make_client([main])
+    assert client.call_stateless("dense", [], early=True) == "from-main"
+    main.call.assert_called_once_with("dense", [])
+
+    empty = _make_client([])
+    with pytest.raises(RuntimeError, match="No encoder endpoints"):
+        empty.route_stateless("dense", [])
+
+    released: list[object] = []
+
+    class TrackingEndpoint(EncoderEndpoint):
+        def _on_release(self, session_id):
+            released.append(session_id)
+
+    ep = TrackingEndpoint.__new__(TrackingEndpoint)
+    ep.lock = RLock()
+    ep.channel = Mock()
+    ep.release("s1")
+    assert released == ["s1"]
+    ep.channel.exchange.assert_called_once_with(("release", "s1"), one_way=True)
+
+
+@pytest.mark.parametrize(
+    "status", ["ready", "mismatch", "startup_error", "stalled_exit", "blank_visible", "out_of_range"]
+)
+def test_launch_local_encoder_command_serialization_gpu_check_and_cleanup(monkeypatch, status):
+    mc = SimpleNamespace(
+        model="generic", revision=ResolvedRevision("a" * 40), dtype=torch.bfloat16, trust_remote_code=True
+    )
+    config = {
+        "max_num_seqs": 8,
+        "gpu_memory_utilization": 0.15,
+        "ec_transfer_config": {"ec_connector": "ECExampleConnector"},
+        "custom_tag": "alpha",
+        "enable_flag": True,
+        "disabled_flag": False,
+        "omitted_opt": None,
+    }
+    device_idx = 2 if status == "out_of_range" else 1
+    visible_env = "   " if status == "blank_visible" else ("0" if status == "out_of_range" else "7,3")
+    expected_visible = "1" if status == "blank_visible" else "3"
+    platform = SimpleNamespace(current_device=lambda: device_idx, device_control_env_var="CUDA_VISIBLE_DEVICES")
+    monkeypatch.setattr("vllm.platforms.current_platform", platform)
+    monkeypatch.setattr("vllm.utils.platform_utils.cuda_get_device_properties", lambda *a, **k: ("owner",))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible_env)
+    process = Mock(pid=1234)
+    if status == "stalled_exit":
+        process.wait.side_effect = subprocess.TimeoutExpired("encoder", 10)
+
+    def launch(command, *, pass_fds, env):
+        assert env["CUDA_VISIBLE_DEVICES"] == expected_visible
+        assert command[1:3] == ["-m", "dummy.encoder"]
+        assert "--max-num-seqs=8" in command
+        assert "--gpu-memory-utilization=0.15" in command
+        assert "--custom-tag=alpha" in command
+        assert "--enable-flag" in command
+        assert all("--disabled-flag" not in arg and "--omitted-opt" not in arg for arg in command)
+        fd_idx = command.index("--control-fd") + 1
+        assert (int(command[fd_idx]),) == pass_fds
+        with socket.fromfd(int(command[fd_idx]), socket.AF_UNIX, socket.SOCK_STREAM) as child:
+            if status != "startup_error":
+                send_message(child, ("/run/e", "other" if status == "mismatch" else "owner"))
+        result = MagicMock()
+        result.__enter__.return_value = process
+        return result
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    if status in ("mismatch", "startup_error", "out_of_range"):
+        with (
+            pytest.raises(RuntimeError, match="share a GPU|before startup|out of range"),
+            launch_local_encoder(mc, config, "dummy.encoder"),
+        ):
+            pytest.fail("unexpected startup")
+    else:
+        with launch_local_encoder(mc, config, "dummy.encoder") as path:
+            assert path == "/run/e"
+            process.wait.assert_not_called()
+    if status == "out_of_range":
+        process.wait.assert_not_called()
+    else:
+        process.wait.assert_called_once()
+    assert process.kill.called == (status == "stalled_exit")

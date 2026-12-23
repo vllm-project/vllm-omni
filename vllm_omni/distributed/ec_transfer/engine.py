@@ -65,6 +65,12 @@ class EncoderWork:
 
 
 class EncoderProducer(Protocol):
+    """Model interface stepped by ``run_encoder_step()``.
+
+    The model's ``embed_multimodal()`` receives a batched ``duplex_slot`` tensor
+    of indices into ``self.pending`` corresponding to the scheduled requests.
+    """
+
     pending: list[EncoderWork]
     pending_by_key: dict[str, EncoderWork]
 

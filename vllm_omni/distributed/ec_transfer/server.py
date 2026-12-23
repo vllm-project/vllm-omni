@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import queue
 import shutil
@@ -36,6 +37,9 @@ from .transport import (
 
 logger = init_logger(__name__)
 
+# Returns (scoped_payload, touched_sessions). Every touched session key must use
+# the ``(peer, session_id)`` tuple format so explicit ``release`` messages and
+# disconnect cleanup match the same keys.
 ScopePayloadHook = Callable[[str, str, Any], tuple[Any, Iterable[Any]]]
 
 
@@ -116,7 +120,7 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         scope_payload: ScopePayloadHook | None = None,
     ):
         self.inbox: queue.Queue[EncoderWork | None] = queue.Queue()
-        self.directory = directory
+        self.directory = Path(directory)
         self.engine = engine
         self.model = engine.model_executor.driver_worker.worker.get_model()
         mc = engine.vllm_config.model_config
@@ -125,9 +129,6 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
             capabilities = self.model.encoder_capabilities()
         if device is None:
             device = getattr(self.model, "encoder_device", None)
-        if device is None:
-            runtime = getattr(self.model, "runtime", None)
-            device = getattr(runtime, "device", None)
         if device is None:
             device_cfg = getattr(engine.vllm_config, "device_config", None)
             device = getattr(device_cfg, "device", None)
@@ -159,16 +160,23 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
             while (first := self.inbox.get()) is not None:
                 batch = [first]
                 scheduled = 0 if first.operation == "release" else 1
+                stopping = False
                 while scheduled < limit:
                     try:
                         work = self.inbox.get_nowait()
                     except queue.Empty:
                         break
                     if work is None:
-                        return
+                        stopping = True
+                        break
                     batch.append(work)
                     if work.operation != "release":
                         scheduled += 1
+                if stopping:
+                    for item in batch:
+                        if item.operation != "release" and not item.result.done():
+                            item.reply(False, "Encoder server shutting down")
+                    return
                 run_encoder_step(self.engine, self.model, batch)
         finally:
             self.shutdown()
@@ -207,18 +215,26 @@ def serve_encoder_engine(
     build_engine: Callable[[Any, ECTransferConfig], EngineCore],
     *,
     transfer: ECTransferConfig | None = None,
+    validate_transfer: Callable[[ECTransferConfig], None] | None = None,
+    ipc: bool | None = None,
 ) -> None:
     """Run an independent V1 encoder-only ``EngineCore`` behind ``EncoderServer``."""
+    explicit_transfer = transfer is not None or args.ec_transfer_config is not None
     if transfer is None:
-        transfer = ECTransferConfig(
+        resolved = ECTransferConfig(
             **(
                 args.ec_transfer_config
                 if args.ec_transfer_config is not None
                 else {"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"}
             )
         )
-    ipc = args.control_fd is not None and args.ec_transfer_config is None
-    root = transfer.ec_connector_extra_config.get("shared_storage_path")
+    else:
+        resolved = copy.copy(transfer)
+        resolved.ec_connector_extra_config = dict(transfer.ec_connector_extra_config)
+    if validate_transfer is not None:
+        validate_transfer(resolved)
+    use_ipc = (args.control_fd is not None and not explicit_transfer) if ipc is None else ipc
+    root = resolved.ec_connector_extra_config.get("shared_storage_path")
     with ExitStack() as resources:
         directory = resources.enter_context(ec_temp_dir(root))
         owner = None
@@ -230,14 +246,15 @@ def serve_encoder_engine(
             path = args.socket_path.absolute()
         check_socket_directory(path)
         signal.signal(signal.SIGTERM, signal.default_int_handler)
-        transfer.ec_connector_extra_config["shared_storage_path"] = directory
-        transfer = wrap_ec_transfer_config(transfer)
+        if resolved.ec_connector in (None, "ECExampleConnector"):
+            resolved.ec_connector_extra_config["shared_storage_path"] = directory
+        wrapped = wrap_ec_transfer_config(resolved)
         try:
-            engine = build_engine(args, transfer)
+            engine = build_engine(args, wrapped)
         except KeyboardInterrupt:
             return
         try:
-            with EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
+            with EncoderServer(path, Path(directory), engine, ipc=use_ipc) as server:
                 connector = cast(EncoderIPCConnector, get_ec_transfer())
                 connector.pending_by_key = server.model.pending_by_key
                 try:

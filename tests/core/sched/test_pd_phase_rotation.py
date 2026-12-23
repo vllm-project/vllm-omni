@@ -406,3 +406,27 @@ def test_select_phase_clears_stale_deferred_inputs():
     assert admit_prefills is True
     assert next_decode is True
     assert s._handle_blocked_waiting_request(prompt) is True
+
+
+def test_held_decode_keeps_readiness_check_for_later_waiting_and_rejects_nan_budget():
+    s = _rotation_scheduler()
+    assert s._pd_rotator is not None
+    decode = _add_running_decode(s, max_tokens=8)
+    first = _duplex_request("first", 8, 2)
+    second = _duplex_request("second", 8, 2)
+    first.model_intermediate_buffer = {"mm": "ready"}
+    second.model_intermediate_buffer = {"mm": "pending"}
+    s.add_request(first)
+    s.add_request(second)
+    s.input_ready = lambda req_id, buf: req_id == "first"
+    s.input_defer_seconds = 10.0
+    s._pd_rotator.decode_next = False
+
+    with s._pd_rotator.step(s, throttle_prefills=False):
+        assert s._pd_rotator.has_held_running is True
+        assert decode.next_decode_eligible_step > s.current_step + 1
+        assert s._handle_blocked_waiting_request(second) is False
+    assert s._pd_rotator.has_held_running is False
+
+    s.input_defer_seconds = float("nan")
+    assert s._encoder_input_ready_for_admission(second) is True

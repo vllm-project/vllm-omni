@@ -66,13 +66,16 @@ def _encoder_options(vc, config: dict) -> dict:
 class _Endpoint(EncoderEndpoint):
     """MiniCPM-o audio history is valid only on the connection that accepted chunk zero."""
 
-    def _open(self, *, restore_ipc: bool = False):
+    def __init__(self, *args, **kwargs):
         self._sessions: set[str | int] = set()
+        super().__init__(*args, **kwargs)
+
+    def _open(self, *, restore_ipc: bool = False):
+        self._sessions = set()
         return super()._open(restore_ipc=restore_ipc)
 
     def _disconnect(self):
-        if hasattr(self, "_sessions"):
-            self._sessions.clear()
+        self._sessions.clear()
         super()._disconnect()
 
     def _invoke(self, channel: EncoderChannel, operation: str, payload):
@@ -98,10 +101,8 @@ class _Endpoint(EncoderEndpoint):
         outputs = iter(result)
         return [EncoderRequestError(_LOST_HISTORY) if i in stale else next(outputs) for i in range(len(payload))]
 
-    def release(self, session_id):
-        with self.lock:
-            self._sessions.discard(session_id)
-            self._notify(("release", session_id))
+    def _on_release(self, session_id):
+        self._sessions.discard(session_id)
 
 
 @dataclass
