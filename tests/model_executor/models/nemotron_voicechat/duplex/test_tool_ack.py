@@ -869,6 +869,38 @@ def test_prepare_runtime_config_rejects_mixed_ack_message_types() -> None:
         asyncio.run(plugin.prepare_runtime_config(config, model_config=SimpleNamespace(max_model_len=4096)))
 
 
+@pytest.mark.parametrize(("literal", "token_id"), [("<s>", 1), ("</s>", 2), ("<SPECIAL_12>", 12)])
+def test_prepare_runtime_config_rejects_embedded_speech_control_tokens(literal: str, token_id: int) -> None:
+    plugin = _plugin()
+    plugin.data_plane = SimpleNamespace(configure_runtime=lambda *_args, **_kwargs: None)
+    tokenizer = _Tokenizer()
+    tokenizer.vocab[literal] = token_id
+    special = {
+        "nvc_text_bos_id": 1,
+        "nvc_text_eos_id": 2,
+        "nvc_text_pad_id": 12,
+    }
+
+    async def tokenizer_runtime(_model_config):
+        return special, tokenizer
+
+    plugin._tokenizer_runtime = tokenizer_runtime
+    config = DuplexSessionConfig(
+        extra_body={
+            "auto_response": True,
+            "realtime_tools": [
+                {
+                    "type": "function",
+                    "name": "generate_random_number",
+                    "ack_messages": [f"One {literal} moment."],
+                }
+            ],
+        }
+    )
+    with pytest.raises(NemotronVoiceChatClientRuntimeConfigError, match="speech control"):
+        asyncio.run(plugin.prepare_runtime_config(config, model_config=SimpleNamespace(max_model_len=4096)))
+
+
 def test_prepare_runtime_config_tokenizes_ack_messages() -> None:
     plugin = _plugin()
     plugin.data_plane = SimpleNamespace(configure_runtime=lambda *_args, **_kwargs: None)
