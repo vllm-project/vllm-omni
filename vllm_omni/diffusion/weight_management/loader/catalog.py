@@ -271,6 +271,7 @@ def build_catalog(
         if len(output_owners) != 1:
             ownership_violations.append(f"quantization outputs have no unique ownership: {path}")
             continue
+        output_by_attribute: dict[str, str] = {}
         for output in tensors:
             if (
                 output.module != path
@@ -281,6 +282,14 @@ def build_catalog(
                     f"quantization output {output.name} (module {output.module}, aliases {output.aliases}) "
                     f"must belong to replacement module {path}"
                 )
+                continue
+            for name in (output.name, *output.aliases):
+                attribute = name.rpartition(".")[2]
+                previous = output_by_attribute.setdefault(attribute, output.name)
+                if previous != output.name:
+                    ownership_violations.append(
+                        f"conflicting quantization outputs {previous} and {output.name} for {_join(path, attribute)}"
+                    )
         component_tensors[output_owners[0]].extend(tensors)
     entries = {}
     for decl in declarations:
@@ -397,7 +406,7 @@ def _validate_fields(
                 fail(f"repeated_blocks {path} must resolve to nn.ModuleList or nn.Sequential")
             for container in containers:
                 if isinstance(container, (nn.ModuleList, nn.Sequential)):
-                    targets.append((decl.name, f"repeated_blocks {path}", container))
+                    targets.extend((decl.name, f"repeated_blocks {path}", target) for target in container.modules())
                     if len({type(child) for child in container}) > 1:
                         fail("repeated_blocks containers require equal element classes")
     if not isinstance(decl.unit_groups, Mapping):

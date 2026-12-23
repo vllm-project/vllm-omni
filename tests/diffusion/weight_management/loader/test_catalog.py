@@ -766,15 +766,43 @@ def test_shared_storage_views_are_distinct_tensor_objects():
     assert [(entry.name, entry.aliases) for entry in entries] == [("transformer.view", ()), ("transformer.weight", ())]
 
 
-def test_quantization_preserves_mixed_dtypes_and_module_aliases():
+@pytest.mark.parametrize("alias_name", ["q", "scale"])
+def test_quantization_preserves_mixed_dtypes_and_module_aliases(alias_name):
     layer = linear()
     model = pipeline(transformer=layer, alias=layer)
     outputs = (
         TensorDecl(
-            "transformer.q", ("alias.q",), "transformer", "quant_output", (2,), torch.float8_e4m3fn, (1,), True, None
+            "transformer.q",
+            (f"alias.{alias_name}",),
+            "transformer",
+            "quant_output",
+            (2,),
+            torch.float8_e4m3fn,
+            (1,),
+            True,
+            None,
         ),
         TensorDecl("transformer.scale", (), "transformer", "quant_output", (1,), torch.float32, (1,), True, None),
     )
     result = build_catalog(model, tensor_replacements={"transformer": outputs})
+    if alias_name == "scale":
+        with pytest.raises(PlanningError, match="conflicting quantization outputs"):
+            expected_manifest(result)
+        return
     assert [entry.dtype for entry in expected_manifest(result).entries] == [torch.float8_e4m3fn, torch.float32]
     assert result.owner("alias.q") == "transformer"
+
+
+@pytest.mark.parametrize("carved", ["transformer.blocks.0", "transformer.blocks.0.proj"])
+def test_repeated_block_cannot_be_owned_by_another_component(carved):
+    blocks = nn.ModuleList([pipeline(proj=linear()), pipeline(proj=linear())])
+    model = pipeline(transformer=pipeline(blocks=blocks))
+    declare_components(
+        model,
+        [
+            ComponentDecl("dit", "dit", "transformer", repeated_blocks=("blocks",)),
+            ComponentDecl("other", "other", carved),
+        ],
+    )
+    with pytest.raises(ConstructionError, match="repeated_blocks.*declaring component"):
+        build_catalog(model)
