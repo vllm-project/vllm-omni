@@ -31,6 +31,11 @@ logger = init_logger(__name__)
 RefreshCacheContextFunc: TypeAlias = Callable[[Any, int, bool], None]
 
 
+def is_cached(target: Any) -> bool:
+    """Return whether Cache-DiT currently wraps ``target``."""
+    return BlockAdapter.is_cached(target)
+
+
 def _cfg_parallel_world_size() -> int:
     """Return the CFG-parallel world size, or 1 when the parallel state is not initialized."""
     from vllm_omni.diffusion.distributed.parallel_state import (

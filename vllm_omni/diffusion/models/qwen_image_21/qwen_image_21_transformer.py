@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from cache_dit import BlockAdapter, ForwardPattern
 from diffusers.models.modeling_outputs import Transformer2DModelOutput
 from diffusers.models.normalization import RMSNorm
 from vllm.logger import init_logger
@@ -28,7 +27,12 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.base import CachedTransformer
-from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, QwenImage21CachedAdapter
+from vllm_omni.diffusion.cache.cachedit import (
+    CacheDiTAdapterConfig,
+    ForwardPattern,
+    QwenImage21CachedAdapter,
+    is_cached,
+)
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.hsdp_utils import is_transformer_block_module
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -1443,7 +1447,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         replaced = bool(original) and bool(self.transformer_blocks) and self.transformer_blocks[0] is not original[0]
         # The identity check sees cache-dit's temporary wrapper while the forward
         # runs; is_cached also covers the enabled state outside the swapped list.
-        return replaced or BlockAdapter.is_cached(self)
+        return replaced or is_cached(self)
 
     def _resolve_attn_path(
         self,
