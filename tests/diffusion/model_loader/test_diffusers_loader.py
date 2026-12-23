@@ -1349,7 +1349,7 @@ def test_video_vae_mxfp8_cpu_offload_load_device(
 
 
 def test_offline_component_reader_bypasses_dlo_direct_mmap(monkeypatch):
-    from vllm_omni.diffusion.models.minimax_h3.native_mx import NativeMXLinearMethod
+    from vllm_omni.quantization.npu_mx import NativeMXLinearMethod
 
     cfg = _compact_layer_offload_config(["dit"], {"dit": {"weight_transfer": "allgather"}})
     loader, model = DiffusersPipelineLoader(LoadConfig(), cfg), _DummyPipelineModel(source_prefix="transformer.")

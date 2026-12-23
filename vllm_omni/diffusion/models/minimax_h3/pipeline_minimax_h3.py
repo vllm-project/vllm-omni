@@ -1653,10 +1653,10 @@ class MiniMaxH3Pipeline(
                 native_mx_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
                 transformer_quant_config = native_mx_config
             self.weights_sources[0] = DiffusersPipelineLoader.ComponentSource(
-                model_or_path=str(offline_transformer.path),
-                subfolder=None,
-                revision=None,
-                prefix="transformer.",
+                str(offline_transformer.path),
+                None,
+                None,
+                "transformer.",
                 fall_back_to_pt=False,
                 weight_iterator_factory=offline_transformer.iter_weights,
             )

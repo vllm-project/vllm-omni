@@ -7,13 +7,14 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack
-from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
 import torch
 from safetensors import safe_open
 from vllm.logger import init_logger
+
+from vllm_omni.quantization.npu_mx import require_native_mx_device
 
 logger = init_logger(__name__)
 
@@ -24,30 +25,6 @@ MX4_SCHEMES = frozenset({MX4_SINGLE_SCHEME, MX4_DUAL_SCHEME})
 MX_SCHEMES = frozenset({*MX4_SCHEMES, MX8_SCHEME})
 _FLOAT_DTYPES = {"F16", "BF16", "F32", "F64"}
 _RECONSTRUCT_ROW_CHUNK = 4096
-
-
-def is_ascend_a5_name(device_name: str) -> bool:
-    return device_name.upper().replace("_", "").replace("-", "").startswith("ASCEND950")
-
-
-@lru_cache(maxsize=16)
-def _require_a5_index(index: int) -> None:
-    import torch_npu
-
-    device_name = torch_npu.npu.get_device_name(index)
-    if not is_ascend_a5_name(device_name):
-        raise ValueError(f"unsupported H3 native MX NPU: {device_name}")
-
-
-def require_native_mx_device(device: torch.device | None = None) -> None:
-    if device is not None and device.type != "npu":
-        raise ValueError("H3 native MX weights require an Ascend950 NPU")
-    try:
-        import torch_npu
-    except ImportError as exc:
-        raise ValueError("H3 native MX requires torch_npu; use execution_mode='dequantize' on CPU") from exc
-    index = device.index if device is not None else None
-    _require_a5_index(torch_npu.npu.current_device() if index is None else index)
 
 
 def unpack_fp4(weight: torch.Tensor) -> torch.Tensor:
@@ -140,9 +117,11 @@ class OfflineComponentCheckpoint:
             scheme = self.description.get(name, "FLOAT")
             if scheme not in {"FLOAT", *MX_SCHEMES}:
                 raise ValueError(f"unsupported offline MX scheme {scheme!r} for {name}")
+            kind = name.rpartition(".")[2]
             if scheme == "FLOAT":
+                if kind in {"weight", "bias"} and spec.dtype not in _FLOAT_DTYPES:
+                    raise ValueError(f"{name}: FLOAT {kind} requires floating-point dtype, got {spec}")
                 continue
-            module, _, kind = name.rpartition(".")
             if kind in {"weight_scale", "weight_dual_scale"}:
                 weight_name = name[: -len(kind)] + "weight"
                 if weight_name not in self.tensors or self.description.get(weight_name) != scheme:
@@ -196,11 +175,8 @@ class OfflineComponentCheckpoint:
                     prefix = name.removesuffix("weight")
                     scale = readers[self.tensors[prefix + "weight_scale"].file].get_tensor(prefix + "weight_scale")
                     dk = prefix + "weight_dual_scale"
-                    dual = (
-                        readers[self.tensors[dk].file].get_tensor(dk)
-                        if scheme == MX4_DUAL_SCHEME and dk in self.tensors
-                        else None
-                    )
+                    has_dual = scheme == MX4_DUAL_SCHEME and dk in self.tensors
+                    dual = readers[self.tensors[dk].file].get_tensor(dk) if has_dual else None
                     weight = reconstruct_mx_weight(weight, scale, dual)
                 if weight.is_floating_point() and not torch.isfinite(weight).all():
                     raise ValueError(f"{name}: weight must be finite")
