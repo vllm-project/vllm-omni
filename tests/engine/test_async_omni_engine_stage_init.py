@@ -1208,9 +1208,8 @@ def test_stage_runtime_passes_log_stats_to_llm_replica_launch(monkeypatch):
     assert captured["client_log_stats"] is True
 
 
-def test_stage_runtime_attaches_external_llm_client_without_launching_engine(monkeypatch):
-    import vllm_omni.engine.stage_runtime as runtime_mod
-
+@pytest.mark.parametrize("data_parallel_size", [1, 2])
+def test_stage_runtime_attaches_external_llm_client_without_launching_engine(mocker, data_parallel_size):
     client_addresses = {
         "input_address": "ipc://stage0-input-1",
         "output_address": "ipc://stage0-output-1",
@@ -1228,24 +1227,21 @@ def test_stage_runtime_attaches_external_llm_client_without_launching_engine(mon
         async_chunk=False,
         client_config=client_config,
     )
-    parallel_config = _FakeParallelConfig()
+    parallel_config = _FakeParallelConfig(data_parallel_size=data_parallel_size)
     vllm_config = _FakeVllmConfig(parallel_config=parallel_config)
-    plan = _make_llm_plan(0, stage_id=0, vllm_config=vllm_config).replicas[0]
-    captured: dict[str, object] = {}
-    stage_client = object()
+    plan = _make_llm_plan(0, stage_id=0, vllm_config=vllm_config)
+    mocker.patch.object(runtime, "_prepare_stage_plans", return_value=[plan])
+    finalize = mocker.patch.object(runtime, "_finalize_initialized_stages")
+    make_client = mocker.patch.object(stage_runtime.StageEngineCoreClientBase, "make_async_mp_client")
+    launch = mocker.patch.object(stage_runtime, "launch_stage_replica")
 
-    def _capture_client(**kwargs):
-        captured.update(kwargs)
-        return stage_client
+    runtime.initialize()
 
-    monkeypatch.setattr(runtime_mod.StageEngineCoreClientBase, "make_async_mp_client", _capture_client)
-    monkeypatch.setattr(
-        runtime_mod,
-        "launch_stage_replica",
-        lambda **_kwargs: pytest.fail("external client must not launch a stage engine"),
-    )
-
-    assert runtime._initialize_local_llm_replica(plan, stage_init_timeout=1) is stage_client
+    launch.assert_not_called()
+    make_client.assert_called_once()
+    finalize.assert_called_once_with([plan], {0: [make_client.return_value]})
+    captured = make_client.call_args.kwargs
+    assert captured["vllm_config"].parallel_config.data_parallel_size == data_parallel_size
     assert captured["client_addresses"] == client_addresses
     assert captured["client_count"] == 2
     assert captured["client_index"] == 1
