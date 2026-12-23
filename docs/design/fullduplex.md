@@ -90,7 +90,9 @@ E drops audio history for rejected batches, including failures before
 scheduler admission. On shutdown the Thinker interrupts pending RPCs
 before joining its workers, stopping the managed E and freeing IPC memory.
 
-Ordinary multimodal chat requests can share a duplex Thinker. When E
+Ordinary multimodal chat requests can share a duplex Thinker. Each chat
+multimodal batch reserves E's full token budget so it runs alone in an encoder
+step while duplex media waits for the next step. When E
 explicitly rejects a stateless batch, the worker retries each request
 separately. Transport failures skip that retry. The worker reports errors
 for the rows that need missing media,
@@ -118,9 +120,12 @@ order data transfers without a host copy of the embeddings. Each RPC still waits
 For a managed single-rank encoder, PD can defer an accepted streaming update
 while other requests run. The update retains its place in vLLM's waiting
 queue and its KV ownership. At each admission attempt PD checks for completed
-work. After 40 ms from the segment's first deferral, or whenever PD is idle,
-prefill joins any unfinished work directly. This bounds deliberate deferral
-at scheduling opportunities. Consumers wait on CUDA events on their own stream.
+work; when [local P/D phase rotation](#local-pd-phase-rotation) is also
+enabled, deferred updates stay out of prefill rotation so decode steps keep
+running instead of taking an empty step. After 40 ms from the segment's first
+deferral, or whenever PD has no runnable active work, prefill joins any
+unfinished work directly. This bounds deliberate deferral at scheduling
+opportunities. Consumers wait on CUDA events on their own stream.
 
 Once frame preprocessing has queued packed vision, PD can queue one complete audio
 unit per session for the immediate successor of its last prepared append.

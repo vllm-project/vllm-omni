@@ -3484,7 +3484,11 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
             self.resampler = None
         if self.vpm is not None:
             self.vpm.fused_layers = bool(getattr(config, "vision_fused_layers", False))
-        self.vision_packed_encode, self.vision_cuda_graph = _vision_encode_paths(config, encoder_graphs=encoder_graphs)
+            self.vision_packed_encode, self.vision_cuda_graph = _vision_encode_paths(
+                config, encoder_graphs=encoder_graphs
+            )
+        else:
+            self.vision_packed_encode = self.vision_cuda_graph = False
         self._vision_graph_encoder: VisionGraphEncoder | None = None
 
         # Initialize audio encoder (APM) and audio projection
@@ -3502,10 +3506,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
 
         # Ascend Conv1d must stay outside NPUGraph; CUDA retains the full
         # stateless encoder/projection/pooling capture merged in #8332.
-        audio_forward = (
-            self._encode_audio_transformer if current_omni_platform.is_npu() else self._encode_audio_features
-        )
-        self._audio_encoder_graph = make_encoder_graph(audio_forward, vllm_config)
+        if self.apm is not None:
+            audio_forward = (
+                self._encode_audio_transformer if current_omni_platform.is_npu() else self._encode_audio_features
+            )
+            self._audio_encoder_graph = make_encoder_graph(audio_forward, vllm_config)
+        else:
+            self._audio_encoder_graph = None
         if self.llm is not None:
             self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
 

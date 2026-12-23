@@ -143,7 +143,7 @@ def _cuda_ipc_buffer(device, *, handle=None):
         yield buffer, handle
 
 
-def _stage_vision_inputs(frames, buffer):
+def _stage_vision_inputs(frames, buffer, host_stage: torch.Tensor | None = None):
     """Copy host patches into the idle output slot before handing it to the encoder."""
     pixels, layout = tree_flatten([frame["pixel_values"] for frame in frames])
     if not pixels or not all(isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in pixels):
@@ -154,11 +154,19 @@ def _stage_vision_inputs(frames, buffer):
     shapes = [t.shape for t in pixels]
     sizes = [t.numel() for t in pixels]
     total = sum(sizes)
-    if len(pixels) == 1:
-        buffer.view(dtype)[:total].view(shapes[0]).copy_(pixels[0], non_blocking=True)
+    if host_stage is not None and host_stage.numel() >= buffer.numel():
+        staged = host_stage.view(dtype)[:total]
+        offset = 0
+        for tensor, size in zip(pixels, sizes, strict=True):
+            if size:
+                staged[offset : offset + size].view(tensor.shape).copy_(tensor)
+            offset += size
+        buffer.view(dtype)[:total].copy_(staged, non_blocking=True)
+    elif len(pixels) == 1:
+        buffer.view(dtype)[:total].view(shapes[0]).copy_(pixels[0])
     else:
         flat = torch.cat([p.reshape(-1) for p in pixels])
-        buffer.view(dtype)[:total].copy_(flat, non_blocking=True)
+        buffer.view(dtype)[:total].copy_(flat)
     return str(dtype).removeprefix("torch."), shapes, treespec_dumps(layout), [f["tgt_sizes"] for f in frames]
 
 
@@ -232,7 +240,8 @@ class _IpcSlot:
     buffer: torch.Tensor
     sent: torch.Event
     received: torch.Event
-    stream: torch.Stream
+    stream: torch.Stream | None = None
+    host_stage: torch.Tensor | None = None
 
     @classmethod
     def open(cls, resources: ExitStack, device: torch.device, exchange):
@@ -250,8 +259,14 @@ class _IpcSlot:
                 if peer is not None:
                     received = events.from_ipc_handle(device, peer)
                     stream = torch.Stream(device=device)
+                    host_stage = None
+                    if device.type == "cuda":
+                        try:
+                            host_stage = torch.empty(_IPC_BUFFER_BYTES, dtype=torch.uint8, pin_memory=True)
+                        except RuntimeError:
+                            host_stage = None
                     local.callback(stream.synchronize)
-                    return cls(buffer, sent, received, stream)
+                    return cls(buffer, sent, received, stream, host_stage)
         local.close()
         return None
 
@@ -269,9 +284,7 @@ class _IpcSlot:
             except RuntimeError as exc:
                 logger.warning("Could not import CUDA IPC events, using EC: %s", exc)
             else:
-                stream = torch.accelerator.current_stream(buffer.device)
-                local.callback(stream.synchronize)
-                return cls(buffer, sent, received, stream), reply
+                return cls(buffer, sent, received), reply
         local.close()
         return None, None
 
@@ -282,7 +295,7 @@ class _Channel:
     def __init__(self, sock: socket.socket, directory: str, timeout_s: float = _RPC_TIMEOUT_S):
         self.timeout_s = timeout_s
         self.sock = sock
-        self.lock = threading.RLock()
+        self.lock = threading.Lock()
         self.consumer = _connector(directory, "ec_consumer")
         self.directory = directory
         self.slot: _IpcSlot | None = None
@@ -293,7 +306,7 @@ class _Channel:
         if one_way:
             return None
         ok, result = _receive(self.sock, deadline)
-        if self.slot is not None:
+        if self.slot is not None and self.slot.stream is not None:
             self.slot.received.wait(self.slot.stream)
         if not ok:
             logger.error("MiniCPM-o encoder request failed:\n%s", result)
@@ -305,16 +318,18 @@ class _Channel:
             if self.sock.fileno() < 0:
                 raise OSError("MiniCPM-o encoder channel is closed")
             slot = self.slot
-            if slot is not None:
+            if slot is not None and slot.stream is not None:
                 with slot.stream:
                     if operation == "vision":
-                        descriptor = _stage_vision_inputs(payload, slot.buffer)
+                        if slot.host_stage is not None:
+                            slot.sent.synchronize()
+                        descriptor = _stage_vision_inputs(payload, slot.buffer, slot.host_stage)
                         if descriptor is not None:
                             operation, payload = "vision_ipc", descriptor
                             logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
                     slot.sent.record()
             result = self.exchange((operation, payload))
-            if slot is None or not isinstance(result[0], dict):
+            if slot is None or slot.stream is None or not isinstance(result[0], dict):
                 return _consume(self.consumer, self.directory, result)
             owner = torch.accelerator.current_stream(slot.buffer.device)
             with slot.stream:

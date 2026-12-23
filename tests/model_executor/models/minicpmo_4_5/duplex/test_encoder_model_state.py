@@ -78,6 +78,7 @@ def test_chat_encoder_error_is_scoped_to_missing_media_and_next_request_can_reco
     assert reasons == {"chat": "encoder offline", "shared": "encoder offline"}
     assert batch.num_scheduled_tokens.tolist() == [1, 1, 1, 1]
     assert set(cache.encoder_outputs) == {"y"}
+    assert state._missing_cache_keys == {"x"}
     assert state.model.embed_input_ids.call_args.kwargs["is_multimodal"].tolist() == [False, False, True, False]
     assert state.gather_mm_embeddings(batch)[1].tolist() == [False, False, True, False]
 
@@ -86,8 +87,13 @@ def test_chat_encoder_error_is_scoped_to_missing_media_and_next_request_can_reco
     state.prepare_inputs_embeds({}, retry, None)
     state.run_preprocess(retry, {})
     assert state.get_request_errors() is None
+    assert state._missing_cache_keys is None
     torch.testing.assert_close(cache.encoder_outputs["x"], torch.ones(1, 2))
     assert rpc.call_count == 2
+
+    # Once recovered, steady-state prefill steps skip missing-feature scans.
+    state._missing_features = Mock(side_effect=AssertionError("unexpected scan"))
+    state.prepare_inputs_embeds({}, _batch("text"), None)
 
 
 def test_unexpected_model_error_is_not_suppressed(state):

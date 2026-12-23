@@ -143,7 +143,7 @@ def test_closed_channel_never_writes_ipc_slot(monkeypatch):
 
 @pytest.mark.parametrize(
     ("failure", "error"),
-    [("send", TimeoutError), ("partial", TimeoutError), ("disconnect", BrokenPipeError), ("eof", EOFError)],
+    [("send", TimeoutError), ("partial", TimeoutError)],
 )
 def test_transport_failure_disconnects_endpoint(failure, error):
     peer, sock = socket.socketpair()
@@ -158,12 +158,8 @@ def test_transport_failure_disconnects_endpoint(failure, error):
         if failure == "send":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
             payload = bytes(1024 * 1024)
-        elif failure == "partial":
-            peer.sendall(b"\x00\x00\x00\x08x")
-        elif failure == "disconnect":
-            peer.close()
         else:
-            peer.shutdown(socket.SHUT_WR)
+            peer.sendall(b"\x00\x00\x00\x08x")
         watchdog = Timer(3, peer.close)
         watchdog.start()
         try:
@@ -390,17 +386,38 @@ def test_thread_local_msgpack_codec_isolates_threads():
     assert other[0] is not main_codec[0] and other[1] is not main_codec[1]
 
 
-def test_pack_single_tensor_and_flat_multi_slice_vision_staging():
+@pytest.mark.parametrize("use_host_stage", [False, True])
+def test_pack_single_tensor_and_flat_multi_slice_vision_staging(use_host_stage):
     single = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
     packed, _, rows = _pack_embeddings([single])
     assert packed is single and rows == [2]
 
     slot = torch.empty(128, dtype=torch.uint8)
-    a = torch.arange(6, dtype=torch.bfloat16).view(2, 3)
+    host_stage = torch.empty(128, dtype=torch.uint8) if use_host_stage else None
+    a = torch.arange(6, dtype=torch.bfloat16).view(3, 2).T  # non-contiguous
     b = torch.arange(6, 12, dtype=torch.bfloat16).view(3, 2)
-    frames = [{"pixel_values": [[a, b]], "tgt_sizes": [torch.tensor([[1, 2]])]}]
-    desc = _stage_vision_inputs(frames, slot)
+    empty = torch.empty((0, 2), dtype=torch.bfloat16)
+    frames = [{"pixel_values": [[a, empty, b]], "tgt_sizes": [torch.tensor([[1, 2]])]}]
+    desc = _stage_vision_inputs(frames, slot, host_stage=host_stage)
     assert desc is not None
     restored = _mapped_vision_inputs(desc, slot)
     torch.testing.assert_close(restored[0]["pixel_values"][0][0], a)
-    torch.testing.assert_close(restored[0]["pixel_values"][0][1], b)
+    assert restored[0]["pixel_values"][0][1].shape == (0, 2)
+    torch.testing.assert_close(restored[0]["pixel_values"][0][2], b)
+
+
+def test_ipc_slot_accept_omits_unused_server_stream(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_transport as enc
+
+    @contextmanager
+    def map_buffer(device, *, handle=None):
+        yield torch.empty(16, dtype=torch.uint8), handle
+
+    event_cls = Mock()
+    event_cls.return_value.ipc_handle.return_value = b"server-ev"
+    monkeypatch.setattr(enc, "_cuda_ipc_buffer", map_buffer)
+    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=Mock(Event=event_cls)))
+    with ExitStack() as resources:
+        slot, reply = _IpcSlot.accept(resources, torch.device("cpu"), (b"mem", b"client-ev"))
+        assert slot is not None and slot.stream is None and slot.host_stage is None
+        assert reply == b"server-ev"

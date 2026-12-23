@@ -17,7 +17,7 @@ from .stage0 import EncoderRequestError
 class MiniCPMOEncoderModelState(OmniModelState):
     """Keep a failed external encoder RPC out of the shared embedding cache."""
 
-    _cache_may_have_misses = False
+    _missing_cache_keys: set[str] | None = None
     _encoder_errors: dict[int, str] | None = None
 
     def _missing_features(self, batch: InputBatch):
@@ -61,30 +61,57 @@ class MiniCPMOEncoderModelState(OmniModelState):
                 scheduled.add(feature.identifier)
         return inputs
 
+    def _record_missing_keys(self, inputs) -> None:
+        cache = self.encoder_cache
+        missing = self._missing_cache_keys
+        if missing is None:
+            missing = self._missing_cache_keys = set()
+        for req_id, indices in inputs.items():
+            features = cache.mm_features.get(req_id)
+            if not features:
+                continue
+            for index in indices:
+                key = features[index].identifier
+                if key not in cache.encoder_outputs:
+                    missing.add(key)
+
+    def _prune_missing_keys(self) -> bool:
+        missing = self._missing_cache_keys
+        if not missing:
+            self._missing_cache_keys = None
+            return False
+        missing.difference_update(self.encoder_cache.encoder_outputs)
+        if not missing:
+            self._missing_cache_keys = None
+            return False
+        return True
+
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
         self._encoder_errors = None
         inputs = scheduled_encoder_inputs
-        if self._cache_may_have_misses and input_batch.has_prefill:
+        has_missing = self._prune_missing_keys()
+        if has_missing and input_batch.has_prefill:
             inputs = self._recover_inputs(inputs, input_batch)
         elif not inputs:
             return super().prepare_inputs_embeds(inputs, input_batch, req_states)
 
         reason = "Missing MiniCPM-o encoder input after an earlier failure"
-        try:
-            self.execute_mm_encoder(inputs)
-        except EncoderRequestError as exc:
-            self._cache_may_have_misses = True
-            reason = str(exc)
-            if isinstance(exc, EncoderBatchRejectedError) and len(inputs) > 1:
-                for req_id, indices in inputs.items():
-                    try:
-                        self.execute_mm_encoder({req_id: indices})
-                    except EncoderBatchRejectedError:
-                        continue
-                    except EncoderRequestError:
-                        break
+        if inputs:
+            try:
+                self.execute_mm_encoder(inputs)
+            except EncoderRequestError as exc:
+                reason = str(exc)
+                if isinstance(exc, EncoderBatchRejectedError) and len(inputs) > 1:
+                    for req_id, indices in inputs.items():
+                        try:
+                            self.execute_mm_encoder({req_id: indices})
+                        except EncoderBatchRejectedError:
+                            continue
+                        except EncoderRequestError:
+                            break
+                self._record_missing_keys(inputs)
 
-        if self._cache_may_have_misses:
+        if self._prune_missing_keys():
             self._encoder_errors = {row: reason for row, _, _ in self._missing_features(input_batch)}
         return super().prepare_inputs_embeds({}, self._without_failed_media(input_batch), req_states)
 

@@ -242,11 +242,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     input_ready: Callable[[str, dict[str, Any]], bool] | None = None
     flush_encoder_inputs: Callable[[], None] | None = None
 
-    def _handle_blocked_waiting_request(self, request: Request) -> bool:
-        """Let other rows run while a local encoder prepares an accepted streaming update."""
-        if not super()._handle_blocked_waiting_request(request):
-            return False
-        if self.input_ready is None or not self.running or request.status != RequestStatus.WAITING:
+    def _encoder_input_ready_for_admission(self, request: Request) -> bool:
+        """Return False while a local encoder is still preparing *request* within its deferral bound."""
+        if self.input_ready is None or request.status != RequestStatus.WAITING:
             return True
         generation = getattr(request, "_omni_segment_generation", 0)
         wait = getattr(request, "_omni_encoder_wait", None)
@@ -259,6 +257,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             request._omni_encoder_wait = (generation, time.monotonic() + _ENCODER_DEFER_SECONDS)
         logger.info_once("PD deferred a pending encoder input while scheduling other requests")
         return False
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        """Let other rows run while a local encoder prepares an accepted streaming update."""
+        if not super()._handle_blocked_waiting_request(request):
+            return False
+        if self.input_ready is None or request.status != RequestStatus.WAITING:
+            return True
+        if not any(getattr(req, "next_decode_eligible_step", 0) <= self.current_step + 1 for req in self.running):
+            return True
+        return self._encoder_input_ready_for_admission(request)
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False

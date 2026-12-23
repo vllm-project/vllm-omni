@@ -2120,15 +2120,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         # still represented in the same system context location as official
         # MiniCPM-o prepare().
         processor = state.streaming_processor if state is not None else self.processor
-        batch_feature = self._process_streaming_audio(ref_audio, 0, processor=processor)
-        for name, value in (
-            ("chunk_idx", 0),
-            ("use_extra_context", True),
-            ("prefix_extra_frames", 0),
-            ("suffix_extra_frames", 2),
-        ):
-            with suppress(Exception):
-                setattr(batch_feature, name, value)
+        batch_feature = self._streaming_audio_feature(ref_audio, 0, processor)
         return self._stage_audio_embeddings(batch_feature, state=state)
 
     @staticmethod

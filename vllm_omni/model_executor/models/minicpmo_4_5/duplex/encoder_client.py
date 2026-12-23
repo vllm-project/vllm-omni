@@ -17,7 +17,6 @@ import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
-from itertools import cycle
 from pathlib import Path
 from threading import Lock
 
@@ -41,7 +40,6 @@ from .policy import INTERRUPTION_KEY
 from .stage0 import (
     EncoderRequestError,
     MiniCPMO45Stage0DuplexRuntime,
-    _MiniCPMO45AudioEncodeRequest,
     _MiniCPMO45Stage0SessionState,
 )
 
@@ -49,6 +47,7 @@ logger = init_logger(__name__)
 
 _STARTUP_TIMEOUT_S = 600
 _FAILOVER_COOLDOWN_S = 1.0
+_IPC_REOPEN_BUDGET = 1
 
 
 def validate_encoder_config(config) -> None:
@@ -139,6 +138,9 @@ def _connect(path: str, mc, resources: ExitStack, timeout_s: float = _RPC_TIMEOU
 class _Endpoint:
     """Reconnect only this socket, without replaying an ambiguous stateful request."""
 
+    _ipc_target: tuple[ExitStack, torch.device] | None = None
+    _ipc_reopens_remaining: int = _IPC_REOPEN_BUDGET
+
     def __init__(self, path, mc, timeout_s: float = _RPC_TIMEOUT_S):
         self.timeout_s = timeout_s
         self.path = path
@@ -147,28 +149,42 @@ class _Endpoint:
         self.closed = False
         self.retry_after = 0.0
         self.channel: _Channel | None = None
+        self._ipc_target: tuple[ExitStack, torch.device] | None = None
+        self._ipc_reopens_remaining = _IPC_REOPEN_BUDGET
         self.batch_audio = self._open()
 
-    def _open(self):
+    def _open(self, *, restore_ipc: bool = False):
         with ExitStack() as resources:
             channel, batch_audio = _connect(self.path, self.mc, resources, self.timeout_s)
             self.resources = resources.pop_all()
             self.channel = channel
             self.retry_after = 0.0
-            return batch_audio
+        if restore_ipc and self._ipc_target is not None:
+            if self._ipc_reopens_remaining > 0:
+                self._ipc_reopens_remaining -= 1
+                reopened = self.enable_ipc(*self._ipc_target)
+                return batch_audio if reopened is None else reopened
+            self._ipc_target = None
+            logger.warning("MiniCPM-o encoder reconnected with host EC after repeated IPC disconnects")
+        return batch_audio
 
-    def enable_ipc(self, resources: ExitStack, device: torch.device) -> None:
+    def enable_ipc(self, resources: ExitStack, device: torch.device) -> bool | None:
         """The exporter must outlive the encoder, including during teardown."""
         assert self.channel is not None
         try:
             self.channel.slot = _IpcSlot.open(resources, device, self.channel.exchange)
         except (OSError, EOFError, RuntimeError) as exc:
+            self._ipc_target = None
             self._disconnect()
-            self.batch_audio = self._open()
+            batch_audio = self._open()
             logger.warning("MiniCPM-o IPC handshake failed, reconnected with host EC: %s", exc)
-            return
+            return batch_audio
         if self.channel.slot is not None:
+            self._ipc_target = (resources, device)
             logger.info("MiniCPM-o native encoder using CUDA IPC for embedding batches")
+        else:
+            self._ipc_target = None
+        return None
 
     def _disconnect(self):
         self.channel = None
@@ -191,7 +207,7 @@ class _Endpoint:
             if self.closed:
                 raise OSError("MiniCPM-o encoder endpoint is closed")
             try:
-                if self.channel is None and self._open() != self.batch_audio:
+                if self.channel is None and self._open(restore_ipc=True) != self.batch_audio:
                     self._disconnect()
                     raise ValueError("MiniCPM-o encoder batching changed, restart the PD service")
                 if self.closed:
@@ -237,6 +253,8 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
     """Route a session's ordered audio to one encoder and distribute stateless batches."""
 
     _reuse_running_vision = True
+    _stateless_cursor: int = 0
+    _prefetch_cursor: int = 0
 
     def __init__(self, stage_model, **kwargs):
         super().__init__(stage_model, **kwargs)
@@ -277,14 +295,18 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                         channel = _Endpoint(path, vc.model_config, timeout_s)
                         resources.callback(channel.close)
                         if ipc is not None:
-                            channel.enable_ipc(ipc, torch.device(self.device))
+                            reopened = channel.enable_ipc(ipc, torch.device(self.device))
+                            if reopened is not None:
+                                channel.batch_audio = reopened
                         self._main_channels.append(channel)
                         self._batch_audio &= channel.batch_audio
                         if self._tp is None and self._vision_prefetch_workers:
                             early = _Endpoint(path, vc.model_config, timeout_s)
                             resources.callback(early.close)
                             if ipc is not None:
-                                early.enable_ipc(ipc, torch.device(self.device))
+                                reopened = early.enable_ipc(ipc, torch.device(self.device))
+                                if reopened is not None:
+                                    early.batch_audio = reopened
                             self._early_channels.append(early)
                         logger.info("MiniCPM-o PD connected to independent encoder engine at %s", path)
             except Exception as exc:
@@ -295,8 +317,8 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 error, self._batch_audio = self._tp.broadcast_object((error, self._batch_audio))
                 if error is not None:
                     raise RuntimeError(f"MiniCPM-o encoder connection failed: {error}")
-            self._stateless = cycle(self._main_channels)
-            self._prefetch = cycle(self._early_channels)
+            self._stateless_cursor = 0
+            self._prefetch_cursor = 0
             self._init_vision(vc.model_config.dtype, background=bool(self._early_channels), resources=resources)
             if self._tp is None and len(self._main_channels) > 1:
                 dev = torch.device(self.device)
@@ -348,7 +370,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
-        if background and self._vision_prefetch_workers:
+        if background:
             self._vision_stream = torch.Stream(device=self.device)
             self._vision_executor = resources.enter_context(
                 ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-vision")
@@ -471,9 +493,6 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 results[i] = embed
         return results
 
-    def _stage_audio_embeddings(self, batch_feature, *, state=None):
-        return self._stage_audio_embeddings_batch([_MiniCPMO45AudioEncodeRequest(batch_feature, state)])[0]
-
     def _stage_ref_audio_embeddings(self, ref_audio, *, state=None):
         del state
         return self._call("reference", ref_audio)
@@ -488,11 +507,14 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
     def _route(self, operation, payload, early):
         if operation != "audio":
             pool = self._early_channels if early else self._main_channels
-            channels = self._prefetch if early else self._stateless
             if len(pool) == 1:
-                return next(channels).call(operation, payload)
-            first = next(channels)
-            start = pool.index(first)
+                return pool[0].call(operation, payload)
+            if early:
+                start = self._prefetch_cursor
+                self._prefetch_cursor = (start + 1) % len(pool)
+            else:
+                start = self._stateless_cursor
+                self._stateless_cursor = (start + 1) % len(pool)
             candidates = pool[start:] + pool[:start]
             now = time.monotonic()
             ordered = [ep for ep in candidates if now >= ep.retry_after] + [
@@ -681,13 +703,17 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
     def _stage_prefill_steps(self, state, audio_waveform, **kwargs):
         pending = self._pending_audio.pop(state.session_id, None)
         if pending is not None:
+            matches = (
+                pending.state is state
+                and pending.identity == (kwargs.get("epoch"), kwargs.get("seq"))
+                and np.array_equal(pending.waveform, audio_waveform)
+            )
+            if not matches and pending.result.cancel():
+                pending = None
+        if pending is not None:
             try:
                 size, embedding, ready = pending.result.result()
-                if (
-                    pending.state is not state
-                    or pending.identity != (kwargs.get("epoch"), kwargs.get("seq"))
-                    or not np.array_equal(pending.waveform, audio_waveform)
-                ):
+                if not matches:
                     raise EncoderRequestError("MiniCPM-o pending audio no longer matches the accepted append")
                 ready.wait()
                 embedding.record_stream(torch.accelerator.current_stream(embedding.device))
