@@ -652,6 +652,29 @@ async def omni_run_server_worker(
             duplex_warmup_frames = int(getattr(duplex_cfg, "warmup_frames", 0) or 0)
             warmup_kind = startup_warmup_kind(lookup_duplex_plugin(engine_client), duplex_warmup_frames)
         app.state.duplex_warmup_done = asyncio.Event() if warmup_kind is not None else None
+        if getattr(args, "duplex_capacity_routing", False):
+            from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
+            from vllm_omni.entrypoints.duplex.relay import start_duplex_relay
+
+            if (
+                not isinstance(engine_client, DuplexOmni)
+                or not isinstance(engine_client.engine, DuplexOmniEngine)
+                or engine_client.duplex_session_config.replica_policy != "least_sessions"
+                or engine_client.duplex_capabilities.supports_session_resume is not False
+                or client_config is None
+            ):
+                raise ValueError("--duplex-capacity-routing requires multi-frontend duplex without session resume")
+            app.state.duplex_relay = await server_lifecycle.enter_async_context(
+                start_duplex_relay(
+                    shared_dir=args._omni_api_server_shared_dir,
+                    count=api_server_count,
+                    index=int(client_config["client_index"]),
+                    warmup_done=app.state.duplex_warmup_done,
+                    capacity=engine_client.engine.duplex_admission_capacity,
+                    handle=app.state.openai_serving_duplex.handle_realtime_session,
+                )
+            )
+
         warmup_task: asyncio.Task | None = None
         if warmup_kind is not None:
             # Scheduled before serve_http (which may not return until shutdown).
@@ -835,6 +858,7 @@ async def build_async_omni_from_stage_config(
         # This controls only the API-process WebSocket and is not an AsyncOmni option.
         kwargs.pop("robot_openpi_idle_timeout", None)
         kwargs.pop("idle_sleep_timeout", None)
+        kwargs.pop("duplex_capacity_routing", None)
         model = kwargs.pop("model", None) or args.model
         if args.disable_log_stats:
             kwargs["log_stats"] = False
@@ -2135,7 +2159,11 @@ async def realtime_websocket(websocket: WebSocket):
     if use_duplex_realtime and duplex_handler is not None:
         if await _reject_multi_api_duplex(websocket):
             return
-        await duplex_handler.handle_realtime_session(websocket)
+        relay = getattr(websocket.app.state, "duplex_relay", None)
+        if relay is None:
+            await duplex_handler.handle_realtime_session(websocket)
+        else:
+            await relay.handle(websocket)
         return
 
     if isinstance(duplex_query, str) and duplex_query.lower() in {"1", "true", "on"}:

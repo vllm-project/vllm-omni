@@ -144,6 +144,7 @@ class DuplexOmniEngine(AsyncOmniEngine):
             frontend_index=int(client_config.get("client_index", 0)),
             **orchestrator_kwargs,
         )
+        self._duplex_orchestrator = orchestrator
         self.duplex_weight_sync_fence = orchestrator.session_manager.weight_sync_fence
         placement = orchestrator.replica_placement
         self.duplex_frontend_group_count = placement.live_group_count if placement is not None else 1
@@ -163,6 +164,21 @@ class DuplexOmniEngine(AsyncOmniEngine):
             ),
             bool(getattr(self.duplex_session_config, "collect_stats", False)),
         )
+
+    async def duplex_admission_capacity(self) -> int:
+        """Sample capacity on the loop that owns placement and admission."""
+
+        async def sample() -> int:
+            orchestrator = self._duplex_orchestrator
+            placement = orchestrator.replica_placement
+            if placement is not None and not placement.has_free_group:
+                return 0 if placement.live_group_count else -1
+            return orchestrator.session_manager.free_session_slots
+
+        loop = self.orchestrator_loop
+        if loop is None or not loop.is_running():
+            return -1
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(sample(), loop))
 
     # ---- session message surface ----
 

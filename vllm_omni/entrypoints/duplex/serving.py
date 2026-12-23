@@ -177,11 +177,12 @@ class OmniDuplexSessionHandler:
     # Entry point                                                         #
     # ------------------------------------------------------------------ #
 
-    async def handle_realtime_session(self, websocket: WebSocket) -> None:
+    async def handle_realtime_session(self, websocket: WebSocket, *, relay_refusal: SendJson | None = None) -> None:
         await websocket.accept()
         # Complete the transport handshake before holding session admission;
         # cold warmup can exceed the client's WebSocket opening timeout.
-        await wait_for_duplex_warmup(websocket)
+        if relay_refusal is None:
+            await wait_for_duplex_warmup(websocket)
         envelope = RealtimeEnvelope.from_query_params(websocket.query_params)
 
         transport = WebSocketTransport(websocket)
@@ -207,7 +208,7 @@ class OmniDuplexSessionHandler:
                     pending_command = handshake.pending_command_payload
             if attachment is None:
                 assert open_payload is not None
-                attachment = await self._open(transport, envelope, open_payload, send_json)
+                attachment = await self._open(transport, envelope, open_payload, send_json, relay_refusal=relay_refusal)
                 if attachment is None:
                     return
             if pending_command is not None:
@@ -215,7 +216,7 @@ class OmniDuplexSessionHandler:
             await self._read_loop(transport, envelope, attachment, send_json)
             await self._drain_terminal_pump(attachment)
         except WebSocketDisconnect:
-            if attachment is not None:
+            if attachment is not None and relay_refusal is None:
                 await self._on_disconnect(attachment)
         except Exception as exc:
             logger.exception("Duplex websocket session failed: %s", exc)
@@ -228,6 +229,9 @@ class OmniDuplexSessionHandler:
                     await attachment.handle.close(reason="transport_error")
             with suppress(Exception):
                 await send_json(envelope.error_payload("realtime_input_failed", str(exc)))
+        finally:
+            if relay_refusal is not None and attachment is not None:
+                await self._on_disconnect(attachment)
 
     async def _receive_first_message(
         self, websocket: WebSocketTransport, envelope: RealtimeEnvelope, send_json: SendJson
@@ -256,13 +260,33 @@ class OmniDuplexSessionHandler:
         envelope: RealtimeEnvelope,
         session_payload: Mapping[str, object],
         send_json: SendJson,
+        *,
+        relay_refusal: SendJson | None = None,
     ) -> _Attachment | None:
         # Any ``session_id`` / ``id`` in the payload is ignored: the server
         # allocates the id and announces it in ``session.created``.
         try:
-            handle = await self._omni.open_session(session_payload)
+            if relay_refusal is None:
+                handle = await self._omni.open_session(session_payload)
+            else:
+                opening = asyncio.create_task(self._omni.open_session(session_payload))
+                try:
+                    handle = await asyncio.shield(opening)
+                except asyncio.CancelledError:
+                    with suppress(Exception):
+                        abandoned = await opening
+                        await abandoned.close(reason="open_abandoned")
+                    raise
         except DuplexSessionError as exc:
-            await send_json(envelope.error_payload(exc.code, str(exc), retryable=exc.retryable))
+            reply = envelope.error_payload(exc.code, str(exc), retryable=exc.retryable)
+            if (
+                relay_refusal is not None
+                and exc.retryable
+                and exc.code in {"resource_exhausted", "replica_unavailable"}
+            ):
+                await relay_refusal(reply)
+            else:
+                await send_json(reply)
             return None
         except (TypeError, ValueError) as exc:
             await send_json(envelope.error_payload("invalid_session_config", str(exc)))
@@ -271,12 +295,17 @@ class OmniDuplexSessionHandler:
         # The registry keeps the engine lease generation each attachment is
         # serving, so every detach is fenced on the dropped connection's own
         # lease (see ``release_attachment``).
-        created = await self._attachment_registry.create(
-            handle.session_id,
-            send=attachment_send,
-            close=attachment_close,
-            lease_generation=handle.lease_generation,
-        )
+        try:
+            created = await self._attachment_registry.create(
+                handle.session_id,
+                send=attachment_send,
+                close=attachment_close,
+                lease_generation=handle.lease_generation,
+            )
+        except (asyncio.CancelledError, Exception):
+            with suppress(DuplexSessionError):
+                await handle.close(reason="attachment_failed")
+            raise
         resume_supported = bool(handle.capabilities.supports_session_resume)
         attachment = _Attachment(handle=handle, generation=created.attachment_generation)
         credentials: _ResumeCredentials | None = None
