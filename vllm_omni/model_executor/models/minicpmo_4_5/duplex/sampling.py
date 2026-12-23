@@ -13,7 +13,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm_omni.model_executor.duplex_action_capture import publish_action_capture
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingHelper
 from vllm_omni.utils.device_copy import index_to_device
-from vllm_omni.worker_v2.omni_sampler import OmniSampler
+from vllm_omni.worker.omni_sampler import OmniSampler
 
 
 def _sampling_context(input_batch: Any, infos: dict[str, Any]) -> SimpleNamespace:

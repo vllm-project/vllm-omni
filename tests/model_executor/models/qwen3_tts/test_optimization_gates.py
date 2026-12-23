@@ -17,9 +17,9 @@ from vllm.v1.worker.gpu.sample.states import SamplingStates
 from vllm.v1.worker.gpu.states import RequestState
 
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import Qwen3TTSTalkerForConditionalGeneration
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
-from vllm_omni.worker_v2.staged_writes import StagedWrites
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.staged_writes import StagedWrites
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

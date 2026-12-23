@@ -19,7 +19,7 @@ from vllm_omni.model_executor.models.voxcpm2.voxcpm2_talker import (
     _encode_raw_audio,
     _PrefillInputs,
 )
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -976,7 +976,7 @@ def test_per_patch_logits_use_gpu_active_and_preserve_stop_scores(monkeypatch, e
 
 
 def test_per_patch_preemption_restores_context_and_pending_api_audio(monkeypatch):
-    from vllm_omni.worker_v2.streaming_audio import StreamingAudioBuffer
+    from vllm_omni.worker.streaming_audio import StreamingAudioBuffer
 
     model = _talker(torch.device("cpu"))
     state = _state(model, 2, torch.device("cpu"), monkeypatch)

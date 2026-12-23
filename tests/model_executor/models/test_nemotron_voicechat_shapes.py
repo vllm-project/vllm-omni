@@ -195,7 +195,7 @@ def test_thinker_uses_native_buffer_identity_for_preprocess_and_feedback() -> No
 
     import torch
 
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
 
     buffer = OmniIntermediateBuffer(1)
     buffer.add_request(0, SimpleNamespace(req_id="req", mm_features=[], additional_information=None))

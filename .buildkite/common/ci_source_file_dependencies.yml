@@ -101,8 +101,7 @@ x-runtime-common: &runtime_common
 
 x-omni-workers: &omni_workers
   - vllm_omni/core/prefix_cache/
-  - vllm_omni/worker/talker_multiframe.py
-  - vllm_omni/worker_v2/
+  - vllm_omni/worker/
 
 x-omni-runtime: &omni_runtime
   - *omni_workers
@@ -117,14 +116,6 @@ x-omni-runtime: &omni_runtime
   - vllm_omni/core/sched/output.py
   - vllm_omni/core/sched/preemption_reserve.py
   - vllm_omni/core/sched/utils.py
-  - vllm_omni/worker/mixins.py
-  - vllm_omni/worker/sampling_utils.py
-  - vllm_omni/worker/output/
-  - vllm_omni/worker/omni_connector_model_runner_mixin.py
-  - vllm_omni/worker/omni_connector_validation.py
-  - vllm_omni/worker/payload_span.py
-  - vllm_omni/worker/runner_assisted_metadata.py
-  - vllm_omni/worker/scheduling_metadata_adapter.py
   - vllm_omni/model_executor/models/output_templates.py
   - vllm_omni/model_executor/output_snapshot.py
   - vllm_omni/model_executor/custom_process_mixin.py
@@ -336,7 +327,6 @@ x-minicpmo-4-5-functional-runtime: &minicpmo_4_5_functional_runtime
   - vllm_omni/data_entry_keys.py
   - vllm_omni/distributed/omni_connectors/
   - vllm_omni/worker/
-  - vllm_omni/worker_v2/
   - vllm_omni/platforms/npu/worker/
   - vllm_omni/model_executor/models/common/
 
@@ -731,7 +721,7 @@ source_file_dependencies:
     - vllm_omni/inputs/
     - vllm_omni/outputs/
     - vllm_omni/model_executor/models/qwen3_omni/
-    - vllm_omni/worker_v2/
+    - vllm_omni/worker/
 
   rocm_fp8_long_context:
     - tests/diffusion/rocm_fp8/test_aiter_mha_v4_fp8_long.py
@@ -802,11 +792,9 @@ source_file_dependencies:
   engine_model_executor_worker_function:
     - tests/engine/
     - tests/model_executor/
-    - tests/worker_v2/
     - tests/worker/
     - vllm_omni/engine/
     - vllm_omni/model_executor/
-    - vllm_omni/worker_v2/
     - vllm_omni/worker/
 
   # Inputs that can change the exact collection AMD READY R2-01 pins.
@@ -854,7 +842,7 @@ source_file_dependencies:
     - vllm_omni/deploy/joyai_vl_interaction_asr_duplex.yaml
     - vllm_omni/config/
     - vllm_omni/core/
-    - vllm_omni/worker_v2/
+    - vllm_omni/worker/
     - tests/helpers/
     - tests/conftest.py
     - tests/e2e/online_serving/helpers/joyai_vl_interaction.py
@@ -1215,10 +1203,10 @@ source_file_dependencies:
     - tests/assets/minicpmo_4_5/
 
   omni_minicpmo_4_5_duplex_concurrency:
-    - vllm_omni/worker_v2/
+    - vllm_omni/worker/
     - vllm_omni/outputs/
     - tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py
-    - tests/worker_v2/
+    - tests/worker/
 
   tts_chatterbox_function:
     - *chatterbox
@@ -1488,7 +1476,7 @@ source_file_dependencies:
     - vllm_omni/model_executor/models/breeze_tts_2/
     - vllm_omni/model_executor/stage_input_processors/breeze_tts_2.py
     - vllm_omni/outputs/
-    - vllm_omni/worker_v2/
+    - vllm_omni/worker/
 
   tts_gepard_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
@@ -1562,9 +1550,9 @@ source_file_dependencies:
     - vllm_omni/tokenizers/yue2_prompt.py
     - vllm_omni/tokenizers/yue2_tokenizer.py
     - vllm_omni/transformers_utils/configs/yue2.py
-    - vllm_omni/worker_v2/omni_ar_model_runner.py
-    - vllm_omni/worker_v2/omni_model_runner.py
-    - vllm_omni/worker_v2/model_states/omni_model_state.py
+    - vllm_omni/worker/omni_ar_model_runner.py
+    - vllm_omni/worker/omni_model_runner.py
+    - vllm_omni/worker/model_states/omni_model_state.py
 
   tts_yue2_function:
     - *tts_yue2_weekly
@@ -1596,7 +1584,7 @@ source_file_dependencies:
     - vllm_omni/entrypoints/openai/api_server.py
     - vllm_omni/utils/mm_outputs.py
     - vllm_omni/utils/speaker_cache.py
-    - vllm_omni/worker_v2/
+    - vllm_omni/worker/
     - vllm_omni/entrypoints/openai/serving_speech.py
     - tests/e2e/online_serving/test_cosyvoice3_voice_isolation.py
     - tests/helpers/speaker_similarity.py
@@ -1614,7 +1602,7 @@ source_file_dependencies:
     - tests/helpers/stage_config.py
     - tests/helpers/media.py
     - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
-    - vllm_omni/worker_v2/
+    - vllm_omni/worker/
 
   tts_moss_tts_local_npu_function:
     - tests/e2e/online_serving/test_moss_tts_local_npu.py
@@ -1631,7 +1619,7 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/worker/npu_generation_model_runner.py
     - vllm_omni/platforms/npu/models/moss_tts_streaming_decode_wrapper.py
     - vllm_omni/platforms/npu/graph_tools.py
-    - vllm_omni/worker_v2/
+    - vllm_omni/worker/
 
   tts_qwen3_tts_perf:
     - *test_infrastructure
@@ -2122,7 +2110,7 @@ source_file_dependencies:
     - benchmarks/diffusion/
     - *hunyuan_image3
     - vllm_omni/benchmarks/patch/patch.py
-    - vllm_omni/worker_v2/omni_ar_model_runner.py
+    - vllm_omni/worker/omni_ar_model_runner.py
     - vllm_omni/quantization/
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/assets/hunyuan_image3/

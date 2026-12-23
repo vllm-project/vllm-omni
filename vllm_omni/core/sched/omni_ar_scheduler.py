@@ -53,7 +53,7 @@ from vllm_omni.engine.dit_load_state import DitLoadSnapshot
 from vllm_omni.engine.messages import TextInputUpdate
 from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import CONTINUE_TOKEN_ID
-from vllm_omni.worker_v2.ngram_adapter import is_thinker_ngram, use_scheduler_ngram
+from vllm_omni.worker.ngram_adapter import is_thinker_ngram, use_scheduler_ngram
 
 logger = init_logger(__name__)
 
@@ -1083,16 +1083,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         uneven = len(widths) > 1
         if not prefill_pending and not uneven:
             return
-        # A request too close to max_model_len to carry the padded width
-        # schedules a single row next to the neighbours' 1+num_spec. Do NOT
-        # finish it here: finishing bypasses the final output, so the
-        # downstream stage never sees a terminal chunk and its input-stall
-        # watchdog fails the request after 600s (seed-tts WER regression:
-        # 8/20 requests). Instead let it ride along -- dropping every draft
-        # books a uniform single-frame step, the engine's own
-        # FINISHED_LENGTH_CAPPED caps the request within num_spec+2 steps
-        # through the normal output path, and constant_drafts re-arms the
-        # K-step right after.
         if not prefill_pending and starved_req_ids:
             # Every one of these steps forfeits the batch's drafts, which
             # visibly eats into the K-step RTF gain when several requests
@@ -3113,7 +3103,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         The worker runs it only with enable_prefix_caching (the same CacheConfig
         field as enable_caching) and the model's caches_turn_outputs opt-in
-        (stage_prefix_cache_config, worker_v2/prefix_cache.py). Its delivery
+        (stage_prefix_cache_config, worker/prefix_cache.py). Its delivery
         watermark advances when a step is scheduled, so it also counts rows of
         an output the scheduler drops.
         """

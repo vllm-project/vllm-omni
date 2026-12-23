@@ -198,7 +198,7 @@ time timeout -k 30 "${XPU_TEST_BUDGET}" docker run \
     # "pytest tests/" still crashes during collection on XPU (#6175).
     paths=(tests/diffusion tests/dfx tests/e2e tests/platforms
            tests/model_executor tests/entrypoints tests/engine
-           tests/worker tests/worker_v2)
+           tests/worker)
 
     # Resolves a model directory at import time, so collection of the whole
     # path list fails (pytest exit 2) whenever those weights are absent from

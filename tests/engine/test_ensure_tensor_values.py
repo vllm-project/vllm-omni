@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
+from vllm_omni.worker.omni_ar_model_runner import _ensure_tensor_values
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

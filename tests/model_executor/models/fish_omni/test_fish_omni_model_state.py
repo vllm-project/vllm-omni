@@ -13,7 +13,7 @@ import torch
 
 from vllm_omni.model_executor.models.fish_omni import model_state as ms
 from vllm_omni.model_executor.models.fish_omni.fish_omni_model import FishOmniBuffers
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -276,7 +276,7 @@ def test_hybrid_omni_stage_keeps_drama3_model_state(monkeypatch):
 
     from vllm_omni.config.model import OmniModelConfig
     from vllm_omni.model_executor.models.fish_omni.fish_omni_model import FishOmniForConditionalGeneration
-    from vllm_omni.worker_v2.model_states import init_omni_model_state
+    from vllm_omni.worker.model_states import init_omni_model_state
 
     class HybridConfig(OmniModelConfig):
         is_hybrid = True

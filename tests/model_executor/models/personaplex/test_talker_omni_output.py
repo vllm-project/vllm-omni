@@ -72,7 +72,7 @@ def test_personaplex_talker_creates_owned_v2_state():
 
 
 def test_personaplex_tensor_forward_keeps_full_graph_eligible():
-    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
     model = PersonaPlexTalkerForConditionalGeneration.__new__(PersonaPlexTalkerForConditionalGeneration)
     torch.nn.Module.__init__(model)

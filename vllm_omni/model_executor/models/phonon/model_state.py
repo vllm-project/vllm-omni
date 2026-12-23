@@ -14,7 +14,7 @@ from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 
 from vllm_omni.utils.device_copy import index_to_device
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 from .cuda_graph_wrapper import FlowSampleRunner, MimiDecodeRunner
 
@@ -129,7 +129,7 @@ class PhononModelState(OmniModelState):
         buffer["phonon_generator"] = (
             torch.Generator(device=self.next_embeddings.device).manual_seed(seed) if seed is not None else None
         )
-        from vllm_omni.worker_v2.warmup import is_warmup_request
+        from vllm_omni.worker.warmup import is_warmup_request
 
         if is_warmup_request(new_req_data.req_id):
             length = len(new_req_data.prompt_token_ids or [])

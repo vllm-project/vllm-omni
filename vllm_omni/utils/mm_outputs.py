@@ -5,12 +5,9 @@
 payloads, most of which are shared by the prefix cache / no prefix cache path.
 """
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping
 
 import torch
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
 
 # Flat payload keys partitioned at worker output into inter-stage connector
 # payloads vs client-facing multimodal outputs.  Only final output roots are
@@ -79,49 +76,6 @@ def partition_flat_payload(
     return inter_stage, client_mm
 
 
-def partition_payload_list(
-    payloads: Sequence[Mapping[str, object]],
-) -> tuple[list[dict[str, object] | None] | None, list[dict[str, object] | None] | None]:
-    inter_stage_list: list[dict[str, object] | None] = []
-    client_mm_list: list[dict[str, object] | None] = []
-    for payload in payloads:
-        inter_stage, client_mm = partition_flat_payload(payload)
-        inter_stage_list.append(inter_stage or None)
-        client_mm_list.append(client_mm or None)
-    return (
-        None if all(item is None for item in inter_stage_list) else inter_stage_list,
-        None if all(item is None for item in client_mm_list) else client_mm_list,
-    )
-
-
-def build_mm_cpu(multimodal_outputs: dict) -> dict[str, object]:
-    """Pre-copies multimodal tensor to CPU once (not per-request) to avoid
-    redundant D2H transfers when gpu_resident_buffer_keys keeps them on GPU.
-
-    In the case of prefix caching, the multimodal outputs provided will
-    only contain the passthrough data.
-
-    Args:
-        multimodal_outputs: Multimodal dict mapping strings to objects.
-    """
-    if not multimodal_outputs:
-        return {}
-
-    # Pre-copy multimodal tensors to CPU once (not per-request) to avoid
-    # redundant D2H transfers when gpu_resident_buffer_keys keeps them on GPU.
-    mm_cpu: dict[str, object] = {}
-    # Currently there are some cases where this is true at the
-    # moment, which should be fixed.
-    if not isinstance(multimodal_outputs, Mapping):
-        logger.warning("Multimodal outputs are not a dict and will not be passed")
-
-    for k, v in multimodal_outputs.items():
-        cpu_v = _to_cpu(v)
-        if cpu_v is not None:
-            mm_cpu[k] = cpu_v
-    return mm_cpu
-
-
 def snapshot_mm_payload(multimodal_outputs: dict) -> dict[str, object]:
     """Snapshot a multimodal payload without moving it off its device.
 
@@ -174,56 +128,6 @@ def _snapshot_payload_value(value):
     if isinstance(value, tuple):
         return tuple(_snapshot_payload_value(item) for item in value)
     return value
-
-
-def _to_cpu(value):
-    """Recursively detach + move tensors to CPU; preserve dict/list nesting."""
-    if isinstance(value, torch.Tensor):
-        return value.detach().to("cpu").contiguous()
-    if isinstance(value, dict):
-        out = {}
-        for k, v in value.items():
-            cpu_v = _to_cpu(v)
-            if cpu_v is not None:
-                out[k] = cpu_v
-        return out or None
-    if isinstance(value, list):
-        if not value:
-            return value
-        return [_to_cpu(v) for v in value]
-    return value
-
-
-def split_mapping_outputs(
-    outputs: Mapping[str, object],
-    num_reqs: int,
-    copy_tensor: Callable[[torch.Tensor], torch.Tensor],
-) -> list[dict[str, object]]:
-    """Split a generation stage's batched output mapping into one payload per request."""
-    batch_payloads: list[dict[str, object]] = [{} for _ in range(num_reqs)]
-    for key, out in outputs.items():
-        if isinstance(out, list):
-            if len(out) != num_reqs:
-                raise ValueError(
-                    f"Multimodal output list for key '{key}' has length {len(out)} "
-                    f"but expected {num_reqs} (one entry per request)."
-                )
-            for req_payload, req_item in zip(batch_payloads, out, strict=True):
-                req_payload[key] = copy_tensor(req_item)
-        elif isinstance(out, torch.Tensor):
-            # TODO (Alex): For now, we copy all tensors to all requests, because previously
-            # we used this to pass primitives by wrapping them as 0-d tensors. This is probably
-            # not optimal and should be revisited, but we need to ensure it doesn't cause issues
-            # for cases like max_num_seqs > 1 on audio producing models
-            for req_payload in batch_payloads:
-                req_payload[key] = copy_tensor(out)
-        elif isinstance(out, (int, float, bool)):
-            # primitives are constant across all requests in the batch, e.g., sampling rate
-            for req_payload in batch_payloads:
-                req_payload[key] = out
-        else:
-            logger.warning("Unsupported multimodal output type for key '%s': %s", key, type(out))
-    return batch_payloads
 
 
 def to_payload_element(

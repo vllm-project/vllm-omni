@@ -49,6 +49,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     codec_sample_result,
     make_device_state,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import STOP_TOKEN_ID
 from vllm_omni.worker import talker_multiframe
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -433,7 +434,7 @@ def test_enforce_drops_uneven_decode_spans_to_single_frame():
     has no graph for a narrower K-step (10-09: a uniform 3-frame rewrite
     stalled the runner silently; stage 2 then waited 600s for chunks that
     never came), so the batch drops to a single-frame step -- the shape the
-    backend ran at warmup -- and constant_drafts re-arms the K-step on the
+    backend ran at warmup -- and the runner re-arms the K-step on the
     next draftless step."""
     reqs = {
         f"r{i}": r
@@ -544,8 +545,6 @@ def test_guard_drops_drafts_when_padded_width_cannot_fit():
     sched._drop_talker_drafts_if_prefill_pending()
     assert not finished
     assert starved in sched.running and healthy in sched.running
-    # Uniform single-frame ride-along: every draft goes so the step books
-    # one row per request; constant_drafts re-arms the K-step afterwards.
     assert healthy.spec_token_ids == []
     assert starved.spec_token_ids == []
 
@@ -639,7 +638,7 @@ def test_talker_stop_token_ids_match_the_multi_frame_head():
     """
     from vllm_omni.model_executor.models.minicpmo_4_5 import pipeline as mcp_pipeline
 
-    assert talker_multiframe.STOP_TOKEN_ID == 1
+    assert STOP_TOKEN_ID == 1
     # The pipeline default cannot depend on the platform: the block that
     # collapses the head is a deploy-config decision, so the marker is added
     # there (test_minicpmo_talker_multi_frame_is_platform_scoped pins the merge).
@@ -660,8 +659,6 @@ def test_multiframe_gate_matrix():
     }
     assert talker_multiframe.applies(model, uniform) == 8
 
-    # Mixed decode spans (an 8-row drafted decode plus a 1-row decode):
-    # blocked, and flagged as a multi-token decode step.
     mixed_decode = {
         "request_token_spans": [(0, 8), (8, 9)],
         "model_intermediate_buffer": [
@@ -670,7 +667,6 @@ def test_multiframe_gate_matrix():
         ],
     }
     assert talker_multiframe.applies(model, mixed_decode) == 0
-    assert talker_multiframe.is_multi_token_decode(model, mixed_decode) is True
 
     # Prefill rows mixed with a drafted decode: blocked the same way.
     mixed_prefill = {
@@ -681,97 +677,6 @@ def test_multiframe_gate_matrix():
         ],
     }
     assert talker_multiframe.applies(model, mixed_prefill) == 0
-    assert talker_multiframe.is_multi_token_decode(model, mixed_prefill) is True
-
-
-def test_constant_drafts_fold_when_a_stop_truncates_a_row():
-    """A request whose codec stop row fired mid-step accepted fewer tokens
-    than the step ran; its next-step schedule is short the same way, so the
-    batch folds and the whole step takes the single-frame path instead of
-    scheduling a non-uniform span set that ``applies`` would refuse (and
-    ``_model_forward`` would turn into a fatal error).
-
-    The fold is decided by the caller: only a request that already ran the
-    multi-frame loop -- tracked per-request in the runner's
-    ``_kstep_drafted_reqs`` -- turns ``fold_short_rows`` on. With the flag
-    off (the default) the same shape keeps drafting, which is the caller's
-    way of saying the short row belongs to a request that has never
-    multi-framed and must re-arm the K-step.
-    """
-    # Five staggered codecs, K=6: one stopped at frame 3 (4 tokens), three
-    # at frame 4 (5 tokens), one ran the step out (6 tokens). Every request
-    # ran on a drafted step (5 drafts each), so the short rows are real
-    # truncations.
-    sampled = [
-        [1, 2, 3, 4],
-        [1, 2, 3, 4, 5],
-        [1, 2, 3, 4, 5],
-        [1, 2, 3, 4, 5],
-        [1, 2, 3, 4, 5, 6],
-    ]
-    scheduled = [5, 5, 5, 5, 5]
-    assert talker_multiframe.constant_drafts(
-        sampled, frames=6, num_reqs=5, scheduled_draft_counts=scheduled, fold_short_rows=True
-    ) == [[] for _ in range(5)]
-    # Default keeps the caller-decides contract: no fold without the flag.
-    assert talker_multiframe.constant_drafts(sampled, frames=6, num_reqs=5, scheduled_draft_counts=scheduled) == [
-        [talker_multiframe.CONTINUE_TOKEN_ID] * 5 for _ in range(5)
-    ]
-
-
-def test_constant_drafts_cold_start_short_row_still_drafts():
-    """A short row from a request that never multi-framed must draft even
-    with ``fold_short_rows`` on, or the K-step deadlocks on "no drafts
-    emitted": the step after a fold schedules one token per request again,
-    so every row looks short, and folding those too would starve the loop
-    forever (the three-tier bench stall, 31/32 requests)."""
-    # Both rows sat on a draftless step (scheduled=0): one produced one
-    # token, the other a full-width row. Neither is a stop truncation.
-    sampled = [[5], [1, 2, 3, 4, 5, 6]]
-    scheduled = [0, 0]
-    drafts = talker_multiframe.constant_drafts(
-        sampled, frames=6, num_reqs=2, scheduled_draft_counts=scheduled, fold_short_rows=True
-    )
-    assert drafts == [[talker_multiframe.CONTINUE_TOKEN_ID] * 5 for _ in range(2)]
-
-
-def test_constant_drafts_fold_when_a_row_samples_nothing():
-    sampled = [[1, 2, 3, 4, 5, 6], [], [1, 2, 3, 4, 5, 6]]
-    scheduled = [5, 5, 5]
-    assert talker_multiframe.constant_drafts(sampled, frames=6, num_reqs=3, scheduled_draft_counts=scheduled) == [
-        [] for _ in range(3)
-    ]
-
-
-def test_constant_drafts_keep_drafts_when_every_row_is_full():
-    """No stop anywhere: every request accepted the step's K tokens and the
-    drafts arm the next K-frame step exactly as before the fold rule."""
-    sampled = [[1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6]]
-    scheduled = [5, 5]
-    drafts = talker_multiframe.constant_drafts(sampled, frames=6, num_reqs=2, scheduled_draft_counts=scheduled)
-    assert drafts == [[talker_multiframe.CONTINUE_TOKEN_ID] * 5 for _ in range(2)]
-
-
-def test_constant_drafts_start_kstep_after_a_draftless_step():
-    """A one-token row on a step the scheduler ran without drafts is the
-    expected shape of a prefill result or of an ordinary single-frame step --
-    not a truncation. These are exactly where the K-step span starts or
-    resumes: the drafts must be emitted, or the loop never engages (the
-    next step schedules one token again, produces another one-token row,
-    and no drafts ever appear). Regression for the three-tier bench stall
-    where 31/32 requests hung on this exact shape.
-    """
-    # Prefill just completed for both requests: one token each, zero drafts.
-    sampled = [[42], [43]]
-    scheduled = [0, 0]
-    drafts = talker_multiframe.constant_drafts(sampled, frames=8, num_reqs=2, scheduled_draft_counts=scheduled)
-    assert drafts == [[talker_multiframe.CONTINUE_TOKEN_ID] * 7 for _ in range(2)]
-
-    # Same shape after an intentional single-frame fallback step: the span
-    # must resume on the next step.
-    sampled = [[7]]
-    drafts = talker_multiframe.constant_drafts(sampled, frames=8, num_reqs=1, scheduled_draft_counts=[0])
-    assert drafts == [[talker_multiframe.CONTINUE_TOKEN_ID] * 7]
 
 
 def _contract_stub(*, armed: bool):
@@ -787,81 +692,6 @@ def _contract_stub(*, armed: bool):
         set_batch_stop_logits=lambda logits: None,
         merge_frame_outputs=lambda frame_outputs, frame_stop_logits: frame_outputs,
     )
-
-
-def _vocab_runner(*, supports_multi_frame: bool, vocab_size: int):
-    return SimpleNamespace(
-        model=_contract_stub(armed=supports_multi_frame),
-        input_batch=SimpleNamespace(vocab_size=vocab_size),
-    )
-
-
-def test_stop_vocab_gate_reports_the_two_wide_stop_row_not_the_hidden_width():
-    """``input_batch.vocab_size`` must be the stop row's width (2), not hidden.
-
-    ``InputBatch.add_request`` keeps ``top_k = vocab_size`` as its "no top-k"
-    sentinel and ``RejectionSampler.parse_output`` filters accepted tokens
-    against it; both only hold at 0 or 2. The gate used to be handed
-    ``text_hidden_states``, so it wrote the hidden width (768): that passes the
-    ``parse_output`` filter by accident while taking ``top_k`` out of its
-    sentinel range, and the two-wide stop row then never reaches the request's
-    token list -- every request runs to ``max_tokens`` instead of stopping on
-    EOS (the 910C scene where stage 1 reported ``finished_reason=length`` for
-    all 34 requests).
-    """
-    assert talker_multiframe.STOP_ROW_WIDTH == 2
-
-    runner = _vocab_runner(supports_multi_frame=True, vocab_size=0)
-    # Hidden-width rows on purpose: the width of this tensor is not the answer.
-    talker_multiframe.ensure_stop_token_vocab(runner, torch.randn(4, 768))
-    assert runner.input_batch.vocab_size == 2
-
-    # Idempotent: arming again must not move it.
-    talker_multiframe.ensure_stop_token_vocab(runner, torch.randn(4, 768))
-    assert runner.input_batch.vocab_size == 2
-
-
-def test_stop_vocab_gate_stays_off_without_multi_frame_or_rows():
-    # Single-frame models (K=1, stage 0/2) never take the branch that reads
-    # vocab_size; the gate must leave them exactly as they were.
-    single = _vocab_runner(supports_multi_frame=False, vocab_size=0)
-    talker_multiframe.ensure_stop_token_vocab(single, torch.randn(4, 768))
-    assert single.input_batch.vocab_size == 0
-
-    # No rows at hand: None must not be read as "width unknown, arm anyway".
-    armed = _vocab_runner(supports_multi_frame=True, vocab_size=0)
-    talker_multiframe.ensure_stop_token_vocab(armed, None)
-    assert armed.input_batch.vocab_size == 0
-
-
-class _MinTokensLogitsProcessor:
-    """The name is the contract: the implementation matches on ``type(proc).__name__``."""
-
-    def __init__(self, min_toks):
-        self.min_toks = min_toks
-
-
-def test_kstep_min_tokens_neutralization_clears_the_censor_list():
-    """The vLLM-level ``min_tokens`` mask list must be cleared under multi-frame decode.
-
-    It masks the request's only stop signal (id 1 of the binary stop row) and
-    unmasks only once ``len(output_token_ids) >= min_tokens`` -- a counter owned
-    by vLLM's spec bookkeeping, so a request whose counter does not advance can
-    never stop (observed: stage 1 all ``length``, zero ``stop``). The model-side
-    guard already holds the codec EOS back with ``state.step < min_tokens``, so
-    this layer is redundant.
-    """
-    censor = _MinTokensLogitsProcessor({0: (50, [0, 0, 0], {1})})
-    untouched = _MinTokensLogitsProcessor({0: (50, [0], {1})})
-    untouched.__class__ = type("SomeOtherProcessor", (object,), {})  # not the target processor
-
-    talker_multiframe.neutralize_kstep_min_tokens(SimpleNamespace(non_argmax_invariant=[untouched, censor]))
-    assert censor.min_toks == {}
-    assert untouched.min_toks == {0: (50, [0], {1})}
-
-    # An empty list and odd inputs must not raise either.
-    talker_multiframe.neutralize_kstep_min_tokens(SimpleNamespace(non_argmax_invariant=[]))
-    talker_multiframe.neutralize_kstep_min_tokens(None)
 
 
 def test_incomplete_prefill_chunk_skips_sampling():
@@ -2086,33 +1916,19 @@ _TALKER_LOGGER = talker_multiframe.__name__
 def test_kstep_log_reasons_are_deduped_by_reason_set(caplog, monkeypatch):
     """Each distinct log reason is emitted once; a repeat is suppressed.
 
-    The dedupe has to be by *reason set*, not by "whatever the last reason
-    was": the fold reasons alternate at concurrency, and one decline reason
-    carries the step's own row count, so a single-slot guard either logs on
-    every alternation or never suppresses at all. Both shapes regressed once,
-    so this pins the behaviour. The module-level sets are reset so test order
-    cannot change the outcome.
+    Reset the module-level sets so test order cannot change the outcome.
     """
     monkeypatch.setattr(talker_multiframe, "_LOGGED_BLOCKS", set())
-    monkeypatch.setattr(talker_multiframe, "_LOGGED_FOLDS", set())
     from vllm_omni.platforms.npu.worker import talker_narrow_replay
 
     monkeypatch.setattr(talker_narrow_replay, "_LOGGED_NARROW_BLOCKS", set())
 
-    stopped_mid_step = "a request stopped mid-step, short of its drafts; no drafts this step"
-    mixed_batch = "a batch mixed drafted and undrafted requests; no drafts this step"
     never_engaged = "request token spans are not uniform"
 
     with (
         caplog.at_level(logging.INFO, logger=_TALKER_LOGGER),
         caplog.at_level(logging.INFO, logger=talker_narrow_replay.__name__),
     ):
-        talker_multiframe._log_fold_once(stopped_mid_step)
-        talker_multiframe._log_fold_once(mixed_batch)
-        talker_multiframe._log_fold_once(stopped_mid_step)
-        folds = [r.getMessage() for r in caplog.records if "folded this step" in r.getMessage()]
-
-        caplog.clear()
         talker_multiframe._log_block_once(never_engaged)
         talker_multiframe._log_block_once(never_engaged)
         blocks = [r.getMessage() for r in caplog.records if "not engaged" in r.getMessage()]
@@ -2123,10 +1939,6 @@ def test_kstep_log_reasons_are_deduped_by_reason_set(caplog, monkeypatch):
         talker_narrow_replay._decline("no one-query graph captured for 3 rows")
         declines = [r.getMessage() for r in caplog.records if "one-query Talker replay" in r.getMessage()]
 
-    assert folds == [
-        "[minicpmo] multi-frame Talker decode folded this step: " + stopped_mid_step,
-        "[minicpmo] multi-frame Talker decode folded this step: " + mixed_batch,
-    ]
     assert blocks == ["[minicpmo] multi-frame Talker decode not engaged: " + never_engaged]
     assert declines == [
         "[minicpmo] one-query Talker replay not engaged: no one-query graph captured for 3 rows",

@@ -14,7 +14,7 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     has_tts_text_conditioning,
 )
 from vllm_omni.model_executor.models.qwen3_tts.text_lead import TextLeadError
-from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

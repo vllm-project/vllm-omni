@@ -1248,25 +1248,25 @@ steps:
             "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[False]"
             "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[True]"
             "tests/worker/test_talker_cuda_graph.py::test_narrow_metadata_group_refresh_and_cache_reuse_cuda"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_settled_decode_reuses_startup_kernel"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[8-8-1]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[2-4-25]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[3-8]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[8-8]"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_history_scatter_preserves_independent_storage_and_offsets"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_codec_direct_inputs_wait_for_slow_side_stream"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_batched_history_recording_preserves_ragged_reordered_requests"
-            "tests/worker_v2/test_eager_frame_kernels.py::test_eager_mtp_kernels_compile_once_for_every_batch_size"
+            "tests/worker/test_eager_frame_kernels.py::test_settled_decode_reuses_startup_kernel"
+            "tests/worker/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]"
+            "tests/worker/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]"
+            "tests/worker/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]"
+            "tests/worker/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[8-8-1]"
+            "tests/worker/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[2-4-25]"
+            "tests/worker/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[3-8]"
+            "tests/worker/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[8-8]"
+            "tests/worker/test_eager_frame_kernels.py::test_history_scatter_preserves_independent_storage_and_offsets"
+            "tests/worker/test_eager_frame_kernels.py::test_codec_direct_inputs_wait_for_slow_side_stream"
+            "tests/worker/test_eager_frame_kernels.py::test_batched_history_recording_preserves_ragged_reordered_requests"
+            "tests/worker/test_eager_frame_kernels.py::test_eager_mtp_kernels_compile_once_for_every_batch_size"
       )
       printf '%s\n' "$${nodes[@]}" | sort > /tmp/worker-ready-expected.txt
       pytest -q \
         tests/worker/test_batched_omni_output.py \
         tests/worker/test_process_gpu_memory_cuda.py \
         tests/worker/test_talker_cuda_graph.py \
-        tests/worker_v2/test_eager_frame_kernels.py \
+        tests/worker/test_eager_frame_kernels.py \
         -m "core_model and rocm and MI325 and cards_1" \
         --run-level "core_model" \
         --collect-only \
@@ -1284,7 +1284,7 @@ steps:
         tests/worker/test_batched_omni_output.py \
         tests/worker/test_process_gpu_memory_cuda.py \
         tests/worker/test_talker_cuda_graph.py \
-        tests/worker_v2/test_eager_frame_kernels.py \
+        tests/worker/test_eager_frame_kernels.py \
         -m "core_model and rocm and MI325 and cards_1" \
         --run-level "core_model" \
         --junitxml="$$WORKER_READY_ARTIFACT_DIR/pytest.xml" || status=$$?
@@ -1298,10 +1298,7 @@ steps:
       fi
       (exit "$$status")
 
-# MI300 owner for the CUDA READY Engine&Model Executor&Work Test GPU cases in
-# these worker_v2 modules; test_eager_frame_kernels.py runs in the one-card
-# worker step above.
-- label: "ROCm · Worker V2 GPU Test"
+- label: "ROCm · Worker Staging GPU Test"
   agent_pool: mi300_1
   depends_on: amd-build
   mirror_hardwares: [amdproduction]
@@ -1310,21 +1307,21 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/assert-pytest-collection.sh 19
-      tests/worker_v2/test_staged_writes.py
-      tests/worker_v2/test_minicpmo_duplex_block_table.py
-      tests/worker_v2/test_shared_stage_cuda.py
-      tests/worker_v2/test_index_staging.py
-      tests/worker_v2/test_omni_ar_model_runner_hidden_states_cuda.py
+      tests/worker/test_staged_writes.py
+      tests/worker/test_minicpmo_duplex_block_table.py
+      tests/worker/test_shared_stage_cuda.py
+      tests/worker/test_index_staging.py
+      tests/worker/test_omni_ar_model_runner_hidden_states_cuda.py
       -m 'core_model and rocm and MI325 and not nvidia_only and not
       (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
       --run-level "core_model"
     - >-
       timeout 25m pytest -sv
-      tests/worker_v2/test_staged_writes.py
-      tests/worker_v2/test_minicpmo_duplex_block_table.py
-      tests/worker_v2/test_shared_stage_cuda.py
-      tests/worker_v2/test_index_staging.py
-      tests/worker_v2/test_omni_ar_model_runner_hidden_states_cuda.py
+      tests/worker/test_staged_writes.py
+      tests/worker/test_minicpmo_duplex_block_table.py
+      tests/worker/test_shared_stage_cuda.py
+      tests/worker/test_index_staging.py
+      tests/worker/test_omni_ar_model_runner_hidden_states_cuda.py
       -m 'core_model and rocm and MI325 and not nvidia_only and not
       (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
       --run-level "core_model"
@@ -1350,15 +1347,15 @@ steps:
             "tests/worker/test_device_copy.py::test_tensor_copy_cuda_handles_pageable_and_pinned_sources"
             "tests/worker/test_device_copy.py::test_device_stager_views_survive_until_their_readers_finish"
             "tests/worker/test_device_copy.py::test_device_stager_empty_input_does_not_consume_a_ring_slot"
-            "tests/worker_v2/test_intermediate_buffer_cuda_residency.py::test_gpu_resident_values_stay_on_device_after_update[key0-dtype0]"
-            "tests/worker_v2/test_intermediate_buffer_cuda_residency.py::test_gpu_resident_values_stay_on_device_after_update[key1-dtype1]"
-            "tests/worker_v2/test_omni_ar_model_runner_cuda.py::test_chunked_fixed_token_scores_are_copied_from_cuda"
+            "tests/worker/test_intermediate_buffer_cuda_residency.py::test_gpu_resident_values_stay_on_device_after_update[key0-dtype0]"
+            "tests/worker/test_intermediate_buffer_cuda_residency.py::test_gpu_resident_values_stay_on_device_after_update[key1-dtype1]"
+            "tests/worker/test_omni_ar_model_runner_cuda.py::test_chunked_fixed_token_scores_are_copied_from_cuda"
       )
       printf '%s\n' "$${nodes[@]}" | sort > /tmp/worker-copy-ready-expected.txt
       pytest -q \
         tests/worker/test_device_copy.py \
-        tests/worker_v2/test_intermediate_buffer_cuda_residency.py \
-        tests/worker_v2/test_omni_ar_model_runner_cuda.py \
+        tests/worker/test_intermediate_buffer_cuda_residency.py \
+        tests/worker/test_omni_ar_model_runner_cuda.py \
         -m "core_model and rocm and MI325 and cards_1" \
         --run-level "core_model" \
         --collect-only \
@@ -1374,8 +1371,8 @@ steps:
       timeout --signal=TERM --kill-after=1m 20m \
         pytest -s -v \
         tests/worker/test_device_copy.py \
-        tests/worker_v2/test_intermediate_buffer_cuda_residency.py \
-        tests/worker_v2/test_omni_ar_model_runner_cuda.py \
+        tests/worker/test_intermediate_buffer_cuda_residency.py \
+        tests/worker/test_omni_ar_model_runner_cuda.py \
         -m "core_model and rocm and MI325 and cards_1" \
         --run-level "core_model" \
         --junitxml="$$WORKER_COPY_ARTIFACT_DIR/pytest.xml" || status=$$?

@@ -23,8 +23,8 @@ from vllm_omni.model_executor.stage_input_processors.qwen3_omni import (
     thinker2talker_async_chunk,
     thinker2talker_full_payload,
 )
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane, _NativeRequestState
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane, _NativeRequestState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

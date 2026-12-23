@@ -218,7 +218,7 @@ from vllm_ascend.worker.model_runner_v1 import SEQ_LEN_WITH_MAX_PA_WORKSPACE, NP
 
 # Omni-specific imports
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
 ```
@@ -227,8 +227,8 @@ from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTran
 
 1. **Check recent GPU worker changes**:
    ```bash
-   git diff <from-tag>..<to-tag> -- vllm_omni/worker/gpu_model_runner.py
-   git diff <from-tag>..<to-tag> -- vllm_omni/worker/gpu_ar_model_runner.py
+   git diff <from-tag>..<to-tag> -- vllm_omni/worker/omni_model_runner.py
+   git diff <from-tag>..<to-tag> -- vllm_omni/worker/omni_ar_model_runner.py
    ```
 
 2. **Identify new omni features** that need to be ported to NPU
@@ -297,4 +297,4 @@ When upgrading, keep these files open for reference:
 
 1. **vllm-ascend NPUModelRunner**: `/root/vllm-workspace/vllm-ascend/vllm_ascend/worker/model_runner_v1.py`
 2. **vllm GPUModelRunner**: `/root/vllm-workspace/vllm/vllm/v1/worker/gpu_model_runner.py`
-3. **vllm-omni OmniGPUModelRunner**: `/root/vllm-workspace/vllm-omni/vllm_omni/worker/gpu_model_runner.py`
+3. **vllm-omni OmniGPUModelRunner**: `/root/vllm-workspace/vllm-omni/vllm_omni/worker/omni_model_runner.py`

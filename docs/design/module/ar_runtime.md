@@ -31,10 +31,16 @@ last_reviewed: 2026-07-16
 
 The AR runtime extends vLLM scheduling and worker execution for omni-stage
 inputs and outputs while preserving vLLM scheduling and cache semantics.
-Omni workers use Model Runner V2; the retired GPU, NPU and XPU V1 runner
-implementations and their exclusive helpers are removed. Shared utilities under
-`worker/` remain in use by `worker_v2/`. The upstream `vllm.v1` package name
-does not select Model Runner V1.
+The `vllm_omni/worker/` package contains the stage workers, Model Runner V2
+implementations and their shared utilities. The AR and generation workers
+construct `OmniARModelRunner` and `OmniGenerationModelRunner`, respectively.
+The upstream `vllm.v1` package name does not select Model Runner V1.
+
+For multi-frame Talker decode, a request near the context limit can force a
+uniform single-frame step on static backends. Dropping drafts lets the normal
+length cap deliver the final chunk. Finishing the request early can leave the
+downstream stage waiting for that chunk. The runner reserves new draft slots
+when all rows have codec state again.
 
 Cross-stage KV export consumes one bound cache per logical attention layer.
 Ascend MRv2's flat page-copy buffer list contains K and V as separate entries;

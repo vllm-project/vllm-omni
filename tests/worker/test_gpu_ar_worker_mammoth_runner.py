@@ -37,9 +37,9 @@ def test_enable_moe_routing_specialize_noop_without_compilation_config():
 
 
 def test_ensure_moe_specialty_compatible_rejects_v2_runner_when_flag_on():
-    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner as V2OmniGPUModelRunner
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
-    runner = object.__new__(V2OmniGPUModelRunner)
+    runner = object.__new__(OmniGPUModelRunner)
     runner.compilation_config = SimpleNamespace(cudagraph_specialize_moe_routing=True)
     with pytest.raises(RuntimeError, match="unsupported by this runner") as excinfo:
         ensure_moe_specialty_runner_compatible(runner)
@@ -48,9 +48,9 @@ def test_ensure_moe_specialty_compatible_rejects_v2_runner_when_flag_on():
 
 
 def test_v2_load_model_calls_ensure_after_publish(monkeypatch):
-    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner as V2OmniGPUModelRunner
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
-    runner = object.__new__(V2OmniGPUModelRunner)
+    runner = object.__new__(OmniGPUModelRunner)
     runner._weight_share_backend = None
     runner.use_aux_hidden_state_outputs = False
     runner._model_has_structured_output = False
@@ -75,12 +75,12 @@ def test_v2_load_model_calls_ensure_after_publish(monkeypatch):
         order.append("ensure")
         ensure_moe_specialty_runner_compatible(r)
 
-    monkeypatch.setattr(V2OmniGPUModelRunner, "_configure_cudagraph_output_contract", lambda self: None)
-    monkeypatch.setattr(V2OmniGPUModelRunner, "_publish_shared_backbone_if_configured", lambda self: None)
+    monkeypatch.setattr(OmniGPUModelRunner, "_configure_cudagraph_output_contract", lambda self: None)
+    monkeypatch.setattr(OmniGPUModelRunner, "_publish_shared_backbone_if_configured", lambda self: None)
 
     # ``super().load_model`` resolves to MRv2PrefixCacheMixin first; stub that
     # entry so we don't need the full upstream load path.
-    parent = next(cls for cls in V2OmniGPUModelRunner.__mro__[1:] if "load_model" in vars(cls))
+    parent = next(cls for cls in OmniGPUModelRunner.__mro__[1:] if "load_model" in vars(cls))
     assert parent.__name__ == "MRv2PrefixCacheMixin", parent
     monkeypatch.setattr(parent, "load_model", _super_load)
 
@@ -89,5 +89,5 @@ def test_v2_load_model_calls_ensure_after_publish(monkeypatch):
         _ensure,
     ):
         with pytest.raises(RuntimeError, match="unsupported by this runner"):
-            V2OmniGPUModelRunner.load_model(runner)
+            OmniGPUModelRunner.load_model(runner)
     assert order == ["super", "ensure"]

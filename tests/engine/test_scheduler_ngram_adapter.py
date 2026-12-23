@@ -6,7 +6,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from vllm_omni.worker_v2.ngram_adapter import (
+from vllm_omni.worker.ngram_adapter import (
     allow_ascend_scheduler_ngram,
     is_thinker_ngram,
     scheduler_ngram_factory,
@@ -82,10 +82,12 @@ def test_cuda_ngram_keeps_worker_owned_proposals(thinker_config):
 def test_ascend_ngram_accepts_versions_with_or_without_v1_fallback(monkeypatch, thinker_config, has_blacklist):
     ascend = ModuleType("vllm_ascend")
     mrv2_utils = ModuleType("vllm_ascend.mrv2_utils")
-    ascend.mrv2_utils = mrv2_utils
+    monkeypatch.setattr(ascend, "mrv2_utils", mrv2_utils, raising=False)
     monkeypatch.setitem(sys.modules, "vllm_ascend", ascend)
     if has_blacklist:
-        mrv2_utils._v2_blacklist = lambda _: ["ngram speculative decoding", "other reason"]
+        monkeypatch.setattr(
+            mrv2_utils, "_v2_blacklist", lambda _: ["ngram speculative decoding", "other reason"], raising=False
+        )
 
     allow_ascend_scheduler_ngram()
 

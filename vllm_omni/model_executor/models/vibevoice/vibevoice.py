@@ -227,7 +227,6 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
     """
 
     has_preprocess = True
-    supports_sampled_token_ids_cpu_override = True
     omni_pooler_payload_include_hidden = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:

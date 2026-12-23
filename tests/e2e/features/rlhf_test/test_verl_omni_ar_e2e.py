@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""E2E test for the verl-omni AR rollout on the worker-v2 runner.
+"""E2E test for the verl-omni AR rollout on the Omni AR runner.
 
 AR counterpart of ``test_verl_omni_e2e.py``: it follows the flow ``verl_omni``
 drives for thinker rollouts, with the ``verl`` / ``verl_omni`` symbols inlined
@@ -47,7 +47,7 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
 MODEL = "tiny-random/Qwen3-Omni"
-WORKER_V2_AR_RUNNER = "vllm_omni.worker_v2.omni_ar_model_runner.OmniARModelRunner"
+OMNI_AR_RUNNER = "vllm_omni.worker.omni_ar_model_runner.OmniARModelRunner"
 # Every prompt fits one prefill step, as verl-omni's teacher engines require.
 MAX_MODEL_LEN = 1024
 
@@ -184,9 +184,8 @@ def init_server(request: pytest.FixtureRequest):
 
     try:
         ray.get(server.launch_server.remote(), timeout=1200)
-        # The contracts under test are the worker-v2 ones; fail fast if another runner serves the stage.
         (runner_classes,) = ray.get(server.collective_rpc.remote("runner_class"), timeout=60)
-        assert runner_classes == [WORKER_V2_AR_RUNNER]
+        assert runner_classes == [OMNI_AR_RUNNER]
         yield server
     finally:
         try:
@@ -295,7 +294,7 @@ def test_ar_teacher_hidden_states_match_the_forward_pass(init_server):
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_ar_sleep_wake_keeps_serving_the_rollout(init_server):
-    """RL loop phases on worker v2: rollout, sleep, wake, rollout again."""
+    """RL loop phases on the Omni AR runner: rollout, sleep, wake, rollout again."""
     text_config = _text_config(_resolve_model_path(MODEL))
     sequence = _token_ids(text_config, 41, 32)
     sampling_params = {"max_tokens": 6, "temperature": 0.0}

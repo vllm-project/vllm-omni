@@ -289,7 +289,7 @@ def test_mixed_batch_offsets_priming_epoch_and_recycling(worker):
 
 
 def test_preempt_resume_and_terminal_release(worker, monkeypatch):
-    from vllm_omni.worker_v2.omni_model_runner import GPUModelRunner, OmniGPUModelRunner
+    from vllm_omni.worker.omni_model_runner import GPUModelRunner, OmniGPUModelRunner
 
     monkeypatch.setattr(GPUModelRunner, "finish_requests", lambda *_: None)
     state = object.__new__(MagentaRT3ModelState)

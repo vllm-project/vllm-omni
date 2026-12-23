@@ -1080,9 +1080,6 @@ class MammothModa2Qwen3ARForConditionalGeneration(_MammothModa2T2ITokenConstrain
     dummy_inputs=MammothModa2ARDummyInputsBuilder,
 )
 class MammothModa2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP):
-    # Ensure vllm_omni/worker/gpu_model_runner.py's `extract_multimodal_outputs` follows
-    # the OmniOutput branch to retrieve text_hidden_states as a pure torch.Tensor,
-    # preventing errors in `hidden_states[logit_indices]` due to type mismatch (list/tuple).
     have_multimodal_outputs = True
 
     multimodal_cpu_fields = {"image_grid_thw", "video_grid_thw"}

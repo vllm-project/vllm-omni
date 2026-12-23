@@ -12,8 +12,8 @@ import torch
 import vllm.v1.worker.gpu.model_runner as upstream_v2
 from vllm.config import CUDAGraphMode
 
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner as OmniV2Runner
-from vllm_omni.worker_v2.staged_writes import StagedWrites
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner as OmniV2Runner
+from vllm_omni.worker.staged_writes import StagedWrites
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -95,8 +95,8 @@ def test_v2_mtp_capture_uses_forward_context_modes(monkeypatch, ambient_mode, re
     import vllm.distributed.parallel_state as parallel_state
     import vllm.forward_context as forward_context
 
-    from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.mtp_model_state import MTPState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     state = object.__new__(OmniModelState)
     state._embed_dim = 0

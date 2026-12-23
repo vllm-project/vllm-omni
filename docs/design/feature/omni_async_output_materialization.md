@@ -36,6 +36,13 @@ their existing ordering; publication adds no synchronous delivery wait.
 
 ## AR and generation stage behavior
 
+The AR runner can publish model-declared client keys even for a text stage.
+For sparse audio it routes rows by request ID. A request without a waveform
+gets an empty payload so later stages cannot mistake hidden states for audio.
+The generation runner publishes final audio through `multimodal_outputs` only.
+Returning the same audio through the pooling channel can duplicate it during
+output accumulation.
+
 MRv2 AR output also honors the model's `omni_pooler_payload_include_hidden`
 contract, in conjunction with the sampler's `include_hidden_states` flag.
 Opting out omits hidden-state output copies, while logits and sampling continue
@@ -96,12 +103,12 @@ and [validation report](../qwen3_omni_dflash_validation.md).
 
 ## Related files
 
-- `vllm_omni/worker_v2/omni_ar_model_runner.py`: AR output snapshots and materialization.
-- `vllm_omni/worker_v2/omni_generation_model_runner.py`: Generation output and idle steps.
-- `vllm_omni/worker_v2/native_output_worker.py`: Native output worker lifecycle.
-- `vllm_omni/worker_v2/omni_data_plane.py`: Payload publication and delivery ownership.
+- `vllm_omni/worker/omni_ar_model_runner.py`: AR output snapshots and materialization.
+- `vllm_omni/worker/omni_generation_model_runner.py`: Generation output and idle steps.
+- `vllm_omni/worker/native_output_worker.py`: Native output worker lifecycle.
+- `vllm_omni/worker/omni_data_plane.py`: Payload publication and delivery ownership.
 - `vllm_omni/platforms/npu/worker/npu_generation_model_runner.py`: NPU generation outputs.
-- `tests/worker_v2/test_omni_ar_model_runner.py`: AR output ownership tests.
-- `tests/worker_v2/test_omni_generation_model_runner.py`: Generation and idle-step tests.
+- `tests/worker/test_omni_ar_model_runner.py`: AR output ownership tests.
+- `tests/worker/test_omni_generation_model_runner.py`: Generation and idle-step tests.
 - [Async Chunk](async_chunk.md): Inter-stage chunking and scheduling design.
 - [Automatic Prefix Caching](prefix_caching.md#implementation): Stage-output cache lifecycle.

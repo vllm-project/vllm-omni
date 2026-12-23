@@ -27,7 +27,7 @@ from vllm_omni.model_executor.models.alpamayo2_super.processing import (
     build_trajectory_messages,
 )
 from vllm_omni.model_executor.models.registry import _OMNI_MODELS
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

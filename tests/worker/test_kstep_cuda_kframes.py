@@ -1,19 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Shared vertical K-frame loop contracts without a GPU.
-
-The worker-owned talker_multiframe loop preserves request rows, per-frame
-conditioning and compact K-step outputs. Retired V1 runner entry points are
-outside this suite.
-"""
+"""Multi-frame decode eligibility for uniform and mixed batches."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 from vllm_omni.worker import talker_multiframe
 
@@ -35,76 +28,6 @@ def _mf_model(stage: str = "tts"):
         set_batch_stop_logits=lambda logits: None,
         merge_frame_outputs=lambda outputs, stop_logits: outputs[-1],
     )
-
-
-class _DraftedRunner:
-    """Minimal runner surface ``drafts_this_step`` reads."""
-
-    input_batch: SimpleNamespace
-    execute_model_state: tuple[None, ...]
-    _sample: Callable[..., None]
-
-    def __init__(self, num_spec_tokens: int, stage: str = "tts"):
-        self.num_spec_tokens = num_spec_tokens
-        self.model = _mf_model(stage)
-
-    def _kstep_constant_draft_tensor(self, rows: int, drafts: int) -> torch.Tensor:
-        """Mirror of the runner's cached CONTINUE tensor, kept shape-faithful."""
-        return torch.full(
-            (rows, drafts),
-            talker_multiframe.CONTINUE_TOKEN_ID,
-            dtype=torch.int32,
-            device="cpu",
-        )
-
-
-def test_drafts_this_step_is_k_frames():
-    """K = num_speculative_tokens + 1, and 0 when the stage is not the Talker."""
-    assert talker_multiframe.drafts_this_step(_DraftedRunner(7)) == 8
-    assert talker_multiframe.drafts_this_step(_DraftedRunner(3)) == 4
-    assert talker_multiframe.drafts_this_step(_DraftedRunner(0)) == 0
-    assert talker_multiframe.drafts_this_step(_DraftedRunner(7, stage="thinker")) == 0
-
-
-def test_constant_drafts_fill_every_row_on_a_drafted_step():
-    """A full drafted step books K-1 positions per request, all `continue`."""
-    continue_id = talker_multiframe.STOP_TOKEN_ID - 1  # 0 is `continue`
-    drafted = talker_multiframe.constant_drafts(
-        valid_sampled_token_ids=[[0], [0], [0], [0]],
-        frames=8,
-        num_reqs=4,
-    )
-    assert len(drafted) == 4
-    for row in drafted:
-        assert len(row) == 7, "K-1 draft positions per request"
-        assert set(row) == {continue_id}
-
-
-def test_constant_drafts_fold_when_a_row_sampled_nothing():
-    """An empty row is a stop firing mid-span: the batch folds, nobody drafts."""
-    drafted = talker_multiframe.constant_drafts(
-        valid_sampled_token_ids=[[0], [], [0], [0]],
-        frames=8,
-        num_reqs=4,
-    )
-    assert not any(drafted), "mixed drafted/undrafted rows must not share a span"
-
-
-def test_constant_drafts_fold_on_a_stop_truncated_row():
-    """A live short row (stop fired mid-span) folds the batch.
-
-    The split needs the scheduler's per-request draft counts: without them
-    every row is assumed to sit on a drafted step, so a short row is read as
-    scheduler padding and does keep drafting.
-    """
-    drafted = talker_multiframe.constant_drafts(
-        valid_sampled_token_ids=[[0, 0, 0, 0], [0, 0], [0, 0, 0, 0], [0, 0, 0, 0]],
-        frames=8,
-        num_reqs=4,
-        scheduled_draft_counts=[8, 8, 8, 8],
-        fold_short_rows=True,
-    )
-    assert not any(drafted), "a stop-truncated row must fold the batch"
 
 
 def test_applies_returns_frames_for_a_uniform_decode_step():

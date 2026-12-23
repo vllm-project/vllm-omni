@@ -398,7 +398,7 @@ depth is raised to `2 * max_concurrent_batches + 1` to cover outputs still in
 flight.
 
 All of this lives in `MRv2PrefixCacheMixin`
-(`vllm_omni/worker_v2/prefix_cache.py`), which takes the cache lifecycle
+(`vllm_omni/worker/prefix_cache.py`), which takes the cache lifecycle
 through the runner's `load_model` / `initialize_kv_cache` / `shutdown`
 chain. The runners only call `_prefix_cache_step_begin` before retiring
 finished requests, `_prefix_cache_save_mrv2` after postprocess, and
@@ -547,6 +547,6 @@ Threads, locks, and what each may block on:
 
 - `vllm_omni/core/prefix_cache/`
 - `vllm_omni/core/prefix_cache/runner_mixin.py` (shared cache lifecycle)
-- `vllm_omni/worker_v2/prefix_cache.py` (`MRv2PrefixCacheMixin`, `PrefixCacheRewrite`)
+- `vllm_omni/worker/prefix_cache.py` (`MRv2PrefixCacheMixin`, `PrefixCacheRewrite`)
 - `tests/core/test_prefix_cache.py`, `tests/core/test_prefix_cache_block_ledger.py`
 - [Async Omni Output Materialization](omni_async_output_materialization.md)

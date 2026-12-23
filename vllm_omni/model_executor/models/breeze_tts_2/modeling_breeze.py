@@ -28,7 +28,7 @@ from vllm_omni.model_executor.models.breeze_tts_2.text_encoder_graph import (
     BreezeTextEncoderGraph,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.v1.sample.metadata import SamplingMetadata

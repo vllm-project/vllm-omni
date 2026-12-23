@@ -146,7 +146,7 @@ TALKER_CODEC_THINK_EOS_ID = 4205  # Think mode end
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
 logger = init_logger(__name__)
@@ -241,7 +241,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     def create_omni_model_state(
         self, vllm_config: VllmConfig, encoder_cache: EncoderCache | None, device: torch.device
     ) -> OmniModelState:
-        from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+        from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
         if current_omni_platform.is_npu() and self.model_stage in ("thinker", "talker"):
             from vllm_omni.platforms.npu.models.qwen3_omni_model_state import NPUQwen3OmniModelState
@@ -476,8 +476,6 @@ class Qwen3OmniMoeForConditionalGeneration(
                 ("hidden_states", "last"),
                 ("hidden_states", "trailing_text"),
                 ("embed", "tts_pad_projected"),
-                # talker MTP codec codes must stay on GPU to avoid a per-step D2H
-                # sync stall; build_mm_cpu handles the eventual D2H at payload time.
                 ("codes", "audio"),
                 # The growing thinker-embed cache is read and extended every
                 # decode step; on CPU it cost a blocking D2H per request per step.

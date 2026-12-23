@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Sparse-audio output protocol: marker classification and payload routing.
 
 A step's per-request `multimodal_outputs` lists may cover only a SUBSET of
@@ -23,14 +23,7 @@ with an unusable ``meta.req_id``) FAILS CLOSED: it most likely belongs to a
 producer that INTENDED sparse output, and falling back to dense would
 batch-index-assign its payloads to the WRONG requests. `InvalidSparseDeclarationError`
 is raised by the classifiers and caught INSIDE this module by
-`resolve_sparse_mm_routing`, which routes no payload for the affected step —
-the exception never crosses the module boundary, so it can never escape a
-v1 runner (which does not catch per-request exceptions).
-
-This module is the single home of the contract until the model-state
-refactor series (G9-C2.6) turns the marker into a typed bool resolved at
-one adapter site and unifies the nested/flattened encodings. The NPU runner
-still carries a tolerant pre-enforcement copy — NPU-track handoff item.
+`resolve_sparse_mm_routing`, which routes no payload for the affected step.
 """
 
 import threading

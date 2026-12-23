@@ -5,7 +5,7 @@
 
 The autoregressive counterpart of ``verl_omni_server``: it follows the flow
 ``verl_omni`` drives for AR rollouts (``vLLMOmniHttpServer`` + ``ARStrategy``
-on the worker-v2 runner) and inlines every ``verl`` / ``verl_omni`` symbol the
+on the Omni AR runner) and inlines every ``verl`` / ``verl_omni`` symbol the
 flow depends on, so the test needs neither package. The actor class must live
 in an importable module (not a pytest test file) so Ray workers can unpickle
 ``vLLMOmniHttpServerARLocal``.

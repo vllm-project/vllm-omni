@@ -694,7 +694,7 @@ does not select unrelated model evaluations.
 | `ci_cuda`, `ci_npu`, `ci_rocm` | Platform builds, requirements and platform code |
 | `test_infrastructure`, `accuracy_tests`, `perf_tests`, `serving_benchmark` | Fixtures, evaluation helpers and benchmark clients |
 
-The shared AR scheduler imports `worker_v2/ngram_adapter.py` on all three
+The shared AR scheduler imports `worker/ngram_adapter.py` on all three
 platforms. Keeping it in `omni_workers` selects the CUDA MiniCPM-o Turn
 Seed-TTS job even when the same change also touches a Wan model.
 

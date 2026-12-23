@@ -4,7 +4,7 @@
 
 from vllm.v1.worker.gpu.mm.rope import RopeState
 
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 
 class BagelModelState(OmniModelState):

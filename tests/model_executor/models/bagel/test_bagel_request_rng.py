@@ -38,7 +38,7 @@ from vllm_omni.model_executor.models.bagel.bagel import (
     VAEEncoder,
 )
 from vllm_omni.model_executor.stage_input_processors.bagel import expand_cfg_prompts, expand_cfg_prompts_think
-from vllm_omni.worker_v2.mm_request_rng import MMRequestRNGState
+from vllm_omni.worker.mm_request_rng import MMRequestRNGState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

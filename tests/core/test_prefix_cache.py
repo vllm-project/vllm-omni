@@ -608,11 +608,8 @@ def test_leftover_snapshot_cuda_is_pinned_and_event_ordered():
     assert torch.equal(out["codes.ref"], mm["codes.ref"].cpu())
 
 
-def test_codes_ref_matches_old_build_mm_cpu_path():
-    """Leftover `codes.ref` equals the old runner path: build_mm_cpu + to_payload_element."""
+def test_codes_ref_preserves_all_reference_rows_per_request():
     pytest.importorskip("vllm")
-    from vllm_omni.utils.mm_outputs import build_mm_cpu, to_payload_element
-
     refs = [torch.arange(8, dtype=torch.long), torch.arange(12, dtype=torch.long)]
     mgr, view = make_manager()
     sid = run_step(mgr, view, {"a": ([0], 0, 2), "b": ([1], 0, 2)}, mm={"codes.ref": refs})
@@ -620,14 +617,10 @@ def test_codes_ref_matches_old_build_mm_cpu_path():
     assert "codes.ref" in ctx.mm_cpu_snapshot
     assert [t.shape for t in ctx.mm_cpu_snapshot["codes.ref"]] == [t.shape for t in refs]
     outs = mgr.materialize(sid, ["a", "b"])
-    old = build_mm_cpu({"codes.ref": refs})
-    total = 4
-    for req_id, idx, start, end in (("a", 0, 0, 2), ("b", 1, 2, 4)):
-        want = to_payload_element(old["codes.ref"], idx, start=start, end=end, pass_lists_through=True, seq_len=total)
+    for req_id in ("a", "b"):
         got = outs.mm_outputs["codes.ref"][req_id]
-        assert len(got) == len(want)
-        for g, w in zip(got, want):
-            assert torch.equal(g, w)
+        for actual, expected in zip(got, refs, strict=True):
+            torch.testing.assert_close(actual, expected)
 
 
 def test_is_step_token_tensor():

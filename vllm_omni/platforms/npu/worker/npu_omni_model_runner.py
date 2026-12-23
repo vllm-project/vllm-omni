@@ -23,9 +23,9 @@ from vllm.v1.worker.gpu import model_runner as gpu_runner
 from vllm_ascend.worker.v2 import model_runner as ascend_runner
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-from vllm_omni.worker_v2.ngram_adapter import scheduler_ngram_factory, use_scheduler_ngram
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.ngram_adapter import scheduler_ngram_factory, use_scheduler_ngram
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 if TYPE_CHECKING:
     from vllm.config import CompilationConfig

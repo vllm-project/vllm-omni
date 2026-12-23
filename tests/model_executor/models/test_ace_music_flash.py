@@ -257,7 +257,7 @@ def test_model_state_concurrent_stage_tracking_and_preemption(monkeypatch) -> No
     import numpy as np
 
     import vllm_omni.model_executor.models.ace_music_flash.loop_lm as loop_lm_mod
-    import vllm_omni.worker_v2.model_states.omni_mamba_hybrid as omni_mamba_hybrid_mod
+    import vllm_omni.worker.model_states.omni_mamba_hybrid as omni_mamba_hybrid_mod
 
     class _StubOmniMambaHybridModelState:
         def __init__(self, vllm_config, model, encoder_cache, device) -> None:

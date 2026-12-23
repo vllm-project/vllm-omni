@@ -11,14 +11,14 @@ import torch
 from vllm_omni.model_executor.models.minicpmo_4_5 import minicpmo_4_5_omni as omni
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_prompt_snapshot import unpack_duplex_prompt_ids
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def test_native_input_item_identity_is_per_row_and_cleared_by_next_unit():
     from vllm_omni.utils.mm_outputs import partition_flat_payload, to_payload_element
-    from vllm_omni.worker_v2.omni_ar_model_runner import _ensure_tensor_values
+    from vllm_omni.worker.omni_ar_model_runner import _ensure_tensor_values
 
     first = omni._duplex_row_outputs(
         [
@@ -175,13 +175,13 @@ def test_turn_prefix_hit_restores_latent_ledger_before_talker(mocker, monkeypatc
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
     from tests.core.test_prefix_cache_block_ledger import input_batch, sched_output
-    from tests.worker_v2.test_omni_ar_model_runner import _async_output
+    from tests.worker.test_omni_ar_model_runner import _async_output
     from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
     from vllm_omni.core.prefix_cache.group_view import MRv2FullAttentionGroupView
     from vllm_omni.core.prefix_cache.interface import PrefixCacheConfig
     from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
     from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import _turn_hidden_rows
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
     # Exercise the real cache manager and MRv2 save/rewrite path on CPU.
     # Only device streams and distributed rank discovery are replaced.
@@ -421,7 +421,7 @@ def test_mrv2_thinker_custom_sampler_and_lifecycle(mocker):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
         MiniCPMO45DuplexSampler,
     )
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     model = _model(mocker, session="duplex")
     base_sampler = mocker.MagicMock()
@@ -576,7 +576,7 @@ def test_mrv2_native_drafter_output_survives_runner_load_and_capture(mocker, mon
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
         MiniCPMO45OmniTTSForConditionalGeneration,
     )
-    from vllm_omni.worker_v2 import staged_writes
+    from vllm_omni.worker import staged_writes
 
     hidden = torch.randn(3, 4)
 
@@ -657,7 +657,7 @@ def test_talker_stage_hands_drafter_hooks_to_the_talker(mocker):
 
 def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
     """Single-stage Thinker-only omits llm2tts-only latent/prompt payloads while keeping control meta."""
-    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, _async_copy_mm
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner, _async_copy_mm
 
     model = _model(mocker, session="duplex", has_downstream_stages=False)
     assert model.omni_pooler_payload_include_hidden is False

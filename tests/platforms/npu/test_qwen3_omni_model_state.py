@@ -22,9 +22,9 @@ from vllm_omni.config.model import OmniModelConfig
 from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.platforms.npu.models.qwen3_omni_model_state import NPUQwen3OmniModelState
-from vllm_omni.worker_v2.model_states import init_omni_model_state
-from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states import init_omni_model_state
+from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

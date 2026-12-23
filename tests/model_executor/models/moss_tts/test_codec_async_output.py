@@ -178,7 +178,7 @@ def test_whole_sequence_v2_does_not_use_v1_graph_api(mocker):
 @torch.no_grad()
 def test_replays_terminal_tails_and_slot_reuse_preserve_pending_waveforms(gpu_stream_output, channels, graph):
     from vllm_omni.outputs import OmniModelRunnerOutput
-    from vllm_omni.worker_v2.omni_generation_model_runner import (
+    from vllm_omni.worker.omni_generation_model_runner import (
         OmniGenerationAsyncOutput,
         OmniGenerationModelRunner,
         _contains_cuda_tensor,
@@ -244,7 +244,7 @@ def test_replays_terminal_tails_and_slot_reuse_preserve_pending_waveforms(gpu_st
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.no_grad()
 def test_owned_input_copy_clamps_entire_ragged_batch():
-    from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_mm
+    from vllm_omni.worker.omni_ar_model_runner import _async_copy_mm
 
     decoder = make_decoder(device="cuda", channels=2)
     codes = torch.tensor([-1, 1024, 1, -10, 2, 1025, 5000, -2], device="cuda")
@@ -304,7 +304,7 @@ def test_mixed_terminal_reset_does_not_reset_live_slot():
 @pytest.mark.parametrize("explicit_copy_stream", [False, True])
 @torch.no_grad()
 def test_output_copy_waits_for_private_codec_stream(explicit_copy_stream):
-    from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_mm
+    from vllm_omni.worker.omni_ar_model_runner import _async_copy_mm
 
     decoder = make_decoder(device="cuda", channels=1)
     decoder._codec_stream = torch.cuda.Stream()

@@ -167,7 +167,7 @@ def partition_checkpoint_weights(
 
 """Model-owned sampling for YuE2-3B, ported from upstream ``sampling.py``.
 
-The model claims ``prefer_model_sampler`` and reproduces the reference
+The model sampler reproduces the reference
 request-local arithmetic exactly: phase masking (abc = text vocabulary + its
 end; semantic = codec span + its end), windowed repetition penalty over the
 request's own history, then temperature/top-k/top-p with a seeded multinomial.
@@ -1571,7 +1571,7 @@ midpoint flow-matching solver walks over 64-dim VAE latents. Both paths and
 the projection heads live in the same ``model.safetensors``, so a single
 vLLM stage loads everything once and no weights are duplicated.
 
-Sampling is model-owned (``prefer_model_sampler``), reproducing the upstream
+Sampling is model-owned, reproducing the upstream
 request-local arithmetic: per-phase vocabulary masking, windowed repetition
 penalty, seeded multinomial, ``min_tokens`` end-token suppression. One song
 is one or two engine requests — the abc phase (``cot=full|melody``) first,
@@ -2000,7 +2000,6 @@ class Yue2ForCausalLM(nn.Module):
     """YuE2-3B: vLLM-native Qwen3 AR backbone + NAR flow-matching + VAE."""
 
     have_multimodal_outputs = True
-    prefer_model_sampler = True
     has_postprocess = False
     # Request state is created in prepare_runner_inputs, which runs on every
     # step; forward() is skipped on a full CUDA graph replay.

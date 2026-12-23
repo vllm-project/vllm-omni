@@ -34,7 +34,7 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 ### Read and Understand
 - [ ] Read current `npu_model_runner.py`
 - [ ] Read latest `vllm_ascend/worker/model_runner_v1.py`
-- [ ] Read latest `vllm_omni/worker/gpu_model_runner.py`
+- [ ] Read latest `vllm_omni/worker/omni_model_runner.py`
 
 ### Method: load_model
 - [ ] Document existing omni-specific logic
@@ -76,7 +76,7 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 ### Read and Understand
 - [ ] Read current `npu_ar_model_runner.py`
 - [ ] Read latest `vllm_ascend/worker/model_runner_v1.py` execute_model
-- [ ] Read latest `vllm_omni/worker/gpu_ar_model_runner.py`
+- [ ] Read latest `vllm_omni/worker/omni_ar_model_runner.py`
 
 ### Method: __init__
 - [ ] Sync any new initialization from GPU side

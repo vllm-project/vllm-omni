@@ -71,7 +71,7 @@ payload onto the `OmniModelRunnerOutput.action_capture_payloads` bytes carrier
 and records, in `action_capture_expected`, which requests sampled a unit this
 step. An entry keyed by anything but a request of the step's batch, a
 non-mapping payload, or a payload that does not encode fails the step rather
-than being reported as sampled-nothing. `worker_v2` is the only publish point.
+than being reported as sampled-nothing. `OmniARModelRunner` is the only publish point.
 
 The scheduler forwards both fields onto `OmniEngineCoreOutput` on every emit
 arm that can carry a sampled token: both AR-scheduler arms (general and

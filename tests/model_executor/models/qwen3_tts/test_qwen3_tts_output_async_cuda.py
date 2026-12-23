@@ -11,7 +11,7 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import (
     Qwen3TTSTalkerForConditionalGeneration,
 )
-from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_mm
+from vllm_omni.worker.omni_ar_model_runner import _async_copy_mm
 
 pytestmark = [pytest.mark.core_model]
 

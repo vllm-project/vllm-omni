@@ -41,7 +41,7 @@ from vllm_omni.model_executor.models.chatterbox.conditioning import build_prompt
 from vllm_omni.model_executor.stage_input_processors.chatterbox import t3_to_s3gen, t3_to_s3gen_async_chunk
 from vllm_omni.request import OmniRequest
 from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
-from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 
 # Each test carries its own hardware mark, which the last test checks. The
 # tests that decode through S3Gen are on the L4 job on purpose (CPU decoding of

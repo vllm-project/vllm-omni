@@ -28,10 +28,10 @@ from vllm_omni.model_executor.stage_input_processors.qwen3_omni import thinker2t
 from vllm_omni.model_executor.stage_input_processors.qwen3_tts import talker2code2wav_full_payload
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
-from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
-from vllm_omni.worker_v2.prefix_cache import PrefixCacheRewrite
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.prefix_cache import PrefixCacheRewrite
 
 # isort: on
 

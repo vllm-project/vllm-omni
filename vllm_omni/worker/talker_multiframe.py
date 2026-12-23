@@ -69,13 +69,6 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.model_executor.models.interfaces import supports_multi_frame_decode
-from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
-    CONTINUE_TOKEN_ID,
-    STOP_ROW_WIDTH,
-)
-from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
-    STOP_TOKEN_ID as STOP_TOKEN_ID,
-)
 
 if TYPE_CHECKING:
     from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -90,31 +83,7 @@ class NarrowStep(Protocol):
 logger = init_logger(__name__)
 
 _LOGGED_ENGAGE = False
-
-
-def neutralize_kstep_min_tokens(logitsprocs: Any) -> None:
-    """Delegate the minimum codec length to the model's frame counter.
-
-    Clear the runner's re-registered minimum-token mask each step so it
-    cannot suppress the continue/stop control row. The model still masks
-    codec EOS while state.step is below min_tokens."""
-    try:
-        for proc in getattr(logitsprocs, "non_argmax_invariant", None) or []:
-            if not type(proc).__name__.endswith("MinTokensLogitsProcessor"):
-                # Suffix rather than equality: the processor can arrive
-                # subclassed or wrapped (a platform patch, a profiling shim),
-                # and a mismatch here is silent -- the mask stays on and the
-                # only stop signal a K-step request has is censored forever.
-                continue
-            min_toks = getattr(proc, "min_toks", None)
-            if isinstance(min_toks, dict) and min_toks:
-                min_toks.clear()
-    except Exception as exc:
-        logger.warning("[minicpmo] K-step min_tokens neutralization skipped: %r", exc)
-
-
 _LOGGED_BLOCKS: set[str] = set()
-_LOGGED_FOLDS: set[str] = set()
 
 
 def _log_block_once(reason: str) -> None:
@@ -129,20 +98,6 @@ def _log_block_once(reason: str) -> None:
         return
     _LOGGED_BLOCKS.add(reason)
     logger.info("[minicpmo] multi-frame Talker decode not engaged: %s", reason)
-
-
-def _log_fold_once(reason: str) -> None:
-    """Say each distinct fold reason once, at INFO.
-
-    Separate from ``_log_block_once`` on purpose: a fold is an expected
-    per-step outcome on an *engaged* loop, so it wants its own wording, and
-    sharing one global would let a fold reason clobber the blocking reason
-    that explains why the loop never engaged at all.
-    """
-    if reason in _LOGGED_FOLDS:
-        return
-    _LOGGED_FOLDS.add(reason)
-    logger.info("[minicpmo] multi-frame Talker decode folded this step: %s", reason)
 
 
 def applies(model: Any, model_kwargs_extra: dict[str, Any]) -> int:
@@ -186,27 +141,6 @@ def applies(model: Any, model_kwargs_extra: dict[str, Any]) -> int:
             # previous code for frame 0 to embed and this is not a decode.
             return _block("a request has not sampled a codec token yet")
     return frames
-
-
-def is_multi_token_decode(model: Any, model_kwargs_extra: dict[str, Any]) -> bool:
-    """True when this step schedules several tokens for a request that is decoding.
-
-    Scoped to the Talker. Stage 0 drafts the Thinker's text with n-grams and so
-    schedules multi-token decode steps of its own, which vLLM handles perfectly
-    well -- it is only the Talker's one-frame-per-position sampler that cannot.
-    """
-    if not supports_multi_frame_decode(model):
-        return False
-    spans = model_kwargs_extra.get("request_token_spans")
-    infos = model_kwargs_extra.get("model_intermediate_buffer")
-    if not spans or not infos or len(spans) != len(infos):
-        return False
-    for (start, end), info in zip(spans, infos):
-        if int(end) - int(start) <= 1:
-            continue
-        if isinstance(info, dict) and not bool(info.get("_omni_is_prefill", False)):
-            return True
-    return False
 
 
 def _block(reason: str) -> int:
@@ -372,82 +306,3 @@ def _write_frame_embeddings(
             raise RuntimeError("MiniCPM-o multi-frame decode requires input_ids for preprocess")
         _, embeds, _ = model.preprocess(input_ids=row_ids, input_embeds=None, **info)
         inputs_embeds[row : row + 1].copy_(embeds[:1])
-
-
-def drafts_this_step(runner: Any) -> int:
-    """Frames the *next* step should be scheduled for, or 0 to stay generic.
-
-    The count travels to the scheduler as speculative tokens because that is
-    vLLM V1's only way of saying "this request advanced by more than one token",
-    which is what grows the block table and reserves the KV slots the loop
-    writes into. Nothing about it is speculative: the drafts are always
-    `continue`, and the frames are generated sequentially rather than verified.
-    """
-    if not supports_multi_frame_decode(getattr(runner, "model", None)):
-        return 0
-    num_spec = int(getattr(runner, "num_spec_tokens", 0) or 0)
-    if num_spec <= 0:
-        return 0
-    return num_spec + 1
-
-
-def constant_drafts(
-    valid_sampled_token_ids: Any,
-    frames: int,
-    num_reqs: int,
-    scheduled_draft_counts: list[int] | None = None,
-    fold_short_rows: bool = False,
-) -> list[list[int]]:
-    """Propose the same continuation width for every request, or none.
-
-    Compare accepted rows with their actual scheduled draft counts to
-    distinguish an early stop from a normal one-token step. After a stop
-    or incompatible remaining context, clear the entire batch until a
-    uniform K-step can resume. Never draft for individual rows."""
-    for index in range(num_reqs):
-        sampled = None
-        if isinstance(valid_sampled_token_ids, list) and index < len(valid_sampled_token_ids):
-            sampled = valid_sampled_token_ids[index]
-        if not sampled:
-            _log_fold_once("a request in this batch sampled nothing; no drafts this step")
-            return [[] for _ in range(num_reqs)]
-        scheduled = scheduled_draft_counts[index] if scheduled_draft_counts is not None else frames - 1
-        if scheduled > 0:
-            # Width test against the step's own schedule, not against
-            # ``frames``: a row of exactly ``scheduled + 1`` sampled ids is a
-            # step the scheduler itself shortened to a uniform sub-``frames``
-            # span (the non-uniform rewrite) -- folding it starves the
-            # pipeline (the scheduler booked ``scheduled`` frames the runner
-            # then never emits; stage 2 waits 600s and errors the requests,
-            # observed 10-09: rewrite to a uniform 3-frame batch, rows len 4
-            # against frames=8, folded, 4 requests dead). Only a row shorter
-            # than the step scheduled is a real codec stop.
-            if fold_short_rows and isinstance(sampled, list) and len(sampled) < scheduled + 1:
-                _log_fold_once("a request stopped mid-step, short of its drafts; no drafts this step")
-                return [[] for _ in range(num_reqs)]
-    # Draft every row instead of folding the batch: a folded step still pays
-    # the K-position reservation while emitting one frame, and the batch
-    # re-drafts next step, so it alternates forever. A row without a draft
-    # slot this step gets one next step, converging on uniform spans.
-    return [[CONTINUE_TOKEN_ID] * (frames - 1) for _ in range(num_reqs)]
-
-
-def ensure_stop_token_vocab(runner: Any, logits: Any) -> None:
-    """Use the model's control-row width when parsing accepted tokens.
-
-    A zero vocabulary drops every accepted control token and prevents
-    scheduler rollback. Update the runner and sampler metadata to the
-    continue/stop head width without changing codec sampling."""
-    if logits is None or not supports_multi_frame_decode(runner.model):
-        return
-    batch = getattr(runner, "input_batch", None)
-    width = STOP_ROW_WIDTH
-    if batch is None or int(getattr(batch, "vocab_size", 0) or 0) >= width:
-        return
-    logger.info(
-        "[minicpmo] Talker input batch reported vocab_size=%s; raising it to the "
-        "%d-wide stop row so parse_output keeps the accepted tokens",
-        getattr(batch, "vocab_size", None),
-        width,
-    )
-    batch.vocab_size = width

@@ -138,8 +138,8 @@ def test_position_past_session_step_is_rejected():
 def test_v2_payload_identity_commits_codes_before_the_next_timeline_step(monkeypatch, payload_identity):
     import numpy as np
 
-    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     talker, session = _make_talker(step=1, rows_through_step=0)
     talker._hidden, talker._vocab = HID, 8

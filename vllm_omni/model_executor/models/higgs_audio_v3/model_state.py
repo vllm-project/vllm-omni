@@ -13,10 +13,10 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejec
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_talker import HiggsAudioSamplingParams
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
-from vllm_omni.worker_v2.omni_sampler import OmniSampler, OmniSamplingOutput
-from vllm_omni.worker_v2.output_snapshot import RequestOutputSnapshot
-from vllm_omni.worker_v2.warmup import is_warmup_request
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.omni_sampler import OmniSampler, OmniSamplingOutput
+from vllm_omni.worker.output_snapshot import RequestOutputSnapshot
+from vllm_omni.worker.warmup import is_warmup_request
 
 if TYPE_CHECKING:
     from .spec_decode import HiggsAudioSpeculator

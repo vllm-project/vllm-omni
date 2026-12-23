@@ -12,7 +12,7 @@ from vllm_omni.model_executor.models.voxcpm2.model_state import (
     VoxCPM2ModelState,
     pack_patch_context,
 )
-from vllm_omni.worker_v2.streaming_audio import AudioRequest
+from vllm_omni.worker.streaming_audio import AudioRequest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -113,7 +113,7 @@ def test_graph_vae_updates_only_active_context_and_keeps_last_patch():
 def test_post_sample_stops_only_valid_patch_rows(monkeypatch, length_limit):
     import numpy as np
 
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     owner = object.__new__(VoxCPM2ModelState)
     owner.per_patch_audio = True
@@ -163,7 +163,7 @@ def test_incremental_tail_flush_rejects_already_scheduled_extra_step(monkeypatch
     import numpy as np
 
     from tests.model_executor.models.voxcpm2.test_incremental_vae import _vae
-    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
     vae = _vae()
     native_decode = vae.decode

@@ -157,7 +157,7 @@ def test_side_stream_matches_serial_decode_with_slot_reuse(graphs):
     from tests.model_executor.models.ming3_tts.test_ming3_model_state import _batch
     from vllm_omni.model_executor.models.ming3_tts.model_state import Ming3ModelState
     from vllm_omni.model_executor.models.ming3_tts.step_vae_decoder import StepVAEDecoder
-    from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_tensor
+    from vllm_omni.worker.omni_ar_model_runner import _async_copy_tensor
 
     vae = _vae(packed=True).cuda().bfloat16()
     serial, side = [StepVAEDecoder(vae.decoder, max_slots=4, kv_block_size=16, ring_blocks=2) for _ in range(2)]

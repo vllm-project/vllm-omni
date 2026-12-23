@@ -77,7 +77,7 @@ The arithmetic it delegates to is CPU-covered by
 ``tests/model_executor/models/minicpmo_4_5/duplex/test_window_plan.py``. The
 neighboring ``test_window_wiring.py`` checks :func:`rotate_cached_keys`
 against attention and BF16 rotation references.
-``tests/worker_v2/test_minicpmo_duplex_block_table.py`` exercises MRv2's actual
+``tests/worker/test_minicpmo_duplex_block_table.py`` exercises MRv2's actual
 GPU block-table gather across the allocation bound and after compaction. The
 manager reports a dense reach, which disables ordinary sliding-window masking:
 that bound sizes admission, but does not authorize the worker to hide the

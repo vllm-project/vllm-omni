@@ -11,7 +11,7 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.moss_tts.local_model_state import MossLocalModelState
 from vllm_omni.platforms.npu.models.moss_tts_local_model_state import NPUMossLocalModelState
-from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
