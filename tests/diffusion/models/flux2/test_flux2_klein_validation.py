@@ -116,22 +116,24 @@ def edit_pipeline(mocker):
     pipe.vae = mocker.Mock(dtype=torch.float32, bn=torch.nn.BatchNorm2d(8))
     pipe.vae.config.batch_norm_eps = 0.0
     pipe.encode_prompt = mocker.Mock(return_value=(torch.zeros(1, 1, 1), None))
-    pipe.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, 8)
-    pipe.predict_noise_maybe_with_cfg = mocker.Mock(return_value=torch.zeros(2, 16, 8))
+    pipe.predict_noise_maybe_with_cfg = mocker.Mock()
     pipe.scheduler_step_maybe_with_cfg = lambda noise, *_: noise
     return pipe
 
 
-@pytest.mark.parametrize("inpaint", [True, False])
-def test_edit_encodes_only_the_source_image(edit_pipeline, inpaint):
+@pytest.mark.parametrize(("inpaint", "width"), [(True, 64), (True, 128), (False, 64)])
+def test_edit_encodes_only_the_source_image(edit_pipeline, inpaint, width):
     pipe = edit_pipeline
-    media = {"image": Image.new("RGB", (64, 64), "white")}
+    latent_width = width // pipe.vae_scale_factor
+    pipe.vae.encode.return_value.latent_dist.mode.return_value = torch.ones(1, 2, 8, latent_width)
+    pipe.predict_noise_maybe_with_cfg.return_value = torch.zeros(2, 4 * (width // 16), 8)
+    media = {"image": Image.new("RGB", (width, 64), "white")}
     if inpaint:
-        mask = Image.new("L", (64, 64))
-        mask.paste(255, (0, 0, 32, 64))
+        mask = Image.new("L", (width, 64))
+        mask.paste(255, (0, 0, width // 2, 64))
         media["mask_image"] = mask
     params = OmniDiffusionSamplingParams(
-        height=64, width=64, num_inference_steps=1, num_outputs_per_prompt=2, output_type="latent", seed=42
+        height=64, width=width, num_inference_steps=1, num_outputs_per_prompt=2, output_type="latent", seed=42
     )
     req = OmniDiffusionRequest(
         prompt={"prompt": "paint", "multi_modal_data": media}, sampling_params=params, request_id="edit"
@@ -139,10 +141,10 @@ def test_edit_encodes_only_the_source_image(edit_pipeline, inpaint):
     output = pipe.forward(DiffusionRequestBatch([req])).output
 
     pipe.vae.encode.assert_called_once()
-    torch.testing.assert_close(pipe.vae.encode.call_args.args[0], torch.ones(1, 3, 64, 64))
-    expected = torch.zeros(2, 2, 8, 8)
+    torch.testing.assert_close(pipe.vae.encode.call_args.args[0], torch.ones(1, 3, 64, width))
+    expected = torch.zeros(2, 2, 8, latent_width)
     if inpaint:
-        expected[..., 4:] = 1
+        expected[..., latent_width // 2 :] = 1
     torch.testing.assert_close(output, expected)
 
 
