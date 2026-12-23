@@ -68,6 +68,7 @@ def test_jpeg_output_compression_maps_to_quality(image):
         ("RGBA", (40, 1500, 4)),
         ("L", (300, 200)),
         ("RGB", (1500, 3000, 3)),
+        ("RGB", (4096, 4096, 3)),
         ("RGB", (1, 1, 3)),
         ("RGB", (771, 28, 3)),  # Exactly one 65,535-byte stored block.
         ("RGB", (1, 21845, 3)),  # The last pixel straddles two stored blocks.
@@ -89,6 +90,18 @@ def test_uncompressed_png_decodes_to_the_same_pixels(mode, shape):
     assert np.array_equal(np.asarray(decoded), array)
     encoded = encode_image_base64_with_compression(image, format="png", output_compression=100)
     assert base64.b64decode(encoded) == data
+
+
+def test_combine_adler32_matches_zlib():
+    import zlib
+
+    from vllm_omni.entrypoints.openai.image_api_utils import _combine_adler32
+
+    rng = bytes(range(256)) * 512  # 131,072 bytes (> 65521)
+    for split in (0, 1, 17, 65520, 65521, 65522, 100000, len(rng)):
+        a1 = zlib.adler32(rng[:split]) & 0xFFFFFFFF
+        a2 = zlib.adler32(rng[split:]) & 0xFFFFFFFF
+        assert _combine_adler32(a1, a2, len(rng) - split) == (zlib.adler32(rng) & 0xFFFFFFFF)
 
 
 def test_compressed_png_still_uses_pil(image):
