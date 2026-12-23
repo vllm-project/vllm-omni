@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 
+from pydantic import BaseModel, Field, ValidationError
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.schedule import InvalidAttentionScheduleError
+from vllm_omni.entrypoints.openai.protocol.images import _INT64_MAX, _INT64_MIN
+from vllm_omni.entrypoints.openai.utils import get_stage_type
 from vllm_omni.inputs.data import (
     DIFFUSION_QUALITY_LEVELS,
     OmniDiffusionSamplingParams,
@@ -15,6 +18,26 @@ from vllm_omni.inputs.data import (
 )
 
 logger = init_logger(__name__)
+
+
+class _DiffusionRequestBounds(BaseModel):
+    height: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    width: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    num_frames: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    num_outputs_per_prompt: int = Field(default=1, ge=1, le=10)
+    num_inference_steps: int | None = Field(default=None, ge=1, le=200)
+    guidance_scale: float | None = Field(default=None, ge=0.0, le=20.0)
+    guidance_scale_2: float | None = Field(default=None, ge=0.0, le=20.0)
+    true_cfg_scale: float | None = Field(default=None, ge=0.0, le=20.0)
+    seed: int | None = Field(default=None, ge=_INT64_MIN, le=_INT64_MAX)
+
+
+def _bound(args: dict[str, object]) -> None:
+    try:
+        args.update(_DiffusionRequestBounds.model_validate(args).model_dump(exclude_unset=True))
+    except ValidationError as exc:
+        errors = "; ".join(f"{error['loc'][0]}: {error['msg']}" for error in exc.errors())
+        raise ValueError(f"Invalid diffusion request parameters: {errors}.") from exc
 
 
 def _request_mapping(name: str, value: object | None) -> dict[str, object]:
@@ -98,7 +121,17 @@ def normalize_diffusion_request_args(
     quality = request_args.get("quality")
     if quality is not None and quality not in DIFFUSION_QUALITY_LEVELS:
         raise ValueError(f"quality must be one of {list(DIFFUSION_QUALITY_LEVELS)}, got {quality!r}")
+    for args in (request_args, normalized_extra_args):
+        _bound(args)
     return normalized_extra_args, request_args
+
+
+def bound_diffusion_stage_args(stage_configs: Iterable[object], stage_args_list: object) -> None:
+    for stage_config, stage_args in zip(stage_configs, stage_args_list if isinstance(stage_args_list, list) else ()):
+        if get_stage_type(stage_config) == "diffusion" and isinstance(stage_args, dict):
+            for args in (stage_args, stage_args.get("extra_args")):
+                if isinstance(args, dict):
+                    _bound(args)
 
 
 def apply_normalized_diffusion_request_extra_args(

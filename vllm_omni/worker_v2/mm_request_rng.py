@@ -22,6 +22,7 @@ class _RequestPlan:
     seed: int | None
     references: tuple[tuple[str, str], ...]
     specs: dict[int, RandomDrawSpec]
+    seed_released: bool = False
 
 
 class MMRequestRNGState:
@@ -43,10 +44,21 @@ class MMRequestRNGState:
             seed,
             tuple((f.modality, f.identifier) for f in features),
             self.model.get_mm_rng_specs(features, seed) if seed is not None else {},
+            seed_released=seed is None and any(f.data is None for f in features),
         )
         previous = self.plans.get(req_id)
+        # A prefix hit can strip the seed, but the image identifiers must still match.
+        if previous is not None and (previous.seed_released or plan.seed_released):
+            if previous.references != plan.references:
+                raise ValueError("Multimodal RNG plan changed within a request")
+            if plan.seed_released:
+                return
         # These are internal invariants after processor admission validation.
-        if previous is not None and (previous.seed != seed or (seed is not None and previous != plan)):
+        if (
+            previous is not None
+            and not previous.seed_released
+            and (previous.seed != seed or (seed is not None and previous != plan))
+        ):
             raise ValueError("Multimodal RNG plan changed within a request")
         self.plans[req_id] = plan
 
