@@ -88,8 +88,6 @@ def _plan(model: Any, x: torch.Tensor, world_size: int, max_tasks: int) -> dict[
 def _unsupported(model: Any, x: torch.Tensor, plan: Mapping[str, Any]) -> bool:
     return any(
         (
-            # Ref2VA klvae.py: encode_temporal handles isolated frames and
-            # stacked or parallel execution outside the tiled inference loop.
             model.training,
             not model.encoder_tiling,
             model.encoder_parallel,
@@ -97,13 +95,9 @@ def _unsupported(model: Any, x: torch.Tensor, plan: Mapping[str, Any]) -> bool:
             model.isolated_first_frame,
             model.isolated_last_frame,
             model.isolated_key_frame,
-            # Each call to encode must return a single FP32 tile. Training
-            # encoders with loss_info can also return auxiliary data.
             not callable(getattr(model, "encode", None)),
             hasattr(model.encoder, "loss_info"),
             x.dtype != torch.float32,
-            # A useful window has multiple clips and ranks. Stacking needs
-            # at least one task per rank and uniformly sized spatial tiles.
             x.shape[2] <= 0,
             plan["chunks"] <= 1,
             plan["world_size"] <= 1,
@@ -204,10 +198,6 @@ def _run_window(
         tasks.append(model.encode(tile))
     if plan["world_size"] > 1:
         if not tasks:
-            # Same rule as the checkpoint's own tiled gather: a rank that
-            # owns no task must fail loudly instead of stacking an empty
-            # list (which raises a shape error after the fact) or, worse,
-            # skipping the collective that the rest of the group has entered.
             raise ValueError(f"tile-balance found no local tasks on sp rank {rank}")
         stacked = torch.stack(tasks)
         gathered = all_gather_var_shape(stacked, group=group)

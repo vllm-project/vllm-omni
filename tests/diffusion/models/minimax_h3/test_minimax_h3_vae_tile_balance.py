@@ -115,8 +115,6 @@ class RatioModel(Model):
     def split_tiles(self, length, is_decoder=False):
         del is_decoder
         if length == 8:
-            # Two 5-wide tiles with a 2-wide pixel overlap covering 8 exactly,
-            # so the expected width is not confused with border clipping.
             return [0, 3], [5, 5], [2]
         return [0], [length], []
 
@@ -268,7 +266,6 @@ def test_reassemble_restores_global_order_and_rejects_bad_counts():
     ]
     result = balance._reassemble(gathered, task_start=0, task_end=9, world_size=4)
     assert [int(item) for item in result] == list(range(9))
-    # The checkpoint's gather returns a tuple; _reassemble must accept it as-is.
     result = balance._reassemble(tuple(gathered), task_start=0, task_end=9, world_size=4)
     assert [int(item) for item in result] == list(range(9))
     with pytest.raises(RuntimeError, match="unexpected task count"):
@@ -285,7 +282,6 @@ def test_gather_buffers_are_released_before_the_next_window():
 
     def gather(stacked, group=None):
         assert all(ref() is None for ref in previous)
-        # Both ranks see the same spatially uniform frames.
         buffers = (stacked.clone(), stacked.clone())
         previous.extend(weakref.ref(buffer) for buffer in buffers)
         return buffers
@@ -308,8 +304,6 @@ def test_empty_local_share_fails_before_the_collective():
         gathered_calls.append(stacked)
         return ()
 
-    # Rank 5 of 8 owns nothing for four tasks; the checkpoint's own gather
-    # raises "Found empty tasks on sp rank" in the same situation.
     with pytest.raises(ValueError, match="no local tasks on sp rank 5"):
         balance._run(model, x, plan, rank=5, group=None, all_gather_var_shape=gather)
     assert gathered_calls == [], "a rank with no task must not enter the collective alone"
@@ -333,10 +327,6 @@ def test_blend_width_is_the_checkpoint_floor_division(vae_ratio):
     result = balance._run(model, x, plan, rank=0, group=None, all_gather_var_shape=None)
 
     latent_overlap = 2 // vae_ratio
-    # _blend_clip walks the 2x2 grid row-major: (0,1) blends x, (1,0) and
-    # (1,1) blend y, (1,1) then blends x. The width is floor(overlap / ratio)
-    # exactly as the checkpoint computes it, and a zero width still calls the
-    # blend (only the trailing trim is skipped). Run once per clip.
     per_clip = [
         (-1, latent_overlap),
         (-2, latent_overlap),
@@ -344,7 +334,6 @@ def test_blend_width_is_the_checkpoint_floor_division(vae_ratio):
         (-1, latent_overlap),
     ]
     assert model.blend_widths == per_clip * plan["chunks"]
-    # 5 + 5 pixel - latent overlap, i.e. the checkpoint's own arithmetic.
     assert result.shape[-2] == 10 - latent_overlap
     assert result.shape[-1] == 10 - latent_overlap
 
@@ -388,7 +377,6 @@ def test_active_context_falls_back_before_querying_parallel_state(parallel_tilin
         _native_parallel_state=lambda: pytest.fail("parallel state must not be queried"),
     )
     assert balance.install_video_tile_balance(adapter, 8) is True
-    # Synthetic inputs keep each fallback guard independently testable.
     x = torch.zeros(shape, dtype=torch.float32)
 
     with balance.video_encode_tile_balance_context():
