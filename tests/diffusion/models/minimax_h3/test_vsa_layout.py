@@ -218,6 +218,58 @@ def test_h3_forward_restores_rows_the_packed_padding_excludes(monkeypatch):
     assert torch.count_nonzero(output[:, valid:]) == 0
 
 
+@pytest.mark.parametrize(("tile_size", "sparsity"), [(64, 0.8), (128, 0.9)])
+def test_h3_forward_xpu_uses_ark_and_honours_packed_padding(monkeypatch, tile_size, sparsity):
+    calls: dict[str, Any] = {}
+
+    def fake_block_sparse(q, k, v, block_map, block_sizes, softmax_scale, *, provider, precision, block_size):
+        calls.update(
+            q_shape=tuple(q.shape),
+            block_size=block_size,
+            provider=provider,
+            precision=precision,
+            block_sizes=block_sizes.tolist(),
+        )
+        return q + k + v
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.attention.fastvideo_h3.block_sparse_attn_bshd",
+        fake_block_sparse,
+    )
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.attention.fastvideo_h3.resolve_block_sparse_provider",
+        lambda provider, precision, device, dtype, head_size, *, block_size: "xpu",
+    )
+    impl = _h3_impl()
+    prefix_segments, video_shape = (5,), (2, 4, 4)
+    valid = sum(prefix_segments) + math.prod(video_shape)
+    padding = PackedPaddingMetadata(
+        q_length=valid,
+        kv_length=valid,
+        cu_seqlens_q=torch.tensor([0, valid], dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, valid], dtype=torch.int32),
+    )
+    metadata = _h3_metadata(prefix_segments, video_shape, packed_padding=padding)
+    metadata.extra.update(
+        vsa_h3_tile_size=tile_size,
+        vsa_h3_sparsity=sparsity,
+        vsa_h3_ref_policy="p2_multi_region" if tile_size == 128 else None,
+    )
+    torch.manual_seed(0)
+    query = torch.randn(1, valid + 24, 2, 8, dtype=torch.bfloat16)
+
+    output = impl.forward_xpu(query, query, query, metadata)
+
+    assert output.shape == query.shape
+    assert torch.count_nonzero(output[:, valid:]) == 0
+    assert calls["q_shape"][0] == 1 and calls["q_shape"][2:] == (2, 8)
+    assert calls["q_shape"][1] >= valid and calls["q_shape"][1] % tile_size == 0
+    assert calls["block_size"] == tile_size
+    assert calls["provider"] == "xpu"
+    assert calls["precision"] == "bf16"
+    assert all(size <= tile_size for size in calls["block_sizes"])
+
+
 def test_h3_geometry_keeps_prefix_segments_pure_and_tiles_video_3d():
     partition, sizes, non_pad, untile, prefix_blocks, video_blocks = _get_h3_tile_metadata(
         (5, 70, 9), (5, 6, 6), torch.device("cpu")
@@ -529,3 +581,97 @@ def test_omni_sm120_missing_flashinfer_has_actionable_error(monkeypatch):
             provider="flashinfer",
             block_size=128,
         )
+
+
+@pytest.mark.parametrize("size, rate", [(64, 0.8), (128, 0.9)])
+@pytest.mark.parametrize("precision, backend", [(None, None), ("bf16", "cann"), ("fp16", "eagle")])
+def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precision, backend):
+    for name, option in (
+        ("VLLM_OMNI_FASTH3_ASCEND_PRECISION", precision),
+        ("VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND", backend),
+    ):
+        if option is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, option)
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
+    module = types.ModuleType("mindiesd")
+    calls = {}
+
+    def attention(q, k, v, **kwargs):
+        calls.update(kwargs)
+        return q
+
+    monkeypatch.setattr(module, "vsa_attention", attention, raising=False)
+    monkeypatch.setitem(sys.modules, "mindiesd", module)
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    metadata = _h3_metadata((3,), (4, 4, 4), gate=x)
+    metadata.extra.update(
+        vsa_h3_tile_size=size,
+        vsa_h3_sparsity=rate,
+        vsa_h3_ref_policy="p2_multi_region" if size == 128 else None,
+    )
+    assert _h3_impl().forward_npu(x, x, x, metadata) is x
+    assert calls["precision"] == (precision or "mix")
+    assert calls["bsa_backend"] == (backend or "cann")
+    assert calls["tile_shape"] == (4, 4, size // 16)
+    assert calls["sparsity"] == rate
+    torch.testing.assert_close(calls["gate_compress"], x)
+
+    metadata.extra.pop("vsa_h3_sparsity")
+    metadata.extra.pop("gate_compress")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "bsa")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", "0.85")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["mode"] == "bsa"
+    assert calls["sparsity"] == 0.85
+    assert calls["gate_compress"] is None
+
+    metadata.extra["gate_compress"] = x
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["mode"] == "vsa"
+    assert calls["sparsity"] == 0.85
+
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["mode"] == "dense"
+    assert calls["sparsity"] is None
+    assert calls["gate_compress"] is None
+
+
+def test_ascend_without_experiment_uses_default_sdpa(monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    monkeypatch.setitem(sys.modules, "mindiesd", types.ModuleType("mindiesd"))
+    impl = _h3_impl()
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    metadata = _h3_metadata((3,), (4, 4, 4))
+    metadata.extra.update(vsa_h3_tile_size=128, vsa_h3_sparsity=0.9)
+    monkeypatch.setattr(impl.sdpa_fallback, "forward_npu", lambda q, k, v, meta: q)
+    assert impl.forward_npu(x, x, x, metadata) is x
+
+
+def test_ascend_token_refiner_uses_sdpa_without_video_layout(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
+    impl = _h3_impl()
+    x = torch.ones(1, 7, 2, 8, dtype=torch.bfloat16)
+    metadata = AttentionMetadata(extra={"vsa_h3_tile_size": 64})
+    monkeypatch.setattr(impl.sdpa_fallback, "forward_npu", lambda q, k, v, meta: q)
+    assert impl.forward_npu(x, x, x, metadata) is x
+    metadata.extra["vsa_h3_sparsity"] = 0.8
+    with pytest.raises(ValueError, match="complete packed video layout"):
+        impl.forward_npu(x, x, x, metadata)
+
+
+def test_ascend_explicit_mode_rejects_invalid_mindie_output(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    module = types.ModuleType("mindiesd")
+    monkeypatch.setattr(module, "vsa_attention", lambda q, k, v, **kwargs: q[:, :1], raising=False)
+    monkeypatch.setitem(sys.modules, "mindiesd", module)
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    metadata = _h3_metadata((3,), (4, 4, 4))
+    with pytest.raises(RuntimeError, match="BSND tensor matching the query"):
+        _h3_impl().forward_npu(x, x, x, metadata)

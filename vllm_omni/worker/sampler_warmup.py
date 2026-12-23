@@ -33,7 +33,7 @@ def register_top_k_top_p_warmup(worker: Any) -> bool:
     Assumes the zero-argument ``register_top_k_top_p_warmups()`` of vLLM 0.33.0.
     Returns whether the kernels were registered.
     """
-    if not getattr(worker, "use_v2_model_runner", False) or not current_platform.is_cuda():
+    if not current_platform.is_cuda():
         return False
     model_runner = worker.model_runner
     # Every sampling stage registers, not only stages whose deploy config sets a

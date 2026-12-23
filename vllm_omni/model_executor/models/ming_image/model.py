@@ -16,13 +16,13 @@ from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.models.qwen2_5_vl import Qwen2_5_VisionTransformer
 from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.parse import MultiModalDataParser
 
 from vllm_omni.model_executor.models.ming_flash_omni.ming_flash_omni_thinker import (
     MingFlashOmniThinkerDummyInputsBuilder,
     MingFlashOmniThinkerForConditionalGeneration,
     MingFlashOmniThinkerMultiModalProcessor,
     MingFlashOmniThinkerProcessingInfo,
+    _MingMultiModalDataParser,
 )
 from vllm_omni.model_executor.models.ming_flash_omni.modeling_bailing_moe_v2 import (
     BailingMoeV2ForCausalLM,
@@ -33,16 +33,15 @@ from vllm_omni.transformers_utils.configs.ming_flash_omni import BailingMM2Confi
 from vllm_omni.transformers_utils.processors.ming import MingImageProcessor
 
 
-class _MingImageDataParser(MultiModalDataParser):
-    def parse_mm_data(self, mm_data):
-        normalized = dict(mm_data)
-        if "img2img" in normalized:
-            references = normalized.pop("img2img")
-            references = references if isinstance(references, list) else [references]
-            existing = normalized.get("image", [])
-            existing = existing if isinstance(existing, list) else [existing]
-            normalized["image"] = existing + references
-        return super().parse_mm_data(normalized)
+class _MingImageDataParser(_MingMultiModalDataParser):
+    """Reuse the thinker's in-place ``img2img`` -> ``image`` rename.
+
+    The rename must happen in the caller's dict, not in a copy: vLLM's renderer
+    validates the request's ``multi_modal_data`` keys against the parsed items,
+    so a copy leaves an ``img2img`` key with no parsed items and
+    ``/v1/images/edits`` fails with "multi_modal_data['img2img'] is empty but
+    multi_modal_uuids['img2img'] is missing".
+    """
 
 
 class MingImageProcessingInfo(MingFlashOmniThinkerProcessingInfo):

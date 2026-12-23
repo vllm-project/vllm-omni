@@ -25,8 +25,9 @@ ALPAMAYO2_SUPER_PIPELINE = PipelineConfig(
             owns_tokenizer=True,
             requires_multimodal_data=True,
             engine_output_type="text",
-            # Sent when the request finishes, after <|traj_future_start|>'s KV is written.
-            omni_kv_config={"need_send_cache": True},
+            # Sent when the request finishes, after <|traj_future_start|>'s KV is written. With n > 1,
+            # each reasoning sample sends its own KV and the expert returns one trajectory per sample.
+            omni_kv_config={"need_send_cache": True, "per_sample_kv": True},
         ),
         StagePipelineConfig(
             stage_id=1,
@@ -36,7 +37,7 @@ ALPAMAYO2_SUPER_PIPELINE = PipelineConfig(
             final_output=True,
             final_output_type="actions",
             model_arch="Alpamayo2SuperPipeline",
-            custom_process_input_func="vllm_omni.model_executor.stage_input_processors.alpamayo2_super.reasoning2expert",
+            custom_process_input_func="vllm_omni.model_executor.stage_input_processors.alpamayo2.reasoning2expert",
             omni_kv_config={"need_recv_cache": True},
         ),
     ),

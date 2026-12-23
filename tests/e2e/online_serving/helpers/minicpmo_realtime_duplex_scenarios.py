@@ -66,7 +66,7 @@ from vllm_omni.clients.duplex import (  # noqa: E402
 from vllm_omni.clients.duplex import (  # noqa: E402
     reference_audio_data_url as _ref_audio_data_url,
 )
-from vllm_omni.experimental.fullduplex.video_stacking import (  # noqa: E402
+from vllm_omni.clients.video_stacking import (  # noqa: E402
     concat_frames_b64,
     unit_subframe_offsets,
 )
@@ -186,6 +186,7 @@ class DemoState:
     model_speak_delta_count: int = 0
     playback_ack_count: int = 0
     playback_history_committed_count: int = 0
+    played_ms_by_response: dict[str, int] = field(default_factory=dict)
     truncate_count: int = 0
     input_transcription_count: int = 0
     audio_marks_seen: bool = False
@@ -605,33 +606,20 @@ class DemoState:
         return response_ids
 
     def stale_audio_delta_count(self) -> int:
-        cancelled_epochs_by_index: list[tuple[int, int]] = []
-        for index, event in enumerate(self.events):
-            if event.get("type") != "response.done":
-                continue
-            response = event.get("response")
-            if not isinstance(response, dict) or response.get("status") != "cancelled":
-                continue
-            metadata = response.get("metadata")
-            if not isinstance(metadata, dict):
-                continue
-            cancelled_epoch = metadata.get("cancelled_epoch")
-            if isinstance(cancelled_epoch, int):
-                cancelled_epochs_by_index.append((index, cancelled_epoch))
-        if not cancelled_epochs_by_index:
-            return 0
+        # Native interruption keeps the epoch alive for the next response.
+        cancelled_responses: set[str] = set()
         stale = 0
-        for index, event in enumerate(self.events):
-            if event.get("type") != "response.output_audio.delta":
-                continue
-            metadata = event.get("metadata")
-            if not isinstance(metadata, dict):
-                continue
-            event_epoch = metadata.get("epoch")
-            for cancel_index, cancelled_epoch in cancelled_epochs_by_index:
-                if index > cancel_index and event_epoch == cancelled_epoch:
-                    stale += 1
-                    break
+        for event in self.events:
+            response_id = self._event_response_id(event)
+            if event.get("type") == "response.done":
+                response = event.get("response")
+                if isinstance(response, dict) and response.get("status") == "cancelled" and response_id is not None:
+                    cancelled_responses.add(response_id)
+            elif (
+                event.get("type") in {"response.output_audio.delta", "response.audio.delta"}
+                and response_id in cancelled_responses
+            ):
+                stale += 1
         return stale
 
 
@@ -948,6 +936,20 @@ def _evaluate_transcript_integrity(
     }
 
 
+async def _send_playback_ack(ws, response_id: str, *, played_ms: int, committed_ms: int) -> None:
+    await ws.send(
+        json.dumps(
+            {
+                "type": "playback.ack",
+                "response_id": response_id,
+                "item_id": f"item_{response_id}",
+                "played_ms": played_ms,
+                "committed_ms": committed_ms,
+            }
+        )
+    )
+
+
 async def _reader(ws, state: DemoState, stop: asyncio.Event) -> None:
     try:
         while not stop.is_set():
@@ -955,8 +957,20 @@ async def _reader(ws, state: DemoState, stop: asyncio.Event) -> None:
             if not isinstance(raw, str):
                 continue
             event = json.loads(raw)
-            if isinstance(event, dict):
-                state.add(event)
+            if not isinstance(event, dict):
+                continue
+            state.add(event)
+            if event.get("type") != "response.output_audio.delta":
+                continue
+            # The harness consumes audio immediately. Advance playback while
+            # generation is flow-controlled, but commit history only at response.done.
+            response_id = state._event_response_id(event)
+            metadata = event.get("metadata")
+            playback = metadata.get("playback") if isinstance(metadata, dict) else None
+            sent_ms = playback.get("sent_ms") if isinstance(playback, dict) else None
+            if response_id and isinstance(sent_ms, int) and sent_ms > state.played_ms_by_response.get(response_id, 0):
+                state.played_ms_by_response[response_id] = sent_ms
+                await _send_playback_ack(ws, response_id, played_ms=sent_ms, committed_ms=0)
     except ConnectionClosed:
         return
 
@@ -1113,19 +1127,11 @@ async def _send_clean_turn(
         # sequence, otherwise the full playback ACK below is rejected as late.
         # A zero ACK checkpoints ownership without claiming any audio was heard.
         for early_response_id in state.response_ids[before_created:]:
+            if early_response_id in state.played_ms_by_response:
+                continue
             if state.response_done(early_response_id) and state.response_audio_delta_count(early_response_id) == 0:
                 continue
-            await ws.send(
-                json.dumps(
-                    {
-                        "type": "playback.ack",
-                        "response_id": early_response_id,
-                        "item_id": f"item_{early_response_id}",
-                        "played_ms": 0,
-                        "committed_ms": 0,
-                    }
-                )
-            )
+            await _send_playback_ack(ws, early_response_id, played_ms=0, committed_ms=0)
         state.input_commit_sent_at_s.append(time.monotonic())
         await ws.send(json.dumps({"type": "input_audio_buffer.commit", "final": True}))
     if validation_mode == "model-policy":
@@ -1194,17 +1200,7 @@ async def _ack_response_playback(
     if played_ms <= 0:
         return
     before_ack = state.playback_ack_count
-    await ws.send(
-        json.dumps(
-            {
-                "type": "playback.ack",
-                "response_id": response_id,
-                "item_id": f"item_{response_id}",
-                "played_ms": played_ms,
-                "committed_ms": played_ms,
-            }
-        )
-    )
+    await _send_playback_ack(ws, response_id, played_ms=played_ms, committed_ms=played_ms)
 
     def playback_settled() -> bool:
         errors = _unexpected_error_events(state)

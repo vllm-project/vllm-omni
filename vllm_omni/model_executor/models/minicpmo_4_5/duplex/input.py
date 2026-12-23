@@ -69,8 +69,6 @@ class _QueuedVisionHold(PcmAppendReservation):
 class MiniCPMO45PcmAppendReservation(PcmAppendReservation):
     __slots__ = (
         "_active",
-        "_force_listen",
-        "_is_speech",
         "_owner",
         "_raw",
         "_sample_rate_hz",
@@ -89,8 +87,6 @@ class MiniCPMO45PcmAppendReservation(PcmAppendReservation):
         payload: dict[str, object] | None,
         raw: bytes,
         sample_rate_hz: int,
-        force_listen: bool,
-        is_speech: bool,
         spans: list[_PcmSpan] | None = None,
         turn_had_speech: bool = False,
         video_frames: list[str] | None = None,
@@ -101,8 +97,6 @@ class MiniCPMO45PcmAppendReservation(PcmAppendReservation):
         self.payload = payload
         self._raw = raw
         self._sample_rate_hz = sample_rate_hz
-        self._force_listen = force_listen
-        self._is_speech = is_speech
         self._spans = list(spans or [])
         self._turn_had_speech = turn_had_speech
         self._video_frames = list(video_frames or [])
@@ -115,8 +109,7 @@ class MiniCPMO45PcmAppendReservation(PcmAppendReservation):
 
     @property
     def byte_count(self) -> int:
-        # A VISION unit that waited in the queue was already charged through
-        # ``pending_byte_count``. Its reservation carries that charge out.
+        # Release retained frames together with the PCM when submission succeeds.
         images = _frame_group_bytes(self._video_frames) if self._account_image_bytes else 0
         return len(self._raw) + images
 
@@ -201,14 +194,27 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
     def has_pending(self) -> bool:
         return bool(self._buffer or self._vision_queue)
 
+    def has_ready_unit(self, *, chunk_period_ms: int) -> bool:
+        if self._vision_queue:
+            return True
+        if self._sample_rate_hz is None:
+            return False
+        min_samples = max(1, int(self._sample_rate_hz * max(1, int(chunk_period_ms)) / 1000))
+        return len(self._buffer) >= min_samples * 4
+
     def has_reserved(self) -> bool:
         return bool(self._reservations)
 
+    def joint_frame_bytes(self, frames: object) -> int:
+        return _frame_group_bytes(frames)
+
     @property
     def pending_byte_count(self) -> int:
-        # Frame-only units carry no PCM, so the byte limit has to see the
-        # base64 that is actually retained.
-        return len(self._buffer) + sum(_frame_group_bytes(item.get("video_frames")) for item in self._vision_queue)
+        return (
+            len(self._buffer)
+            + sum(_frame_group_bytes(group) for group in self._frame_queue)
+            + sum(_frame_group_bytes(item.get("video_frames")) for item in self._vision_queue)
+        )
 
     def _append_span(self, span: _PcmSpan) -> None:
         if span.byte_count <= 0:
@@ -277,8 +283,6 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             payload=payload,
             raw=b"",
             sample_rate_hz=sample_rate_hz if isinstance(sample_rate_hz, int) else 0,
-            force_listen=bool(payload.get("force_listen", False)),
-            is_speech=bool(payload.get("is_speech", False)),
             turn_had_speech=bool(payload.get("is_speech", False)),
         )
         self._reservations.append(reservation)
@@ -344,8 +348,6 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
                 payload=out,
                 raw=b"",
                 sample_rate_hz=sample_rate_hz,
-                force_listen=bool(out.get("force_listen", False)),
-                is_speech=False,
                 turn_had_speech=self._turn_had_speech,
                 video_frames=frames if isinstance(frames, list) else [],
                 # A frame popped in the same call was never charged. One that
@@ -406,11 +408,10 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             payload=out,
             raw=reserved_raw,
             sample_rate_hz=sample_rate_hz,
-            force_listen=bool(out.get("force_listen", False)),
-            is_speech=bool(out.get("is_speech", False)),
             spans=reserved_spans,
             turn_had_speech=self._turn_had_speech,
             video_frames=attached_frames,
+            account_image_bytes=True,
         )
         self._reservations.append(reservation)
         return reservation
@@ -426,6 +427,16 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
 
     def retains_separate_vision_units(self) -> bool:
         return True
+
+    def prepare_backlog(self, *, operation_id: str, chunk_period_ms: int) -> MiniCPMO45PcmAppendReservation | None:
+        """Reserve the next complete audio or vision unit, retaining partial PCM."""
+        if not self.has_ready_unit(chunk_period_ms=chunk_period_ms):
+            return None
+        return self.prepare_append(
+            {"type": "audio", "audio": "", "format": "pcm_f32le", "sample_rate_hz": self._sample_rate_hz or 16000},
+            operation_id=operation_id,
+            chunk_period_ms=chunk_period_ms,
+        )
 
     def prepare_commit_prefix(
         self, *, operation_id: str, chunk_period_ms: int
@@ -474,8 +485,6 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
                 payload=None,
                 raw=b"",
                 sample_rate_hz=self._sample_rate_hz or 0,
-                force_listen=self._buffer_force_listen(),
-                is_speech=self._buffer_is_speech(),
                 turn_had_speech=had_speech,
             )
             self._reservations.append(reservation)
@@ -551,22 +560,6 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             "is_speech": self._buffer_is_speech(),
         }
         return self.append(payload, chunk_period_ms=chunk_period_ms, flush=True)
-
-    def commit(self, *, chunk_period_ms: int) -> dict[str, object] | None:
-        """Commit the real residual PCM and reset per-client-input state.
-
-        Complete model units are emitted by :meth:`append` as soon as they are
-        available.  A commit at that exact boundary therefore has no payload;
-        synthesizing another unit would add a model decision that does not
-        exist in the official continuous streaming loop.
-        """
-        self._reservation_seq += 1
-        reservation = self.prepare_commit(
-            operation_id=f"immediate-commit-{self._reservation_seq}",
-            chunk_period_ms=chunk_period_ms,
-        )
-        reservation.commit()
-        return reservation.payload
 
 
 __all__ = [

@@ -6,6 +6,9 @@ Same math as ``Qwen3TTSTokenizerV2Decoder.upsample``/``.decoder`` on ``[B, T, C]
 activations: dense causal convs are implicit GEMMs (tensor cores, no im2col
 buffer, residual adds in the epilogue), SnakeBeta one pass per activation,
 transposed convs a GEMM plus an overlap-add. See ``time_major_conv.py``.
+
+Qwen3-Omni's Code2Wav has the same upsample/decoder structure; its transposed
+convs also trim ``kernel - stride`` on the left, which ``_Transposed`` applies.
 """
 
 from __future__ import annotations
@@ -50,10 +53,17 @@ class _Transposed:
         self.kernel_size = conv.kernel_size[0]
         self.stride = conv.stride[0]
         self.out_channels = conv.out_channels
+        pad = self.kernel_size - self.stride
+        left = causal_trans_conv.left_pad
+        right = causal_trans_conv.right_pad
+        if right != pad or not 0 <= left <= pad:
+            raise ValueError(f"unsupported transposed conv trim: left={left} right={right} kernel-stride={pad}")
+        self.left_trim = left
 
     def __call__(self, x2d: torch.Tensor, bsz: int, t: int) -> torch.Tensor:
         z = torch.mm(x2d, self.weight).view(bsz, t, self.kernel_size, self.out_channels)
-        return transposed_overlap_add(z, self.stride, self.bias)
+        out = transposed_overlap_add(z, self.stride, self.bias)
+        return out[:, self.left_trim :].contiguous() if self.left_trim else out
 
 
 class TimeMajorConvStack:
@@ -81,7 +91,10 @@ class TimeMajorConvStack:
         return x + block.gamma * h
 
     def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
-        """``hidden`` ``[B, T, latent]`` -> unclamped waveform ``[B, 1, T * upsample]``."""
+        """``hidden`` ``[B, T, latent]`` -> unclamped waveform ``[B, 1, samples]``.
+
+        ``samples`` is ``T * upsample``, less the left trims of the transposed convs.
+        """
         bsz = hidden.shape[0]
 
         def snake(x, params):

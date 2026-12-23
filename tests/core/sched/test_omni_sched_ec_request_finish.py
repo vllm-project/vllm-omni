@@ -41,6 +41,7 @@ def _make_free_request_sched(*, ec_connector) -> tuple[OmniARScheduler, MagicMoc
     firing relative to the encoder-cache free."""
     order = MagicMock()
     sched = OmniARScheduler.__new__(OmniARScheduler)
+    sched._model_input_streams = {}
     sched._omits_kv_transfer_cache = {}
     sched._connector_finished = lambda request: (False, None)
     sched.ec_connector = ec_connector
@@ -53,6 +54,8 @@ def _make_free_request_sched(*, ec_connector) -> tuple[OmniARScheduler, MagicMoc
     sched.finished_req_ids_dict = None
     sched._should_transfer_kv_for_request = lambda req_id: False
     sched._free_blocks = MagicMock()
+    # Scheduler.__init__ starts this empty; a connector-delayed free adds to it.
+    sched._kv_transfer_req_ids = set()
     sched._free_input_coordinator_request = MagicMock()
     sched.chunk_transfer_adapter = None
     return sched, order
@@ -91,6 +94,8 @@ def test_free_request_honors_ec_delayed_free() -> None:
 
     assert ec_params == EC_PARAMS
     sched._free_blocks.assert_not_called()
+    # Held blocks keep the request among the transfers workers poll for.
+    assert sched._kv_transfer_req_ids == {"req-ec-delay"}
 
 
 def test_free_request_without_ec_connector_returns_none() -> None:
@@ -161,11 +166,15 @@ def _finish_frame_parts(request: Request):
     model_runner_output.sampled_token_ids = [[42]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
     model_runner_output.cudagraph_stats = None
-    model_runner_output.req_id_to_index = {request.request_id: 0}
+    # req_id_to_index was dropped upstream; the pin derives it from req_ids.
+    model_runner_output.req_ids = [request.request_id]
     model_runner_output.routed_experts = None
     return scheduler_output, model_runner_output
 

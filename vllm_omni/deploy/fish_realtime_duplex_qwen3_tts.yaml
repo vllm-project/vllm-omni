@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+# Fish Audio Realtime1-Mini Decoupled Full-Duplex (Control-Plane ATD Sidecar ||
+# Streaming Resident Thinker -> Streamed-Text TTS via Qwen3-TTS Talker + Code2Wav).
+#
+# Sizing (verified by HuggingArch SOL across PRO 6000 / H200 / B200):
+# - Default BF16 2-GPU layout: GPU 0 hosts Thinker (66.1 GiB BF16 + 1L MTP + KV/GDN),
+#   GPU 1 co-locates ATD sidecar (9.1 GiB) + Qwen3-TTS Talker + Code2Wav via CUDA MPS.
+# - Single-GPU FP8 layout (B200 180 GiB or RTX PRO 6000 95 GiB): set devices: "0" on all
+#   stages with FP8 Thinker (34.1 GiB) + ATD (9.1 GiB) + Qwen3-TTS (~4 GiB) = 47.2 GiB.
+pipeline: fish_realtime_duplex_qwen3_tts
+session_mode: duplex
+async_chunk: true
+trust_remote_code: false
+dtype: bfloat16
+enable_prefix_caching: false
+enable_chunked_prefill: true
+
+duplex_session:
+  max_sessions: 32
+  max_pending_output_bytes_per_session: 33554432
+
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      codec_streaming: true
+      connector_get_sleep_s: 0.01
+      connector_get_max_wait_first_chunk: 3000
+      connector_get_max_wait: 300
+      codec_chunk_frames: 25
+      codec_left_context_frames: 72
+      initial_codec_chunk_frames: 8
+      decode_cudagraph_capture_sizes: [25, 73, 97, 169, 325]
+
+stages:
+  - stage_id: 0
+    # Streaming Resident Thinker (FishOmniModel, Qwen3.5-35B-A3B MoE + HybridStateCheckpoint)
+    model: fishaudio/realtime1-mini-thinker
+    devices: "0"
+    tensor_parallel_size: 1
+    limit_mm_per_prompt:
+      audio: 256  # one clip per caller turn; a call of ten minutes has 40 and more
+    max_num_seqs: 32
+    max_model_len: 65536
+    max_num_batched_tokens: 8192
+    gpu_memory_utilization: 0.88
+    enforce_eager: false
+    async_scheduling: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: true
+    mm_processor_cache_gb: 0
+    # Halves GDN recurrent state traffic and HybridCheckpointPool memory (~30.9 MiB/slot).
+    mamba_ssm_cache_dtype: bfloat16
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+    default_sampling_params:
+      temperature: 0.6
+      top_p: 0.9
+      top_k: 30
+      max_tokens: 2048
+      detokenize: true
+      skip_special_tokens: false
+      ignore_eos: false
+
+  - stage_id: 1
+    # Decoupled Control-Plane Sidecar (FishAtdForConditionalGeneration, 320 ms cadence)
+    model: fishaudio/realtime1-mini-atd
+    devices: "1"
+    tensor_parallel_size: 1
+    limit_mm_per_prompt:
+      audio: 32
+    max_num_seqs: 64
+    max_model_len: 16384
+    max_num_batched_tokens: 1024
+    gpu_memory_utilization: 0.25
+    enforce_eager: false
+    async_scheduling: true
+    enable_prefix_caching: false
+    enable_chunked_prefill: true
+    mm_processor_cache_gb: 0
+    mamba_ssm_cache_dtype: bfloat16
+    compilation_config:
+      cudagraph_mode: PIECEWISE
+    default_sampling_params:
+      temperature: 0.0
+      max_tokens: 1
+      detokenize: false
+      logprobs: 8
+
+  - stage_id: 2
+    # Streamed-Text TTS Talker (Qwen3-TTS-12Hz-1.7B)
+    model: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+    devices: "1"
+    tensor_parallel_size: 1
+    max_num_seqs: 32
+    max_model_len: 4096
+    max_num_batched_tokens: 512
+    gpu_memory_utilization: 0.25
+    trust_remote_code: true
+    enable_prefix_caching: false
+    async_scheduling: true
+    output_connectors:
+      to_stage_3: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.9
+      top_k: 50
+      max_tokens: 4096
+      repetition_penalty: 1.05
+    subtalker_sampling_params:
+      do_sample: true
+      temperature: 0.9
+      top_k: 50
+      top_p: 1.0
+
+  - stage_id: 3
+    # Streaming Codec Vocoder (Qwen3-TTS Code2Wav)
+    model: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+    devices: "1"
+    tensor_parallel_size: 1
+    max_num_seqs: 32
+    max_model_len: 65536
+    max_num_batched_tokens: 65536
+    gpu_memory_utilization: 0.20
+    enforce_eager: false
+    trust_remote_code: true
+    enable_prefix_caching: false
+    async_scheduling: true
+    input_connectors:
+      from_stage_2: connector_of_shared_memory
+    default_sampling_params:
+      temperature: 0.0
+      top_p: 1.0
+      top_k: -1
+      max_tokens: 65536
+      repetition_penalty: 1.0
+
+platforms:
+  cuda:
+    cuda_mps: true
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          code_predictor_kv_cache: true
+          code_predictor_fused_sampling: true
+          code_predictor_fused: true
+          decode_cudnn_benchmark: true
+          decode_time_major_conv: true

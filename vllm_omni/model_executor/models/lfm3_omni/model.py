@@ -8,9 +8,11 @@ independent downstream talker. Only waveform decoding is a separate stage.
 
 import importlib
 from collections.abc import Iterable
+from types import ModuleType
 
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 from transformers.generation.logits_process import TemperatureLogitsWarper, TopKLogitsWarper
 from vllm.config import VllmConfig
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -25,6 +27,18 @@ from .processing import Lfm3OmniDummyInputsBuilder, Lfm3OmniMultiModalProcessor,
 from .reference import reference_module
 
 
+def _request_id(info: dict) -> str | None:
+    # Model Runner V2 keys its per-request buffers and cleanup by the
+    # scheduler's ``req_id``. ``request_id`` can come from the prompt's
+    # additional information, so it is only a fallback.
+    return info.get("req_id") or info.get("request_id")
+
+
+def _sampling_extra_args(info: dict) -> dict:
+    params = info.get("sampling_params")
+    return dict(getattr(params, "extra_args", None) or {})
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     Lfm3OmniMultiModalProcessor, info=Lfm3OmniProcessingInfo, dummy_inputs=Lfm3OmniDummyInputsBuilder
 )
@@ -32,7 +46,19 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
     have_multimodal_outputs = True
     has_preprocess = True
     has_postprocess = False
+    # Media understanding runs through the native Model Runner V2 encoder;
+    # preprocess only replaces the rows that feed back generated audio.
+    preprocess_keeps_mm_inputs = True
     omni_pooler_payload_include_hidden = False
+    # Checkpoint module and class that define the encoders and depth head.
+    _reference = ("modeling_lfm3_omni", "Lfm3OmniModel")
+
+    def _build_reference_modules(self, ref: ModuleType, c: PretrainedConfig) -> None:
+        self.model.audio_encoder = ref.Lfm3OmniEncoder(c.audio_encoder_config)
+        self.model.audio_projector = ref.Lfm3OmniProjector(c)
+        self.model.vision_tower = ref.Lfm3VlVisionModel(c.vision_config)
+        self.model.multi_modal_projector = ref.Lfm3OmniMultiModalProjector(c)
+        self.model.depth_decoder = ref.Lfm3OmniDepthDecoder(c)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -49,7 +75,7 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
             raise ValueError("LFM3-Omni audio feedback currently requires enable_chunked_prefill=False")
         self.config = c = mc.hf_config
         self._supports_mm_inputs = mc.supports_multimodal_inputs
-        ref = reference_module(mc, "modeling_lfm3_omni", "Lfm3OmniModel")
+        ref = reference_module(mc, *self._reference)
         backbone_ref = importlib.import_module(ref.Lfm3Model.__module__)
         self.model = nn.Module()
         self.model.language_model = Lfm3TemporalModel(
@@ -59,24 +85,30 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
         # Match Transformers' construction of non-persistent rotary buffers
         # in every reference component, not only the temporal backbone.
         with torch.device("cpu"):
-            self.model.audio_encoder = ref.Lfm3OmniEncoder(c.audio_encoder_config)
-            self.model.audio_projector = ref.Lfm3OmniProjector(c)
-            self.model.vision_tower = ref.Lfm3VlVisionModel(c.vision_config)
-            self.model.multi_modal_projector = ref.Lfm3OmniMultiModalProjector(c)
-            self.model.depth_decoder = ref.Lfm3OmniDepthDecoder(c)
-        for component in (
-            self.model.audio_encoder,
-            self.model.audio_projector,
-            self.model.vision_tower,
-            self.model.multi_modal_projector,
-            self.model.depth_decoder,
-        ):
-            component.to(device)
+            self._build_reference_modules(ref, c)
+        for name, component in self.model.named_children():
+            if name != "language_model":
+                component.to(device)
         self.model.codebook_embedding = nn.Embedding(c.num_codebooks * c.codebook_size, c.text_config.hidden_size)
         # All encoder/depth attention is bidirectional or explicitly masked by
         # the reference. Do not replace it with causal PagedAttention.
-        for subconfig in (c.audio_encoder_config.text_config, c.depth_config, c.vision_config):
-            subconfig._attn_implementation = "eager"
+        for subconfig in (c.audio_encoder_config.text_config, c.depth_config, getattr(c, "vision_config", None)):
+            if subconfig is not None:
+                subconfig._attn_implementation = "eager"
+        # Media placeholders are never sampled as text.
+        self._placeholder_token_ids = [
+            getattr(c, name)
+            for name in ("image_token_id", "video_token_id", "audio_token_id", "audio_out_token_id")
+            if hasattr(c, name)
+        ]
+        # Like the reference's generate(), speech settings a request omits come
+        # from the checkpoint's generation config (they differ per checkpoint).
+        generation = mc.try_get_generation_config()
+        self._speech_defaults = {
+            name: generation[name]
+            for name in ("audio_temperature", "audio_top_k", "audio_repetition_penalty", "audio_repetition_window")
+            if generation.get(name) is not None
+        }
         self.lm_head = nn.Linear(c.text_config.hidden_size, c.text_config.vocab_size, bias=False)
         self.lm_head.weight = self.model.language_model.embed_tokens.weight
         self._depth_graph_enabled = bool(getattr(c, "lfm3_depth_graph", False))
@@ -84,7 +116,7 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
         self._depth_graph = None
         self._states: dict[str, RequestState] = {}
         self._forced_tokens: list[int | None] = []
-        self._batch_states: list[RequestState] = []
+        self._batch_states: list[RequestState | None] = []
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str:
@@ -145,11 +177,13 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
                 state.slots_left = self.config.interleaved_n_audio if state.speaking else self.config.interleaved_n_text
 
     def preprocess(self, input_ids, input_embeds, **info):
-        req_id = info["request_id"]
+        req_id = _request_id(info)
+        if req_id is None:
+            raise ValueError("LFM3-Omni preprocess requires a scheduler request id")
         is_prefill = info["_omni_is_prefill"]
         state = self._states.get(req_id)
         if state is None:
-            state = RequestState(slots_left=self.config.interleaved_n_text)
+            state = RequestState(slots_left=self.config.interleaved_n_text, **self._speech_defaults)
             state.generator = torch.Generator(device=input_ids.device)
             seed = info.get("_omni_seed")
             state.generator.manual_seed(0 if seed is None else seed)
@@ -244,11 +278,22 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         infos = kwargs.get("runtime_additional_information") or []
-        requests, self._batch_states = [], []
-        start = 0
-        extras = kwargs.get("sampling_extra_args") or [{} for _ in infos]
-        for info, extra in zip(infos, extras, strict=True):
-            state = self._states[info["request_id"]]
+        counts = kwargs.get("seq_token_counts")
+        rows, start = [], 0
+        extras = kwargs.get("sampling_extra_args") or [_sampling_extra_args(info) for info in infos]
+        for index, (info, extra) in enumerate(zip(infos, extras, strict=True)):
+            if "lfm3_span" not in info:
+                # Only preprocess writes ``lfm3_span``. Model Runner V2 does not
+                # preprocess profiling placeholders (no request) or upstream
+                # warmup rows (a ``_warmup_`` req_id but no request state).
+                # Skip each such row in place, so every row keeps its own token
+                # span and logits row.
+                if counts is None:
+                    raise ValueError("LFM3-Omni needs seq_token_counts to skip a row without request state")
+                rows.append((start, start + counts[index], None))
+                start += counts[index]
+                continue
+            state = self._states[_request_id(info)]
             for name in ("audio_temperature", "audio_top_k", "audio_repetition_penalty", "audio_repetition_window"):
                 if name in extra:
                     setattr(state, name, extra[name])
@@ -256,14 +301,19 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
                 raise ValueError("Audio repetition penalty and window must be positive")
             state.text_only = extra.get("generation_mode") == "text"
             end = start + info["lfm3_span"]
-            requests.append((start, end, state))
-            self._batch_states.append(state)
+            rows.append((start, end, state))
             start = end
+        requests = [row for row in rows if row[2] is not None]
+        self._batch_states = [state for _, _, state in rows]
         x = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
         hidden = self.model.language_model(x, positions, requests)
         self._forced_tokens = []
         frames = []
-        for start, end, state in requests:
+        for start, end, state in rows:
+            if state is None:
+                frames.append(torch.empty((0, self.config.num_codebooks), device=hidden.device, dtype=torch.long))
+                self._forced_tokens.append(None)
+                continue
             is_audio = state.mode == "audio" or (state.mode == "interleaved" and state.speaking)
             state.last_was_audio = is_audio
             if is_audio:
@@ -284,16 +334,22 @@ class Lfm3OmniForConditionalGeneration(nn.Module, SupportsMultiModal):
             else:
                 frames.append(torch.empty((0, self.config.num_codebooks), device=hidden.device, dtype=torch.long))
                 self._forced_tokens.append(self.config.text_config.eos_token_id if state.mode == "finished" else None)
-        if not infos:
+        if not requests:
             return hidden
         return OmniOutput(text_hidden_states=hidden, multimodal_outputs={"codes": {"audio": frames}})
 
+    def compute_prompt_logits(self, hidden_states):
+        # Prompt chunks have no rows of the last decode batch, so they get no
+        # per-request forced-token or text-only masks.
+        return self.lm_head(hidden_states).float()
+
     def compute_logits(self, hidden_states):
-        logits = self.lm_head(hidden_states).float()
+        logits = self.compute_prompt_logits(hidden_states)
         c = self.config
-        logits[:, [c.image_token_id, c.video_token_id, c.audio_token_id, c.audio_out_token_id]] = -torch.inf
+        logits[:, self._placeholder_token_ids] = -torch.inf
         for row, forced in enumerate(self._forced_tokens):
-            if self._batch_states[row].text_only:
+            state = self._batch_states[row]
+            if state is not None and state.text_only:
                 logits[row, [c.audio_start_token_id, c.mixed_start_token_id]] = -torch.inf
             if forced is not None:
                 logits[row].fill_(-torch.inf)

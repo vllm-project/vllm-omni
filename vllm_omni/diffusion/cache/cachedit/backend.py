@@ -120,6 +120,48 @@ def cache_summary(pipeline: SupportsComponentDiscovery, details: bool = True) ->
         logger.warning("CacheDiT summary failed; this pipeline has no defined transformer attribute")
 
 
+def cached_step_count(pipeline: SupportsComponentDiscovery) -> int | None:
+    """Steps the last request served from the Cache-DiT cache; None when nothing is cached."""
+    targets = getattr(pipeline, "_cache_dit_targets", None)
+    if targets is None:
+        targets = tuple(attrgetter(name)(pipeline) for name in _dit_module_names(pipeline))
+    total = None
+    for target in targets:
+        if not BlockAdapter.is_cached(target):
+            continue
+        try:
+            stats = cache_dit.summary(target, details=False, logging=False)
+        except Exception:
+            return None
+        total = (total or 0) + max((len(getattr(s, "cached_steps", None) or ()) for s in stats), default=0)
+    return total
+
+
+def set_separate_cfg(transformer: nn.Module, do_true_cfg: bool) -> None:
+    """Tell Cache-DiT whether the next request runs CFG.
+
+    Cache-DiT tells the conditional and unconditional passes apart purely by
+    transformer-forward parity, so ``enable_separate_cfg`` has to match the
+    forwards the request makes on this rank: two per step for sequential CFG,
+    one without CFG, and one under CFG parallel, where each rank runs a single
+    branch (see ``resolve_has_separate_cfg``). A pipeline whose CFG mode is only
+    known per request calls this after the runner's step refresh and before the
+    denoise loop. It rebuilds the installed cache context, which drops any
+    cached residuals, so it must not be called inside the loop. Only
+    ``enable_separate_cfg`` changes in the rebuilt context, and it stays until
+    the next call, so call it for every request. Does nothing when Cache-DiT is
+    not enabled on ``transformer``.
+    """
+    if not BlockAdapter.is_cached(transformer):
+        return
+    # Same rule as resolve_has_separate_cfg, without its log line: this runs once per request.
+    enable_separate_cfg = do_true_cfg and _cfg_parallel_world_size() == 1
+    cache_dit.refresh_context(
+        transformer,
+        cache_config=DBCacheConfig().reset(enable_separate_cfg=enable_separate_cfg),
+    )
+
+
 def _default_get_pipeline_transformer(
     pipeline: SupportsComponentDiscovery,
 ) -> nn.Module:
@@ -411,4 +453,5 @@ __all__ = [
     "CacheDiTBackend",
     "cache_summary",
     "enable_cache_for_dit",
+    "set_separate_cfg",
 ]

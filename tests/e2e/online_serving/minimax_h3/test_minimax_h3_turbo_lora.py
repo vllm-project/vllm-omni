@@ -11,7 +11,6 @@ from tests.helpers.mark import hardware_marks
 from tests.helpers.runtime import OmniServer, OpenAIClientHandler
 
 from ._common import (
-    TURBO_LORA,
     TURBO_SUPPORTED,
     assert_h3_video,
     fl2va_files,
@@ -21,22 +20,33 @@ from ._common import (
 )
 
 pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
-TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
+TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)
+
+
+@pytest.fixture(scope="module")
+def omni_server(request: pytest.FixtureRequest, run_level: str):
+    import tests.e2e.online_serving.minimax_h3._common as common
+    from tests.helpers.fixtures.runtime import omni_fixture_lock
+    from tests.helpers.runtime import iter_omni_server
+
+    path = common.download_turbo_lora()
+    common.TURBO_LORA = path
+    params = request.param
+    server_args = list(params.server_args or [])
+    server_args[server_args.index("--lora-path") + 1] = path
+    request.param = params._replace(server_args=server_args)
+    yield from iter_omni_server(request, run_level, omni_fixture_lock)
 
 
 @pytest.mark.skipif(
     not TURBO_SUPPORTED,
     reason="requires the MiniMax-H3 Turbo loader from PR #6550",
 )
-@pytest.mark.skipif(
-    TURBO_LORA is None,
-    reason="set VLLM_TEST_MINIMAX_H3_TURBO_LORA or populate the local HF cache",
-)
 @pytest.mark.parametrize(
     "omni_server",
     [
         pytest.param(
-            turbo_params(TURBO_LORA),
+            turbo_params(None),
             id="minimax_h3_dlo_turbo_lora_tp2",
             marks=TWO_CARD_MARKS,
         )

@@ -1,0 +1,107 @@
+# Vidu S3 streaming on Ascend 950DT (A5)
+
+Stream Avatar and Editing videos over the `/v1/realtime/video` WebSocket endpoint.
+Mini uses one 950DT. Pro uses four 950DT devices with tensor parallelism.
+Both tasks use the released quantized weights by default. The A5 path uses
+`npu_quant_matmul` for INT8 dot products with INT32 accumulation. Mini and
+the shared refiners apply the checkpoint scales in A5-specific K-group tiles.
+The Pro backbone unpacks its W4A8 weights before the dense and routed expert
+projections.
+
+To load a BF16 backbone, set `stages[0].model_config.backbone_precision` to
+`bf16` in a copy of the deployment YAML. Offline callers can pass the same
+field in `Omni(model_config=...)`. This selects `<variant>/backbone/bf16/`.
+The refiner defaults to the released INT8 checkpoint. Set
+`model_config.refiner_precision` to `bf16` only with a complete BF16 export
+in `refiner/<task>/bf16/`.
+
+Avatar Mini and Pro run the DAC audio encoder on the A5 text encoder device
+by default. DAC uses the process's convolution precision settings, so video
+output can differ from CPU encoding. Set `stages[0].model_config.enable_a5_dac`
+to `false` to keep DAC on CPU without moving T5 or Wav2Vec2. Offline callers
+can set `enable_a5_dac=False` in the model configuration. If DAC runs out of
+NPU memory during loading or encoding, it retries on CPU and stays there.
+
+## Prepare the environment
+
+Follow the [NPU installation guide](../../docs/getting_started/installation/npu.md)
+and [prepare a local Vidu S3 snapshot](./Vidu-S3-Ascend.md#prepare-a-local-snapshot)
+for the task and size you want to serve. The commands below use the quantized
+checkpoints.
+
+## Start the server
+
+Run one of the following commands from the repository root. Replace
+`/path/to/Vidu-S3` with your checkpoint directory and put the
+[official sample inputs](https://github.com/shengshu-ai/Vidu-S3/tree/8bbc0e7fa769264212d85b4ab2eb1d3572b6bf85/assets)
+in `/media`. Both servers use the alias `vidu-s3` on port 8000.
+
+For Avatar Mini on one device, run
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 vllm serve /path/to/Vidu-S3 --omni \
+  --served-model-name vidu-s3 --host 127.0.0.1 \
+  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml \
+  --allowed-local-media-path /media
+```
+
+For Avatar Pro on four devices, run
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 vllm serve /path/to/Vidu-S3 --omni \
+  --served-model-name vidu-s3 --host 127.0.0.1 \
+  --deploy-config vllm_omni/deploy/vidu_s3_pro_realtime.yaml \
+  --allowed-local-media-path /media
+```
+
+For Editing, copy the corresponding deployment YAML and change
+`stages[0].model_config.model_variant` to `editing-mini` or `editing-pro`.
+Start the server with that copy as `--deploy-config` and keep the same
+`--served-model-name vidu-s3`. Editing requires FFmpeg on `PATH`.
+
+## Send a WebSocket request
+
+In a second terminal on the same host, run the client from the repository
+root. Use the same request for Mini and Pro of the selected task.
+
+For Avatar, run
+
+```bash
+python examples/online_serving/streaming_video_generation/streaming_video_client.py \
+  --model vidu-s3 --no-helios-distilled-preset \
+  --fps 24 --num-frames 37 --width 768 --height 1376 --seed 42 \
+  --prompt 'The person looks toward the camera and speaks naturally with small head movements.' \
+  --extra-params '{"image_path":"/media/avatar_example_image.png",
+                   "audio_path":"/media/avatar_example_audio.wav","backbone_resolution":"512"}' \
+  --output avatar.mp4
+```
+
+For Editing, run
+
+```bash
+python examples/online_serving/streaming_video_generation/streaming_video_client.py \
+  --model vidu-s3 --no-helios-distilled-preset \
+  --fps 24 --num-frames 37 --width 832 --height 1248 --seed 42 \
+  --prompt "$(cat /media/editing_example_prompt.txt)" \
+  --extra-params '{"video_path":"/media/editing_example_source.mp4",
+                   "reference_image_paths":["/media/editing_example_subject.webp",
+                                            "/media/editing_example_background.png"],
+                   "backbone_resolution":"512"}' \
+  --output editing.mp4
+```
+
+## Validated 950DT streaming output
+
+All four quantized variants completed a WebSocket request at
+[commit `497ecd62`](https://github.com/vllm-project/vllm-omni/commit/497ecd621862fcb137387ea446b8f44aee25256c).
+The server loaded that checkout through `PYTHONPATH` in the
+`quay.io/ascend/vllm-omni:v0.35.0rc1-a5` image with vLLM 0.35.0, PyTorch 2.13.0
+and TorchNPU 2.13.0.post1. The Pro runs used `HCCL_ALGO=allgather:mesh` and
+`HCCL_DETERMINISTIC=strict`.
+
+With seed 42 and backbone preset 512, all four sessions returned `session.done`.
+Each MP4 decoded to 37 H.264 frames at 24 fps. Avatar produced 768 × 1376
+video with 48 kHz AAC audio. Editing produced 832 × 1248 video without audio.
+
+See the [recordings and WebSocket traces](https://github.com/booker123456/vllm-omni/blob/9fd24fbab0e4928af80357e9c8cee4e1926b5423/README.md)
+and [run metadata and checksums](https://github.com/booker123456/vllm-omni/blob/9fd24fbab0e4928af80357e9c8cee4e1926b5423/recordings/results.json).

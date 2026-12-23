@@ -82,6 +82,25 @@ AR workers inherit upstream worker methods. Diffusion workers expose the same
 methods and delegate to upstream WTE, with guards against invalid call ordering.
 The trainer must quiesce generation for the entire update session.
 
+With duplex sessions the quiesce has a sequence, because a session that appended
+data samples from the weights its KV was computed under:
+
+1. Stop opening sessions and close the open ones.
+2. Wait until `DuplexOmni.duplex_weight_sync_state()["sessions"]` is empty.
+3. `start_weight_update()`.
+4. `update_weights(update_info)` once per chunk.
+5. `finish_weight_update()`.
+6. Resume.
+
+`DuplexOmni` enforces it: steps 3 to 5 and `add_lora` / `remove_lora` raise
+`weight_sync_sessions_open` while a session that appended data is open. Once
+`start_weight_update()` succeeds, new session input is refused with
+`weight_sync_in_progress` and `add_lora` / `remove_lora` wait until
+`finish_weight_update()` succeeds. The fence is
+in-process only, and `pause_generation` holds `generate()` but reaches no duplex
+session, so an adapter's `abort_all_requests` does not fence sessions either; see
+[Training readiness](duplex_action_capture.md#training-readiness).
+
 The WTE is constructed after the active pipeline is loaded. Custom pipeline
 replacement closes the previous engine and binds a new one to the replacement
 model; replacement during an active update is rejected. Normal RL publications
@@ -96,6 +115,13 @@ Dense updates are not transactional. A failed chunk can leave partially updated 
 meta tensors; resetting the target does not roll back model values. Stop training
 and recreate the rollout after a failed update. There is no automatic rollback
 or atomic commit across stages.
+
+A duplex engine keeps refusing session input with `weight_sync_in_progress` —
+and refuses `add_lora` / `remove_lora` with `weight_sync_dirty` — after a failed
+`update_weights` or `finish_weight_update`, until a later `finish_weight_update`
+succeeds. A retried `start_weight_update` proceeds without reopening input;
+nothing is rolled back, so a full start, update and finish loads complete
+weights again.
 
 ## Merged adapter sessions
 
@@ -125,17 +151,26 @@ second vote succeeds. Recoverable copy failures roll back every rank. Device los
 or a failed rollback requires recreating the engine. This guarantee is scoped to
 one stage's worker group, not a transaction across independently executing stages.
 
-Snapshots remain resident on their original device and are released on adapter
-removal, manager shutdown, or a full-base update. A dense session restores and
-discards the old bank before upstream reload; the next adapter update snapshots
-the new base. Dense-update failure retains upstream's nontransactional semantics.
-Inference weight offloading and HSDP are unsupported. Level-1 sleep leaves the
-bank resident while the original live weights use the normal weights pool.
+Pristine base snapshots remain host-resident for the bank's lifetime (so level-1
+sleep cannot strand them in HBM) and are released on adapter removal, manager
+shutdown, or a full-base update. Prepared values park on device when free HBM
+meets the provisional `2 * M + 4 GiB` headroom threshold and on host otherwise,
+reusing one fp32 merge scratch, one fp32 delta scratch, and one cast scratch per
+device. Pinned host
+allocations fall back from a single arena to chunked pinned buffers and then to
+pageable host memory with a warning rather than failing a sync. Set
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in `omni_lora_ipc` worker
+processes to avoid caching-allocator fragmentation; workers warn once at
+construction when it is inactive. A dense session restores and discards the old
+bank before upstream reload; the next adapter update snapshots the new base.
+Dense-update failure retains upstream's nontransactional semantics. Inference
+weight offloading and HSDP are unsupported.
 
-The steady-state bank holds one extra copy of targeted weights. Preparation and
-rollback also require temporary dense copies plus fp32 per-layer arithmetic.
-Measure peak memory on the intended TP topology before using this in training.
-No throughput or memory improvement is claimed without an end-to-end benchmark.
+Both halves of `omni_lora_ipc` live in `vllm_omni/lora/weight_transfer.py`
+(`MergedLoRAIPCWeightTransferEngine` and `MergedLoRAIPCTrainerWeightTransferEngine`,
+registered in upstream's worker and trainer factories), paired with the
+msgspec-safe IPC handle codec in `vllm_omni/lora/ipc_wire.py`. Legacy raw-tuple
+and pickled IPC payloads remain accepted by `MergedLoRAIPCUpdateInfo`.
 
 ## Configuration and routing
 
@@ -205,4 +240,5 @@ full OpenAI server CLI startup or HTTP generation.
 | `diffusion/model_loader/diffusers_loader.py` | Metadata capture during model construction |
 | `diffusion/worker/diffusion_worker.py` | WTE lifecycle and active pipeline binding |
 | `entrypoints/async_omni.py` | Stage selection and error propagation |
+| `entrypoints/duplex_omni.py`, `engine/duplex/session/weight_sync_fence.py` | Session weight-sync fence over the duplex entry points |
 | `entrypoints/serve/weight_transfer_api.py` | HTTP control routes |

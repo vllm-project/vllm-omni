@@ -23,8 +23,19 @@ environments. Differences from the GPU path:
   automatically falls back to soundfile / ffmpeg for wav/mp3/m4a/mp4 audio
   inputs.
 
-For the four-card Ascend 950PR / 950DT route, see
-[MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md).
+For four-card Ascend 950PR / 950DT and eight-card Ascend 950PR on a
+split-domain Atlas 150 host, see
+[MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md). This page remains the
+Atlas 800I A2 / A3 route.
+
+## Resident W8A8 sequence parallelism on A3
+
+On Ascend910_9392, MiniMax-H3 enables pre-QKV INT8 input exchange by default
+for single video requests with 4,096–37,760 packed tokens, a resident W8A8 DiT,
+eager dense attention and strict Ulysses (TP1/SP2, TP1/SP4 or TP2/SP2).
+Layerwise text encoder offload is supported.
+
+To disable it, set `--additional-config '{"minimax_h3_sp_input_exchange":false}'`.
 
 ## Prerequisites
 
@@ -52,14 +63,16 @@ MiniMax-H3/
 The recommended deployment uses the official vLLM-Omni NPU images, which ship
 the matching vLLM / vLLM-Ascend / vLLM-Omni stack (see
 [NPU installation](../../docs/getting_started/installation/npu.md)). Pick the
-image matching the hardware — `quay.io/ascend/vllm-omni:v0.29.0` for
-Atlas 800I A2, `quay.io/ascend/vllm-omni:v0.29.0-a3` for Atlas 800I A3 — and
+image matching the hardware — `quay.io/ascend/vllm-omni:v0.34.0` for
+Atlas 800I A2, `quay.io/ascend/vllm-omni:v0.34.0-a3` for Atlas 800I A3 — and
 check the
 [tag list](https://quay.io/repository/ascend/vllm-omni?tab=tags) for newer
-releases:
+releases. These tags are deployment recommendations, not the images every
+performance table was measured on: the A2 table below still reflects
+vLLM-Omni 0.28.0.
 
 ```bash
-export IMAGE=quay.io/ascend/vllm-omni:v0.29.0-a3
+export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
 export CONTAINER_NAME=h3
 
 docker run -it -u root --name ${CONTAINER_NAME} \
@@ -133,7 +146,10 @@ pip3 install . --no-build-isolation
 T2VA and FL2VA share one set of weights; the Ref2VA weights differ. Select
 the task partition at startup with **`--task-type`** (`fl2va` or `ref2va`).
 When unset, only the T2VA/FL2VA weights are loaded. All remaining flags are
-task-agnostic.
+task-agnostic; the [Ref2VA variant](#ref2va-variant) below shows the
+**reconstructed** launch command for the Ref2VA rows in the A3 benchmark table
+(the original command was not archived). The playable 5 s Ref2VA clip kept in
+the evidence bundle is a separate 406.45 s rerun, not the 385.65 s table run.
 
 ### Recommended lossless configuration (Atlas 800I A2 / A3)
 
@@ -151,7 +167,6 @@ export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export MINDIE_SD_FA_TYPE="ascend_laser_attention"
-export HCCL_NPU_SOCKET_PORT_RANGE="auto"
 
 vllm serve "${MODEL}" \
   --omni \
@@ -173,6 +188,16 @@ vllm serve "${MODEL}" \
 
 Notes:
 
+- The MiniMax-H3 encoder's object payloads no longer cross HCCL: they travel
+  over the gloo CPU group (issue #10645). Automatic NPU-side socket port
+  allocation (`HCCL_NPU_SOCKET_PORT_RANGE=auto`) was observed to make the
+  first request fail with `EI0006 Communication_Error_Get_Socket` on
+  `HcclBroadcast` on hosts whose NPUs sit in more than one interconnect
+  domain, such as a host with two four-NPU UB domains. The recipes keep the
+  variable unset because that split-domain case is **not verified here**: the
+  available eight-card 950PR host keeps all eight NPUs in one HCCS domain, so
+  the two-domain first request of issue #10645 was not reproduced. The
+  reporter of #10645 could validate `auto` on their two-domain host.
 - Do not add `--enforce-eager`. The first request includes regional
   compilation; warm the server once before measuring steady-state latency.
 - H3 is CFG-distilled, so `--cfg-parallel-size` must remain 1.
@@ -214,6 +239,41 @@ vllm serve "${MODEL}" \
 Online INT8 quantization can be combined with distributed layerwise offload
 while AllGather is enabled. Keep AllGather enabled for SP>1; use
 `--dlo-no-use-allgather` only when collective communication is unavailable.
+
+### Ref2VA variant
+
+The examples above select the T2VA/FL2VA partition. The Ref2VA rows in the
+A3 benchmark table need the Ref2VA partition and a longer wave timeout: export
+`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` in the **server** environment before
+launching, because the 600 s default times out on the 15 s Ref2VA case. The
+flag set is otherwise the same as the recommended lossless/lossy
+configurations; only `--task-type` changes to `ref2va`:
+
+```bash
+export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200
+
+vllm serve "${MODEL}" \
+  --omni \
+  --host 0.0.0.0 \
+  --port "${PORT}" \
+  --trust-remote-code \
+  --task-type ref2va \
+  --num-gpus 8 \
+  --usp 8 \
+  --ring 1 \
+  --text-encoder-tp-size 8 \
+  --vae-parallel-mode tile \
+  --vae-use-tiling \
+  --vae-patch-parallel-size 8 \
+  --enable-distributed-layerwise-offload \
+  --enable-diffusion-pipeline-profiler \
+  --diffusion-attention-backend FLASH_ATTN
+```
+
+Add the lossy flags from the recommended lossy configuration for the lossy
+Ref2VA rows. The Ref2VA request reuses the T2VA/FL2VA contract plus repeated
+`input_references` fields (reference video and audio); see the
+[HTTP API examples](#http-api-examples) and the GPU recipe.
 
 ### Optional optimizations
 
@@ -556,7 +616,7 @@ The optimizations stacked by the recommended configurations above:
    kernel selected through `MINDIE_SD_FA_TYPE`, carried by the FLASH_ATTN
    backend with a mask-free packed varlen path and K/V prefix slicing driven
    by the packed `cu_seqlens` metadata.
-2. Ascend-friendly fused operators: RMSNorm, AddRMSNorm, GQA, SwiGLU, and
+2. Ascend-friendly fused operators: RMSNorm, dtype-selected AddRMSNorm, GQA, SwiGLU, and
    rotary position embedding from MindIE-SD.
 3. RainFusion block-sparse attention, optionally with EQBSA mixed INT8/FP8
    precision — see
@@ -567,11 +627,34 @@ The optimizations stacked by the recommended configurations above:
    parallelism, plus distributed layerwise offload.
 6. Post-training: few-step distillation via the FlashGen online LoRA.
 
+### Text-encoder RMSNorm precision
+
+The NPU RMSNorm path selects residual fusion automatically:
+
+| Input and residual dtypes | Behavior |
+| --- | --- |
+| Same | Fused AddRMSNorm |
+| Different | Separate add with dtype promotion, then RMSNorm |
+
+Mixed-dtype addition preserves the promoted residual. Matching BF16 inputs
+use fusion and can differ from explicit BF16 add-then-RMSNorm rounding.
+There is no fusion switch to configure.
+
+An earlier comparison of the two paths measured 39.54 ms fused versus 39.63 ms
+split on one Ascend 950PR (BF16, TP=1, 30 tokens; 20 interleaved pairs after
+three warmups per mode). The paired difference was +0.083 ms (+0.21%), with
+a 95% interval of -0.24 to +0.39 ms. This is historical path-level evidence,
+not validation of automatic dtype selection. Timing excludes tokenization,
+model loading, and video generation. See [measurement details](https://github.com/vllm-project/vllm-omni/pull/10141).
+
 ## Benchmarks (Atlas 800I A2 / A3)
 
-Measured with `--enable-diffusion-pipeline-profiler` on vLLM-Omni 0.28.0:
-lossless rows use the recommended lossless configuration, lossy rows the
-recommended lossy configuration. Memory figures are per device.
+Measured with `--enable-diffusion-pipeline-profiler`. The A2 table is on
+vLLM-Omni 0.28.0 and is kept as historical; the A3 table is re-measured on
+`quay.io/ascend/vllm-omni:v0.34.0-a3`, image digest
+`sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b`.
+Lossless rows use the recommended lossless configuration, lossy rows the
+recommended lossy configuration.
 
 ### Atlas 800I A2
 
@@ -588,19 +671,20 @@ recommended lossy configuration. Memory figures are per device.
 
 ### Atlas 800I A3
 
-| Task | Resolution | Frames | Duration (s) | Config | E2E (s) | DiT total (s) | DiT per-step (s) | DiT steps | Text encode (s) | Ref video encode (s) | Ref audio encode (s) | VAE decode (s) | Ref preprocess (s) | Post-process (s) | CPU MP4 (s) | Resident weights (GB) | Peak memory (GB) |
-| ---- | ---- | ---- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| t2va | 1344x768 | 124 | 5 | lossless | 114.19 | 105.87 | 2.16 | 49 | 0.48 | NA | NA | 6.56 | NA | 0.001 | 0.46 | 3.49 | 24.7 |
-| t2va | 1344x768 | 362 | 15 | lossless | 599.29 | 580.38 | 11.84 | 49 | 1.83 | NA | NA | 14.95 | NA | 0.001 | 1.02 | 3.49 | 36.21 |
-| t2va | 1344x768 | 124 | 5 | lossy | 84.82 | 77.47 | 1.58 | 49 | 0.57 | NA | NA | 6.23 | NA | 0.001 | 0.61 | 2.63 | 22.47 |
-| t2va | 1344x768 | 362 | 15 | lossy | 401.43 | 383.56 | 7.82 | 49 | 1.72 | NA | NA | 14.83 | NA | 0.001 | 1.14 | 2.63 | 35.11 |
-| ref2va | 1344x768 | 124 | 5 | lossless | 355.53 | 311.86 | 6.36 | 49 | 1.89 | 12.37 | 0.24 | 5.55 | 2.49 | 0.001 | 0.43 | 3.49 | 23.45 |
-| ref2va | 1344x768 | 362 | 15 | lossless | 2339.56 | 2277.61 | 46.47 | 49 | 5.61 | 34.46 | 0.36 | 13.61 | 6.83 | 0.001 | 1.11 | 3.49 | 36.28 |
-| ref2va | 1344x768 | 124 | 5 | lossy | 306.82 | 247.72 | 5.05 | 49 | 1.88 | 12.71 | 0.24 | 5.24 | 2.45 | 0.001 | 0.54 | 2.63 | 22.57 |
-| ref2va | 1344x768 | 362 | 15 | lossy | 1695.26 | 1634.58 | 33.35 | 49 | 5.57 | 33.27 | 0.36 | 13.51 | 6.96 | 0.001 | 1.22 | 2.63 | 35.58 |
+Re-measured on vLLM-Omni 0.34.0 (`quay.io/ascend/vllm-omni:v0.34.0-a3`),
 
-These numbers describe the validated shapes rather than a general throughput
-guarantee.
+| Task | Resolution | Frames | Duration (s) | Config | E2E (s) | DiT total (s) | DiT per-step (s) | DiT steps | Text encode (s) | Ref video encode (s) | Ref audio encode (s) | VAE decode (s) | Ref preprocess (s) | Post-process (s) | CPU MP4 (s) | Resident weights (GB) | Peak memory (GiB/die) |
+| ---- | ---- | ---- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| t2va | 1344x768 | 124 | 5 | lossless | 118.71 | 107.31 | 2.19 | 49 | 0.36 | NA | NA | 9.48 | NA | NA | 1.56 | 2.74 | 21.67 |
+| t2va | 1344x768 | 362 | 15 | lossless | 594.55 | 573.87 | 11.71 | 49 | 0.43 | NA | NA | 17.44 | NA | NA | 2.81 | 2.74 | 22.47 |
+| t2va | 1344x768 | 124 | 5 | lossy | 91.02 | 77.56 | 1.58 | 49 | 0.40 | NA | NA | 9.00 | NA | NA | 4.05 | 2.00 | 20.84 |
+| t2va | 1344x768 | 362 | 15 | lossy | 402.55 | 380.42 | 7.76 | 49 | 0.46 | NA | NA | 17.54 | NA | NA | 4.11 | 2.00 | 21.78 |
+| ref2va | 1344x768 | 124 | 5 | lossless | 385.65 | 359.70 | 7.34 | 49 | 1.01 | 11.03 | NA | 8.86 | NA | NA | 5.05 | 5.62 | 22.14 |
+| ref2va | 1344x768 | 362 | 15 | lossless | 1189.53 | 1132.09 | 23.10 | 49 | 1.24 | 8.43 | NA | 18.95 | NA | NA | 28.82 | 5.62 | 23.17 |
+| ref2va | 1344x768 | 124 | 5 | lossy | 323.40 | 296.74 | 6.06 | 49 | 1.04 | 7.55 | NA | 11.17 | NA | NA | 6.90 | 4.89 | 21.40 |
+| ref2va | 1344x768 | 362 | 15 | lossy | 916.92 | 862.93 | 17.61 | 49 | 1.34 | 8.36 | NA | 18.48 | NA | NA | 25.80 | 4.89 | 22.22 |
+
+These numbers describe the validated shapes rather than a general throughput guarantee.
 
 ## Experimental reference-KV offload
 
@@ -653,8 +737,8 @@ logs. A successful HTTP response alone does not prove the cache was used.
 ## Additional resources
 
 - [MiniMax-H3.md](MiniMax-H3.md) — full GPU guide
-- [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md) — four-card
-  Ascend 950PR / 950DT guide
+- [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md) — four-card Ascend
+  950PR / 950DT and eight-card Ascend 950PR split-domain guide
 - [NPU installation](../../docs/getting_started/installation/npu.md)
 - [RainFusion attention](../../docs/user_guide/diffusion/attention_backends/rainfusion.md)
   — block-sparse knobs and tuning

@@ -80,6 +80,47 @@ _FL2VA_IMAGE = base64.b64decode(generate_synthetic_image(WIDTH, HEIGHT, seed=42)
 _REF2VA_IMAGE = base64.b64decode(generate_synthetic_image(512, 288, seed=43)["base64"])
 
 
+def _download_hf_file(repo_id: str, filename: str, env_name: str) -> str:
+    """Return a local artifact path, downloading it when the cache does not have it."""
+    configured = os.environ.get(env_name)
+    if configured and Path(configured).is_file():
+        return configured
+
+    from huggingface_hub import hf_hub_download
+
+    try:
+        return hf_hub_download(repo_id=repo_id, filename=filename, local_files_only=True)
+    except Exception:
+        return hf_hub_download(repo_id=repo_id, filename=filename)
+
+
+def download_turbo_lora() -> str:
+    """Download the Turbo LoRA artifact for the test that loads it."""
+    return _download_hf_file(
+        "lightx2v/Minimax-h3-Turbo",
+        "minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors",
+        "VLLM_TEST_MINIMAX_H3_TURBO_LORA",
+    )
+
+
+def download_fasth3_lora() -> str:
+    """Download the FastH3 LoRA artifact for the test that loads it."""
+    return _download_hf_file(
+        "FastVideo/FastVideo-FastH3-4-step-Preview-v1-LoRA",
+        "dense-datafree/adapter_model.safetensors",
+        "VLLM_TEST_MINIMAX_H3_FASTH3_LORA",
+    )
+
+
+def download_latent_upscaler() -> str:
+    """Download the latent upscaler checkpoint for the test that loads it."""
+    return _download_hf_file(
+        "LBH-123-AI/Minimax_h3_latent_Upscaler",
+        "minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
+        "VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER",
+    )
+
+
 def resolve_turbo_lora() -> str | None:
     """Resolve the legacy Turbo LoRA artifact without network at collection."""
     configured = os.environ.get("VLLM_TEST_MINIMAX_H3_TURBO_LORA")
@@ -235,6 +276,12 @@ def run_dlo_wave(
 
 
 def dlo_params(task_type: str) -> OmniServerParams:
+    """Build the two-card DP2 + DLO server for one MiniMax-H3 startup partition.
+
+    ``task_type="combined"`` loads the FL2VA and Ref2VA DiTs in one process.
+    Request ``extra_params.task`` still selects the task. ``fl2va`` or
+    ``ref2va`` downloads only that partition and cannot serve the other task.
+    """
     return OmniServerParams(
         model=MODEL,
         server_args=[*DLO_SERVER_ARGS, "--task-type", task_type],

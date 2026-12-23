@@ -253,6 +253,13 @@ def test_shutdown_is_idempotent_and_closes_executor(executor, monkeypatch):
         "vllm_omni.diffusion.executor.uniproc_executor.current_omni_platform.empty_cache",
         empty_cache,
     )
+    # CPU-offloaded weights live in pinned host memory; shutdown returns it.
+    empty_host_cache = MagicMock()
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.executor.uniproc_executor.torch.accelerator.empty_host_cache",
+        empty_host_cache,
+        raising=False,
+    )
     exec_.register_failure_callback(MagicMock())
 
     exec_.shutdown()
@@ -263,6 +270,7 @@ def test_shutdown_is_idempotent_and_closes_executor(executor, monkeypatch):
     assert exec_._failure_callbacks == []
     collect.assert_called_once_with()
     empty_cache.assert_called_once_with()
+    empty_host_cache.assert_called_once_with()
     with pytest.raises(RuntimeError, match="closed"):
         exec_.collective_rpc("some_method", unique_reply_rank=0)
 
