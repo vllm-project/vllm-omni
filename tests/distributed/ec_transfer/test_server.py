@@ -114,3 +114,96 @@ def test_encoder_server_coalesces_releases_and_stops_on_owner_eof(tmp_path, monk
             server._watch_owner(child)
             server.run()
         engine.step.assert_not_called()
+
+
+def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, monkeypatch):
+    import signal
+    import tempfile
+    from unittest.mock import MagicMock
+
+    from vllm_omni.distributed.ec_transfer import server as ec_server
+    from vllm_omni.distributed.ec_transfer.server import serve_encoder_engine
+
+    orig_tempdir = tempfile.TemporaryDirectory
+
+    def fake_tempdir(*, prefix="", dir=None):
+        if dir == "/dev/shm":
+            raise PermissionError("read-only /dev/shm")
+        return orig_tempdir(prefix=prefix, dir=str(tmp_path))
+
+    tmp_path.chmod(0o700)
+    engine = Mock()
+    seen_transfer: dict[str, str] = {}
+
+    def fake_build_engine(_args, transfer):
+        seen_transfer["path"] = transfer.ec_connector_extra_config["shared_storage_path"]
+        return engine
+
+    server_cm = MagicMock()
+    server_cm.__enter__.return_value.model.pending_by_key = {}
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", fake_tempdir)
+    monkeypatch.setattr(ec_server.signal, "signal", Mock())
+    monkeypatch.setattr(ec_server, "EncoderServer", lambda *a, **kw: server_cm)
+    monkeypatch.setattr(ec_server, "get_ec_transfer", lambda: Mock())
+    args = SimpleNamespace(
+        ec_transfer_config={"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"},
+        control_fd=None,
+        socket_path=tmp_path / "e.sock",
+    )
+    serve_encoder_engine(args, fake_build_engine)
+    assert seen_transfer["path"].startswith(str(tmp_path))
+    engine.shutdown.assert_called_once_with()
+
+    # Startup SIGTERM with control_fd installs death signal, cleans temp dir, and returns cleanly.
+    owner, child = socket.socketpair()
+    created_dir: list[str] = []
+    events: list[tuple[object, ...]] = []
+
+    def interrupted_build(_args, transfer):
+        events.append(("build_engine",))
+        created_dir.append(transfer.ec_connector_extra_config["shared_storage_path"])
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", orig_tempdir)
+    monkeypatch.setattr(ec_server, "_set_death_signal", lambda sig: events.append(("death_signal", sig)))
+    monkeypatch.setattr(ec_server.signal, "signal", lambda sig, h: events.append(("signal", sig, h)))
+    try:
+        serve_encoder_engine(
+            SimpleNamespace(
+                ec_transfer_config={
+                    "ec_connector": "ECExampleConnector",
+                    "ec_role": "ec_producer",
+                    "ec_connector_extra_config": {"shared_storage_path": str(tmp_path)},
+                },
+                control_fd=child.detach(),
+                socket_path=None,
+            ),
+            interrupted_build,
+        )
+    finally:
+        owner.close()
+    assert events == [
+        ("death_signal", signal.SIGTERM),
+        ("signal", signal.SIGTERM, signal.default_int_handler),
+        ("build_engine",),
+    ]
+    assert len(created_dir) == 1 and not (tmp_path / created_dir[0]).exists()
+
+
+def test_run_encoder_step_clears_pending_on_error():
+    from vllm_omni.distributed.ec_transfer.engine import run_encoder_step
+
+    work = EncoderWork("dense", [1, 2])
+    model = SimpleNamespace(
+        pending=[],
+        pending_by_key={},
+        prepare_request=lambda w, index, budget: w.request(index, "image", 1, budget),
+        discard_state=Mock(),
+    )
+    engine = Mock()
+    engine.vllm_config.scheduler_config.max_num_batched_tokens = 64
+    engine.step.side_effect = RuntimeError("scheduler crash")
+    with pytest.raises(RuntimeError, match="scheduler crash"):
+        run_encoder_step(engine, model, [work])
+    assert not model.pending and not model.pending_by_key
+    assert work.result.done() and work.result.result() == (False, "Encoder step failed")

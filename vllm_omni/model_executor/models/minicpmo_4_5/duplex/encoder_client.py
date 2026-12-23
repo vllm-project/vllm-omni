@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Stage 0 routing for independently launched MiniCPM-o encoder engines."""
+"""Stage 0 adapter routing MiniCPM-o duplex audio/vision operations to independent encoders."""
 
 from __future__ import annotations
 
-import math
 import threading
-import time
 import weakref
-import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -16,49 +13,31 @@ from threading import Lock
 
 import numpy as np
 import torch
-from torch.utils._pytree import tree_flatten, tree_unflatten
 from transformers import BatchFeature
 from vllm.logger import init_logger
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
-from vllm_omni.distributed.ec_transfer.client import EncoderClient, EncoderEndpoint
-from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
-from vllm_omni.distributed.ec_transfer.transport import (
-    DEFAULT_RPC_TIMEOUT_S,
-    EncoderChannel,
-    capture_encoder_work,
+from vllm_omni.distributed.ec_transfer.client import (
+    EncoderClient,
+    EncoderEndpoint,
+    create_replica_executor,
+    parse_encoder_rpc_timeout,
 )
+from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
+from vllm_omni.distributed.ec_transfer.transport import EncoderChannel, capture_encoder_work
 
 from ..config import resolve_vision_resampler_max_frames
 from .encoder_inputs import _DEFAULT_ENCODER_TOKEN_BUDGET, _audio_rows, vision_inputs
 from .policy import INTERRUPTION_KEY
-from .stage0 import (
-    MiniCPMO45Stage0DuplexRuntime,
-    _MiniCPMO45Stage0SessionState,
-)
+from .stage0 import MiniCPMO45Stage0DuplexRuntime, _MiniCPMO45Stage0SessionState
 
 logger = init_logger(__name__)
 
-
-def validate_encoder_config(config) -> None:
-    if not isinstance(config, dict):
-        raise ValueError("duplex_encoder_config must be an object")
-    allowed = {"max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization", "ec_transfer_config"}
-    if unknown := config.keys() - allowed:
-        raise ValueError(f"Unsupported duplex_encoder_config options: {sorted(unknown)}")
-    for key in ("max_num_seqs", "max_num_batched_tokens"):
-        if key in config and (type(config[key]) is not int or config[key] <= 0):
-            raise ValueError(f"duplex_encoder_config.{key} must be a positive integer")
-    if "gpu_memory_utilization" in config:
-        fraction = config["gpu_memory_utilization"]
-        if type(fraction) not in (int, float) or not 0 < fraction <= 1:
-            raise ValueError("duplex_encoder_config.gpu_memory_utilization must be in (0, 1]")
-    if "ec_transfer_config" in config and not isinstance(config["ec_transfer_config"], dict):
-        raise ValueError("duplex_encoder_config.ec_transfer_config must be an object")
+_LOST_HISTORY = "MiniCPM-o encoder lost audio history on this connection"
 
 
 def _encoder_options(vc, config: dict) -> dict:
-    """Forward only tower settings, never the Thinker's architecture or placement."""
+    """Forward only MiniCPM-o tower settings, never the Thinker's architecture or placement."""
     mc = vc.model_config
     hf = getattr(mc, "hf_config", None)
     overrides = {}
@@ -84,23 +63,8 @@ def _encoder_options(vc, config: dict) -> dict:
     }
 
 
-_LOST_HISTORY = "MiniCPM-o encoder lost audio history on this connection"
-
-
-def _client_safe_error(exc: Exception) -> str:
-    """Keep private local paths in server logs instead of returning them to callers."""
-    if isinstance(exc, TimeoutError):
-        return "Encoder RPC timed out"
-    if isinstance(exc, OSError):
-        logger.error("MiniCPM-o encoder transport failed: %s", exc)
-        if exc.filename is not None or exc.filename2 is not None:
-            return f"Encoder transport failed: {exc.strerror}" if exc.strerror else "Encoder transport failed"
-        return str(exc) or "Encoder transport failed"
-    return str(exc) or type(exc).__name__
-
-
 class _Endpoint(EncoderEndpoint):
-    """Audio history is valid only on the connection that accepted chunk zero."""
+    """MiniCPM-o audio history is valid only on the connection that accepted chunk zero."""
 
     def _open(self, *, restore_ipc: bool = False):
         self._sessions: set[str | int] = set()
@@ -162,29 +126,20 @@ class _PendingAudio:
 
 
 class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
-    """Route a session's ordered audio to one encoder and distribute stateless batches."""
+    """Bridge MiniCPM-o duplex vision/audio prefetch and prefill to ``EncoderClient``."""
 
     input_defer_seconds = 0.040
     _reuse_running_vision = True
-    _stateless_cursor: int = 0
-    _prefetch_cursor: int = 0
 
     def __init__(self, stage_model, **kwargs):
         super().__init__(stage_model, **kwargs)
         vc = stage_model.vllm_config
-        timeout_s = (getattr(vc, "additional_config", None) or {}).get(
-            "duplex_encoder_rpc_timeout_s", DEFAULT_RPC_TIMEOUT_S
-        )
-        if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError("duplex_encoder_rpc_timeout_s must be a finite positive number")
-        self._tp = None
+        timeout_s = parse_encoder_rpc_timeout(getattr(vc, "additional_config", None))
+        tp_group = None
         if vc.parallel_config.tensor_parallel_size > 1:
             from vllm.distributed import get_tp_group
 
-            self._tp = get_tp_group()
-        self._main_channels = []
-        self._early_channels = []
-        self._batch_audio = True
+            tp_group = get_tp_group()
         self._pending_audio: dict[str, _PendingAudio] = {}
         self._queued_audio: list[_PendingAudio] = []
         self._audio_executor: ThreadPoolExecutor | None = None
@@ -192,55 +147,28 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         self._audio_releases: dict[str, Future] = {}
         self._release_lock = Lock()
         self.pipelines_audio = (
-            not self.thinker.encoder_endpoints and self._tp is None and torch.device(self.device).type == "cuda"
+            not self.thinker.encoder_endpoints and tp_group is None and torch.device(self.device).type == "cuda"
         )
         with ExitStack() as resources:
-            client = None
-            error = None
-            try:
-                if self._tp is None or self._tp.is_first_rank:
-                    paths = self.thinker.encoder_endpoints
-                    client = EncoderClient(
-                        vc.model_config,
-                        paths,
-                        module=f"{__package__}.encoder_engine",
-                        options={} if paths else _encoder_options(vc, self.thinker.encoder_config),
-                        device=torch.device(self.device),
-                        timeout_s=timeout_s,
-                        background=self._tp is None and bool(self._vision_prefetch_workers),
-                        endpoint_type=_Endpoint,
-                    )
-                    resources.callback(client.close)
-                    self._main_channels = client.main
-                    self._early_channels = client.early
-                    self._batch_audio = all(ep.capabilities for ep in client.main)
-            except Exception as exc:
-                if self._tp is None:
-                    raise
-                error = str(exc) or type(exc).__name__
-            if self._tp is not None:
-                error, self._batch_audio = self._tp.broadcast_object((error, self._batch_audio))
-                if error is not None:
-                    raise RuntimeError(f"MiniCPM-o encoder connection failed: {error}")
-            self._stateless_cursor = 0
-            self._prefetch_cursor = 0
-            self._init_vision(vc.model_config.dtype, background=bool(self._early_channels), resources=resources)
-            if self._tp is None and len(self._main_channels) > 1:
-                dev = torch.device(self.device)
-                if dev.type == "cuda":
-                    device_index = dev.index if dev.index is not None else torch.accelerator.current_device_index()
-                    replica_executor = ThreadPoolExecutor(
-                        max_workers=len(self._main_channels),
-                        thread_name_prefix="minicpmo-replica",
-                        initializer=torch.accelerator.set_device_index,
-                        initargs=(device_index,),
-                    )
-                else:
-                    replica_executor = ThreadPoolExecutor(
-                        max_workers=len(self._main_channels),
-                        thread_name_prefix="minicpmo-replica",
-                    )
-                self._replica_executor = resources.enter_context(replica_executor)
+            paths = self.thinker.encoder_endpoints
+            self._client = EncoderClient(
+                vc.model_config,
+                paths,
+                module=f"{__package__}.encoder_engine",
+                options={} if paths else _encoder_options(vc, self.thinker.encoder_config),
+                device=self.device,
+                timeout_s=timeout_s,
+                background=tp_group is None and bool(self._vision_prefetch_workers),
+                endpoint_type=_Endpoint,
+                tp_group=tp_group,
+            )
+            resources.callback(self._client.close)
+            self._batch_audio = all(self._client.capabilities)
+            self._init_vision(vc.model_config.dtype, background=bool(self._client.early), resources=resources)
+            if tp_group is None and len(self._client.main) > 1:
+                self._replica_executor = resources.enter_context(
+                    create_replica_executor(self.device, len(self._client.main), thread_name_prefix="minicpmo-replica")
+                )
             if self.pipelines_audio:
                 self._audio_budget = self.thinker.encoder_config.get(
                     "max_num_batched_tokens", _DEFAULT_ENCODER_TOKEN_BUDGET
@@ -251,21 +179,11 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 )
             # Registered last so teardown interrupts blocked RPCs before joining
             # worker threads, stopping the encoder child, and freeing IPC memory.
-            if client is not None:
-                resources.callback(client.interrupt)
+            resources.callback(self._client.interrupt)
             self._finalize = weakref.finalize(self, resources.pop_all().close)
 
     def close(self):
         self._finalize()
-
-    @staticmethod
-    def _owner_index(session_id, count: int) -> int:
-        if isinstance(session_id, int):
-            return session_id % count
-        return zlib.crc32(str(session_id).encode()) % count
-
-    def _owner(self, session_id):
-        return self._main_channels[self._owner_index(session_id, len(self._main_channels))]
 
     def _init_vision(self, dtype: torch.dtype, *, background: bool, resources: ExitStack) -> None:
         self._vision_queue: list[_PendingFrame] = []
@@ -376,36 +294,19 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
 
     def _stage_audio_embeddings_batch(self, requests, *, streams=None):
         del streams
-        endpoints = getattr(self.thinker, "encoder_endpoints", ())
-        if len(endpoints) <= 1 or len(requests) <= 1:
-            return self._encode_audio_requests(requests)
-        groups: dict[int, list[int]] = {}
-        for i, req in enumerate(requests):
-            sid = None if req.state is None else req.state.session_id
-            groups.setdefault(self._owner_index(sid, len(endpoints)), []).append(i)
-        if len(groups) <= 1:
-            return self._encode_audio_requests(requests)
-        results: list[torch.Tensor | None] = [None] * len(requests)
-        futures = {}
-        if self._replica_executor is not None:
-            for owner, indices in groups.items():
-                futures[owner] = self._replica_executor.submit(
-                    self._encode_audio_requests, [requests[i] for i in indices]
-                )
-        for owner, indices in groups.items():
-            try:
-                if owner in futures:
-                    embeds = futures[owner].result()
-                else:
-                    embeds = self._encode_audio_requests([requests[i] for i in indices])
-            except EncoderRequestError as exc:
-                for i in indices:
-                    if (state := requests[i].state) is not None:
-                        state.encoder_error = str(exc)
-                continue
-            for i, embed in zip(indices, embeds, strict=True):
-                results[i] = embed
-        return results
+
+        def mark_error(indices: list[int], exc: EncoderRequestError) -> None:
+            for i in indices:
+                if (state := requests[i].state) is not None:
+                    state.encoder_error = str(exc)
+
+        return self._client.map_by_owner(
+            requests,
+            lambda req: None if req.state is None else req.state.session_id,
+            self._encode_audio_requests,
+            executor=self._replica_executor,
+            on_error=mark_error,
+        )
 
     def _stage_ref_audio_embeddings(self, ref_audio, *, state=None):
         del state
@@ -418,28 +319,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
     def multimodal_embeddings(self, inputs):
         return self._call("multimodal", inputs)
 
-    def _route(self, operation, payload, early):
-        if operation != "audio":
-            pool = self._early_channels if early else self._main_channels
-            if len(pool) == 1:
-                return pool[0].call(operation, payload)
-            if early:
-                start = self._prefetch_cursor
-                self._prefetch_cursor = (start + 1) % len(pool)
-            else:
-                start = self._stateless_cursor
-                self._stateless_cursor = (start + 1) % len(pool)
-            candidates = pool[start:] + pool[:start]
-            now = time.monotonic()
-            ordered = [ep for ep in candidates if now >= ep.retry_after] + [
-                ep for ep in candidates if now < ep.retry_after
-            ]
-            for endpoint in ordered[:-1]:
-                try:
-                    return endpoint.call(operation, payload)
-                except (OSError, EOFError):
-                    continue
-            return ordered[-1].call(operation, payload)
+    def _call_audio(self, payload):
         # Only the foreground can start a session. A reused ID must follow
         # its old release on the wire, even if the endpoint is currently idle.
         for session_id, index, _ in payload:
@@ -450,36 +330,12 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                     release.result()
         if not payload:
             return []
-        return self._owner(payload[0][0]).call(operation, payload)
+        return self._client.owner(payload[0][0]).call("audio", payload)
 
     def _call(self, operation, payload, *, early=False):
-        group = self._tp
-        packet = None
-        if group is None or group.is_first_rank:
-            try:
-                result = self._route(operation, payload, early)
-                if group is None:
-                    return result
-                leaves, spec = tree_flatten(result)
-                packet = {"layout": spec, **{str(i): leaf for i, leaf in enumerate(leaves)}}
-            except Exception as exc:
-                if group is None:
-                    if isinstance(exc, EncoderRequestError):
-                        raise
-                    if isinstance(exc, (OSError, EOFError, ValueError, RuntimeError)):
-                        raise EncoderRequestError(_client_safe_error(exc)) from exc
-                    raise
-                message = str(exc) if isinstance(exc, EncoderRequestError) else _client_safe_error(exc)
-                packet = {
-                    "error": message,
-                    "rejected": isinstance(exc, EncoderBatchRejectedError),
-                }
-        packet = group.broadcast_tensor_dict(packet)
-        if "error" in packet:
-            error = EncoderBatchRejectedError if packet["rejected"] else EncoderRequestError
-            raise error(packet["error"])
-        spec = packet.pop("layout")
-        return tree_unflatten([packet[str(i)] for i in range(len(packet))], spec)
+        if operation != "audio":
+            return self._client.call_stateless(operation, payload, early=early)
+        return self._client.execute(lambda: self._call_audio(payload))
 
     def _vision_status(self, key, frames) -> tuple[bool, bool]:
         """Return whether audio may start and whether vision needs no further deferral."""
@@ -648,9 +504,9 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         pending = self._pending_audio.pop(session_id, None)
         if pending is not None:
             pending.result.cancel()
-        if not self._main_channels:
+        if not self._client.main:
             return
-        owner = self._owner(session_id)
+        owner = self._client.owner(session_id)
         if self._audio_executor is None:
             owner.release(session_id)
             return

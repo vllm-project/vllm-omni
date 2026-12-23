@@ -1,22 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Lifecycle of a managed encoder child and its ordered RPC connections."""
+"""Lifecycle, TP broadcast, and multi-replica routing for independent encoder engines."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import subprocess
 import sys
 import time
+import zlib
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from threading import Lock
+from typing import Any
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_unflatten
 from vllm.logger import init_logger
 
+from .errors import EncoderBatchRejectedError, EncoderRequestError
 from .transport import (
     DEFAULT_RPC_TIMEOUT_S,
     EncoderChannel,
@@ -31,6 +38,71 @@ logger = init_logger(__name__)
 STARTUP_TIMEOUT_S = 600
 FAILOVER_COOLDOWN_S = 1.0
 IPC_REOPEN_BUDGET = 1
+
+_ALLOWED_ENCODER_CONFIG_KEYS = frozenset(
+    {"max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization", "ec_transfer_config"}
+)
+
+
+def validate_encoder_config(config: Any) -> None:
+    """Validate generic options for launching a managed V1 encoder process."""
+    if not isinstance(config, dict):
+        raise ValueError("duplex_encoder_config must be an object")
+    if unknown := config.keys() - _ALLOWED_ENCODER_CONFIG_KEYS:
+        raise ValueError(f"Unsupported duplex_encoder_config options: {sorted(unknown)}")
+    for key in ("max_num_seqs", "max_num_batched_tokens"):
+        if key in config and (type(config[key]) is not int or config[key] <= 0):
+            raise ValueError(f"duplex_encoder_config.{key} must be a positive integer")
+    if "gpu_memory_utilization" in config:
+        fraction = config["gpu_memory_utilization"]
+        if type(fraction) not in (int, float) or not 0 < fraction <= 1:
+            raise ValueError("duplex_encoder_config.gpu_memory_utilization must be in (0, 1]")
+    if "ec_transfer_config" in config and not isinstance(config["ec_transfer_config"], dict):
+        raise ValueError("duplex_encoder_config.ec_transfer_config must be an object")
+
+
+def parse_encoder_rpc_timeout(
+    additional_config: Mapping[str, Any] | None,
+    *,
+    key: str = "duplex_encoder_rpc_timeout_s",
+    default: float = DEFAULT_RPC_TIMEOUT_S,
+) -> float:
+    """Read and validate the per-RPC deadline for encoder requests."""
+    timeout_s = (additional_config or {}).get(key, default)
+    if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError(f"{key} must be a finite positive number")
+    return float(timeout_s)
+
+
+def client_safe_error(exc: Exception) -> str:
+    """Keep private local paths in server logs instead of returning them to callers."""
+    if isinstance(exc, TimeoutError):
+        return "Encoder RPC timed out"
+    if isinstance(exc, OSError):
+        logger.error("Encoder transport failed: %s", exc)
+        if exc.filename is not None or exc.filename2 is not None:
+            return f"Encoder transport failed: {exc.strerror}" if exc.strerror else "Encoder transport failed"
+        return str(exc) or "Encoder transport failed"
+    return str(exc) or type(exc).__name__
+
+
+def create_replica_executor(
+    device: torch.device | str,
+    max_workers: int,
+    *,
+    thread_name_prefix: str = "ec-replica",
+) -> ThreadPoolExecutor:
+    """Create a thread pool with CUDA device affinity for concurrent replica fan-out."""
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        device_index = dev.index if dev.index is not None else torch.accelerator.current_device_index()
+        return ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix=thread_name_prefix,
+            initializer=torch.accelerator.set_device_index,
+            initargs=(device_index,),
+        )
+    return ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
 
 
 @contextmanager
@@ -201,9 +273,14 @@ class EncoderEndpoint:
             self.retry_after = time.monotonic() + FAILOVER_COOLDOWN_S
             logger.warning("Encoder notification failed", exc_info=True)
 
+    def release(self, session_id: Any) -> None:
+        """Notify the server to discard state scoped to *session_id*."""
+        with self.lock:
+            self._notify(("release", session_id))
+
 
 class EncoderClient:
-    """Own the connections and any colocated process and exported IPC buffers."""
+    """Own connections, colocated process, TP broadcast, and multi-replica routing."""
 
     def __init__(
         self,
@@ -212,30 +289,158 @@ class EncoderClient:
         *,
         module: str,
         options: dict,
-        device: torch.device,
-        timeout_s: float,
-        background: bool,
+        device: torch.device | str,
+        timeout_s: float = DEFAULT_RPC_TIMEOUT_S,
+        background: bool = False,
         endpoint_type: type[EncoderEndpoint] = EncoderEndpoint,
+        tp_group: Any = None,
     ) -> None:
+        self.tp_group = tp_group
+        self.endpoint_count = len(paths) if paths else 1
         self.main: list[EncoderEndpoint] = []
         self.early: list[EncoderEndpoint] = []
+        self.capabilities: tuple[object, ...] = ()
+        self._stateless_cursor = 0
+        self._prefetch_cursor = 0
+        self._resources = ExitStack()
+        dev = torch.device(device)
+        error: str | None = None
         with ExitStack() as resources:
-            ipc = None
-            if not paths:
-                if "ec_transfer_config" not in options:
-                    ipc = resources.enter_context(ExitStack())
-                paths = (resources.enter_context(launch_local_encoder(mc, options, module)),)
-            for path in paths:
-                for pool in (self.main, self.early) if background else (self.main,):
-                    endpoint = endpoint_type(path, mc, timeout_s)
-                    resources.callback(endpoint.close)
-                    if ipc is not None:
-                        reopened = endpoint.enable_ipc(ipc, device)
-                        if reopened is not None:
-                            endpoint.capabilities = reopened
-                    pool.append(endpoint)
-                logger.info("Connected to encoder engine at %s", path)
+            try:
+                if tp_group is None or tp_group.is_first_rank:
+                    ipc = None
+                    resolved_paths = paths
+                    if not resolved_paths:
+                        if "ec_transfer_config" not in options:
+                            ipc = resources.enter_context(ExitStack())
+                        resolved_paths = (resources.enter_context(launch_local_encoder(mc, options, module)),)
+                    for path in resolved_paths:
+                        for pool in (self.main, self.early) if background else (self.main,):
+                            endpoint = endpoint_type(path, mc, timeout_s)
+                            resources.callback(endpoint.close)
+                            if ipc is not None:
+                                reopened = endpoint.enable_ipc(ipc, dev)
+                                if reopened is not None:
+                                    endpoint.capabilities = reopened
+                            pool.append(endpoint)
+                        logger.info("Connected to encoder engine at %s", path)
+                    self.capabilities = tuple(ep.capabilities for ep in self.main)
+            except Exception as exc:  # noqa: BLE001
+                if tp_group is None:
+                    raise
+                error = str(exc) or type(exc).__name__
+            if tp_group is not None:
+                error, self.capabilities = tp_group.broadcast_object((error, self.capabilities))
+                if error is not None:
+                    raise RuntimeError(f"Encoder connection failed: {error}")
             self._resources = resources.pop_all()
+
+    @staticmethod
+    def owner_index(session_id: Any, count: int) -> int:
+        if isinstance(session_id, int):
+            return session_id % count
+        return zlib.crc32(str(session_id).encode()) % count
+
+    def owner(self, session_id: Any) -> EncoderEndpoint:
+        return self.main[self.owner_index(session_id, len(self.main))]
+
+    def group_by_owner(self, items: Sequence[Any], key_fn: Callable[[Any], Any]) -> dict[int, list[int]]:
+        groups: dict[int, list[int]] = {}
+        for i, item in enumerate(items):
+            groups.setdefault(self.owner_index(key_fn(item), self.endpoint_count), []).append(i)
+        return groups
+
+    def route_stateless(self, operation: str, payload: Any, *, early: bool = False) -> Any:
+        pool = self.early if early else self.main
+        if len(pool) == 1:
+            return pool[0].call(operation, payload)
+        if early:
+            start = self._prefetch_cursor
+            self._prefetch_cursor = (start + 1) % len(pool)
+        else:
+            start = self._stateless_cursor
+            self._stateless_cursor = (start + 1) % len(pool)
+        candidates = pool[start:] + pool[:start]
+        now = time.monotonic()
+        ordered = [ep for ep in candidates if now >= ep.retry_after] + [ep for ep in candidates if now < ep.retry_after]
+        for endpoint in ordered[:-1]:
+            try:
+                return endpoint.call(operation, payload)
+            except (OSError, EOFError):
+                continue
+        return ordered[-1].call(operation, payload)
+
+    def execute(self, fn: Callable[[], Any]) -> Any:
+        """Run *fn* on TP rank 0 (or locally), sanitize transport errors, and broadcast results."""
+        group = self.tp_group
+        packet: dict[str, Any] | None = None
+        if group is None or group.is_first_rank:
+            try:
+                result = fn()
+                if group is None:
+                    return result
+                leaves, spec = tree_flatten(result)
+                packet = {"layout": spec, **{str(i): leaf for i, leaf in enumerate(leaves)}}
+            except Exception as exc:  # noqa: BLE001
+                if group is None:
+                    if isinstance(exc, EncoderRequestError):
+                        raise
+                    if isinstance(exc, (OSError, EOFError, ValueError, RuntimeError)):
+                        raise EncoderRequestError(client_safe_error(exc)) from exc
+                    raise
+                message = str(exc) if isinstance(exc, EncoderRequestError) else client_safe_error(exc)
+                packet = {
+                    "error": message,
+                    "rejected": isinstance(exc, EncoderBatchRejectedError),
+                }
+        packet = group.broadcast_tensor_dict(packet)
+        assert packet is not None
+        if "error" in packet:
+            error_cls = EncoderBatchRejectedError if packet["rejected"] else EncoderRequestError
+            raise error_cls(packet["error"])
+        spec = packet.pop("layout")
+        return tree_unflatten([packet[str(i)] for i in range(len(packet))], spec)
+
+    def call_stateless(self, operation: str, payload: Any, *, early: bool = False) -> Any:
+        return self.execute(lambda: self.route_stateless(operation, payload, early=early))
+
+    def call_stateful(self, session_id: Any, operation: str, payload: Any) -> Any:
+        return self.execute(lambda: self.owner(session_id).call(operation, payload))
+
+    def map_by_owner(
+        self,
+        items: Sequence[Any],
+        key_fn: Callable[[Any], Any],
+        worker_fn: Callable[[list[Any]], list[Any]],
+        *,
+        executor: ThreadPoolExecutor | None = None,
+        on_error: Callable[[list[int], EncoderRequestError], None] | None = None,
+    ) -> list[Any]:
+        """Partition *items* by owning replica, run concurrently when safe, and reassemble in order."""
+        if self.endpoint_count <= 1 or len(items) <= 1:
+            return worker_fn(list(items))
+        groups = self.group_by_owner(items, key_fn)
+        if len(groups) <= 1:
+            return worker_fn(list(items))
+        results: list[Any] = [None] * len(items)
+        futures: dict[int, Future[list[Any]]] = {}
+        if executor is not None and self.tp_group is None:
+            for owner, indices in groups.items():
+                futures[owner] = executor.submit(worker_fn, [items[i] for i in indices])
+        for owner, indices in groups.items():
+            try:
+                if owner in futures:
+                    outputs = futures[owner].result()
+                else:
+                    outputs = worker_fn([items[i] for i in indices])
+            except EncoderRequestError as exc:
+                if on_error is None:
+                    raise
+                on_error(indices, exc)
+                continue
+            for i, out in zip(indices, outputs, strict=True):
+                results[i] = out
+        return results
 
     def interrupt(self) -> None:
         """Wake blocked calls before the model joins its worker threads."""

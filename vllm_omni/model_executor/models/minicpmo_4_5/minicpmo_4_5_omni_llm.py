@@ -3387,7 +3387,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
                 raise ValueError(
                     "duplex_encoder_config requires a single-rank Thinker without duplex_encoder_endpoints"
                 )
-            from .duplex.encoder_client import validate_encoder_config
+            from vllm_omni.distributed.ec_transfer.client import validate_encoder_config
 
             validate_encoder_config(self.encoder_config)
         if endpoints is not None:

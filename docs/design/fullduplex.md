@@ -80,11 +80,12 @@ cannot silently pair different checkpoints.
 
 The internal `distributed/ec_transfer` package (peer to `distributed/kv_transfer`
 and `distributed/omni_connectors`) owns the ordered socket and tensor transport,
-managed process lifetime, Unix-socket server (`EncoderServer`), composing
-`EncoderIPCConnector` and V1 request loop. The model supplies its child entry
-point, handshake capabilities, optional per-connection payload scoping, tensor
-layout, row estimates, session cleanup and batching policy. The shared
-transport treats the operation and model metadata as opaque.
+managed process lifetime, TP rank-0 broadcast and error sanitization, multi-replica
+routing/failover, Unix-socket server (`EncoderServer` / `serve_encoder_engine`),
+composing `EncoderIPCConnector`, and V1 request loop. The model supplies its child
+entry point, tower options, handshake capabilities, optional per-connection payload
+scoping, tensor layout, row estimates, session history checks, and batching policy.
+The shared transport treats the operation and model metadata as opaque.
 
 Each encoder runs
 vLLM V1's encoder-only EngineCore, scheduler, MMEncoderModelRunner and

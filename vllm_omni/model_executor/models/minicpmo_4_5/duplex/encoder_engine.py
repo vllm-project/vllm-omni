@@ -5,36 +5,23 @@
 from __future__ import annotations
 
 import argparse
-import json
-import signal
-import socket
-from contextlib import ExitStack
-from pathlib import Path
 from time import monotonic_ns
 from types import SimpleNamespace
-from typing import cast
 
 import torch
 from torch.utils._pytree import tree_map_only
 from transformers import BatchFeature
 from vllm.config import ECTransferConfig
-from vllm.distributed.ec_transfer import get_ec_transfer
 from vllm.logger import init_logger
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.request import Request
 
-from vllm_omni.distributed.ec_transfer.connector import EncoderIPCConnector, wrap_ec_transfer_config
 from vllm_omni.distributed.ec_transfer.engine import EncoderWork
-from vllm_omni.distributed.ec_transfer.server import EncoderServer
-from vllm_omni.distributed.ec_transfer.transport import (
-    check_socket_directory,
-    ec_temp_dir,
-    pack_embeddings,
-)
+from vllm_omni.distributed.ec_transfer.server import add_encoder_server_args, serve_encoder_engine
+from vllm_omni.distributed.ec_transfer.transport import pack_embeddings
 from vllm_omni.engine.arg_utils import OmniEngineArgs
-from vllm_omni.engine.stage_init_utils import set_death_signal
 
 from ..config import patch_minicpmo_remote_config
 from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration
@@ -253,20 +240,11 @@ def _create_engine(args, transfer: ECTransferConfig) -> EngineCore:
 
 
 def _parse_args():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", required=True)
-    address = parser.add_mutually_exclusive_group(required=True)
-    address.add_argument("--socket-path", type=Path)
-    address.add_argument("--control-fd", type=int, help=argparse.SUPPRESS)
-    parser.add_argument("--revision")
-    parser.add_argument("--trust-remote-code", action="store_true")
-    parser.add_argument("--dtype", default="auto")
-    parser.add_argument("--gpu-memory-utilization", type=float, default=0.2)
-    parser.add_argument("--max-num-seqs", type=int, default=16)
-    parser.add_argument("--max-num-batched-tokens", type=int, default=_DEFAULT_ENCODER_TOKEN_BUDGET)
-    parser.add_argument("--ec-transfer-config", type=json.loads)
+    parser = add_encoder_server_args(
+        argparse.ArgumentParser(description=__doc__),
+        default_max_num_batched_tokens=_DEFAULT_ENCODER_TOKEN_BUDGET,
+    )
     parser.add_argument("--vision-resampler-max-frames", type=int, help=argparse.SUPPRESS)
-    parser.add_argument("--hf-overrides", type=json.loads, default={}, help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -281,37 +259,7 @@ def main() -> None:
     )
     if not transfer.is_encode_only or transfer.ec_connector != "ECExampleConnector":
         raise ValueError("MiniCPM-o requires an ECExampleConnector ec_producer")
-    ipc = args.control_fd is not None and args.ec_transfer_config is None
-    root = transfer.ec_connector_extra_config.get("shared_storage_path")
-    with ExitStack() as resources:
-        directory = resources.enter_context(ec_temp_dir(root))
-        owner = None
-        if args.control_fd is not None:
-            set_death_signal(signal.SIGTERM)
-            owner = resources.enter_context(socket.socket(fileno=args.control_fd))
-            path = Path(directory).absolute() / "encoder.sock"
-        else:
-            path = args.socket_path.absolute()
-        check_socket_directory(path)
-        signal.signal(signal.SIGTERM, signal.default_int_handler)
-        transfer.ec_connector_extra_config["shared_storage_path"] = directory
-        transfer = wrap_ec_transfer_config(transfer)
-        try:
-            engine = _create_engine(args, transfer)
-        except KeyboardInterrupt:
-            return
-        try:
-            with EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
-                connector = cast(EncoderIPCConnector, get_ec_transfer())
-                connector.pending_by_key = server.model.pending_by_key
-                try:
-                    server.run(owner)
-                except KeyboardInterrupt:
-                    pass
-                finally:
-                    path.unlink(missing_ok=True)
-        finally:
-            engine.shutdown()
+    serve_encoder_engine(args, _create_engine, transfer=transfer)
 
 
 if __name__ == "__main__":

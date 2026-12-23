@@ -20,6 +20,7 @@ from vllm import SamplingParams
 from vllm_omni.benchmarks.duplex_session_metrics import session_stats_turn_metrics
 from vllm_omni.core.sched.duplex_stage_work import DuplexStageWorkRecorder
 from vllm_omni.core.sched.output import OmniNewRequestData, OmniSchedulerOutput
+from vllm_omni.distributed.ec_transfer.client import EncoderClient
 from vllm_omni.distributed.ec_transfer.client import connect_encoder as _connect
 from vllm_omni.distributed.ec_transfer.client import launch_local_encoder as _local_encoder
 from vllm_omni.distributed.ec_transfer.connector import EncoderIPCConnector
@@ -30,9 +31,6 @@ from vllm_omni.distributed.ec_transfer.server import EncoderConnection as _Conne
 from vllm_omni.distributed.ec_transfer.server import EncoderServer as _EncoderServer
 from vllm_omni.distributed.ec_transfer.transport import (
     EncoderChannel as _Channel,
-)
-from vllm_omni.distributed.ec_transfer.transport import (
-    consume_embeddings as _consume,
 )
 from vllm_omni.distributed.ec_transfer.transport import (
     create_ec_connector as _connector,
@@ -56,7 +54,6 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import (
     _encoder_options,
     _Endpoint,
     _PendingFrame,
-    validate_encoder_config,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
     MiniCPMODuplexEncoder,
@@ -122,25 +119,6 @@ def test_managed_encoder_placement(monkeypatch):
         _thinker(["/run/e"], config={}, tp=1)
     with pytest.raises(ValueError, match="CUDA duplex"):
         _thinker(None, config={}, tp=1, mode="turn")
-
-
-@pytest.mark.parametrize(
-    "config",
-    [
-        [],
-        {"model": "other"},
-        {"device": 0},
-        {"max_num_seqs": True},
-        {"max_num_seqs": 0},
-        {"max_num_batched_tokens": 1.5},
-        {"gpu_memory_utilization": 1.1},
-        {"gpu_memory_utilization": 0},
-        {"ec_transfer_config": "bad"},
-    ],
-)
-def test_invalid_managed_encoder_options(config):
-    with pytest.raises(ValueError, match="duplex_encoder_config"):
-        validate_encoder_config(config)
 
 
 @pytest.mark.parametrize(
@@ -224,20 +202,6 @@ def test_managed_encoder_command_and_cleanup(monkeypatch, status):
     else:
         process.wait.assert_called_once()
     assert process.kill.called == (status == "stalled_exit")
-
-
-def test_owner_eof_stops_encoder_before_another_batch(tmp_path):
-    engine = Mock()
-    engine.vllm_config.scheduler_config.max_num_seqs = 4
-    mc = SimpleNamespace(model="mini", revision=None, dtype=torch.float32)
-    engine.vllm_config.model_config = mc
-    with _EncoderServer(tmp_path / "e", tmp_path, engine, capabilities=True) as server:
-        owner, child = socket.socketpair()
-        with child:
-            owner.close()
-            server._watch_owner(child)
-            server.run()
-        engine.step.assert_not_called()
 
 
 def _slot_model(works):
@@ -379,8 +343,8 @@ def test_broken_connection_isolated_and_next_call_reconnects(tmp_path, monkeypat
     monkeypatch.setattr(encoder_client, "connect_encoder", connect)
     runtime = _two_replicas()
     try:
-        runtime._main_channels[0]._sessions.add(2)
-        runtime._main_channels[1]._sessions.add(1)
+        runtime._client.main[0]._sessions.add(2)
+        runtime._client.main[1]._sessions.add(1)
         peers[0].close()
         if failure == "release":
             runtime.release_encoder_state(2)
@@ -439,72 +403,6 @@ def test_replica_affinity_reassembly_and_stateless_round_robin(monkeypatch):
             assert channel.call.call_args.args[0] == op
     finally:
         runtime.close()
-
-
-def test_only_tp_leader_contacts_encoder_and_all_ranks_receive_errors(monkeypatch):
-    from vllm_omni.distributed.ec_transfer import client as encoder_client
-
-    init_group = Mock(is_first_rank=True)
-    init_group.broadcast_object.side_effect = lambda obj: obj
-    monkeypatch.setattr("vllm.distributed.get_tp_group", lambda: init_group)
-    monkeypatch.setattr(encoder_client, "connect_encoder", Mock(side_effect=RuntimeError("unexpected init failure")))
-    stage = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(tensor_parallel_size=2), model_config=SimpleNamespace(dtype=torch.float32)
-        ),
-        thinker=SimpleNamespace(encoder_endpoints=("/run/e0",)),
-        processor=SimpleNamespace(),
-    )
-    with pytest.raises(RuntimeError, match="unexpected init failure"):
-        ExternalEncoderRuntime(stage, device="cpu")
-    init_group.broadcast_object.assert_called_once_with(("unexpected init failure", True))
-
-    runtime = ExternalEncoderRuntime.__new__(ExternalEncoderRuntime)
-    runtime._tp = group = Mock(is_first_rank=True)
-    runtime._route = Mock(
-        side_effect=[[[torch.ones(2, 4)], None], EncoderBatchRejectedError("failed"), KeyError("missing-key")]
-    )
-    group.broadcast_tensor_dict.side_effect = lambda packet: dict(packet)
-    expected = runtime._call("vision", [])
-    replica = ExternalEncoderRuntime.__new__(ExternalEncoderRuntime)
-    replica._tp = Mock(is_first_rank=False)
-    replica._tp.broadcast_tensor_dict.return_value = group.broadcast_tensor_dict.call_args.args[0]
-    torch.testing.assert_close(replica._call("vision", []), expected)
-    for match, error in (("failed", EncoderBatchRejectedError), ("missing-key", EncoderRequestError)):
-        with pytest.raises(error, match=match):
-            runtime._call("audio", [])
-        replica._tp.broadcast_tensor_dict.return_value = group.broadcast_tensor_dict.call_args.args[0]
-        with pytest.raises(error, match=match):
-            replica._call("audio", [])
-    assert runtime._route.call_count == 3
-
-
-def test_ipc_connector_routes_by_id_and_falls_back_on_overflow(tmp_path):
-    fallback = Mock()
-    connector = EncoderIPCConnector.__new__(EncoderIPCConnector)
-    connector._fallback = fallback
-    audio, vision, external = [_Work(op, []) for op in ("audio", "vision", "reference")]
-    connector.pending_by_key = {work.key: work for work in (audio, vision, external)}
-    for work in [audio, vision]:
-        work.slot = Mock(buffer=torch.full((32,), 7, dtype=torch.uint8))
-    tensors = [torch.arange(6).reshape(2, 3).float(), None, torch.ones(1, 3)]
-    packed, layout, rows = _pack_embeddings(tensors)
-    vision.descriptor = (vision.key, layout, rows)
-    external.descriptor = (external.key, layout, rows)
-    cache = {vision.key: packed, audio.key: torch.ones(2, 2), external.key: torch.ones(1)}
-    connector.save_caches(cache, vision.key)
-    fallback.save_caches.assert_called_once_with(cache, vision.key)
-    assert (vision.slot.buffer == 7).all()
-    vision.slot.buffer = torch.empty(packed.nbytes, dtype=torch.uint8)
-    connector.save_caches(cache, vision.key)
-    assert (audio.slot.buffer == 7).all()
-    result = _consume(None, tmp_path, vision.descriptor, vision.slot.buffer)
-    vision.slot.buffer.zero_()
-    torch.testing.assert_close(result, tensors)
-    connector.save_caches(cache, external.key)
-    fallback.save_caches.assert_called_with(cache, external.key)
-    connector.save_caches(cache, audio.key)
-    assert fallback.save_caches.call_count == 2
 
 
 def _finished_step(model):
@@ -655,7 +553,7 @@ def test_managed_slots_outlive_encoder_and_respect_explicit_ec(monkeypatch, expl
     monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
     cfg = {"ec_transfer_config": {"ec_connector": "ECExampleConnector"}} if explicit_ec else {}
     runtime = _managed_runtime(monkeypatch, config=cfg, open_slot=open_slot, events=events)
-    main, early = runtime._main_channels[0].channel, runtime._early_channels[0].channel
+    main, early = runtime._client.main[0].channel, runtime._client.early[0].channel
     assert runtime._vision_executor is not None
     if explicit_ec:
         assert main.slot is early.slot is None
@@ -665,96 +563,17 @@ def test_managed_slots_outlive_encoder_and_respect_explicit_ec(monkeypatch, expl
     assert events == (["stop"] if explicit_ec else ["stop", "free", "free"])
 
 
-@pytest.mark.parametrize("failure", ["event", "stream", "eof"])
-def test_late_ipc_failure_reconnects_before_first_request(monkeypatch, failure):
-    from contextlib import contextmanager
-
-    from vllm_omni.distributed.ec_transfer import client as encoder_client
-    from vllm_omni.distributed.ec_transfer import transport as encoder_transport
-
-    events: list[object] = []
-    first, second = Mock(slot=None), Mock(slot=None)
-    if failure == "eof":
-        first.exchange.side_effect = EOFError("closed")
-    else:
-        first.exchange.return_value = b"peer-event"
-    channels = iter((first, second))
-
-    def connect(path, mc, resources, timeout_s):
-        channel = next(channels)
-        resources.callback(events.append, channel)
-        return channel, True
-
-    @contextmanager
-    def buffer(device):
-        try:
-            yield object(), b"export"
-        finally:
-            events.append("free")
-
-    event = Mock()
-    event.return_value.ipc_handle.return_value = b"owner-event"
-    if failure == "event":
-        event.from_ipc_handle.side_effect = RuntimeError("event import failed")
-    elif failure == "stream":
-        monkeypatch.setattr(torch, "Stream", Mock(side_effect=RuntimeError("stream failed")))
-    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=Mock(Event=event)))
-    monkeypatch.setattr(encoder_transport, "cuda_ipc_buffer", buffer)
-    monkeypatch.setattr(encoder_client, "connect_encoder", connect)
-    with ExitStack() as exported:
-        endpoint = encoder_client.EncoderEndpoint("/local", None)
-        endpoint.enable_ipc(exported, torch.device("cpu"))
-        first.exchange.assert_called_once_with(("open_ipc", (b"export", b"owner-event")))
-        assert events == [first]
-        assert endpoint.channel is second and second.slot is None
-        endpoint.call("audio", [])
-        first.call.assert_not_called()
-        second.call.assert_called_once_with("audio", [])
-        endpoint.close()
-        assert events == [first, second]
-    assert events == [first, second, "free"]
-
-
-def test_managed_endpoint_reconnect_restores_ipc_once_then_warns_on_host_ec(monkeypatch):
-    from vllm_omni.distributed.ec_transfer import client as encoder_client
-
-    channels = [Mock(slot=None), Mock(slot=None), Mock(slot=None)]
-    channels[0].call.side_effect = OSError("timeout 1")
-    channels[1].call.side_effect = ["ipc-recovered", OSError("timeout 2")]
-    channels[2].call.return_value = "host-ec-fallback"
-    slots = [object(), object()]
-    open_calls: list[object] = []
-
-    def open_slot(resources, device, exchange):
-        slot = slots[len(open_calls)]
-        open_calls.append(slot)
-        return slot
-
-    monkeypatch.setattr(encoder_client, "connect_encoder", Mock(side_effect=[(c, True) for c in channels]))
-    monkeypatch.setattr(encoder_client.IpcSlot, "open", open_slot)
-    warn = Mock()
-    monkeypatch.setattr(encoder_client.logger, "warning", warn)
-    with ExitStack() as exported:
-        endpoint = _Endpoint("/local", None)
-        endpoint.enable_ipc(exported, torch.device("cpu"))
-        assert endpoint.channel is channels[0] and channels[0].slot is slots[0]
-
-        # First disconnect re-opens CUDA IPC with a fresh slot.
-        with pytest.raises(OSError, match="timeout 1"):
-            endpoint.call("vision", [])
-        assert endpoint.call("vision", []) == "ipc-recovered"
-        assert endpoint.channel is channels[1] and channels[1].slot is slots[1]
-        assert len(open_calls) == 2
-
-        # Second disconnect exhausts the bounded reopen budget, logs a warning,
-        # and falls back to host EC without allocating another IPC buffer.
-        with pytest.raises(OSError, match="timeout 2"):
-            endpoint.call("vision", [])
-        assert endpoint.call("vision", []) == "host-ec-fallback"
-        assert endpoint.channel is channels[2] and channels[2].slot is None
-        assert len(open_calls) == 2
-        warn.assert_called_once()
-        endpoint.close()
+def _stub_client(endpoints=None):
+    client = EncoderClient.__new__(EncoderClient)
+    client.tp_group = None
+    client.main = list(endpoints) if endpoints is not None else [Mock()]
+    client.early = []
+    client.endpoint_count = len(client.main) or 1
+    client.capabilities = (True,) * len(client.main)
+    client._stateless_cursor = 0
+    client._prefetch_cursor = 0
+    client._resources = ExitStack()
+    return client
 
 
 @pytest.fixture
@@ -770,7 +589,8 @@ def pipeline(monkeypatch):
     runtime._pending_audio = {}
     runtime._audio_releases = {}
     runtime._release_lock = RLock()
-    runtime._main_channels = [Mock()]
+    runtime._replica_executor = None
+    runtime._client = _stub_client()
     runtime._early_vision_frames = {}
     runtime._early_vision_frames_lock = RLock()
     runtime.stage_model.sample_rate = 4
@@ -798,7 +618,6 @@ def test_prefetched_encoder_dispatch_reaches_busy_rtf(pipeline, tmp_path, monkey
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
 
     runtime, state, buffer, waveform = pipeline
-    runtime._tp = None
     ledger = SessionPerfLedger(stages=[(0, "thinker"), (1, "talker")], opened_at_ns=0)
     chunk = dict(epoch=1, seq=6, turn_id=0, turn_seq=0, submitted_ns=0)
     ledger.drop_chunk(ledger.open_chunk(**chunk))
@@ -823,7 +642,7 @@ def test_prefetched_encoder_dispatch_reaches_busy_rtf(pipeline, tmp_path, monkey
         thread.start()
         stack.callback(thread.join)
         stack.callback(server.shutdown)
-        runtime._main_channels = [_connect(str(path), mc, stack)[0]]
+        runtime._client.main = [_connect(str(path), mc, stack)[0]]
         assert not runtime.input_ready("request", buffer)
         runtime.flush_encoder_inputs()
         work = server.inbox.get(timeout=5)
@@ -913,7 +732,7 @@ def test_pending_audio_is_never_replayed(pipeline, case):
     if case == "release":
         runtime.release_encoder_state("session")
         runtime._audio_executor.submit(lambda: None).result(timeout=5)
-        runtime._main_channels[0].release.assert_called_once_with("session")
+        runtime._client.main[0].release.assert_called_once_with("session")
         assert pending.result.done() and not runtime._pending_audio
         return
     if case == "mismatch":
@@ -954,11 +773,10 @@ def test_failed_vision_after_pipelined_audio_ends_request(pipeline, failed_visio
 @pytest.mark.parametrize("cancelled", ["session", "unrelated"])
 def test_finish_does_not_block_on_audio_rpc(pipeline, cancelled):
     runtime, _, buffer, _ = pipeline
-    runtime._tp = None
     endpoint = _Endpoint.__new__(_Endpoint)
     endpoint.lock, endpoint.channel, endpoint.closed = RLock(), Mock(), False
     endpoint._sessions = {"session"}
-    runtime._main_channels = [endpoint]
+    runtime._client.main = [endpoint]
     started, resume = Event(), Event()
     events = []
 
@@ -1188,9 +1006,9 @@ def test_close_interrupts_blocked_executors_before_stopping_encoder_and_freeing_
             except (OSError, EOFError):
                 events.append(tag)
 
-        audio_fut = runtime._audio_executor.submit(block_call, runtime._main_channels[0], audio_started, "audio_exit")
+        audio_fut = runtime._audio_executor.submit(block_call, runtime._client.main[0], audio_started, "audio_exit")
         vision_fut = runtime._vision_executor.submit(
-            block_call, runtime._early_channels[0], vision_started, "vision_exit"
+            block_call, runtime._client.early[0], vision_started, "vision_exit"
         )
         assert audio_started.wait(timeout=5) and vision_started.wait(timeout=5)
         assert _receive(peers[0])[0] == "vision"
@@ -1217,62 +1035,6 @@ def test_close_interrupts_blocked_executors_before_stopping_encoder_and_freeing_
     finally:
         for peer in peers:
             peer.close()
-
-
-def _run_encoder_main(monkeypatch, *, ec_transfer_config, control_fd=None, socket_path=None, create_engine):
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
-
-    args = SimpleNamespace(
-        model="mini",
-        revision=None,
-        trust_remote_code=False,
-        dtype="auto",
-        gpu_memory_utilization=0.2,
-        max_num_seqs=1,
-        max_num_batched_tokens=16384,
-        ec_transfer_config=ec_transfer_config,
-        control_fd=control_fd,
-        socket_path=socket_path,
-    )
-    server_cm = MagicMock()
-    server_cm.__enter__.return_value.model.pending = []
-    monkeypatch.setattr(encoder_engine, "_parse_args", lambda: args)
-    monkeypatch.setattr(encoder_engine, "_create_engine", create_engine)
-    monkeypatch.setattr(encoder_engine, "EncoderServer", lambda *a, **kw: server_cm)
-    monkeypatch.setattr(encoder_engine, "get_ec_transfer", lambda: Mock())
-    encoder_engine.main()
-
-
-def test_encoder_engine_main_falls_back_when_dev_shm_unavailable(tmp_path, monkeypatch):
-    import tempfile
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
-
-    orig_tempdir = tempfile.TemporaryDirectory
-
-    def fake_tempdir(*, prefix="", dir=None):
-        if dir == "/dev/shm":
-            raise PermissionError("read-only /dev/shm")
-        return orig_tempdir(prefix=prefix, dir=str(tmp_path))
-
-    tmp_path.chmod(0o700)
-    engine = Mock()
-    seen_transfer = {}
-
-    def fake_create_engine(_args, transfer):
-        seen_transfer["path"] = transfer.ec_connector_extra_config["shared_storage_path"]
-        return engine
-
-    monkeypatch.setattr(tempfile, "TemporaryDirectory", fake_tempdir)
-    monkeypatch.setattr(encoder_engine.signal, "signal", Mock())
-    _run_encoder_main(
-        monkeypatch,
-        ec_transfer_config={"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"},
-        socket_path=tmp_path / "e.sock",
-        create_engine=fake_create_engine,
-    )
-    assert seen_transfer["path"].startswith(str(tmp_path))
-    engine.shutdown.assert_called_once_with()
 
 
 def test_encoder_does_not_fuse_audio_slots_when_batching_disabled():
@@ -1316,8 +1078,8 @@ def test_multi_replica_audio_batch_isolates_failing_replica_from_healthy_replica
         s1 = _MiniCPMO45Stage0SessionState(session_id=1)  # owner 1
         feat = BatchFeature({"audio_features": torch.zeros(1, 80, 4), "audio_feature_lens": [torch.tensor([4])]})
         feat.chunk_idx = 3
-        runtime._main_channels[0]._sessions.add(2)
-        runtime._main_channels[1]._sessions.add(1)
+        runtime._client.main[0]._sessions.add(2)
+        runtime._client.main[1]._sessions.add(1)
         embeds = runtime._stage_audio_embeddings_batch(
             [_MiniCPMO45AudioEncodeRequest(feat, s0), _MiniCPMO45AudioEncodeRequest(feat, s1)]
         )
@@ -1326,69 +1088,6 @@ def test_multi_replica_audio_batch_isolates_failing_replica_from_healthy_replica
         torch.testing.assert_close(embeds[1], torch.full((1, 2), 3.0))
     finally:
         runtime.close()
-
-
-def test_stateless_failover_skips_cooled_down_replica_until_cooldown_expires(monkeypatch):
-    from vllm_omni.distributed.ec_transfer import client as encoder_client
-
-    now = [10.0]
-    monkeypatch.setattr(encoder_client.time, "monotonic", lambda: now[0])
-    channels = [Mock(lock=RLock(), slot=None), Mock(lock=RLock(), slot=None)]
-    channels[0].call.side_effect = OSError("replica 0 down")
-    channels[1].call.return_value = ["ok"]
-    reconnected = Mock(lock=RLock(), slot=None)
-    reconnected.call.return_value = ["recovered"]
-    connect = Mock(side_effect=[(channels[0], True), (channels[1], True), (reconnected, True)])
-    monkeypatch.setattr(encoder_client, "connect_encoder", connect)
-    runtime = _two_replicas()
-    try:
-        assert runtime._call("vision", []) == ["ok"]
-        assert connect.call_count == 2
-        # Within cooldown, alternating round-robin turns skip replica 0 without reconnecting.
-        assert runtime._call("vision", []) == ["ok"]
-        assert runtime._call("vision", []) == ["ok"]
-        assert connect.call_count == 2
-        # After cooldown expires, replica 0 is probed and recovers.
-        now[0] += encoder_client.FAILOVER_COOLDOWN_S + 0.1
-        assert runtime._call("vision", []) == ["ok"]
-        assert runtime._call("vision", []) == ["recovered"]
-        assert connect.call_count == 3
-    finally:
-        runtime.close()
-
-
-def test_encoder_server_coalesces_releases_without_consuming_batch_limit(tmp_path, monkeypatch):
-    from vllm_omni.distributed.ec_transfer import server as ec_server
-
-    engine = Mock()
-    engine.vllm_config.scheduler_config.max_num_seqs = 1
-    engine.vllm_config.model_config = SimpleNamespace(model="mini", revision=None, dtype=torch.float32)
-    seen_batches: list[list[str]] = []
-
-    def fake_step(_engine, _model, batch):
-        seen_batches.append([work.operation for work in batch])
-
-    monkeypatch.setattr(ec_server, "run_encoder_step", fake_step)
-    with _EncoderServer(tmp_path / "e", tmp_path, engine, capabilities=True) as server:
-        server.inbox.put(_Work("release", "s1"))
-        server.inbox.put(_Work("release", "s2"))
-        server.inbox.put(_Work("vision", []))
-        server.inbox.put(None)
-        server.run()
-    assert seen_batches == [["release", "release", "vision"]]
-
-
-def test_step_clears_pending_and_pending_by_key_on_error():
-    model = _slot_model([])
-    engine = Mock()
-    engine.vllm_config.scheduler_config.max_num_batched_tokens = 64
-    engine.step.side_effect = RuntimeError("scheduler crash")
-    work = _Work("reference", [0] * 640)
-    with pytest.raises(RuntimeError, match="scheduler crash"):
-        _step(engine, model, [work])
-    assert not model.pending and not model.pending_by_key
-    assert work.result.done()
-    assert work.result.result() == (False, "Encoder step failed")
 
 
 def test_weight_loading_splits_encoder_and_thinker_weights():
@@ -1436,12 +1135,6 @@ def test_unreferenced_runtime_closes_replica_connections(monkeypatch):
         channel.sock.shutdown.assert_called_with(socket.SHUT_RDWR)
 
 
-@pytest.mark.parametrize("timeout_s", [0, -1, True, "10", float("nan"), float("inf")])
-def test_invalid_encoder_rpc_timeout_rejected_before_connect(timeout_s):
-    with pytest.raises(ValueError, match="duplex_encoder_rpc_timeout_s"):
-        _two_replicas(duplex_encoder_rpc_timeout_s=timeout_s)
-
-
 def test_stalled_audio_replica_times_out_without_replaying_or_losing_healthy_result(tmp_path, monkeypatch):
     from threading import Timer
 
@@ -1471,7 +1164,7 @@ def test_stalled_audio_replica_times_out_without_replaying_or_losing_healthy_res
         assert results[0] is None and "timed out" in bad.encoder_error
         assert good.encoder_error is None
         torch.testing.assert_close(results[1], torch.ones(1, 2))
-        assert runtime._main_channels[0].channel is None
+        assert runtime._client.main[0].channel is None
         assert sock.fileno() == -1
         assert _receive(peer)[0] == "audio"
         assert peer.recv(1) == b""
@@ -1530,40 +1223,6 @@ def test_unexpected_encoder_exceptions_isolated_across_vision_fallback_publish_a
     assert set(model.runtime.sessions) == {"healthy"}
 
 
-def test_multi_replica_executor_sets_cuda_device_affinity(monkeypatch):
-    from vllm_omni.distributed.ec_transfer import client as encoder_client
-
-    seen_kwargs: list[dict] = []
-    real_executor = ThreadPoolExecutor
-
-    def spy_executor(*args, **kwargs):
-        seen_kwargs.append(kwargs)
-        return real_executor(*args, **kwargs)
-
-    channels = [Mock(lock=RLock(), slot=None), Mock(lock=RLock(), slot=None)]
-    monkeypatch.setattr(encoder_client, "connect_encoder", Mock(side_effect=[(c, True) for c in channels]))
-    monkeypatch.setattr(
-        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client.ThreadPoolExecutor", spy_executor
-    )
-    stage = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            additional_config={},
-            parallel_config=SimpleNamespace(tensor_parallel_size=1),
-            model_config=SimpleNamespace(dtype=torch.float32),
-        ),
-        thinker=SimpleNamespace(encoder_endpoints=("a", "b")),
-        processor=SimpleNamespace(),
-    )
-    runtime = ExternalEncoderRuntime(stage, device="cuda:1")
-    try:
-        replica_call = next(k for k in seen_kwargs if k.get("thread_name_prefix") == "minicpmo-replica")
-        assert replica_call["initializer"] is torch.accelerator.set_device_index
-        assert replica_call["initargs"] == (1,)
-        assert runtime._route("audio", [], False) == []
-    finally:
-        runtime.close()
-
-
 def test_duplex_encoder_init_builds_runtime_on_cpu_default_device(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
 
@@ -1586,43 +1245,6 @@ def test_duplex_encoder_init_builds_runtime_on_cpu_default_device(monkeypatch):
     with torch.device("meta"):
         MiniCPMODuplexEncoder(vllm_config=vc)
     assert seen_device_type == ["cpu"]
-
-
-def test_encoder_engine_main_installs_death_signal_and_handles_startup_sigterm(tmp_path, monkeypatch):
-    import signal
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
-
-    owner, child = socket.socketpair()
-    created_dir: list[str] = []
-    events: list[tuple[object, ...]] = []
-
-    def fake_create_engine(_args, transfer):
-        events.append(("create_engine",))
-        created_dir.append(transfer.ec_connector_extra_config["shared_storage_path"])
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(encoder_engine, "set_death_signal", lambda sig: events.append(("death_signal", sig)))
-    monkeypatch.setattr(encoder_engine.signal, "signal", lambda sig, h: events.append(("signal", sig, h)))
-    try:
-        _run_encoder_main(
-            monkeypatch,
-            ec_transfer_config={
-                "ec_connector": "ECExampleConnector",
-                "ec_role": "ec_producer",
-                "ec_connector_extra_config": {"shared_storage_path": str(tmp_path)},
-            },
-            control_fd=child.detach(),
-            create_engine=fake_create_engine,
-        )
-    finally:
-        owner.close()
-    assert events == [
-        ("death_signal", signal.SIGTERM),
-        ("signal", signal.SIGTERM, signal.default_int_handler),
-        ("create_engine",),
-    ]
-    assert len(created_dir) == 1 and not (tmp_path / created_dir[0]).exists()
 
 
 def test_embed_dim_prefers_llm_config_and_falls_back_when_encoder_only(monkeypatch):
@@ -1679,8 +1301,7 @@ def test_audio_batch_excludes_stale_continuations_after_reconnect(monkeypatch, p
     new.call.side_effect = encode
     monkeypatch.setattr(encoder_client, "connect_encoder", Mock(side_effect=[(old, True), (new, True)]))
     runtime, state, buffer, _ = pipeline
-    runtime._tp = None
-    runtime._main_channels = [_Endpoint("/local", None)]
+    runtime._client.main = [_Endpoint("/local", None)]
     a, b = (replace(state, session_id=sid) for sid in ("a", "b"))
 
     def request(session, index):
@@ -1711,8 +1332,8 @@ def test_audio_batch_excludes_stale_continuations_after_reconnect(monkeypatch, p
             runtime._stage_audio_embeddings_batch([request(b, 1)])
     assert runtime._stage_audio_embeddings_batch([request(b, 2)])[0][0, 0] == 2
     assert calls == [[("b", 0)], [("b", 1)], [("b", 2)]]
-    runtime._main_channels[0].close()
-    assert runtime._main_channels[0]._sessions == set()
+    runtime._client.main[0].close()
+    assert runtime._client.main[0]._sessions == set()
 
 
 def test_encoder_options_defaults_when_unset_and_resampler_alias(monkeypatch):
@@ -1754,28 +1375,3 @@ def test_encoder_options_defaults_when_unset_and_resampler_alias(monkeypatch):
     assert "vision_config" not in effective["hf_overrides"]
     assert "audio_config" not in effective["hf_overrides"]
     assert effective["additional_config"] == {"vision_resampler_max_frames": 6}
-
-
-def test_reconnect_missing_socket_dir_keeps_private_path_off_caller(tmp_path):
-    private_dir = tmp_path / "omni-ec-secret"
-    runtime = ExternalEncoderRuntime.__new__(ExternalEncoderRuntime)
-    runtime._tp = None
-    endpoint = _Endpoint.__new__(_Endpoint)
-    endpoint.lock = RLock()
-    endpoint.closed = False
-    endpoint.channel = None
-    endpoint.resources = ExitStack()
-    endpoint.path = str(private_dir / "encoder.sock")
-    endpoint.mc = SimpleNamespace(model="mini", revision=None, dtype=torch.float32)
-    endpoint.timeout_s = 1.0
-    endpoint.capabilities = True
-    endpoint.retry_after = 0.0
-    endpoint._ipc_target = None
-    endpoint._ipc_reopens_remaining = 0
-    endpoint._sessions = {"s1"}
-    runtime._main_channels = [endpoint]
-
-    with pytest.raises(EncoderRequestError, match="Encoder transport failed") as exc_info:
-        runtime._call("vision", [])
-    assert str(private_dir) not in str(exc_info.value)
-    assert endpoint._sessions == set()

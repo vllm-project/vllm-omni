@@ -4,22 +4,35 @@
 
 from __future__ import annotations
 
+import argparse
+import json
 import queue
 import shutil
+import signal
 import socket
 import socketserver
 import threading
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
+from vllm.config import ECTransferConfig
+from vllm.distributed.ec_transfer import get_ec_transfer
 from vllm.logger import init_logger
 from vllm.v1.engine.core import EngineCore
 
+from .connector import EncoderIPCConnector, wrap_ec_transfer_config
 from .engine import EncoderWork, run_encoder_step
-from .transport import IpcSlot, receive_message, resolve_encoder_revision, send_message
+from .transport import (
+    IpcSlot,
+    check_socket_directory,
+    ec_temp_dir,
+    receive_message,
+    resolve_encoder_revision,
+    send_message,
+)
 
 logger = init_logger(__name__)
 
@@ -160,3 +173,78 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         finally:
             self.shutdown()
             thread.join()
+
+
+def _set_death_signal(sig: int) -> None:
+    from vllm_omni.engine.stage_init_utils import set_death_signal
+
+    set_death_signal(sig)
+
+
+def add_encoder_server_args(
+    parser: argparse.ArgumentParser,
+    *,
+    default_max_num_batched_tokens: int = 16384,
+) -> argparse.ArgumentParser:
+    """Register standard CLI arguments for a standalone V1 encoder server."""
+    parser.add_argument("--model", required=True)
+    address = parser.add_mutually_exclusive_group(required=True)
+    address.add_argument("--socket-path", type=Path)
+    address.add_argument("--control-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--revision")
+    parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument("--dtype", default="auto")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.2)
+    parser.add_argument("--max-num-seqs", type=int, default=16)
+    parser.add_argument("--max-num-batched-tokens", type=int, default=default_max_num_batched_tokens)
+    parser.add_argument("--ec-transfer-config", type=json.loads)
+    parser.add_argument("--hf-overrides", type=json.loads, default={}, help=argparse.SUPPRESS)
+    return parser
+
+
+def serve_encoder_engine(
+    args: Any,
+    build_engine: Callable[[Any, ECTransferConfig], EngineCore],
+    *,
+    transfer: ECTransferConfig | None = None,
+) -> None:
+    """Run an independent V1 encoder-only ``EngineCore`` behind ``EncoderServer``."""
+    if transfer is None:
+        transfer = ECTransferConfig(
+            **(
+                args.ec_transfer_config
+                if args.ec_transfer_config is not None
+                else {"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"}
+            )
+        )
+    ipc = args.control_fd is not None and args.ec_transfer_config is None
+    root = transfer.ec_connector_extra_config.get("shared_storage_path")
+    with ExitStack() as resources:
+        directory = resources.enter_context(ec_temp_dir(root))
+        owner = None
+        if args.control_fd is not None:
+            _set_death_signal(signal.SIGTERM)
+            owner = resources.enter_context(socket.socket(fileno=args.control_fd))
+            path = Path(directory).absolute() / "encoder.sock"
+        else:
+            path = args.socket_path.absolute()
+        check_socket_directory(path)
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+        transfer.ec_connector_extra_config["shared_storage_path"] = directory
+        transfer = wrap_ec_transfer_config(transfer)
+        try:
+            engine = build_engine(args, transfer)
+        except KeyboardInterrupt:
+            return
+        try:
+            with EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
+                connector = cast(EncoderIPCConnector, get_ec_transfer())
+                connector.pending_by_key = server.model.pending_by_key
+                try:
+                    server.run(owner)
+                except KeyboardInterrupt:
+                    pass
+                finally:
+                    path.unlink(missing_ok=True)
+        finally:
+            engine.shutdown()
