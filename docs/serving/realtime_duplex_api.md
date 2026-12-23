@@ -623,6 +623,9 @@ GPU. It needs the checkpoint's `assets/token2wav_causal_vocoder` directory
 and the causal StepAudio2 implementation from `minicpmo-utils`. Supply a
 reference WAV in `ref_audio`, for example the checkpoint's `assets/ref_audio_en.wav`.
 
+When customizing stage 1, keep both RoPE overrides in `hf_overrides`.
+They let the Talker use 1D positions while the Thinker uses Canvas M-RoPE.
+
 The Talker resets its cache at each new turn. Its default 4,096 positions
 cover both text conditions and generated audio codes. A long uninterrupted
 answer can exhaust this budget even when the Thinker has room. If the

@@ -79,24 +79,6 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 _DEPLOY_DIR = Path(__file__).parents[2] / "vllm_omni" / "deploy"
 
 
-def test_talker_uses_its_own_rotary_positions():
-    from transformers import PretrainedConfig
-
-    from vllm_omni.config.model import OmniModelConfig
-
-    root = PretrainedConfig()
-    root.rope_parameters = {"mrope_section": [16, 24, 24]}
-    root.tts_config = PretrainedConfig()
-    model = object.__new__(OmniModelConfig)
-    model.hf_config = root
-    model.hf_config_name = None
-    assert model.uses_mrope
-    model.hf_config_name = "missing_stage"
-    assert model.uses_mrope
-    model.hf_config_name = "tts_config"
-    assert not model.uses_mrope
-
-
 @pytest.mark.parametrize("async_chunk", [None, False, True])
 def test_native_kv_transfer_disables_async_chunk(async_chunk):
     """Ensure that a multistage pipeline that supports async chunk disables it if we have a kv transfer config."""

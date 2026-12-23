@@ -46,6 +46,13 @@ stages:
       detokenize: true
 
   - stage_id: 1
+    # The Talker uses 1D RoPE. vLLM checks both the root and text configs for M-RoPE.
+    hf_overrides:
+      rope_parameters:
+        rope_type: default
+      text_config:
+        rope_parameters:
+          mrope_section: null
     max_num_seqs: 8
     gpu_memory_utilization: 0.15
     enforce_eager: true

@@ -230,6 +230,25 @@ def test_deployment_modalities(audio):
     assert not caps.supports_chat_completions
 
 
+@pytest.mark.parametrize(("stage_id", "expected_dims"), [(0, 3), (1, 0)], ids=["thinker", "talker"])
+def test_audio_pipeline_mrope_dims(stage_id, expected_dims):
+    from transformers import PretrainedConfig
+    from vllm.config import ModelConfig
+    from vllm.transformers_utils.config import mrope_num_dims
+
+    name = "minicpmo_5_5_audio"
+    deploy = load_deploy_config(get_deploy_config_path(name + ".yaml"))
+    stage = merge_pipeline_deploy(OMNI_PIPELINES[name], deploy)[stage_id]
+
+    # The checkpoint declares M-RoPE on both configs inspected by vLLM.
+    config = PretrainedConfig()
+    config.text_config = PretrainedConfig()
+    for cfg in (config, config.text_config):
+        cfg.rope_parameters = {"rope_type": "default", "mrope_section": [11, 11, 10]}
+    ModelConfig._apply_dict_overrides(config, stage.yaml_engine_args.get("hf_overrides") or {})
+    assert mrope_num_dims(config) == expected_dims
+
+
 @pytest.mark.parametrize("prefix", [True, False])
 def test_vocoder_settings_survive_pipeline_merge(prefix, tmp_path):
     name = "minicpmo_5_5_audio"
