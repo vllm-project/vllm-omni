@@ -2332,8 +2332,6 @@ class DiffusionEngine:
                 # between the outer check and acquiring the lock, in which
                 # case we should use the queued path for proper ordering.
                 if not self._loop_started:
-                    if method in ("pause_scheduler", "resume_scheduler"):
-                        return self._run_engine_control(method, timeout, kwargs)
                     if method == "update_streaming_playback":
                         return self.update_streaming_playback(*args, **(kwargs or {}))
                     if method == "release_streaming_output":
@@ -2342,6 +2340,8 @@ class DiffusionEngine:
                         return self.track_streaming_interaction(*args, **(kwargs or {}))
                     if self._closed:
                         raise self._closed_error()
+                    if method in ("pause_scheduler", "resume_scheduler"):
+                        return self._run_engine_control(method, timeout, kwargs)
                     return self.executor.collective_rpc(
                         method=method,
                         timeout=timeout,

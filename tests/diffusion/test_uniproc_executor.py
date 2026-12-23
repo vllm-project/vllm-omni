@@ -306,6 +306,19 @@ def test_close_wins_fatal_prefetch_race_settles_pending_rpc_once(executor, monke
     assert streams["A"].get_nowait().error == "DiffusionEngine is closed."
 
 
+def test_preloop_control_rpc_rejects_closed_engine(executor, monkeypatch):
+    exec_, worker = executor
+    engine = _make_engine(exec_, monkeypatch, step=False)
+    engine._loop_started = False
+    engine._closed = True
+    with pytest.raises(RuntimeError, match="DiffusionEngine is closed."):
+        engine.collective_rpc("resume_scheduler")
+    with pytest.raises(RuntimeError, match="DiffusionEngine is closed."):
+        engine.collective_rpc("pause_scheduler", kwargs={"mode": "keep"})
+    assert not engine._scheduling_paused
+    worker.execute_method.assert_not_called()
+
+
 def test_fatal_queued_rpc_while_paused_stops_busy_loop(executor, monkeypatch):
     exec_, worker = executor
     engine = _make_engine(exec_, monkeypatch, step=False)
