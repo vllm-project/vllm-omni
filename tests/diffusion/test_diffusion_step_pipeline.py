@@ -701,10 +701,11 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
         super().__init__()
         self.failure_stage = failure_stage
         self.released: list[str] = []
+        self.step_wait_calls: list[str] = []
 
-    def denoise_step(self, batch, **kwargs):
+    def denoise_step(self, input_batch, **kwargs):
         torch.distributed.barrier(group=parallel_state.get_world_group().cpu_group)
-        return super().denoise_step(batch, **kwargs)
+        return super().denoise_step(input_batch, **kwargs)
 
     def step_scheduler(self, state, noise_pred, **kwargs):
         failure_step = 0 if self.failure_stage == "scheduler" else 2
@@ -720,6 +721,10 @@ class _RankFailureChunkPipeline(_ThreeStepChunkPipeline):
 
     def release_step_request(self, state: StepRequestState) -> None:
         self.released.append(state.request_id)
+
+    def ar_diffusion_step_wait(self, state: StepRequestState):
+        self.step_wait_calls.append(state.request_id)
+        return None
 
 
 def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
@@ -746,6 +751,8 @@ def _grouped_chunk_worker(rank: int, rendezvous: str) -> None:
                     assert failed.result.error_status_code == 422
                     assert failed.result.error_type == "InvalidChunkError"
                 assert pipeline.decode_calls == 0
+                assert failed.wait_for_interaction is None
+                assert pipeline.step_wait_calls == []
                 assert not runner.state_cache and runner.input_batch is None
                 assert pipeline.released == ["req-1"]
 
