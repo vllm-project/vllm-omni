@@ -266,7 +266,8 @@ def get_xpu_ring_attention_impl(
     layer_idx: int | None = None,
 ) -> Callable[..., torch.Tensor] | None:
     """``xpu_ring_attn_func`` bound to this call's kernel arguments, or None for the generic ring."""
-    if key.device.type != "xpu":
+    # Not an XPU tensor (another device, or a stand-in in device-independent tests): the generic ring.
+    if not isinstance(key, torch.Tensor) or key.device.type != "xpu":
         return None
     kwargs = select_xpu_ring_attn_kwargs(key, attn_metadata, sp_group, layer_idx)
     if kwargs is None:
