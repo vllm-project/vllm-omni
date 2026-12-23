@@ -84,6 +84,16 @@ execution adapter and any strict Ulysses wrapper establish the actual prepared
 execution path. Scheduling must preserve that distinction; see the
 [proposed composition with RFC #8382](fa4_subblock_poc.md#composition-with-scheduling-and-sparse-plugins).
 
+For calls with a dense four-dimensional attention mask, `Attention` checks
+`supports_dense_4d_mask()` before dispatch. An unsupported automatic
+selection falls back to SDPA when available and paged KV is inactive; an
+unsupported explicit selection, active paged KV, or missing fallback raises.
+Backends that support piecewise spans use `full_attn_spans` in preference to
+the dense mask, so those calls retain their selected backend.
+This capability is platform-dependent: `FLASH_ATTN` preserves the NPU path
+that forwards dense masks to MindIE-SD (or `torch_npu` for causal attention),
+and reports this capability only on NPU.
+
 ## Typed backend options
 
 Backend-specific settings remain typed fields on `AttentionSpec` rather than
