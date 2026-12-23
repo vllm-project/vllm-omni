@@ -33,6 +33,7 @@ from .layers import (
     W4A8Linear,
     move_adaln_to_device,
 )
+from .overlap import yield_launch_turn
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
@@ -581,6 +582,7 @@ class ViduS3MoEBackbone(nn.Module):
                         reference_kv=None if reference_kv is None else reference_kv[i],
                         reference_pending=reference_pending,
                     )
+                    yield_launch_turn()
                     if save_kv:
                         pending.append((*history, current) if paged is None else current)
                 if save_kv and paged is None:
@@ -637,6 +639,7 @@ class ViduS3MoEBackbone(nn.Module):
                         cache_sink,
                         workspace=workspace,
                     )
+                    yield_launch_turn()
                     if save_kv:
                         if workspace is not None:
                             workspace.clear()

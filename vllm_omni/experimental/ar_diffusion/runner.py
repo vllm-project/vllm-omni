@@ -28,6 +28,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionRequestAdmission,
     ARDiffusionRequestRejectedError,
     SupportsARDiffusionNoisyKV,
+    SupportsARDiffusionOverlap,
     SupportsARDiffusionPipeline,
     SupportsARDiffusionRequestAdmission,
     SupportsARDiffusionWarmup,
@@ -427,6 +428,11 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         """One release path for reset, close, eviction, and failed forwards."""
         state = self._sessions.pop(session_id, None)
         errors: list[Exception] = []
+        if isinstance(self._ar_diffusion_capability, SupportsARDiffusionOverlap):
+            try:
+                self._ar_diffusion_capability.drain_ar_diffusion_session(session_id)
+            except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
+                errors.append(exc)
         if state is not None:
             try:
                 state.release_history(session_id)
@@ -836,7 +842,10 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 # The barrier is where an asynchronous device error surfaces, so
                 # it must sit inside the same fail-closed scope as the step
                 # itself rather than leave cleanup to the scheduler's next cycle.
-                current_omni_platform.synchronize()
+                if isinstance(self._ar_diffusion_capability, SupportsARDiffusionOverlap):
+                    self._ar_diffusion_capability.synchronize_ar_diffusion_chunk()
+                else:
+                    current_omni_platform.synchronize()
                 if not errored:
                     self._sessions[session_id].finish_request(session_id)
         except Exception:

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -24,6 +26,8 @@ from .kernels.rope import (
     video_rotary,
 )
 from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
+from .overlap import yield_launch_turn
+from .segment_graph import SegmentedGraph, last_carry
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
@@ -49,18 +53,101 @@ class ViduS3DenseRefiner(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
-    refiner_graph: GraphedForward | None = None
+    refiner_graph: GraphedForward | SegmentedGraph | None = None
 
-    def enable_refiner_graph(self) -> None:
-        """Capture and replay the refiner transformer blocks with GraphedForward."""
-        graph_cls = current_omni_platform.get_graphed_forward_cls()
-        self.refiner_graph = graph_cls(
-            self._forward_blocks,
+    def enable_refiner_graph(self, *, segment_blocks: int | None = None) -> None:
+        """Capture and replay the refiner transformer blocks as device graphs.
+
+        With *segment_blocks*, every *segment_blocks* blocks are one graph and
+        the launch turn of an overlapped chunk moves between segment replays.
+        """
+        if segment_blocks is None:
+            graph_cls = current_omni_platform.get_graphed_forward_cls()
+            self.refiner_graph = graph_cls(
+                self._forward_blocks,
+                device=self.device,
+                max_entries=8,
+                group=self.cp_group,
+                name="vidu-s3-refiner",
+            )
+            return
+        depth = len(self.vidu_blocks)
+        segments = []
+        blocks = []
+        for start in range(0, depth, segment_blocks):
+            end = min(start + segment_blocks, depth)
+            blocks.append(end - start)
+            if start == 0:
+                segments.append(partial(self._first_refiner_segment, start, end))
+            else:
+                segments.append(partial(self._next_refiner_segment, start, end))
+        self.refiner_graph = SegmentedGraph(
+            segments,
+            blocks=blocks,
+            carried=("selector", "video_rope", "audio_rope"),
+            combine=last_carry,
             device=self.device,
             max_entries=8,
             group=self.cp_group,
             name="vidu-s3-refiner",
         )
+
+    def _first_refiner_segment(
+        self,
+        start: int,
+        end: int,
+        *,
+        video: Tensor,
+        audio: Tensor | None,
+        selector: Tensor | int,
+        video_rope: RotaryPhases,
+        audio_rope: RotaryPhases | None,
+    ) -> tuple[Any, None]:
+        return self._refiner_segment(start, end, video, audio, selector, video_rope, audio_rope)
+
+    def _next_refiner_segment(
+        self,
+        start: int,
+        end: int,
+        *,
+        state: tuple[Tensor, Tensor | None],
+        selector: Tensor | int,
+        video_rope: RotaryPhases,
+        audio_rope: RotaryPhases | None,
+    ) -> tuple[Any, None]:
+        video, audio = state
+        return self._refiner_segment(start, end, video, audio, selector, video_rope, audio_rope)
+
+    def _refiner_segment(
+        self,
+        start: int,
+        end: int,
+        video: Tensor,
+        audio: Tensor | None,
+        selector: Tensor | int,
+        video_rope: RotaryPhases,
+        audio_rope: RotaryPhases | None,
+    ) -> tuple[Any, None]:
+        """Run blocks ``start:end``; the last segment also runs the final projection."""
+        for block in self.vidu_blocks[start:end]:
+            video, audio = block(video, audio, selector, video_rope, audio_rope)
+        if end == len(self.vidu_blocks):
+            return self.final_layer(video, selector), None
+        return (video, audio), None
+
+    def is_graph_ready_for_overlap(self, request: ViduS3AvatarRefinerRequest | ViduS3EditingRefinerRequest) -> bool:
+        """Whether *request* will replay a resident refiner graph without capturing."""
+        if self.refiner_graph is None or not self.refiner_graph.enabled:
+            return True
+        first = self.previous_lr is None
+        video = request.video_latent
+        frames = video.shape[2] + (0 if first else 1)
+        height, width = 2 * video.shape[3], 2 * video.shape[4]
+        audio_len: int | None = None
+        if self.task == "avatar" and request.audio_ref is not None:
+            tail = 0 if self.dac_tail is None else self.dac_tail.shape[-1]
+            audio_len = tail + request.audio_ref.shape[-1]
+        return self.refiner_graph.has_variant((frames, height, width, audio_len))
 
     def enable_fp8_linear(self) -> None:
         """Convert every quantized ``Int8Linear`` layer in the refiner to per-channel W8A8 FP8."""
@@ -283,6 +370,7 @@ class ViduS3DenseRefiner(nn.Module):
         """Run all refiner transformer blocks followed by the final projection."""
         for block in self.vidu_blocks:
             video, audio = block(video, audio, selector, video_rope, audio_rope)
+            yield_launch_turn()
         return self.final_layer(video, selector)
 
     def forward_with_positions(self, state: Tensor, audio_ref: Tensor | None, positions: Positions) -> Tensor:
@@ -295,12 +383,14 @@ class ViduS3DenseRefiner(nn.Module):
             audio = audio_ref.permute(2, 0, 1).to(self.dtype)
             audio = self.a_embed(audio.transpose(0, 1))
         if self.refiner_graph is not None:
+            audio_len = None if audio_ref is None else audio_ref.shape[-1]
             velocity = self.refiner_graph(
                 video=video,
                 audio=audio,
                 selector=selector,
                 video_rope=video_rope,
                 audio_rope=audio_rope,
+                variant=(frames, height, width, audio_len),
             ).transpose(0, 1)
         else:
             velocity = self._forward_blocks(video, audio, selector, video_rope, audio_rope).transpose(0, 1)
