@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, Mock
 import numpy as np
 import pytest
 import torch
+from huggingface_hub import ResolvedRevision
 
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import (
     ExternalEncoderRuntime,
@@ -128,7 +129,9 @@ def test_invalid_managed_encoder_options(config):
 def test_managed_encoder_command_and_cleanup(monkeypatch, status):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
 
-    mc = SimpleNamespace(model="mini", revision="rev", dtype=torch.bfloat16, trust_remote_code=True)
+    mc = SimpleNamespace(
+        model="mini", revision=ResolvedRevision("a" * 40), dtype=torch.bfloat16, trust_remote_code=True
+    )
     config = dict(
         max_num_seqs=8,
         max_num_batched_tokens=8192,
@@ -151,7 +154,7 @@ def test_managed_encoder_command_and_cleanup(monkeypatch, status):
         assert command[1:3] == ["-m", encoder_engine.__name__]
         monkeypatch.setattr("sys.argv", command[2:])
         args = encoder_engine._parse_args()
-        assert args.model == "mini" and args.revision == "rev" and args.dtype == "bfloat16"
+        assert args.model == "mini" and args.revision == "a" * 40 and args.dtype == "bfloat16"
         assert args.trust_remote_code and (args.control_fd,) == pass_fds
         assert {k: getattr(args, k) for k in config} == config
         with socket.fromfd(args.control_fd, socket.AF_UNIX, socket.SOCK_STREAM) as child:
@@ -243,11 +246,20 @@ def test_scheduler_matches_ec_results_by_id_and_handles_a_failed_batch():
     engine.post_step.assert_called_once_with(True)
 
 
-def test_clients_with_same_session_id_have_isolated_history_and_release_on_disconnect(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("revision", "other_revision"),
+    [
+        (None, "v1"),
+        ("v1", None),
+        # The same Hub branch can resolve to different checkpoints.
+        (ResolvedRevision("a" * 40), ResolvedRevision("b" * 40)),
+    ],
+)
+def test_encoder_handshake_and_session_isolation(tmp_path, monkeypatch, revision, other_revision):
     monkeypatch.setattr(
         "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
     )
-    mc = SimpleNamespace(model="mini", revision="v1", dtype=torch.float32)
+    mc = SimpleNamespace(model="mini", revision=revision, dtype=torch.float32)
     engine = Mock()
     engine.vllm_config.model_config = mc
     engine.model_executor.driver_worker.worker.get_model.return_value.runtime.batches_audio_encoder.return_value = True
@@ -260,7 +272,7 @@ def test_clients_with_same_session_id_have_isolated_history_and_release_on_disco
         stack.callback(thread.join)
         stack.callback(server.shutdown)
         with pytest.raises(ValueError, match="revision"):
-            _connect(str(path), SimpleNamespace(model="mini", revision=None, dtype=mc.dtype), stack)
+            _connect(str(path), SimpleNamespace(model=mc.model, revision=other_revision, dtype=mc.dtype), stack)
         clients = [_connect(str(path), mc, stack)[0] for _ in range(2)]
         sessions = []
         for client in clients:

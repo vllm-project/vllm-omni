@@ -46,6 +46,13 @@ class EncoderBatchRejectedError(EncoderRequestError):
     """The encoder replied with a batch error and the channel is still usable."""
 
 
+def _encoder_revision(revision: str | None) -> str | None:
+    """Pin the same checkpoint for encoder launch and the MsgPack handshake."""
+    # Hub ResolvedRevision is a str subclass that msgspec cannot encode.
+    # Its string value is the requested ref, which may move between loads.
+    return str(getattr(revision, "resolved", revision)) if revision is not None else None
+
+
 def _thread_codec() -> tuple[OmniMsgpackEncoder, OmniMsgpackDecoder]:
     codec = getattr(_codec_local, "codec", None)
     if codec is None:

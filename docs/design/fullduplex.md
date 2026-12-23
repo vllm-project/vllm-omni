@@ -72,6 +72,12 @@ Stage 0 supports two ways to place a native encoder engine on a CUDA host.
 - `additional_config.duplex_encoder_endpoints` lists one or more separately
   launched encoder engines. The operator owns their lifetime.
 
+When vLLM resolves a Hugging Face revision, the Thinker launches its managed
+encoder with that commit hash. During the socket handshake, both managed and
+external encoders must match the Thinker's model, revision and dtype. The
+revision check uses the resolved commit when available, so a moving branch
+cannot silently pair different checkpoints.
+
 Each encoder runs
 vLLM V1's encoder-only EngineCore, scheduler, MMEncoderModelRunner and
 an EC producer. The unsharded audio and vision towers live

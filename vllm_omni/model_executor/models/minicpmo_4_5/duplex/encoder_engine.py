@@ -50,6 +50,7 @@ from .encoder_transport import (
     _audio_rows,
     _check_socket_directory,
     _ec_temp_dir,
+    _encoder_revision,
     _IpcSlot,
     _mapped_vision_inputs,
     _pack_embeddings,
@@ -428,7 +429,8 @@ class _EncoderServer(socketserver.ThreadingUnixStreamServer):
         self.model = engine.model_executor.driver_worker.worker.get_model()
         mc = engine.vllm_config.model_config
         self.ipc = ipc
-        self.info = (mc.model, mc.revision, str(mc.dtype), str(directory), self.model.runtime.batches_audio_encoder())
+        revision = _encoder_revision(mc.revision)
+        self.info = (mc.model, revision, str(mc.dtype), str(directory), self.model.runtime.batches_audio_encoder())
         super().__init__(str(path), _Connection)
 
     def _watch_owner(self, owner: socket.socket) -> None:

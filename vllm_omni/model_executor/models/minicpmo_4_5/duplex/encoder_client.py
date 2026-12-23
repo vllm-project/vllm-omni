@@ -33,6 +33,7 @@ from .encoder_transport import (
     _audio_rows,
     _Channel,
     _check_socket_directory,
+    _encoder_revision,
     _IpcSlot,
     _receive,
 )
@@ -95,8 +96,8 @@ def _local_encoder(mc, config):
     ]
     if mc.trust_remote_code:
         command.append("--trust-remote-code")
-    if mc.revision:
-        command.extend(["--revision", mc.revision])
+    if revision := _encoder_revision(mc.revision):
+        command.extend(["--revision", revision])
     for name, value in config.items():
         command.append(f"--{name.replace('_', '-')}={json.dumps(value)}")
     owner, child = socket.socketpair()
@@ -130,7 +131,7 @@ def _connect(path: str, mc, resources: ExitStack, timeout_s: float = _RPC_TIMEOU
     sock.settimeout(timeout_s)
     sock.connect(path)
     model, revision, dtype, directory, batch_audio = _receive(sock, deadline)
-    if (model, revision, dtype) != (mc.model, mc.revision, str(mc.dtype)):
+    if (model, revision, dtype) != (mc.model, _encoder_revision(mc.revision), str(mc.dtype)):
         raise ValueError(f"Encoder at {path} and Thinker must use the same model, revision and dtype")
     return _Channel(sock, directory, timeout_s), batch_audio
 
