@@ -158,7 +158,6 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         pipe.denoise_step(InputBatch.make_batch([state]), states=[state])
         result = pipe.post_decode(state)
         if fail_window == "output":
-            # The base runner converts post-decode/transport exceptions into a request result.
             result = DiffusionOutput.from_exception(RuntimeError("output failed"))
         return BatchRunnerOutput.from_list(
             [RunnerOutput(request_id=state.request_id, finished=result.finished, result=result)]
@@ -197,7 +196,6 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
             runner.execute_stepwise(scheduler_output())
         assert str(aborted.value.__cause__) == error
         assert lane.aborted
-        # Fatal workers must not release or reuse pages still owned by device work.
         drain.assert_not_called()
         assert state.request_id in runner._sessions
         assert runner.kv_cache.manager.block_pool.get_num_free_blocks() < free_pages
@@ -237,7 +235,6 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         if overlap:
             assert len(pages_at_drain) == 1 and pages_at_drain[0] < free_pages
             assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
-            # A normal disconnect leaves the same worker usable for a fresh session.
             state = StepRequestState("req-2", state.sampling, state.prompt)
             next_request = scheduler_output((state.request_id,))
             assert not runner.execute_stepwise(next_request).get_request_output(state.request_id).finished

@@ -71,8 +71,6 @@ def _launch_segments(order, name, blocks, per_segment):
 
 
 def test_turn_moves_after_the_same_number_of_blocks_on_both_sides():
-    # Segmented refiner graph (yields every 4 blocks) beside an eager backbone
-    # (yields every block): the backbone launches 4 blocks per turn as well.
     lane = BackboneLane(torch.device("cpu"))
     order: list[str] = []
     turns = LaunchTurns(blocks_per_turn=4)
@@ -189,8 +187,6 @@ def _rank_local_failure(rank, world_size, init_file, failing, results):
         outcome.append("took")
     except FatalDiffusionWorkerError:
         outcome.append("aborted")
-    # Test processes survive the fatal exception to report the outcome.
-    # Let any healthy launches finish before destroying their test group.
     if failing != "backbone":
         window.result(timeout=10)
     results[rank] = (outcome, lane.aborted)
@@ -502,7 +498,6 @@ def test_segmented_graph_yields_after_every_segment_and_replays(monkeypatch, cpu
 
     assert torch.equal(out, torch.tensor([21.0]))
     assert len(cpu_segment_graphs) == 3
-    # A replay reruns the bodies here; the turn still moves after each segment.
     assert events == ["first", "yield4", "middle", "yield4", "last", "yield2"]
 
 
@@ -528,7 +523,6 @@ def test_segmented_graph_never_captures_while_another_thread_launches(cpu_segmen
     finally:
         overlap._CURRENT.concurrent = False
 
-    # A resident key replays even while the other thread launches.
     assert torch.equal(out, torch.tensor([21.0]))
     assert len(cpu_segment_graphs) == 3
     assert graph.eager_fallbacks == 1
@@ -539,7 +533,6 @@ def test_segmented_graph_forgets_keys_after_an_eviction(cpu_segment_graphs):
     for value in range(5):
         graph(x=torch.ones(value + 1), scale=torch.ones(1), variant=value)
 
-    # max_entries=4: the fifth shape evicted the first, so no key is trusted until it runs again.
     assert graph.count_variant(4) == 1
     assert not graph.has_variant(0)
     assert not graph.has_variant(3)
@@ -555,7 +548,6 @@ class _ArithmeticBlock:
 
     def __call__(self, first, *args, **kwargs):
         if isinstance(first, torch.Tensor):
-            # Refiner block: (video, audio, selector, video_rope, audio_rope).
             audio, selector = args[:2]
             return first * selector + self.index, audio
         if "prepared_kv" in kwargs:
@@ -678,7 +670,6 @@ def test_post_decode_serializes_graph_capture_chunks(
     pipe._graphs_ready_for_overlap = lambda state, rollout, lr, index: (refiner_ready, backbone_ready)
 
     def fake_launch(state, index, *, turns=None, concurrent=False):
-        # Every window launched from post_decode runs beside this thread.
         assert turns is not None or concurrent
         launched.append((index, turns is not None))
         return f"future-{index}"

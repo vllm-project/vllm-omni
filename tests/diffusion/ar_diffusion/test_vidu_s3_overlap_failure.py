@@ -31,7 +31,6 @@ def _inject_failure(rank, size, path, backend, stage):
     votes = dist.new_group(backend="gloo", timeout=timedelta(seconds=15))
     lane = BackboneLane(device, vote_group=votes)
     value = torch.ones(size, device=device)
-    # Initialize both communicators before skipping an operation on rank 1.
     for group in (dist.group.WORLD, backbone):
         dist.all_reduce(value, group=group)
     if backend == "nccl":
@@ -67,7 +66,6 @@ def _inject_failure(rank, size, path, backend, stage):
             (path / f"failure-{rank}").write_text(str(exc.__cause__))
             raise
 
-    # Exercise the real worker exit boundary without loading model weights.
     worker_main = diffusion_worker.WorkerProc.worker_main
     worker = Mock()
     worker._worker_busy_loop.side_effect = run

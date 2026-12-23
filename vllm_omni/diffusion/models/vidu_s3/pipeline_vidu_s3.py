@@ -548,7 +548,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if not od_config.step_execution or self.device.type != "cuda":
             raise ValueError("model_config.overlap_chunks is only supported for realtime serving on CUDA")
         if od_config.parallel_config.world_size == 1:
-            # One GPU has no communication waits for the other stage to fill.
             raise ValueError("model_config.overlap_chunks requires more than one GPU: raise ulysses_degree on Mini")
         if self.stage_residency == "cpu_offload":
             raise ValueError("model_config.overlap_chunks cannot be combined with stage_residency='cpu_offload'")
@@ -820,8 +819,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def synchronize_ar_diffusion_chunk(self, *, error: str | None) -> None:
         """Agree on output preparation and synchronization before publishing a chunk."""
-        # Preparation failures have already been agreed by the base runner.
-        # A rejected input must not retire healthy workers.
         if self._backbone_lane is None or not self._chunk_in_flight:
             current_omni_platform.synchronize()
             return
@@ -1308,7 +1305,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         refiner_check = getattr(self.refiner, "is_graph_ready_for_overlap", None)
         if refiner_check is not None:
             refiner_ready = refiner_check(self._build_refiner_request(rollout, lr, index))
-        # The Pro MoE backbone captures no graphs.
         backbone_ready = True
         backbone_check = getattr(self.backbone, "is_graph_ready_for_overlap", None)
         if backbone_check is not None:
@@ -1359,8 +1355,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         frames = self._backbone_lane.settle(refine, VotePhase.REFINE)
         if backbone_ready and not side_by_side:
-            # Only a window that replays: a capture would race with
-            # frames_to_host_rgb on the main thread.
             self._next_window = self._launch_window(state, index + 1, concurrent=True)
         return frames
 

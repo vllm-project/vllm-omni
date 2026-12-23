@@ -71,7 +71,6 @@ class LaunchTurns:
         self._running = [True, True]
         self._turn = REFINER_SIDE
         self._blocks_per_turn = blocks_per_turn
-        # Each counter is touched only by the thread of its own side.
         self._launched = [0, 0]
 
     @contextmanager
@@ -198,17 +197,15 @@ class BackboneLane:
         result = None
         try:
             result = step()
-        except Exception as exc:  # noqa: BLE001 - vote even on a local failure
+        except Exception as exc:  # noqa: BLE001
             error = exc
         try:
             if self.vote_group is not None:
-                # One reduction computes min and max. A failed rank votes
-                # zero, and a drain cannot accidentally authorize a take.
                 vote = torch.tensor([phase, -phase] if error is None else [0, 0], device="cpu")
                 dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.vote_group)
                 if error is None and vote.tolist() != [phase, -phase]:
                     error = RuntimeError("A peer failed or entered a different overlap phase")
-        except Exception as exc:  # noqa: BLE001 - a missing peer is fatal too
+        except Exception as exc:  # noqa: BLE001
             error = error or exc
         if error is not None:
             self.aborted = True

@@ -431,7 +431,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         if isinstance(self._ar_diffusion_capability, SupportsARDiffusionOverlap):
             try:
                 self._ar_diffusion_capability.drain_ar_diffusion_session(session_id)
-            except Exception as exc:  # noqa: BLE001 - preserve all lifecycle cleanup attempts
+            except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
         if state is not None:
             try:

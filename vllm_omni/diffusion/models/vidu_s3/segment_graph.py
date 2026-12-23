@@ -58,7 +58,6 @@ class _SegmentGraphedForward(GraphedForward):
         if self._shared_pool.handle is None:
             self._shared_pool.handle = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
-        # The other model's thread may still launch work on its own stream.
         with torch.cuda.graph(graph, pool=self._shared_pool.handle, capture_error_mode="thread_local"):
             outputs = body()
         return graph, outputs
@@ -81,7 +80,6 @@ class SegmentedGraph:
     ) -> None:
         pool = _GraphPool()
         self.segments = tuple(segments)
-        # Model blocks in each segment, reported to the launch turn after its replay.
         self.blocks = tuple(blocks)
         self.graphs = tuple(
             _SegmentGraphedForward(
@@ -98,7 +96,6 @@ class SegmentedGraph:
         self.combine = combine
         self.name = name
         self.eager_fallbacks = 0
-        # Keys whose segment graphs are all resident.
         self._ready: set[tuple[Any, Any]] = set()
         self._evictions = 0
 
@@ -149,7 +146,6 @@ class SegmentedGraph:
             extras.append(extra)
             yield_launch_turn(blocks)
         if use_graphs:
-            # A capture may have evicted another key's segment graphs.
             evictions = sum(graph.evictions for graph in self.graphs)
             if evictions != self._evictions:
                 self._evictions = evictions
