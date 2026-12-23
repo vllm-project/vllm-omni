@@ -13,6 +13,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _Decoder:
+    prefix_mel_floor_frames: int = 0
+
     def __init__(self):
         self.prefix_wave_notch = None
         self.cache = {}
