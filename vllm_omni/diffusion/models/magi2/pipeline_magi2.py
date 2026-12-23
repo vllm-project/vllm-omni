@@ -246,7 +246,60 @@ def _resolve_checkpoint_root(model: str, revision: str | None) -> str:
     return str(root)
 
 
-def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
+def _resolve_linear_quant_config(od_config: OmniDiffusionConfig):
+    """Resolve the requested scope before converting a Linear-only request to MXFP8."""
+    from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Static
+
+    from vllm_omni.quantization import ComponentQuantizationConfig, build_quant_config, resolve_component_quant_config
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    config = build_quant_config(od_config.quantization_config)
+    if config is None:
+        return None
+    if (
+        not isinstance(config, ComponentQuantizationConfig)
+        or set(config.component_configs) != {"transformer"}
+        or config.default_config is not None
+    ):
+        raise ValueError("MAGI-2 requires a transformer-only quantization config")
+    cfg = resolve_component_quant_config(config, "transformer")
+    if cfg is None:
+        return None
+    if isinstance(cfg, OnlineQuantizationConfig):
+        args = cfg.args
+        if args.targets is not None or args.ignore or (args.linear is None and args.moe is None):
+            raise ValueError("Specify online linear and/or moe without targets or ignore")
+        for spec in (args.linear, args.moe):
+            if spec is not None and (spec.fields_set != {"weight"} or spec.weight != kMxfp8Static):
+                raise ValueError("MAGI-2 online requires weight=mxfp8 with default activation")
+        experts = args.moe is not None
+        cfg = DiffusionMXFP8Config()
+    elif isinstance(cfg, DiffusionMXFP8Config) and not cfg.is_checkpoint_mxfp8_serialized:
+        experts = True
+    elif isinstance(cfg, DiffusionInt8Config) and not cfg.is_checkpoint_int8_serialized:
+        experts = cfg.quantize_experts
+    else:
+        raise ValueError("MAGI-2 requires online quantization from the BF16 checkpoint")
+    if cfg.ignored_layers:
+        raise ValueError("MAGI-2 does not support ignored_layers")
+    if experts:
+        raise NotImplementedError(
+            "MAGI-2 expert quantization is unavailable. For Linear only use "
+            '{"transformer":{"method":"online","linear":{"weight":"mxfp8"}}}'
+        )
+    if not current_omni_platform.is_npu():
+        raise ValueError("MAGI-2 online quantization requires NPU")
+    if isinstance(cfg, DiffusionMXFP8Config):
+        from vllm_omni.platforms.npu import is_a5
+
+        if not is_a5():
+            raise ValueError("MAGI-2 online MXFP8 requires Ascend 950 (A5)")
+    return cfg
+
+
+def _validate_native_topology(od_config: OmniDiffusionConfig, *, linear_quantized: bool = False) -> None:
     parallel = od_config.parallel_config
     unsupported: list[str] = []
     for name in (
@@ -259,8 +312,6 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             unsupported.append(f"{name}={value}")
     if getattr(parallel, "enable_expert_parallel", False):
         unsupported.append("enable_expert_parallel")
-    if od_config.quantization_config is not None:
-        unsupported.append("quantization")
     if unsupported:
         raise ValueError(
             "MAGI-2 Preview uses Ulysses sequence parallelism and MoE-head "
@@ -321,7 +372,8 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
             f"got world_size={configured_world_size}. Use distributed layerwise "
             "offload for multi-worker layouts."
         )
-    if layerwise_offload and getattr(parallel, "use_hsdp", False):
+    use_hsdp = getattr(parallel, "use_hsdp", False)
+    if layerwise_offload and use_hsdp:
         raise ValueError("MAGI-2 ordinary layerwise offload cannot be combined with HSDP")
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() != configured_world_size:
         raise ValueError(
@@ -337,13 +389,16 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
 
     if cfg_size > 1 and dp_size > 1:
         raise ValueError("MAGI-2 CFG parallelism is not yet combined with DLO data parallelism")
-    if distributed_offload and getattr(parallel, "use_hsdp", False):
+    if distributed_offload and use_hsdp:
         raise ValueError("MAGI-2 HSDP and distributed layerwise offload are alternative transformer memory modes")
     if dp_size > 1 and not distributed_offload:
         raise ValueError("MAGI-2 data parallelism currently requires distributed layerwise offload")
     if dp_size > 1 and tp_size > 1:
         raise ValueError("MAGI-2 DLO data-parallel replicas currently require tensor_parallel_size=1")
-    if distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT):
+    allgather_dlo = distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
+    if linear_quantized and (tp_size != 1 or use_hsdp or allgather_dlo):
+        raise ValueError("MAGI-2 online quantization requires DiT TP1 without HSDP or AllGather DLO")
+    if allgather_dlo:
         if dp_size <= 1:
             raise ValueError(
                 "MAGI-2 DLO AllGather requires data_parallel_size > 1. SP ranks "
@@ -507,6 +562,14 @@ class Magi2Pipeline(
     than one pipeline must isolate them in separate worker processes.
     """
 
+    @staticmethod
+    def supports_cpu_load_with_online_quantization(quant_config: object, device: torch.device) -> bool:
+        from vllm_omni.quantization import ComponentQuantizationConfig
+
+        return device.type == "npu" or (
+            isinstance(quant_config, ComponentQuantizationConfig) and quant_config.resolve("transformer") is None
+        )
+
     support_image_input: ClassVar[bool] = True
     support_audio_output: ClassVar[bool] = True
     audio_sample_rate: ClassVar[int] = MAGI2_AUDIO_SAMPLE_RATE
@@ -549,7 +612,8 @@ class Magi2Pipeline(
         super().__init__()
         if not od_config.model:
             raise ValueError("MAGI-2 requires od_config.model")
-        _validate_native_topology(od_config)
+        quant_config = _resolve_linear_quant_config(od_config)
+        _validate_native_topology(od_config, linear_quantized=quant_config is not None)
         if current_omni_platform.device_type == "cpu" or not current_omni_platform.is_available():
             raise RuntimeError("MAGI-2 Preview requires an accelerator")
 
@@ -595,6 +659,8 @@ class Magi2Pipeline(
             resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
+        if quant_config is not None:
+            logger.info("MAGI-2 Linear=%s, MoE=bf16, ordinary loader", quant_config.get_name())
         if mmap_dlo:
             # AllGather DLO binds checkpoint tensors as mmap views and copies
             # only this rank's orthogonal DP shard.  Constructing the 212-GiB
@@ -606,7 +672,7 @@ class Magi2Pipeline(
             # detach branch.
             self.transformer.requires_grad_(False)
         else:
-            self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+            self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG, quant_config=quant_config)
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,
