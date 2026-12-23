@@ -56,6 +56,7 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import (
@@ -175,7 +176,7 @@ class QwenImage21DecodeGraphEntry:
             # capture_end can also raise before restoration. Keep an outer
             # stream context so the eager fallback runs on the caller's stream.
             with torch.cuda.stream(caller_stream), torch.inference_mode(False), torch.no_grad():
-                with torch.cuda.graph(graph):
+                with pause_gc_during_capture(), torch.cuda.graph(graph):
                     self.output = body()
         finally:
             torch._C._cuda_clearCublasWorkspaces()
@@ -267,8 +268,10 @@ class QwenImage21DecodeGraphManager:
                         break
             if reason is None and model.transformer_blocks:
                 attn_layer = model.transformer_blocks[0].attn.attn
-                if getattr(attn_layer, "_kv_cache_dtype", None) is not None:
-                    reason = "KV-cache quantization is enabled"
+                if getattr(attn_layer, "_kv_cache_dtype", None) is not None or getattr(
+                    attn_layer, "_has_spec_quantization", False
+                ):
+                    reason = "Attention quantization is enabled"
 
         if reason is not None:
             logger.warning_once("Qwen-Image-2.1 CUDA graph decode disabled: %s. Falling back to eager decode.", reason)

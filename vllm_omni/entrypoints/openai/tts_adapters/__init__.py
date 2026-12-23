@@ -102,6 +102,7 @@ def tts_entry_stage_archs() -> frozenset[str]:
 # Import adapter modules for their registration side effects. Keep at the bottom
 # so the registry helpers above are defined first.
 from vllm_omni.entrypoints.openai.tts_adapters import (  # noqa: E402,F401
+    ace_music_flash,
     audex,
     audex_tta,
     audio8_tts,
@@ -118,13 +119,14 @@ from vllm_omni.entrypoints.openai.tts_adapters import (  # noqa: E402,F401
     higgs_audio_v2,
     higgs_audio_v3,
     indextts2,
-    kimi_audio,
     lfm3_omni,
+    longcat_audiodit2,
     ming3_audio_tts,
     ming3_tts,
     ming_flash_omni_tts,
     ming_tts,
     minimax_music3,
+    miso_tts,
     moss_tts,
     omnivoice,
     phonon,
