@@ -19,6 +19,7 @@ Contents
 from __future__ import annotations
 
 import functools
+import gc
 import io
 import json
 import math
@@ -81,9 +82,29 @@ def out_of_memory(error: BaseException) -> bool:
     return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
 
 
+def empty_device_cache(device: torch.device) -> None:
+    """Release cached allocator memory on *device* when it matches the active accelerator."""
+    gc.collect()
+    if not (torch.accelerator.is_available() and isinstance(device, torch.device)):
+        return
+    accel = torch.accelerator.current_accelerator()
+    if accel is None or accel.type != device.type:
+        return
+    if current_omni_platform is not None:
+        with current_omni_platform.device(device):
+            torch.accelerator.empty_cache()
+    else:
+        torch.accelerator.empty_cache()
+
+
 def is_gpu_device(device: torch.device) -> bool:
     """Return True for supported Triton GPU accelerator devices (CUDA/ROCm and MUSA)."""
     return device.type in _GPU_DEVICE_TYPES
+
+
+def is_accelerator_device(device: torch.device) -> bool:
+    """Return True for supported accelerator devices (CUDA/ROCm, MUSA, and Ascend NPU)."""
+    return device.type == "npu" or is_gpu_device(device)
 
 
 def decode_image(data: bytes) -> Image.Image:

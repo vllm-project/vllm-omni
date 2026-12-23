@@ -437,7 +437,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         self.cache_backend = get_cache_backend(self.od_config.cache_backend, self.od_config.cache_config)
 
         if self.cache_backend is not None:
-            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION:
+            # A pipeline listed as cache-incompatible may still opt into Cache-DiT
+            # when it has its own prefix-KV handling across skipped blocks. Other
+            # backends (for example TeaCache) stay disabled for that model.
+            cache_dit_opt_in = isinstance(self.cache_backend, CacheDiTBackend) and bool(
+                getattr(self.pipeline, "supports_cache_dit", False)
+            )
+            if self.od_config.model_class_name in _NO_CACHE_ACCELERATION and not cache_dit_opt_in:
                 logger.warning(
                     "Cache backend '%s' is not supported for %s; disabling cache acceleration.",
                     self.od_config.cache_backend,

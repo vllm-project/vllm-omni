@@ -1003,6 +1003,21 @@ def test_admission_error_returns_external_pause_message():
     assert "internal" not in processor.request_states
 
 
+def test_no_detokenizer_preserves_explicit_audio_skip():
+    processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, output_modality=OutputModality.AUDIO)
+    state = _make_no_detok_state(RequestOutputKind.FINAL_ONLY)
+    processor.request_states[state.request_id] = state
+    processor.external_req_ids[state.external_req_id].append(state.request_id)
+    terminal = OmniEngineCoreOutput(
+        request_id=state.request_id, new_token_ids=[], finish_reason=FinishReason.STOP, skip_generation=True
+    )
+    [result] = processor.process_outputs([terminal]).request_outputs
+    assert result.finished
+    [completion] = result.outputs
+    assert completion.finish_reason == "stop"
+    assert completion.multimodal_output == {"skip_generation": True}
+
+
 def test_no_detokenizer_generation_cache_miss_keeps_multimodal_completion():
     """A generation-stage error must retain its completion type and payload."""
     processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, output_modality=OutputModality.AUDIO)

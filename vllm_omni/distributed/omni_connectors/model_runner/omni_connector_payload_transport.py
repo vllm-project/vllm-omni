@@ -106,7 +106,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 f"SchedulingMetadataUpdate, got {type(update).__name__}"
             )
         if self._payload_finished(payload):
-            update = replace(update or SchedulingMetadataUpdate(), input_terminal=True)
+            update = replace(
+                update or SchedulingMetadataUpdate(),
+                input_terminal=True,
+                skip_generation=(payload.get("meta") or {}).get("skip_generation") is True,
+            )
         return update
 
     # ------------------------------------------------------------------ #
@@ -117,6 +121,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         ("meta", "is_segment_finished"),
         ("meta", "replace_streaming_prompt"),
         ("meta", "finished"),
+        ("meta", "skip_generation"),
         ("meta", "override_keys"),
         ("meta", "next_stage_prompt_len"),
         ("meta", "left_context_size"),

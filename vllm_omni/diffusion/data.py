@@ -1906,6 +1906,13 @@ class OmniDiffusionConfig:
                 )
 
     @property
+    def offload_enabled(self) -> bool:
+        """Whether the selected weight backend uses generic weight offloading."""
+        from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
+
+        return execution_offload_facts(self).enabled
+
+    @property
     def is_single_file(self) -> bool:
         return isinstance(self.model, str) and os.path.isfile(self.model)
 
