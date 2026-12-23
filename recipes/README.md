@@ -70,6 +70,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`circlestone-labs/Anima.md`](./circlestone-labs/Anima.md) | Native single-file text-to-image serving | 1x AMD MI300X |
 | [`depth-anything/Depth-Anything-3-B300.md`](./depth-anything/Depth-Anything-3-B300.md) | Multi-view depth and camera (intrinsics, extrinsics) estimation for video frames | 1x B300 288GB |
 | [`depth-anything/Video-Depth-Anything-H200.md`](./depth-anything/Video-Depth-Anything-H200.md) | Temporally consistent video depth estimation (relative and metric) | 1x H200 141GB |
+| [`Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md`](./Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) | Refine a 768p draft to UHD with its AAC soundtrack | 1x B300 |
 | [`Efficient-Large-Model/Open-H3-Regenerate-2K-H200.md`](./Efficient-Large-Model/Open-H3-Regenerate-2K-H200.md) | Regenerate a 768P MiniMax-H3 draft at 2560x1440 (Open-H3-Regenerate-2K) | 2x H200 141GB |
 | [`FastVideo/FastH3.md`](./FastVideo/FastH3.md) | FastH3 four-step Preview V1 T2VA adapter | CUDA with a compatible dense or VSA attention backend |
 | [`FastVideo/FastH3-V2.md`](./FastVideo/FastH3-V2.md) | FastH3 V2 eight-step T2VA checkpoint | CUDA with FastVideo tile64 or FlashInfer on SM120/SM121; full-model qualification pending |
@@ -86,11 +87,13 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`GensPI/Vidu-S3-AMD.md`](./GensPI/Vidu-S3-AMD.md) | Offline Avatar and Editing, Mini INT8 | 1x AMD Instinct MI325X 256 GiB |
 | [`GensPI/Vidu-S3-Ascend.md`](./GensPI/Vidu-S3-Ascend.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 4x Ascend 910B4 32 GiB (Mini Ulysses, Pro TP4) |
 | [`GensPI/Vidu-S3-H200.md`](./GensPI/Vidu-S3-H200.md) | Realtime WebSocket streaming for Avatar Mini and Editing Mini | 1x NVIDIA H200 |
+| [`GensPI/Vidu-S3-NPU-950DT.md`](./GensPI/Vidu-S3-NPU-950DT.md) | WebSocket streaming for Avatar and Editing, Mini INT8 and Pro W4A8 | 1x Ascend 950DT (Mini) / 4x Ascend 950DT (Pro TP4) |
 | [`GensPI/Vidu-S3-RTX-5090.md`](./GensPI/Vidu-S3-RTX-5090.md) | Offline Avatar (audio-driven talking head) and Editing (reference-guided video editing), Mini INT8 and Pro W4A8 | 1x RTX 5090 32GB (Mini) / 2x or 4x RTX 5090 (Mini CP, Pro TP4) |
 | [`GensPI/Vidu-S3-RTX-PRO-6000.md`](./GensPI/Vidu-S3-RTX-PRO-6000.md) | Offline Avatar and Editing, Mini INT8 | 1x RTX PRO 6000 Blackwell Server Edition 96GB |
 | [`Gradium/Phonon-31M-EN-RTX3090.md`](./Gradium/Phonon-31M-EN-RTX3090.md) | English default-voice streaming TTS, B=1, TP=1 | 1x RTX 3090 24GB |
 | [`HiDream-ai/HiDream-O1-Image.md`](./HiDream-ai/HiDream-O1-Image.md) | Text-to-image with shared offline example | 1x or 2x H100 80GB |
 | [`higurashi-ai/Haru-4B-H200.md`](./higurashi-ai/Haru-4B-H200.md) | Live full-duplex spoken dialogue over `/v1/realtime?duplex=1` (character card + voice reference) | 1x NVIDIA H200 141GB |
+| [`inclusionAI/Invoker-Render-H200.md`](./inclusionAI/Invoker-Render-H200.md) | Proxy-to-video rendering offline, over HTTP and over WebSocket | 4x NVIDIA H200 141GB |
 | [`inclusionAI/Ming-3.0-audio-flash.md`](./inclusionAI/Ming-3.0-audio-flash.md) | Online multilingual ASR and speech QA with optional 44.1 kHz speech output | 4x 80GB GPU / 2x H200 141GB |
 | [`inclusionAI/Ming-flash-omni-2.0.md`](./inclusionAI/Ming-flash-omni-2.0.md) | Online serving for multimodal chat + standalone TTS | 4x H100 / 1x H100 80GB |
 | [`inclusionAI/Ming-omni-tts.md`](./inclusionAI/Ming-omni-tts.md) | Offline + online dense Ming TTS/audio generation | 1x H100 80GB / 1x AMD MI300X (ROCm 7.2) |
@@ -130,14 +133,16 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`NVIDIA/Alpamayo2-Edge-H100.md`](./NVIDIA/Alpamayo2-Edge-H100.md) | Ego trajectory prediction with chain-of-thought reasoning and a navigation instruction | 1x NVIDIA H100 NVL 94GB |
 | [`NVIDIA/Alpamayo2-Super-H200.md`](./NVIDIA/Alpamayo2-Super-H200.md) | Ego trajectory prediction with chain-of-thought reasoning | 1x NVIDIA H200 NVL 141GB |
 | [`NVIDIA/SANA-Video-2B.md`](./NVIDIA/SANA-Video-2B.md) | Native and Diffusers-adapter 480p/720p T2V+I2V | 1x RTX 5090 32GB |
+| [`meituan-longcat/LongCat-AudioDiT2-AR-2.5B-Ascend-A3.md`](./meituan-longcat/LongCat-AudioDiT2-AR-2.5B-Ascend-A3.md) | Online Chinese and English speech synthesis and reference voice cloning (DMDR and NFT) | A3 |
 | [`meituan-longcat/LongCat-Video-Avatar-1.5.md`](./meituan-longcat/LongCat-Video-Avatar-1.5.md) | Audio-driven avatar video generation (AT2V / AI2V, single- and multi-speaker, AVC continuation) | 1x H100 80GB |
 | [`mistralai/Voxtral-TTS.md`](./mistralai/Voxtral-TTS.md) | Online serving for TTS | 1x RTX 4090 24GB |
 | [`Robbyant/LingBot-Video.md`](./Robbyant/LingBot-Video.md) | Native dense and MoE text-to-video serving | Dense: 1x L20X; MoE: 1x L20X (~67.7 GiB peak) or 1x RTX 5090 32GB with layerwise offload |
 | [`Runway/Praxis-1.md`](./Runway/Praxis-1.md) | Closed-loop video/action robot policy (DROID single arm, YAM two arms): offline, OpenPI and Positronic serving | 1x NVIDIA H100 80GB |
 | [`SandAI/MAGI-2-preview-L20X.md`](./SandAI/MAGI-2-preview-L20X.md) | Native Preview-stage text/image-to-video-and-audio generation | 1x/4x NVIDIA L20X 140 GiB qualified |
 | [`SandAI/MAGI-2-preview-NPU.md`](./SandAI/MAGI-2-preview-NPU.md) | Online Preview-stage T2VA at 272p | 4x NPU, 112 GiB each; TP1/SP4 eager |
-| [`Robbyant/LingBot-World-2.0.md`](./Robbyant/LingBot-World-2.0.md) | Offline and experimental realtime interactive world generation | 1x H200/B200 or 2x B200 for TP=2 |
+| [`Robbyant/LingBot-World-2.0.md`](./Robbyant/LingBot-World-2.0.md) | Offline and streaming interactive world generation | 1x H200/B200 or 2x B200 for TP=2 |
 | [`TaoLiveAIGC/TaoMate-H3.md`](./TaoLiveAIGC/TaoMate-H3.md) | Realtime streaming presenter: MiniMax-H3 + TaoMate LoRA on the AR-Diffusion runtime | 2x H200-class FP8 (USP2) or 4x BF16 (USP4) |
+| [`TaoLiveAIGC/TaoMate-R1.md`](./TaoLiveAIGC/TaoMate-R1.md) | Reference-conditioned realtime streaming: MiniMax-H3 Ref2VA + TaoMate-R1 opening/continuation LoRA banks on the AR-Diffusion runtime | 4x 96 GB FP8 (USP4) |
 | [`cosmos3/Cosmos3-Nano.md`](./cosmos3/Cosmos3-Nano.md) | Text-to-image, text-to-video, image-to-video, video-to-video generation, text to video with sound, action policy | 1x H200 141GB / B300 |
 | [`cosmos3/Cosmos3-Nano-Sim-Bimanual.md`](./cosmos3/Cosmos3-Nano-Sim-Bimanual.md) | Action- and camera-conditioned video generation with offline and typed tick requests | 1x CUDA GPU |
 | [`cosmos3/Cosmos3-Nano-Sim-Transfer-GB200.md`](./cosmos3/Cosmos3-Nano-Sim-Transfer-GB200.md) | Offline control-video-conditioned generation (edge, blur, depth, segmentation) | 1x GB200 |
@@ -159,14 +164,17 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`Qwen/Qwen-Image.md`](./Qwen/Qwen-Image.md) | Text-to-image serving with step-wise continuous batching replay and ModelOpt mixed FP8/NVFP4; offline text-to-image on XPU | 1x A100 80GB / 2x B200 / 1x Intel Arc Pro B70 32GB |
 | [`Qwen/Qwen-Image-2.1.md`](./Qwen/Qwen-Image-2.1.md) | Text-to-image and image-conditioned generation (editing) with prefix KV cache and CUDA graph decode | 1x GPU with CPU offload / 1x H200 |
 | [`Qwen/Qwen-Image-2.1-NPU.md`](./Qwen/Qwen-Image-2.1-NPU.md) | Low-latency text-to-image and image-conditioned generation (editing) serving with Ulysses sequence parallelism | 1x Ascend 910B1 64GB / up to 8x data parallel |
+| [`Qwen/Qwen-Image-2.1-NPU-A3.md`](./Qwen/Qwen-Image-2.1-NPU-A3.md) | Text-to-image and multi-image edit performance on Atlas 800I A3 (TP1/TP2/SP2/SP4) | 1x Ascend A3 node (16 physical cards; 1/2/4 visible dies) |
 | [`Qwen/Qwen-Image-2.1-Turbo-RTX3090.md`](./Qwen/Qwen-Image-2.1-Turbo-RTX3090.md) | Offline eight-step text-to-image with Ulysses sequence parallelism and CPU offload | 2x RTX 3090 24 GiB each, NVLink |
 | [`Qwen/Qwen-Image-2512.md`](./Qwen/Qwen-Image-2512.md) | Text-to-image serving with step-wise continuous batching replay and ModelOpt FP8 / mixed FP8/NVFP4 | 1x A800 80GB / 2x B200 |
+| [`Qwen/Qwen-Image-2512-NPU-A3.md`](./Qwen/Qwen-Image-2512-NPU-A3.md) | Text-to-image performance on Atlas 800I A3 at the official aspect ratios (TP1/TP2/SP2/SP4) | 1x Ascend A3 node (16 physical cards; 1/2/4 visible dies) |
 | [`Qwen/Qwen-Image-Edit.md`](./Qwen/Qwen-Image-Edit.md) | Text-guided single-image editing | 1x or 2x H200 141GB |
+| [`Qwen/Qwen-Image-Edit-2511-NPU-A3.md`](./Qwen/Qwen-Image-Edit-2511-NPU-A3.md) | Multi-image edit performance on Atlas 800I A3 at 1024x1024 and 2048x2048 with 1/2/3 condition images (TP1/TP2/SP2/SP4) | 1x Ascend A3 node (16 physical cards; 1/2/4 visible dies) |
 | [`Qwen/Qwen3-Omni.md`](./Qwen/Qwen3-Omni.md) | Online serving for multimodal chat; offline end-to-end text-to-speech on XPU | 1x A100 80GB / 5x Intel Arc Pro B70 32GB |
 | [`Qwen/Qwen3-TTS.md`](./Qwen/Qwen3-TTS.md) | Text-to-speech serving (CustomVoice / VoiceDesign / Base) | 1x H100/A100 80GB / 1x AMD MI300X |
 | [`Qwen/Qwen3-TTS-RTX4070TiSUPER.md`](./Qwen/Qwen3-TTS-RTX4070TiSUPER.md) | Text-to-speech serving on a 16 GB consumer card (0.6B CustomVoice) | 1x RTX 4070 Ti SUPER 16GB |
 | [`Qwen/Qwen3-TTS-Ascend910B3.md`](./Qwen/Qwen3-TTS-Ascend910B3.md) | Text-to-speech serving (1.7B CustomVoice / VoiceDesign / Base), qualified on v0.28.0 | 1x Ascend 910B3 64GB |
-| [`ResembleAI/Chatterbox-H100.md`](./ResembleAI/Chatterbox-H100.md) | English text-to-speech with a built-in or reference voice: one profile per model, with the upstream comparison | 1x H100 SXM, 80 GB |
+| [`ResembleAI/Chatterbox-H100.md`](./ResembleAI/Chatterbox-H100.md) | English text-to-speech with a built-in or reference voice: Original's H100 profile, with the upstream comparison | 1x H100 SXM, 80 GB |
 | [`SenseNova/SenseNova-U1.md`](./SenseNova/SenseNova-U1.md) | Unified image generation and understanding | 1x or 2x H200 / 1x AMD MI300X |
 | [`SenseNova/SenseNova-U1.5-AMD.md`](./SenseNova/SenseNova-U1.5-AMD.md) | Unified image generation and understanding, with the 8-step distilled LoRA | 1x AMD Instinct MI325X 256 GiB |
 | [`SenseNova/SenseNova-U1.5.md`](./SenseNova/SenseNova-U1.5.md) | Unified image generation and understanding, with an 8-step distilled LoRA | 1x A800 80GB |
@@ -191,8 +199,9 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`zai-org/GLM-TTS.md`](./zai-org/GLM-TTS.md) | Online serving for Chinese/English zero-shot voice-cloned TTS | 1x A40 48GB / 2x non-standard RTX 4090 48GB (49,140 MiB each) |
 | [`GLM/GLM-Image.md`](./GLM/GLM-Image.md) | Online serving for image generation | 1x A800 80GB / 2x A800 80GB |
 | [`GLM/GLM-Image-B200.md`](./GLM/GLM-Image-B200.md) | Online text-to-image generation and reference-image editing | 1x NVIDIA B200 (180 GB HBM3e) |
-| [`JD/JoyAI-VL-Interaction.md`](./JD/JoyAI-VL-Interaction.md) | Real-time streaming video-language interaction (proactive speak/silence/delegate) | 1x GPU 24GB+ |
-| [`JD/JoyAI-VL-Interaction-RTX-PRO-6000.md`](./JD/JoyAI-VL-Interaction-RTX-PRO-6000.md) | JoyAI-VL-Interaction standalone server and visual duplex profile | 1x RTX PRO 6000 Blackwell Max-Q 96GB (measured) |
+| [`JD/JoyAI-VL-Interaction.md`](./JD/JoyAI-VL-Interaction.md) | Real-time streaming video-language interaction (proactive speak/silence/delegate) | 1x GPU 80GB+ |
+| [`JD/JoyAI-VL-Interaction-RTX-PRO-6000.md`](./JD/JoyAI-VL-Interaction-RTX-PRO-6000.md) | JoyAI-VL-Interaction visual duplex profile | 1x RTX PRO 6000 Blackwell Max-Q 96GB (measured) |
+| [`Zyphra/Zonos3-Small-H100.md`](./Zyphra/Zonos3-Small-H100.md) | Streaming TTS, voice cloning, sound generation and continuation, ASR, translation, captioning and chat (requires ZONOS3-Small support) | 1x H100 80 GB (INT8 MoE) / 2x H100 80 GB (BF16) |
 
 Keep one accelerator model or platform per recipe file. Add a separately
 suffixed recipe and table row for another GPU, ROCm accelerator, or NPU.

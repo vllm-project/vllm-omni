@@ -53,6 +53,7 @@ def _bare_plane(*, delivery_timeout_s=1.0, shutdown_timeout_s=1.0):
         _native_output_closed=False,
         _native_outputs_in_flight=defaultdict(int),
         _native_terminal_pending=set(),
+        _local_stage_payload_cache={},
         _native_resumable=False,
         _uncommitted_payloads={},
         _paused_chunk_receivers=set(),
@@ -94,6 +95,67 @@ def plane():
     yield p
     if getattr(p, "_native_output_worker", None) is not None:
         p._stop_output_worker()
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_skip_flag_is_control_only(raw_plane, skip):
+    raw_plane._model_mode = "ar"
+    payload = {"meta": {"skip_generation": skip}}
+    assert not raw_plane._payload_is_consumable(payload)
+    assert raw_plane._extract_scheduling_metadata_update(payload) is None
+    payload["meta"]["finished"] = torch.tensor(True)
+    assert not raw_plane._payload_is_consumable(payload)
+    update = raw_plane._extract_scheduling_metadata_update(payload)
+    assert update.input_terminal and update.skip_generation is skip
+
+
+@pytest.mark.parametrize("can_send, connected", [(True, True), (False, True), (True, False)])
+def test_terminal_skip_relays_without_a_model_slot(monkeypatch, can_send, connected):
+    marker = {"meta": {"finished": torch.tensor(True), "skip_generation": True}}
+    packets = []
+    sent = []
+
+    def broadcast(packet, src):
+        if packet is not None:
+            packets.append(packet)
+        return packets[0]
+
+    for rank in (0, 1):
+        plane = _bare_plane()
+        plane.init_omni_connectors(SimpleNamespace(stage_id=1, async_chunk=True), SimpleNamespace(), synchronous=True)
+        plane._omni_connector = object() if connected else None
+        plane._can_send = can_send
+        group = SimpleNamespace(world_size=2, rank_in_group=rank, broadcast_object=broadcast)
+        monkeypatch.setattr(plane, "_get_local_tp_group", lambda group=group: group)
+        plane._request_ids_mapping["internal"] = "external"
+        plane._chunk_receiver_handles["internal"] = OmniChunkRecvHandle("internal", "external")
+        if rank == 0:
+            plane._local_stage_payload_cache["internal"] = {**marker, "ids": {"output": [42]}}
+            plane._chunk_finished_req_ids.add("internal")
+            plane._local_request_metadata["internal"] = plane._extract_scheduling_metadata_update(marker)
+
+        def enqueue(request, payload, **kwargs):
+            sent.append((plane._resolve_external_req_id(request, request.req_id), payload))
+            return True, None
+
+        monkeypatch.setattr(plane, "_enqueue_chunk_payload", enqueue)
+        update = plane.get_omni_connector_output().request_metadata["internal"]
+        assert update.input_terminal and update.skip_generation
+        assert plane.get_local_stage_payload("internal") is not None
+        assert plane.request_terminal({"internal"}) == int(can_send and connected and rank == 0)
+        assert "internal" not in plane._local_stage_payload_cache
+        assert "internal" not in plane._chunk_receiver_handles
+        assert "internal" not in plane._request_ids_mapping
+        assert plane.request_terminal({"internal"}) == 0
+    assert sent == ([("external", marker)] if can_send and connected else [])
+
+
+@pytest.mark.parametrize("payload", [torch.ones(2), {"meta": None}, {"meta": {"skip_generation": True}}])
+def test_terminal_ignores_incomplete_skip_marker(raw_plane, payload):
+    raw_plane._can_send = False
+    raw_plane._local_stage_payload_cache["internal"] = payload
+    assert raw_plane.request_terminal({"internal"}) == 0
+    assert not raw_plane.record.cleaned
 
 
 def test_deferred_frame_keeps_other_requests_and_terminal_flush(plane):
@@ -620,20 +682,24 @@ def test_native_codec_chunks_deliver_each_frame_once(plane, model, total_frames,
     num_codebooks = 31 if model == "nemotron" else 8
     prompt_len = 3
     expected = torch.arange(total_frames).reshape(-1, 1).expand(-1, num_codebooks)
+    input_rows = expected
+    if model == "higgs" and total_frames:
+        positions = torch.arange(total_frames + num_codebooks + 1)[:, None] - torch.arange(num_codebooks) - 1
+        input_rows = positions.masked_fill(positions < 0, 1024).masked_fill(positions >= total_frames, 1025)
     try:
-        for count in range(1, total_frames + 1):
+        for count in range(1, len(input_rows) + 1):
             if model == "nemotron":
                 # Nemotron supplies cumulative timeline rows, including prompt
                 # context. The independent EOF has neither codes nor metadata.
                 codes = torch.cat([torch.full((prompt_len - 1, num_codebooks), -1), expected[:count]])
                 model_output = {"codes": {"audio": codes}, "meta": {"nvc_logical_prompt_len": prompt_len}}
             else:
-                model_output = {"codes": {"audio": expected[count - 1 : count]}}
+                model_output = {"codes": {"audio": input_rows[count - 1 : count]}}
             plane.reserve_outputs([request.req_id])
-            if terminal_in_flight and count == total_frames:
+            if terminal_in_flight and count == len(input_rows):
                 assert plane.request_terminal({request.req_id}) == 0
             _complete(plane, [model_output])
-            if count < total_frames:
+            if count < len(input_rows):
                 # A wake without a new frame must not replay a chunk boundary.
                 emitted = len(payloads)
                 plane.reserve_outputs([request.req_id])
@@ -1319,6 +1385,7 @@ def test_connected_stages_create_native_data_plane(monkeypatch, producer, consum
             model_stage=stage.model_stage,
             async_chunk=async_chunk,
             supports_native_mrv2_data_plane=stage.supports_native_mrv2_data_plane,
+            supports_resumable_speech=stage.supports_resumable_speech,
             requires_full_payload_input=stage.requires_full_payload_input,
             custom_process_next_stage_input_func=processor,
         )
@@ -1334,6 +1401,7 @@ def test_connected_stages_create_native_data_plane(monkeypatch, producer, consum
             continue
         assert plane is not None, f"stage {stage.stage_id} has no payload transport owner"
         try:
+            assert plane._native_resumable is (async_chunk and stage.supports_resumable_speech)
             assert plane._can_send is (processor is not None)
             if stage is consumer and not async_chunk:
                 assert stage.requires_full_payload_input, "consumer can run before its full payload arrives"

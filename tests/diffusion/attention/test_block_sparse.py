@@ -5,11 +5,13 @@ import math
 
 import pytest
 import torch
+from vllm.platforms.interface import DeviceCapability
 
 from tests.helpers.block_sparse import make_attention_inputs, selected_attention_reference
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.attention.backends import flash_attn as flash_attn_mod
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
-from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+from vllm_omni.diffusion.attention.backends.flash_attn import FA4SparseAdapter, FlashAttentionBackend
 from vllm_omni.diffusion.attention.capabilities import (
     CompilationMode,
     ExecutionContext,
@@ -428,6 +430,50 @@ def test_adapter_preparation_does_not_probe_synthetic_shapes(monkeypatch):
     adapter = FA4SparseAdapter()
     adapter.prepare("auto", 192, 12, 3, torch.device("cuda:0"), (128, 128))
     assert adapter.dependency_version == "test"
+
+
+@pytest.mark.cpu
+def test_fa4_prepare_device_version_guard(monkeypatch):
+    platform = flash_attn_mod.current_omni_platform
+
+    def check_prepare(device, version, match=None):
+        monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda: (None, None, version)))
+        adapter = FA4SparseAdapter()
+        args = ("auto", 64, 1, 1, torch.device(device), (128, 64))
+        if match is None:
+            adapter.prepare(*args)
+            assert adapter.dependency_version == version
+        else:
+            with pytest.raises(ValueError, match=match):
+                adapter.prepare(*args)
+            assert not hasattr(adapter, "dependency_version")
+
+    for ver in ("4.0.0b33", "4.0.0b41"):
+        for major, minor in ((8, 9), (12, 0)):
+            capability = DeviceCapability(major, minor)
+            monkeypatch.setattr(platform, "get_device_capability", lambda index, capability=capability: capability)
+            check_prepare("cuda:0", ver, rf"flash-attn-4=={ver}.*compute capability {major}\.{minor}.*4\.0\.0b42")
+
+    for capability in (DeviceCapability(9, 0), DeviceCapability(10, 0), None):
+        monkeypatch.setattr(platform, "get_device_capability", lambda index, capability=capability: capability)
+        check_prepare("cuda:0", "4.0.0b33")
+
+    def current_capability(index):
+        assert index == 1
+        return DeviceCapability(8, 9)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 1)
+    monkeypatch.setattr(platform, "get_device_capability", current_capability)
+    check_prepare("cuda", "4.0.0b33", r"compute capability 8\.9")
+
+    monkeypatch.setattr(platform, "get_device_capability", pytest.fail)
+    for ver in ("4.0.0b42", "4.0.0", "test"):
+        check_prepare("cuda:0", ver)
+    check_prepare("cpu", "4.0.0b33", r"requires CUDA tensors")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    check_prepare("cuda", "4.0.0b33")
 
 
 @pytest.fixture

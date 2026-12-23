@@ -38,7 +38,7 @@ from vllm_omni.engine.duplex.config import (
     ResponseCreateOptions,
     effective_function_call_retry_policy,
 )
-from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexToolExchange
 from vllm_omni.engine.duplex.events import TurnEvent
 from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError, SessionActionLedger
 from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
@@ -103,6 +103,7 @@ class ResponseState:
     active_response_input_commit_seq: int | None = None
     active_response_awaits_input_commit: bool = False
     last_response_id: str | None = None
+    last_response_turn_id: int | None = None
     #: Overlapped-input: prior-turn Stage2/3 request ids still draining under
     #: their own ``response_id`` after the next turn opened a new response.
     draining_response_by_request: dict[str, str] = field(default_factory=dict)
@@ -137,6 +138,8 @@ RESPONSE_REQUEST_MEASUREMENT_ORIGIN: dict[str, str] = {
 class PlaybackLedger:
     current: DuplexPlaybackCursor = field(default_factory=DuplexPlaybackCursor)
     by_response: dict[str, DuplexPlaybackCursor] = field(default_factory=dict)
+    ack_received: bool = False
+    rollback_cutoff_ms: int | None = None
 
 
 @dataclass
@@ -150,6 +153,8 @@ class HistorySource:
     # even when an L1 rendering happens to retain exactly the same text.
     # It outlives disposable playback bookkeeping.
     hard_cutoff_ms: int | None = None
+    time_s: float = 0.0
+    tool_exchanges: tuple[DuplexToolExchange, ...] = ()
 
 
 @dataclass
@@ -196,6 +201,7 @@ class DuplexRequestResource:
     fence: DuplexFence
     submitted: bool = False
     input_audio_part: dict[str, object] | None = field(default=None, repr=False)
+    tool_history_anchor: tuple[int, int | None] | None = None
 
 
 @dataclass
@@ -528,6 +534,31 @@ class DuplexEngineSession:
         placeholders = {id(message) for message in self._conversation.history_item_placeholders.values()}
         return tuple(message for message in self._conversation.messages if id(message) not in placeholders)
 
+    def tool_history_anchor(self, request_id: str | None = None) -> tuple[int, int | None]:
+        """Use the submitted history for calls from a snapshot-backed request."""
+        if request_id is not None:
+            for resource in self.request_resources.values():
+                if resource.request_id == request_id and resource.tool_history_anchor is not None:
+                    return resource.tool_history_anchor
+        messages = self._visible_history_messages()
+        return len(messages), self._history_source(messages[-1]).source_id if messages else None
+
+    def history_source_ids(self) -> set[int]:
+        """Return live source identities without copying message payloads."""
+        return {item.source_id for item in self._conversation.sources.values()}
+
+    def commit_response_tools(self, response_id: str, exchanges: tuple[DuplexToolExchange, ...]) -> None:
+        """Version the stored answer with the tool steps that produced it."""
+        answer = self._conversation.item_ids.get(f"item_{response_id}")
+        if answer is None or answer.get("role") != "assistant":
+            return
+        source = self._history_source(answer)
+        live = self.history_source_ids()
+        tools = tuple(step for step in exchanges if step.source_id is None or step.source_id in live)
+        if tools and tools != source.tool_exchanges:
+            source.tool_exchanges = tools
+            self._track_history_message(answer, changed=True)
+
     def history_for_prompt(self) -> tuple[tuple[dict[str, object], ...], tuple[str | None, ...]]:
         """Capture aligned prompt history/IDs, preserving nested media identity.
 
@@ -552,6 +583,8 @@ class DuplexEngineSession:
             item_ids=tuple(source.item_id for source in sources),
             source_ids=tuple(source.source_id for source in sources),
             source_revisions=tuple(source.revision for source in sources),
+            source_times_s=tuple(source.time_s for source in sources),
+            tool_exchanges=tuple(source.tool_exchanges for source in sources),
             history_revision=self.history_revision,
         )
 
@@ -581,6 +614,7 @@ class DuplexEngineSession:
         if source is None:
             source = HistorySource(
                 source_id=self._conversation.next_source_id,
+                time_s=max(0.0, self._clock() - self.created_monotonic),
                 message=message,
                 item_id=item_id,
                 hard_cutoff_ms=self._conversation.hard_truncations_ms.get(item_id) if item_id is not None else None,
@@ -595,6 +629,8 @@ class DuplexEngineSession:
                 changed = True
             if not changed:
                 return
+            if message.get("role") != "assistant":
+                source.tool_exchanges = ()
             source.revision += 1
         if message.get("role") != "user":
             self._conversation.unanswered_user_source_ids.discard(source.source_id)
@@ -606,6 +642,12 @@ class DuplexEngineSession:
             self._conversation.unanswered_user_source_ids.discard(source.source_id)
             del self._conversation.sources[id(message)]
             self._conversation.revision += 1
+            for owner in self._conversation.sources.values():
+                if owner.tool_exchanges:
+                    kept = tuple(step for step in owner.tool_exchanges if step.source_id != source.source_id)
+                    if len(kept) != len(owner.tool_exchanges):
+                        owner.tool_exchanges = kept
+                        self._track_history_message(owner.message, changed=True)
 
     def _history_item_metadata_changed(self, item_id: str) -> None:
         message = self._conversation.item_ids.get(item_id)
@@ -641,6 +683,19 @@ class DuplexEngineSession:
     @property
     def last_response_id(self) -> str | None:
         return self._response.last_response_id
+
+    @property
+    def last_response_turn_id(self) -> int | None:
+        return self._response.last_response_turn_id
+
+    @property
+    def playback_ack_received(self) -> bool:
+        return self._playback.ack_received
+
+    @property
+    def playback_rollback_cutoff_ms(self) -> int | None:
+        """The latest response's hard playback limit, retained until its resident interruption."""
+        return self._playback.rollback_cutoff_ms
 
     @property
     def overlap_speech_ms(self) -> int:
@@ -842,6 +897,8 @@ class DuplexEngineSession:
 
     def bind_response_turn(self, turn_id: int | None) -> None:
         self._response.active_response_turn_id = turn_id
+        if turn_id is not None:
+            self._response.last_response_turn_id = turn_id
 
     def active_response_accepts_model_turn(self, turn_id: int | None) -> bool:
         if self._response.active_response_id is None:
@@ -991,7 +1048,6 @@ class DuplexEngineSession:
         """Drop processed input reservations, not appends still queued in the mailbox."""
         cancelled = {"text_chunks": 0, "audio_chunks": 0}
         self.release_buffered_input_bytes()
-        self._input.pending_turns = 0
         self.turn_state = DuplexTurnState.IDLE
         return cancelled
 
@@ -1181,6 +1237,7 @@ class DuplexEngineSession:
         response_id = f"resp-{self.session_id}-{self.epoch}-{uuid4().hex[:8]}"
         self._response.active_response_id = response_id
         self._response.active_response_turn_id = self.turn_id if turn_id is None else int(turn_id)
+        self._response.last_response_turn_id = self._response.active_response_turn_id
         self._clear_response_request_timing()
         self._response.active_response_request_started_at_s = self._response.request_started_at_s_by_turn.pop(
             self._response.active_response_turn_id,
@@ -1192,6 +1249,7 @@ class DuplexEngineSession:
         self._response.assistant_text_buffer.clear()
         self._response.assistant_audio_text_marks.clear()
         self._clear_response_metrics()
+        self._playback.rollback_cutoff_ms = None
         self._playback.current = DuplexPlaybackCursor()
         self._playback.by_response[response_id] = self._playback.current
         self.turn_state = DuplexTurnState.ASSISTANT_GENERATING
@@ -1626,6 +1684,7 @@ class DuplexEngineSession:
         *,
         response_id: str | None = None,
     ) -> DuplexPlaybackView:
+        self._playback.ack_received = True
         playback = self._playback_cursor_for_response(response_id)
         playback.acknowledge(played_ms, committed_ms)
         return playback.snapshot()
@@ -1638,6 +1697,10 @@ class DuplexEngineSession:
     ) -> DuplexPlaybackView:
         playback = self._playback_cursor_for_response(response_id)
         playback.truncate_committed(committed_ms)
+        if response_id == self.last_response_id and self.last_response_turn_id is not None:
+            prior = self._playback.rollback_cutoff_ms
+            cutoff = playback.committed_ms if playback.sent_ms or playback.generated_ms else max(0, int(committed_ms))
+            self._playback.rollback_cutoff_ms = cutoff if prior is None else min(prior, cutoff)
         return playback.snapshot()
 
     def release_response_playback(self, response_id: str | None) -> None:
@@ -1761,9 +1824,12 @@ class DuplexEngineSession:
         return self.finalize_response_playback(response_id, require_audio_complete=require_audio_complete)
 
     def clear_playback_cursor(self) -> None:
+        self._playback.rollback_cutoff_ms = None
         self._playback.current = DuplexPlaybackCursor()
         if self.active_response_id is not None:
             self._playback.by_response[self.active_response_id] = self._playback.current
+        else:
+            self._response.last_response_turn_id = None
 
     def end_response(
         self,
@@ -2377,6 +2443,8 @@ class DuplexEngineSession:
             "voice": self.config.voice,
             "response_format": self.config.response_format,
             "temperature": self.config.temperature,
+            "top_p": self.config.top_p,
+            "top_k": self.config.top_k,
             "max_tokens": self.config.max_tokens,
             "speed": self.config.speed,
             "idle_timeout_s": self.config.idle_timeout_s,

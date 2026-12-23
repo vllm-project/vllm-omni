@@ -295,3 +295,132 @@ def test_diffusion_base_linear_apply_respects_inactive_slices():
     # Only the first slice should be adapted.
     expected = torch.tensor([[2.0, 4.0, 3.0]])
     assert torch.allclose(out, expected)
+
+
+def test_batch_invariant_switch_keeps_cpu_on_torch_gemms(monkeypatch):
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    layer = DiffusionBaseLinearLayerWithLoRA.__new__(DiffusionBaseLinearLayerWithLoRA)
+    layer.tp_size = 1
+    layer.lora_config = _DummyLoRAConfig()
+    layer.base_layer = type("Base", (), {})()
+    layer.base_layer.quant_method = _DummyQuantMethod(torch.eye(2))
+    layer.lora_a_stacked = (torch.ones(1, 1, 1, 2),)
+    layer.lora_b_stacked = (torch.ones(1, 1, 2, 1),)
+    layer.output_slices = (2,)
+
+    addmm_calls = []
+    original_addmm = torch.addmm
+
+    def _record_addmm(input, mat1, mat2, *, out=None):
+        addmm_calls.append(out)
+        return original_addmm(input, mat1, mat2, out=out)
+
+    monkeypatch.setattr(torch, "addmm", _record_addmm)
+
+    with torch.inference_mode():
+        out = layer.apply(torch.tensor([[1.0, 2.0]]))
+
+    assert torch.equal(out, torch.tensor([[4.0, 5.0]]))
+    assert len(addmm_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "rows,expected", [(3073, [3073]), (4096, [1024] * 4), (4312, [1024] * 4 + [216]), (4313, [4313]), (6152, [6152])]
+)
+def test_h3_lora_expand_slice(monkeypatch, rows, expected):
+    from vllm_omni.diffusion.models.minimax_h3.npu import lora_expand
+
+    monkeypatch.setattr(lora_expand, "_eligible_layout", lambda y, buffer, weight: True)
+    layer = DiffusionBaseLinearLayerWithLoRA.__new__(DiffusionBaseLinearLayerWithLoRA)
+    torch.nn.Module.__init__(layer)
+    layer.base_layer = torch.nn.Module()
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda _: "Ascend910B2"))
+    )
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1)
+    block = SimpleNamespace(
+        attn=SimpleNamespace(qkv_proj=layer.base_layer, out_proj=torch.nn.Module()),
+        mlp=SimpleNamespace(fc1=torch.nn.Module(), fc2=torch.nn.Module()),
+    )
+    lora_expand.configure(SimpleNamespace(blocks=[block]), torch.device("cpu"))
+    monkeypatch.setattr(layer, "_allocate_lora_buffers", lambda *args: None)
+    layer.create_lora_weights(1, _DummyLoRAConfig())
+    layer.create_lora_weights(1, _DummyLoRAConfig())
+    assert layer._omni_lora_expand is lora_expand.expand
+    layer.output_slices = (8, 8, 8)
+    layer._diffusion_lora_active_slices = (True, False, True)
+    layer.lora_a_stacked = tuple(torch.ones(1, 1, 4, 2) for _ in range(3))
+    layer.lora_b_stacked = tuple(torch.ones(1, 1, 8, 4) for _ in range(3))
+    x = torch.arange(rows * 2, dtype=torch.float32).reshape(rows, 2)
+    y = torch.ones(rows, 24)
+    addmm = torch.addmm
+    calls = []
+
+    def record(dst, a, b, *, out):
+        assert out is dst
+        calls.append((dst.shape[0], dst.storage_offset() % 24))
+        return addmm(dst, a, b, out=out)
+
+    monkeypatch.setattr(torch, "addmm", record)
+    with torch.no_grad():
+        result = layer._add_lora_delta(x, y)
+    assert calls == [(n, offset) for offset in (0, 16) for n in expected]
+    assert result.data_ptr() == y.data_ptr()
+    assert torch.equal(y[:, 8:16], torch.ones(rows, 8))
+    for offset in (0, 16):
+        assert torch.equal(y[:, offset : offset + 8], (1 + 4 * x.sum(dim=1, keepdim=True)).expand(-1, 8))
+
+
+@pytest.mark.parametrize(
+    "device,rank,width,contiguous,weight_contiguous,dtype,stride1,expected",
+    [
+        ("npu", 128, 5376, True, True, torch.bfloat16, 1, True),
+        ("cpu", 128, 5376, True, True, torch.bfloat16, 1, False),
+        ("npu", 16, 5376, True, True, torch.bfloat16, 1, False),
+        ("npu", 128, 1024, True, True, torch.bfloat16, 1, False),
+        ("npu", 128, 5376, False, True, torch.bfloat16, 1, False),
+        ("npu", 128, 5376, True, False, torch.bfloat16, 1, False),
+        ("npu", 128, 5376, True, True, torch.float16, 1, False),
+        ("npu", 128, 5376, True, True, torch.bfloat16, 2, False),
+    ],
+)
+def test_h3_lora_layout_gate(device, rank, width, contiguous, weight_contiguous, dtype, stride1, expected):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.npu.lora_expand import _eligible_layout
+
+    y = SimpleNamespace(
+        device=SimpleNamespace(type=device), dtype=dtype, stride=lambda _: stride1, size=lambda _: width
+    )
+    buffer = SimpleNamespace(size=lambda _: rank, is_contiguous=lambda: contiguous)
+    weight = SimpleNamespace(is_contiguous=lambda: weight_contiguous)
+    assert _eligible_layout(y, buffer, weight) is expected
+
+
+@pytest.mark.parametrize(
+    "tp,soc,automatic,expected",
+    [
+        (1, "Ascend910B2", True, "expand_default"),
+        (1, "Ascend910B2", False, "expand"),
+        (2, "Ascend910B2", True, None),
+        (1, "Ascend910B4", True, None),
+    ],
+)
+def test_h3_lora_configure_install_gate(monkeypatch, tp, soc, automatic, expected):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.npu import lora_expand
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda _: soc)))
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: tp)
+    projection = torch.nn.Module()
+    block = SimpleNamespace(
+        attn=SimpleNamespace(qkv_proj=projection, out_proj=projection),
+        mlp=SimpleNamespace(fc1=projection, fc2=projection),
+    )
+    lora_expand.configure(SimpleNamespace(blocks=[block]), torch.device("cpu"), automatic=automatic)
+    assert vars(projection).get("_omni_lora_expand") is (getattr(lora_expand, expected) if expected else None)

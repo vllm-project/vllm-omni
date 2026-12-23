@@ -23,7 +23,7 @@ For the internal selector, registry, and platform contract, see
 | Use block-sparse video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
 | Run MiniMax-H3 BF16 or FP8 sparse-linear attention on Ascend NPU | [MiniMax-H3 SLA](attention_backends/sla_attn.md) |
 | Use FastVideo VSA with FastWan2.2-TI2V-5B or FastH3 MiniMax-H3 on CUDA | [FastVideo VSA](attention_backends/fastvideo_vsa.md) |
-| Run VDN-H3 (Video DeltaNet MiniMax-H3) hybrid-attention checkpoints on CUDA | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
+| Run VDN-H3 (Video DeltaNet MiniMax-H3) hybrid-attention checkpoints on CUDA or Ascend NPU | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
 | Switch attention at fixed denoising steps or noise levels | [Attention Schedules](attention_backends/schedules.md) |
 
 ## Backend options
@@ -42,7 +42,7 @@ For the internal selector, registry, and platform contract, see
 | `FLASH_ATTN_3_HUB` | Hub kernel | FlashAttention 3 from Hugging Face `kernels` on Hopper or newer | [Hugging Face Hub Backends](attention_backends/huggingface_hub.md) |
 | `RAINFUSION_ATTN` | Block sparse | MindIE-SD RainFusion video attention on Ascend NPU | [RainFusion](attention_backends/rainfusion.md) |
 | `FASTVIDEO_VSA` | Block sparse | FastVideo variable sparse self-attention for FastWan2.2-TI2V-5B and FastH3 MiniMax-H3 on CUDA | [FastVideo VSA](attention_backends/fastvideo_vsa.md) |
-| `VDNH3_ATTN` | Hybrid window | Frame-window softmax of VDN-H3 hybrid attention; the model adds the linear branch | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
+| `VDNH3_ATTN` | Hybrid window | Frame-window softmax of VDN-H3 hybrid attention; the model adds the linear branch. CUDA uses FlashAttention; Ascend NPU uses `npu_fusion_attention` | [VDN-H3 Hybrid Attention](attention_backends/vdnh3_attn.md) |
 | `SLA_ATTN` | Sparse + linear | MindIE-SD BF16/FP8 sparse branch and a learned linear correction on MiniMax-H3, Ascend NPU | [MiniMax-H3 SLA](attention_backends/sla_attn.md) |
 
 ## Configuration
@@ -206,6 +206,7 @@ Backend support for `fp8`:
 | Backend | Platform | Notes |
 | --- | --- | --- |
 | `FLASH_ATTN` | CUDA (SM90 Hopper) | FA3 FP8 |
+| `FLASH_ATTN` | ROCm (gfx942 and gfx950) | AITER per-tensor FP8 for dense attention at head dimension 128 |
 | `FLASH_ATTN` | Ascend NPU | MindIE-SD `quant_attention` with Hadamard Q/K rotation; also `mxfp8`, `mxfp4` |
 | `RAINFUSION_ATTN` | Ascend NPU | Block-sparse fp8/mxfp4 |
 
@@ -218,6 +219,15 @@ output when needed. This path currently accepts dense inputs without caller
 masks, packed-sequence metadata, or piecewise spans; incompatible requests fail explicitly.
 FP8 attention requires FA3 on SM90 and a head dimension divisible by 16 and at
 most 256; unsupported FA implementations are rejected.
+
+On ROCm, set `VLLM_ROCM_USE_AITER=1` and explicitly select `FLASH_ATTN` and
+`--diffusion-kv-cache-dtype fp8`. The AITER build must provide
+`flash_attn_fp8_pertensor_func`, `rotate_activation_hd128`, and `quantize_fp8`.
+Q/K/V must have matching BF16 or FP16 dtypes, with one, two, or four query heads
+per KV head. Q and K are rotated before quantization. The output keeps the
+input dtype. Causal attention is bottom-right aligned and requires at least as many keys as queries.
+Masks, packed sequences, piecewise spans, paged KV and deterministic mode
+are not supported. Leave the precision unset to keep native attention.
 
 Dynamic quantization adds Q/K rotation, reductions, FP8 conversion, and kernel launches.
 FP8 attention can therefore be slower than BF16, especially for short
