@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -67,9 +67,9 @@ def pipeline(request):
 # ---------------------------------------------------------------------------
 
 
-def _fake_parent_forward(self, req, *args, num_inference_steps=40, **kwargs):
-    """Stub that calls set_timesteps as the real parent does."""
-    self.scheduler.set_timesteps(num_inference_steps, device="cpu")
+def _fake_parent_forward(self, req, **kwargs):
+    """Stub that calls set_timesteps as the real parent does. Patch with autospec to keep the real signature."""
+    self.scheduler.set_timesteps(req.sampling_params.num_inference_steps, device="cpu")
     return MagicMock()
 
 
@@ -84,7 +84,7 @@ def test_forward_timesteps_match_dmd2_schedule(pipeline):
         "DMD2EulerScheduler should always return DMD2 timesteps regardless of num_steps"
     )
 
-    with patch.object(parent, "forward", _fake_parent_forward):
+    with patch.object(parent, "forward", autospec=True, side_effect=_fake_parent_forward):
         pipeline.forward(_make_request())
 
     assert pipeline.scheduler.timesteps.long().tolist() == _DMD2_TIMESTEPS
@@ -136,7 +136,7 @@ def test_forward_timesteps_idempotent_across_calls(pipeline):
     """Successive forward() calls must not cause scheduler state to drift."""
     parent = _DMD2_BASE[type(pipeline)]
 
-    with patch.object(parent, "forward", _fake_parent_forward):
+    with patch.object(parent, "forward", autospec=True, side_effect=_fake_parent_forward):
         pipeline.forward(_make_request())
         pipeline.forward(_make_request())
 
