@@ -2,8 +2,8 @@
 
 Apply these questions only to a verified Step 1 snapshot. Reuse Step 4 findings.
 
-- Trace an affected input through the default and fallback paths. What
-  does the change buy over extending the existing implementation?
+- For runtime changes, trace an affected input through the default and
+  fallback paths. Could the existing implementation handle it more simply?
 - Check the [test assertions](../../review-pr/references/checks/test-quality-evaluation.md)
   and [pytest evidence](checklists.md#pytest-evidence). Testing a selection
   predicate alone can miss a broken fallback in `forward`.
@@ -13,7 +13,7 @@ Apply these questions only to a verified Step 1 snapshot. Reuse Step 4 findings.
 
 ## What changed since the last review?
 
-Read the conversation, reviews and relevant threads, including replies on
+For an existing PR, read the conversation, reviews and threads, including replies on
 moved lines. Group requests by cause and link to the discussion. Recheck
 the trigger even on resolved threads. For a test request, verify both the
 assertion and its run. Revisit new evidence on an unchanged head. Note

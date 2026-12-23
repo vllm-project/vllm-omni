@@ -66,33 +66,24 @@ only within the audience and information-sharing scope the human authorized.
 | **Quick** | About to push, final sanity check | ~3 min |
 | **Full** | Ready for review, want maintainer-level scan | ~10 min |
 
-Default to quick if unsure. Run full before marking a PR "ready for review."
-
-When the author asks whether to request review or re-review, use **full**.
-In Step 4, use the [review readiness questions](references/review-readiness.md).
+Use **full** before marking a PR ready or when the author asks whether
+to request review or re-review. Otherwise default to **quick**.
 
 ## Workflow
 
 ### Step 1: Pin the target and candidate
 
-Record `LOCAL_HEAD_SHA=$(git rev-parse HEAD)`. For a new PR, set
-`TARGET_BRANCH` to the intended upstream branch (usually `main`).
-For an existing PR, set `PR_NUMBER` and read the current GitHub metadata.
+Record `LOCAL_HEAD_SHA=$(git rev-parse HEAD)`. Select the comparison by task.
 
-```bash
-gh pr view "$PR_NUMBER" --repo vllm-project/vllm-omni --json baseRefName,headRefOid,title
-```
-
-Use the returned `baseRefName` as `TARGET_BRANCH` and `headRefOid` as
-`PUBLISHED_HEAD_SHA`. Choose one comparison for each task.
-
-- **Opening or updating a PR** — set `HEAD_SHA=$LOCAL_HEAD_SHA` for the
-  outgoing commit.
-- **Requesting review or re-review of an existing PR** — set
-  `HEAD_SHA=$PUBLISHED_HEAD_SHA`. If the commit is absent locally, fetch
-  `refs/pull/<number>/head` from upstream and verify it matches GitHub.
-  If verification fails, report readiness as unverified and withhold both
-  the recommendation and the draft. Never substitute the local commit.
+- **Before opening a PR**, set `TARGET_BRANCH` to the intended upstream
+  branch (usually `main`) and `HEAD_SHA=$LOCAL_HEAD_SHA`. Skip PR lookup.
+- **Only for an existing PR**, set `PR_NUMBER` and run
+  `gh pr view "$PR_NUMBER" --repo vllm-project/vllm-omni --json baseRefName,headRefOid,title`.
+  Use `baseRefName` as `TARGET_BRANCH` and record `headRefOid` as `PUBLISHED_HEAD_SHA`.
+  - For an outgoing push, use `HEAD_SHA=$LOCAL_HEAD_SHA`.
+  - For review or re-review, use `HEAD_SHA=$PUBLISHED_HEAD_SHA`. If absent
+    locally, fetch `refs/pull/<number>/head` from upstream and verify that
+    `git rev-parse FETCH_HEAD` matches GitHub before fetching the target.
 
 ```bash
 git fetch --no-tags https://github.com/vllm-project/vllm-omni.git "$TARGET_BRANCH" &&
@@ -101,23 +92,21 @@ BASE_SHA=$(git merge-base "$TARGET_SHA" "$HEAD_SHA") &&
 git diff --name-only "${BASE_SHA}...${HEAD_SHA}"
 ```
 
-Deepen a shallow checkout if needed to resolve the merge base. Carry these
-SHAs into every check and referenced skill, including steps that assume
-`HEAD` or `origin/main`. Only use test evidence for the selected revision.
-When the heads differ, label both SHAs and keep local-only changes separate.
-Read files with `git show "$HEAD_SHA:<path>"` or use a clean matching checkout.
-Recheck the target and published head before recommending review. If either
-moved, refresh the snapshot and affected checks.
+Deepen a shallow checkout if needed. Use this range for every check and
+referenced skill. Read files with `git show "$HEAD_SHA:<path>"` or use a
+clean matching checkout. Match test evidence to that revision. If local
+and published heads differ, label both and keep unpublished work separate.
+
+Before reporting readiness, recheck the target branch and selected head at
+their source. If either moved, refresh the snapshot and affected checks.
+If verification fails, report readiness as unverified and withhold both
+the recommendation and draft. Never substitute local work for a published revision.
 
 ### Step 2: Validate PR Title
 
-For an existing PR, check its current GitHub title against the
-[title checklist](references/checklists.md#all-prs-title-format-check-first).
-If the title is unavailable, mark it unverified. A merge or fixup commit
-can have a different subject.
-
-Before opening a PR, use the author's proposed title. If none is available,
-treat the latest commit subject or branch name as a provisional suggestion.
+Apply the [title checklist](references/checklists.md#all-prs-title-format-check-first)
+to the proposed title for a new PR or the GitHub title for an existing PR.
+Mark a missing title unverified. A commit subject is only a suggestion.
 
 ### Step 3: Categorize the PR
 
@@ -134,9 +123,9 @@ An optimization to an existing diffusion path also uses **Performance**.
 
 ### Step 4: Run Checklist
 
-If the mode is still unclear, ask whether to run quick or full checks.
 Use the selected mode to walk the [checklists](references/checklists.md)
 for the detected PR types. Each item produces ✓, ✗, or ⚠.
+For a readiness check, also use the [review readiness questions](references/review-readiness.md).
 
 **Also resolve affected design contracts** using the canonical review
 [design-contract resolver](../review-pr/references/process/design-contracts.md).

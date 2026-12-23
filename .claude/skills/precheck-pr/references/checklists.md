@@ -155,14 +155,26 @@ that leave gaps, even when the summary shows no failures.
 
 ## Diffusion Model PRs
 
-Use the [diffusion review questions](diffusion-review.md) for the behavior
-affected by the diff, including configuration changes outside
-`vllm_omni/diffusion/`. For existing models, check the integration items
-below where the change affects them.
+Follow one affected request, including changes to deployment settings.
+Use the [diffusion checks](../../review-pr/references/modules/diffusion.md)
+and, where relevant, the [acceleration checks](../../review-pr/references/features/diffusion-acceleration.md).
+
+- **Scope.** What breaks if each group of edits is reverted? Keep required
+  dependencies, such as a loader change needed for offload. Measure independent
+  optimizations separately and drop unrelated cleanup.
+- **Ownership.** Before moving a model fix into shared code, check a second
+  caller. A pipeline returning PIL images can move output to the CPU while
+  another may need the tensor on device.
+- **For optimizations**, count work per load, request, denoising step and block.
+  Can a conversion move out of the loop if conditioning varies? Compare with the
+  [actual default](../../diffusion-perf-test/references/measurement-contract.md)
+  at [matched inputs](../../diffusion-accuracy-test/references/reference-contract.md).
+  Does the end-to-end gain justify another layout, copy or fallback path?
 
 ### Model and pipeline integration
 
-For new diffusion models, apply the New Model checklist above and verify:
+Apply the New Model checklist for new diffusion models. For existing models,
+verify only the integration items affected by the change.
 
 - [ ] **Transformer adapter follows contract:** inherits from `nn.Module`, implements `load_weights()`, uses `vllm_omni.diffusion.attention.layer.Attention`
 - [ ] **Pipeline has both offline and online paths:** `forward()` for batch generation, streaming path for online serving
