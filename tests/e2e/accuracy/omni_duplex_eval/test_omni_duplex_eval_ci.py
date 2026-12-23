@@ -18,6 +18,14 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import summarize_scores
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_metrics import PROTOCOL_PIN
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.fixture(autouse=True)
+def _no_gpu_telemetry(monkeypatch):
+    """These tests fake the benchmark process; do not query a real nvidia-smi around it."""
+    monkeypatch.setenv("DFX_PERF_GPU_TELEMETRY_INTERVAL", "0")
+
+
 _CONFIG_PATH = Path(__file__).with_name("omni_duplex_eval_ci_config.json")
 _TEST_ROOT = Path(__file__).resolve().parents[3]
 _MINICPMO_DFX = _TEST_ROOT / "dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json"

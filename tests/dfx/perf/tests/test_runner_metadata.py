@@ -14,6 +14,12 @@ import pytest
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.fixture(autouse=True)
+def _no_gpu_telemetry(monkeypatch):
+    """These tests fake the benchmark process; do not query a real nvidia-smi around it."""
+    monkeypatch.setenv("DFX_PERF_GPU_TELEMETRY_INTERVAL", "0")
+
+
 @dataclass
 class ServerEndpoint:
     """Stand-in for the launched Omni server used by ``test_performance_benchmark``."""
@@ -540,16 +546,31 @@ def test_paired_omni_benchmark_reuses_server_and_preserves_case_metadata(tmp_pat
         active_context.close()
 
 
-def test_run_benchmark_persists_gpu_telemetry(tmp_path, monkeypatch):
-    """Every perf record carries ``gpu_telemetry``, also when sampling is off or unavailable."""
+@pytest.mark.parametrize("sampling", [False, True], ids=["disabled", "sampled"])
+def test_run_benchmark_persists_gpu_telemetry(tmp_path, monkeypatch, sampling):
+    """``gpu_telemetry`` reaches the returned and the saved record, sampled or not."""
     import io
+    import threading
 
     from tests.dfx import conftest as dfx_conftest
+    from tests.helpers import gpu_telemetry as gt
 
     result_dir = tmp_path / "results"
     result_dir.mkdir()
     monkeypatch.setenv("BENCHMARK_DIR", str(result_dir))
-    monkeypatch.setenv("DFX_PERF_GPU_TELEMETRY_INTERVAL", "0")
+    sampled = threading.Event()
+    if sampling:
+        monkeypatch.setenv("DFX_PERF_GPU_TELEMETRY_INTERVAL", "0.01")
+        monkeypatch.setattr(gt.shutil, "which", lambda _: "/usr/bin/nvidia-smi")
+        row = "0, 1620, 1980, 2619, 700, 78, 94, 0x0000000000000004\n"
+        monkeypatch.setattr(gt.GpuTelemetrySampler, "_run_query", lambda self, fields: row)
+        real_sample_once = gt.GpuTelemetrySampler._sample_once
+
+        def sample_once(self):
+            real_sample_once(self)
+            sampled.set()
+
+        monkeypatch.setattr(gt.GpuTelemetrySampler, "_sample_once", sample_once)
 
     class _FakePopen:
         def __init__(self, command, **kwargs):
@@ -560,6 +581,8 @@ def test_run_benchmark_persists_gpu_telemetry(tmp_path, monkeypatch):
             out.write_text(json.dumps({"completed": 3, "request_throughput": 0.01}), encoding="utf-8")
 
         def wait(self):
+            if sampling:
+                assert sampled.wait(timeout=5.0), "no telemetry sample while the benchmark ran"
             return 0
 
     monkeypatch.setattr(dfx_conftest.subprocess, "Popen", _FakePopen)
@@ -573,11 +596,18 @@ def test_run_benchmark_persists_gpu_telemetry(tmp_path, monkeypatch):
         resource_label="H100",
     )
 
-    assert result["gpu_telemetry"]["available"] is False
-    assert "disabled" in result["gpu_telemetry"]["reason"]
+    telemetry = result["gpu_telemetry"]
+    assert telemetry["available"] is sampling
+    if sampling:
+        gpu = telemetry["gpus"]["0"]
+        assert gpu["busy_samples"] >= 1
+        assert gpu["sm_mhz_busy"]["min"] == 1620.0
+        assert gpu["throttle_reasons"]["sw_power_cap"] >= 1
+    else:
+        assert "disabled" in telemetry["reason"]
     assert result["completed"] == 3
-    persisted = json.loads(result.result_path.read_text(encoding="utf-8"))
-    assert persisted["gpu_telemetry"] == result["gpu_telemetry"]
+    (saved,) = result_dir.rglob("*.json")
+    assert json.loads(saved.read_text(encoding="utf-8"))["gpu_telemetry"] == telemetry
 
 
 def test_run_benchmark_persists_distinct_benchmark_params_name(tmp_path, monkeypatch):

@@ -1049,7 +1049,8 @@ def run_benchmark(
             stream.close()
 
     # Sample GPU clocks / utilization / throttle reasons for the duration of the
-    # case so a perf-gate failure can be classified as node vs code.
+    # case so a perf-gate failure can be classified as node vs code. The stability
+    # lane shares this runner, so its batch records carry the field too.
     with GpuTelemetrySampler() as telemetry:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, universal_newlines=True

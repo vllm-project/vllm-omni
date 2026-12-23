@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
+import signal
 import threading
+import time
 
 import pytest
 
@@ -198,10 +200,48 @@ def test_run_query_bypasses_patched_popen(monkeypatch, tmp_path):
     assert out is not None and out.startswith("0, 1980")
 
 
-def test_visible_device_arg(monkeypatch):
+def test_run_query_kills_hung_nvidia_smi(monkeypatch, tmp_path):
+    """A query past QUERY_TIMEOUT_S is killed and reported as failed."""
+    fake_smi = tmp_path / "nvidia-smi"
+    fake_smi.write_text("#!/bin/sh\nexec sleep 30\n")
+    fake_smi.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setattr(gt, "QUERY_TIMEOUT_S", 0.2)
+    procs = []
+    real_popen = gt._Popen
+
+    def recording_popen(*args, **kwargs):
+        procs.append(real_popen(*args, **kwargs))
+        return procs[-1]
+
+    monkeypatch.setattr(gt, "_Popen", recording_popen)
+
+    started = time.monotonic()
+    out = GpuTelemetrySampler(interval_s=1.0)._run_query("index")
+
+    assert out is None
+    assert time.monotonic() - started < 10
+    assert len(procs) == 1 and procs[0].returncode == -signal.SIGKILL
+
+
+def test_query_covers_all_gpus_regardless_of_cuda_visible_devices(monkeypatch, tmp_path):
+    """CUDA indices are not nvidia-smi indices, so they must not become ``-i``."""
+    fake_smi = tmp_path / "nvidia-smi"
+    fake_smi.write_text('#!/bin/sh\necho "$@"\n')
+    fake_smi.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
-    assert gt._visible_device_arg() == ["-i", "2,3"]
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-abc,MIG-def")
-    assert gt._visible_device_arg() == []
-    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
-    assert gt._visible_device_arg() == []
+
+    out = GpuTelemetrySampler(interval_s=1.0)._run_query("index")
+
+    assert out is not None
+    assert out.split() == ["--query-gpu=index", "--format=csv,noheader,nounits"]
+
+
+def test_summary_records_cuda_visible_devices(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,3")
+    monkeypatch.setattr(gt.shutil, "which", lambda _: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(GpuTelemetrySampler, "_run_query", lambda self, fields: _ROW + "\n")
+    with GpuTelemetrySampler(interval_s=0.01) as t:
+        pass
+    assert t.summary()["cuda_visible_devices"] == "2,3"

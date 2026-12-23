@@ -9,6 +9,11 @@ is to make a perf-gate failure classifiable after the fact: a case that regresse
 while the GPU sat at max clock with ~95% utilization is a code change; one that
 regressed with clocks pinned but utilization at 55% is host-bound on that node.
 
+Every GPU that ``nvidia-smi`` reports is sampled. The ``gpus`` keys are
+``nvidia-smi`` indices (PCI bus order), not ``cuda:N``: CUDA orders devices
+fastest-first by default, so ``CUDA_VISIBLE_DEVICES`` values cannot be passed to
+``nvidia-smi -i`` safely. The raw value is recorded as ``cuda_visible_devices``.
+
 Pure stdlib. On machines without ``nvidia-smi`` (CPU, ROCm, NPU) the summary is
 ``{"available": False, "reason": ...}`` and nothing else happens.
 
@@ -175,17 +180,6 @@ def format_summary_line(summary: dict[str, Any]) -> str:
     return "gpu_telemetry: " + " | ".join(parts)
 
 
-def _visible_device_arg() -> list[str]:
-    """Restrict nvidia-smi to CUDA_VISIBLE_DEVICES if it is a plain index list."""
-    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-    if not raw:
-        return []
-    ids = [x.strip() for x in raw.split(",")]
-    if all(x.isdigit() for x in ids):
-        return ["-i", ",".join(ids)]
-    return []  # UUIDs / MIG ids: let nvidia-smi report everything
-
-
 def interval_from_env(default: float = DEFAULT_INTERVAL_S) -> float:
     raw = os.environ.get(ENV_INTERVAL)
     if raw is None or raw.strip() == "":
@@ -216,7 +210,7 @@ class GpuTelemetrySampler:
     # -- probing --------------------------------------------------------------
 
     def _run_query(self, fields: str) -> str | None:
-        cmd = ["nvidia-smi", *_visible_device_arg(), f"--query-gpu={fields}", "--format=csv,noheader,nounits"]
+        cmd = ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"]
         try:
             with _Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
                 try:
@@ -306,6 +300,7 @@ class GpuTelemetrySampler:
             "interval_s": self.interval_s,
             "duration_s": round(end - self._started_at, 1) if self._started_at else None,
             "throttle_field": self._throttle_field,
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
             "gpus": summarize_samples(list(self._samples)),
         }
 
