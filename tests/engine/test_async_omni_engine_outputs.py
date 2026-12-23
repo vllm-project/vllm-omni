@@ -9,7 +9,7 @@ subsequent attempts to collect output raise RuntimeError.
 
 import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +24,7 @@ from vllm_omni.engine.messages import (
 )
 from vllm_omni.engine.rpc_result_router import CorrelatedRpcClient
 from vllm_omni.engine.stage_pool import StagePool
-from vllm_omni.engine.stage_runtime import StageRuntime
+from vllm_omni.engine.stage_runtime import DistStageRuntime, StageRuntime
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -274,7 +274,6 @@ def _make_engine_for_shutdown(mocker: MockerFixture, *, orchestrator_alive: list
         ([True, False], {"return_value": True}, "clean"),
         ([True, False], {"return_value": False}, "failed"),
         ([True, False], {"side_effect": RuntimeError("boom")}, "failed"),
-        # The trailing values serve the daemon thread that takes over the cleanup.
         ([True, True, True], {"return_value": True}, "deferred"),
     ],
 )
@@ -287,26 +286,46 @@ def test_shutdown_records_cleanup_outcome(mocker: MockerFixture, orchestrator_al
     assert engine.shutdown_outcome == expected
 
 
+def test_shutdown_after_orchestrator_crash_is_not_clean(mocker: MockerFixture):
+    engine = _make_engine_for_shutdown(mocker, orchestrator_alive=[False, False])
+    engine._output_sink = None
+    engine.tracer_provider = None
+    engine._runtime.sharing = None
+    mocker.patch.object(engine, "_initialize_stages", side_effect=RuntimeError("boom"))
+    with pytest.raises(RuntimeError, match="boom"):
+        engine._bootstrap_orchestrator(1, Future())
+
+    engine.shutdown()
+
+    engine._runtime.shutdown.assert_called_once_with()
+    assert engine.shutdown_outcome == "failed"
+
+
+@pytest.mark.parametrize("runtime_cls", [StageRuntime, DistStageRuntime])
 @pytest.mark.parametrize(
-    ("client_shutdown", "shutdown_complete", "expected"),
+    ("client_shutdown", "shutdown_complete", "mps_error", "expected"),
     [
-        ([None, None], True, "clean"),
-        # Only the orchestrator's attempt raises; the runtime's retry must not hide it.
-        ([RuntimeError("boom"), None], True, "failed"),
-        # An inline diffusion client whose worker thread is still busy.
-        ([None, None], False, "failed"),
+        pytest.param([None, None], True, None, "clean", id="released"),
+        pytest.param([RuntimeError("boom"), None], True, None, "failed", id="only-orchestrator-attempt-raises"),
+        pytest.param([None, RuntimeError("boom")], True, None, "failed", id="only-runtime-attempt-raises"),
+        pytest.param([None, None], False, None, "failed", id="inline-worker-still-busy"),
+        pytest.param([None, None], True, RuntimeError("boom"), "failed", id="mps-server-not-closed"),
     ],
 )
-def test_shutdown_outcome_covers_stage_clients(mocker: MockerFixture, client_shutdown, shutdown_complete, expected):
+def test_shutdown_outcome_covers_stage_resources(
+    mocker: MockerFixture, runtime_cls, client_shutdown, shutdown_complete, mps_error, expected
+):
     """The orchestrator shuts the clients down first, then the runtime retries.
-    Neither raises a client's failure, so it has to reach the outcome another way."""
+    Neither raises a failure, so it has to reach the outcome another way."""
     client = mocker.MagicMock(shutdown_complete=shutdown_complete)
     client.shutdown.side_effect = client_shutdown
     pool = StagePool(0, client)
-    runtime = object.__new__(StageRuntime)
+    runtime = object.__new__(runtime_cls)
     runtime._init_cancelled = threading.Event()
     runtime._stage_init_executor = None
-    runtime._mps_servers = {}
+    runtime._mps_servers = {"GPU-0": mocker.MagicMock(close=mocker.MagicMock(side_effect=mps_error))}
+    runtime._omni_master_server = None
+    runtime._coordinator_runtime = None
     runtime.stage_pools = [pool]
     engine = _make_engine_for_shutdown(mocker, orchestrator_alive=[True, False])
     engine._runtime = runtime

@@ -251,7 +251,7 @@ def test_runtime_shutdown_does_not_bypass_unconfirmed_consumer_exit(host, mocker
     host.runtime.sharing = sharing
     client = mocker.Mock(spec=StagePoolClient)
     host.runtime.stage_pools = [mocker.Mock(clients=[client])]
-    host.runtime.shutdown()
+    assert host.runtime.shutdown() is False
     client.shutdown.assert_not_called()
 
 

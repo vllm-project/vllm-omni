@@ -722,7 +722,12 @@ class StageRuntime:
         self._init_cancelled.set()
 
     def shutdown(self) -> bool:
-        """Release the stage clients; return whether all of them shut down without error."""
+        """Release the stage clients and private MPS servers.
+
+        Returns whether all of them were released. That is ``False`` if a client
+        raised, or if an inline diffusion client returned early because its
+        worker thread was still busy.
+        """
         self._init_cancelled.set()
         if self.sharing is not None:
             # The orchestrator must finish async, consumer-first teardown.
@@ -731,14 +736,12 @@ class StageRuntime:
                 logger.error("Sharing teardown incomplete; retaining stage processes")
                 return False
             self._close_mps_servers()
-            return True
+            return not self._mps_servers
         for pool in self.stage_pools:
             for client in pool.clients:
                 if client is not None and hasattr(client, "shutdown"):
                     try:
                         client.shutdown()
-                        # An inline diffusion client returns early, without raising, while
-                        # its worker thread is still busy.
                         if not getattr(client, "shutdown_complete", True):
                             pool.shutdown_failed = True
                     except Exception:
@@ -748,7 +751,7 @@ class StageRuntime:
             self._stage_init_executor.shutdown(wait=True, cancel_futures=True)
             self._stage_init_executor = None
         self._close_mps_servers()
-        return not any(pool.shutdown_failed for pool in self.stage_pools)
+        return not self._mps_servers and not any(pool.shutdown_failed for pool in self.stage_pools)
 
     def create_membership_controller(self) -> Any | None:
         """Return a distributed membership controller, if this runtime needs one."""
@@ -1816,9 +1819,10 @@ class DistStageRuntime(StageRuntime):
         self._cleanup_distributed_infra()
 
     def shutdown(self) -> bool:
-        clients_stopped = super().shutdown()
+        """Release local stages, then the control plane, whose errors are only logged."""
+        stages_released = super().shutdown()
         self._cleanup_distributed_infra()
-        return clients_stopped
+        return stages_released
 
     def _cleanup_distributed_infra(self) -> None:
         if self._omni_master_server is not None:

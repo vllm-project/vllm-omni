@@ -295,8 +295,6 @@ class StagePool:
         # index reserved so routing and metrics use the original replica IDs.
         # Distributed heads can also start with no slots and add clients later.
         self.clients: list[StagePoolClient | None] = list(clients) if isinstance(clients, Sequence) else [clients]
-        # Set when a client raised during shutdown. A retry can no-op without
-        # raising, so the first failure has to be remembered.
         self.shutdown_failed = False
         self._output_processor = output_processor
         self._stage_vllm_config = stage_vllm_config
@@ -2481,7 +2479,11 @@ class StagePool:
             }
 
     def shutdown_replica(self, replica_id: int) -> None:
-        """Shutdown one backend handle in this stage pool."""
+        """Shutdown one backend handle in this stage pool.
+
+        A failure is logged and kept in ``shutdown_failed``, because a later
+        retry on the same client can do nothing and still return normally.
+        """
         if replica_id >= len(self.clients):
             return
         client = self.clients[replica_id]

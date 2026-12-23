@@ -266,6 +266,16 @@ def test_inline_shutdown_retries_after_engine_close_failure(client, mock_engine)
     assert mock_engine.close.call_count == 2
 
 
+def test_inline_shutdown_is_incomplete_while_worker_is_busy(client, mock_engine):
+    mock_engine.shutdown_complete = False
+    client.shutdown()
+    assert not client.shutdown_complete
+
+    mock_engine.shutdown_complete = True
+    client.shutdown()
+    assert client.shutdown_complete
+
+
 def test_inline_shutdown_runs_after_orchestrator_premark(client, mock_engine):
     # The orchestrator pre-marks clients to suppress false worker-death errors
     # before StagePool invokes the actual teardown.

@@ -13,7 +13,7 @@ import os
 import queue
 import signal
 import time
-from typing import Any
+from typing import Any, TypedDict
 
 import huggingface_hub
 from tqdm import tqdm
@@ -27,15 +27,22 @@ from vllm.benchmarks.startup import (
     cold_startup,
 )
 from vllm.utils.system_utils import kill_process_tree
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.entrypoints.cli.benchmark.base import OmniBenchmarkSubcommandBase
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.entrypoints.omni_base import OmniBase
 from vllm_omni.utils.tracking_parser import TrackingNamespace
 
-# With --measure-shutdown, how long the parent waits after startup for close() to return,
-# and then for the subprocess to exit, before killing its process tree.
 SHUTDOWN_TIMEOUT_S = 180.0
+CLEAN_EXIT_CODES = frozenset({0, -signal.SIGTERM, 128 + signal.SIGTERM})
+
+
+class ShutdownResult(TypedDict):
+    """How one iteration's shutdown ended; ``close_time`` is None if ``close()`` never returned."""
+
+    outcome: str | None
+    close_time: float | None
 
 
 def run_prestage(args: TrackingNamespace) -> None:
@@ -88,9 +95,18 @@ def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, float]:
     return result_queue.get()
 
 
-def close_and_time(omni: OmniBase) -> dict[str, Any]:
-    """Time ``omni.close()`` and report whether the teardown really finished."""
-    # Hold the Process objects so their exit codes stay readable once they are reaped.
+def close_and_time(omni: OmniBase) -> ShutdownResult:
+    """Time ``omni.close()`` and check that the teardown really finished.
+
+    The engine's outcome is not enough, because a stage process can crash or be
+    killed without the engine noticing. The child processes are listed before
+    closing, since reaped children disappear from ``active_children()``.
+    """
+    healthy = True
+    try:
+        omni.check_health()
+    except EngineDeadError:
+        healthy = False
     children = multiprocessing.active_children()
 
     start_time = time.perf_counter()
@@ -99,10 +115,14 @@ def close_and_time(omni: OmniBase) -> dict[str, Any]:
 
     outcome: str | None = omni.engine.shutdown_outcome
     if outcome == "clean":
-        if any(child.is_alive() for child in children):
-            outcome = "failed"
-        elif any(child.exitcode == -signal.SIGKILL for child in children):
+        leftover = [child for child in children if child.is_alive()]
+        for child in leftover:
+            child.join(timeout=1.0)
+        exit_codes = {child.exitcode for child in children}
+        if -signal.SIGKILL in exit_codes:
             outcome = "killed"
+        elif leftover or not healthy or not exit_codes <= CLEAN_EXIT_CODES:
+            outcome = "failed"
     return {"outcome": outcome, "close_time": close_time}
 
 
@@ -121,10 +141,12 @@ def run_startup_and_shutdown(args: TrackingNamespace, result_queue: multiprocess
 def wait_for_result(
     process: multiprocessing.Process, result_queue: multiprocessing.Queue, timeout: float | None = None
 ) -> dict[str, Any] | None:
-    """Return the next result, or None if the process exits or the timeout expires first."""
+    """Return the next result, or None if the process exits or the timeout expires first.
+
+    Liveness is read before the queue, because a process flushes its queue before it exits.
+    """
     deadline = None if timeout is None else time.monotonic() + timeout
     while True:
-        # Read liveness first: a process flushes its queue before it exits.
         alive = process.is_alive()
         try:
             return result_queue.get(timeout=1.0)
@@ -134,7 +156,11 @@ def wait_for_result(
 
 
 def run_startup_and_shutdown_in_subprocess(args: TrackingNamespace) -> dict[str, Any]:
-    """Create and close an Omni instance in a subprocess, with a bounded wait for the shutdown."""
+    """Create and close an Omni instance in a subprocess, with a bounded wait for the shutdown.
+
+    After startup, the parent waits up to ``SHUTDOWN_TIMEOUT_S`` for ``close()`` and as long again
+    for the subprocess to exit, then kills its process tree.
+    """
     result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
     process = multiprocessing.Process(target=run_startup_and_shutdown, args=(args, result_queue))
     process.start()
@@ -145,12 +171,11 @@ def run_startup_and_shutdown_in_subprocess(args: TrackingNamespace) -> dict[str,
 
     shutdown = wait_for_result(process, result_queue, timeout=SHUTDOWN_TIMEOUT_S)
     if shutdown is None:
-        # close() raised or never returned, so there is no close time to report.
         shutdown = {"outcome": "timeout" if process.is_alive() else "failed", "close_time": None}
     else:
         process.join(SHUTDOWN_TIMEOUT_S)
-        if process.is_alive() and shutdown["outcome"] == "clean":
-            shutdown["outcome"] = "timeout"
+        if shutdown["outcome"] == "clean" and process.exitcode != 0:
+            shutdown["outcome"] = "timeout" if process.is_alive() else "failed"
     if process.is_alive():
         print(f"Benchmark subprocess {process.pid} did not exit within {SHUTDOWN_TIMEOUT_S:.0f}s; killing it.")
         kill_process_tree(process.pid)

@@ -22,10 +22,12 @@ Add `--measure-shutdown` to also time `Omni.close()` in every measured iteration
 
 | Outcome | Meaning |
 | --- | --- |
-| `clean` | Every stage shut down without error, and its process exited. |
+| `clean` | Every stage was released without error, and every process exited normally. |
 | `deferred` | The orchestrator did not stop in time, and cleanup moved to a background thread. |
-| `failed` | Cleanup raised an error, or a stage process was still alive after `close()`. |
+| `failed` | Cleanup raised an error, a process crashed, or a stage process was still alive after `close()`. |
 | `killed` | A stage process was killed, for example because it outlived its grace period. |
-| `timeout` | `close()` did not return, or the benchmark process did not exit, within 180 seconds. |
+| `timeout` | `close()` did not return within 180 seconds, or it was clean but the benchmark process did not exit within another 180 seconds. |
 
-Only `clean` iterations count toward the shutdown average and percentiles. The JSON output adds `avg_cold_shutdown_time`, `cold_shutdown_times` and `cold_shutdown_percentiles` for them (omitted if no iteration was clean), and `cold_shutdowns` with the outcome and `close()` time of every measured iteration, in the same order as `cold_startup_times`. Warm iterations use the `warm_` prefix. Warmup iterations are not reported. Without the flag, the output is unchanged.
+The process checks cover the stage processes that the benchmark process starts. Workers that a stage starts itself, for example for tensor parallelism, are not checked.
+
+Only `clean` iterations count toward the shutdown average and percentiles. The JSON output adds `avg_cold_shutdown_time`, `cold_shutdown_times` and `cold_shutdown_percentiles` for them (omitted if no iteration was clean), and `cold_shutdowns` with the outcome and `close()` time of every measured iteration, in the same order as `cold_startup_times`. `close_time` is `null` if `close()` raised or did not return. Warm iterations use the `warm_` prefix. Warmup iterations are not reported. Without the flag, the output is unchanged.

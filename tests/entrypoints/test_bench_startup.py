@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import faulthandler
 import json
 import multiprocessing
 import os
@@ -9,10 +10,14 @@ import subprocess
 import time
 from types import SimpleNamespace
 
+import psutil
 import pytest
 from huggingface_hub import scan_cache_dir
+from vllm.v1.engine.exceptions import EngineDeadError
+from vllm.v1.utils import shutdown as shutdown_processes
 
 from tests.helpers.mark import hardware_test
+from vllm_omni.config.omni_config import normalize_and_validate_diffusion_engine_ingress_kwargs
 from vllm_omni.entrypoints.cli.benchmark import startup
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
@@ -90,6 +95,46 @@ STARTUP_KEYS = {
 }
 
 
+def run_fake_stage(ready, on_sigterm):
+    signal.signal(signal.SIGTERM, on_sigterm)
+    ready.set()
+    while True:
+        signal.pause()
+
+
+def exit_like_a_stage(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def crash(signum, frame):
+    faulthandler.disable()
+    os.abort()
+
+
+def raise_error(signum, frame):
+    raise RuntimeError("teardown failed")
+
+
+class FakeOmni:
+    """An ``Omni`` whose engine reports ``engine_outcome`` whatever happens to its stage process."""
+
+    def __init__(self, stage, engine_outcome="clean", healthy=True, stops_stage=True):
+        self.engine = SimpleNamespace(shutdown_outcome=None)
+        self.stage = stage
+        self.engine_outcome = engine_outcome
+        self.healthy = healthy
+        self.stops_stage = stops_stage
+
+    def check_health(self):
+        if not self.healthy:
+            raise EngineDeadError()
+
+    def close(self):
+        if self.stops_stage:
+            shutdown_processes([self.stage], timeout=1.0)
+        self.engine.shutdown_outcome = self.engine_outcome
+
+
 def exit_cleanly(args, result_queue):
     result_queue.put({"total_startup_time": 2.0})
     result_queue.put({"outcome": "clean", "close_time": 0.5})
@@ -101,6 +146,11 @@ def crash_during_startup(args, result_queue):
 
 def crash_during_close(args, result_queue):
     result_queue.put({"total_startup_time": 2.0})
+    raise SystemExit(3)
+
+
+def crash_at_exit(args, result_queue):
+    exit_cleanly(args, result_queue)
     raise SystemExit(3)
 
 
@@ -120,28 +170,69 @@ def defer_and_hang_at_exit(args, result_queue):
     time.sleep(600)
 
 
+def hang_with_a_stage(args, result_queue):
+    stage = subprocess.Popen(["sleep", "600"])
+    result_queue.put({"total_startup_time": 2.0, "stage_pid": stage.pid})
+    time.sleep(600)
+
+
+def wait_until_gone(pid, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 @pytest.mark.benchmark
 @pytest.mark.core_model
 @pytest.mark.cpu
 class TestMeasureShutdown:
+    @pytest.fixture
+    def fork(self, monkeypatch):
+        """Use fork so that the fake processes start fast; the benchmark itself uses spawn."""
+        context = multiprocessing.get_context("fork")
+        monkeypatch.setattr(startup, "multiprocessing", context)
+        return context
+
+    @pytest.fixture
+    def start_stage(self, fork):
+        stages = []
+
+        def start(on_sigterm):
+            ready = fork.Event()
+            stage = fork.Process(target=run_fake_stage, args=(ready, on_sigterm))
+            stage.start()
+            stages.append(stage)
+            assert ready.wait(timeout=30)
+            return stage
+
+        yield start
+        for stage in stages:
+            stage.kill()
+            stage.join()
+
     @pytest.mark.parametrize(
-        ("engine_outcome", "alive", "exitcode", "expected"),
+        ("on_sigterm", "omni_kwargs", "expected"),
         [
-            ("clean", False, -signal.SIGTERM, "clean"),
-            ("clean", True, None, "failed"),
-            ("clean", False, -signal.SIGKILL, "killed"),
-            ("deferred", True, None, "deferred"),
-            ("failed", False, 0, "failed"),
+            pytest.param(exit_like_a_stage, {}, "clean", id="stage-exit-code"),
+            pytest.param(signal.SIG_DFL, {}, "clean", id="terminated"),
+            pytest.param(crash, {}, "failed", id="stage-aborts"),
+            pytest.param(raise_error, {}, "failed", id="stage-raises"),
+            pytest.param(signal.SIG_IGN, {}, "killed", id="stage-ignores-sigterm"),
+            pytest.param(exit_like_a_stage, {"stops_stage": False}, "failed", id="stage-left-running"),
+            pytest.param(exit_like_a_stage, {"healthy": False}, "failed", id="engine-dead-before-close"),
+            pytest.param(exit_like_a_stage, {"engine_outcome": "deferred"}, "deferred", id="engine-deferred"),
+            pytest.param(exit_like_a_stage, {"engine_outcome": "failed"}, "failed", id="engine-failed"),
         ],
     )
-    def test_close_outcome(self, monkeypatch, engine_outcome, alive, exitcode, expected):
-        """A shutdown is clean only if the engine says so and every child process is really gone."""
-        child = SimpleNamespace(is_alive=lambda: alive, exitcode=exitcode)
-        monkeypatch.setattr(startup.multiprocessing, "active_children", lambda: [child])
-        engine = SimpleNamespace(shutdown_outcome=None)
-        omni = SimpleNamespace(engine=engine, close=lambda: setattr(engine, "shutdown_outcome", engine_outcome))
-
-        result = startup.close_and_time(omni)
+    def test_close_outcome(self, start_stage, on_sigterm, omni_kwargs, expected):
+        """A shutdown is clean only if the engine says so and every stage process exited normally."""
+        result = startup.close_and_time(FakeOmni(start_stage(on_sigterm), **omni_kwargs))
 
         assert result["outcome"] == expected
         assert result["close_time"] >= 0
@@ -151,14 +242,13 @@ class TestMeasureShutdown:
         [
             (exit_cleanly, {"outcome": "clean", "close_time": 0.5}),
             (crash_during_close, {"outcome": "failed", "close_time": None}),
+            (crash_at_exit, {"outcome": "failed", "close_time": 0.5}),
             (hang_during_close, {"outcome": "timeout", "close_time": None}),
             (hang_at_exit, {"outcome": "timeout", "close_time": 0.5}),
             (defer_and_hang_at_exit, {"outcome": "deferred", "close_time": 30.0}),
         ],
     )
-    def test_subprocess_wait_is_bounded(self, monkeypatch, target, expected):
-        # fork keeps the fake targets cheap; the benchmark itself uses spawn.
-        monkeypatch.setattr(startup, "multiprocessing", multiprocessing.get_context("fork"))
+    def test_subprocess_wait_is_bounded(self, fork, monkeypatch, target, expected):
         monkeypatch.setattr(startup, "run_startup_and_shutdown", target)
         monkeypatch.setattr(startup, "SHUTDOWN_TIMEOUT_S", 1.0)
 
@@ -167,60 +257,72 @@ class TestMeasureShutdown:
         assert result == {"total_startup_time": 2.0, "shutdown": expected}
         assert not multiprocessing.active_children()
 
-    def test_startup_failure_raises(self, monkeypatch):
-        monkeypatch.setattr(startup, "multiprocessing", multiprocessing.get_context("fork"))
+    def test_timeout_also_kills_stage_processes(self, fork, monkeypatch):
+        monkeypatch.setattr(startup, "run_startup_and_shutdown", hang_with_a_stage)
+        monkeypatch.setattr(startup, "SHUTDOWN_TIMEOUT_S", 1.0)
+
+        result = startup.run_startup_and_shutdown_in_subprocess(None)
+
+        assert result["shutdown"]["outcome"] == "timeout"
+        assert wait_until_gone(result["stage_pid"])
+
+    def test_startup_failure_raises(self, fork, monkeypatch):
         monkeypatch.setattr(startup, "run_startup_and_shutdown", crash_during_startup)
         with pytest.raises(RuntimeError, match="exit code 3"):
             startup.run_startup_and_shutdown_in_subprocess(None)
 
     @pytest.fixture
-    def run_bench(self, monkeypatch, tmp_path):
-        """Run the subcommand with canned iterations: 1 cold, 1 warmup, then 2 warm."""
+    def parse_args(self, tmp_path):
+        """Parse a run with 1 cold, 1 warmup and 2 warm iterations."""
 
-        def run(iterations, *extra_args):
-            iterations = iter(iterations)
-            monkeypatch.setattr(startup.multiprocessing, "set_start_method", lambda *args, **kwargs: None)
-            monkeypatch.setattr(startup, "run_startup_in_subprocess", lambda args: next(iterations))
-            monkeypatch.setattr(startup, "run_startup_and_shutdown_in_subprocess", lambda args: next(iterations))
+        def parse(*extra_args):
             parser = TrackingArgumentParser()
             startup.OmniBenchmarkStartupSubcommand.add_cli_args(parser)
-            output = tmp_path / "startup.json"
-            argv = [
-                "--model",
-                str(tmp_path),
-                "--num-iters-cold",
-                "1",
-                "--num-iters-warmup",
-                "1",
-                "--num-iters-warm",
-                "2",
-            ]
-            args = parser.parse_args([*argv, "--output-json", str(output), *extra_args])
+            iters = ["--num-iters-cold", "1", "--num-iters-warmup", "1", "--num-iters-warm", "2"]
+            output = str(tmp_path / "startup.json")
+            return parser.parse_args(["--model", str(tmp_path), *iters, "--output-json", output, *extra_args])
+
+        return parse
+
+    @pytest.fixture
+    def run_bench(self, monkeypatch, parse_args):
+        """Run the subcommand with canned iterations for the runner that it should use."""
+
+        def run(runner, iterations, *extra_args):
+            iterations = iter(iterations)
+            monkeypatch.setattr(startup.multiprocessing, "set_start_method", lambda *args, **kwargs: None)
+            for name in ("run_startup_in_subprocess", "run_startup_and_shutdown_in_subprocess"):
+                monkeypatch.setattr(startup, name, lambda args, name=name: pytest.fail(f"unexpected {name}"))
+            monkeypatch.setattr(startup, runner, lambda args: next(iterations))
+            args = parse_args(*extra_args)
             startup.OmniBenchmarkStartupSubcommand.cmd(args)
             assert next(iterations, None) is None
-            return json.loads(output.read_text())
+            with open(args.output_json) as f:
+                return json.load(f)
 
         return run
 
     def test_only_clean_measured_iterations_count(self, run_bench):
-        shutdowns = [
-            {"outcome": "deferred", "close_time": 30.0},  # cold
-            {"outcome": "clean", "close_time": 99.0},  # warmup
-            {"outcome": "clean", "close_time": 0.5},  # warm
-            {"outcome": "killed", "close_time": 7.0},  # warm
-        ]
-        iterations = [{"total_startup_time": 2.0, "shutdown": shutdown} for shutdown in shutdowns]
+        cold = {"outcome": "deferred", "close_time": 30.0}
+        warmup = {"outcome": "clean", "close_time": 99.0}
+        warm = [{"outcome": "clean", "close_time": 0.5}, {"outcome": "killed", "close_time": 7.0}]
+        iterations = [{"total_startup_time": 2.0, "shutdown": shutdown} for shutdown in (cold, warmup, *warm)]
 
-        results = run_bench(iterations, "--measure-shutdown")
+        results = run_bench("run_startup_and_shutdown_in_subprocess", iterations, "--measure-shutdown")
 
-        assert results["cold_shutdowns"] == shutdowns[:1]
-        assert results["warm_shutdowns"] == shutdowns[2:]
+        assert results["cold_shutdowns"] == [cold]
+        assert results["warm_shutdowns"] == warm
         assert results["warm_shutdown_times"] == [0.5]
         assert results["avg_warm_shutdown_time"] == 0.5
-        # No clean cold shutdown, so there is no cold latency to report.
         assert "cold_shutdown_times" not in results
         assert results["warm_startup_times"] == [2.0, 2.0]
 
     def test_default_output_is_unchanged(self, run_bench):
-        results = run_bench([{"total_startup_time": 2.0}] * 4)
+        results = run_bench("run_startup_in_subprocess", [{"total_startup_time": 2.0}] * 4)
         assert set(results) == STARTUP_KEYS
+
+    def test_benchmark_flags_do_not_reach_the_stages(self, parse_args):
+        overrides = parse_args("--measure-shutdown").get_explicit_kwargs_dict()
+        assert overrides["measure_shutdown"] is True
+
+        assert "measure_shutdown" not in normalize_and_validate_diffusion_engine_ingress_kwargs(overrides, stage_id=0)
