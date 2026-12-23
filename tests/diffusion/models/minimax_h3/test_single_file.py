@@ -18,8 +18,8 @@ from vllm_omni.diffusion.models.minimax_h3 import adaln_cache, offline_quantizat
 from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
 from vllm_omni.diffusion.models.minimax_h3.single_file import (
-    MINIMAX_H3_BASE_MODEL,
-    MINIMAX_H3_BASE_REVISION,
+    BASE_MODEL,
+    BASE_REVISION,
     base_source,
 )
 from vllm_omni.diffusion.offloader.distributed_layerwise_backend import DistributedLayerwiseOffloadBackend
@@ -264,9 +264,9 @@ def test_ignores_base_metadata(tmp_path, checkpoint_tensors, monkeypatch, base):
 @pytest.mark.parametrize(
     ("args", "expected"),
     [
-        (None, (MINIMAX_H3_BASE_MODEL, MINIMAX_H3_BASE_REVISION)),
-        ({"base_model": MINIMAX_H3_BASE_MODEL}, (MINIMAX_H3_BASE_MODEL, MINIMAX_H3_BASE_REVISION)),
-        ({"base_revision": "main"}, (MINIMAX_H3_BASE_MODEL, "main")),
+        (None, (BASE_MODEL, BASE_REVISION)),
+        ({"base_model": BASE_MODEL}, (BASE_MODEL, BASE_REVISION)),
+        ({"base_revision": "main"}, (BASE_MODEL, "main")),
         ({"base_model": "/models/minimax-h3"}, ("/models/minimax-h3", None)),
         ({"base_model": "org/fork", "base_revision": "abc"}, ("org/fork", "abc")),
     ],

@@ -7,8 +7,8 @@ from typing import Any
 
 from safetensors import safe_open
 
-MINIMAX_H3_BASE_MODEL = "MiniMaxAI/MiniMax-H3"
-MINIMAX_H3_BASE_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
+BASE_MODEL = "MiniMaxAI/MiniMax-H3"
+BASE_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
 
 
 def base_source(custom_pipeline_args: Mapping[str, Any] | None) -> tuple[str, str | None]:
@@ -19,9 +19,9 @@ def base_source(custom_pipeline_args: Mapping[str, Any] | None) -> tuple[str, st
     revision only when that default repository is used.
     """
     args = custom_pipeline_args or {}
-    model = args.get("base_model", MINIMAX_H3_BASE_MODEL)
+    model = args.get("base_model", BASE_MODEL)
     revision = args.get("base_revision")
-    return model, MINIMAX_H3_BASE_REVISION if revision is None and model == MINIMAX_H3_BASE_MODEL else revision
+    return model, BASE_REVISION if revision is None and model == BASE_MODEL else revision
 
 
 def transformer_config(path: str) -> dict[str, Any]:
