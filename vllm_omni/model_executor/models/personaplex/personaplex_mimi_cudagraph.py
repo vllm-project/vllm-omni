@@ -17,10 +17,12 @@ in eager execution.
 
 from __future__ import annotations
 
+import inspect
 import traceback
+import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.logger import init_logger
@@ -51,6 +53,31 @@ def _capture_error_details(error: RuntimeError) -> str:
         current.__traceback__ = None
         pending.extend(exc for exc in (current.__cause__, current.__context__) if exc is not None)
     return details
+
+
+def _weak_codec_method(
+    codec: Any,
+    attr_name: str,
+) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """Wrap ``codec.<attr_name>`` without retaining a strong reference to ``codec``."""
+    method = getattr(codec, attr_name)
+    try:
+        codec_ref: weakref.ReferenceType[Any] = weakref.ref(codec)
+    except TypeError:
+        # Non-weakrefable test doubles on Python < 3.12 (e.g. SimpleNamespace).
+        return method
+
+    def _call(*args: Any, **kwargs: Any) -> torch.Tensor:
+        target = codec_ref()
+        if target is None:
+            raise ReferenceError(f"PersonaPlex Mimi codec was released before calling {attr_name}")
+        return getattr(target, attr_name)(*args, **kwargs)
+
+    try:
+        _call.__signature__ = inspect.signature(method)  # type: ignore[attr-defined]
+    except (TypeError, ValueError):
+        pass
+    return _call
 
 
 class MimiFrameGraph:
@@ -115,7 +142,7 @@ def capture_mimi_frame_graphs(
         specs.append(
             (
                 "encode",
-                codec._encode_frame_eager,
+                _weak_codec_method(codec, "_encode_frame_eager"),
                 torch.zeros(batch_size, FRAME_SIZE, device=device, dtype=codec.dtype),
             )
         )
@@ -123,7 +150,7 @@ def capture_mimi_frame_graphs(
         specs.append(
             (
                 f"decode_f{frames}",
-                codec._decode_frames_eager,
+                _weak_codec_method(codec, "_decode_frames_eager"),
                 torch.zeros(batch_size, CODEBOOKS, frames, device=device, dtype=torch.long),
             )
         )

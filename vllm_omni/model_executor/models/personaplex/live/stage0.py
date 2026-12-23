@@ -20,6 +20,7 @@ of ``t - 1``). Output audio therefore trails the input by one extra frame.
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -74,6 +75,9 @@ class PersonaPlexLiveStage0:
     """Per-request Live state of the PersonaPlex talker."""
 
     def __init__(self, model: Any, *, model_path: str, max_sessions: int) -> None:
+        self._model_ref: weakref.ReferenceType[Any] | None = None
+        self._model_strong: Any = None
+        self._weak_owner = False
         self.model = model
         self.model_path = personaplex_model_dir(model_path)
         self.max_sessions = max_sessions
@@ -81,6 +85,41 @@ class PersonaPlexLiveStage0:
         self._free_slots = list(reversed(range(max_sessions)))
         self._codec: Any = None
         self._voices: dict[str, torch.Tensor] = {}
+
+    @property
+    def model(self) -> Any:
+        if self._model_ref is not None:
+            model = self._model_ref()
+            if model is None:
+                raise ReferenceError("PersonaPlexLiveStage0 owner model has been garbage-collected")
+            return model
+        return self._model_strong
+
+    @model.setter
+    def model(self, value: Any) -> None:
+        if self._weak_owner and value is not None:
+            try:
+                self._model_ref = weakref.ref(value)
+                self._model_strong = None
+                return
+            except TypeError:
+                # Non-weakrefable test doubles on Python < 3.12 (e.g. SimpleNamespace).
+                pass
+        self._model_ref = None
+        self._model_strong = value
+
+    def _use_weak_owner(self) -> None:
+        """Store the owner model weakly so ``model._personaplex_live_stage0`` does not form a cycle."""
+        self._weak_owner = True
+        if self._model_ref is not None or self._model_strong is None:
+            return
+        try:
+            ref = weakref.ref(self._model_strong)
+        except TypeError:
+            # Non-weakrefable test doubles on Python < 3.12 (e.g. SimpleNamespace).
+            return
+        self._model_ref = ref
+        self._model_strong = None
 
     def _device_dtype(self) -> tuple[torch.device, torch.dtype]:
         parameter = next(self.model.parameters())

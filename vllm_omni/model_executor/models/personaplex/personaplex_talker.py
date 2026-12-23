@@ -554,6 +554,7 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
             max_sessions=int(getattr(self.vllm_config.model_config, "duplex_max_sessions", 1)),
             codec_cuda_graphs=bool(getattr(self.config, "mimi_cuda_graphs", False)),
         )
+        runtime._use_weak_owner()
         self._personaplex_duplex_stage0_runtime = runtime
         return runtime
 
@@ -565,6 +566,7 @@ class PersonaPlexTalkerForConditionalGeneration(nn.Module):
                 model_path=str(getattr(self.vllm_config.model_config, "model", "")),
                 max_sessions=int(getattr(self.vllm_config.model_config, "duplex_max_sessions", 1)),
             )
+            runtime._use_weak_owner()
             self._personaplex_live_stage0 = runtime
         return runtime
 
