@@ -28,30 +28,6 @@ class _TurnState(BatchedToken2WavState):
     pending: tuple[int, ...] = ()
     flushed: bool = False
     mel_floor: int = 0
-    samples: int = 0
-
-
-def _smooth_start(decoder, mel, last_chunk, vocode):
-    """Suppress the turn-start transient without changing the flow cache."""
-    frames = min(decoder.mel_floor, mel.shape[-1])
-    if frames:
-        mel = mel.clone()
-        mel[..., :frames] = mel.amin(dim=-1, keepdim=True)
-        decoder.mel_floor -= frames
-    first = bool(decoder.hift_cache_dict["first_chunk"].item())
-    speech = vocode(mel, last_chunk)
-    pad = decoder.source_cache_len if first and not last_chunk and speech.numel() else 0
-    count = speech.shape[-1] - pad
-    center = 6 * decoder.hop_samples
-    half = int(0.03 * SAMPLE_RATE)
-    start = decoder.samples
-    decoder.samples += count
-    if count and start < center + half and start + count > center - half:
-        offset = torch.arange(start, start + count, device=speech.device, dtype=torch.float64) - center
-        gain = 0.5 - 0.5 * torch.cos(torch.pi * (offset.abs() / half).clamp_max(1))
-        speech = speech.clone()
-        speech[..., pad:] *= gain.to(speech.dtype)
-    return speech
 
 
 class CausalVocoder:
@@ -61,18 +37,24 @@ class CausalVocoder:
         try:
             from stepaudio2 import Token2wav
         except ImportError as exc:
-            raise ImportError("MiniCPM-o 5.5 speech synthesis requires minicpmo-utils with StepAudio2") from exc
-
-        class DuplexToken2wav(Token2wav):
-            def _stream_vocode(self, chunk_mel, last_chunk):
-                return _smooth_start(self, chunk_mel, last_chunk, super()._stream_vocode)
+            raise ImportError("MiniCPM-o 5.5 speech synthesis requires minicpmo-utils[tts]>=2.0.2") from exc
 
         self.silence_prefix = silence_prefix
-        backend = DuplexToken2wav if silence_prefix else Token2wav
         with set_default_torch_dtype(torch.float32):
-            self.decoder = backend(str(model_path), float16=False, n_timesteps=10)
-        if not hasattr(self.decoder, "bounded_vocoder"):
-            raise ValueError("MiniCPM-o 5.5 requires the causal streaming version of StepAudio2")
+            self.decoder = Token2wav(str(model_path), float16=False, n_timesteps=10)
+        if not hasattr(self.decoder, "prefix_wave_notch"):
+            raise ValueError("MiniCPM-o 5.5 speech synthesis requires minicpmo-utils[tts]>=2.0.2")
+        self.decoder.prefix_wave_notch = (6, 1.5) if silence_prefix else None
+        self._size_solver_workspace()
+
+    def _size_solver_workspace(self) -> None:
+        """Keep the per-session flow caches at the number of active Euler steps."""
+        solver = self.decoder.flow.decoder
+        steps = self.decoder.n_timesteps
+        for name in ("cnn_cache_buffer", "att_cache_buffer"):
+            buffer = getattr(solver, name)
+            if buffer.shape[0] > steps:
+                setattr(solver, name, buffer.new_zeros((steps, *buffer.shape[1:])))
 
     def evict_prompt(self, cache_id: str, path: str) -> None:
         self.decoder.cache.pop(path, None)
@@ -84,8 +66,7 @@ class CausalVocoder:
         if item.previous is None:
             decoder.set_stream_cache(item.prompt_wav)
             pending = [SILENCE_CODE] * 3 if self.silence_prefix else []
-            decoder.mel_floor = 2 if self.silence_prefix else 0
-            decoder.samples = 0
+            decoder.prefix_mel_floor_frames = 2 if self.silence_prefix else 0
             flushed = False
         else:
             previous = item.previous.token2wav
@@ -93,8 +74,7 @@ class CausalVocoder:
             decoder.hift_cache_dict = previous.hift_cache
             decoder._stream_prompt = item.prompt_wav
             pending = list(previous.pending)
-            decoder.mel_floor = previous.mel_floor
-            decoder.samples = previous.samples
+            decoder.prefix_mel_floor_frames = previous.mel_floor
             flushed = previous.flushed
 
         pending.extend(item.tokens.tolist())
@@ -106,8 +86,7 @@ class CausalVocoder:
             decoder.hift_cache_dict,
             pending=tuple(pending),
             flushed=flushed or bool(audio.numel()),
-            mel_floor=decoder.mel_floor,
-            samples=decoder.samples,
+            mel_floor=decoder.prefix_mel_floor_frames,
         )
         return audio, state
 

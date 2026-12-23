@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import SILENCE_CODE, CausalVocoder, _smooth_start
+from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import SILENCE_CODE, CausalVocoder
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _Decoder:
     def __init__(self):
+        self.prefix_wave_notch = None
         self.cache = {}
         self.flow = SimpleNamespace(pre_lookahead_len=3)
         self.bounded_vocoder = SimpleNamespace()
@@ -27,6 +29,27 @@ class _Decoder:
         self.stream_cache["offset"] += len(tokens)
         self.hift_cache_dict["previous"] += sum(tokens)
         return [self.stream_cache["offset"].item(), self.hift_cache_dict["previous"]]
+
+
+@pytest.mark.parametrize("prefix", [True, False])
+def test_flow_cache_only_allocates_active_solver_steps(monkeypatch, tmp_path, prefix):
+    class Decoder(_Decoder):
+        def __init__(self, path, *, float16, n_timesteps):
+            super().__init__()
+            self.n_timesteps = n_timesteps
+            self.flow.decoder = SimpleNamespace(
+                cnn_cache_buffer=torch.zeros(16, 2, 3),
+                att_cache_buffer=torch.zeros(16, 2, 4),
+            )
+
+    monkeypatch.setitem(sys.modules, "stepaudio2", SimpleNamespace(Token2wav=Decoder))
+    decoder = CausalVocoder(tmp_path, silence_prefix=prefix).decoder
+    assert decoder.prefix_wave_notch == ((6, 1.5) if prefix else None)
+    solver = decoder.flow.decoder
+    assert decoder.n_timesteps == 10
+    for buffer in (solver.cnn_cache_buffer, solver.att_cache_buffer):
+        assert buffer.shape[0] == decoder.n_timesteps
+        assert buffer.untyped_storage().nbytes() == buffer.numel() * buffer.element_size()
 
 
 def test_interleaved_causal_streams():
@@ -95,33 +118,23 @@ def test_interleaved_solver_buffers_are_request_local():
     assert decode(5, 1, running)[0].tolist() == [7, 28]
 
 
-def test_turn_start_smoothing_across_chunks():
-    decoder = SimpleNamespace(
-        mel_floor=2,
-        hift_cache_dict={"first_chunk": torch.tensor(True)},
-        source_cache_len=16,
-        hop_samples=480,
-        samples=0,
-    )
-    mel = torch.tensor([[[2.0, 3.0, 1.0]]])
+def test_prefix_mel_budget_is_request_local():
+    class Decoder(_Decoder):
+        def stream(self, tokens, *, last_chunk, return_waveform):
+            budget = self.prefix_mel_floor_frames
+            self.prefix_mel_floor_frames = 0
+            return [budget]
 
-    def vocode(chunk, final):
-        expected = mel if final else torch.ones_like(mel)
-        torch.testing.assert_close(chunk, expected)
-        return torch.ones(1, 1440 if final else 2880 + decoder.source_cache_len)
-
-    first = _smooth_start(decoder, mel, False, vocode)
-    assert decoder.samples == 2880
-    assert decoder.mel_floor == 0
-    assert first[0, 0] == 1
-    assert first[0, -360] == pytest.approx(0.5)
-    decoder.hift_cache_dict["first_chunk"] = torch.tensor(False)
-    tail = _smooth_start(decoder, mel, True, vocode)
-    assert tail[0, 0] == 0
-    assert tail[0, 360] == pytest.approx(0.5)
-    assert tail[0, 720] == 1
-    assert decoder.samples == 4320
-    assert mel.tolist() == [[[2.0, 3.0, 1.0]]]
+    backend = CausalVocoder.__new__(CausalVocoder)
+    backend.decoder = Decoder()
+    backend.silence_prefix = True
+    item = SimpleNamespace(previous=None, tokens=torch.ones(7), last_chunk=False, prompt_wav="ref.wav")
+    start, state = backend.decode(item)
+    assert start[-1] == 2
+    assert backend.decode(item)[0][-1] == 2
+    item.previous = SimpleNamespace(token2wav=state)
+    item.last_chunk = True
+    assert backend.decode(item)[0][-1] == 0
 
 
 @pytest.mark.parametrize("prefix", [True, False])
