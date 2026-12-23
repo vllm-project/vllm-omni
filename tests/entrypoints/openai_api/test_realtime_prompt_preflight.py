@@ -1856,6 +1856,129 @@ async def test_cancel_without_matching_active_response_uses_openai_error_code(ac
 
 
 @pytest.mark.asyncio
+async def test_cancel_during_closing_events_preserves_item() -> None:
+    entering_closing = asyncio.Event()
+    release_closing = asyncio.Event()
+    abort_calls: list[str] = []
+
+    class _PausedWebSocket(_FakeWebSocket):
+        async def send_text(self, message: str) -> None:
+            payload = json.loads(message)
+            if payload.get("type") == "response.output_text.done":
+                entering_closing.set()
+                await release_closing.wait()
+            await super().send_text(message)
+
+    async def generate(**_kwargs: Any):
+        yield _text_output("hello world", [1, 2], finish_reason="stop")
+
+    async def abort(request_id: str) -> None:
+        abort_calls.append(request_id)
+
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
+        default_sampling_params_list=[],
+        generate=generate,
+        abort=abort,
+    )
+    websocket = _PausedWebSocket()
+    connection, _ = _make_connection(websocket=websocket, engine=engine)
+    connection._connected = True
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_close", request_id="req_close")
+    connection.session.active_response = active
+    response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": []})
+    )
+    connection._response_task = response_task
+
+    await asyncio.wait_for(entering_closing.wait(), timeout=2.0)
+    assert active.closing is True
+
+    cancel_task = asyncio.create_task(connection._cancel_active_response())
+    await asyncio.sleep(0)
+    assert not response_task.done()
+
+    release_closing.set()
+    await asyncio.wait_for(cancel_task, timeout=2.0)
+
+    assert abort_calls == []
+    events = _websocket_events(websocket)
+    event_types = [event["type"] for event in events]
+    assert "response.output_text.done" in event_types
+    assert "response.output_item.done" in event_types
+    assert "conversation.item.added" in event_types
+    assert "conversation.item.done" in event_types
+    done_event = events[-1]
+    assert done_event["type"] == "response.done"
+    assert len(done_event["response"]["output"]) == 1
+    assert active.item_id is not None
+    assert done_event["response"]["output"][0]["id"] == active.item_id
+    assert connection.session.find_item_index(active.item_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_closing_events_cancels_when_disconnected() -> None:
+    entering_closing = asyncio.Event()
+    never_release = asyncio.Event()
+    abort_calls: list[str] = []
+
+    class _StalledWebSocket(_FakeWebSocket):
+        async def send_text(self, message: str) -> None:
+            payload = json.loads(message)
+            if payload.get("type") == "response.output_text.done":
+                entering_closing.set()
+                await never_release.wait()
+            await super().send_text(message)
+
+    async def generate(**_kwargs: Any):
+        yield _text_output("hello world", [1, 2], finish_reason="stop")
+
+    async def abort(request_id: str) -> None:
+        abort_calls.append(request_id)
+
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
+        default_sampling_params_list=[],
+        generate=generate,
+        abort=abort,
+    )
+    websocket = _StalledWebSocket()
+    connection, _ = _make_connection(websocket=websocket, engine=engine)
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_disc", request_id="req_disc")
+    connection.session.active_response = active
+    response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": []})
+    )
+    connection._response_task = response_task
+
+    await asyncio.wait_for(entering_closing.wait(), timeout=2.0)
+    assert active.closing is True
+
+    connection._connected = False
+    await asyncio.wait_for(connection._cancel_active_response(), timeout=2.0)
+    assert abort_calls == ["req_disc"]
+    assert response_task.done()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("session_updates", "expected_generate_wm_vals", "expected_echo_wm_vals"),
     [

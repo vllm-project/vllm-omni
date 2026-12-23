@@ -1735,6 +1735,7 @@ class OpenAIFullDuplexConnection:
 
         if self._response_cancel_event.is_set():
             cancelled = True
+        active.closing = True
 
         if parser is not None and not stream_finished and not cancelled:
             # Engine-based parsers hold back trailing content until the stream
@@ -2028,6 +2029,13 @@ class OpenAIFullDuplexConnection:
         if active is None:
             return
         self._response_cancel_event.set()
+        if getattr(active, "closing", False) and self._connected:
+            # Generation already finished and closing events are being flushed;
+            # cancelling the task now would jump to _finish_cancelled_response
+            # and remove the item that the client has already received.
+            if self._response_task and not self._response_task.done():
+                await self._response_task
+            return
         # engine.abort() tears down orchestrator/stage-pool bookkeeping for
         # the request, but never pushes a completion sentinel through the
         # per-request output queue -- so it does NOT by itself unblock
@@ -2040,7 +2048,8 @@ class OpenAIFullDuplexConnection:
         except Exception:
             logger.exception("Failed to abort request %s", active.request_id)
         if self._response_task and not self._response_task.done():
-            self._response_task.cancel()
+            if not (getattr(active, "closing", False) and self._connected):
+                self._response_task.cancel()
             try:
                 await self._response_task
             except asyncio.CancelledError:

@@ -39,6 +39,7 @@ class ActiveResponse:
     request_id: str
     item_id: str | None = None
     terminal_event_sent: bool = False
+    closing: bool = False
 
 
 def _default_config() -> types.RealtimeSessionCreateRequest:
