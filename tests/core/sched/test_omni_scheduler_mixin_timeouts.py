@@ -350,5 +350,186 @@ def test_give_up_enqueued_from_the_runner_keeps_idle_producer_runnable():
     assert outputs[4].outputs[0].stop_reason == reason
 
 
+def test_audex_late_terminal_client_error_routes_to_originating_client_after_free():
+    """A late Audex terminal OmniClientError reaches client 1 after scheduler free."""
+    import threading
+    from collections import defaultdict
+    from unittest.mock import Mock
+
+    import torch
+    from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+    from vllm_omni.model_executor.stage_input_processors.audex import thinker2code2wav_async_chunk
+    from vllm_omni.outputs import OmniModelRunnerOutput
+    from vllm_omni.worker_v2.delivery import OmniDeliveryManager
+    from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
+
+    config = VllmConfig()
+    config.model_config = SimpleNamespace(
+        multimodal_config=None,
+        uses_mrope=False,
+        is_encoder_decoder=False,
+        max_model_len=64,
+        runner_type="generate",
+        is_diffusion=False,
+        supports_multimodal_inputs=False,
+        return_sampling_mask=False,
+        stage_id=0,
+        async_chunk=True,
+        use_v2_model_runner=True,
+        final_output=False,
+        stage_connector_config={"extra": {"role": "sender"}},
+    )
+    config.scheduler_config = SchedulerConfig(
+        max_model_len=64,
+        max_num_seqs=2,
+        max_num_batched_tokens=64,
+        is_encoder_decoder=False,
+    )
+    config.cache_config = CacheConfig(block_size=16, enable_prefix_caching=False)
+    config.cache_config.num_gpu_blocks = 4
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    layer = FullAttentionManager.layer_config(spec)
+    kv_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                dict.fromkeys(["layer"], layer.spec),
+                layer.manager_config,
+                layer.spec.block_size,
+                layer.spec.dcp_sharded,
+            )
+        ],
+    )
+    scheduler = OmniARScheduler(config, kv_config, Mock(spec=StructuredOutputManager), 16)
+
+    plane = object.__new__(OmniRunnerDataPlane)
+    plane.init_omni_connectors(
+        model_config=SimpleNamespace(
+            stage_id=0,
+            async_chunk=True,
+            worker_type="ar",
+            stage_connector_config=None,
+            custom_process_next_stage_input_func=None,
+        )
+    )
+    plane.__dict__.update(
+        _native_requests={},
+        _native_output_lock=threading.RLock(),
+        _native_send_lock=threading.Lock(),
+        _native_output_error=None,
+        _native_output_error_lock=threading.Lock(),
+        _native_output_closed=False,
+        _native_outputs_in_flight=defaultdict(int),
+        _native_terminal_pending=set(),
+        _native_resumable=False,
+        _uncommitted_payloads={},
+        _paused_chunk_receivers=set(),
+        _chunk_receiver_handles={},
+        _pending_streaming_prefills={},
+        _deferred_shm_releases=set(),
+        _can_send=True,
+        _custom_process_func=thinker2code2wav_async_chunk,
+        _custom_process_batch_func=None,
+        _omni_connector=SimpleNamespace(config={"extra": {"codec_chunk_frames": 25}}),
+        _omni_connector_output_sink=scheduler.enqueue_omni_connector_output,
+        _delivery_manager=OmniDeliveryManager(delivery_timeout_s=1.0, shutdown_timeout_s=1.0),
+    )
+
+    request = Request(
+        request_id="req-audex-c1",
+        prompt_token_ids=[1, 2, 3],
+        sampling_params=SamplingParams(max_tokens=1, stop_token_ids=[99]),
+        pooling_params=None,
+        arrival_time=1.0,
+        client_index=1,
+    )
+    request.external_req_id = "ext-audex-c1"
+    scheduler.add_request(request)
+
+    # Step 1: schedule and finish on a non-codec stop token; scheduler frees request.
+    sched_out_1 = scheduler.schedule()
+    assert len(sched_out_1.scheduled_new_reqs) == 1
+    assert sched_out_1.scheduled_new_reqs[0].client_index == 1
+    plane.register_request(sched_out_1.scheduled_new_reqs[0])
+    plane.complete_outputs(
+        req_ids=["req-audex-c1"],
+        inter_stage_outputs=None,
+        sampled_token_ids=[[99]],
+    )
+    scheduler.update_from_output(
+        sched_out_1,
+        OmniModelRunnerOutput(
+            req_ids=["req-audex-c1"],
+            sampled_token_ids=[[99]],
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+    assert "req-audex-c1" not in scheduler.requests
+
+    # Step 2: scheduler hands terminal to the data plane; builder raises OmniClientError.
+    sched_out_2 = scheduler.schedule()
+    assert sched_out_2.data_plane_terminal_req_ids == {"req-audex-c1"}
+    plane.request_terminal(sched_out_2.data_plane_terminal_req_ids)
+    assert "ext-audex-c1" not in plane.request_payload
+    assert "req-audex-c1" not in plane._request_ids_mapping
+    outputs_2 = scheduler.update_from_output(
+        sched_out_2,
+        OmniModelRunnerOutput(req_ids=[], sampled_token_ids=[], prompt_logprobs_dict={}, pooler_output=[]),
+    )
+
+    # Step 3: drain the late connector failure and verify routing strictly to client 1.
+    all_outputs = {cid: list(batch.outputs) for cid, batch in outputs_2.items()}
+    if scheduler.has_requests():
+        sched_out_3 = scheduler.schedule()
+        outputs_3 = scheduler.update_from_output(
+            sched_out_3,
+            OmniModelRunnerOutput(req_ids=[], sampled_token_ids=[], prompt_logprobs_dict={}, pooler_output=[]),
+        )
+        for cid, batch in outputs_3.items():
+            all_outputs.setdefault(cid, []).extend(batch.outputs)
+
+    assert scheduler.has_requests() is False
+    assert 0 not in all_outputs
+    errors = [eco for eco in all_outputs.get(1, []) if eco.finish_reason == FinishReason.ERROR]
+    assert len(errors) == 1
+    assert errors[0].request_id == "req-audex-c1"
+    assert "no codec tokens" in (errors[0].stop_reason or "")
+
+
+def test_scheduling_coordinator_preserves_client_index_on_recv_handles():
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+
+    req = Request(
+        request_id="req-recv-c2",
+        prompt_token_ids=[1],
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        arrival_time=1.0,
+        client_index=2,
+    )
+    req.external_req_id = "ext-recv-c2"
+
+    class _Queue(list):
+        def remove_requests(self, items):
+            for item in items:
+                self.remove(item)
+
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True)
+    waiting = _Queue([req])
+    coord.process_pending_chunks(waiting, [], set(), set())
+    assert req.status == RequestStatus.WAITING_FOR_CHUNK
+    [handle] = coord.pending_chunk_registrations
+    assert handle.client_index == 2
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

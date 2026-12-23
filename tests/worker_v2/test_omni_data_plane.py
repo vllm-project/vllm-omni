@@ -1965,19 +1965,40 @@ def test_cleanup_finished_request_clears_ming3_chunk_state():
     assert list(plane._ming3_chunk_state) == ["other"]
 
 
-def test_audex_async_chunk_zero_codes_client_error_and_abort_clean_finish(raw_plane):
-    from vllm_omni.errors import OmniClientError
-    from vllm_omni.model_executor.stage_input_processors.audex import thinker2code2wav_async_chunk
+def _real_cleanup_plane(
+    *,
+    stage_id: int = 0,
+    async_chunk: bool = True,
+    native_resumable: bool = False,
+) -> OmniRunnerDataPlane:
+    plane = _bare_plane()
+    plane.init_omni_connectors(
+        model_config=SimpleNamespace(
+            stage_id=stage_id,
+            async_chunk=async_chunk,
+            worker_type="ar",
+            stage_connector_config=None,
+            custom_process_next_stage_input_func=None,
+        )
+    )
+    plane._native_resumable = native_resumable
+    plane._uncommitted_perf_chunks = {}
+    return plane
 
-    raw_plane._custom_process_func = thinker2code2wav_async_chunk
-    raw_plane._custom_process_batch_func = None
-    raw_plane._omni_connector = SimpleNamespace(config={"extra": {"codec_chunk_frames": 25}})
-    raw_plane._request_ids_mapping = {}
-    raw_plane.request_payload = {}
-    raw_plane._lock = threading.RLock()
-    raw_plane._return_stage_payload = lambda *args: False
+
+def test_audex_async_chunk_zero_codes_client_error_and_abort_clean_finish():
+    from vllm_omni.errors import OmniClientError
+    from vllm_omni.model_executor.stage_input_processors.audex import (
+        _DEFAULT_CODEC_TOKEN_OFFSET,
+        thinker2code2wav_async_chunk,
+    )
+
+    plane = _real_cleanup_plane()
+    plane._custom_process_func = thinker2code2wav_async_chunk
+    plane._custom_process_batch_func = None
+    plane._omni_connector = SimpleNamespace(config={"extra": {"codec_chunk_frames": 25}})
     failures: list[OmniConnectorOutput] = []
-    raw_plane._omni_connector_output_sink = failures.append
+    plane._omni_connector_output_sink = failures.append
     emitted: list[Any] = []
 
     def enqueue(snapshot, payload, **kw):
@@ -1985,17 +2006,39 @@ def test_audex_async_chunk_zero_codes_client_error_and_abort_clean_finish(raw_pl
         emitted.append(payload)
         return True, None
 
-    raw_plane._enqueue_chunk_payload = enqueue
+    plane._enqueue_chunk_payload = enqueue
 
-    # Normal finish with zero codec tokens raises OmniClientError (subclass of ValueError)
-    # and is recorded as a per-request permanent send failure instead of crashing the worker.
+    # Normal finish with zero codec tokens raises OmniClientError (subclass of ValueError),
+    # preserves client_index, and cleans external-ID state before any enqueue occurred.
     empty_req = _new_request("req-empty", "ext-empty")
     empty_req.resumable = False
-    raw_plane.register_request(empty_req)
-    raw_plane.request_terminal({"req-empty"})
+    empty_req.client_index = 1
+    plane.register_request(empty_req)
+    plane.request_terminal({"req-empty"})
     assert len(failures) == 1
+    assert failures[0].permanent_send_failures["req-empty"][0] == 1
     assert "no codec tokens" in failures[0].permanent_send_failures["req-empty"][1]
     assert emitted == []
+    assert "ext-empty" not in plane.request_payload
+    assert "req-empty" not in plane._request_ids_mapping
+
+    # A subsequent retry reusing the same external ID must not hit a stale terminal_sent flag.
+    retry_req = _new_request("req-retry", "ext-empty")
+    retry_req.resumable = False
+    retry_req.client_index = 1
+    plane.register_request(retry_req)
+    plane.complete_outputs(
+        req_ids=["req-retry"],
+        inter_stage_outputs=None,
+        sampled_token_ids=[[_DEFAULT_CODEC_TOKEN_OFFSET + 7]],
+    )
+    plane.request_terminal({"req-retry"})
+    assert len(failures) == 1
+    assert len(emitted) == 1
+    assert emitted[0].codes.audio.tolist() == [[7]]
+    assert bool(emitted[0].meta.finished) is True
+    assert "ext-empty" not in plane.request_payload
+    assert "req-retry" not in plane._request_ids_mapping
 
     # Direct invocation still satisfies ValueError and OmniClientError contracts.
     direct_req = SimpleNamespace(
@@ -2007,37 +2050,39 @@ def test_audex_async_chunk_zero_codes_client_error_and_abort_clean_finish(raw_pl
         is_finished=lambda: True,
     )
     with pytest.raises(OmniClientError, match="no codec tokens"):
-        thinker2code2wav_async_chunk(raw_plane, None, direct_req, is_finished=True)
+        thinker2code2wav_async_chunk(plane, None, direct_req, is_finished=True)
 
     # An aborted request with zero codec tokens emits a clean finish marker without erroring.
     aborted_req = _new_request("req-abort", "ext-abort")
     aborted_req.resumable = False
-    raw_plane.register_request(aborted_req)
-    raw_plane.abort_requests({"req-abort"})
+    plane.register_request(aborted_req)
+    plane.abort_requests({"req-abort"})
     assert len(failures) == 1
-    assert len(emitted) == 1
-    assert bool(emitted[0]["meta"]["finished"]) is True
+    assert len(emitted) == 2
+    assert bool(emitted[-1]["meta"]["finished"]) is True
+    assert "ext-abort" not in plane.request_payload
+    assert "req-abort" not in plane._request_ids_mapping
 
 
-def test_send_chunks_batch_func_isolates_omni_client_error_per_request(raw_plane):
+def test_send_chunks_batch_func_isolates_omni_client_error_per_request():
     from vllm_omni.errors import OmniClientError
 
+    plane = _real_cleanup_plane()
+
     def batch_builder(*, transfer_manager, pooling_outputs, requests, is_finished):
-        del transfer_manager, pooling_outputs, is_finished
+        del pooling_outputs, is_finished
         out = []
         for req in requests:
             if req.request_id == "bad":
+                transfer_manager.request_payload[req.external_req_id] = {"stale": True}
                 raise OmniClientError("bad batch item")
             out.append({"codes": {"audio": torch.tensor([1])}, "meta": {"finished": False}})
         return out
 
-    raw_plane._custom_process_batch_func = batch_builder
-    raw_plane._omni_connector = SimpleNamespace(config={})
-    raw_plane._request_ids_mapping = {}
-    raw_plane._lock = threading.RLock()
-    raw_plane._return_stage_payload = lambda *args: False
+    plane._custom_process_batch_func = batch_builder
+    plane._omni_connector = SimpleNamespace(config={})
     failures: list[OmniConnectorOutput] = []
-    raw_plane._omni_connector_output_sink = failures.append
+    plane._omni_connector_output_sink = failures.append
     published: list[str] = []
 
     def enqueue(snapshot, payload, **kw):
@@ -2045,22 +2090,125 @@ def test_send_chunks_batch_func_isolates_omni_client_error_per_request(raw_plane
         published.append(snapshot.req_id)
         return True, None
 
-    raw_plane._enqueue_chunk_payload = enqueue
+    plane._enqueue_chunk_payload = enqueue
 
     bad_req = _new_request("bad", "ext-bad")
     bad_req.resumable = False
+    bad_req.client_index = 2
     good_req = _new_request("good", "ext-good")
     good_req.resumable = False
-    raw_plane.register_request(bad_req)
-    raw_plane.register_request(good_req)
+    good_req.client_index = 0
+    plane.register_request(bad_req)
+    plane.register_request(good_req)
 
-    bad_snap = raw_plane._native_requests["bad"].snapshot(include_token_history=False)
-    good_snap = raw_plane._native_requests["good"].snapshot(include_token_history=False)
-    count = raw_plane.send_chunks([(bad_snap, None), (good_snap, None)], propagate_errors=True)
+    bad_snap = plane._native_requests["bad"].snapshot(include_token_history=False)
+    good_snap = plane._native_requests["good"].snapshot(include_token_history=False)
+    count = plane.send_chunks([(bad_snap, None), (good_snap, None)], propagate_errors=True)
 
     assert count == 1
     assert published == ["good"]
-    assert raw_plane._native_requests["bad"].skip_chunk_send is True
-    assert raw_plane._native_requests["good"].skip_chunk_send is False
+    assert plane._native_requests["bad"].skip_chunk_send is True
+    assert plane._native_requests["good"].skip_chunk_send is False
     assert len(failures) == 1
+    assert failures[0].permanent_send_failures["bad"][0] == 2
     assert "bad batch item" in failures[0].permanent_send_failures["bad"][1]
+    assert "ext-bad" in plane.request_payload
+    plane.cleanup_finished_request("bad")
+    assert "ext-bad" not in plane.request_payload
+    assert "bad" not in plane._request_ids_mapping
+
+
+def test_qwen3_omni_two_segment_resumable_commit_resets_per_segment_state():
+    """Shipped resumable Qwen3-Omni Talker resets per-segment state without TTS hooks."""
+    from vllm_omni.core.sched.output import OmniChunkCommit
+    from vllm_omni.model_executor.stage_input_processors.qwen3_omni import talker2code2wav_async_chunk
+
+    plane = _real_cleanup_plane(stage_id=1, async_chunk=True, native_resumable=True)
+    plane._custom_process_func = talker2code2wav_async_chunk
+    plane._custom_process_batch_func = None
+    plane._omni_connector = SimpleNamespace(
+        config={
+            "extra": {
+                "codec_chunk_frames": 2,
+                "codec_left_context_frames": 2,
+                "initial_codec_chunk_frames": 1,
+                "codec_state_slots": 2,
+            }
+        }
+    )
+    enqueued: list[dict[str, Any]] = []
+
+    def enqueue(snapshot, payload, **kw):
+        del kw
+        ext_id = snapshot.external_req_id
+        plane._put_req_chunk[ext_id] += 1
+        plane._ramp_chunk_count[ext_id] += 1
+        enqueued.append(payload)
+        return True, None
+
+    plane._enqueue_chunk_payload = enqueue
+
+    req_seg1 = _new_request("req-qwen3-omni", "ext-qwen3-omni")
+    req_seg1.resumable = True
+    req_seg1.segment_generation = 0
+    plane.register_request(req_seg1)
+
+    # Segment 1: two frames -> initial chunk (1 frame) + segment-end chunk (1 frame).
+    for token, val in ((101, 1), (102, 2)):
+        plane.reserve_outputs(["req-qwen3-omni"])
+        plane.publish_output(
+            OmniModelRunnerOutput(
+                req_ids=["req-qwen3-omni"],
+                sampled_token_ids=[[token]],
+                prompt_logprobs_dict={},
+                inter_stage_outputs=[{"codes.audio": torch.full((1, 4), val, dtype=torch.long)}],
+            )
+        )
+    plane.commit_resumable_outputs(
+        [
+            OmniChunkCommit("req-qwen3-omni", [101], segment_finished=False, request_finished=False),
+            OmniChunkCommit("req-qwen3-omni", [102], segment_finished=True, request_finished=False),
+        ]
+    )
+
+    assert len(enqueued) == 2
+    assert enqueued[0]["meta"]["chunk_seq"] == 0
+    assert enqueued[0]["meta"]["is_segment_start"] is True
+    assert enqueued[0]["meta"]["is_segment_finished"] is False
+    assert enqueued[0]["meta"]["finished"] is False
+    assert enqueued[1]["meta"]["chunk_seq"] == 1
+    assert enqueued[1]["meta"]["is_segment_start"] is False
+    assert enqueued[1]["meta"]["is_segment_finished"] is True
+    assert enqueued[1]["meta"]["finished"] is False
+    assert "ext-qwen3-omni" not in plane._code_prompt_token_ids
+    assert "ext-qwen3-omni" not in plane._ramp_chunk_count
+    assert plane._put_req_chunk["ext-qwen3-omni"] == 2
+    assert not hasattr(plane, "_qwen3_tts_emitted_frames")
+
+    # Segment 2: re-register next generation and finish the request.
+    req_seg2 = _new_request("req-qwen3-omni", "ext-qwen3-omni")
+    req_seg2.resumable = True
+    req_seg2.segment_generation = 1
+    plane.register_request(req_seg2)
+    plane.reserve_outputs(["req-qwen3-omni"])
+    plane.publish_output(
+        OmniModelRunnerOutput(
+            req_ids=["req-qwen3-omni"],
+            sampled_token_ids=[[103]],
+            prompt_logprobs_dict={},
+            inter_stage_outputs=[{"codes.audio": torch.full((1, 4), 3, dtype=torch.long)}],
+        )
+    )
+    plane.commit_resumable_outputs(
+        [OmniChunkCommit("req-qwen3-omni", [103], segment_finished=False, request_finished=True)]
+    )
+
+    assert len(enqueued) == 3
+    assert enqueued[2]["meta"]["chunk_seq"] == 2
+    assert enqueued[2]["meta"]["is_segment_start"] is True
+    assert enqueued[2]["meta"]["left_context_size"] == 0
+    assert enqueued[2]["meta"]["is_segment_finished"] is False
+    assert enqueued[2]["meta"]["finished"] is True
+    assert "req-qwen3-omni" not in plane._native_requests
+    assert "ext-qwen3-omni" not in plane._put_req_chunk
+    assert not hasattr(plane, "_qwen3_tts_emitted_frames")

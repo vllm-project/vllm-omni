@@ -187,7 +187,8 @@ def talker2code2wav_async_chunk(
     is_finished: bool = False,
 ) -> OmniPayloadStruct | None:
     request_id = request.external_req_id
-    finished = bool(is_finished or request.is_finished())
+    segment_finished = bool(getattr(request, "is_segment_finished", False))
+    finished = bool(is_finished or request.is_finished() or segment_finished)
     request_payload = getattr(transfer_manager, "request_payload", None)
     if request_payload is None:
         request_payload = {}
@@ -290,6 +291,8 @@ def talker2code2wav_async_chunk(
         transfer_manager._qwen3_tts_emitted_frames = emitted_frames
     if request_id in emitted_frames and length <= emitted_frames[request_id]:
         if finished:
+            if segment_finished:
+                emitted_frames.pop(request_id, None)
             return _empty_finished_async_chunk(request_id, request)
         return None
 
@@ -304,6 +307,8 @@ def talker2code2wav_async_chunk(
 
     if length <= 0:
         if finished:
+            if segment_finished:
+                emitted_frames.pop(request_id, None)
             return _empty_finished_async_chunk(request_id, request)
         return None
 
@@ -365,6 +370,8 @@ def talker2code2wav_async_chunk(
                 return None
             if context_length == 0:
                 ctrl.log_summary(request_id)
+                if segment_finished:
+                    emitted_frames.pop(request_id, None)
                 return _empty_finished_async_chunk(request_id, request)
 
     elif ramp is not None:
@@ -374,6 +381,8 @@ def talker2code2wav_async_chunk(
         if not emit:
             return None
         if context_length == 0:
+            if segment_finished:
+                emitted_frames.pop(request_id, None)
             return _empty_finished_async_chunk(request_id, request)
     else:
         first_chunk = request_id not in emitted_frames
@@ -475,7 +484,10 @@ def talker2code2wav_async_chunk(
         meta.request_text_tokens = request_text_tokens
     _stamp_finish_on_next_stop(meta, request, finished=finished)
 
-    emitted_frames[request_id] = length
+    if segment_finished:
+        emitted_frames.pop(request_id, None)
+    else:
+        emitted_frames[request_id] = length
     return OmniPayloadStruct(
         codes=CodesStruct(audio=code_predictor_codes),
         meta=meta,

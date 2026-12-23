@@ -45,6 +45,7 @@ class _NativeRequestState:
     num_computed_tokens: int = 0
     resumable: bool = False
     segment_generation: int | None = None
+    client_index: int = 0
     output_token_ids: list[int] = field(default_factory=list)
     finished: bool = False
     output_stopped: bool = False
@@ -105,6 +106,7 @@ class _NativeRequestState:
             _omni_duplex_perf_chunk=perf_chunk,
             sampling_params=self.sampling_params,
             num_computed_tokens=self.num_computed_tokens,
+            client_index=self.client_index,
             resumable=False if finished else self.resumable,
             aborted=self.aborted,
         )
@@ -432,6 +434,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 num_computed_tokens=int(getattr(request_data, "num_computed_tokens", 0) or 0),
                 resumable=bool(getattr(request_data, "resumable", False)),
                 segment_generation=segment_generation,
+                client_index=int(getattr(request_data, "client_index", 0) or 0),
             )
 
     def _on_permanent_send_failure(self, req_id: str) -> None:
@@ -493,7 +496,6 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     ext_id = state.external_req_id
                     self._code_prompt_token_ids.pop(ext_id, None)
                     self._ramp_chunk_count.pop(ext_id, None)
-                    getattr(self, "_qwen3_tts_emitted_frames", {}).pop(ext_id, None)
                     state.output_token_ids.clear()
                 if commit.request_finished:
                     self._native_terminal_pending.discard(commit.request_id)
@@ -557,6 +559,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                             request_id=req_id,
                             external_req_id=handle.external_req_id or req_id,
                             prompt_token_ids=[],
+                            client_index=int(getattr(handle, "client_index", 0) or 0),
                         )
             self._native_terminal_pending.update(req_id for req_id in req_ids if req_id in self._native_requests)
             return self._emit_ready_terminals()

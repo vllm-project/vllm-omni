@@ -2104,6 +2104,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             for request, pooling_output in entries:
                 raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
                 request_id = self._resolve_external_req_id(request, raw_req_id)
+                if raw_req_id and raw_req_id != request_id:
+                    self._request_ids_mapping.setdefault(raw_req_id, request_id)
                 try:
                     payload = self._build_custom_process_payload(
                         request_id=request_id,
@@ -2124,6 +2126,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         pooling_outputs = [pooling_output for _, pooling_output in entries]
         is_finished: list[bool] = []
         for request in requests:
+            raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
+            if raw_req_id:
+                request_id = self._resolve_external_req_id(request, raw_req_id)
+                if raw_req_id != request_id:
+                    self._request_ids_mapping.setdefault(raw_req_id, request_id)
             finished_fn = getattr(request, "is_finished", None)
             req_finished = bool(finished_fn()) if callable(finished_fn) else False
             is_finished.append(req_finished or bool(getattr(request, "is_segment_finished", False)))

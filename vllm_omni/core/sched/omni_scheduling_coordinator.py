@@ -240,6 +240,7 @@ class OmniSchedulingCoordinator:
                         request_id=request.request_id,
                         external_req_id=request.external_req_id,
                         payload_sender_info=request.payload_sender_info,
+                        client_index=int(getattr(request, "client_index", 0) or 0),
                     )
                 )
             elif request.status == RequestStatus.WAITING_FOR_INPUT:
@@ -254,6 +255,7 @@ class OmniSchedulingCoordinator:
                             request_id=request.request_id,
                             external_req_id=request.external_req_id,
                             payload_sender_info=request.payload_sender_info,
+                            client_index=int(getattr(request, "client_index", 0) or 0),
                         )
                     )
         if to_remove:
@@ -483,6 +485,7 @@ class OmniSchedulingCoordinator:
                             request_id=request.request_id,
                             external_req_id=request.external_req_id,
                             payload_sender_info=getattr(request, "payload_sender_info", None),
+                            client_index=int(getattr(request, "client_index", 0) or 0),
                         )
                     )
                     request.status = RequestStatus.WAITING_FOR_CHUNK
