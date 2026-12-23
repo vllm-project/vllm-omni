@@ -102,7 +102,7 @@ def test_enrich_config(tmp_path, checkpoint_tensors):
     assert config.supports_mixed_reference_inputs
 
 
-def test_encoder_rejects_file(tmp_path):
+def test_encoder_requires_tree(tmp_path):
     path = tmp_path / "hybrid.safetensors"
     path.touch()
     with pytest.raises(ValueError, match="need a component tree"):
@@ -160,7 +160,7 @@ def _config(path, checkpoint_tensors, **options):
         ),
     ],
 )
-def test_pipeline_loads_file(tmp_path, checkpoint_tensors, base, task, as_symlink, custom_args, relative_path, dtype):
+def test_loads_weights(tmp_path, checkpoint_tensors, base, task, as_symlink, custom_args, relative_path, dtype):
     path = tmp_path / relative_path
     path.parent.mkdir(parents=True, exist_ok=True)
     save_file(checkpoint_tensors, path.parent / "unrelated.safetensors")

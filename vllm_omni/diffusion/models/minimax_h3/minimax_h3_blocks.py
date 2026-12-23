@@ -766,7 +766,7 @@ class MiniMaxH3AdalnProj(nn.Module):
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
-        self._use_adaln_curve = arch.adaln_curve_grid is not None
+        self._use_curve = arch.adaln_curve_grid is not None
         if self._online_checkpoint:
             # SGLang-style online AdaLN: do not retain the 24.2 GiB projection weights.
             self.linear = None
@@ -779,7 +779,7 @@ class MiniMaxH3AdalnProj(nn.Module):
                     out_features,
                     bias=True,
                     gather_output=True,
-                    params_dtype=_FP32_DTYPE if self._use_adaln_curve else _BF16_DTYPE,
+                    params_dtype=_FP32_DTYPE if self._use_curve else _BF16_DTYPE,
                     quant_config=quant_config,
                     prefix=f"{prefix}.linear",
                 )
@@ -834,7 +834,7 @@ class MiniMaxH3AdalnProj(nn.Module):
             stager.load()
         try:
             return tuple(
-                self.linear(embedding if self._use_adaln_curve else nn.functional.silu(embedding).to(_BF16_DTYPE))[0]
+                self.linear(embedding if self._use_curve else nn.functional.silu(embedding).to(_BF16_DTYPE))[0]
                 for embedding in embeddings
             )
         finally:
