@@ -52,7 +52,12 @@ from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
 from vllm_omni.worker.action_capture import encode_action_capture_step
 from vllm_omni.worker.mooncake_capture import snapshot_mooncake_output
-from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner, _optional_state_hook, _require_buffer_rows
+from vllm_omni.worker.omni_model_runner import (
+    OmniGPUModelRunner,
+    _optional_state_hook,
+    _require_buffer_method,
+    _require_buffer_rows,
+)
 from vllm_omni.worker.omni_sampler import sample_with_output
 from vllm_omni.worker.output_snapshot import PackedOutputSnapshot, RequestOutputSnapshot, pack_output_snapshot
 from vllm_omni.worker.sparse_audio import resolve_sparse_mm_routing
@@ -160,12 +165,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
     def _validate_model_state_capabilities(self, state: ModelState, model: torch.nn.Module) -> None:
         super()._validate_model_state_capabilities(state, model)
+        if getattr(model, "mrv2_sampling_needs_runtime_info", False) is True and callable(
+            getattr(model, "mrv2_sampling_context", None)
+        ):
+            _require_buffer_method(state, "gather", "MRv2 sampling runtime info")
         needs_converter = any(
             getattr(model, flag, False) is True
             for flag in (
                 "_returns_tuple",
                 "have_multimodal_outputs",
-                "mrv2_forward_returns_native_aux",
                 "postprocess_requires_multimodal_outputs",
             )
         )
@@ -439,7 +447,6 @@ class OmniARModelRunner(OmniGPUModelRunner):
         # step's schedule; OmniAsyncOutput owns the D2H copy.
         hidden_state_slices = self._collect_hidden_state_slices(text_hidden, input_batch)
         if getattr(self.model, "postprocess_requires_multimodal_outputs", False):
-            # make_omni_output() above creates the current feedback frame.
             postprocess = _optional_state_hook(self.model_state, "run_postprocess")
             if postprocess is not None:
                 postprocess(text_hidden, input_batch, multimodal_outputs)

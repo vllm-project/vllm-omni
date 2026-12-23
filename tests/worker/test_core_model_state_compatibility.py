@@ -174,7 +174,6 @@ class TinyModel(torch.nn.Module):
         logits_index=None,
         sampler=None,
     ):
-        # Accept the existing three legacy inputs explicitly: R01 stays out of scope.
         self.events.append(
             (
                 "forward",
@@ -323,7 +322,6 @@ def loaded_runner(monkeypatch, *, config=None, model=None, runner_cls=AR):
     monkeypatch.setattr(core_module, "StructuredOutputsWorker", lambda **kw: SimpleNamespace())
     monkeypatch.setattr(core_module, "build_custom_logits_processors", lambda *a: [])
     if spec is not None:
-        # The CPU fixture supplies the target's auxiliary tensors and sampling results.
         runner.use_pp = False
         monkeypatch.setattr(core_module, "set_eagle3_aux_hidden_state_layers", lambda *args: None)
         monkeypatch.setattr(core_module, "RejectionSampler", lambda *args, **kwargs: object())
@@ -851,6 +849,29 @@ def test_optional_output_producers_are_checked_before_unpack(monkeypatch, mocker
         assert producer.call_args.kwargs["request_sample_eligible"] == [True]
 
 
+def test_text_input_requires_buffer_before_core_admission(monkeypatch, mocker):
+    runner, model = loaded_runner(monkeypatch)
+    model.apply_text_input_update = mocker.Mock()
+    output = scheduled()
+    request = SimpleNamespace(req_id="A", sampling_params=None, model_intermediate_buffer={"text": "hello"})
+    output.scheduled_new_reqs = [request]
+
+    def admit_request(_output):
+        runner.req_states.req_id_to_index[request.req_id] = 0
+
+    admit = mocker.patch.object(CoreRunner, "add_requests", side_effect=admit_request)
+
+    with pytest.raises(NotImplementedError, match=r"intermediate_buffer\.buffers.*CoreState"):
+        runner.add_requests(output)
+
+    admit.assert_not_called()
+    model.apply_text_input_update.assert_not_called()
+    request.model_intermediate_buffer = {}
+    runner.add_requests(output)
+    admit.assert_called_once_with(output)
+    model.apply_text_input_update.assert_not_called()
+
+
 def test_cached_payload_fails_before_core_request_update(monkeypatch):
     runner, model = loaded_runner(monkeypatch)
     configure_step(monkeypatch, runner, model)
@@ -926,6 +947,27 @@ def test_existing_multimodal_hook_runs_after_output_conversion(monkeypatch):
     assert model.events.index(("converted",)) < model.events.index(("feedback", [1.0]))
 
 
+def test_sampling_runtime_info_requires_gather_during_load(monkeypatch):
+    model = TinyModel()
+    model.mrv2_sampling_context = nullcontext
+    model.mrv2_sampling_needs_runtime_info = True
+
+    with pytest.raises(NotImplementedError, match=r"intermediate_buffer\.gather.*CoreState"):
+        loaded_runner(monkeypatch, model=model)
+
+    assert not hasattr(model.loading_runner, "model_state")
+    assert ("sampler_constructed",) not in model.events
+
+
+@pytest.mark.parametrize("context, needs_info", [(nullcontext, False), (None, True)])
+def test_sampling_without_runtime_gather_accepts_core_state(monkeypatch, context, needs_info):
+    model = TinyModel()
+    model.mrv2_sampling_context = context
+    model.mrv2_sampling_needs_runtime_info = needs_info
+    runner, _ = loaded_runner(monkeypatch, model=model)
+    assert type(runner.model_state) is CoreState
+
+
 def test_missing_multimodal_feedback_hook_fails_during_load(monkeypatch):
     class ConverterOnlyState(CoreState):
         def postprocess_model_output(self, output, batch, states):
@@ -958,11 +1000,12 @@ def test_ar_rejects_pending_omni_aux_without_consuming_the_step(monkeypatch):
     assert not any(event[0] == "sample" for event in model.events)
 
 
-@pytest.fixture
-def drafter_step(monkeypatch, mode):
+def make_drafter_step(monkeypatch, mode, *, native_aux=False):
     config = make_config()
     config.speculative_config = SimpleNamespace(uses_aux_hidden_states=True, num_speculative_tokens=1)
-    runner, model = loaded_runner(monkeypatch, config=config)
+    model = TinyModel()
+    model.mrv2_forward_returns_native_aux = native_aux
+    runner, model = loaded_runner(monkeypatch, config=config, model=model)
     batch = configure_step(monkeypatch, runner, model, mode)
     runner.cudagraph_manager = SimpleNamespace(
         run_pw_graph=lambda model, inputs: model(**inputs),
@@ -972,8 +1015,9 @@ def drafter_step(monkeypatch, mode):
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
-def test_core_state_passes_aux_hidden_states_to_drafter(monkeypatch, mocker, drafter_step):
-    runner, model, batch = drafter_step
+@pytest.mark.parametrize("native_aux", [False, True])
+def test_core_state_passes_aux_hidden_states_to_drafter(monkeypatch, mocker, mode, native_aux):
+    runner, model, batch = make_drafter_step(monkeypatch, mode, native_aux=native_aux)
     assert type(runner.model_state) is CoreState
     hidden = torch.tensor([[2.0, 2.5], [5.0, 5.5]])
     aux = [hidden + 10, hidden + 20]
@@ -1009,8 +1053,8 @@ def test_core_state_passes_aux_hidden_states_to_drafter(monkeypatch, mocker, dra
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
 @pytest.mark.parametrize("output_kind", ["tensor", "omni_output", "wrong_arity"])
-def test_core_state_rejects_invalid_drafter_output(monkeypatch, drafter_step, output_kind):
-    runner, model, _ = drafter_step
+def test_core_state_rejects_invalid_drafter_output(monkeypatch, mode, output_kind):
+    runner, model, _ = make_drafter_step(monkeypatch, mode)
     hidden = torch.ones(2, 2)
     output = {
         "tensor": hidden,
@@ -1026,8 +1070,8 @@ def test_core_state_rejects_invalid_drafter_output(monkeypatch, drafter_step, ou
 
 
 @pytest.mark.parametrize("mode", [CUDAGraphMode.NONE, CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL])
-def test_core_state_validates_main_output_after_drafter_tuple_unpack(monkeypatch, drafter_step):
-    runner, model, _ = drafter_step
+def test_core_state_validates_main_output_after_drafter_tuple_unpack(monkeypatch, mode):
+    runner, model, _ = make_drafter_step(monkeypatch, mode)
     hidden = torch.zeros(2, 2)
     structured = OmniOutput(text_hidden_states=hidden, multimodal_outputs={})
     monkeypatch.setattr(model, "forward", lambda **kwargs: (structured, [hidden]))
@@ -1177,7 +1221,6 @@ def test_real_factory_wraps_only_exact_default_for_omni_stage(specialized):
             created.append(self)
 
     model = TinyModel(SpecializedState if specialized else DefaultModelState)
-    # These classes do not record construction in TinyModel.created_states.
     state = base_module.init_omni_model_state(make_config(), model, None, torch.device("cpu"))
     assert type(state) is (SpecializedState if specialized else OmniModelState)
     assert created == ([state] if specialized else [])
