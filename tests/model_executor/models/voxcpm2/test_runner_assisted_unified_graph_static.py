@@ -64,7 +64,7 @@ def test_voxcpm2_graph_paths_fail_closed_and_preserve_deterministic_noise():
     capture_source = capture_source[: capture_source.index("def _unified_decode_graph_skip_reason")]
     assert "_voxcpm2_compile_unified_capture_estimator" in capture_source
     assert "_voxcpm2_compile_unified_capture_feat_encoder" in capture_source
-    graph_body = capture_source[capture_source.index("with torch.cuda.graph") :]
+    graph_body = capture_source[capture_source.index(".guarded_graph_capture(") :]
     assert "g.cfm_noise.normal_()" not in graph_body
     assert "g.cfm_noise.normal_()" in unified_source
 

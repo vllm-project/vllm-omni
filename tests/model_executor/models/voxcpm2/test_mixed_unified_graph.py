@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Packed-to-request layout and admission contracts for mixed VoxCPM2 graphs."""
 
+import gc
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -85,20 +87,12 @@ def test_mixed_graph_packs_prefill_masks_and_decode_conditions(monkeypatch):
     assert not graph.prefix_feat_cond[2:].any()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize(
-    "per_patch_audio,incremental_vae,patch_count",
-    [(False, False, None), (True, False, None), (True, True, None), (True, True, 0), (True, True, 1), (True, True, 2)],
-)
-def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patch_audio, incremental_vae, patch_count):
-    """Exercise actual CUDA capture; attention is stubbed, so this is not FA2 E2E."""
-    from contextlib import nullcontext
-
+def _capture_model(monkeypatch, device):
     from vllm_omni.model_executor.models.voxcpm2 import voxcpm2_talker as module
 
     model = _model()
     model.config = SimpleNamespace(hidden_size=4)
-    model._device = torch.device("cuda")
+    model._device = torch.device(device)
     model._side_dtype = torch.float32
     model._vae_dtype = torch.float32
     model._feat_dim = model._patch_size = 2
@@ -115,7 +109,7 @@ def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patc
 
     model.model = Backbone()
     model.residual_model = Backbone()
-    projection = torch.nn.Linear(4, 2, device="cuda")
+    projection = torch.nn.Linear(4, 2, device=device)
     tts = SimpleNamespace(
         lm_to_dit_proj=projection,
         res_to_dit_proj=projection,
@@ -141,6 +135,56 @@ def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patc
         return mu[:, :2, None] + cond
 
     monkeypatch.setattr(module, "_optimized_solve_euler_with_noise", solve)
+    return model, cfm_calls
+
+
+@pytest.mark.parametrize("path", ["backbone", "vae", "cfm", "unified"])
+def test_capture_pauses_gc_and_preserves_pool(monkeypatch, path):
+    from vllm_omni.model_executor.models.voxcpm2 import voxcpm2_talker as module
+    from vllm_omni.platforms.interface import OmniPlatform
+
+    model, _ = _capture_model(monkeypatch, "cpu")
+    shared_pool = object()
+    captures = []
+
+    @contextmanager
+    def record_capture(graph, *, pool, **kwargs):
+        captures.append((graph, pool))
+        assert not gc.isenabled()
+        yield
+        assert not gc.isenabled()
+
+    monkeypatch.setattr(module, "omni_platform", SimpleNamespace(current_omni_platform=OmniPlatform))
+    monkeypatch.setattr(module, "current_platform", SimpleNamespace(get_global_graph_pool=lambda: shared_pool))
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
+    monkeypatch.setattr(torch.cuda, "graph", record_capture)
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        if path == "backbone":
+            captured = model._capture_graph(model.model, 1, "backbone")
+        elif path == "vae":
+            model._vae_decode_sr_cond = None
+            model.tts.audio_vae = SimpleNamespace(out_sample_rate=24000, decode=lambda x, **kwargs: x)
+            captured = model._capture_vae_graph(torch.zeros(1, 2, 2))
+        elif path == "cfm":
+            captured = model._capture_cfm_graph(torch.zeros(1, 4), torch.zeros(1, 2, 2))
+        else:
+            captured = model._capture_unified_decode_graph(1)
+        assert gc.isenabled()
+        assert captures == [(captured.graph, shared_pool)]
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize(
+    "per_patch_audio,incremental_vae,patch_count",
+    [(False, False, None), (True, False, None), (True, True, None), (True, True, 0), (True, True, 1), (True, True, 2)],
+)
+def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patch_audio, incremental_vae, patch_count):
+    """Exercise actual CUDA capture; attention is stubbed, so this is not FA2 E2E."""
+    model, cfm_calls = _capture_model(monkeypatch, "cuda")
     if per_patch_audio:
         from vllm_omni.model_executor.models.voxcpm2.model_state import VoxCPM2ModelState
 
@@ -157,7 +201,7 @@ def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patc
         owner.latent_context = torch.zeros(3, 4, 2, device="cuda")
         owner.latent_context_lengths = torch.zeros(3, dtype=torch.long, device="cuda")
         model._mrv2_model_state = owner
-        tts.audio_vae = SimpleNamespace(
+        model.tts.audio_vae = SimpleNamespace(
             decoder=torch.nn.Identity(),
             decode_chunk_size=3,
             decode=lambda x, **kwargs: x.sum(1).repeat_interleave(3, dim=1),
