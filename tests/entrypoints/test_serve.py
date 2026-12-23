@@ -1432,9 +1432,15 @@ def test_run_headless_scopes_stage_env_to_spawn(
     headless_llm.parallel.master_addr = "127.0.0.1"
     headless_llm.parallel.master_port = 26000
     worker = mocker.Mock()
+    admission = mocker.patch("vllm_omni.engine.stage_engine_startup.wait_for_mp_admission")
 
     def spawn(*args, **kwargs):
         assert os.environ[key] == "stage"
+        if node_rank:
+            admission.assert_called_once()
+            assert admission.call_args.args[2:5] == (_HEADLESS_DEPLOYMENT_ID, 0, headless_llm.parallel)
+        else:
+            admission.assert_not_called()
         if fail:
             raise RuntimeError("spawn failed")
         return worker

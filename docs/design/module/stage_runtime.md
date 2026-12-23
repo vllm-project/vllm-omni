@@ -87,24 +87,37 @@ attach locally after readiness and take ownership of the engine resources;
 there is no additional API subprocess. Diffusion and remote attachment retain
 their backend-specific initialization.
 
-For Stage CLI deployments, headless CUDA EngineCores report their GPU UUIDs
-at registration. The head coordinates local launches and remote handshakes
+For Stage CLI deployments, CUDA EngineCores with known placement report their
+GPU UUIDs at registration. The head coordinates local launches and remote handshakes
 by reserving each replica's full set of GPUs during initialization. A remote
 EngineCore can send `HELLO` while a local stage profiles the same GPU, but
 the head waits for that stage to reach `READY` before sending `INIT`.
 Replicas on disjoint GPUs can initialize concurrently. Coordination is
 scoped to one head and does not prescribe which stage starts first.
 
-For a remote EngineCore, waiting for GPUs and the first `HELLO` share one
+For multi-node multiprocessing (MP), each follower reports its local GPU
+UUIDs to the head before creating its executor. All nodes of the replica
+must specify the same stage ID and torch rendezvous address and port.
+The head waits for every node and reserves their combined GPU set before
+allowing either the leader or its followers to initialize. Only the leader
+registers an EngineCore route. Use the same protocol version on all nodes.
+
+Ray assigns GPUs to workers after admission. The head therefore serializes
+Ray startup with all other CUDA EngineCore startups under that head. The
+driver's visible devices do not describe the Ray placement group.
+
+For a remote EngineCore, gathering MP reports, waiting for GPUs and the first `HELLO` share one
 `--stage-init-timeout` budget. Once the peer connects, the head allows one
 more stage timeout for all EngineCores in the replica to reach `READY`.
 This gives a queued stage time to load its model after the previous stage
 finishes. The overall `--init-timeout` still applies. Cancelling startup
-wakes queued replicas. If the handshake fails before any `INIT`, the GPUs
-can be reused immediately. If any rank received `INIT` but has not reported
+wakes queued replicas. If the handshake fails before any `INIT` or MP
+follower permission, the GPUs can be reused immediately. If an MP follower
+was allowed to start and the leader fails, or any rank received `INIT` but has not reported
 `READY`, the remote worker may still be allocating memory. The head rejects
 further initialization on the replica's GPUs but continues to admit disjoint
-replicas. After the handshake closes, the head cannot confirm worker exit.
+replicas. An unconfirmed Ray launch blocks all CUDA initialization under
+that head. After the handshake closes, the head cannot confirm worker exit.
 Stop the affected workers and restart the head before reusing those GPUs.
 
 For local multi-API serving, the parent runtime owns and launches each stage

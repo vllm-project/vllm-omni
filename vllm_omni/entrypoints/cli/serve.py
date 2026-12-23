@@ -1726,6 +1726,7 @@ def run_headless(args: TrackingNamespace) -> None:
         get_headless_runtime_config,
         launch_headless_diffusion_replicas,
         launch_headless_llm_replicas,
+        wait_for_mp_admission,
     )
     from vllm_omni.engine.stage_init_utils import (
         build_engine_args_dict,
@@ -1896,6 +1897,14 @@ def run_headless(args: TrackingNamespace) -> None:
         )
 
         with stage_runtime_env(stage_id, get_headless_runtime_config(stage_cfg)):
+            wait_for_mp_admission(
+                omni_master_address,
+                omni_master_port,
+                expected_deployment_id,
+                stage_id,
+                parallel_config,
+                args.stage_init_timeout,
+            )
             executor = MultiprocExecutor(vllm_config, monitor_workers=False)
         executor.start_worker_monitor(inline=True)
         return
