@@ -123,6 +123,15 @@ def test_invalid_continuation_options(extra, step):
         resolve_continuation(extra, task="ref2va", step_execution=step)
 
 
+def test_step_execution_rejection_precedes_grid_validation():
+    with pytest.raises(OmniClientError, match="requires request execution"):
+        resolve_continuation(
+            {"long_video_mode": "continuation", "continuation_overlap_frames": 23},
+            task="ref2va",
+            step_execution=True,
+        )
+
+
 def test_global_offset_moves_temporal_references_but_not_images_or_padding():
     kwargs = dict(
         text_len=3,
