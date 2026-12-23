@@ -79,11 +79,47 @@ def _set_cfg_parallel_cache_isolation(transformer: nn.Module, cfg_world_size: in
     CFG-parallel integration marks the cache context manager with
     ``_cfg_parallel_only`` to take the local decision path; mirror that marker on
     the manager installed by vLLM-Omni's CFG groups.
+
+    Combining CFG parallelism with model-parallel sharding is rejected before the
+    cache is enabled by ``_raise_if_unsupported_cfg_parallel_cache``: this marker
+    makes each rank decide locally, but Cache-DiT does not synchronize those
+    decisions across shards of the same branch.
     """
     context_manager = getattr(transformer, "_context_manager", None)
     if context_manager is None:
         return
     context_manager._cfg_parallel_only = cfg_world_size > 1
+
+
+def _raise_if_unsupported_cfg_parallel_cache() -> None:
+    """Reject CFG parallelism combined with sequence or tensor parallelism.
+
+    Cache-DiT keeps CFG-parallel cache decisions local to each branch and does not
+    synchronize them across shards of the same branch. With CFG and SP/TP active
+    together, shards of one branch can choose different middle-block skips, leaving
+    their model-parallel collectives unbalanced. Fail at enable time rather than
+    risking a distributed hang.
+    """
+    cfg_world_size = _cfg_parallel_world_size()
+    if cfg_world_size <= 1:
+        return
+    from vllm.distributed import get_tensor_model_parallel_world_size
+
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        get_sequence_parallel_world_size,
+    )
+
+    sequence_parallel_world_size = get_sequence_parallel_world_size()
+    tensor_parallel_world_size = get_tensor_model_parallel_world_size()
+    if sequence_parallel_world_size <= 1 and tensor_parallel_world_size <= 1:
+        return
+    raise ValueError(
+        "Cache-DiT does not support CFG parallelism combined with sequence or tensor parallelism "
+        f"(cfg_parallel_size={cfg_world_size}, sequence_parallel_size={sequence_parallel_world_size}, "
+        f"tensor_parallel_size={tensor_parallel_world_size}). Cache decisions across shards of the "
+        "same CFG branch are not synchronized. Disable Cache-DiT or set sequence_parallel_size=1 "
+        "and tensor_parallel_size=1."
+    )
 
 
 @dataclass(frozen=True)
@@ -282,6 +318,7 @@ def enable_cache_for_dit(
 ) -> RefreshCacheContextFunc:
     """Enable Cache-DiT for a standard single-transformer DiT pipeline."""
 
+    _raise_if_unsupported_cfg_parallel_cache()
     projected_config = CacheDiTConfig.from_diffusion_config(cache_config)
     db_cache_config = projected_config.to_db_cache_config()
     calibrator_config = projected_config.to_calibrator_config()
@@ -399,6 +436,7 @@ class CacheDiTBackend(CacheBackend):
         self._cache_targets: list[Any] = []
 
     def enable(self, pipeline: SupportsComponentDiscovery) -> None:
+        _raise_if_unsupported_cfg_parallel_cache()
         pipeline_name = type(pipeline).__name__
         custom_enabler = CUSTOM_DIT_ENABLERS.get(pipeline_name)
         self._refresh_funcs = []

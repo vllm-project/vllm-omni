@@ -283,7 +283,7 @@ def test_separate_wan22_custom_enabler_has_separate_cfg(mock_cache_dit, mock_blo
 
 
 @contextmanager
-def _cfg_parallel(world_size: int | None):
+def _cfg_parallel(world_size: int | None, sp_world_size: int = 1, tp_world_size: int = 1):
     """Pretend the CFG-parallel group has ``world_size`` ranks (``None``: parallel state not initialized)."""
     with (
         patch(
@@ -293,6 +293,14 @@ def _cfg_parallel(world_size: int | None):
         patch(
             "vllm_omni.diffusion.distributed.parallel_state.get_classifier_free_guidance_world_size",
             return_value=world_size or 1,
+        ),
+        patch(
+            "vllm_omni.diffusion.distributed.parallel_state.get_sequence_parallel_world_size",
+            return_value=sp_world_size,
+        ),
+        patch(
+            "vllm.distributed.get_tensor_model_parallel_world_size",
+            return_value=tp_world_size,
         ),
     ):
         yield
@@ -383,6 +391,47 @@ def test_backend_marks_pipeline_one_call_per_cfg_rank(mock_cache_dit, cfg_world_
 
     backend.disable(pipeline)
     assert pipeline._cache_dit_one_call_per_cfg_rank is False
+
+
+@pytest.mark.parametrize(
+    ("sp_world_size", "tp_world_size"),
+    [(2, 1), (1, 2), (2, 2)],
+)
+def test_backend_rejects_cfg_parallel_with_model_parallel(sp_world_size, tp_world_size):
+    """CFG shards cannot synchronize Cache-DiT decisions, so reject hybrid CFG+SP/TP."""
+    pipeline_cls = type("FakeCfgParallelPipeline", (), {})
+    pipeline = pipeline_cls()
+    pipeline.transformer = Mock()
+    enabler = Mock()
+    backend = CacheDiTBackend(DiffusionCacheConfig())
+    with (
+        patch.dict(cd_backend.backend.CUSTOM_DIT_ENABLERS, {pipeline_cls.__name__: enabler}),
+        _cfg_parallel(2, sp_world_size=sp_world_size, tp_world_size=tp_world_size),
+    ):
+        with pytest.raises(
+            ValueError,
+            match="does not support CFG parallelism combined with sequence or tensor parallelism",
+        ):
+            backend.enable(pipeline)
+    enabler.assert_not_called()
+    assert backend.enabled is False
+    assert not hasattr(pipeline, "_cache_dit_one_call_per_cfg_rank")
+    assert not hasattr(pipeline, "_cache_dit_targets")
+
+
+@patch("vllm_omni.diffusion.cache.cachedit.backend.cache_dit")
+def test_enable_cache_for_dit_rejects_cfg_parallel_with_model_parallel(mock_cache_dit):
+    """The direct helper must reject before installing Cache-DiT hooks."""
+    with (
+        _cfg_parallel(2, sp_world_size=2),
+        pytest.raises(
+            ValueError,
+            match="does not support CFG parallelism combined with sequence or tensor parallelism",
+        ),
+    ):
+        cd_backend.enable_cache_for_dit(Mock(), SAMPLE_CACHE_CONFIG, get_pipeline_transformer=lambda pipeline: Mock())
+
+    mock_cache_dit.enable_cache.assert_not_called()
 
 
 @pytest.mark.parametrize("has_transformer_2", [False, True])
