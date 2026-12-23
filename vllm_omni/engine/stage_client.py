@@ -47,6 +47,9 @@ class StageClient(Protocol):
     engine_input_source: Sequence[int]
     is_comprehension: bool
 
+    @property
+    def shutdown_complete(self) -> bool: ...
+
     def check_health(self) -> None: ...
 
     def shutdown(self) -> None: ...
@@ -59,7 +62,10 @@ class StageClientBase:
     MRO interference with concrete client super() calls.
     """
 
-    pass
+    @property
+    def shutdown_complete(self) -> bool:
+        """Whether a ``shutdown()`` that returned normally released everything."""
+        return True
 
 
 class StagePoolClient(StageClient, Protocol):

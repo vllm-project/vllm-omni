@@ -743,7 +743,7 @@ class StageRuntime:
                 if client is not None and hasattr(client, "shutdown"):
                     try:
                         client.shutdown()
-                        released = released and getattr(client, "shutdown_complete", True)
+                        released = released and client.shutdown_complete
                     except Exception:
                         released = False
                         logger.warning("[StageRuntime] client shutdown failed", exc_info=True)

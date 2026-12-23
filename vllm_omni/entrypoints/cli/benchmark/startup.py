@@ -7,6 +7,7 @@ Usage: `vllm bench startup <opts> --omni`
 """
 
 import argparse
+import contextlib
 import json
 import multiprocessing
 import os
@@ -16,6 +17,7 @@ import time
 from typing import Any, TypedDict
 
 import huggingface_hub
+import psutil
 from tqdm import tqdm
 from vllm.benchmarks.startup import (
     MetricDesc,
@@ -26,9 +28,9 @@ from vllm.benchmarks.startup import (
     add_cli_args,
     cold_startup,
 )
-from vllm.utils.system_utils import kill_process_tree
 from vllm.v1.engine.exceptions import EngineDeadError
 
+from vllm_omni.engine.omni_engine_base import OmniEngineBase
 from vllm_omni.entrypoints.cli.benchmark.base import OmniBenchmarkSubcommandBase
 from vllm_omni.entrypoints.omni import Omni
 from vllm_omni.entrypoints.omni_base import OmniBase
@@ -39,7 +41,7 @@ CLEAN_EXIT_CODES = frozenset({0, -signal.SIGTERM, 128 + signal.SIGTERM})
 
 
 class ShutdownResult(TypedDict):
-    """How one iteration's shutdown ended; ``close_time`` is None if ``close()`` never returned."""
+    """How one iteration's shutdown ended; ``close_time`` is None if ``close()`` did not return normally."""
 
     outcome: str | None
     close_time: float | None
@@ -65,17 +67,18 @@ def prestage_in_subprocess(args: TrackingNamespace) -> None:
         raise RuntimeError(f"Pre-download subprocess failed (exit code {process.exitcode})")
 
 
-def all_replicas_alive(omni: OmniBase) -> bool:
-    """Whether no stage replica has died, even one whose stage still has another live replica."""
-    try:
-        omni.check_health()
-        for pool in omni.engine.stage_pools:
-            for client in pool.clients:
-                if client is None:
-                    return False
-                client.check_health()
-    except EngineDeadError:
+def all_replicas_alive(engine: OmniEngineBase) -> bool:
+    """Whether the engine and every stage replica are alive, not just one replica per stage."""
+    if not engine.is_alive():
         return False
+    for pool in engine.stage_pools:
+        for client in pool.clients:
+            if client is None:
+                return False
+            try:
+                client.check_health()
+            except (EngineDeadError, RuntimeError):
+                return False
     return True
 
 
@@ -86,7 +89,7 @@ def close_and_time(omni: OmniBase) -> ShutdownResult:
     killed without the engine noticing. The child processes are listed before
     closing, since reaped children disappear from ``active_children()``.
     """
-    healthy = all_replicas_alive(omni)
+    healthy = all_replicas_alive(omni.engine)
     children = multiprocessing.active_children()
 
     start_time = time.perf_counter()
@@ -111,7 +114,8 @@ def run_startup(args: TrackingNamespace, result_queue: multiprocessing.Queue) ->
     time of both in the result queue. This should be run in a subprocess for now.
 
     The startup time is sent before closing, so that the parent only starts its shutdown
-    deadline once startup is done.
+    deadline once startup is done. A ``close()`` that raises is reported before the error
+    propagates, because this process may then block at exit on a stage that is still alive.
     """
     # Measure total startup time
     start_time = time.perf_counter()
@@ -125,7 +129,11 @@ def run_startup(args: TrackingNamespace, result_queue: multiprocessing.Queue) ->
     # VLLM_ENABLE_V1_MULTIPROCESSING=0 and setting it on the config, but we can't do that very
     # easily here.
     result_queue.put({"total_startup_time": total_startup_time})
-    result_queue.put(close_and_time(omni))
+    try:
+        result_queue.put(close_and_time(omni))
+    except Exception:
+        result_queue.put({"outcome": "failed", "close_time": None})
+        raise
 
 
 def wait_for_result(
@@ -145,11 +153,20 @@ def wait_for_result(
                 return None
 
 
+def find_descendants(process: multiprocessing.Process) -> list[psutil.Process]:
+    """List the processes started by ``process``, directly or not."""
+    try:
+        return psutil.Process(process.pid).children(recursive=True)
+    except psutil.NoSuchProcess:
+        return []
+
+
 def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, Any]:
     """Create and close an Omni instance in a subprocess and measure both times.
 
     After startup, the parent waits up to ``SHUTDOWN_TIMEOUT_S`` for ``close()`` and as long again
-    for the subprocess to exit, then kills its process tree.
+    for the subprocess to exit. Unless the shutdown was clean, it then kills whatever is left of the
+    process tree, so that the next iteration does not share the device with a leftover stage.
     """
     result_queue: multiprocessing.Queue[Any] = multiprocessing.Queue()
     process = multiprocessing.Process(target=run_startup, args=(args, result_queue))
@@ -159,6 +176,7 @@ def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, Any]:
         process.join()
         raise RuntimeError(f"Startup subprocess failed (exit code {process.exitcode}); see its traceback above")
 
+    descendants = find_descendants(process)
     shutdown = wait_for_result(process, result_queue, timeout=SHUTDOWN_TIMEOUT_S)
     if shutdown is None:
         shutdown = {"outcome": "timeout" if process.is_alive() else "failed", "close_time": None}
@@ -168,8 +186,12 @@ def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, Any]:
             shutdown["outcome"] = "timeout" if process.is_alive() else "failed"
     if process.is_alive():
         print(f"Benchmark subprocess {process.pid} did not exit within {SHUTDOWN_TIMEOUT_S:.0f}s; killing it.")
-        kill_process_tree(process.pid)
+        process.kill()
         process.join()
+    if shutdown["outcome"] != "clean":
+        for descendant in descendants:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                descendant.kill()
     return {**result, "shutdown": shutdown}
 
 

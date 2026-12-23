@@ -5,6 +5,7 @@ import faulthandler
 import json
 import multiprocessing
 import os
+import queue
 import resource
 import signal
 import subprocess
@@ -129,12 +130,12 @@ def exit_with_zero(signum, frame):
 
 
 class FakeClient:
-    def __init__(self, dead=False):
-        self.dead = dead
+    def __init__(self, health_error=None):
+        self.health_error = health_error
 
     def check_health(self):
-        if self.dead:
-            raise EngineDeadError()
+        if self.health_error is not None:
+            raise self.health_error
 
 
 class FakeEngine:
@@ -148,8 +149,6 @@ class FakeEngine:
 
 
 class FakeOmni(OmniBase):
-    """An ``Omni`` whose engine reports ``engine_outcome`` whatever happens to its stage process."""
-
     def __init__(self, stage=None, engine_outcome="clean", clients=None, engine_alive=True, on_close=None):
         self.engine = FakeEngine(clients or [FakeClient()], engine_alive)
         self.stage = stage
@@ -205,6 +204,17 @@ def hang_with_a_stage(args, result_queue):
     time.sleep(600)
 
 
+def crash_with_a_stage(args, result_queue):
+    stage = subprocess.Popen(["sleep", "600"])
+    result_queue.put({"total_startup_time": 2.0, "stage_pid": stage.pid})
+    time.sleep(1.0)
+    os._exit(3)
+
+
+def raise_during_close():
+    raise RuntimeError("close failed")
+
+
 def wait_until_gone(pid, timeout=10):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -223,7 +233,6 @@ def wait_until_gone(pid, timeout=10):
 class TestShutdownTiming:
     @pytest.fixture
     def fork(self, monkeypatch):
-        """Use fork so that the fake processes start fast; the benchmark itself uses spawn."""
         context = multiprocessing.get_context("fork")
         monkeypatch.setattr(startup, "multiprocessing", context)
         return context
@@ -257,7 +266,16 @@ class TestShutdownTiming:
             pytest.param(exit_like_a_stage, {"engine_alive": False}, "failed", id="orchestrator-dead-before-close"),
             pytest.param(exit_like_a_stage, {"clients": [FakeClient(), None]}, "failed", id="replica-evicted"),
             pytest.param(
-                exit_like_a_stage, {"clients": [FakeClient(), FakeClient(dead=True)]}, "failed", id="replica-dead"
+                exit_like_a_stage,
+                {"clients": [FakeClient(), FakeClient(EngineDeadError())]},
+                "failed",
+                id="replica-dead",
+            ),
+            pytest.param(
+                exit_like_a_stage,
+                {"clients": [FakeClient(RuntimeError("DiffusionExecutor is closed."))]},
+                "failed",
+                id="executor-closed",
             ),
             pytest.param(exit_like_a_stage, {"engine_outcome": "deferred"}, "deferred", id="engine-deferred"),
             pytest.param(exit_like_a_stage, {"engine_outcome": "failed"}, "failed", id="engine-failed"),
@@ -265,7 +283,6 @@ class TestShutdownTiming:
         ],
     )
     def test_close_outcome(self, start_stage, on_sigterm, omni_kwargs, expected):
-        """A shutdown is clean only if the engine says so and every stage process exited normally."""
         result = startup.close_and_time(FakeOmni(start_stage(on_sigterm), **omni_kwargs))
 
         assert result["outcome"] == expected
@@ -280,7 +297,6 @@ class TestShutdownTiming:
         assert stage.exitcode == 128 + signal.SIGTERM
 
     def test_startup_and_close_are_timed_separately(self, fork, monkeypatch):
-        """The startup time must be sent before ``close()``, because it starts the parent's deadline."""
         events: list[Any] = []
 
         def close_slowly():
@@ -329,6 +345,40 @@ class TestShutdownTiming:
         assert result["shutdown"]["outcome"] == "timeout"
         assert wait_until_gone(result["stage_pid"])
 
+    def test_close_error_with_live_stage_is_a_failure(self, fork, monkeypatch):
+        def start(args):
+            fork.Process(target=time.sleep, args=(600,)).start()
+            return FakeOmni(on_close=raise_during_close)
+
+        monkeypatch.setattr(startup.Omni, "from_cli_args", start)
+        monkeypatch.setattr(startup, "SHUTDOWN_TIMEOUT_S", 1.0)
+
+        result = startup.run_startup_in_subprocess(None)
+
+        assert result["shutdown"] == {"outcome": "failed", "close_time": None}
+
+    def test_stage_that_outlives_a_crashed_benchmark_is_killed(self, fork, monkeypatch):
+        monkeypatch.setattr(startup, "run_startup", crash_with_a_stage)
+
+        result = startup.run_startup_in_subprocess(None)
+
+        assert result["shutdown"] == {"outcome": "failed", "close_time": None}
+        assert wait_until_gone(result["stage_pid"])
+
+    def test_result_flushed_just_before_exit_is_not_lost(self, mocker):
+        process = mocker.Mock()
+        process.is_alive.return_value = True
+        result_queue = mocker.Mock()
+
+        def get(timeout):
+            if process.is_alive.return_value:
+                process.is_alive.return_value = False
+                raise queue.Empty
+            return {"total_startup_time": 2.0}
+
+        result_queue.get.side_effect = get
+        assert startup.wait_for_result(process, result_queue) == {"total_startup_time": 2.0}
+
     def test_startup_failure_raises(self, fork, monkeypatch):
         monkeypatch.setattr(startup, "run_startup", crash_during_startup)
         with pytest.raises(RuntimeError, match="exit code 3"):
@@ -336,8 +386,6 @@ class TestShutdownTiming:
 
     @pytest.fixture
     def run_bench(self, monkeypatch, tmp_path):
-        """Run the subcommand with canned results for 1 cold, 1 warmup and 2 warm iterations."""
-
         def run(iterations):
             iterations = iter(iterations)
             monkeypatch.setattr(startup.multiprocessing, "set_start_method", lambda *args, **kwargs: None)
@@ -353,7 +401,7 @@ class TestShutdownTiming:
 
         return run
 
-    def test_only_clean_measured_iterations_count(self, run_bench):
+    def test_only_clean_measured_iterations_count(self, run_bench, capsys):
         cold = {"outcome": "deferred", "close_time": 30.0}
         warmup = {"outcome": "clean", "close_time": 99.0}
         warm = [{"outcome": "clean", "close_time": 0.5}, {"outcome": "killed", "close_time": 7.0}]
@@ -366,9 +414,11 @@ class TestShutdownTiming:
         assert results["warm_shutdown_times"] == [0.5]
         assert results["avg_warm_shutdown_time"] == 0.5
         assert "cold_shutdown_times" not in results
+        output = capsys.readouterr().out
+        assert "Clean shutdowns: 0/1\n  iteration 0: deferred, close() time: 30.0" in output
+        assert "Clean shutdowns: 1/2\n  iteration 1: killed, close() time: 7.0" in output
 
     def test_startup_results_do_not_depend_on_the_shutdown(self, run_bench):
-        """The startup keys predate the shutdown ones, and must still cover every measured iteration."""
         outcomes = ("failed", "clean", "clean", "timeout")
         iterations: list[dict[str, Any]] = [
             {"total_startup_time": float(index), "shutdown": {"outcome": outcome, "close_time": None}}

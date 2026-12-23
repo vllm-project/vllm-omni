@@ -315,8 +315,6 @@ def test_shutdown_after_orchestrator_crash_is_not_clean(mocker: MockerFixture):
 def test_shutdown_outcome_covers_stage_resources(
     mocker: MockerFixture, runtime_cls, client_shutdown, shutdown_complete, mps_error, expected
 ):
-    """The orchestrator shuts the clients down first, then the runtime retries.
-    Neither raises a failure, so it has to reach the outcome another way."""
     client = mocker.MagicMock(shutdown_complete=shutdown_complete)
     client.shutdown.side_effect = client_shutdown
     pool = StagePool(0, client)
