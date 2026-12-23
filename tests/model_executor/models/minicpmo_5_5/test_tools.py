@@ -129,7 +129,7 @@ def test_late_tool_response_survives_an_inflight_append():
 
 def test_listen_decision_uses_most_recent_slot_and_not_just_stop_token():
     plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
-    protocol = SimpleNamespace(stop=7, listen=1)
+    protocol = SimpleNamespace(stop=7, listen=1, spoken_boundaries={1, 5})
     plugin.protocol = protocol
     plugin.data_plane.streams["session"] = ToolStream(protocol, {})
     completion = SimpleNamespace(token_ids=[7], cumulative_token_ids=[2, 5, 6, 9, 7, 1, 5, 6, 9, 7])
@@ -138,6 +138,10 @@ def test_listen_decision_uses_most_recent_slot_and_not_just_stop_token():
     decision = plugin.decide_output(**kwargs)
     assert decision.metadata["model_listen"]
     completion.cumulative_token_ids.extend([2, 5, 6, 9, 7])
+    empty = plugin.decide_output(**kwargs)
+    assert not empty.metadata["model_listen"]
+    assert plugin.unit_decision(stage_id=0, decision=empty).ends_unit
+    completion.cumulative_token_ids.extend([2, 8, 5, 6, 9, 7])
     assert plugin.decide_output(**kwargs) is None
     plugin.data_plane.close_request("session")
     assert "session" not in plugin.data_plane.streams

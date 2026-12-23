@@ -455,6 +455,25 @@ def test_o5_talker_keeps_one_codec_unit_per_handoff(content, suffix):
     assert _native_duplex_chunk_budget({**meta, "turn_start": False}) == (26, 0 if suffix == 2 else 26)
 
 
+def test_o55_tool_unit_forwards_tts_pad_with_its_own_hidden_row() -> None:
+    from vllm_omni.model_executor.stage_input_processors.minicpmo_5_5 import llm2tts as o55_handoff
+
+    spoken = [9304, 9311, 9308]
+    ids = [*spoken, 248160, 248161, 248163, 248162]
+    source, latent = _native_source([101], ids, [101, *ids[:-1]])
+    source.outputs[0].multimodal_output["meta"]["tts_pad_token_id"] = 9311
+    context = StreamingInputState(bridge_states={"duplex": {"epoch": 0, "model_turn_id": 1}})
+    (prompt,) = o55_handoff([source], prompt=[{}], _streaming_context=context)
+    info = prompt["model_intermediate_buffer"]
+    assert info["ids"]["tts"] == [9311]
+    assert torch.equal(unpack_handoff_tensor(info["hidden_states"]["tts"]), latent[2:3])
+    assert info["meta"]["next_stage_prompt_len"] == 2
+
+    previous, _ = _native_source([101], spoken, [101, *spoken[:-1]])
+    previous.outputs[0].multimodal_output["meta"]["tts_pad_token_id"] = 9311
+    assert llm2tts([previous], prompt=[{}], _streaming_context=StreamingInputState()) == []
+
+
 def test_native_duplex_packs_condition_rows_and_voice_reference() -> None:
     source, latent = _native_source(
         prompt_ids=[101, 102],

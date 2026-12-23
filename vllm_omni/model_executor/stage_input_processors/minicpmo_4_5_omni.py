@@ -1275,6 +1275,8 @@ def llm2tts(
         if is_native_duplex_handoff:
             _require_native_tts_boundary_metadata(special_token_ids)
         tts_end_ids = _native_tts_boundary_token_ids(special_token_ids)
+        if is_native_duplex_handoff and unit_aligned:
+            tts_end_ids.discard(special_token_ids.get("tts_pad_token_id"))
 
         # Plain-chat (use_tts_template) fallback: non-duplex requests do not
         # surface special_token_ids, so use MiniCPM-o 4.5's fixed boundaries.

@@ -266,10 +266,15 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
             start = len(ids) - 1
             while start > 0 and ids[start - 1] != self.protocol.stop:
                 start -= 1
-            if ids and ids[start] == self.protocol.listen:
+            listen = bool(ids) and ids[start] == self.protocol.listen
+            if listen or (start + 1 < len(ids) and ids[start + 1] in self.protocol.spoken_boundaries):
                 return DuplexOutputDecision(
                     action=DuplexOutputAction.DIRECT_RESPONSE,
-                    metadata={"duplex_direct_response": True, "duplex_native_decision": "listen", "model_listen": True},
+                    metadata={
+                        "duplex_direct_response": True,
+                        "duplex_native_decision": "listen",
+                        "model_listen": listen,
+                    },
                 )
             return None
         return super().decide_output(

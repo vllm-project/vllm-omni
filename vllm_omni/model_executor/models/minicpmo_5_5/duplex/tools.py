@@ -54,6 +54,18 @@ class ToolProtocol:
         self.stop = self.token("</ai_non_spoken_slot>")
         self.listen = self.token("<|listen|>")
         self.turn_end = self.token("<|turn_eos|>")
+        self.spoken_boundaries = frozenset(
+            self.token(t)
+            for t in (
+                "</ai_spoken_slot>",
+                "<|listen|>",
+                "<|tts_eos|>",
+                "<|chunk_eos|>",
+                "<|chunk_tts_eos|>",
+                "<unit>",
+                "</unit>",
+            )
+        )
 
     @classmethod
     def from_model(cls, tokenizer, model_config):

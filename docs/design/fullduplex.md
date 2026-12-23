@@ -2855,8 +2855,9 @@ eager execution because full CUDA graph replay skips this update.
 Sliding-window eviction would require replaying the Canvas and recurrent
 state. The Talker uses 1D rotary positions.
 
-Each completed speaking unit supplies a Talker condition. Even a unit with
-no text can start with audio BOS. A turn end closes the text condition and
+In tool sessions a spoken slot with no condition ends at the Thinker.
+The `<|tts_pad|>` token is a Talker condition. It travels with its own
+hidden row even when the slot contains no text. A turn end closes the text condition and
 finishes within one codec unit. The Talker retains its KV cache across units
 and starts a fresh repetition window for each unit. The causal vocoder owns
 the lookahead, so the connector forwards only fresh codes. The StepAudio2
