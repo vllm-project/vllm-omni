@@ -3367,7 +3367,7 @@ def test_diffuse_publishes_exact_seacache_metadata_and_cfg_contexts(make_cosmos3
 
 
 @pytest.fixture
-def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
+def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> nn.Module:
     """A two-layer fp32 Cosmos3 transformer with random weights, runnable on CPU."""
     from vllm.model_executor import parameter
     from vllm.model_executor.layers import linear
@@ -3391,10 +3391,11 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     )
     selector._cached_get_backend_cls.cache_clear()
     torch.manual_seed(0)
+    config = _tiny_cosmos3_config(num_hidden_layers=2, **getattr(request, "param", {}))
     model = transformer_cosmos3.Cosmos3VFMTransformer(
         OmniDiffusionConfig(
             model=None,
-            tf_model_config=TransformerConfig.from_dict(_tiny_cosmos3_config(num_hidden_layers=2)),
+            tf_model_config=TransformerConfig.from_dict(config),
             dtype=torch.float32,
         )
     ).eval()
@@ -3405,6 +3406,7 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     selector._cached_get_backend_cls.cache_clear()
 
 
+@pytest.mark.parametrize("tiny_real_cosmos3_transformer", [{"latent_patch_size": 2}], indirect=True)
 @pytest.mark.parametrize("mode", ["prepared", "strategy", "offload", "sea_cache"])
 @torch.inference_mode()
 def test_diffuse_cfg_text_with_padded_masks(make_cosmos3_pipeline, tiny_real_cosmos3_transformer, mocker, mode) -> None:
@@ -3432,10 +3434,10 @@ def test_diffuse_cfg_text_with_padded_masks(make_cosmos3_pipeline, tiny_real_cos
         return req
 
     mocker.patch.object(model, "_prepare_gen_request", check_kv)
-    shared = {"video_shape": (1, 2, 2), "fps": 24.0}
-    for length in (2, 3):
+    for length, video_shape in ((2, (1, 2, 2)), (3, (1, 3, 2))):
+        shared = {"video_shape": video_shape, "fps": 24.0}
         inputs = dict(
-            latents=torch.randn(1, 2, 1, 2, 2),
+            latents=torch.randn(1, 2, *video_shape),
             timesteps=pipeline.scheduler.timesteps,
             cond_ids=torch.tensor([[1, 2, 3, 0]]),
             cond_mask=torch.tensor([[1, 1, int(length == 3), 0]]),
