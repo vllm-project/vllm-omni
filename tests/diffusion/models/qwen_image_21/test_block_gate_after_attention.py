@@ -95,3 +95,29 @@ def test_block_gate_after_attention_matches_reference():
             kwargs["attn_metadata"],
         )
         assert torch.equal(block(**kwargs), expected)
+
+
+@torch.no_grad()
+def test_block_takes_tanh_of_gate1_from_the_model():
+    """The fused XPU path hands blocks a modulation whose gate1 quarter already holds tanh(gate1)."""
+    transformer = _tiny_transformer()
+    calls: list[dict] = []
+    transformer.transformer_blocks[0].register_forward_pre_hook(
+        lambda _m, _a, kwargs: calls.append(dict(kwargs)), with_kwargs=True
+    )
+    generator = torch.Generator().manual_seed(7)
+    transformer(
+        hidden_states=torch.randn(1, 4, 4, generator=generator),
+        encoder_hidden_states=torch.randn(1, 2, 8, generator=generator),
+        timestep=torch.tensor([1.0]),
+        img_shapes=[[(1, 2, 2)]],
+        img_mask=torch.tensor([[False, False, True]]),
+        return_dict=False,
+    )
+    (kwargs,) = calls
+    assert kwargs["gate1_tanh"] is False  # CPU: no fused path, the block applies tanh itself
+    block = transformer.transformer_blocks[0]
+    modulation = kwargs["modulation"]
+    scale1, gate1, rest = modulation.split([modulation.shape[-1] // 4] * 2 + [modulation.shape[-1] // 2], -1)
+    pre_tanh = torch.cat([scale1, gate1.tanh(), rest], dim=-1)
+    assert torch.equal(block(**{**kwargs, "modulation": pre_tanh, "gate1_tanh": True}), block(**kwargs))
