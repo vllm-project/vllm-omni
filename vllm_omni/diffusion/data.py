@@ -1082,6 +1082,7 @@ class OmniDiffusionConfig:
     # ``supports_cfg_batching`` use it; it halves the denoiser calls per step.
     # Off by default: opt in with ``--enable-cfg-batching``.
     enable_cfg_batching: bool = False
+    xpu_deepsymm_fused_qk_norm_rope: bool = True
 
     # Running mode
     # mode: ExecutionMode = ExecutionMode.INFERENCE

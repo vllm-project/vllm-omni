@@ -817,6 +817,16 @@ class OmniServeCommand(CLISubcommand):
             ),
         )
         omni_config_group.add_argument(
+            "--xpu-deepsymm-fused-qk-norm-rope",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Intel XPU (Xe3P), Wan2.2: fuse the self-attention Q/K RMSNorm + RoPE into one deepklox kernel "
+                "on layers whose ring attention runs the DeepSymm MXFP4 ring (SAGE_ATTN_PRECISION=mxfp4). "
+                "On by default, no effect elsewhere; disable with --no-xpu-deepsymm-fused-qk-norm-rope."
+            ),
+        )
+        omni_config_group.add_argument(
             "--fa-deterministic",
             dest="fa_deterministic",
             action="store_true",

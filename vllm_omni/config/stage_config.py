@@ -813,6 +813,7 @@ class StageDeployConfig:
     diffusion_graph_release_after_denoise: bool | None = None
     fa_deterministic: bool | None = None
     enable_cfg_batching: bool | None = None
+    xpu_deepsymm_fused_qk_norm_rope: bool | None = None
     cache_backend: str | None = None
     cache_config: dict[str, Any] | None = None
     video_output_transport: dict[str, Any] | None = None

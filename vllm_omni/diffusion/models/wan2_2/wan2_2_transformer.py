@@ -42,8 +42,17 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
 )
-from vllm_omni.diffusion.forward_context import build_local_sp_padding_mask, get_forward_context
+from vllm_omni.diffusion.forward_context import (
+    build_local_sp_padding_mask,
+    get_forward_context,
+    is_forward_context_available,
+)
 from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
+from vllm_omni.diffusion.layers.fused_qk_norm_rope_deepsymm import (
+    RING_BF16,
+    fused_qk_norm_rope_bf16,
+    fused_qk_norm_rope_route,
+)
 from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
 from vllm_omni.platforms import current_omni_platform
@@ -365,6 +374,13 @@ def _reject_vsa_candidate_without_gate(record: ScheduleCandidate) -> str | None:
     )
 
 
+def fused_qk_norm_rope_enabled() -> bool:
+    """``OmniDiffusionConfig.xpu_deepsymm_fused_qk_norm_rope`` of the running request (default on)."""
+    if not is_forward_context_available():
+        return True
+    return bool(getattr(get_forward_context().omni_diffusion_config, "xpu_deepsymm_fused_qk_norm_rope", True))
+
+
 class WanSelfAttention(nn.Module):
     """
     Optimized self-attention module using vLLM layers.
@@ -457,6 +473,41 @@ class WanSelfAttention(nn.Module):
             # under a VSA baseline ignores the gate in its metadata and needs no check.
             self.attn.add_schedule_candidate_check(_reject_vsa_candidate_without_gate)
 
+        self.fused_qk_norm_rope_route: str | None = None
+
+    def _try_fused_qk_norm_rope_attention(
+        self,
+        qkv: torch.Tensor,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
+        attn_metadata: AttentionMetadata | None,
+    ) -> torch.Tensor | None:
+        """Self-attention on Q/K normed and rotated in one kernel (XPU DeepSymm MXFP4 ring), or None."""
+        if (
+            self.fused_qk_norm_rope_route != RING_BF16
+            or rotary_emb is None
+            or self.to_gate_compress is not None
+            or not isinstance(self.norm_q, RMSNorm)
+            or not isinstance(self.norm_k, RMSNorm)
+            or self.head_dim != 128
+            or self.num_kv_heads != self.num_heads
+            or qkv.dim() != 3
+            or qkv.shape[0] != 1
+            or qkv.dtype != torch.bfloat16
+            or self.norm_q.weight.dtype != torch.bfloat16
+        ):
+            return None
+        freqs_cos, freqs_sin = rotary_emb
+        query, key, value = fused_qk_norm_rope_bf16(
+            qkv,
+            self.num_heads,
+            self.norm_q.weight,
+            self.norm_k.weight,
+            self.norm_q.variance_epsilon,
+            freqs_cos,
+            freqs_sin,
+        )
+        return self.attn(query, key, value, attn_metadata)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -465,6 +516,11 @@ class WanSelfAttention(nn.Module):
     ) -> torch.Tensor:
         # Fused QKV projection
         qkv, _ = self.to_qkv(hidden_states)
+
+        fused_out = self._try_fused_qk_norm_rope_attention(qkv, rotary_emb, attn_metadata)
+        if fused_out is not None:
+            hidden_states = self.to_out(fused_out.flatten(2, 3))
+            return self.dropout(hidden_states)
 
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
@@ -1122,6 +1178,17 @@ class WanTransformer3DModel(nn.Module):
         """Return the dtype of the model parameters."""
         return next(self.parameters()).dtype
 
+    def resolve_fused_qk_norm_rope_routes(self) -> None:
+        """Pin each self-attention's fused Q/K norm + RoPE route once, outside the compiled blocks."""
+        if getattr(self, "_fused_qk_norm_rope_resolved", False):
+            return
+        enabled = fused_qk_norm_rope_enabled()
+        for block in self.blocks[self.start_layer : self.end_layer]:
+            attn1 = getattr(block, "attn1", None)
+            if isinstance(attn1, WanSelfAttention):
+                attn1.fused_qk_norm_rope_route = fused_qk_norm_rope_route(attn1.attn, enabled)
+        self._fused_qk_norm_rope_resolved = True
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1215,6 +1282,7 @@ class WanTransformer3DModel(nn.Module):
         # Preserve the post-patch (T, H, W) grid so VSA can partition
         # the flattened DiT sequence into spatiotemporal blocks.
         vsa_dit_seq_shape = (post_patch_num_frames, post_patch_height, post_patch_width)
+        self.resolve_fused_qk_norm_rope_routes()
         for block in self.blocks[self.start_layer : self.end_layer]:
             hidden_states = block(
                 hidden_states,

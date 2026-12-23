@@ -35,11 +35,16 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput, SequenceParallelOutput
+from vllm_omni.diffusion.layers.fused_qk_norm_rope_deepsymm import (
+    RING_BF16,
+    fused_qk_norm_rope_bf16,
+    fused_qk_norm_rope_route,
+)
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingS2VGrid
 from vllm_omni.diffusion.models.wan2_2.rope import RotaryEmbeddingWanS2V, WanS2VRotaryPosEmbed
 from vllm_omni.platforms import current_omni_platform
 
-from .wan2_2_transformer import DistributedRMSNorm, WanFeedForward
+from .wan2_2_transformer import DistributedRMSNorm, WanFeedForward, fused_qk_norm_rope_enabled
 
 logger = init_logger(__name__)
 
@@ -149,12 +154,49 @@ class WanS2VSelfAttention(nn.Module):
         )
 
         self.rotary_embedding = RotaryEmbeddingWanS2V()
+        self.fused_qk_norm_rope_route: str | None = None
+
+    def _try_fused_qk_norm_rope_attention(self, qkv: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor | None:
+        """Self-attention on Q/K normed and rotated in one kernel (XPU DeepSymm MXFP4 ring), or None.
+
+        Same feed as WanSelfAttention's: the complex S2V freqs are the cos/sin half-dim tables
+        RotaryEmbeddingWanS2V applies, cast to the activation dtype as it does, so the fused kernel rotates
+        identically.
+        """
+        if (
+            self.fused_qk_norm_rope_route != RING_BF16
+            or not isinstance(self.norm_q, DistributedRMSNorm)
+            or not isinstance(self.norm_k, DistributedRMSNorm)
+            or get_tensor_model_parallel_world_size() != 1
+            or self.head_dim != 128
+            or self.num_kv_heads != self.num_heads
+            or qkv.dim() != 3
+            or qkv.shape[0] != 1
+            or qkv.dtype != torch.bfloat16
+            or self.norm_q.weight.dtype != torch.bfloat16
+            or not torch.is_complex(freqs)
+        ):
+            return None
+        freqs = freqs[:, : qkv.shape[1]]
+        query, key, value = fused_qk_norm_rope_bf16(
+            qkv,
+            self.num_heads,
+            self.norm_q.weight,
+            self.norm_k.weight,
+            self.norm_q.eps,
+            freqs.real.to(qkv.dtype),
+            freqs.imag.to(qkv.dtype),
+        )
+        return self.attn(query, key, value)
 
     def forward(self, x, seq_lens, grid_sizes, freqs):
         b, s = x.shape[:2]
 
         # Fused QKV
         qkv, _ = self.to_qkv(x)
+        fused_out = self._try_fused_qk_norm_rope_attention(qkv, freqs)
+        if fused_out is not None:
+            return self.to_out(fused_out.flatten(2, 3))
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
         query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
@@ -1596,6 +1638,17 @@ class WanS2VTransformer3DModel(nn.Module):
             ]
         return x, seq_lens, rope_embs, mask_input
 
+    def resolve_fused_qk_norm_rope_routes(self) -> None:
+        """Pin each self-attention's fused Q/K norm + RoPE route once, outside the compiled blocks."""
+        if getattr(self, "_fused_qk_norm_rope_resolved", False):
+            return
+        enabled = fused_qk_norm_rope_enabled()
+        for block in self.blocks:
+            self_attn = getattr(block, "self_attn", None)
+            if isinstance(self_attn, WanS2VSelfAttention):
+                self_attn.fused_qk_norm_rope_route = fused_qk_norm_rope_route(self_attn.attn, enabled)
+        self._fused_qk_norm_rope_resolved = True
+
     def _is_sp_active(self) -> bool:
         from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 
@@ -1841,6 +1894,7 @@ class WanS2VTransformer3DModel(nn.Module):
             context_lens=context_lens,
         )
 
+        self.resolve_fused_qk_norm_rope_routes()
         for idx, block in enumerate(self.blocks):
             x = block(x, **kwargs)
             x = self.after_transformer_block(idx, x)

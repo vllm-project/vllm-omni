@@ -1143,6 +1143,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     fa_deterministic: bool = False
     # Mirrors OmniDiffusionConfig.enable_cfg_batching.
     enable_cfg_batching: bool = False
+    xpu_deepsymm_fused_qk_norm_rope: bool = True
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True

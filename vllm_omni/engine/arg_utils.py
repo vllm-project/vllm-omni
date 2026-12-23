@@ -454,6 +454,7 @@ class OmniEngineArgs(EngineArgs):
     enable_cuda_graph_decode: bool | None = None
     cuda_graph_persistent_decode: bool | None = None
     enable_cfg_batching: bool | None = None
+    xpu_deepsymm_fused_qk_norm_rope: bool | None = None
     cache_backend: str | None = None
     cache_config: str | None = None
     video_output_transport: dict[str, object] | None = None
@@ -911,6 +912,7 @@ class OrchestratorArgs:
     # Run both CFG branches as one batched denoiser call on pipelines that
     # support it. None defers to the OmniDiffusionConfig default (disabled).
     enable_cfg_batching: bool | None = None
+    xpu_deepsymm_fused_qk_norm_rope: bool | None = None
     cache_backend: str = "none"
     cache_config: str | None = None
     video_output_transport: dict[str, object] | None = None
@@ -1003,6 +1005,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "enable_cuda_graph_decode",
         "cuda_graph_persistent_decode",
         "enable_cfg_batching",
+        "xpu_deepsymm_fused_qk_norm_rope",
         "cache_backend",
         "cache_config",
         "video_output_transport",
