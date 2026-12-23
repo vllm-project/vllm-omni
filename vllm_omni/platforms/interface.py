@@ -348,6 +348,16 @@ class OmniPlatform(Platform):
         return False
 
     @classmethod
+    def ring_attention_layer_idx(cls, layer_idx: int | None) -> int | None:
+        """The block index ``Attention`` hands to ``get_ring_attention_impl`` for the layer ``layer_idx``.
+
+        Resolved once in ``Attention.__init__``. A platform whose ring kernel only needs the index for a few
+        blocks returns None for the others, so a compiled transformer block does not read (and Dynamo does not
+        specialize on) a different int per block. The default keeps the index.
+        """
+        return layer_idx
+
+    @classmethod
     def get_ring_attention_impl(
         cls,
         key: torch.Tensor,
