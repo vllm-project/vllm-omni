@@ -48,6 +48,131 @@ the default remains mono for existing speech plugins.
 The optional process runtime isolates the orchestrator from the frontend GIL
 and serves sessions only. See [process runtime usage, ownership, and limits](../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
 
+### MiniCPM-o encoder placement
+
+For a local, unsharded three-stage deployment on one CUDA GPU with one
+Thinker replica, the MiniCPM-o 4.5 duplex plugin enables a managed encoder,
+early CPU frame preparation and local P/D rotation after resolving overrides.
+It respects explicit Stage 0 options and skips the managed encoder when
+external endpoints are set. Set `duplex_encoder_config` to `null` to run both
+towers in the Thinker.
+The Thinker always owns the language KV cache for combined prefill and decode.
+Talker and Code2Wav remain downstream stages.
+
+#### Independent encoder engines
+
+Stage 0 supports two ways to place a native encoder engine on a CUDA host.
+
+- [Single-GPU deployment](../serving/full_duplex_api.md#run-minicpm-o-e-and-pd-on-one-gpu)
+  sets `additional_config.duplex_encoder_config` to an object. The single-rank
+  Thinker launches one E process on its own GPU, passes the checkpoint and
+  dtype, then verifies the device UUID. E returns its private socket path
+  over a control socket. Closing the control connection stops E and removes
+  its temporary EC directory. An empty object selects the E defaults.
+- `additional_config.duplex_encoder_endpoints` lists one or more separately
+  launched encoder engines. The operator owns their lifetime.
+
+When vLLM resolves a Hugging Face revision, the Thinker launches its managed
+encoder with that commit hash. During the socket handshake, both managed and
+external encoders must match the Thinker's model, revision and dtype. The
+revision check uses the resolved commit when available, so a moving branch
+cannot silently pair different checkpoints.
+
+Each encoder runs
+vLLM V1's encoder-only EngineCore, scheduler, MMEncoderModelRunner and
+an EC producer. The unsharded audio and vision towers live
+only on E. Each E has its own device, memory budget and scheduler limits.
+Stage 0 uses its own parallel configuration. Only its first tensor parallel
+rank contacts E and broadcasts the resulting embeddings to its peers.
+Background encoding is disabled with tensor parallelism so that all ranks
+enter collectives in scheduled order.
+
+The [vLLM disaggregated encoder](https://docs.vllm.ai/en/v0.35.0/features/disagg_encoder/)
+uses a proxy for independent prompts. Duplex appends instead carry state
+across requests. Stage 0 routes a session's audio chunks and release to one
+endpoint. Each connection has a private session namespace. Disconnecting
+releases its audio histories. Stateless batches use round robin.
+Online socket operations have a separate deadline from managed encoder
+startup. A timed-out or broken socket invalidates only its own connection.
+Stateless work can try another replica. An interrupted audio batch fails without replay because
+the encoder may already have advanced its cache. New requests reconnect
+to the same configured endpoint. They cannot recover the lost history.
+E drops audio history for rejected batches, including failures before
+scheduler admission. On shutdown the Thinker interrupts pending RPCs
+before joining its workers, stopping the managed E and freeing IPC memory.
+
+Ordinary multimodal chat requests can share a duplex Thinker. Each chat
+multimodal batch reserves E's full token budget so it runs alone in an encoder
+step while duplex media waits for the next step. When E
+explicitly rejects a stateless batch, the worker retries each request
+separately. Transport failures skip that retry. The worker reports errors
+for the rows that need missing media,
+including requests sharing a cache key. Other rows retain their embeddings.
+A later request can supply fresh inputs for an unpopulated cache entry.
+The worker pauses recovery scans when no active request references a failed
+entry and forgets it when the scheduler evicts the entry or resets its cache.
+
+The local socket carries processed inputs and cache descriptors. It lives
+in a private directory shared by the two processes.
+
+Each scheduled item represents one already batched duplex operation. A CPU
+slot indexes its payload in the single-process executor. A unique identifier
+per operation prevents reuse across different audio histories. The native
+producer publishes the packed tensor. Stage 0 restores the frame and request
+boundaries. This happens before the Thinker's duplex prefill because it builds
+the language input from the returned embeddings. See the
+[launch commands](../serving/full_duplex_api.md#run-independent-minicpm-o-encoder-engines).
+
+The managed encoder uses `MiniCPMOIPCConnector` by default. Stage 0 owns
+separate CUDA IPC buffers for scheduled requests and background vision.
+The producer matches each scheduled cache key to its channel, waits on the
+input event and records an output event before replying. Stage 0 copies the
+result into its own storage before reusing the buffer. This lets the GPU
+order data transfers without a host copy of the embeddings. Each RPC still waits for a reply on its calling thread.
+
+For a managed single-rank encoder, PD can defer an accepted streaming update
+while other requests run. The update retains its place in vLLM's waiting
+queue and its KV ownership. At each admission attempt PD checks for completed
+work; when [local P/D phase rotation](#local-pd-phase-rotation) is also
+enabled, deferred updates stay out of prefill rotation so decode steps keep
+running instead of taking an empty step. After 40 ms from the segment's first
+deferral, or whenever PD has no runnable active work, prefill joins any
+unfinished work directly. This bounds deliberate deferral at scheduling
+opportunities. Consumers wait on CUDA events on their own stream.
+
+Once frame preprocessing has queued packed vision, PD can queue one complete audio
+unit per session for the immediate successor of its last prepared append.
+At the end of the scheduling pass, a worker prepares the queued units and
+sends compatible sessions together over the ordered audio connection. It
+splits batches at the encoder token budget. One encoder request can therefore
+carry several sessions even with `max_num_seqs=1`. The worker borrows each
+session's mel processor and leaves token and window history to prefill.
+First chunks, interrupts, incomplete input, foreground vision misses and
+additional units use the existing prefill path.
+
+When vLLM schedules several encoder requests together, the encoder combines
+compatible audio or packed vision inputs in slot order and splits the results
+back into separate EC entries. Audio entries sharing a session are kept apart.
+Only stateless vision can fall back to individual calls after a batch failure.
+
+Prefill checks the session, epoch, sequence and PCM before consuming the
+embedding on its own stream. An ambiguous audio failure ends the request
+without replay. A failed vision result also ends the request if pipelined
+audio has already advanced the streaming state. Cancellation skips queued
+audio and schedules cache release behind in-flight audio on the same worker,
+so the scheduler can continue serving other requests. The first audio chunk
+for a reused session ID waits for the previous release. External endpoints
+and integrated encoders keep their existing scheduling behavior.
+
+External endpoints, explicit `ECExampleConnector` configurations, channels
+without an IPC mapping and oversized outputs use the host-backed connector.
+Stage 0 removes the corresponding entry after loading it. If a host write
+fails, the encoder removes the partial entry, discards the affected audio
+history and reports an error only to that request. The managed encoder
+shuts down before Stage 0 frees the exported buffers.
+
+See the [MiniCPM-o quick start](../serving/full_duplex_api.md#minicpm-o-quick-start).
+
 ## Incremental text input
 
 `AppendText` is admitted only when the model advertises `text` as an input
@@ -1536,7 +1661,14 @@ for queue updates and the final validity check before delivery.
   into connector payloads. Stage schedulers (`DuplexStageWorkRecorder`) time
   every step of a request that carries a chunk and return the spans on
   `OmniEngineCoreOutput.stage_work`, which the orchestrator hands to the
-  session as it collects them. `DuplexEngineSession.perf`
+  session as it collects them. For MiniCPM-o 4.5 duplex, early audio and vision
+  work can run on a separate encoder before Stage 0 schedules the append.
+  The encoder measures host-side model dispatch with the same monotonic clock,
+  excluding RPC queueing and embedding transfer. Stage 0 reports those spans
+  when it consumes the prefetched embeddings. Fused requests share a span and
+  the turn union counts overlapping work once. Foreground encoding already
+  falls within a scheduled step. These intervals do not measure CUDA kernel
+  duration. `DuplexEngineSession.perf`
   (`SessionPerfLedger`) groups chunks by turn with their acceptance times and
   spans (a chunk is done at its last span end), and records each turn's emitted audio through the
   response it belongs to; turns close on model-turn completion, barge-in or
@@ -2847,7 +2979,8 @@ that compression ran.
 ## Independent early CPU frame preparation
 
 MiniCPM-o Stage 0 accepts the boolean additional-config option
-`minicpmo_duplex_early_cpu_preprocessing` (default `false`). In native duplex,
+`minicpmo_duplex_early_cpu_preprocessing`. It defaults to `true` for the
+[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. In native duplex,
 the option enables the existing append-admission CPU frame prefetch hook and
 its CPU-budgeted worker pools even when the encoders remain in the Thinker.
 The engine binds the hook only for `UniProcExecutor` (including subclasses)
@@ -2858,21 +2991,22 @@ This does not move GPU encoder work to the CPU or change the unit payload,
 session ownership or language KV placement. Prepared frames remain keyed by
 session, epoch and append sequence. Pending or mismatched futures use the
 existing scheduled fallback, and the pending-work bound remains unchanged.
-Existing platform-specific prefetch activation remains available without the
-option. Enabling the option in turn mode or on non-Thinker stages logs a
+The independent encoder and colocated NPU paths can also activate this
+hook when the option is false. Enabling the option in turn mode or on non-Thinker stages logs a
 warning once and leaves the duplex hook unbound.
 
 ## Local P/D phase rotation
 
 The boolean Stage 0 additional-config option
-`minicpmo_duplex_split_prefill_decode` defaults to `false`. It applies only
+`minicpmo_duplex_split_prefill_decode` defaults to `true` for the
+[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. It applies only
 to the MiniCPM-o 4.5 native-duplex Thinker (enabling it on turn mode, Talker
 or other models logs a warning once and keeps normal scheduling). When
 enabled, ready prefill and decode requests run in separate local scheduler
 steps while all running and queued requests use native duplex. An ordinary
 chat request in either group, or an active seeded-isolation step, suspends
-rotation for the step. Model weights, language KV and the audio/vision
-encoders remain in the same Thinker worker.
+rotation for the step. Both phases share the Thinker's language weights
+and KV cache. Rotation leaves encoder placement unchanged.
 CPU frame preprocessing and local P/D rotation are independent options.
 
 The scheduler alternates runnable prefill and decode work when both exist;
