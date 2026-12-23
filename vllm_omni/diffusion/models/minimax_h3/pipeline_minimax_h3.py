@@ -243,7 +243,6 @@ from .pika import (
     PIKA_BASE_REVISION,
     PIKA_NOISE_VERSION,
     PIKA_RENOISE_SEED_OFFSET,
-    PIKA_SERVED_TASKS,
     PIKA_VIDEO_SHIFT,
     PikaNoise,
     PikaSpec,
@@ -1287,7 +1286,7 @@ class MiniMaxH3Pipeline(
     ) -> PikaSpec | None:
         """Return the startup Pika H3 Flex spec after checking that this server can run it, or ``None`` without one.
 
-        The adapter task must be served (``ref2va``) and match the partition; the server must load the original
+        The adapter task (``ref2va`` or ``fl2va``) must match the partition; the server must load the original
         (non-distilled, non-modular) base, encode locally without the VAE encoder fast path, and run uncached with
         no ``latent_refine`` default and dynamic PEFT LoRA at scale 1. Anything else raises ``ValueError``.
         ``model_root`` is the base checkpoint directory the server loads (``od_config.model`` when omitted); a Hub
@@ -1298,15 +1297,13 @@ class MiniMaxH3Pipeline(
         spec = read_startup_pika_spec(od_config.lora_path)
         if spec is None:
             return None
-        if spec.task not in PIKA_SERVED_TASKS:
-            raise ValueError(f"Pika H3 Flex {spec.task} is not ported to vLLM-Omni yet")
         if self.partition != spec.task:
             raise ValueError(
                 f"Pika H3 Flex {spec.task} requires --task-type {spec.task}, got partition {self.partition!r}"
             )
         if not (self.load_vae_encoder and self.load_text_encoder):
             raise ValueError(
-                "Pika H3 Flex encodes references in the diffusion stage under its numerics policy; "
+                "Pika H3 Flex runs its encoders in the diffusion stage under its numerics policy; "
                 "a separate encoder stage (text_encoder=false or vae_encoder=false) is not supported"
             )
         if _encoder_fastpath_enabled():
@@ -3330,7 +3327,9 @@ class MiniMaxH3Pipeline(
             if not condition_shapes:
                 raise ValueError("visual condition shape is missing")
             if noise_source is not None:
-                visual_anchor = noise_source.visual_anchor(visual_anchor, condition_shapes)
+                visual_anchor = noise_source.visual_anchor(
+                    visual_anchor, condition_shapes, dtype=pika.conditioning_dtype
+                )
             else:
                 visual_anchor = minimax_h3_imgvid_cond_noise_aug_rows(
                     visual_anchor,
@@ -4548,8 +4547,8 @@ class MiniMaxH3Pipeline(
                     )
                 ):
                     raise OmniClientError(
-                        f"{pika.name} supports plain Ref2VA requests and continue_from/continue_into chains only: "
-                        "no control, timeline guides or latent-mask editing"
+                        f"{pika.name} supports plain {'Ref2VA' if pika.task == 'ref2va' else 'T2VA'} requests and "
+                        "continue_from/continue_into chains only: no control, timeline guides or latent-mask editing"
                     )
                 if pika is not None and self._resolve_latent_refine(sampling.extra_args or {}) is not None:
                     raise OmniClientError(f"{pika.name} runs its full released schedule; latent_refine is unsupported")
