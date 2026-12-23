@@ -16,7 +16,7 @@ For the full list of supported architectures across all modalities, see
 | --- | --- | --- | --- | --- | --- |
 | Breeze-TTS-2 | `BreezeBlue/Breeze-TTS-2` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | speaker tags (`S0`..`S9`, default `S0`) | — |
 | Audio8 TTS Preview | `Audio8/Audio8-TTS-Preview-0.6b` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | uploaded audio voice only; no presets | ✓ |
-| Chatterbox Turbo / Original | `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox` | ✓ (`ref_audio`, no transcript) | ✓ (PCM / WAV + WebSocket) | built-in `default` or uploaded audio | ✓ |
+| Chatterbox Original | `ResembleAI/chatterbox` | ✓ (`ref_audio`, no transcript) | ✓ (PCM / WAV + WebSocket) | built-in `default` or uploaded audio | ✓ |
 | Confucius4-TTS | `netease-youdao/Confucius4-TTS` | ✓ (`ref_audio`, required) | — | uploaded audio voice supported; no presets | — |
 | CosyVoice3 | `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | ✓ (`ref_audio`+`ref_text`, required) | ✓ (PCM stream) | — | — |
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | ✓ (`ref_audio`+`ref_text`) | ✓ (PCM stream) | — | ✓ |
@@ -37,23 +37,21 @@ For CosyVoice3, use the [speech client](cosyvoice3/speech_client.py) or follow t
 
 For the earlier Fish Audio deployment, see [Drama 3](#fish-audio-drama-3).
 
-## Chatterbox Turbo and Original
+## Chatterbox Original
 
 Two-stage English speech synthesis at 24 kHz, with a built-in voice or a single
 reference recording. No reference transcript is needed. Install the conditioning
 extra with `uv pip install -e '.[chatterbox]'`.
 
 ```bash
-vllm-omni serve ResembleAI/chatterbox-turbo --omni --port 8091
-# Use ResembleAI/chatterbox for Original.
+vllm-omni serve ResembleAI/chatterbox --omni --port 8091
 ```
 
 Use the common curl/SDK and PCM streaming clients above with `voice: default`,
-or supply `ref_audio` as a data URL. Both use the shared one-second minimum;
-Turbo repeats a clip of five seconds or less until it is longer, where
-upstream refuses it. Both expose WAV/PCM/MP3/FLAC
-non-streaming responses and PCM/WAV streaming. Original additionally accepts
-`extra_params: {exaggeration: 0.5, cfg_weight: 0.5}`; Turbo rejects those controls.
+or supply `ref_audio` as a data URL. Original uses the shared one-second
+minimum, exposes WAV/PCM/MP3/FLAC
+non-streaming responses and PCM/WAV streaming, and accepts
+`extra_params: {exaggeration: 0.5, cfg_weight: 0.5}`.
 
 For browser playback, install `vllm-omni[demo]` and run the shared
 [speech streaming player](../../../apps/tts_streaming_player/README.md):

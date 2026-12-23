@@ -108,7 +108,7 @@ def test_compile_keeps_native_pointwise_graph(monkeypatch):
 
 
 GPU_DEVICES = [
-    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
     pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
 ]
 
