@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -17,6 +19,7 @@ from vllm_omni.diffusion.hooks.sequence_parallel import (
     SequenceParallelGatherHook,
     SequenceParallelSplitHook,
 )
+from vllm_omni.diffusion.models.wan2_2.wan2_2_s2v_transformer import WanS2VTransformer3DModel
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion, pytest.mark.parallel]
 
@@ -83,7 +86,7 @@ def _make_od_config(world_size: int, ulysses_mode: str) -> OmniDiffusionConfig:
         cfg_parallel_size=1,
         ulysses_mode=ulysses_mode,
     )
-    return OmniDiffusionConfig(model="test", dtype=torch.float32, parallel_config=parallel_config)
+    return OmniDiffusionConfig(model="", dtype=torch.float32, parallel_config=parallel_config)
 
 
 def _patch_sp_rank(monkeypatch: pytest.MonkeyPatch, world_size: int, rank: int) -> None:
@@ -132,19 +135,46 @@ def test_sp_gather_default_keeps_equal_size_fast_path(monkeypatch):
     assert group.calls == 1
 
 
+def test_wan_s2v_audio_injection_uses_single_collective_per_block(monkeypatch):
+    world_size = 2
+    default_inject_layers = [0, 4, 8, 12, 16, 20, 24, 27]
+    full_padded = torch.arange(16.0).reshape(1, 8, 2)
+    shards = list(torch.chunk(full_padded, world_size, dim=1))
+
+    model = object.__new__(WanS2VTransformer3DModel)
+    nn.Module.__init__(model)
+    model.audio_injector = SimpleNamespace(
+        injected_block_id={layer: idx for idx, layer in enumerate(default_inject_layers)},
+        injector_pre_norm_feat=[None] * len(default_inject_layers),
+        injector=[None] * len(default_inject_layers),
+    )
+    model.merged_audio_emb = torch.zeros(1, 2, 1, 2)
+    model.enable_adain = False
+    model.adain_mode = "default"
+    model.original_seq_len = 7
+    model.audio_inject_layer = lambda hidden, *_args: torch.zeros_like(hidden)
+
+    od_config = _make_od_config(world_size, "advanced_uaa")
+    for rank in range(world_size):
+        _patch_sp_rank(monkeypatch, world_size, rank)
+        total_calls = 0
+        with set_forward_context(omni_diffusion_config=od_config):
+            get_forward_context()._sp_shard_depth = 1
+            shard = shards[rank].clone()
+            for block_idx in default_inject_layers:
+                group = _FakeSPGroup(shards, dim=1, rank=rank, expect_length_exchange=False)
+                monkeypatch.setattr(sp_sharding, "get_sp_group", lambda group=group: group)
+                shard = model.after_transformer_block(block_idx, shard)
+                assert group.calls == 1
+                total_calls += group.calls
+            assert torch.equal(shard, shards[rank])
+        assert total_calls == len(default_inject_layers)
+
+
 class TestSequenceParallelGatherHookCollectives:
     """Verify the live SP split/gather hooks keep the 1-collective fast path when lengths are equal."""
 
-    def _run_hook_round_trip(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        *,
-        full: torch.Tensor,
-        world_size: int,
-        ulysses_mode: str,
-        auto_pad: bool,
-        expect_length_exchange: bool,
-    ) -> list[int]:
+    def _make_split_hook(self, world_size: int, *, auto_pad: bool) -> SequenceParallelSplitHook:
         sp_config = SequenceParallelConfig(ulysses_degree=world_size, ring_degree=1)
         split_hook = SequenceParallelSplitHook(
             {
@@ -159,6 +189,20 @@ class TestSequenceParallelGatherHookCollectives:
             sp_config,
         )
         split_hook.initialize_hook(nn.Identity())
+        return split_hook
+
+    def _run_hook_round_trip(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        full: torch.Tensor,
+        world_size: int,
+        ulysses_mode: str,
+        auto_pad: bool,
+        expect_length_exchange: bool,
+    ) -> list[int]:
+        sp_config = SequenceParallelConfig(ulysses_degree=world_size, ring_degree=1)
+        split_hook = self._make_split_hook(world_size, auto_pad=auto_pad)
         gather_hook = SequenceParallelGatherHook(
             SequenceParallelOutput(gather_dim=1, expected_dims=3),
             sp_config,
@@ -187,8 +231,12 @@ class TestSequenceParallelGatherHookCollectives:
                 local_shard = split_hook.post_forward(nn.Identity(), full)
                 gathered = gather_hook.post_forward(nn.Identity(), local_shard)
                 assert torch.equal(gathered, full)
-                assert get_forward_context()._sp_shard_depth == 0
-                assert get_forward_context()._sp_equal_pad_stack == []
+                ctx = get_forward_context()
+                assert ctx._sp_shard_depth == 0
+                assert ctx._sp_equal_pad_stack == []
+                assert ctx._sp_padding_stack == []
+                assert ctx.sp_original_seq_len is None
+                assert ctx.sp_padding_size == 0
             call_counts.append(group.calls)
         return call_counts
 
@@ -228,34 +276,70 @@ class TestSequenceParallelGatherHookCollectives:
         )
         assert counts == [2, 2, 2, 2]
 
-    def test_nested_auto_pad_inside_uneven_hook_preserves_each_boundary(self, monkeypatch):
-        world_size = 4
+    @pytest.mark.parametrize("world_size", [2, 3, 4])
+    @pytest.mark.parametrize("outer_auto_pad", [False, True])
+    def test_nested_auto_pad_inside_outer_split_preserves_each_boundary(self, monkeypatch, world_size, outer_auto_pad):
         od_config = _make_od_config(world_size, "advanced_uaa")
         sp_config = SequenceParallelConfig(ulysses_degree=world_size, ring_degree=1)
+        outer_split = self._make_split_hook(world_size, auto_pad=outer_auto_pad)
+        inner_split = self._make_split_hook(world_size, auto_pad=True)
         gather_hook = SequenceParallelGatherHook(
             SequenceParallelOutput(gather_dim=1, expected_dims=3),
             sp_config,
         )
 
-        outer_full = torch.arange(15.0).reshape(1, 5, 3)
-        outer_shards = list(torch.tensor_split(outer_full, world_size, dim=1))
-        inner_full = torch.arange(24.0).reshape(1, 8, 3)
-        inner_shards = list(torch.tensor_split(inner_full, world_size, dim=1))
+        outer_full = torch.arange(9.0).reshape(1, 9, 1)
+        inner_full = torch.arange(5.0).reshape(1, 5, 1)
 
-        _patch_sp_rank(monkeypatch, world_size, rank=0)
-        with set_forward_context(omni_diffusion_config=od_config):
-            ctx = get_forward_context()
-            ctx._sp_shard_depth = 2
-            ctx._sp_equal_pad_stack.extend([False, True])
+        outer_shards: list[torch.Tensor] = []
+        inner_shards: list[torch.Tensor] = []
+        for rank in range(world_size):
+            _patch_sp_rank(monkeypatch, world_size, rank)
+            with set_forward_context(omni_diffusion_config=od_config):
+                outer_split.pre_forward(nn.Identity())
+                outer_shards.append(outer_split.post_forward(nn.Identity(), outer_full))
+                inner_split.pre_forward(nn.Identity())
+                inner_shards.append(inner_split.post_forward(nn.Identity(), inner_full))
 
-            inner_group = _FakeSPGroup(inner_shards, dim=1, rank=0, expect_length_exchange=False)
-            monkeypatch.setattr(sp_sharding, "get_sp_group", lambda: inner_group)
-            assert torch.equal(gather_hook.post_forward(nn.Identity(), inner_shards[0]), inner_full)
-            assert inner_group.calls == 1
-            assert ctx._sp_equal_pad_stack == [False]
+        for rank in range(world_size):
+            _patch_sp_rank(monkeypatch, world_size, rank)
+            with set_forward_context(omni_diffusion_config=od_config):
+                ctx = get_forward_context()
+                outer_split.pre_forward(nn.Identity())
+                outer_local = outer_split.post_forward(nn.Identity(), outer_full)
+                expected_outer_orig = 9 if (outer_auto_pad and 9 % world_size != 0) else None
+                expected_outer_pad = (world_size - 9 % world_size) if expected_outer_orig is not None else 0
+                assert ctx.sp_original_seq_len == expected_outer_orig
+                assert ctx.sp_padding_size == expected_outer_pad
 
-            outer_group = _FakeSPGroup(outer_shards, dim=1, rank=0, expect_length_exchange=True)
-            monkeypatch.setattr(sp_sharding, "get_sp_group", lambda: outer_group)
-            assert torch.equal(gather_hook.post_forward(nn.Identity(), outer_shards[0]), outer_full)
-            assert outer_group.calls == 2
-            assert ctx._sp_equal_pad_stack == []
+                inner_split.pre_forward(nn.Identity())
+                inner_local = inner_split.post_forward(nn.Identity(), inner_full)
+                assert ctx._sp_shard_depth == 2
+                assert ctx._sp_equal_pad_stack == [outer_auto_pad, True]
+                assert ctx.sp_original_seq_len == 5
+                assert ctx.sp_padding_size == world_size - (5 % world_size)
+
+                inner_group = _FakeSPGroup(inner_shards, dim=1, rank=rank, expect_length_exchange=False)
+                monkeypatch.setattr(sp_sharding, "get_sp_group", lambda: inner_group)
+                inner_gathered = gather_hook.post_forward(nn.Identity(), inner_local)
+                assert torch.equal(inner_gathered, inner_full)
+                assert inner_group.calls == 1
+                assert ctx._sp_equal_pad_stack == [outer_auto_pad]
+                assert ctx.sp_original_seq_len == expected_outer_orig
+                assert ctx.sp_padding_size == expected_outer_pad
+
+                outer_group = _FakeSPGroup(
+                    outer_shards,
+                    dim=1,
+                    rank=rank,
+                    expect_length_exchange=not outer_auto_pad,
+                )
+                monkeypatch.setattr(sp_sharding, "get_sp_group", lambda: outer_group)
+                outer_gathered = gather_hook.post_forward(nn.Identity(), outer_local)
+                assert torch.equal(outer_gathered, outer_full)
+                assert outer_group.calls == (1 if outer_auto_pad else 2)
+                assert ctx._sp_shard_depth == 0
+                assert ctx._sp_equal_pad_stack == []
+                assert ctx._sp_padding_stack == []
+                assert ctx.sp_original_seq_len is None
+                assert ctx.sp_padding_size == 0

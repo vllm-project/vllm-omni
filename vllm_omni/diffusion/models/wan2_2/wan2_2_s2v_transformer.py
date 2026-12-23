@@ -1609,7 +1609,7 @@ class WanS2VTransformer3DModel(nn.Module):
             if sp_active:
                 from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard
 
-                hidden_states = sp_gather(hidden_states, dim=1, validate=False)
+                hidden_states = sp_gather(hidden_states, dim=1)
 
             audio_attn_id = self.audio_injector.injected_block_id[block_idx]
             audio_emb = self.merged_audio_emb
