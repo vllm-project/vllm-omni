@@ -1210,7 +1210,7 @@ class OrchestratorBase:
 
         for eco in raw_outputs.outputs:
             mm_cache_miss_hashes = getattr(eco, "mm_cache_miss_hashes", None)
-            if mm_cache_miss_hashes and stage_id != 0:
+            if mm_cache_miss_hashes:
                 await asyncio.to_thread(self._invalidate_stage_mm_cache, stage_id, mm_cache_miss_hashes)
             # Emit kv_wait_s before _handle_kv_ready_raw_outputs'
             # async_chunk early-return so it lands in all modes.

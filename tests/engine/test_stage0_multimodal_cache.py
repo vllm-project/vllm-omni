@@ -17,14 +17,22 @@ from vllm.multimodal.cache import (
     processor_cache_from_config,
     processor_only_cache_from_config,
 )
-from vllm.multimodal.cache.base import MultiModalProcessorCacheInItem
-from vllm.multimodal.inputs import MultiModalBatchedField, MultiModalFieldElem, MultiModalKwargsItem
+from vllm.multimodal.cache.base import MultiModalCacheMissError, MultiModalProcessorCacheInItem
+from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
+    MultiModalFeatureSpec,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    PlaceholderRange,
+)
 from vllm.renderers import BaseRenderer
 from vllm.v1.engine.input_processor import InputProcessor
 
 from tests.helpers.stage_metadata import make_stage_metadata
 from vllm_omni.engine import stage_init_utils
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
+from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
+from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.engine.stage_runtime import StageRuntime
 from vllm_omni.inputs.preprocess import omni_renderer_cls
@@ -144,3 +152,42 @@ def test_existing_cache_policy_preserved(frontend, cache_policy, skip_tokenizer_
         assert cache is not processor.renderer._mm_processor_only_cache
     else:
         assert cache is None
+
+
+@pytest.mark.asyncio
+async def test_chat_media_does_not_evict_live_session_media(frontend, mocker):
+    config, processor, _ = frontend
+    pool = mocker.Mock(
+        spec=StagePool, stage_client=None, stage_vllm_config=config, output_processor=None, live_num_replicas=1
+    )
+    engine = object.__new__(DuplexOmniEngine)
+    engine.stage_configs = []
+    engine.single_stage_mode = False
+    engine._runtime = mocker.Mock(spec=StageRuntime, stage_pools=[pool], stage_metadata=[make_stage_metadata()])
+    engine._assign_stage_runtime_fields()
+    chat = processor.renderer.mm_processor_cache
+
+    orchestrator = object.__new__(DuplexOrchestrator)
+    orchestrator.stage_pools = [pool]
+    orchestrator.session_manager = mocker.Mock(accepts=lambda msg: False)
+    orchestrator._stage_input_processors = {}
+    mocker.patch.object(orchestrator, "_handle_add_request")
+    live = orchestrator._get_stage_input_processor(0).renderer.mm_processor_cache
+
+    receiver = LruKeyReplicatedReceiverCache(config.model_config)
+    item = MultiModalKwargsItem.dummy(nbytes=400_000)
+    for sender, mm_hash in [(live, "screen"), *((chat, f"photo-{i % 2}") for i in range(4)), (live, "screen")]:
+        data, _ = sender.get_and_update_item((item, []), mm_hash)
+        feature = MultiModalFeatureSpec(data, "image", mm_hash, PlaceholderRange(offset=0, length=1), mm_hash)
+        if sender is chat:
+            request = mocker.Mock(mm_features=[feature])
+            await orchestrator._dispatch_message(mocker.Mock(type="add_request", prompt=request))
+        [received] = receiver.get_and_update_features([feature])
+        assert received.data is item
+    assert data is None
+
+    without_data = MultiModalFeatureSpec(None, "image", "gone", PlaceholderRange(offset=0, length=1), "gone")
+    request = mocker.Mock(mm_features=[without_data])
+    await orchestrator._dispatch_message(mocker.Mock(type="add_request", prompt=request))
+    with pytest.raises(MultiModalCacheMissError):
+        receiver.get_and_update_features([without_data])

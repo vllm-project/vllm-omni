@@ -185,6 +185,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             self.session_manager.dispatch(msg)
             return True
         # Not a session message: it is an ordinary turn-based request.
+        for feature in getattr(getattr(msg, "prompt", None), "mm_features", None) or ():
+            feature.skip_mm_cache = feature.data is not None
         return await super()._dispatch_message(msg)
 
     # Any: ``Coroutine``'s send/yield parameters, as in the ``OrchestratorBase`` seam.
