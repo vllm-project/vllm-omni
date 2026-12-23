@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -48,6 +49,12 @@ from vllm_omni.inputs.data import (
     absorb_attention_schedule_extra_args,
 )
 from vllm_omni.metrics import count_video_frames
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    latent_cache_dir as resolve_latent_cache_dir,
+)
+from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    latent_cache_retention as resolve_latent_cache_retention,
+)
 from vllm_omni.model_extras import get_video_generation_defaults, should_preserve_reference_image_size
 from vllm_omni.model_extras.cosmos3_lidar import lidar_output_requested, serialize_lidar_output
 from vllm_omni.model_extras.video_generation import VideoGenerationDefaults
@@ -88,6 +95,7 @@ def _stage_diffusion_model_class_name(stage_config: Any) -> str | None:
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.model_executor.models.minimax_h3.continuation_request import LatentCacheRetention
 
 
 @dataclass
@@ -336,6 +344,26 @@ class OmniOpenAIServingVideo:
         return any(item.supports_latent_continuation for item in metadata)
 
     @property
+    def latent_cache_dir(self) -> Path | None:
+        return resolve_latent_cache_dir(self._latent_cache_options())
+
+    @property
+    def latent_cache_retention(self) -> LatentCacheRetention:
+        return resolve_latent_cache_retention(self._latent_cache_options())
+
+    def _latent_cache_options(self) -> Any:
+        options = _config_value(self._resolve_diffusion_od_config(), "additional_config")
+        if options is None:
+            for stage in self.stage_configs or getattr(self._engine_client, "stage_configs", None) or ():
+                if get_stage_type(stage) == "diffusion":
+                    projection = _config_value(stage, "diffusion_config")
+                    if projection is None:
+                        projection = _config_value(stage, "engine_args")
+                    options = _config_value(projection, "additional_config")
+                    break
+        return options
+
+    @property
     def preencode_mp4_default_fps(self) -> float | None:
         """Return the worker's MP4 frame rate if complete-MP4 requests pre-encode on the worker by default."""
         _, metadata = self._resolve_diffusion_metadata()
@@ -433,6 +461,7 @@ class OmniOpenAIServingVideo:
         reference_audio: ReferenceAudio | None = None,
         on_started: Callable[[], Awaitable[None]] | None = None,
         latent_edit_input: LatentEditInput | None = None,
+        cache_latents: bool = True,
     ) -> VideoGenerationArtifacts:
         """Run the generation pipeline and extract video/audio/profiler outputs."""
         if request.streaming_buffer_seconds is not None:
@@ -650,7 +679,9 @@ class OmniOpenAIServingVideo:
         if self.supports_latent_continuation and (request.extra_params or {}).get("regenerate") is not True:
             # Server-owned: the job id is the only key a later continue_from can name.
             # A regenerate job is refined at 2K, off the base canvas, and is never cached.
-            gen_params.extra_args["latent_cache_key"] = reference_id
+            gen_params.extra_args.pop("latent_cache_key", None)
+            if cache_latents:
+                gen_params.extra_args["latent_cache_key"] = reference_id
 
         video_encoder_backend = gen_params.extra_args.get("video_encoder_backend", "pyav")
         if video_encoder_backend not in ("pyav", "ffmpeg"):
@@ -808,6 +839,7 @@ class OmniOpenAIServingVideo:
         reference_audio: ReferenceAudio | None = None,
         on_started: Callable[[], Awaitable[None]] | None = None,
         latent_edit_input: LatentEditInput | None = None,
+        cache_latents: bool = True,
     ) -> EncodedVideoResult:
         """Generate a video and return raw MP4 bytes, bypassing base64 encoding."""
         artifacts = await self._run_and_extract(
@@ -818,6 +850,7 @@ class OmniOpenAIServingVideo:
             reference_audio=reference_audio,
             on_started=on_started,
             latent_edit_input=latent_edit_input,
+            cache_latents=cache_latents,
         )
         if len(artifacts.videos) > 1:
             logger.warning(

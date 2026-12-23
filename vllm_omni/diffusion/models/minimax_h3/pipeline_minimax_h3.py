@@ -42,7 +42,7 @@ from vllm_omni.diffusion.cache.cachedit import (
 from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, uses_rank_local_dp_concurrency
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
@@ -103,6 +103,7 @@ from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3TextConditioning,
 )
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
+    latent_cache_dir,
     resolve_continuation_request,
     window_frame_index,
 )
@@ -208,6 +209,7 @@ from .npu.lora import (
     NativeDistilledLoRASpec,
     load_minimax_h3_native_distilled_lora,
 )
+from .offline_quantization import resolve_offline_components
 from .packed_sequence import (
     MINIMAX_H3_MAX_PAD_SEQ_LEN,
     MINIMAX_H3_SEQ_ALIGN,
@@ -1002,6 +1004,8 @@ class MiniMaxH3Pipeline(
         dtype: torch.dtype,
     ) -> tuple[LoRAModel, PEFTHelper] | None:
         self._validate_diffusion_lora_load()
+        if getattr(self, "_offline_checkpoints", None):
+            raise ValueError("offline H3 component overrides do not support LoRA or fused adapters")
         # A cache eviction may be followed by a different adapter reusing the
         # same client-supplied ID. Every real load replaces the classification.
         self._clear_adaln_caches()
@@ -1332,6 +1336,18 @@ class MiniMaxH3Pipeline(
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
         self._file_backed_offload = file_backed
+        self._offline_checkpoints = resolve_offline_components(additional_config.get("offline_quantization"))
+        if self._offline_checkpoints:
+            if file_backed or getattr(od_config.parallel_config, "use_hsdp", False):
+                raise ValueError("offline H3 component loading does not support file-backed offload or HSDP")
+            if (
+                getattr(od_config, "lora_path", None)
+                or getattr(od_config, "enable_lora", False)
+                or getattr(od_config, "lora_application", "runtime") in ("merged", "startup-merge")
+            ):
+                raise ValueError("offline H3 component overrides do not support LoRA or fused adapters")
+            if getattr(od_config, "host_weight_runtime_mode", "disabled") != "disabled":
+                raise ValueError("offline H3 component loading requires host_weight_runtime_mode='disabled'")
         if (
             service_schedule is not None
             and service_schedule.default
@@ -1343,6 +1359,14 @@ class MiniMaxH3Pipeline(
                 "attention_sigma_schedule and latent_refine would be rejected. Remove the default ranges or the "
                 "latent_refine default."
             )
+        latent_directory = latent_cache_dir(additional_config)
+        if latent_directory is not None and uses_rank_local_dp_concurrency(od_config):
+            raise ValueError(
+                "MiniMax H3 cannot combine latent_cache_dir with rank-local data parallelism (data_parallel_size > 1 "
+                "with hsdp_data_parallel or an allgather layerwise offload): each DP rank runs its own request and "
+                "only global rank 0 writes latents."
+            )
+        self._latent_clip_cache = LatentClipCache(latent_cache_clips(additional_config), directory=latent_directory)
         self.device = get_local_device()
         if file_backed:
             if (
@@ -1616,6 +1640,26 @@ class MiniMaxH3Pipeline(
         resolved_offload = resolve_offload(od_config)
         for quant_config in (transformer_quant_config, ref_quant_config):
             validate_h3_transformer_offload(quant_config, resolved_offload)
+        offline_transformer = self._offline_checkpoints.get("transformer")
+        native_mx_config = None
+        if offline_transformer is not None:
+            if modular or ref2va_model_path is not None or control_path:
+                raise ValueError("offline component overrides currently require a standalone native H3 partition")
+            if transformer_quant_config is not None:
+                raise ValueError("offline transformer loading requires transformer quantization_config=None")
+            if offline_transformer.execution_mode == "native_mx":
+                from .native_mx import H3NativeMXConfig
+
+                native_mx_config = H3NativeMXConfig.from_checkpoint(offline_transformer)
+                transformer_quant_config = native_mx_config
+            self.weights_sources[0] = DiffusersPipelineLoader.ComponentSource(
+                str(offline_transformer.path),
+                None,
+                None,
+                "transformer.",
+                fall_back_to_pt=False,
+                weight_iterator_factory=offline_transformer.iter_weights,
+            )
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
@@ -1623,7 +1667,7 @@ class MiniMaxH3Pipeline(
 
             transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
         packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
-        if packed_dit.is_file():
+        if offline_transformer is None and packed_dit.is_file():
             from vllm.distributed import get_tensor_model_parallel_rank
 
             from .checkpoint_quantization import FastH3NVFP4Config
@@ -1651,9 +1695,13 @@ class MiniMaxH3Pipeline(
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
-                diffusers_weights=modular,
+                diffusers_weights=offline_transformer.diffusers_weights if offline_transformer is not None else modular,
             )
         self.transformer._quantization_lora_error = h3_quantization_lora_error(transformer_quant_config)
+        if offline_transformer is not None:
+            self.transformer._strict_offline_loading = True
+            if native_mx_config is not None:
+                native_mx_config.validate_model_targets(self.transformer)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:
@@ -1733,6 +1781,7 @@ class MiniMaxH3Pipeline(
             expected_partition,
             self._fasth3.source if self._fasth3 is not None else None,
             eligible=transformer_quant_config is None
+            and offline_transformer is None
             and not modular
             and self._vdn is None
             and self._regenerate is None,
@@ -1894,7 +1943,6 @@ class MiniMaxH3Pipeline(
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
-        self._latent_clip_cache = LatentClipCache(latent_cache_clips(od_config.additional_config))
 
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
@@ -4902,7 +4950,8 @@ class MiniMaxH3Pipeline(
         cached = getattr(self, "_regenerate_silence", None)
         if cached is not None and cached[0] == key:
             return cached[1]
-        samples = round(num_frames / MINIMAX_H3_FPS * MINIMAX_H3_AUDIO_SAMPLE_RATE)
+        samples_per_latent = MINIMAX_H3_AUDIO_SAMPLE_RATE // MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(1.0)
+        samples = audio_t * samples_per_latent
         with self._component_on_device(self.audio_vae):
             rows, encoded_t = self.audio_vae.encode_waveform(torch.zeros(2, samples), MINIMAX_H3_AUDIO_SAMPLE_RATE)
         if encoded_t != audio_t:
@@ -5086,6 +5135,15 @@ class MiniMaxH3Pipeline(
             "audio_edit_restore_mask_rows": None,
         }
 
+    def _shared_cached_clip(self, key: str) -> CachedClip | None:
+        clip = self._latent_clip_cache.get(key)
+        group, _, world_size = _dit_cpu_rank_world()
+        if world_size == 1 or self._latent_clip_cache.directory is None:
+            return clip
+        held = torch.tensor([clip is not None], dtype=torch.int32)
+        dist.all_reduce(held, op=dist.ReduceOp.MIN, group=group)
+        return clip if held.item() else None
+
     def _resolve_latent_continuation(
         self,
         extra: Mapping[str, Any],
@@ -5105,7 +5163,7 @@ class MiniMaxH3Pipeline(
         request = resolve_continuation_request(extra)
         if request is None:
             return conditioning, None
-        clip = self._latent_clip_cache.get(request.source)
+        clip = self._shared_cached_clip(request.source)
         if clip is None:
             raise OmniClientError(
                 f"MiniMax H3 has no cached latents for continue_from={request.source!r}; "
@@ -5410,6 +5468,7 @@ class MiniMaxH3Pipeline(
                 # A continued clip starts with the tail it repeats.
                 start_frame=continuation.prefix.start_frame if continuation is not None else 0,
                 num_frames=context["num_frames"],
+                overlap_frames=continuation.prefix.overlap_frames if continuation is not None else 0,
             ),
         )
 
