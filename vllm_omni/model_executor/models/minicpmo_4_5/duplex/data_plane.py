@@ -401,7 +401,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             yield listen_result
             return
 
-        if not self.thinker_only and stage_id == 0 and "audio" in context.modalities:
+        if not self.thinker_only and stage_id == 0 and (context.projects_intermediate or "audio" in context.modalities):
             yield from self._observe_stage0_first_text(
                 request_id=request_id,
                 request_state=request_state,

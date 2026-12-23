@@ -1079,7 +1079,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         mm_output = _multimodal_output(output, completion)
         if _coerce_int(mm_output.get("duplex_text_input")) == 1:
             return True
-        if self.data_plane.thinker_only:
+        if self.data_plane.thinker_only or self.data_plane.tokenizer is None:
             return False
         text = getattr(completion, "text", "") if completion is not None else ""
         if isinstance(text, str) and text:

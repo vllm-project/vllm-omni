@@ -146,6 +146,26 @@ def test_full_pipeline_stage0_without_tokenizer_does_not_observe_first_text() ->
     assert not session.has_observed_first_text(REQUEST_ID)
 
 
+def test_intermediate_stage0_does_not_seal_a_text_only_response() -> None:
+    session, _ = _session(thinker_only=False, tokenizer=None)
+    output = _snapshot([11, 12], "hi")
+    output.finished = True
+    output.stage_id = 0
+    output.multimodal_output["turn_end"] = True
+    results = _project(
+        session,
+        output,
+        modalities=("text",),
+        projects_intermediate=True,
+        auto_responds=False,
+        active_response_id="resp",
+        turn_id=0,
+        active_response_turn_id=0,
+    )
+    assert not any(result.get("end_of_turn") is True for result in results)
+    assert not any(result.get("observes_first_text") for result in results)
+
+
 def test_text_only_stage0_turn_end_still_closes_the_response() -> None:
     session, _ = _session(thinker_only=False, tokenizer=None)
     output = SimpleNamespace(

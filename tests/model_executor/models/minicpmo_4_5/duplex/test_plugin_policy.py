@@ -188,11 +188,10 @@ def test_project_intermediate_output_text_input_still_projects() -> None:
 
 def test_project_intermediate_output_speech_hops_on_token_ids_without_text() -> None:
     plugin = _plugin()
-    assert plugin.project_intermediate_output(
-        stage_id=0,
-        output=_stage0_output(text="", token_ids=(_SPEAK_TOKEN_ID, _TEXT_TOKEN_ID)),
-        context=None,
-    )
+    output = _stage0_output(text="", token_ids=(_SPEAK_TOKEN_ID, _TEXT_TOKEN_ID))
+    assert not plugin.project_intermediate_output(stage_id=0, output=output, context=None)
+    plugin.data_plane.tokenizer = _stage0_tokenizer()
+    assert plugin.project_intermediate_output(stage_id=0, output=output, context=None)
     assert not plugin.project_intermediate_output(
         stage_id=0, output=_stage0_output(text="", token_ids=()), context=None
     )
