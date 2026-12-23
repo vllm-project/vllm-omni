@@ -275,7 +275,6 @@ async def test_calls_of_one_response_stay_in_one_assistant_message(policy):
         if policy == "incremental":
             await user("Thanks.")
             await h.run(CreateResponse())
-            # The notice of a cancelled call is only shown until an answer is stored.
             first, third = first[::2], third[:1]
             assert _calls(prompt()) == [first, *first, second, *second, third, *third]
         assert not any(event.type == "error" for event in h.events)
