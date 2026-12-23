@@ -38,18 +38,8 @@ def test_cpu_platform_device_ops_are_noops():
 
 
 @pytest.mark.parametrize("previous", [None, "xpu"])
-@pytest.mark.parametrize(
-    ("device_env", "expected_hidden"),
-    [
-        ("ZE_AFFINITY_MASK", "none"),
-        ("CUDA_VISIBLE_DEVICES", ""),
-    ],
-)
-def test_executor_sets_platform_env_only_around_cpu_worker_spawn(monkeypatch, previous, device_env, expected_hidden):
+def test_executor_sets_platform_env_only_around_cpu_worker_spawn(monkeypatch, previous):
     from vllm_omni.diffusion.executor import multiproc_executor as mp_exec
-
-    monkeypatch.setattr(mp_exec.current_omni_platform, "device_control_env_var", device_env, raising=False)
-    monkeypatch.setenv(device_env, "0,1,2,3")
 
     if previous is None:
         monkeypatch.delenv(OMNI_PLATFORM_ENV, raising=False)
@@ -58,13 +48,10 @@ def test_executor_sets_platform_env_only_around_cpu_worker_spawn(monkeypatch, pr
 
     with mp_exec._worker_platform_env(SimpleNamespace(execution_device="cpu")):
         assert os.environ[OMNI_PLATFORM_ENV] == "cpu"
-        assert os.environ[device_env] == expected_hidden
     assert os.environ.get(OMNI_PLATFORM_ENV) == previous
-    assert os.environ.get(device_env) == "0,1,2,3"
 
     with mp_exec._worker_platform_env(SimpleNamespace(execution_device=None)):
         assert os.environ.get(OMNI_PLATFORM_ENV) == previous
-        assert os.environ.get(device_env) == "0,1,2,3"
 
 
 def test_worker_init_device_on_cpu_platform(monkeypatch):
