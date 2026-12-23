@@ -240,14 +240,7 @@ def talker2code2wav_async_chunk(
     # Per-request rolling state. ``code_prompt_token_ids`` is the
     # framework-provided buffer; ``higgs_v3_emitted_frames`` tracks how many
     # de-delayed frames we have already flushed for this request.
-    get_state = getattr(transfer_manager, "get_processor_request_state", None)
-    if callable(get_state):
-        emitted_frames = get_state("higgs_v3_emitted_frames")
-    else:
-        emitted_frames = getattr(transfer_manager, "higgs_v3_emitted_frames", None)
-        if emitted_frames is None:
-            emitted_frames = {}
-            transfer_manager.higgs_v3_emitted_frames = emitted_frames
+    emitted_frames = _emitted_frames_state(transfer_manager)
 
     if not isinstance(pooling_output, dict) and not finished:
         return None
@@ -255,6 +248,17 @@ def talker2code2wav_async_chunk(
     return _append_step_rows(
         transfer_manager, request_id, rows, finished, _async_chunk_config(transfer_manager), emitted_frames
     )
+
+
+def _emitted_frames_state(transfer_manager: Any) -> dict[str, int]:
+    get_state = getattr(transfer_manager, "get_processor_request_state", None)
+    if callable(get_state):
+        return get_state("higgs_v3_emitted_frames")
+    emitted_frames = getattr(transfer_manager, "higgs_v3_emitted_frames", None)
+    if emitted_frames is None:
+        emitted_frames = {}
+        transfer_manager.higgs_v3_emitted_frames = emitted_frames
+    return emitted_frames
 
 
 def _async_chunk_config(transfer_manager: Any) -> tuple[int, int, int, int]:
@@ -403,14 +407,7 @@ def talker2code2wav_async_chunk_batch(
     """Build streaming chunks with one host conversion per request."""
     if not (len(pooling_outputs) == len(requests) == len(is_finished)):
         raise ValueError("batch codec inputs must have identical lengths")
-    get_state = getattr(transfer_manager, "get_processor_request_state", None)
-    if callable(get_state):
-        emitted_frames = get_state("higgs_v3_emitted_frames")
-    else:
-        emitted_frames = getattr(transfer_manager, "higgs_v3_emitted_frames", None)
-        if emitted_frames is None:
-            emitted_frames = {}
-            transfer_manager.higgs_v3_emitted_frames = emitted_frames
+    emitted_frames = _emitted_frames_state(transfer_manager)
     config = None
     payloads: list[OmniPayloadStruct | tuple[OmniPayloadStruct, ...] | OmniClientError | None] = []
     for pooling_output, request, finished_flag in zip(pooling_outputs, requests, is_finished, strict=True):

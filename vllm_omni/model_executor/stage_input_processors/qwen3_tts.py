@@ -294,11 +294,15 @@ def talker2code2wav_async_chunk(
         if emitted_frames is None:
             emitted_frames = {}
             transfer_manager._qwen3_tts_emitted_frames = emitted_frames
+
+    def _finish_empty() -> OmniPayloadStruct:
+        if segment_finished:
+            emitted_frames.pop(request_id, None)
+        return _empty_finished_async_chunk(request_id, request)
+
     if request_id in emitted_frames and length <= emitted_frames[request_id]:
         if finished:
-            if segment_finished:
-                emitted_frames.pop(request_id, None)
-            return _empty_finished_async_chunk(request_id, request)
+            return _finish_empty()
         return None
 
     # Full-utterance Code2Wav is gated by ``full_utterance_decode`` (explicit
@@ -312,9 +316,7 @@ def talker2code2wav_async_chunk(
 
     if length <= 0:
         if finished:
-            if segment_finished:
-                emitted_frames.pop(request_id, None)
-            return _empty_finished_async_chunk(request_id, request)
+            return _finish_empty()
         return None
 
     if full_utterance_decode is True:
@@ -375,9 +377,7 @@ def talker2code2wav_async_chunk(
                 return None
             if context_length == 0:
                 ctrl.log_summary(request_id)
-                if segment_finished:
-                    emitted_frames.pop(request_id, None)
-                return _empty_finished_async_chunk(request_id, request)
+                return _finish_empty()
 
     elif ramp is not None:
         chunk_index = transfer_manager.ramp_chunk_count.get(request_id, 0)
@@ -386,9 +386,7 @@ def talker2code2wav_async_chunk(
         if not emit:
             return None
         if context_length == 0:
-            if segment_finished:
-                emitted_frames.pop(request_id, None)
-            return _empty_finished_async_chunk(request_id, request)
+            return _finish_empty()
     else:
         first_chunk = request_id not in emitted_frames
         use_first_chunk = initial_chunk_size > 0 and initial_chunk_size < chunk_size

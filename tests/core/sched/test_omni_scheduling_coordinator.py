@@ -202,17 +202,27 @@ def test_chunk_registration_ready_and_terminal_lifecycle():
     assert coord.input_terminal_req_ids == set()
 
 
-def test_active_window_keeps_running_stream_and_promotes_waiters_in_order():
+@pytest.mark.parametrize("upstream_finished", [False, True])
+def test_active_window_keeps_running_stream_and_promotes_waiters_in_order(upstream_finished):
     coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True, active_stream_window=1)
     current = _make_request("current", status=RequestStatus.RUNNING)
     first = _make_request("first", status=RequestStatus.WAITING)
     second = _make_request("second", status=RequestStatus.WAITING)
     waiting = MockQueue([first, second])
     running = [current]
-    coord.process_pending_chunks(waiting, running, {"second"}, set())
-    assert [h.request_id for h in coord.pending_chunk_registrations] == ["current"]
-    assert not waiting and not running
-    assert set(coord._waiting_since) == {"current"}
+    if upstream_finished:
+        coord.process_pending_chunks(waiting, running, {"current", "second"}, {"current"})
+        assert running == [current] and not waiting
+        assert coord._active_streams == {"current"}
+        coord.restore_queues(waiting, running)
+        coord.process_pending_chunks(waiting, running, set(), set())
+        assert running == [current] and not waiting and not coord.pending_chunk_registrations
+        running.remove(current)
+    else:
+        coord.process_pending_chunks(waiting, running, {"second"}, set())
+        assert [h.request_id for h in coord.pending_chunk_registrations] == ["current"]
+        assert not waiting and not running
+        assert set(coord._waiting_since) == {"current"}
     coord.free_finished_request("current")
     coord.restore_queues(waiting, running)
     coord.process_pending_chunks(waiting, running, set(), set())
@@ -677,10 +687,11 @@ def test_chunk_timeout_measures_each_stall_and_releases_the_window(monkeypatch):
     assert not coord.collect_timed_out_request_ids(5.0)
     now = 11.0
     assert coord.collect_timed_out_request_ids(5.0) == {"first"}
-    coord.free_finished_request("first")
+    assert "first" not in coord._active_streams
     coord.restore_queues(waiting)
     coord.process_pending_chunks(waiting, [], set(), set())
     assert [handle.request_id for handle in coord.pending_chunk_registrations] == ["next"]
+    assert coord._active_streams == {"next"}
 
 
 def test_active_window_honors_default_max_seqs_and_nonpositive_bounds():
@@ -711,54 +722,6 @@ def test_active_window_preserves_running_requests_when_max_num_seqs_is_zero():
     assert coord.is_held_by_active_window("r-run") is False
     assert coord.is_held_by_active_window("r-wait") is False
     assert coord.is_held_by_active_window("r-held") is True
-
-
-def test_collect_timed_out_request_ids_releases_active_stream_slot(monkeypatch):
-    now = 1.0
-    monkeypatch.setattr(coord_mod.time, "monotonic", lambda: now)
-    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=2, stage_id=1, async_chunk=True, active_stream_window=1)
-    first = _make_request("first", status=RequestStatus.WAITING)
-    second = _make_request("second", status=RequestStatus.WAITING)
-    waiting = MockQueue([first, second])
-
-    coord.process_pending_chunks(waiting, [], set(), set())
-    coord.restore_queues(waiting)
-    assert coord._active_streams == {"first"}
-
-    now = 10.0
-    assert coord.collect_timed_out_request_ids(5.0) == {"first"}
-    assert "first" not in coord._active_streams
-
-    waiting.remove_request(first)
-    coord.process_pending_chunks(waiting, [], set(), set())
-    assert [handle.request_id for handle in coord.pending_chunk_registrations] == ["second"]
-    assert coord._active_streams == {"second"}
-
-
-def test_active_window_keeps_running_stream_after_upstream_finish_until_freed():
-    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True, active_stream_window=1)
-    active = _make_request("active", status=RequestStatus.RUNNING)
-    waiter = _make_request("waiter", status=RequestStatus.WAITING)
-    waiting = MockQueue([waiter])
-    running = [active]
-
-    coord.process_pending_chunks(waiting, running, {"active"}, {"active"})
-    assert running == [active]
-    assert list(waiting) == []
-    assert coord._active_streams == {"active"}
-
-    coord.restore_queues(waiting, running)
-    coord.process_pending_chunks(waiting, running, set(), set())
-    assert running == [active]
-    assert list(waiting) == []
-    assert coord.pending_chunk_registrations == []
-
-    running.remove(active)
-    coord.free_finished_request("active")
-    coord.restore_queues(waiting, running)
-    coord.process_pending_chunks(waiting, running, set(), set())
-    assert [handle.request_id for handle in coord.pending_chunk_registrations] == ["waiter"]
-    assert coord._active_streams == {"waiter"}
 
 
 def test_is_held_by_active_window_requires_full_window(monkeypatch):
