@@ -466,7 +466,11 @@ async def test_session_stats_open_a_turn_at_its_first_forwarded_stage0_output(
         request_id = h.stage0_request_id()
         for seq in (2, 3):
             forwarded = not h.deliver(
-                stage0_speech(request_id), stage_id=0, model_turn_id=model_turn_id, output_chunk=(0, seq)
+                stage0_speech(request_id),
+                stage_id=0,
+                segment_finished=True,
+                model_turn_id=model_turn_id,
+                output_chunk=(0, seq),
             )
             assert forwarded
         await h.deliver_and_settle(tts_output(request_id, samples=24000, text="hi"), output_chunk=(0, 3))

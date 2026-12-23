@@ -78,8 +78,7 @@ def test_listen_unit_carries_speech(token_ids: list[int], carries_speech: bool) 
         ([CHUNK_EOS], 1, False),
         ([SPEAK, CHUNK_EOS], 2, False),
         ([SPEAK, TEXT, CHUNK_EOS, CHUNK_EOS], 1, False),
-        # The unit before was length-capped, so no terminator separates it from this one.
-        ([SPEAK, TEXT, TEXT, CHUNK_EOS], 1, False),
+        pytest.param([SPEAK, TEXT, TEXT, CHUNK_EOS], 1, False, id="after_a_length_capped_unit"),
     ],
 )
 def test_output_carries_speech(token_ids: list[int], unit_size: int, carries_speech: bool) -> None:

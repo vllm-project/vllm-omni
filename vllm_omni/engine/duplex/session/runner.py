@@ -604,6 +604,7 @@ class DuplexSessionRunner:
             self._note_resident_stage0_end(request_id, context, forwarded=True)
             if (
                 perf is not None
+                and context.segment_finished
                 and context.model_turn_id is not None
                 and context.output_chunk is not None
                 and self.plugin.output_carries_speech(

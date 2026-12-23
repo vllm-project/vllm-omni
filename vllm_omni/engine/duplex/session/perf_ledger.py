@@ -231,6 +231,15 @@ class SessionPerfLedger:
             turn.open_responses.add(response_id)
             self._response_turns[response_id] = turn.key
 
+    def move_response(self, *, epoch: int, turn_id: int, response_id: str) -> None:
+        """Rebind a response that was reserved under an interrupted turn and has not emitted audio yet."""
+        turn_key = self._response_turns.pop(response_id, None)
+        turn = self._turns.get(turn_key) if turn_key is not None else None
+        if turn is not None:
+            turn.response_ids.remove(response_id)
+            turn.open_responses.discard(response_id)
+        self.bind_response(epoch=epoch, turn_id=turn_id, response_id=response_id)
+
     def end_response(self, response_id: str) -> None:
         """The response finished (``response.done``); its turn may now become final."""
         turn_key = self._response_turns.get(response_id)

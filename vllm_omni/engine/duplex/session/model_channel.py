@@ -1308,6 +1308,10 @@ class ModelChannel:
                         # its options, but replace the cancelled turn captured
                         # at admission with the model-confirmed next turn.
                         session.bind_response_turn(session.turn_id)
+                        if session.perf is not None:
+                            session.perf.move_response(
+                                epoch=session.epoch, turn_id=session.turn_id, response_id=session.active_response_id
+                            )
                 continue
             interrupted = run.interrupted_through_turn
             stale_turn = (
