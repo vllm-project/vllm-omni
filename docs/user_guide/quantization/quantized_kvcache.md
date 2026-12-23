@@ -29,6 +29,9 @@ The platform implementations use different quantization runtimes:
   Q, K and V separately. The upstream operator computes the scales and
   converts the inputs to FP8. Omni passes those FP8 tensors and their scales
   to FA3, broadcasting each scalar to `(batch_size, num_kv_heads)`.
+- ROCm uses AITER for dense attention. It rotates Q and K, applies
+  independent FP8 scales to Q, K and V, and returns the original BF16 or FP16
+  dtype for the output projection.
 - Ascend NPU passes the BF16/FP16 Q/K/V and `precision=fp8`, `mxfp8`, or
   `mxfp4` to MindIE-SD `quant_attention`, which performs the vendor-side
   quantization and attention within that runtime call.
@@ -72,14 +75,16 @@ backend must still support the precision and input layout.
 | -------- | ------------ | ------------------- | ---------------- |
 | Ascend NPU | ✅ | ✅ | ✅ |
 | NVIDIA GPU (SM90 Hopper) | ✅ | ❌ | ❌ |
-| AMD ROCm | ❌ | ❌ | ❌ |
+| AMD ROCm (gfx942 and gfx950) | D128 experimental. D256 initially tested on gfx950 only | ❌ | ❌ |
 | Intel XPU | ❌ | ❌ | ❌ |
 
 Legend: `✅` supported, `❌` unsupported.
 
-Dense FP8 is available through CUDA FA3 on SM90 and through the NPU Flash
-Attention backend. MXFP and BSA variants remain NPU-only. Other backends reject
-an incompatible explicit configuration.
+Dense FP8 is available through CUDA FA3 on SM90, the NPU Flash Attention
+backend and opt-in ROCm AITER. See the [ROCm input constraints](../diffusion/attention_backends.md)
+before enabling this path. Initial operator tests used MI350X. Model quality and
+latency still need validation. MXFP and BSA
+variants remain NPU-only.
 
 ## Model Type Support
 
@@ -89,7 +94,7 @@ an incompatible explicit configuration.
 | --- | --- | --- | --- |
 | Wan2.2 | Self-attention on Ascend NPU | NPU interface and T2V smoke tested | Compare quality and latency against a BF16 baseline before production use |
 | Wan2.2 | Self-attention on CUDA SM90 | Full-video E2E exercised | Experimental: quality differences and latency overhead observed |
-| Other diffusion models | Eligible DiT full-attention FA on Ascend NPU or CUDA SM90 | Not tested | Validate `diffusion_kv_cache_dtype="fp8"` and the skip-step/layer settings for each model |
+| Other diffusion models | Eligible DiT full-attention FA on Ascend NPU, CUDA SM90 or supported ROCm devices | Not tested | Validate `diffusion_kv_cache_dtype="fp8"` and the skip-step/layer settings for each model |
 
 ### Multi-Stage Omni/TTS Model (Qwen3-Omni, Qwen3-TTS)
 
@@ -149,7 +154,7 @@ The legacy keyword aliases `kv_cache_dtype`, `kv_cache_skip_steps`, and
 
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
-| `diffusion_kv_cache_dtype` | str \| None | `None` | Dense diffusion attention compute precision selector (historical `kv_cache` name; it does not select persistent cache storage). CUDA SM90 dense FA supports `fp8`; NPU dense FA supports `fp8`, `mxfp8`, and `mxfp4`; NPU BSA supports `fp8` and `mxfp4` |
+| `diffusion_kv_cache_dtype` | str \| None | `None` | Dense diffusion attention compute precision selector (historical `kv_cache` name; it does not select persistent cache storage). CUDA SM90 and eligible ROCm dense FA support `fp8`. NPU dense FA supports `fp8`, `mxfp8`, and `mxfp4`; NPU BSA supports `fp8` and `mxfp4` |
 | `diffusion_kv_cache_skip_steps` | str \| None | `None` | Denoising step selector to keep in native dtype, for example `"0,1,4-6"` |
 | `diffusion_kv_cache_skip_layers` | str \| None | `None` | Transformer layer selector to keep in native dtype, for example `"0-2,10"` |
 
@@ -202,7 +207,7 @@ precision for those layers or use `diffusion_kv_mode: dense_legacy`.
 
 `fp8_fa_mode`, `mxfp4_scale_alg`, and `mxfp4_dst_type_max` require an NPU;
 other platforms reject these options during backend initialization. For CUDA
-FA3 FP8, use `quant.precision: fp8` without MindIE-SD execution options.
+FA3 or ROCm AITER FP8, use `quant.precision: fp8` without MindIE-SD execution options.
 
 Non-null execution options must match the resolved precision at config load,
 including in `per_role` selections and schedule profiles:

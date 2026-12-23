@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 import numpy as np
+import regex
 from scipy.signal import resample_poly
 
 from vllm_omni.clients.duplex import DuplexClient, EventCollector, wait_for_condition, write_pcm16_wav
@@ -114,6 +115,75 @@ async def _return_function_output_when_ready(
     return call_id, event_count_before_output
 
 
+def _whole_value_pattern(aliases: tuple[str, ...]) -> regex.Pattern:
+    """Match a tool value without accepting a fragment of a larger number."""
+    alternatives = "|".join(regex.escape(alias) for alias in aliases)
+    return regex.compile(
+        r"(?<![\w.,−-])"
+        r"(?<!\b(?:minus|negative|point|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+        r"(?:hundred|thousand)(?:\s+and)?)[\s-]+)"
+        rf"(?:{alternatives})(?!\w|[.,]\d|[\s-]+(?:point|hundred|thousand)\b)"
+        r"(?!(?<=\b(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety))"
+        r"[\s-]+(?:one|two|three|four|five|six|seven|eight|nine)\b)",
+        regex.I,
+    )
+
+
+def _completed_tool_followup(
+    collector: EventCollector,
+    *,
+    after_event: int,
+    call_id: str,
+    output: str,
+    expected_text: str | tuple[str, ...] | None,
+    minimum_audio_rms: float = 1e-4,
+) -> str | None:
+    """Require acceptance, text, audio and successful completion for one response."""
+    later = collector.events[after_event:]
+    for index, event in enumerate(later):
+        item = event.get("item")
+        if (
+            event.get("type") == "conversation.item.created"
+            and isinstance(item, dict)
+            and item.get("type") == "function_call_output"
+            and item.get("call_id") == call_id
+            and item.get("output") == output
+        ):
+            later = later[index + 1 :]
+            break
+    else:
+        return None
+    transcripts: dict[str, str] = {}
+    audio_by_response: dict[str, bytearray] = {}
+    completed: dict[str, bool] = {}
+    for event in later:
+        response_id = collector.response_id(event)
+        if response_id is None:
+            continue
+        if response_id in completed:
+            continue
+        if event.get("type") == "response.output_audio_transcript.delta":
+            transcripts[response_id] = transcripts.get(response_id, "") + str(event.get("delta", ""))
+        elif event.get("type") == "response.output_audio.delta" and event.get("delta"):
+            pcm = base64.b64decode(str(event["delta"]), validate=True)
+            audio_by_response.setdefault(response_id, bytearray()).extend(pcm)
+        elif event.get("type") == "response.done":
+            response = event.get("response")
+            completed[response_id] = isinstance(response, dict) and response.get("status") == "completed"
+    aliases = (expected_text,) if isinstance(expected_text, str) else expected_text
+    pattern = _whole_value_pattern(aliases) if aliases else None
+    for response_id, audio in audio_by_response.items():
+        if not audio or len(audio) % 2:
+            continue
+        pcm = np.frombuffer(audio, dtype="<i2").astype(np.float32) / 32768.0
+        if float(np.sqrt(np.mean(np.square(pcm)))) < minimum_audio_rms:
+            continue
+        transcript = transcripts.get(response_id, "")
+        if pattern is None or pattern.search(transcript):
+            return response_id if completed.get(response_id) else None
+    return None
+
+
 def _write_events(path: Path, collector: EventCollector) -> None:
     path.write_text(
         "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in collector.events),
@@ -152,6 +222,7 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
             instructions=instructions,
             tools=tools,
             idle_timeout_s=args.timeout_s,
+            extra_body={"tool_input_policy": "buffer"} if tools else None,
         ),
         handshake_timeout_s=args.timeout_s,
         reconnect=None,
@@ -251,16 +322,16 @@ async def run(args: argparse.Namespace) -> dict[str, object]:
                 assert returned_call_id == call_id
 
                 def tool_result_completed() -> bool:
-                    later = collector.events[event_count_before_output:]
-                    transcript = "".join(
-                        str(event.get("delta", ""))
-                        for event in later
-                        if event.get("type") == "response.output_audio_transcript.delta"
-                    ).lower()
                     return (
-                        any(event.get("type") == "response.output_audio.delta" for event in later)
-                        and any(event.get("type") == "response.done" for event in later)
-                        and (args.expected_post_tool_text is None or args.expected_post_tool_text.lower() in transcript)
+                        _completed_tool_followup(
+                            collector,
+                            after_event=event_count_before_output,
+                            call_id=call_id,
+                            output=args.function_output,
+                            expected_text=args.expected_post_tool_text,
+                            minimum_audio_rms=args.minimum_audio_rms,
+                        )
+                        is not None
                     )
 
                 await wait_for_condition(

@@ -166,6 +166,8 @@ _PLATFORM_EXTERNAL = (
     "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
     "OTEL_SERVICE_NAME",
     "PYTHONPATH",
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_NPU_ALLOC_CONF",
     "QUACK_CACHE_DIR",
     "RANK",
     "RANK_ID",
@@ -206,8 +208,18 @@ _MODEL_PROMOTE = (
     "INTERNVLA_A1_COSMOS_DIR",
     "INTERNVLA_A1_COSMOS_ENCODER_PATH",
     "INTERNVLA_A1_PROCESSOR_DIR",
+    "MAGI2_COMPILER_BACKEND",
     "MAGI2_DETERMINISTIC",
     "MAGI2_FLASH_ATTN_VERSION",
+    "MAGI2_MAGI_AOT",
+    "MAGI2_MAGI_CPU_OFFLOAD",
+    "MAGI2_MAGI_CUDAGRAPH",
+    "MAGI2_MAGI_CUDAGRAPH_MODE",
+    "MAGI2_MAGI_KEEP_ON_DEVICE_MIB",
+    "MAGI2_MAGI_OFFLOAD_POLICY",
+    "MAGI2_MAGI_RESIDENT_RATIO",
+    "MAGI2_MAGI_WHOLE_BLOCK",
+    "MAGI2_NORM_ROPE",
     "MIMO_AUDIO_TOKENIZER_CUDA_GRAPH",
     "MIMO_AUDIO_TOKENIZER_DEVICE",
     "MIMO_AUDIO_TOKENIZER_PATH",
@@ -266,6 +278,8 @@ _MODEL_PROMOTE = (
     "H3_VAE_COMPILE",
     "H3_VAE_FP16_WEIGHTS",
     "H3_VAE_XEFMHA",
+    "VLLM_OMNI_H3_VAE_ENCODE_BF16",
+    "VLLM_OMNI_H3_VAE_ENCODER_FASTPATH",
     # Wan2.2 S2V: =1 quantizes the audio injector with the DiT's quant config (default off).
     "VLLM_OMNI_S2V_QUANT_AUDIO_INJECTOR",
 )
@@ -279,6 +293,11 @@ _MODEL_REQUEST_SCOPE = (
 )
 
 _MODEL_EXTERNAL = (
+    "MAGI_COMPILE_BACKEND",
+    "MAGI_COMPILE_CACHE_ROOT_DIR",
+    "MAGI_COMPILE_TOPOLOGY_KEY",
+    "MAGI_ENABLE_FX_GRAPH_VIZ",
+    "MAGI_MUSA_POINTWISE_AUTOTUNE",
     # The MiniMax H3 checkpoint controls compilation of its native decoder RoPE.
     "MINIMAX_H3_VAE_DECODER_VIT_ROPE_TORCH_COMPILE",
 )
@@ -320,6 +339,7 @@ _MODEL_DEPRECATE_REMOVE = (
 _BENCHMARK_TRANSITIONAL = (
     "DAILY_OMNI_EXTRACT_MODE",
     "DAILY_OMNI_SAVE_EVAL_ITEMS",
+    "SOVBENCH_O_SAVE_EVAL_ITEMS",
     "MAX_NUM_FRAMES",
     "SEED_TTS_EVAL_DEVICE",
     "SEED_TTS_HF_WHISPER_MODEL",
@@ -340,6 +360,8 @@ _BENCHMARK_TRANSITIONAL = (
     "VLLM_OMNI_BENCH_AUDIO_CHANNELS",
     "VLLM_OMNI_BENCH_AUDIO_CONTINUITY_THRESHOLD_S",
     "VLLM_OMNI_BENCH_AUDIO_SAMPLE_RATE",
+    "VLLM_OMNI_BENCH_SAVE_AUDIO_DIR",
+    "VLLM_SOVBENCH_O_JSONL",
 )
 
 _INTERNAL = (
@@ -385,13 +407,21 @@ def _build_inventory() -> Mapping[str, EnvironmentVariableClassification]:
     add(_PUBLIC_OMNI, EnvironmentVariableCategory.PUBLIC_OMNI)
     add(_INHERITED_VLLM, EnvironmentVariableCategory.INHERITED_VLLM)
     add(_PLATFORM_EXTERNAL, EnvironmentVariableCategory.PLATFORM_EXTERNAL)
-    add(_MODEL_PROMOTE, EnvironmentVariableCategory.MODEL_SPECIFIC, ModelEnvironmentVariableDisposition.PROMOTE)
+    add(
+        _MODEL_PROMOTE,
+        EnvironmentVariableCategory.MODEL_SPECIFIC,
+        ModelEnvironmentVariableDisposition.PROMOTE,
+    )
     add(
         _MODEL_REQUEST_SCOPE,
         EnvironmentVariableCategory.MODEL_SPECIFIC,
         ModelEnvironmentVariableDisposition.REQUEST_SCOPE,
     )
-    add(_MODEL_EXTERNAL, EnvironmentVariableCategory.MODEL_SPECIFIC, ModelEnvironmentVariableDisposition.EXTERNAL)
+    add(
+        _MODEL_EXTERNAL,
+        EnvironmentVariableCategory.MODEL_SPECIFIC,
+        ModelEnvironmentVariableDisposition.EXTERNAL,
+    )
     add(
         _MODEL_INTERNALIZE,
         EnvironmentVariableCategory.MODEL_SPECIFIC,

@@ -831,6 +831,9 @@ _MINIMAX_MUSIC3_SPEECH = [
             model="MiniMaxAI/MiniMax-Music3",
             stage_config_path=get_deploy_config_path("minimax_music3.yaml"),
             server_args=_SPEECH_SERVER_ARGS,
+            # Cold download of MiniMax-Music3 can consume most of the default 900s
+            # orchestrator budget before stage init starts (#12691).
+            init_timeout=1800,
         ),
         id="minimax_music3",
         marks=hardware_marks(res={"cuda": "H100", "rocm": "MI325"}),

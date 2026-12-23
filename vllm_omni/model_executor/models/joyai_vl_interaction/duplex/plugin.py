@@ -227,6 +227,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             max_tools=1,
             required_input_modalities=frozenset(),
             optional_input_modalities=frozenset({"video", "audio"} if self.asr_stage_id is not None else {"video"}),
+            drops_vad_silence_with_video=False,
             supports_independent_io_streams=True,
             supports_realtime_endpoint=True,
             supports_multi_session=max_sessions > 1,
@@ -986,13 +987,9 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
         request.state.conversation_images = request.conversation_images
         if request.visual_generation == request.state.visual_memory.generation:
             first_frame_id = request.state.visual_memory.next_id
-            frames = []
-            for image, tokens in request.new_frames:
-                frames.append(
-                    request.state.visual_memory.append(
-                        source_id=request_id, image=image, token_count=tokens, time_s=request.frame_time_s
-                    )
-                )
+            frames = request.state.visual_memory.append_batch(
+                [(request_id, image, tokens) for image, tokens in request.new_frames], time_s=request.frame_time_s
+            )
             if frames:
                 request.state.observations.append(
                     WorkingObservation(

@@ -6,7 +6,7 @@ stream, and an uploaded recording is sent as `ref_audio` for voice cloning.
 
 ```bash
 uv pip install -e '.[demo]'
-vllm serve ResembleAI/chatterbox-turbo --omni --port 8091
+vllm serve ResembleAI/chatterbox --omni --port 8091
 uv run apps/tts_streaming_player/gradio_demo.py --api-base http://127.0.0.1:8091 --sample-rate 24000
 ```
 
