@@ -3,7 +3,7 @@
 A model-agnostic serving benchmark for TTS models in vllm-omni. One CLI
 (`bench_tts.py`) + one YAML registry (`model_configs.yaml`) drive perf and
 quality runs for every registered checkpoint: **Qwen3-TTS** (Base / CustomVoice / VoiceDesign),
-**VoxCPM2** and **Chatterbox Turbo / Original** today, more to come.
+**VoxCPM2** and **Chatterbox Original** today, more to come.
 
 The same three task types — `voice_clone`, `default_voice`, `voice_design` —
 are wired into both the manual CLI and the DFX nightly CI matrix
@@ -13,7 +13,7 @@ are wired into both the manual CLI and the DFX nightly CI matrix
 
 ### Chatterbox concurrency and conditioning checks
 
-Chatterbox Turbo and Original are registered in `model_configs.yaml`, so their
+Chatterbox Original is registered in `model_configs.yaml`, so its
 HTTP load, latency and streaming-continuity measurements come from the shared
 `bench_tts.py` driver below (`audio_ttfp`, `audio_rtf`, `audio_underrun`,
 `audio_continuity_ok`), as the nightly perf job's do. Cloned-voice capacity
@@ -21,10 +21,8 @@ needs a distinct reference per request: a repeated reference is a
 conditioning-cache hit after its first use and measures cached traffic.
 `chatterbox_conditioning.py` encodes 64 references serially and as one batch
 on CPU or an explicit CUDA device, times both and checks real-weight
-serial/batch parity: tokens must match exactly and features within 1e-4. On
-real Turbo weights one of the 64 references gets one different decoder
-prompt token in the batch, so that run exits nonzero and the recipe reports
-it. See the [H100 recipe](../../recipes/ResembleAI/Chatterbox-H100.md#nightly-perf-matrix)
+serial/batch parity: tokens must match exactly and features within 1e-4.
+See the [H100 recipe](../../recipes/ResembleAI/Chatterbox-H100.md#nightly-perf-matrix)
 for measured 8- to 64-client results and their capacity and quality limitations.
 
 `chatterbox_decoder.py` sweeps batches 1–64 using real S3Gen weights and speech
@@ -41,7 +39,7 @@ also saves paired `.fp32.wav` and `.selected.wav` replay chunks beside the
 JSON report for listening. Numerical similarity and these short clips do not
 replace end-to-end intelligibility and speaker-quality evaluation.
 
-Both Chatterbox variants are also registered in `bench_tts.py`. For a Qwen3-TTS
+Chatterbox Original is also registered in `bench_tts.py`. For a Qwen3-TTS
 comparison, run its `voice_clone` task and Chatterbox's `voice_clone` task against
 the same Seed-TTS metadata, references, output cap, and concurrency list after
 restarting the server for each model. The universal benchmark reports audio RTF
@@ -53,19 +51,19 @@ is refused with a 400.
 
 ```bash
 python benchmarks/tts/bench_tts.py \
-  --model ResembleAI/chatterbox-turbo \
+  --model ResembleAI/chatterbox \
   --task voice_clone --locale en \
   --dataset-path /data/seed-tts-eval-ref5s \
   --host 127.0.0.1 --port 8091 \
   --concurrency 8 --num-prompts 32 \
-  --output-len 1000 --output-dir results/turbo-c8
+  --output-len 1000 --output-dir results/original-c8
 ```
 
 See the [H100 profiling report](../../recipes/ResembleAI/Chatterbox-H100.md)
 for the full-load warmup protocol and measured batch-size tradeoffs.
 
 ```bash
-uv run benchmarks/tts/chatterbox_decoder.py /path/to/snapshot turbo /path/to/results.json
+uv run benchmarks/tts/chatterbox_decoder.py /path/to/snapshot original /path/to/results.json
 ```
 
 ### 1. Start the server
@@ -193,6 +191,36 @@ failed request. It is excluded from `completed` and successful-request metrics;
 the error includes the response Content-Type. Valid PCM responses are unchanged.
 The DFX runner requires `completed` to equal the requested count, so these
 failures also fail that gate; no performance thresholds are relaxed.
+
+#### Save streamed audio for QA auditioning
+
+Set `VLLM_OMNI_BENCH_SAVE_AUDIO_DIR=<dir>` to dump each streamed response as a
+WAV with a correct self-describing header (raw-PCM transport itself carries
+none) plus a `manifest.jsonl` mapping every file to its request id, prompt,
+sample rate, frames, duration, TTFP and RTF. Each benchmark run writes into a
+fresh `run_<timestamp>` subfolder, and the file counter is process-wide
+(numbering continues across runs in the same process); the run's first save
+writes the manifest, which always describes exactly the wav set produced so
+far — never stale entries from earlier runs. Probe renders (readiness/health
+requests sent during the run at `--probe-request-rate`) are saved with a
+`probe_` filename prefix and carry `"probe": true` in their manifest rows, so
+QA can tell them from measured requests. Saved copies are loudness normalized
+(gain-up only, 0.95 peak clip) so a mixed set auditions consistently; saving
+is scheduled off the request path (it holds no benchmark concurrency slot)
+and the timed run flushes pending dumps right after the request gather,
+outside the measured window. Pending audio is bounded at 1 GiB: once queued
+dumps would exceed it (disk I/O lagging synthesis), further dumps are dropped
+with a warning naming the request, so a slow disk cannot grow the benchmark's
+memory with the run.
+
+A metric definition this PR changes for every run (export on or off): WAV
+responses are accounted from their RIFF structure — frame counts, duration,
+TTFP and continuity come from the `data` chunk, so the 44-byte header and any
+trailing metadata chunk no longer inflate them. Runs that compare a pre-change
+baseline against this build should treat this as a metric redefinition, not
+noise. The measured window itself is unchanged: `benchmark_duration` still
+ends after the probe join and the pbar close, and the queued export flush
+lands after the snapshot, outside the window.
 
 #### Add WER / SIM / UTMOS to any of the above
 
@@ -375,9 +403,9 @@ benchmarks/tts/
 ### Chatterbox nightly and CUDA graph comparison
 
 The Chatterbox rows in `tests/dfx/perf/tests/test_tts.json`
-(`test_chatterbox_{turbo,original}_{graph,eager}`) run with the other TTS
-models' nightly perf cases: default-voice latency for Turbo and Original,
-each paired with a server that differs only in stage 0's `enforce_eager`;
+(`test_chatterbox_original_{graph,eager}`) run with the other TTS
+models' nightly perf cases: default-voice latency for Original,
+paired with a server that differs only in stage 0's `enforce_eager`;
 stage 1 remains eager, with FP32 weights, the BF16 flow decoder and FP32 HiFT.
 Use the same dataset, seed, request count
 and hardware when comparing graph and eager results. These are end-to-end
@@ -409,12 +437,12 @@ Initialization and WAV writing are excluded. Whole-device memory includes
 Omni's separate workers and is sampled every 100 ms.
 
 ```bash
-uv run benchmarks/tts/chatterbox_reference.py upstream turbo /models/turbo reference.wav results/turbo
-uv run benchmarks/tts/chatterbox_reference.py omni turbo /models/turbo reference.wav results/turbo
-uv run benchmarks/tts/chatterbox_reference.py quality turbo /models/turbo reference.wav results/turbo
+uv run benchmarks/tts/chatterbox_reference.py upstream original /models/original reference.wav results/original
+uv run benchmarks/tts/chatterbox_reference.py omni original /models/original reference.wav results/original
+uv run benchmarks/tts/chatterbox_reference.py quality original /models/original reference.wav results/original
 ```
 
-Repeat with `original` and its checkpoint. Run upstream in its reference
+Run upstream in its reference
 environment and Omni in the project's environment; record both package lists.
 Quality evaluation runs in the project environment with the `dev` extra and
 scores every retained waveform through the shared Seed-TTS evaluator above

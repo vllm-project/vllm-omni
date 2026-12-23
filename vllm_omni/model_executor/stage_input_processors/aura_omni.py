@@ -13,6 +13,7 @@ from typing import Any
 
 import regex as re
 import soundfile as sf
+from vllm.config import ModelConfig
 from vllm.logger import init_logger
 
 from vllm_omni.engine.duplex.response_judge import after_judge, judge_input
@@ -515,10 +516,25 @@ def _normalize_asr_transcript(transcript: str) -> str:
     return text
 
 
+def _stage1_video_limit(model_config: ModelConfig | None) -> int:
+    """Use the explicit count, including zero, or the shared Qwen3-VL processor default."""
+    mm = model_config.multimodal_config if model_config is not None else None
+    if mm is not None:
+        video = mm.limit_per_prompt.get("video")
+        if mm.language_model_only or (video is not None and video.count is not None):
+            return mm.get_limit_per_prompt("video")
+
+    from vllm.model_executor.models.qwen3_vl import Qwen3VLProcessingInfo
+
+    return Qwen3VLProcessingInfo.default_mm_limits["video"]
+
+
 def asr2aura(
     source_outputs: list[Any],
     prompt: Any = None,
     requires_multimodal_data: bool = True,
+    *,
+    target_model_config: ModelConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Build AURA Qwen3-VL prompts from ASR transcripts and original video payloads."""
     prompt_by_request_id = _source_prompt_by_request_id(source_outputs, prompt)
@@ -554,6 +570,7 @@ def asr2aura(
             )
 
             history = get_or_create_session_history(session_id)
+            history.set_video_limit(_stage1_video_limit(target_model_config))
             current_video = _one_video_item(multi_modal_data.get("video"))
             if not tool_followup:
                 if history.pending_user is not None:

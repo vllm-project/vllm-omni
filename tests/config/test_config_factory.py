@@ -467,6 +467,7 @@ class TestStageConfigFactory:
     @pytest.mark.parametrize(
         "model_class_name",
         [
+            "ABotWorldCausalPipeline",
             "MiniMaxH3Pipeline",
             "WanPipeline",
             "LTX2Pipeline",
@@ -1642,6 +1643,14 @@ class TestResolveScheduler:
 
 
 class TestDeployConfigLoading:
+    @pytest.mark.parametrize(
+        ("deploy_name", "expected_seeds"),
+        [("bagel.yaml", [52, None]), ("bagel_single_stage.yaml", [None])],
+    )
+    def test_bagel_leaves_diffusion_seed_unset(self, deploy_name, expected_seeds):
+        deploy = load_deploy_config(get_deploy_config_path(deploy_name))
+        assert [(stage.default_sampling_params or {}).get("seed") for stage in deploy.stages] == expected_seeds
+
     def test_rejects_legacy_stage_args_schema(self, tmp_path):
         deploy_path = tmp_path / "legacy.yaml"
         deploy_path.write_text("stage_args:\n  - stage_id: 0\n", encoding="utf-8")
@@ -3965,7 +3974,6 @@ class TestPlatformOverrides:
         [
             ("qwen3_tts.yaml", "qwen3_tts"),
             ("moss_tts_local.yaml", "moss_tts_local"),
-            ("chatterbox_turbo.yaml", "chatterbox_turbo"),
             ("chatterbox.yaml", "chatterbox"),
             ("moss_tts_nano.yaml", "moss_tts_nano"),
             ("moss_tts_realtime.yaml", "moss_tts_realtime"),
