@@ -21,9 +21,13 @@ from transformers import BatchFeature
 from vllm.logger import init_logger
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
-from vllm_omni.model_executor.common.duplex.encoder.client import EncoderClient, EncoderEndpoint
-from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderBatchRejectedError, EncoderRequestError
-from vllm_omni.model_executor.common.duplex.encoder.transport import _RPC_TIMEOUT_S, _capture_encoder_work, _Channel
+from vllm_omni.distributed.ec_transfer.client import EncoderClient, EncoderEndpoint
+from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
+from vllm_omni.distributed.ec_transfer.transport import (
+    DEFAULT_RPC_TIMEOUT_S,
+    EncoderChannel,
+    capture_encoder_work,
+)
 
 from ..config import resolve_vision_resampler_max_frames
 from .encoder_inputs import _DEFAULT_ENCODER_TOKEN_BUDGET, _audio_rows, vision_inputs
@@ -83,6 +87,18 @@ def _encoder_options(vc, config: dict) -> dict:
 _LOST_HISTORY = "MiniCPM-o encoder lost audio history on this connection"
 
 
+def _client_safe_error(exc: Exception) -> str:
+    """Keep private local paths in server logs instead of returning them to callers."""
+    if isinstance(exc, TimeoutError):
+        return "Encoder RPC timed out"
+    if isinstance(exc, OSError):
+        logger.error("MiniCPM-o encoder transport failed: %s", exc)
+        if exc.filename is not None or exc.filename2 is not None:
+            return f"Encoder transport failed: {exc.strerror}" if exc.strerror else "Encoder transport failed"
+        return str(exc) or "Encoder transport failed"
+    return str(exc) or type(exc).__name__
+
+
 class _Endpoint(EncoderEndpoint):
     """Audio history is valid only on the connection that accepted chunk zero."""
 
@@ -90,7 +106,12 @@ class _Endpoint(EncoderEndpoint):
         self._sessions: set[str | int] = set()
         return super()._open(restore_ipc=restore_ipc)
 
-    def _invoke(self, channel: _Channel, operation: str, payload):
+    def _disconnect(self):
+        if hasattr(self, "_sessions"):
+            self._sessions.clear()
+        super()._disconnect()
+
+    def _invoke(self, channel: EncoderChannel, operation: str, payload):
         if operation == "vision" and channel.slot is not None:
             return channel.call(operation, payload, prepare_ipc=vision_inputs)
         if operation != "audio":
@@ -151,7 +172,9 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
     def __init__(self, stage_model, **kwargs):
         super().__init__(stage_model, **kwargs)
         vc = stage_model.vllm_config
-        timeout_s = (getattr(vc, "additional_config", None) or {}).get("duplex_encoder_rpc_timeout_s", _RPC_TIMEOUT_S)
+        timeout_s = (getattr(vc, "additional_config", None) or {}).get(
+            "duplex_encoder_rpc_timeout_s", DEFAULT_RPC_TIMEOUT_S
+        )
         if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s <= 0:
             raise ValueError("duplex_encoder_rpc_timeout_s must be a finite positive number")
         self._tp = None
@@ -283,7 +306,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         if not active:
             return
         try:
-            with self._vision_stream, _capture_encoder_work(any(item.work is not None for item in active)) as spans:
+            with self._vision_stream, capture_encoder_work(any(item.work is not None for item in active)) as spans:
                 encoded = self._encode_frames([item.frame for item in active], early=True)
                 ready = self._vision_stream.record_event()
             if encoded is not None and len(encoded) != len(active):
@@ -444,10 +467,11 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                     if isinstance(exc, EncoderRequestError):
                         raise
                     if isinstance(exc, (OSError, EOFError, ValueError, RuntimeError)):
-                        raise EncoderRequestError(str(exc) or type(exc).__name__) from exc
+                        raise EncoderRequestError(_client_safe_error(exc)) from exc
                     raise
+                message = str(exc) if isinstance(exc, EncoderRequestError) else _client_safe_error(exc)
                 packet = {
-                    "error": str(exc) or type(exc).__name__,
+                    "error": message,
                     "rejected": isinstance(exc, EncoderBatchRejectedError),
                 }
         packet = group.broadcast_tensor_dict(packet)
@@ -575,7 +599,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
 
     def _send_audio_batch(self, group, units):
         try:
-            with _capture_encoder_work(any(item.work is not None for item in group)) as spans:
+            with capture_encoder_work(any(item.work is not None for item in group)) as spans:
                 embeddings = self._call("audio", units)
             if len(embeddings) != len(group):
                 raise EncoderRequestError("MiniCPM-o encoder returned an incomplete audio batch")

@@ -13,12 +13,20 @@ import torch
 
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.core.sched.duplex_stage_work import duplex_input_work
-from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderRequestError
-from vllm_omni.model_executor.common.duplex.encoder.transport import (
-    _Channel,
-    _pack_embeddings,
-    _receive,
-    _send,
+from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
+from vllm_omni.distributed.ec_transfer.transport import (
+    EncoderChannel as _Channel,
+)
+from vllm_omni.distributed.ec_transfer.transport import (
+    pack_embeddings as _pack_embeddings,
+)
+from vllm_omni.distributed.ec_transfer.transport import (
+    receive_message as _receive,
+)
+from vllm_omni.distributed.ec_transfer.transport import (
+    send_message as _send,
+)
+from vllm_omni.distributed.ec_transfer.transport import (
     stage_tensors,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import ExternalEncoderRuntime
@@ -129,7 +137,7 @@ def test_failed_session_input_reports_request_error(operation):
     runtime = stage0_vision_runtime()
     state = _MiniCPMO45Stage0SessionState(session_id="a")
     fail = Mock(side_effect=EncoderRequestError("encoder failed"))
-    audio = np.zeros(4, dtype=np.float32)
+    audio: np.ndarray = np.zeros(4, dtype=np.float32)
     if operation == "reference":
         runtime._decode_ref_audio_from_session_config = lambda _: audio
         runtime._stage_ref_audio_embeddings = fail

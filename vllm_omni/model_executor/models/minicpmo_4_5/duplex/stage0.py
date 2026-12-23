@@ -24,7 +24,7 @@ from vllm.multimodal.image import open_image
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
-from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderRequestError
+from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,

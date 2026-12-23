@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Shared Unix socket, EC connector, and CUDA IPC transport for duplex encoders."""
+"""Shared Unix socket, EC connector, and CUDA IPC transport for independent encoders."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from math import prod
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Literal
 
 import torch
 from safetensors import SafetensorError
@@ -39,13 +40,13 @@ logger = init_logger(__name__)
 _codec_local = threading.local()
 _dispatch_spans: ContextVar[list[tuple[int, int]] | None] = ContextVar("encoder_dispatch", default=None)
 
-_RPC_TIMEOUT_S = 10.0
-_RELEASE_TIMEOUT_S = 1
-_IPC_BUFFER_BYTES = 16 * 1024 * 1024
+DEFAULT_RPC_TIMEOUT_S = 10.0
+RELEASE_TIMEOUT_S = 1
+IPC_BUFFER_BYTES = 16 * 1024 * 1024
 
 
 @contextmanager
-def _capture_encoder_work(enabled: bool) -> Iterator[list[tuple[int, int]] | None]:
+def capture_encoder_work(enabled: bool) -> Iterator[list[tuple[int, int]] | None]:
     """Scope producer timings to one synchronous RPC on a prefetch worker."""
     if not enabled:
         yield None
@@ -58,14 +59,14 @@ def _capture_encoder_work(enabled: bool) -> Iterator[list[tuple[int, int]] | Non
         _dispatch_spans.reset(token)
 
 
-def _encoder_revision(revision: str | None) -> str | None:
+def resolve_encoder_revision(revision: str | None) -> str | None:
     """Pin the same checkpoint for encoder launch and the MsgPack handshake."""
     # Hub ResolvedRevision is a str subclass that msgspec cannot encode.
     # Its string value is the requested ref, which may move between loads.
     return str(getattr(revision, "resolved", revision)) if revision is not None else None
 
 
-def _thread_codec() -> tuple[OmniMsgpackEncoder, OmniMsgpackDecoder]:
+def thread_codec() -> tuple[OmniMsgpackEncoder, OmniMsgpackDecoder]:
     codec = getattr(_codec_local, "codec", None)
     if codec is None:
         codec = (OmniMsgpackEncoder(), OmniMsgpackDecoder())
@@ -73,13 +74,13 @@ def _thread_codec() -> tuple[OmniMsgpackEncoder, OmniMsgpackDecoder]:
     return codec
 
 
-def _check_socket_directory(path: Path) -> None:
+def check_socket_directory(path: Path) -> None:
     parent = path.parent.stat()
     if parent.st_uid != os.getuid() or parent.st_mode & 0o077:
         raise ValueError("Use a private encoder socket directory owned by the current user (mode 0700)")
 
 
-def _ec_temp_dir(root: str | None = None) -> tempfile.TemporaryDirectory[str]:
+def ec_temp_dir(root: str | None = None) -> tempfile.TemporaryDirectory[str]:
     if root is not None:
         return tempfile.TemporaryDirectory(prefix="omni-ec-", dir=root)
     try:
@@ -89,11 +90,11 @@ def _ec_temp_dir(root: str | None = None) -> tempfile.TemporaryDirectory[str]:
         return tempfile.TemporaryDirectory(prefix="omni-ec-")
 
 
-def _connector(directory: str, role: str):
+def create_ec_connector(directory: str, role: Literal["ec_producer", "ec_both", "ec_consumer"]):
     transfer = ECTransferConfig(
         ec_connector="ECExampleConnector", ec_role=role, ec_connector_extra_config={"shared_storage_path": directory}
     )
-    config = SimpleNamespace(model_config=None, ec_transfer_config=transfer)
+    config: Any = SimpleNamespace(model_config=None, ec_transfer_config=transfer)
     return ECConnectorFactory.create_connector(config, ECConnectorRole.WORKER)
 
 
@@ -105,15 +106,15 @@ def _set_remaining_timeout(channel: socket.socket, deadline: float | None) -> No
         channel.settimeout(remaining)
 
 
-def _send(channel: socket.socket, value: object, deadline: float | None = None) -> None:
-    encoder, _ = _thread_codec()
+def send_message(channel: socket.socket, value: object, deadline: float | None = None) -> None:
+    encoder, _ = thread_codec()
     data = encoder.encode(value)
     for part in (len(data).to_bytes(4, "big"), data):
         _set_remaining_timeout(channel, deadline)
         channel.sendall(part)
 
 
-def _receive(channel: socket.socket, deadline: float | None = None):
+def receive_message(channel: socket.socket, deadline: float | None = None):
     def read_exactly(size: int) -> bytearray:
         data = bytearray(size)
         remaining = memoryview(data)
@@ -125,21 +126,21 @@ def _receive(channel: socket.socket, deadline: float | None = None):
             remaining = remaining[count:]
         return data
 
-    _, decoder = _thread_codec()
+    _, decoder = thread_codec()
     size = int.from_bytes(read_exactly(4), "big")
     return decoder.decode(read_exactly(size))
 
 
 @contextmanager
-def _cuda_ipc_buffer(device, *, handle=None):
+def cuda_ipc_buffer(device, *, handle=None):
     """Own or map one channel's dedicated allocation."""
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary, cudaIpcMemHandle_t
 
-    lib = CudaRTLibrary()
+    lib: Any = CudaRTLibrary()
     with ExitStack() as resources:
         try:
             if handle is None:
-                ptr = lib.cudaMalloc(_IPC_BUFFER_BYTES)
+                ptr = lib.cudaMalloc(IPC_BUFFER_BYTES)
                 resources.callback(lib.cudaFree, ptr)
                 handle = bytes(lib.cudaIpcGetMemHandle(ptr))
             else:
@@ -148,7 +149,7 @@ def _cuda_ipc_buffer(device, *, handle=None):
             array = SimpleNamespace(
                 __cuda_array_interface__={
                     "version": 3,
-                    "shape": (_IPC_BUFFER_BYTES,),
+                    "shape": (IPC_BUFFER_BYTES,),
                     "typestr": "|u1",
                     "data": (ptr.value, False),
                 }
@@ -203,9 +204,9 @@ def mapped_tensors(dtype: str, shapes, buffer: torch.Tensor) -> list[torch.Tenso
     return [v.view(s) for v, s in zip(views, shapes, strict=True)]
 
 
-def _pack_embeddings(output):
-    leaves, layout = tree_flatten(output)
-    layout = treespec_dumps(layout)
+def pack_embeddings(output):
+    leaves, spec = tree_flatten(output)
+    layout = treespec_dumps(spec)
     tensors = [t for t in leaves if t is not None]
     if not tensors:
         return None, layout, [None] * len(leaves)
@@ -214,7 +215,7 @@ def _pack_embeddings(output):
     return packed, layout, rows
 
 
-def _consume(connector, directory, descriptor, ipc_buffer=None, *, record_stream=None):
+def consume_embeddings(connector, directory, descriptor, ipc_buffer=None, *, record_stream=None):
     """Return embeddings owned by the caller so window replay can outlive the IPC slot."""
     location, layout, rows = descriptor
     layout = treespec_loads(layout)
@@ -255,7 +256,7 @@ def _load_ec_batch(connector, directory, key, rows):
 
 
 @dataclass
-class _IpcSlot:
+class IpcSlot:
     """One writer at a time. A socket handoff always follows an event record."""
 
     buffer: torch.Tensor
@@ -267,7 +268,7 @@ class _IpcSlot:
     @classmethod
     def open(cls, resources: ExitStack, device: torch.device, exchange):
         local = resources.enter_context(ExitStack())
-        buffer, handle = local.enter_context(_cuda_ipc_buffer(device))
+        buffer, handle = local.enter_context(cuda_ipc_buffer(device))
         if buffer is not None:
             events = torch.get_device_module(device).Event
             try:
@@ -283,7 +284,7 @@ class _IpcSlot:
                     host_stage = None
                     if device.type == "cuda":
                         try:
-                            host_stage = torch.empty(_IPC_BUFFER_BYTES, dtype=torch.uint8, pin_memory=True)
+                            host_stage = torch.empty(IPC_BUFFER_BYTES, dtype=torch.uint8, pin_memory=True)
                         except RuntimeError:
                             host_stage = None
                     local.callback(stream.synchronize)
@@ -295,7 +296,7 @@ class _IpcSlot:
     def accept(cls, resources: ExitStack, device, payload):
         handle, token = payload
         local = resources.enter_context(ExitStack())
-        buffer, _ = local.enter_context(_cuda_ipc_buffer(device, handle=handle))
+        buffer, _ = local.enter_context(cuda_ipc_buffer(device, handle=handle))
         if buffer is not None:
             events = torch.get_device_module(device).Event
             try:
@@ -310,23 +311,23 @@ class _IpcSlot:
         return None, None
 
 
-class _Channel:
+class EncoderChannel:
     """An ordered request/reply channel with independent timeout and slot ownership."""
 
-    def __init__(self, sock: socket.socket, directory: str, timeout_s: float = _RPC_TIMEOUT_S):
+    def __init__(self, sock: socket.socket, directory: str, timeout_s: float = DEFAULT_RPC_TIMEOUT_S):
         self.timeout_s = timeout_s
         self.sock = sock
         self.lock = threading.Lock()
-        self.consumer = _connector(directory, "ec_consumer")
+        self.consumer = create_ec_connector(directory, "ec_consumer")
         self.directory = directory
-        self.slot: _IpcSlot | None = None
+        self.slot: IpcSlot | None = None
 
     def exchange(self, message: object, *, one_way: bool = False):
-        deadline = time.monotonic() + (min(_RELEASE_TIMEOUT_S, self.timeout_s) if one_way else self.timeout_s)
-        _send(self.sock, message, deadline)
+        deadline = time.monotonic() + (min(RELEASE_TIMEOUT_S, self.timeout_s) if one_way else self.timeout_s)
+        send_message(self.sock, message, deadline)
         if one_way:
             return None
-        ok, result = _receive(self.sock, deadline)
+        ok, result = receive_message(self.sock, deadline)
         if self.slot is not None and self.slot.stream is not None:
             self.slot.received.wait(self.slot.stream)
         if not ok:
@@ -357,9 +358,9 @@ class _Channel:
                 result, intervals = self.exchange((operation, payload, True))
                 spans.extend((start, end) for start, end in intervals)
             if slot is None or slot.stream is None or not isinstance(result[0], dict):
-                return _consume(self.consumer, self.directory, result)
+                return consume_embeddings(self.consumer, self.directory, result)
             owner = torch.accelerator.current_stream(slot.buffer.device)
             with slot.stream:
-                output = _consume(self.consumer, self.directory, result, slot.buffer, record_stream=owner)
+                output = consume_embeddings(self.consumer, self.directory, result, slot.buffer, record_stream=owner)
             owner.wait_stream(slot.stream)
             return output

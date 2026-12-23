@@ -207,6 +207,7 @@ class LocalPDRotator:
         a pending grammar could finish during booking. Admission is shared, so
         any running or queued chat request bypasses rotation for this step.
         """
+        self.deferred_inputs.clear()
         if scheduler._pause_state == PauseState.PAUSED_ALL:
             return [], True, None
         prefill: list[Request] = []

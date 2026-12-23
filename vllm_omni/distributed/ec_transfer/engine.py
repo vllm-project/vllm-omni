@@ -11,7 +11,6 @@ from uuid import uuid4
 
 import torch
 from vllm import SamplingParams
-from vllm.distributed.ec_transfer.ec_connector.example_connector import ECExampleConnector
 from vllm.multimodal.inputs import (
     MultiModalBatchedField,
     MultiModalFeatureSpec,
@@ -22,7 +21,7 @@ from vllm.multimodal.inputs import (
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.request import Request
 
-from .transport import _IpcSlot
+from .transport import IpcSlot
 
 
 @dataclass
@@ -33,7 +32,7 @@ class EncoderWork:
     result: Future = field(default_factory=Future)
     descriptor: tuple | None = None
     error: str | None = None
-    slot: _IpcSlot | None = None
+    slot: IpcSlot | None = None
     spans: list[tuple[int, int]] | None = None
 
     def reply(self, ok: bool, value: object) -> None:
@@ -63,31 +62,6 @@ class EncoderWork:
             pooling_params=None,
             mm_features=[feature],
         )
-
-
-class EncoderIPCConnector(ECExampleConnector):
-    """Publish each scheduled output to its CUDA slot or host EC entry."""
-
-    pending_by_key: dict[str, EncoderWork] | None = None
-
-    def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
-        work = self.pending_by_key.get(mm_hash) if self.pending_by_key is not None else None
-        if work is None:
-            return super().save_caches(encoder_cache, mm_hash, **kwargs)
-        if work.descriptor is None or work.descriptor[0] is None:
-            return
-        packed = encoder_cache[mm_hash]
-        buffer = work.slot.buffer if work.slot is not None else None
-        try:
-            if buffer is None or packed.nbytes > buffer.numel() or packed.device != buffer.device:
-                super().save_caches(encoder_cache, mm_hash, **kwargs)
-                return
-            buffer[: packed.nbytes].view(packed.dtype).view_as(packed).copy_(packed)
-        except Exception as exc:  # noqa: BLE001
-            work.error = f"Failed to publish encoder embeddings: {exc or type(exc).__name__}"
-            return
-        location = {"dtype": str(packed.dtype).removeprefix("torch."), "shape": tuple(packed.shape)}
-        work.descriptor = (location, *work.descriptor[1:])
 
 
 class EncoderProducer(Protocol):

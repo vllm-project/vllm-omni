@@ -8,7 +8,7 @@ from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
-from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderBatchRejectedError, EncoderRequestError
+from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 
 
@@ -130,15 +130,22 @@ class MiniCPMOEncoderModelState(OmniModelState):
             try:
                 self.execute_mm_encoder(inputs)
             except EncoderRequestError as exc:
-                reason = str(exc)
+                batch_error = str(exc)
+                for req_id, indices in inputs.items():
+                    features = self.encoder_cache.mm_features.get(req_id)
+                    if not features:
+                        continue
+                    for index in indices:
+                        retry_errors[features[index].identifier] = batch_error
                 if isinstance(exc, EncoderBatchRejectedError) and len(inputs) > 1:
                     for req_id, indices in inputs.items():
                         try:
                             self.execute_mm_encoder({req_id: indices})
                         except EncoderRequestError as retry:
-                            features = self.encoder_cache.mm_features[req_id]
-                            for index in indices:
-                                retry_errors[features[index].identifier] = str(retry)
+                            features = self.encoder_cache.mm_features.get(req_id)
+                            if features:
+                                for index in indices:
+                                    retry_errors[features[index].identifier] = str(retry)
                             if not isinstance(retry, EncoderBatchRejectedError):
                                 break
                 self._record_missing_keys(inputs)

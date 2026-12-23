@@ -17,17 +17,24 @@ from threading import Lock
 import torch
 from vllm.logger import init_logger
 
-from .transport import _RPC_TIMEOUT_S, _Channel, _check_socket_directory, _encoder_revision, _IpcSlot, _receive
+from .transport import (
+    DEFAULT_RPC_TIMEOUT_S,
+    EncoderChannel,
+    IpcSlot,
+    check_socket_directory,
+    receive_message,
+    resolve_encoder_revision,
+)
 
 logger = init_logger(__name__)
 
-_STARTUP_TIMEOUT_S = 600
-_FAILOVER_COOLDOWN_S = 1.0
-_IPC_REOPEN_BUDGET = 1
+STARTUP_TIMEOUT_S = 600
+FAILOVER_COOLDOWN_S = 1.0
+IPC_REOPEN_BUDGET = 1
 
 
 @contextmanager
-def _local_encoder(mc, config, module: str):
+def launch_local_encoder(mc, config, module: str):
     """Start a native encoder on the Thinker's GPU and own it for the PD lifetime."""
     from vllm.platforms import current_platform
     from vllm.utils.platform_utils import cuda_get_device_properties
@@ -54,7 +61,7 @@ def _local_encoder(mc, config, module: str):
     ]
     if mc.trust_remote_code:
         command.append("--trust-remote-code")
-    if revision := _encoder_revision(mc.revision):
+    if revision := resolve_encoder_revision(mc.revision):
         command.extend(["--revision", revision])
     for name, value in config.items():
         command.append(f"--{name.replace('_', '-')}={json.dumps(value)}")
@@ -65,9 +72,9 @@ def _local_encoder(mc, config, module: str):
         with subprocess.Popen(command, pass_fds=(fd,), env=env) as process:
             child.close()
             try:
-                owner.settimeout(_STARTUP_TIMEOUT_S)
+                owner.settimeout(STARTUP_TIMEOUT_S)
                 try:
-                    path, encoder_gpu = _receive(owner)
+                    path, encoder_gpu = receive_message(owner)
                 except EOFError as exc:
                     raise RuntimeError("Encoder exited before startup, check its logs") from exc
                 if encoder_gpu != gpu:
@@ -82,36 +89,39 @@ def _local_encoder(mc, config, module: str):
                     process.kill()
 
 
-def _connect(path: str, mc, resources: ExitStack, timeout_s: float = _RPC_TIMEOUT_S) -> tuple[_Channel, object]:
-    _check_socket_directory(Path(path))
+def connect_encoder(
+    path: str, mc, resources: ExitStack, timeout_s: float = DEFAULT_RPC_TIMEOUT_S
+) -> tuple[EncoderChannel, object]:
+    check_socket_directory(Path(path))
     sock = resources.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
     deadline = time.monotonic() + timeout_s
     sock.settimeout(timeout_s)
     sock.connect(path)
-    model, revision, dtype, directory, capabilities = _receive(sock, deadline)
-    if (model, revision, dtype) != (mc.model, _encoder_revision(mc.revision), str(mc.dtype)):
-        raise ValueError(f"Encoder at {path} and Thinker must use the same model, revision and dtype")
-    return _Channel(sock, directory, timeout_s), capabilities
+    model, revision, dtype, directory, capabilities = receive_message(sock, deadline)
+    if (model, revision, dtype) != (mc.model, resolve_encoder_revision(mc.revision), str(mc.dtype)):
+        logger.error("Encoder at %s and Thinker must use the same model, revision and dtype", path)
+        raise ValueError("Encoder and Thinker must use the same model, revision and dtype")
+    return EncoderChannel(sock, directory, timeout_s), capabilities
 
 
 class EncoderEndpoint:
     """Reconnect only this socket, without replaying an ambiguous stateful request."""
 
-    def __init__(self, path, mc, timeout_s: float = _RPC_TIMEOUT_S):
+    def __init__(self, path, mc, timeout_s: float = DEFAULT_RPC_TIMEOUT_S):
         self.timeout_s = timeout_s
         self.path = path
         self.mc = mc
         self.lock = Lock()
         self.closed = False
         self.retry_after = 0.0
-        self.channel: _Channel | None = None
+        self.channel: EncoderChannel | None = None
         self._ipc_target: tuple[ExitStack, torch.device] | None = None
-        self._ipc_reopens_remaining = _IPC_REOPEN_BUDGET
+        self._ipc_reopens_remaining = IPC_REOPEN_BUDGET
         self.capabilities = self._open()
 
     def _open(self, *, restore_ipc: bool = False):
         with ExitStack() as resources:
-            channel, capabilities = _connect(self.path, self.mc, resources, self.timeout_s)
+            channel, capabilities = connect_encoder(self.path, self.mc, resources, self.timeout_s)
             self.resources = resources.pop_all()
             self.channel = channel
             self.retry_after = 0.0
@@ -128,7 +138,7 @@ class EncoderEndpoint:
         """The exporter must outlive the encoder, including during teardown."""
         assert self.channel is not None
         try:
-            self.channel.slot = _IpcSlot.open(resources, device, self.channel.exchange)
+            self.channel.slot = IpcSlot.open(resources, device, self.channel.exchange)
         except (OSError, EOFError, RuntimeError) as exc:
             self._ipc_target = None
             self._disconnect()
@@ -173,10 +183,10 @@ class EncoderEndpoint:
                 return self._invoke(self.channel, operation, payload)
             except (OSError, EOFError):
                 self._disconnect()
-                self.retry_after = time.monotonic() + _FAILOVER_COOLDOWN_S
+                self.retry_after = time.monotonic() + FAILOVER_COOLDOWN_S
                 raise
 
-    def _invoke(self, channel: _Channel, operation: str, payload):
+    def _invoke(self, channel: EncoderChannel, operation: str, payload):
         """Run model-specific preparation and the RPC under the same connection lock."""
         return channel.call(operation, payload)
 
@@ -188,7 +198,7 @@ class EncoderEndpoint:
             self.channel.exchange(message, one_way=True)
         except OSError:
             self._disconnect()
-            self.retry_after = time.monotonic() + _FAILOVER_COOLDOWN_S
+            self.retry_after = time.monotonic() + FAILOVER_COOLDOWN_S
             logger.warning("Encoder notification failed", exc_info=True)
 
 
@@ -214,7 +224,7 @@ class EncoderClient:
             if not paths:
                 if "ec_transfer_config" not in options:
                     ipc = resources.enter_context(ExitStack())
-                paths = (resources.enter_context(_local_encoder(mc, options, module)),)
+                paths = (resources.enter_context(launch_local_encoder(mc, options, module)),)
             for path in paths:
                 for pool in (self.main, self.early) if background else (self.main,):
                     endpoint = endpoint_type(path, mc, timeout_s)

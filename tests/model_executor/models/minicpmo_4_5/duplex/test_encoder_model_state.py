@@ -18,7 +18,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
-from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderRequestError
+from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_model_state import MiniCPMOEncoderModelState
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 
@@ -154,7 +154,7 @@ def test_unexpected_model_error_is_not_suppressed(state):
 
 
 def test_rejected_chat_batch_is_split_but_transport_failure_is_not_retried(state):
-    from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderBatchRejectedError
+    from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError
 
     rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
     rpc.side_effect = [
@@ -204,7 +204,7 @@ def test_chat_failure_preserves_duplex_errors_and_skips_future_media(state, monk
 
 
 def test_split_retry_reports_transport_failure_to_shared_media_and_stops(state):
-    from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderBatchRejectedError
+    from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError
 
     rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
     rpc.side_effect = [EncoderBatchRejectedError("batch"), [torch.ones(1, 2)], EncoderRequestError("timeout")]
@@ -216,3 +216,20 @@ def test_split_retry_reports_transport_failure_to_shared_media_and_stops(state):
     state.run_preprocess(batch, {})
     assert state.get_request_errors()[1] == {"slow": "timeout", "shared": "timeout", "later": "batch"}
     assert rpc.call_count == 3
+
+
+def test_earlier_failed_shared_media_keeps_its_reason_when_unrelated_batch_fails(state):
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.side_effect = [EncoderRequestError("first failure"), EncoderRequestError("unrelated failure")]
+    state.encoder_cache.add_request("first", [_image("old")])
+    state.encoder_cache.add_request("old_shared", [replace(_image("old"), data=None)])
+    state.prepare_inputs_embeds({"first": [0]}, _batch("first"), None)
+
+    state.encoder_cache.add_request("new", [_image("fresh")])
+    batch = _batch("old_shared", "new")
+    state.prepare_inputs_embeds({"new": [0]}, batch, None)
+    state.run_preprocess(batch, {})
+    assert state.get_request_errors()[1] == {
+        "old_shared": "Missing MiniCPM-o encoder input after an earlier failure",
+        "new": "unrelated failure",
+    }

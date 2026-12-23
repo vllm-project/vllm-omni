@@ -6,18 +6,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import queue
-import shutil
 import signal
 import socket
-import socketserver
-import threading
 from contextlib import ExitStack
 from pathlib import Path
 from time import monotonic_ns
 from types import SimpleNamespace
 from typing import cast
-from uuid import uuid4
 
 import torch
 from torch.utils._pytree import tree_map_only
@@ -30,18 +25,16 @@ from vllm.v1.engine.core import EngineCore
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.request import Request
 
+from vllm_omni.distributed.ec_transfer.connector import EncoderIPCConnector, wrap_ec_transfer_config
+from vllm_omni.distributed.ec_transfer.engine import EncoderWork
+from vllm_omni.distributed.ec_transfer.server import EncoderServer
+from vllm_omni.distributed.ec_transfer.transport import (
+    check_socket_directory,
+    ec_temp_dir,
+    pack_embeddings,
+)
 from vllm_omni.engine.arg_utils import OmniEngineArgs
 from vllm_omni.engine.stage_init_utils import set_death_signal
-from vllm_omni.model_executor.common.duplex.encoder.engine import EncoderIPCConnector, EncoderWork, run_encoder_step
-from vllm_omni.model_executor.common.duplex.encoder.transport import (
-    _check_socket_directory,
-    _ec_temp_dir,
-    _encoder_revision,
-    _IpcSlot,
-    _pack_embeddings,
-    _receive,
-    _send,
-)
 
 from ..config import patch_minicpmo_remote_config
 from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration
@@ -98,6 +91,16 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
             )
         self.pending: list[EncoderWork] = []
         self.pending_by_key: dict[str, EncoderWork] = {}
+
+    def encoder_capabilities(self) -> bool:
+        return self.runtime.batches_audio_encoder()
+
+    @staticmethod
+    def scope_payload(peer: str, operation: str, payload):
+        if operation != "audio":
+            return payload, ()
+        scoped = [(None if sid is None else (peer, sid), index, features) for sid, index, features in payload]
+        return scoped, [sid for sid, _, _ in scoped if sid is not None]
 
     def prepare_request(self, work: EncoderWork, index: int, budget: int) -> Request:
         """Reserve encoder rows for an atomic duplex batch in the V1 scheduler."""
@@ -206,7 +209,7 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
         try:
             if output is None:
                 output = self._dispatch([work], work.payload)
-            packed, layout, rows = _pack_embeddings(output)
+            packed, layout, rows = pack_embeddings(output)
             work.descriptor = (work.key if packed is not None else None, layout, rows)
             if packed is not None:
                 return packed
@@ -267,116 +270,6 @@ def _parse_args():
     return parser.parse_args()
 
 
-class _Connection(socketserver.BaseRequestHandler):
-    """Keep each PD connection's audio history private, including on disconnect."""
-
-    def handle(self) -> None:
-        slot = None
-        resources = ExitStack()
-        peer = uuid4().hex
-        sessions = set()
-        last_key = None
-        try:
-            _send(self.request, self.server.info)
-            while True:
-                message = _receive(self.request)
-                operation, payload = message[:2]
-                timed = len(message) == 3 and message[2] is True
-                if operation == "open_ipc":
-                    if not self.server.ipc or slot is not None:
-                        return
-                    slot, handle = _IpcSlot.accept(resources, self.server.model.runtime.device, payload)
-                    if slot is not None:
-                        resources.callback(slot.sent.synchronize)
-                    _send(self.request, (True, handle))
-                    continue
-                if operation == "release":
-                    session = (peer, payload)
-                    sessions.discard(session)
-                    self.server.inbox.put(EncoderWork(operation, session))
-                    continue
-                if operation == "audio":
-                    payload = [
-                        (None if sid is None else (peer, sid), index, features) for sid, index, features in payload
-                    ]
-                    sessions.update(sid for sid, _, _ in payload if sid is not None)
-                work = EncoderWork(operation, payload, slot=slot, spans=[] if timed else None)
-                self.server.inbox.put(work)
-                reply = work.result.result()
-                if reply[0] and isinstance(reply[1][0], dict):
-                    last_key = None
-                elif reply[0] and reply[1][0] is not None:
-                    last_key = work.key
-                else:
-                    if not reply[0] and operation == "audio":
-                        sessions.difference_update(sid for sid, _, _ in payload if sid is not None)
-                    shutil.rmtree(self.server.directory / work.key, ignore_errors=True)
-                    last_key = None
-                if reply[0] and timed:
-                    reply = (True, (reply[1], work.spans))
-                _send(self.request, reply)
-        except (EOFError, OSError):
-            return
-        finally:
-            for session in sessions:
-                self.server.inbox.put(EncoderWork("release", session))
-            if last_key:
-                shutil.rmtree(self.server.directory / last_key, ignore_errors=True)
-            resources.close()
-
-
-class _EncoderServer(socketserver.ThreadingUnixStreamServer):
-    daemon_threads = True
-
-    def __init__(self, path: Path, directory: Path, engine: EngineCore, *, ipc: bool = False):
-        self.inbox: queue.Queue[EncoderWork | None] = queue.Queue()
-        self.directory = directory
-        self.engine = engine
-        self.model = engine.model_executor.driver_worker.worker.get_model()
-        mc = engine.vllm_config.model_config
-        self.ipc = ipc
-        revision = _encoder_revision(mc.revision)
-        self.info = (mc.model, revision, str(mc.dtype), str(directory), self.model.runtime.batches_audio_encoder())
-        super().__init__(str(path), _Connection)
-
-    def _watch_owner(self, owner: socket.socket) -> None:
-        try:
-            owner.recv(1)
-        finally:
-            self.inbox.put(None)
-
-    def run(self, owner: socket.socket | None = None) -> None:
-        if owner is not None:
-            from vllm.platforms import current_platform
-            from vllm.utils.platform_utils import cuda_get_device_properties
-
-            gpu = cuda_get_device_properties(current_platform.current_device(), ("uuid",), init_cuda=True)[0]
-            _send(owner, (self.server_address, str(gpu)))
-            threading.Thread(target=self._watch_owner, args=(owner,), daemon=True).start()
-        thread = threading.Thread(target=self.serve_forever, daemon=True)
-        thread.start()
-        logger.info("MiniCPM-o encoder engine ready at %s", self.server_address)
-        limit = self.engine.vllm_config.scheduler_config.max_num_seqs
-        try:
-            while (first := self.inbox.get()) is not None:
-                batch = [first]
-                scheduled = 0 if first.operation == "release" else 1
-                while scheduled < limit:
-                    try:
-                        work = self.inbox.get_nowait()
-                    except queue.Empty:
-                        break
-                    if work is None:
-                        return
-                    batch.append(work)
-                    if work.operation != "release":
-                        scheduled += 1
-                run_encoder_step(self.engine, self.model, batch)
-        finally:
-            self.shutdown()
-            thread.join()
-
-
 def main() -> None:
     args = _parse_args()
     transfer = ECTransferConfig(
@@ -389,11 +282,9 @@ def main() -> None:
     if not transfer.is_encode_only or transfer.ec_connector != "ECExampleConnector":
         raise ValueError("MiniCPM-o requires an ECExampleConnector ec_producer")
     ipc = args.control_fd is not None and args.ec_transfer_config is None
-    transfer.ec_connector = "EncoderIPCConnector"
-    transfer.ec_connector_module_path = EncoderIPCConnector.__module__
     root = transfer.ec_connector_extra_config.get("shared_storage_path")
     with ExitStack() as resources:
-        directory = resources.enter_context(_ec_temp_dir(root))
+        directory = resources.enter_context(ec_temp_dir(root))
         owner = None
         if args.control_fd is not None:
             set_death_signal(signal.SIGTERM)
@@ -401,15 +292,16 @@ def main() -> None:
             path = Path(directory).absolute() / "encoder.sock"
         else:
             path = args.socket_path.absolute()
-        _check_socket_directory(path)
+        check_socket_directory(path)
         signal.signal(signal.SIGTERM, signal.default_int_handler)
         transfer.ec_connector_extra_config["shared_storage_path"] = directory
+        transfer = wrap_ec_transfer_config(transfer)
         try:
             engine = _create_engine(args, transfer)
         except KeyboardInterrupt:
             return
         try:
-            with _EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
+            with EncoderServer(path, Path(directory), engine, ipc=ipc) as server:
                 connector = cast(EncoderIPCConnector, get_ec_transfer())
                 connector.pending_by_key = server.model.pending_by_key
                 try:

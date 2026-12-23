@@ -4,7 +4,7 @@
 
 from torch.utils._pytree import tree_flatten, tree_unflatten, treespec_dumps, treespec_loads
 
-from vllm_omni.model_executor.common.duplex.encoder.transport import IpcInputs, mapped_tensors
+from vllm_omni.distributed.ec_transfer.transport import IpcInputs, mapped_tensors
 
 _DEFAULT_ENCODER_TOKEN_BUDGET = 16384
 

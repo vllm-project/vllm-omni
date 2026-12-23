@@ -12,18 +12,20 @@ from uuid import uuid4
 import pytest
 import torch
 
-from vllm_omni.model_executor.common.duplex.encoder.client import EncoderEndpoint
-from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderBatchRejectedError, EncoderRequestError
-from vllm_omni.model_executor.common.duplex.encoder.transport import (
-    _Channel,
-    _connector,
-    _consume,
-    _cuda_ipc_buffer,
-    _IpcSlot,
-    _pack_embeddings,
-    _receive,
-    _send,
-    _thread_codec,
+from vllm_omni.distributed.ec_transfer.client import EncoderEndpoint, connect_encoder
+from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
+from vllm_omni.distributed.ec_transfer.transport import (
+    EncoderChannel,
+    IpcInputs,
+    IpcSlot,
+    consume_embeddings,
+    create_ec_connector,
+    cuda_ipc_buffer,
+    mapped_tensors,
+    pack_embeddings,
+    receive_message,
+    send_message,
+    thread_codec,
 )
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
@@ -33,19 +35,19 @@ def test_ec_round_trip_preserves_frame_and_request_boundaries(tmp_path, monkeypa
     monkeypatch.setattr(
         "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
     )
-    producer = _connector(str(tmp_path), "ec_producer")
-    consumer = _connector(str(tmp_path), "ec_consumer")
+    producer = create_ec_connector(str(tmp_path), "ec_producer")
+    consumer = create_ec_connector(str(tmp_path), "ec_consumer")
     audio = torch.arange(24, dtype=torch.bfloat16).view(3, 8)
     video = torch.ones(64, 8, dtype=torch.bfloat16)
     output = ([video, video + 1], [None, audio, audio[:0]])
-    packed, layout, rows = _pack_embeddings(output)
+    packed, layout, rows = pack_embeddings(output)
     key = uuid4().hex
     producer.save_caches({key: packed}, key)
     assert producer.has_cache_item(key)
     reader, writer = socket.socketpair()
     with reader, writer:
-        _send(writer, (key, layout, rows))
-        frames, requests = _consume(consumer, tmp_path, _receive(reader))
+        send_message(writer, (key, layout, rows))
+        frames, requests = consume_embeddings(consumer, tmp_path, receive_message(reader))
     assert len(frames) == 2 and len(requests) == 3 and requests[0] is None
     for expected, actual in zip([*output[0], *output[1][1:]], [*frames, *requests[1:]], strict=True):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -56,7 +58,7 @@ def test_failed_cuda_ipc_export_releases_slot_and_clears_error(monkeypatch):
     lib = Mock()
     lib.cudaIpcGetMemHandle.side_effect = RuntimeError("IPC unsupported")
     monkeypatch.setattr("vllm.distributed.device_communicators.cuda_wrapper.CudaRTLibrary", lambda: lib)
-    with _cuda_ipc_buffer("cuda:0") as (buffer, handle):
+    with cuda_ipc_buffer("cuda:0") as (buffer, handle):
         assert buffer is None and handle is None
         lib.cudaGetLastError.assert_called_once_with()
         lib.cudaFree.assert_called_once_with(lib.cudaMalloc.return_value)
@@ -64,7 +66,7 @@ def test_failed_cuda_ipc_export_releases_slot_and_clears_error(monkeypatch):
 
 
 def test_ipc_event_unavailable_releases_allocation(monkeypatch):
-    from vllm_omni.model_executor.common.duplex.encoder import transport as enc
+    from vllm_omni.distributed.ec_transfer import transport as enc
 
     released = Event()
 
@@ -75,13 +77,13 @@ def test_ipc_event_unavailable_releases_allocation(monkeypatch):
         finally:
             released.set()
 
-    monkeypatch.setattr(enc, "_cuda_ipc_buffer", allocate)
+    monkeypatch.setattr(enc, "cuda_ipc_buffer", allocate)
     monkeypatch.setattr(
         torch, "get_device_module", Mock(return_value=Mock(Event=Mock(side_effect=RuntimeError("no IPC"))))
     )
     exchange = Mock()
     with ExitStack() as resources:
-        assert _IpcSlot.open(resources, torch.device("cuda"), exchange) is None
+        assert IpcSlot.open(resources, torch.device("cuda"), exchange) is None
         assert released.is_set()
     exchange.assert_not_called()
 
@@ -89,20 +91,41 @@ def test_ipc_event_unavailable_releases_allocation(monkeypatch):
 def test_rejected_reply_keeps_private_details_off_the_client_and_channel_usable():
     peer, sock = socket.socketpair()
     with peer, sock:
-        channel = _Channel(sock, ".")
-        _send(peer, (False, "Permission denied: /private/encoder/cache"))
+        channel = EncoderChannel(sock, ".")
+        send_message(peer, (False, "Permission denied: /private/encoder/cache"))
         with pytest.raises(EncoderBatchRejectedError, match="^Encoder request failed$"):
             channel.exchange(("patches", []))
-        _send(peer, (True, "next"))
+        send_message(peer, (True, "next"))
         assert channel.exchange(("patches", [])) == "next"
+
+
+def test_connect_mismatch_hides_socket_path(tmp_path):
+    tmp_path.chmod(0o700)
+    sock_path = tmp_path / "private-encoder.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(sock_path))
+    listener.listen(1)
+
+    def serve() -> None:
+        conn, _ = listener.accept()
+        with conn:
+            send_message(conn, ("other-model", "rev", "torch.float32", str(tmp_path), True))
+
+    with listener, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(serve)
+        mc = SimpleNamespace(model="expected-model", revision="rev", dtype=torch.float32)
+        with ExitStack() as resources, pytest.raises(ValueError, match="same model, revision and dtype") as exc_info:
+            connect_encoder(str(sock_path), mc, resources)
+        future.result(timeout=5)
+        assert str(sock_path) not in str(exc_info.value)
 
 
 def test_closed_channel_never_writes_ipc_slot(monkeypatch):
     stage = Mock(return_value=None)
-    monkeypatch.setattr("vllm_omni.model_executor.common.duplex.encoder.transport.stage_tensors", stage)
+    monkeypatch.setattr("vllm_omni.distributed.ec_transfer.transport.stage_tensors", stage)
     peer, sock = socket.socketpair()
     with peer, sock:
-        channel = _Channel(sock, ".")
+        channel = EncoderChannel(sock, ".")
         channel.slot = Mock()
         sock.close()
         with pytest.raises(OSError, match="closed"):
@@ -120,7 +143,7 @@ def test_transport_failure_disconnects_endpoint(failure, error):
         endpoint = EncoderEndpoint.__new__(EncoderEndpoint)
         endpoint.lock = Lock()
         endpoint.closed = False
-        endpoint.channel = _Channel(sock, ".", timeout_s=0.1)
+        endpoint.channel = EncoderChannel(sock, ".", timeout_s=0.1)
         endpoint.resources = ExitStack()
         endpoint.resources.enter_context(sock)
         payload = b""
@@ -144,32 +167,32 @@ def test_consume_wraps_ipc_and_ec_load_failures(tmp_path, monkeypatch):
         def clone(self, *args, **kwargs):
             raise torch.OutOfMemoryError("no memory for window replay")
 
-    packed, layout, rows = _pack_embeddings([torch.ones(2, 2)])
+    packed, layout, rows = pack_embeddings([torch.ones(2, 2)])
     descriptor = ({"dtype": "float32", "shape": tuple(packed.shape)}, layout, rows)
     slot = torch.empty(64, dtype=torch.uint8).as_subclass(UncopyableSlot)
     with pytest.raises(EncoderRequestError, match="Failed to copy"):
-        _consume(None, tmp_path, descriptor, slot)
+        consume_embeddings(None, tmp_path, descriptor, slot)
 
     monkeypatch.setattr(
         "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
     )
-    consumer = _connector(str(tmp_path), "ec_consumer")
+    consumer = create_ec_connector(str(tmp_path), "ec_consumer")
     with pytest.raises(EncoderRequestError, match="Invalid encoder EC key"):
-        _consume(consumer, tmp_path, ("../escape", layout, rows))
+        consume_embeddings(consumer, tmp_path, ("../escape", layout, rows))
     with pytest.raises(EncoderRequestError, match="Failed to read"):
-        _consume(consumer, tmp_path, (uuid4().hex, layout, rows))
+        consume_embeddings(consumer, tmp_path, (uuid4().hex, layout, rows))
 
 
 def test_thread_local_msgpack_codec_isolates_threads():
-    main_codec = _thread_codec()
-    assert _thread_codec() is main_codec
+    main_codec = thread_codec()
+    assert thread_codec() is main_codec
     with ThreadPoolExecutor(max_workers=2) as pool:
-        other = pool.submit(_thread_codec).result(timeout=5)
+        other = pool.submit(thread_codec).result(timeout=5)
     assert other[0] is not main_codec[0] and other[1] is not main_codec[1]
 
 
 def test_ipc_slot_accept_omits_unused_server_stream(monkeypatch):
-    from vllm_omni.model_executor.common.duplex.encoder import transport as enc
+    from vllm_omni.distributed.ec_transfer import transport as enc
 
     @contextmanager
     def map_buffer(device, *, handle=None):
@@ -177,25 +200,23 @@ def test_ipc_slot_accept_omits_unused_server_stream(monkeypatch):
 
     event_cls = Mock()
     event_cls.return_value.ipc_handle.return_value = b"server-ev"
-    monkeypatch.setattr(enc, "_cuda_ipc_buffer", map_buffer)
+    monkeypatch.setattr(enc, "cuda_ipc_buffer", map_buffer)
     monkeypatch.setattr(torch, "get_device_module", Mock(return_value=Mock(Event=event_cls)))
     with ExitStack() as resources:
-        slot, reply = _IpcSlot.accept(resources, torch.device("cpu"), (b"mem", b"client-ev"))
+        slot, reply = IpcSlot.accept(resources, torch.device("cpu"), (b"mem", b"client-ev"))
         assert slot is not None and slot.stream is None and slot.host_stage is None
         assert reply == b"server-ev"
 
 
 @pytest.mark.parametrize("capacity", [4, 64])
 def test_channel_stages_opaque_inputs_or_sends_original_payload(capacity):
-    from vllm_omni.model_executor.common.duplex.encoder.transport import IpcInputs, mapped_tensors
-
     data = torch.arange(6, dtype=torch.float32).view(2, 3)
     payload = {"samples": data}
     prepare = Mock(return_value=IpcInputs("features_ipc", [data], ("custom",)))
     with socket.socket() as sock:
-        channel = _Channel(sock, ".")
-        channel.exchange = Mock(return_value=_pack_embeddings([None]))
-        channel.slot = _IpcSlot(torch.zeros(capacity, dtype=torch.uint8), Mock(), Mock(), MagicMock())
+        channel = EncoderChannel(sock, ".")
+        channel.exchange = Mock(return_value=pack_embeddings([None]))
+        channel.slot = IpcSlot(torch.zeros(capacity, dtype=torch.uint8), Mock(), Mock(), MagicMock())
         assert channel.call("features", payload, prepare_ipc=prepare) == [None]
         operation, descriptor = channel.exchange.call_args.args[0]
         if capacity < data.nbytes:

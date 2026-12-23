@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Unix-socket server driving an independent V1 encoder-only EngineCore."""
+
+from __future__ import annotations
+
+import queue
+import shutil
+import socket
+import socketserver
+import threading
+from collections.abc import Callable, Iterable
+from contextlib import ExitStack
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from vllm.logger import init_logger
+from vllm.v1.engine.core import EngineCore
+
+from .engine import EncoderWork, run_encoder_step
+from .transport import IpcSlot, receive_message, resolve_encoder_revision, send_message
+
+logger = init_logger(__name__)
+
+ScopePayloadHook = Callable[[str, str, Any], tuple[Any, Iterable[Any]]]
+
+
+class EncoderConnection(socketserver.BaseRequestHandler):
+    """Keep each peer connection's IPC slot and scoped session state private."""
+
+    server: EncoderServer  # type: ignore[assignment]
+
+    def handle(self) -> None:
+        slot = None
+        resources = ExitStack()
+        peer = uuid4().hex
+        sessions: set[Any] = set()
+        last_key: str | None = None
+        try:
+            send_message(self.request, self.server.info)
+            while True:
+                message = receive_message(self.request)
+                operation, payload = message[:2]
+                timed = len(message) == 3 and message[2] is True
+                if operation == "open_ipc":
+                    if not self.server.ipc or slot is not None:
+                        return
+                    slot, handle = IpcSlot.accept(resources, self.server.device, payload)
+                    if slot is not None:
+                        resources.callback(slot.sent.synchronize)
+                    send_message(self.request, (True, handle))
+                    continue
+                if operation == "release":
+                    session = (peer, payload)
+                    sessions.discard(session)
+                    self.server.inbox.put(EncoderWork(operation, session))
+                    continue
+                touched: tuple[Any, ...] = ()
+                if self.server.scope_payload is not None:
+                    payload, touched_iter = self.server.scope_payload(peer, operation, payload)
+                    touched = tuple(touched_iter)
+                    sessions.update(touched)
+                work = EncoderWork(operation, payload, slot=slot, spans=[] if timed else None)
+                self.server.inbox.put(work)
+                reply = work.result.result()
+                if reply[0] and isinstance(reply[1][0], dict):
+                    last_key = None
+                elif reply[0] and reply[1][0] is not None:
+                    last_key = work.key
+                else:
+                    if not reply[0] and touched:
+                        sessions.difference_update(touched)
+                    shutil.rmtree(self.server.directory / work.key, ignore_errors=True)
+                    last_key = None
+                if reply[0] and timed:
+                    reply = (True, (reply[1], work.spans))
+                send_message(self.request, reply)
+        except (EOFError, OSError):
+            return
+        finally:
+            for session in sessions:
+                self.server.inbox.put(EncoderWork("release", session))
+            if last_key:
+                shutil.rmtree(self.server.directory / last_key, ignore_errors=True)
+            resources.close()
+
+
+class EncoderServer(socketserver.ThreadingUnixStreamServer):
+    """Serve ordered encoder RPCs over a Unix socket and step a V1 ``EngineCore``."""
+
+    daemon_threads = True
+
+    def __init__(
+        self,
+        path: Path,
+        directory: Path,
+        engine: EngineCore,
+        *,
+        ipc: bool = False,
+        capabilities: object = None,
+        device: object | None = None,
+        scope_payload: ScopePayloadHook | None = None,
+    ):
+        self.inbox: queue.Queue[EncoderWork | None] = queue.Queue()
+        self.directory = directory
+        self.engine = engine
+        self.model = engine.model_executor.driver_worker.worker.get_model()
+        mc = engine.vllm_config.model_config
+        self.ipc = ipc
+        if capabilities is None and hasattr(self.model, "encoder_capabilities"):
+            capabilities = self.model.encoder_capabilities()
+        if device is None:
+            device = getattr(self.model, "encoder_device", None)
+        if device is None:
+            runtime = getattr(self.model, "runtime", None)
+            device = getattr(runtime, "device", None)
+        if device is None:
+            device_cfg = getattr(engine.vllm_config, "device_config", None)
+            device = getattr(device_cfg, "device", None)
+        self.device = device
+        self.scope_payload: ScopePayloadHook | None = scope_payload or getattr(self.model, "scope_payload", None)
+        revision = resolve_encoder_revision(mc.revision)
+        self.info = (mc.model, revision, str(mc.dtype), str(directory), capabilities)
+        super().__init__(str(path), EncoderConnection)
+
+    def _watch_owner(self, owner: socket.socket) -> None:
+        try:
+            owner.recv(1)
+        finally:
+            self.inbox.put(None)
+
+    def run(self, owner: socket.socket | None = None) -> None:
+        if owner is not None:
+            from vllm.platforms import current_platform
+            from vllm.utils.platform_utils import cuda_get_device_properties
+
+            gpu = cuda_get_device_properties(current_platform.current_device(), ("uuid",), init_cuda=True)[0]
+            send_message(owner, (self.server_address, str(gpu)))
+            threading.Thread(target=self._watch_owner, args=(owner,), daemon=True).start()
+        thread = threading.Thread(target=self.serve_forever, daemon=True)
+        thread.start()
+        logger.info("Encoder engine ready at %s", self.server_address)
+        limit = self.engine.vllm_config.scheduler_config.max_num_seqs
+        try:
+            while (first := self.inbox.get()) is not None:
+                batch = [first]
+                scheduled = 0 if first.operation == "release" else 1
+                while scheduled < limit:
+                    try:
+                        work = self.inbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    if work is None:
+                        return
+                    batch.append(work)
+                    if work.operation != "release":
+                        scheduled += 1
+                run_encoder_step(self.engine, self.model, batch)
+        finally:
+            self.shutdown()
+            thread.join()

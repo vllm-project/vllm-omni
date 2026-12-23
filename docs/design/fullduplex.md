@@ -78,9 +78,11 @@ external encoders must match the Thinker's model, revision and dtype. The
 revision check uses the resolved commit when available, so a moving branch
 cannot silently pair different checkpoints.
 
-The internal `model_executor/common/duplex/encoder` package owns the ordered
-socket and tensor transport, managed process lifetime and V1 request loop.
-The model supplies its child entry point, handshake capabilities, tensor
+The internal `distributed/ec_transfer` package (peer to `distributed/kv_transfer`
+and `distributed/omni_connectors`) owns the ordered socket and tensor transport,
+managed process lifetime, Unix-socket server (`EncoderServer`), composing
+`EncoderIPCConnector` and V1 request loop. The model supplies its child entry
+point, handshake capabilities, optional per-connection payload scoping, tensor
 layout, row estimates, session cleanup and batching policy. The shared
 transport treats the operation and model metadata as opaque.
 
@@ -133,7 +135,9 @@ boundaries. This happens before the Thinker's duplex prefill because it builds
 the language input from the returned embeddings. See the
 [launch commands](../serving/full_duplex_api.md#run-independent-minicpm-o-encoder-engines).
 
-The managed encoder uses `EncoderIPCConnector` by default. Stage 0 owns
+The managed encoder wraps its configured EC producer with `EncoderIPCConnector`
+by default, publishing same-GPU batches to the CUDA IPC slot and delegating
+oversized or cross-device transfers to the underlying `ECConnectorBase`. Stage 0 owns
 separate CUDA IPC buffers for scheduled requests and background vision.
 The producer matches each scheduled cache key to its channel, waits on the
 input event and records an output event before replying. Stage 0 copies the

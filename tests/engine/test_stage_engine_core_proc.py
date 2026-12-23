@@ -344,3 +344,47 @@ def test_platform_compat_runs_before_engine_construction(monkeypatch):
     with pytest.raises(ConstructionStoppedError):
         StageEngineCoreProc()
     assert calls == ["platform", "engine"]
+
+
+def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    from vllm_omni.engine import stage_engine_core_proc as module
+
+    ready_fn = Mock(return_value=False)
+    flush_fn = Mock()
+    model = SimpleNamespace(
+        early_input_prefetch=Mock(),
+        input_ready=ready_fn,
+        input_defer_seconds=0.040,
+        flush_encoder_inputs=flush_fn,
+    )
+    executor = UniProcExecutor.__new__(UniProcExecutor)
+    executor.driver_worker = SimpleNamespace(worker=SimpleNamespace(model_runner=SimpleNamespace(model=model)))
+    scheduler = SimpleNamespace(input_ready=None, input_defer_seconds=0.0, flush_encoder_inputs=None)
+
+    def init_parent(self, *args, **kwargs):
+        self.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(
+                architectures=["Dummy"],
+                registry=SimpleNamespace(resolve_model_cls=lambda *a, **kw: (SimpleNamespace(), None)),
+            )
+        )
+        self.model_executor = executor
+        self.scheduler = scheduler
+        self.output_queue = Mock()
+        self.input_queue = Mock()
+
+    monkeypatch.setattr(module.current_omni_platform, "prepare_stage_engine", lambda: None)
+    monkeypatch.setattr(EngineCoreProc, "__init__", init_parent)
+    monkeypatch.setattr(module, "_bind_first_audio_sink", lambda *a, **kw: False)
+    monkeypatch.setattr(module, "_bind_native_data_plane_ready_sink", lambda *a, **kw: False)
+
+    proc = StageEngineCoreProc()
+    assert proc._early_input_prefetch is model.early_input_prefetch
+    assert scheduler.input_ready is ready_fn
+    assert scheduler.input_defer_seconds == pytest.approx(0.040)
+    assert scheduler.flush_encoder_inputs is flush_fn
