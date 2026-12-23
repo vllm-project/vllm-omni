@@ -31,6 +31,7 @@ logger = init_logger(__name__)
 # sizes do not depend on the prefill length.
 _WARMUP_TOKENS = 16
 # The "_warmup_" prefix makes omni runners skip stage-input preprocessing
+# (vllm_omni.worker.warmup.is_warmup_request).
 LONE_PREFILL_REQ_ID = "_warmup_triton_attention_prefill_"
 
 

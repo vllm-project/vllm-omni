@@ -24,7 +24,6 @@ from vllm_omni.distributed.omni_connectors.connectors.base import OmniConnectorB
 from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime import (
     _OmniConnectorRuntimeMixin,
     logger,
-    should_accumulate_full_payload_output,
 )
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, SchedulingMetadataUpdate
@@ -620,48 +619,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         if model_config is not None:
             return model_config
         return getattr(getattr(self, "vllm_config", None), "model_config", None)
-
-    def _should_accumulate_full_payload_output(self) -> bool:
-        """Gate send-side full-payload output accumulation only.
-
-        Cached per instance: the result depends only on model_config /
-        _custom_process_func, both of which are set at init time. Avoid
-        the per-step dynamic import inside the model decode loop.
-        """
-        if getattr(self, "_omni_connector", None) is None:
-            # No connector at all: send_full_payload_outputs would no-op.
-            # Skip the per-step accumulator+build that would otherwise be
-            # silently discarded.  Defends against a terminal stage whose
-            # custom_process_input_func has a *_full_payload derivative in
-            # the same module, even in pipelines that don't configure any
-            # connector at all.
-            #
-            # Known limitation: a *terminal-consumer* stage that has a
-            # connector configured for receiving upstream input is NOT
-            # caught here -- ``_omni_connector`` is non-None for it, and
-            # ``_load_custom_func`` may still resolve a ``*_full_payload``
-            # derivative from this stage's ``custom_process_input_func``.
-            # In that case the accumulator builds payloads that
-            # ``send_full_payload_outputs`` later drops via its own
-            # connector-side checks (wasted CPU, not a functional bug).
-            # A topology-aware gate (explicit producer field or pipeline
-            # is_terminal info) would close the gap; that change is out
-            # of scope for this PR.
-            self._should_accumulate_full_payload_output_cached = False
-            return False
-        cached = getattr(self, "_should_accumulate_full_payload_output_cached", None)
-        if cached is not None:
-            return cached
-        model_config = self._get_model_config()
-        if model_config is None:
-            self._should_accumulate_full_payload_output_cached = False
-            return False
-        result = should_accumulate_full_payload_output(
-            model_config,
-            getattr(self, "_custom_process_func", None),
-        )
-        self._should_accumulate_full_payload_output_cached = result
-        return result
 
     @staticmethod
     def _new_full_payload_accumulator(output: dict[str, Any]):

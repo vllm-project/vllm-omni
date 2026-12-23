@@ -325,11 +325,26 @@ def test_cleanup_lets_the_same_external_id_speak_again():
     assert manager.request_payload["r"].get(q3._TOOL_SPEECH_CUT) is True
     retained = {"ext": {q3._TOOL_SPEECH_CUT: True}}
     runtime = SimpleNamespace(
-        _qwen3_tts_emitted_frames={},
+        _lock=threading.Lock(),
+        _pending_full_payload_send={},
+        _drop_full_payload_token_end=lambda _req_id: None,
+        _request_ids_mapping={},
+        _pending_save_counts={},
+        _deferred_send_cleanup=set(),
+        _put_req_chunk={},
         _send_side_request_payload=retained,
+        _code_prompt_token_ids={},
+        _qwen3_tts_emitted_frames={},
         _cached_ic={},
+        _ramp_chunk_count={},
+        _adaptive_states={},
+        _kv_pending_transfers={},
+        _kv_active_transfers=set(),
+        _kv_completed_transfers=set(),
+        _kv_triggered_requests=set(),
+        _cleanup_recv_delivery_state=lambda _req_id: None,
     )
-    _OmniConnectorRuntimeMixin._drop_send_side_payload_state(runtime, "ext", None)
+    _OmniConnectorRuntimeMixin.cleanup_finished_request(runtime, "ext")
     assert "ext" not in retained
     deferred = {"ext": {q3._TOOL_SPEECH_CUT: True}}
     transport = SimpleNamespace(

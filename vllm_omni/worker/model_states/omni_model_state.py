@@ -168,7 +168,7 @@ class OmniModelState(DefaultModelState):
         # Patch get_rope_state to handle Omni models that declare
         # M-RoPE in config (mrope_section) but do not implement the
         # SupportsMRoPE interface.  For these models we create a
-        # RopeState with 3D sequential positions (matching V1 MR).
+        # RopeState with 3D sequential positions.
         #
         # The patch is applied via a class-level lock to prevent
         # concurrent OmniModelState instances (e.g. different stages
@@ -484,7 +484,7 @@ class OmniModelState(DefaultModelState):
         req_states: RequestState,
     ) -> torch.Tensor:
         # Models that rearrange multimodal prompts per request (CosyVoice3)
-        # need the request boundaries the V1 runner passes as query_start_loc.
+        # need per-request token boundaries via query_start_loc.
         if (
             not self.supports_mm_inputs
             or self.mm_pruner is not None
@@ -802,8 +802,8 @@ class OmniModelState(DefaultModelState):
                 continue
 
             info = {key: value for key, value in buf.items() if isinstance(key, str)}
-            # Match the V1 runner: the sampler's seed does not seed random
-            # draws performed inside model.forward (e.g. VoxCPM2 CFM noise).
+            # The sampler's seed does not seed random draws performed inside
+            # model.forward (e.g. VoxCPM2 CFM noise), so pass it explicitly.
             sampling_params = info.get("sampling_params")
             info["_omni_seed"] = getattr(sampling_params, "seed", None)
             info["_omni_max_tokens"] = getattr(sampling_params, "max_tokens", None)

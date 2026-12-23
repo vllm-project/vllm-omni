@@ -19,11 +19,10 @@ import torch
 
 from vllm_omni.core.prefix_cache import stage_prefix_cache_config
 from vllm_omni.core.prefix_cache.adapter import PrefixCacheSchedulerAdapter
-from vllm_omni.core.prefix_cache.group_view import MRv2FullAttentionGroupView, check_mrv2_prefix_cache_layout
+from vllm_omni.core.prefix_cache.group_view import check_mrv2_prefix_cache_layout
 from vllm_omni.core.prefix_cache.interface import (
     ModelCachePolicy,
     OmniPrefixCacheUnmatchError,
-    PrefixCacheConfig,
 )
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 from vllm_omni.core.prefix_cache.runner_mixin import PrefixCacheRunnerMixin
@@ -125,11 +124,6 @@ class MRv2PrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
 
     def _new_prefix_cache_adapter(self) -> PrefixCacheSchedulerAdapter:
         return PrefixCacheSchedulerAdapter(track_requests=True)
-
-    def _build_prefix_cache_group_view(
-        self, cfg: PrefixCacheConfig, adapter: PrefixCacheSchedulerAdapter
-    ) -> MRv2FullAttentionGroupView:
-        return MRv2FullAttentionGroupView(adapter, cfg.block_size)
 
     def _init_omni_prefix_cache(self, *, is_profiling: bool) -> None:
         # A re-initialized KV cache invalidates every cached slot.

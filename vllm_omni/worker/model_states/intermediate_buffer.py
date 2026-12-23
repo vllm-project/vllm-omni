@@ -79,6 +79,8 @@ class OmniIntermediateBuffer:
         if ai is not None:
             info.update(_resolve_additional_information(ai))
 
+        # Orchestrator stage bridges (e.g. MiniCPM-o's llm2tts) hand the
+        # request's runner payload over directly: nested sections merge key by key.
         mib = getattr(new_req_data, "model_intermediate_buffer", None)
         if isinstance(mib, dict) and mib:
             for key, value in mib.items():

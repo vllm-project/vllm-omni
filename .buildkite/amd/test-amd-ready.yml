@@ -1298,7 +1298,7 @@ steps:
       fi
       (exit "$$status")
 
-- label: "ROCm · Worker Staging GPU Test"
+- label: "ROCm · Worker Runner GPU Test"
   agent_pool: mi300_1
   depends_on: amd-build
   mirror_hardwares: [amdproduction]

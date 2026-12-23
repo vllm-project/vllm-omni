@@ -476,6 +476,8 @@ class Qwen3OmniMoeForConditionalGeneration(
                 ("hidden_states", "last"),
                 ("hidden_states", "trailing_text"),
                 ("embed", "tts_pad_projected"),
+                # talker MTP codec codes must stay on GPU to avoid a per-step D2H
+                # sync stall; async output copies handle the eventual D2H at payload time.
                 ("codes", "audio"),
                 # The growing thinker-embed cache is read and extended every
                 # decode step; on CPU it cost a blocking D2H per request per step.

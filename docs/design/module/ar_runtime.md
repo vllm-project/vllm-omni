@@ -24,7 +24,7 @@ validation_paths:
 upstream_refs:
   - vllm.v1.core
   - vllm.v1.worker
-last_reviewed: 2026-07-16
+last_reviewed: 2026-12-23
 ---
 
 # Autoregressive runtime

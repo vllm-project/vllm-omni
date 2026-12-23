@@ -360,6 +360,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 num_spec_tokens
             }
             if not uniform_full:
+                # A narrower K-step is not executable: the static-shape decode
+                # backend has no graph for q_len in (1, 1+num_spec), so a
+                # trim-to-minimum rewrite stalls the runner silently. Drop
+                # every draft and let the single-frame step re-arm the K-step
+                # on the next draftless step.
                 for rid, v in spec_tokens.items():
                     if v:
                         num_scheduled_tokens[rid] -= len(v)

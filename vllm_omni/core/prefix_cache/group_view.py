@@ -2,69 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """KV-cache group access for the omni prefix cache.
 
-The sole path through which the prefix cache touches vLLM scheduler
-internals (block tables, slot mappings). Group-spec rejection happens
-at kv-cache init via ``check_prefix_cache_kv_groups``; the factory only
-returns None when the input batch has no block table.
+The sole path through which the prefix cache interprets vLLM KV-cache group
+configuration and derives per-step slot mappings. Group-spec rejection
+happens at kv-cache init via ``check_prefix_cache_kv_groups``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 import numpy as np
 import torch
 
 from vllm_omni.core.prefix_cache.interface import ModelCachePolicy, OmniPrefixCacheUnmatchError, PrefixCacheConfig
-
-if TYPE_CHECKING:
-    from vllm.v1.worker.gpu_input_batch import InputBatch
-
-
-class FullAttentionGroupView:
-    """View over the first (full-attention) KV-cache group.
-
-    Step slots come from the CPU block table (`step_slots_cpu`), not the
-    device slot_mapping.
-    """
-
-    def __init__(self, input_batch: InputBatch, block_size: int):
-        self._input_batch = input_batch
-        self.block_size = block_size
-        check_prefix_cache_block_layout(input_batch.block_table[0], block_size)
-
-    def _block_table_cpu(self) -> torch.Tensor:
-        return self._input_batch.block_table[0].block_table.cpu
-
-    def batch_req_ids(self) -> list[str]:
-        return list(self._input_batch.req_ids)
-
-    def step_slots_cpu(self, req_ids: list[str], num_scheduled: dict[str, int]) -> torch.Tensor:
-        """This step's slot mapping, computed on CPU from the block table.
-
-        The device slot_mapping would need a stream sync to read back, which
-        stalls the whole forward; the CPU block table carries the same
-        information (positions are num_computed .. +num_scheduled per request).
-        Positions past the table width are dropped. Vectorized: this runs on
-        the engine thread every step.
-        """
-        bs = self.block_size
-        index_of = self._input_batch.req_id_to_index
-        sched = [(index_of[req_id], n) for req_id in req_ids if (n := int(num_scheduled.get(req_id, 0))) > 0]
-        if not sched:
-            return torch.empty((0,), dtype=torch.long)
-        rows, counts = np.array(sched, dtype=np.int64).T
-        starts = np.asarray(self._input_batch.num_computed_tokens_cpu)[rows].astype(np.int64)
-        first = np.cumsum(counts) - counts
-        pos = np.arange(int(counts.sum()), dtype=np.int64) + np.repeat(starts - first, counts)
-        row = np.repeat(rows, counts)
-        table = self._block_table_cpu().numpy()
-        blocks = pos // bs
-        if int(blocks.max()) >= table.shape[1]:
-            keep = blocks < table.shape[1]
-            pos, row, blocks = pos[keep], row[keep], blocks[keep]
-        return torch.from_numpy(table[row, blocks].astype(np.int64) * bs + pos % bs)
 
 
 class MRv2FullAttentionGroupView:
@@ -135,34 +86,6 @@ def check_mrv2_prefix_cache_layout(*, block_sizes: list[int], block_size: int, d
     if not block_sizes or int(block_sizes[0]) != int(block_size):
         raise OmniPrefixCacheUnmatchError(
             f"omni prefix caching block_size {block_size} does not match the kv-cache block table ({block_sizes})"
-        )
-
-
-def check_prefix_cache_block_layout(block_table: object, block_size: int) -> None:
-    """Reject block-table layouts ``step_slots_cpu`` cannot mirror.
-
-    The CPU slot math is ``table[req, pos // block_size] * block_size +
-    pos % block_size`` over allocator block ids. vLLM breaks that in two
-    cases: hybrid kernel blocks (the row holds ``blocks_per_kv_block``
-    kernel ids per allocator block, e.g. FlashInfer/FlashMLA with
-    ``--block-size 128``) and decode context parallel (tokens are striped
-    across ranks and hashed at ``block_size * dcp_world_size``).
-    """
-    if getattr(block_table, "use_hybrid_blocks", False) or int(getattr(block_table, "blocks_per_kv_block", 1)) != 1:
-        raise OmniPrefixCacheUnmatchError(
-            "omni prefix caching requires kernel_block_size == block_size; the attention backend "
-            f"splits each block into {getattr(block_table, 'blocks_per_kv_block', '?')} kernel blocks. "
-            "Pick a --block-size the backend supports natively or disable enable_prefix_caching"
-        )
-    if int(getattr(block_table, "dcp_world_size", 1)) != 1:
-        raise OmniPrefixCacheUnmatchError(
-            "omni prefix caching does not support decode context parallel "
-            f"(dcp_world_size={getattr(block_table, 'dcp_world_size', '?')}); disable enable_prefix_caching"
-        )
-    kv_bs = getattr(block_table, "kv_cache_block_size", block_size)
-    if int(kv_bs) != int(block_size):
-        raise OmniPrefixCacheUnmatchError(
-            f"omni prefix caching block_size {block_size} does not match the kv-cache block table ({kv_bs})"
         )
 
 
@@ -285,22 +208,3 @@ def stage_prefix_cache_config(
         scheduler_config=scheduler_config,
         model_config=model_config,
     )
-
-
-def get_prefix_cache_group_view(
-    input_batch: InputBatch,
-    block_size: int,
-    kv_cache_groups: Iterable[Any] | None = None,
-) -> FullAttentionGroupView | None:
-    """Build the group view; None only if the batch has no block table.
-
-    Group spec is checked first (raises). Selection is by spec, not by
-    counting block tables: a hybrid model's group 0 is not necessarily
-    full attention, and a narrower per-group table would make
-    step_slots_cpu silently clamp.
-    """
-    check_prefix_cache_kv_groups(kv_cache_groups)
-    block_tables = getattr(input_batch.block_table, "block_tables", None)
-    if not block_tables:
-        return None
-    return FullAttentionGroupView(input_batch, block_size)

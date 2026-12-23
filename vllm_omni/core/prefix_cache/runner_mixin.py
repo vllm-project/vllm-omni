@@ -24,10 +24,9 @@ from vllm_omni.core.prefix_cache.adapter import (
     PrefixCacheWrite,
     PrefixCacheWriteLayout,
 )
-from vllm_omni.core.prefix_cache.group_view import get_prefix_cache_group_view
+from vllm_omni.core.prefix_cache.group_view import MRv2FullAttentionGroupView
 from vllm_omni.core.prefix_cache.interface import (
     ModelCachePolicy,
-    OmniPrefixCacheUnmatchError,
     PrefixCacheConfig,
 )
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager, _is_step_token_tensor
@@ -41,8 +40,6 @@ class PrefixCacheRunnerMixin:
     """Prefix-cache integration for a model runner (no state machine here).
 
     Host-class contract — the runner must provide:
-        ``input_batch``        live batch with the group-0 block table
-        ``kv_cache_config``    for ``kv_cache_groups`` at construction
         ``omni_prefix_cache``  set here; ``None`` until first-step build
         ``_omni_prefix_cache_cfg``  staged by the runner's kv-cache init
                                (``stage_prefix_cache_config``), consumed here
@@ -53,8 +50,6 @@ class PrefixCacheRunnerMixin:
     """
 
     # Host-class fields (annotation only; the runner initializes them).
-    input_batch: Any
-    kv_cache_config: Any
     is_pooling_model: bool
 
     omni_prefix_cache: OmniPrefixCacheManager | None = None
@@ -77,17 +72,6 @@ class PrefixCacheRunnerMixin:
     def _snapshot_prefix_cache_model_policy(self, model) -> None:
         """Freeze the model's cache policy at load_model."""
         self._omni_cache_policy = ModelCachePolicy.from_model(model)
-
-    def _model_needs_full_prefix_hidden_states(self) -> bool:
-        """Opt-out hook for models whose postprocess only consumes the tail.
-
-        When False, we skip both the per-step hidden-state write into the
-        omni prefix cache and the merged-tensor reconstruction on hits;
-        postprocess receives the normal scheduled-token slice instead. Models
-        that need the full cached_prefix + new_tail span (default) are not
-        affected.
-        """
-        return self._omni_cache_policy.needs_full_hidden_states
 
     def _model_mm_outputs_written_in_sample(self) -> bool:
         """True when the step snapshot cannot hold the model's mm outputs.
@@ -113,11 +97,6 @@ class PrefixCacheRunnerMixin:
             return
         adapter = self._new_prefix_cache_adapter()
         view = self._build_prefix_cache_group_view(cfg, adapter)
-        if view is None:
-            raise OmniPrefixCacheUnmatchError(
-                "omni prefix caching requires a block table on the input batch; "
-                "disable enable_prefix_caching for this model"
-            )
         manager = OmniPrefixCacheManager(cfg)
         manager.register_policy(self._omni_cache_policy)
         self.omni_prefix_cache = manager
@@ -135,13 +114,11 @@ class PrefixCacheRunnerMixin:
     def _new_prefix_cache_adapter(self) -> PrefixCacheSchedulerAdapter:
         return PrefixCacheSchedulerAdapter()
 
-    def _build_prefix_cache_group_view(self, cfg: PrefixCacheConfig, adapter: PrefixCacheSchedulerAdapter) -> Any:
-        """Group view over this runner's block table; None when it has none."""
-        return get_prefix_cache_group_view(
-            self.input_batch,
-            cfg.block_size,
-            kv_cache_groups=getattr(self.kv_cache_config, "kv_cache_groups", None),
-        )
+    def _build_prefix_cache_group_view(
+        self, cfg: PrefixCacheConfig, adapter: PrefixCacheSchedulerAdapter
+    ) -> MRv2FullAttentionGroupView:
+        """Group view over this runner's block ledger."""
+        return MRv2FullAttentionGroupView(adapter, cfg.block_size)
 
     def _prefix_cache_step_begin(self, scheduler_output: SchedulerOutput) -> None:
         """Per-step lifecycle entry; must run before ``_update_states``
@@ -300,18 +277,3 @@ class PrefixCacheRunnerMixin:
             self._prefix_cache_decode_steps = None
             self._prefix_cache_decode_reserved = 0
             self._prefix_cache_pure_decode = False
-
-    def _prefix_cache_materialize(
-        self, step_id: int | None, req_ids: list[str]
-    ) -> tuple[dict[str, torch.Tensor] | None, dict | None]:
-        """Per-request merged outputs for a saved step.
-
-        ``req_ids`` must be the save-time snapshot, never the live
-        ``input_batch`` (under async output this runs a step late).
-        ``step_id`` None means save did not run — nothing to consume.
-        ``mm_outputs`` is all-or-nothing; empty only when the step had no mm.
-        """
-        if step_id is None or self.omni_prefix_cache is None:
-            return None, None
-        outs = self.omni_prefix_cache.materialize(step_id, list(req_ids))
-        return outs.hidden_states, (outs.mm_outputs or None)

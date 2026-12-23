@@ -645,6 +645,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     if qual in span_handled:
                         continue
                     if key == "meta":
+                        # Per-chunk state (e.g. ``finished``, ``is_segment_finished``), not token rows.
                         merged_sub[qual] = qval
                         continue
                     if (key, qual) in override_keys:
@@ -769,6 +770,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 sampled = sampled[: len(state.output_token_ids) - previous_count]
                 payload = payload_by_req.get(req_id)
             if not self._async_chunk:
+                # Full-payload consumers execute once, after the producer has
+                # finished. Accumulate flat outputs via concat/replace and
+                # retain the final token history for codec-row cropping.
                 if isinstance(payload, dict):
                     token_range = None if full_payload_token_ranges is None else full_payload_token_ranges.get(req_id)
                     cache_keys = (

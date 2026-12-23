@@ -352,10 +352,10 @@ tests/profile/test_profile_iteration_controls.py
 tests/utils/test_tracking_parser.py
 tests/worker/test_batched_omni_output.py
 tests/worker/test_eager_frame_kernels.py
+tests/worker/test_full_payload_accumulation.py
 tests/worker/test_gpu_worker_base.py
 tests/worker/test_kstep_cuda_kframes.py
 tests/worker/test_memory_utils.py
-tests/worker/test_omni_gpu_model_runner.py
 tests/worker/test_omni_model_state.py
 tests/worker/test_sampler_warmup.py
 tests/worker/test_talker_mtp_graph_budget.py

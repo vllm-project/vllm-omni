@@ -575,6 +575,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
         self._publish_shared_backbone_if_configured()
         # After model ``__init__`` (which may set cudagraph_specialize_moe_routing).
+        # Fail fast if a model requests unsupported MoE routing specialization
+        # on this runner (#9911).
         from vllm_omni.cudagraph.moe_routing_compat import (
             ensure_moe_specialty_runner_compatible,
         )
@@ -1136,9 +1138,9 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
             if self.lora_config:
                 self._set_lora_inputs(input_batch)
-            # Encode vision and audio before language-model attention metadata.
-            # A long video's ViT FlashAttention workspace and the prefill's FA3
-            # scheduler workspace do not fit together; V1 runs the encoder first.
+            # Encode vision and audio before language-model attention metadata:
+            # a long video's ViT FlashAttention workspace and the prefill's FA3
+            # scheduler workspace do not fit together.
             input_ids, inputs_embeds, ec_connector_output = self._prepare_mm_inputs(
                 scheduler_output,
                 input_batch,

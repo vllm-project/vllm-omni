@@ -26,10 +26,10 @@ vllm-omni/vllm_omni/platforms/npu/worker/
 ```
 vllm-omni/vllm_omni/worker/
 ├── __init__.py
-├── gpu_model_runner.py           # OmniGPUModelRunner
-├── gpu_ar_model_runner.py        # GPUARModelRunner
+├── omni_model_runner.py          # OmniGPUModelRunner
+├── omni_ar_model_runner.py       # OmniARModelRunner
 ├── gpu_ar_worker.py
-├── gpu_generation_model_runner.py
+├── omni_generation_model_runner.py
 ├── gpu_generation_worker.py
 ├── mixins.py
 ├── base.py
@@ -150,11 +150,11 @@ For each NPU model runner file:
 
 ### Step 3: Update Base Class (OmniNPUModelRunner)
 
-**Note**: Always check the GPU implementation `gpu_model_runner.py` for any new omni logic not yet documented in references.
+**Note**: Always check the GPU implementation `omni_model_runner.py` for any new omni logic not yet documented in references.
 
 1. **Read the latest vllm-ascend `NPUModelRunner.load_model`**
 2. **Copy the method, keeping the structure**
-3. **Re-insert omni-specific logic** (check GPU `gpu_model_runner.py` for authoritative list):
+3. **Re-insert omni-specific logic** (check GPU `omni_model_runner.py` for authoritative list):
    - Replace `CUDAGraphWrapper` with `ACLGraphWrapper`
    - Keep talker_mtp initialization
    - Preserve buffer allocations for talker
@@ -172,16 +172,16 @@ For each NPU model runner file:
 
 ### Step 4: Update AR Model Runner
 
-1. **Compare with GPU `gpu_ar_model_runner.py`** for any new omni features
+1. **Compare with GPU `omni_ar_model_runner.py`** for any new omni features
 2. **Copy `execute_model` from vllm-ascend**
 3. **Re-insert omni blocks** (reference `references/omni-specific-blocks.md`, but note it may be incomplete):
-   - **IMPORTANT**: Always check the GPU implementation `gpu_ar_model_runner.py` for all `Omni-new` marked code blocks
+   - **IMPORTANT**: Always check the GPU implementation `omni_ar_model_runner.py` for all `Omni-new` marked code blocks
    - The reference doc may not include newly added omni logic - treat it as a starting point, not exhaustive
    - When discovering new omni code blocks, please update `references/omni-specific-blocks.md`
    - Common omni blocks include but are not limited to: KV transfer, multimodal outputs, sampling_metadata handling, etc.
 
 4. **Update `sample_tokens`** (also compare with GPU implementation):
-   - Compare with `gpu_ar_model_runner.py`'s `sample_tokens` method
+   - Compare with `omni_ar_model_runner.py`'s `sample_tokens` method
    - Identify all `Omni-new` marked code blocks
    - Ensure NPU version includes all omni-specific logic
 
@@ -189,7 +189,7 @@ For each NPU model runner file:
 
 **Note**: Generation model runner may have unique omni logic for diffusion/non-AR models.
 
-1. **Compare with GPU `gpu_generation_model_runner.py`** - grep for all `Omni-new` blocks
+1. **Compare with GPU `omni_generation_model_runner.py`** - grep for all `Omni-new` blocks
 2. **Update `execute_model`**:
    - Check GPU version for all omni-specific blocks
    - Keep async_chunk handling

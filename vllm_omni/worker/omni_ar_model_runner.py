@@ -592,6 +592,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
         engine_output_type = getattr(self.vllm_config.model_config, "engine_output_type", "text")
         need_pooler = engine_output_type != "text"
         client_output_keys = _client_multimodal_output_keys(self.model)
+        # A text stage still publishes model-declared client keys without
+        # hidden states or an inter-stage payload.
         publish_multimodal = need_pooler or bool(client_output_keys)
         # The model's output contract applies independently of the sampler.
         # Keep text_hidden for logits above even when downstream only needs codes.
@@ -971,6 +973,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
         for i in range(num_reqs):
             req_id = batch_req_ids[i] if batch_req_ids is not None and i < len(batch_req_ids) else None
             if audio_sparse_output and (req_id is None or req_id not in sparse_mm_index):
+                # Under sparse-audio routing, a request that emitted no audio
+                # gets an empty payload so final audio stages cannot mistake a
+                # hidden-only payload for waveform data.
                 pooler.append({})
                 continue
             start = int(query_start_loc_np[i])
@@ -980,7 +985,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 payload["hidden"] = hidden_cpu[start:end].clone()
             list_idx = sparse_mm_index[req_id] if audio_sparse_output and req_id is not None else i
             for k, v in payload_mm.items():
-                payload[k] = _slice_pooler_value(
+                sliced = _slice_pooler_value(
                     v,
                     req_index=list_idx,
                     start=start,
@@ -988,7 +993,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     total_tokens=total,
                     padded_total_tokens=padded_total_tokens,
                     owned_snapshot=owned_snapshot,
+                    strict_list_index=audio_sparse_output,
+                    req_id=req_id,
+                    payload_key=k,
                 )
+                if sliced is not _MISALIGNED_POOLER_VALUE:
+                    payload[k] = sliced
             pooler.append(flatten_payload(payload))
         return pooler
 
@@ -1032,17 +1042,21 @@ class OmniARModelRunner(OmniGPUModelRunner):
             list_idx = sparse_mm_index[req_id] if audio_sparse_output and req_id is not None else i
             start = int(query_start_loc_np[i])
             end = start + int(num_scheduled_tokens[i])
-            payload = {
-                key: _slice_pooler_value(
+            payload: dict[str, Any] = {}
+            for key, value in payload_mm.items():
+                sliced = _slice_pooler_value(
                     value,
                     req_index=list_idx,
                     start=start,
                     end=end,
                     total_tokens=total_tokens,
                     padded_total_tokens=padded_total_tokens,
+                    strict_list_index=audio_sparse_output,
+                    req_id=req_id,
+                    payload_key=key,
                 )
-                for key, value in payload_mm.items()
-            }
+                if sliced is not _MISALIGNED_POOLER_VALUE:
+                    payload[key] = sliced
             flat = flatten_payload(payload)
             if finalize_pooler_payload is not None:
                 flat = flatten_payload(finalize_pooler_payload(flat, multimodal_outputs=mm_outputs, idx=i))
@@ -1229,6 +1243,9 @@ def _merge_payload_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[st
     return merged
 
 
+_MISALIGNED_POOLER_VALUE = object()
+
+
 def _slice_pooler_value(
     value: Any,
     *,
@@ -1239,6 +1256,9 @@ def _slice_pooler_value(
     padded_total_tokens: int | None = None,
     request_scoped: bool = False,
     owned_snapshot: bool = False,
+    strict_list_index: bool = False,
+    req_id: str | None = None,
+    payload_key: str | None = None,
 ) -> Any:
     if isinstance(value, torch.Tensor):
         token_axis_sizes = {total_tokens}
@@ -1248,8 +1268,10 @@ def _slice_pooler_value(
             return value[start:end].contiguous()
         return value if (owned_snapshot and request_scoped) else value.clone()
     if isinstance(value, dict):
-        return {
-            key: _slice_pooler_value(
+        out: dict[Any, Any] = {}
+        for key, val in value.items():
+            sub_key = f"{payload_key}.{key}" if payload_key else str(key)
+            sliced = _slice_pooler_value(
                 val,
                 req_index=req_index,
                 start=start,
@@ -1258,15 +1280,41 @@ def _slice_pooler_value(
                 padded_total_tokens=padded_total_tokens,
                 request_scoped=request_scoped,
                 owned_snapshot=owned_snapshot,
+                strict_list_index=strict_list_index,
+                req_id=req_id,
+                payload_key=sub_key,
             )
-            for key, val in value.items()
-        }
+            if sliced is not _MISALIGNED_POOLER_VALUE:
+                out[key] = sliced
+        if value and not out:
+            return _MISALIGNED_POOLER_VALUE
+        return out
     if isinstance(value, list):
         if not value:
             return []
         # Lists at the batch level contain request-owned payloads. Their
         # tensors use local axes even when a size coincides with batch tokens.
-        values = value if request_scoped else [value[req_index] if req_index < len(value) else value[0]]
+        if request_scoped:
+            values = value
+        elif 0 <= req_index < len(value):
+            values = [value[req_index]]
+        elif not strict_list_index and len(value) == 1:
+            # Singleton lists carry request-invariant passthrough data (e.g.,
+            # Qwen3-Omni TTS BOS/EOS/PAD embeddings) shared across the batch.
+            values = [value[0]]
+        else:
+            # Never substitute value[0] for a misaligned per-request list or an
+            # out-of-range sparse index: fail closed by dropping the key so one
+            # request's audio/codes cannot leak into another request.
+            logger.error(
+                "Multimodal payload list misaligned for request %s: index %d out of "
+                "range for list of length %d; dropping key %s.",
+                req_id or f"row-{req_index}",
+                req_index,
+                len(value),
+                payload_key or "<unknown>",
+            )
+            return _MISALIGNED_POOLER_VALUE
         owned = [
             _slice_pooler_value(
                 item,
@@ -1276,6 +1324,9 @@ def _slice_pooler_value(
                 total_tokens=total_tokens,
                 request_scoped=True,
                 owned_snapshot=owned_snapshot,
+                strict_list_index=strict_list_index,
+                req_id=req_id,
+                payload_key=payload_key,
             )
             for item in values
         ]
@@ -1619,6 +1670,10 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 f"timed out during dispatch/combine. Mask: {mask.cpu().tolist()}"
             )
 
+        # Pooler output. Populate two channels from the same per-request payloads:
+        #   * pooler_output -> sync/full-payload path (inline pooling_output bridge)
+        #   * multimodal_outputs -> wire multimodal_output, which the async_chunk
+        #     stage-input processor (e.g. talker2code2wav_async_chunk) reads for codes.
         num_output_rows = self._num_scheduled_tokens
         if num_output_rows is not None and self._num_rejected_np is not None:
             num_output_rows = num_output_rows.copy()

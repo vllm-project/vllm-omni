@@ -372,6 +372,8 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
                 if self.aux_output_connector is not None:
                     self.aux_output_connector.begin_step(scheduler_output.aux_output_connector_metadata)
                 # The first idle step may still overlap the previous output.
+                # Warm only on a subsequent idle poll, in the same inference
+                # mode and stream as the model forward.
                 if prev_step_idle:
                     self._call_optional_model_hook("run_idle_prefetch")
                 empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -551,8 +553,8 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         # self.postprocess() — that kernel advances num_computed_tokens
         # by 1 and emits sampled tokens, which would cause check_stop
         # to fire.  Instead, set num_computed_tokens = prompt_len
-        # directly, matching V1's behavior.  Pending generations keep
-        # their count: the scheduler rolls it back to re-run the unit.
+        # directly.  Pending generations keep their count: the scheduler
+        # rolls it back to re-run the unit.
         for i in range(num_reqs):
             if req_ids[i] in pending:
                 continue
@@ -571,6 +573,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         output = OmniModelRunnerOutput(
             req_ids=req_ids,
             sampled_token_ids=sampled_token_ids,
+            # Final generation stages publish audio only through
+            # multimodal_outputs.  If the same payload is also exposed as
+            # pooling_output, OutputProcessor routes it through the pooling
+            # path and can duplicate accumulated audio.
             pooler_output=None,
             multimodal_outputs=None,
             kv_connector_output=kv_connector_output,
@@ -599,6 +605,8 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
                 self._release_generation_slots(input_batch, keep=pending)
             return async_output
 
+        # Non-CUDA execution keeps the synchronous materialization path. Final
+        # generation stages publish audio only through multimodal_outputs.
         self._reserve_native_data_plane_outputs(output)
         multimodal_outputs = self._build_pooler_output(model_output, num_reqs)
         output.multimodal_outputs = [

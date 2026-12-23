@@ -1080,6 +1080,8 @@ class MammothModa2Qwen3ARForConditionalGeneration(_MammothModa2T2ITokenConstrain
     dummy_inputs=MammothModa2ARDummyInputsBuilder,
 )
 class MammothModa2ForConditionalGeneration(nn.Module, SupportsMultiModal, SupportsPP):
+    # Ensure the model runner extracts text_hidden_states from OmniOutput as a
+    # pure torch.Tensor, preventing errors in `hidden_states[logit_indices]`.
     have_multimodal_outputs = True
 
     multimodal_cpu_fields = {"image_grid_thw", "video_grid_thw"}

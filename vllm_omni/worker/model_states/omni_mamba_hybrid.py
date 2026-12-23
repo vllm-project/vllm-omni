@@ -44,10 +44,6 @@ class HybridCheckpointPool:
         self._buffers: list[torch.Tensor] | None = None
         self._active_slots: set[int] = set()
 
-    @property
-    def is_allocated(self) -> bool:
-        return self._buffers is not None
-
     def ensure_allocated(self, live_state_tensors: Sequence[torch.Tensor]) -> None:
         """Lazily allocate ``[max_slots, *per_slot_shape]`` matching ``live_state_tensors``."""
         if self._buffers is not None:

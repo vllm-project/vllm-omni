@@ -89,10 +89,10 @@ _LOGGED_BLOCKS: set[str] = set()
 def _log_block_once(reason: str) -> None:
     """Say each distinct blocking reason once; silence is the worse failure.
 
-    A set, not a single slot: the blocking conditions and the per-step folds
-    alternate at concurrency, and comparing against only the *last* reason
-    logs on every alternation. The reason strings are a fixed set in this
-    module, so the set stays bounded.
+    A set, not a single slot: distinct blocking conditions can alternate at
+    concurrency, and comparing against only the *last* reason logs on every
+    alternation. The reason strings are a fixed set in this module, so the
+    set stays bounded.
     """
     if reason in _LOGGED_BLOCKS:
         return

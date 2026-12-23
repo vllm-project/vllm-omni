@@ -1924,12 +1924,14 @@ def test_kstep_log_reasons_are_deduped_by_reason_set(caplog, monkeypatch):
     monkeypatch.setattr(talker_narrow_replay, "_LOGGED_NARROW_BLOCKS", set())
 
     never_engaged = "request token spans are not uniform"
+    prefill_present = "batch contains prefill requests"
 
     with (
         caplog.at_level(logging.INFO, logger=_TALKER_LOGGER),
         caplog.at_level(logging.INFO, logger=talker_narrow_replay.__name__),
     ):
         talker_multiframe._log_block_once(never_engaged)
+        talker_multiframe._log_block_once(prefill_present)
         talker_multiframe._log_block_once(never_engaged)
         blocks = [r.getMessage() for r in caplog.records if "not engaged" in r.getMessage()]
 
@@ -1939,7 +1941,10 @@ def test_kstep_log_reasons_are_deduped_by_reason_set(caplog, monkeypatch):
         talker_narrow_replay._decline("no one-query graph captured for 3 rows")
         declines = [r.getMessage() for r in caplog.records if "one-query Talker replay" in r.getMessage()]
 
-    assert blocks == ["[minicpmo] multi-frame Talker decode not engaged: " + never_engaged]
+    assert blocks == [
+        "[minicpmo] multi-frame Talker decode not engaged: " + never_engaged,
+        "[minicpmo] multi-frame Talker decode not engaged: " + prefill_present,
+    ]
     assert declines == [
         "[minicpmo] one-query Talker replay not engaged: no one-query graph captured for 3 rows",
         "[minicpmo] one-query Talker replay not engaged: no one-query graph captured for 5 rows",

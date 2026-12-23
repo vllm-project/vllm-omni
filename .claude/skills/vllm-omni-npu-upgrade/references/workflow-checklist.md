@@ -114,7 +114,7 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 
 ### Read and Understand
 - [ ] Read current `npu_generation_model_runner.py`
-- [ ] Read latest GPU `gpu_generation_model_runner.py`
+- [ ] Read latest GPU `omni_generation_model_runner.py`
 
 ### Method: _update_request_states
 - [ ] Verify: async_chunk handling is correct

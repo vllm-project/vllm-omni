@@ -166,7 +166,6 @@ class _OmniConnectorRuntimeMixin:
     _save_thread: Any
     _omni_connector_initialized: bool
     _full_payload_replace_keys_cached: frozenset[Any]
-    _should_accumulate_full_payload_output_cached: bool
 
     vllm_config: Any
     requests: dict[str, Any]
@@ -446,27 +445,6 @@ class _OmniConnectorRuntimeMixin:
             self._kv_triggered_requests.discard(req_id)
         self._cleanup_recv_delivery_state(req_id)
 
-    def drop_inactive_request_delivery_state(self, req_id: str) -> None:
-        """Clear recv-side state for inactive requests."""
-        ext_id = self._request_ids_mapping.pop(req_id, None)
-        if hasattr(self, "_lock"):
-            with self._lock:
-                self._drop_send_side_payload_state(req_id, ext_id)
-        else:
-            self._drop_send_side_payload_state(req_id, ext_id)
-        self._cleanup_recv_delivery_state(req_id)
-
-    def _drop_send_side_payload_state(self, req_id: str, ext_id: str | None) -> None:
-        watermark = getattr(self, "_qwen3_tts_emitted_frames", {})
-        watermark.pop(req_id, None)
-        if ext_id is not None:
-            watermark.pop(ext_id, None)
-        if ext_id is not None:
-            self._send_side_request_payload.pop(ext_id, None)
-            self._cached_ic.pop(ext_id, None)
-        self._send_side_request_payload.pop(req_id, None)
-        self._cached_ic.pop(req_id, None)
-
     def _cleanup_recv_delivery_state(self, req_id: str) -> None:
         """Clear recv-side delivery-cycle state."""
         if hasattr(self, "_lock"):
@@ -575,17 +553,6 @@ class _OmniConnectorRuntimeMixin:
             self.cleanup_finished_request(req_id)
 
         return stale_req_ids
-
-    def drop_inactive_request_runtime_state(self, req_id: str) -> None:
-        """Clear inactive request state used by both the runner and mixin.
-
-        This centralizes the model-runner-side cleanup pattern so
-        ``OmniGPUModelRunner`` can reuse it instead of open-coding the same
-        inactive-request state mutations.
-        """
-        if hasattr(self, "model_intermediate_buffer"):
-            self.model_intermediate_buffer.pop(req_id, None)
-        self.drop_inactive_request_delivery_state(req_id)
 
     # ------------------------------------------------------------------ #
     #  Helpers
@@ -996,15 +963,6 @@ class _OmniConnectorRuntimeMixin:
         metadata["sliced_for_local_rank"] = self._local_rank
         payload["metadata"] = metadata
         return payload
-
-    def should_replicate_payload(self) -> bool:
-        """Whether non-KV payloads should be replicated across ranks.
-
-        Data payloads (stage inputs, chunks) are identical after all-gather,
-        so only rank 0 transfers them.  KV payloads are rank-specific and
-        all ranks participate.
-        """
-        return self._local_rank != 0
 
     def get_kv_rank_mapping(self) -> dict[str, Any]:
         """Return the current rank mapping configuration.
