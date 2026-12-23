@@ -180,6 +180,7 @@ class ComponentCatalog:
         Slot, wrapper, transient, and violation arguments are construction facts.
         module_owners maps canonical and alias paths to unique component names.
         Raise ConstructionError for duplicate overlay slot names."""
+        self._invalidated = False
         self.entries = MappingProxyType(dict(sorted(entries.items())))
         self.declaration_order = declaration_order
         self.overlay_slots = overlay_slots
@@ -218,6 +219,8 @@ class ComponentCatalog:
 
     def require_complete(self) -> None:
         """Raise PlanningError with every recorded ownership and dtype violation."""
+        if self._invalidated:
+            raise LifecycleError("component catalog was invalidated")
         violations = self.ownership_violations + self.dtype_violations
         if violations:
             raise PlanningError("incomplete component catalog:\n" + "\n".join(violations))
@@ -293,6 +296,13 @@ def declare_components(pipeline: nn.Module, decls: Sequence[ComponentDecl]) -> N
     if pipeline in _DECLARATIONS:
         raise ConstructionError("declare_components may be called only once")
     _DECLARATIONS[pipeline] = tuple(decls)
+
+
+def invalidate_catalog(pipeline: nn.Module) -> None:
+    """Retire the registered snapshot before structural edits, retaining declarations."""
+    previous = _CATALOGS.pop(pipeline, None)
+    if previous is not None:
+        previous._invalidated = True
 
 
 def catalog(pipeline: nn.Module) -> ComponentCatalog:

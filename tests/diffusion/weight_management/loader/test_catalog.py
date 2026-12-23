@@ -25,6 +25,7 @@ from vllm_omni.diffusion.weight_management.components import (
     TensorDecl,
     catalog,
     declare_components,
+    invalidate_catalog,
     pipeline_of,
 )
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PlanningError
@@ -701,3 +702,79 @@ def test_quantization_replacement_cannot_use_a_noncanonical_module_alias():
     output = TensorDecl("transformer.q", (), "transformer", "quant_output", (2,), torch.float32, (1,), True, None)
     with pytest.raises(PlanningError, match="canonical module path"):
         expected_manifest(build_catalog(model, tensor_replacements={"alias": (output,)}))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_source_bindings_agree_across_ordinary_aliases(reverse, conflict):
+    root = nn.Module()
+    root.register_buffer("data", torch.empty(2, device="meta"), persistent=False)
+    model = pipeline(original=root, policy=SimpleNamespace(model=root))
+    declare_components(model, [ComponentDecl("data", "other", "original")])
+    bindings = [("original.data", "source_A"), ("policy.model.data", "source_B" if conflict else "source_A")]
+    result = build_catalog(model, sources=dict(reversed(bindings) if reverse else bindings))
+    if conflict:
+        with pytest.raises(PlanningError, match="conflicting sources") as error:
+            expected_manifest(result)
+        for path, source in bindings:
+            assert path in str(error.value) and source in str(error.value)
+    else:
+        assert expected_manifest(result).entries[0].name == "original.data"
+        assert result.entries["data"].tensors[0].source == "source_A"
+
+
+@pytest.mark.parametrize(
+    "module,name,aliases",
+    [
+        ("vae", "vae.q", ()),
+        ("vae", "transformer.q", ()),
+        ("transformer", "vae.q", ()),
+        ("transformer", "transformer.q", ("vae.q",)),
+    ],
+)
+def test_quantization_outputs_cannot_cross_components(module, name, aliases):
+    model = pipeline(transformer=linear(), vae=linear())
+    output = TensorDecl(name, aliases, module, "quant_output", (2,), torch.float32, (1,), True, None)
+    result = build_catalog(model, tensor_replacements={"transformer": (output,)})
+    with pytest.raises(PlanningError, match="replacement module"):
+        expected_manifest(result)
+
+
+def test_structural_edits_invalidate_the_previous_catalog(unified):
+    model = pipeline(transformer=linear())
+    declare_components(model, [ComponentDecl("dit", "dit", "transformer")])
+    first = build_catalog(model)
+    invalidate_catalog(model)
+    invalidate_catalog(model)
+    with pytest.raises(LifecycleError):
+        catalog(model)
+    with pytest.raises(LifecycleError, match="invalidated"):
+        expected_manifest(first)
+    model.transformer = nn.Linear(2, 3, device="meta")
+    second = build_catalog(model)
+    assert expected_manifest(second).entries[-1].shape == (3, 2)
+    third = build_catalog(model)
+    assert catalog(model) is third
+    with pytest.raises(LifecycleError, match="invalidated"):
+        expected_manifest(second)
+
+
+def test_shared_storage_views_are_distinct_tensor_objects():
+    weight = nn.Parameter(torch.ones(4))
+    model = pipeline(transformer=pipeline(weight=weight, view=nn.Parameter(weight.view(2, 2))))
+    entries = expected_manifest(build_catalog(model)).entries
+    assert [(entry.name, entry.aliases) for entry in entries] == [("transformer.view", ()), ("transformer.weight", ())]
+
+
+def test_quantization_preserves_mixed_dtypes_and_module_aliases():
+    layer = linear()
+    model = pipeline(transformer=layer, alias=layer)
+    outputs = (
+        TensorDecl(
+            "transformer.q", ("alias.q",), "transformer", "quant_output", (2,), torch.float8_e4m3fn, (1,), True, None
+        ),
+        TensorDecl("transformer.scale", (), "transformer", "quant_output", (1,), torch.float32, (1,), True, None),
+    )
+    result = build_catalog(model, tensor_replacements={"transformer": outputs})
+    assert [entry.dtype for entry in expected_manifest(result).entries] == [torch.float8_e4m3fn, torch.float32]
+    assert result.owner("alias.q") == "transformer"

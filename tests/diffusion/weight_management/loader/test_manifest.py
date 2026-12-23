@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Expected manifests preserve final catalog layout and deterministic identity."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 import torch
@@ -12,7 +12,7 @@ from vllm_omni.diffusion.weight_management.components import ComponentDecl, decl
 from vllm_omni.diffusion.weight_management.errors import FinalizeError, PreflightError
 from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalEntry, FinalManifest, ManifestEntry
 from vllm_omni.diffusion.weight_management.loader.catalog import build_catalog
-from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup, expected_manifest
+from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup, expected_manifest, metadata_digest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -125,3 +125,34 @@ def test_final_manifest_digests_layout_without_write_provenance_or_live_objects(
         final.live("missing")
     with pytest.raises(TypeError, match="cannot be pickled"):
         final.__reduce__()
+
+
+@pytest.mark.parametrize("layout", ["empty", "expanded", "overlap"])
+def test_storage_span_matches_backing_storage(layout):
+    model = nn.Module()
+    model.transformer = nn.Module()
+    if layout == "expanded":
+        tensor = torch.empty(1, 3).expand(4, 3)
+    else:
+        tensor = torch.empty_strided((0, 3) if layout == "empty" else (2, 3), (1, 1))
+    model.transformer.register_buffer("data", tensor)
+    (entry,) = expected_manifest(build_catalog(model)).entries
+    assert entry.nbytes == tensor.untyped_storage().nbytes()
+
+
+def test_digest_uses_sorted_names_and_qualified_dtype_across_insertion_orders():
+    def project(order):
+        model = nn.Module()
+        for name in order:
+            layer = nn.Module()
+            layer.register_buffer("data", torch.empty(2, dtype=torch.float8_e4m3fn))
+            setattr(model, name, layer)
+        declare_components(model, [ComponentDecl(name, "other", name) for name in order])
+        sources = {f"{name}.data": name for name in order}
+        return expected_manifest(build_catalog(model, sources=sources))
+
+    manifest = project(("z", "a"))
+    assert manifest.digest() == project(("a", "z")).digest()
+    assert [entry.name for entry in manifest.entries] == ["a.data", "z.data"]
+    layouts = [{**asdict(entry), "dtype": "torch.float8_e4m3fn"} for entry in manifest.entries]
+    assert manifest.digest() == metadata_digest({"version": 1, "entries": layouts})

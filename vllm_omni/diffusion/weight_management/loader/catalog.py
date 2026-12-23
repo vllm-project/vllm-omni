@@ -38,6 +38,7 @@ from ..components import (
     ShardGroupSpec,
     TensorDecl,
     TransientNeed,
+    invalidate_catalog,
 )
 from ..errors import ConstructionError
 
@@ -147,15 +148,21 @@ def build_catalog(
     Validate declaration syntax here. Defer ownership and dtype diagnostics to
     require_complete() so callers can report them together before allocation.
     """
+    invalidate_catalog(pipeline)
     sources = sources or {}
     component_facts = component_facts or {}
     tensor_replacements = tensor_replacements or {}
     declarations = _declarations(pipeline)
-    source_by_id = {
-        id(value): binding
-        for path, binding in sources.items()
-        if isinstance(value := _resolve(pipeline, path), torch.Tensor)
-    }
+    ownership_violations: list[str] = []
+    source_by_id: dict[int, tuple[str, str]] = {}
+    for source_path, binding in sources.items():
+        value = _resolve(pipeline, source_path)
+        if isinstance(value, torch.Tensor):
+            first_path, first_binding = source_by_id.setdefault(id(value), (source_path, binding))
+            if first_binding != binding:
+                ownership_violations.append(
+                    f"conflicting sources for one tensor: {first_path} -> {first_binding}, {source_path} -> {binding}"
+                )
     targets: list[tuple[str, str, nn.Module]] = []
     present: dict[str, bool] = {}
     shard_groups: dict[str, ShardGroupSpec] = {}
@@ -174,7 +181,6 @@ def build_catalog(
         path: {id(child) for child in modules[path].modules()} for own_roots in roots.values() for path in own_roots
     }
     carved_paths: dict[str, dict[str, None]] = {name: {} for name in roots}
-    ownership_violations = []
     for name, own_roots in roots.items():
         for inner in own_roots:
             enclosing = [
@@ -226,7 +232,8 @@ def build_catalog(
     component_tensors: dict[str, list[TensorDecl]] = {name: [] for name in present}
     for record in observed.values():
         paths = tuple(dict.fromkeys(record.paths))
-        source = source_by_id.get(id(record.tensor))
+        source_info = source_by_id.get(id(record.tensor))
+        source = source_info[1] if source_info is not None else None
         if not record.persistent and source is None:
             continue
         module_paths = {path.rpartition(".")[0] for path in paths}
@@ -264,6 +271,16 @@ def build_catalog(
         if len(output_owners) != 1:
             ownership_violations.append(f"quantization outputs have no unique ownership: {path}")
             continue
+        for output in tensors:
+            if (
+                output.module != path
+                or output.name.rpartition(".")[0] != path
+                or any(modules.get(alias.rpartition(".")[0]) is not modules[path] for alias in output.aliases)
+            ):
+                ownership_violations.append(
+                    f"quantization output {output.name} (module {output.module}, aliases {output.aliases}) "
+                    f"must belong to replacement module {path}"
+                )
         component_tensors[output_owners[0]].extend(tensors)
     entries = {}
     for decl in declarations:
@@ -340,7 +357,7 @@ def _validate_fields(
     decl: ComponentDecl,
     shard_groups: dict[str, ShardGroupSpec],
     adapter_formats: Mapping[str, Callable[[nn.Module], bool]] | None,
-    source_tensor_ids: Mapping[int, str],
+    source_tensor_ids: Mapping[int, tuple[str, str]],
     targets: list[tuple[str, str, nn.Module]],
 ) -> bool:
     """Check syntax for all roots, and subtree constraints only for populated ones."""

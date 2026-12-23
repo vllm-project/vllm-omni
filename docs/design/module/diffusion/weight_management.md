@@ -57,7 +57,20 @@ Call `require_complete()` before allocation to reject missing or ambiguous
 owners and incompatible dtypes together. `catalog(pipeline)` retrieves the
 registered catalog. In unified mode, component and repeated-block queries
 use that catalog. In legacy mode they evaluate the caller's original callback.
-The catalog registry uses weak keys so its lifetime follows the pipeline.
+The registry uses weak keys so its lifetime follows the pipeline. Pipelines
+must support weak references, as standard `nn.Module` instances do.
+A catalog is a snapshot. Call `invalidate_catalog(pipeline)` before structural
+edits outside planned loading, then rebuild it. Each `build_catalog()` retires
+the previous snapshot before validation, preserving component declarations.
+A retired catalog cannot produce a new expected manifest.
+
+Aliases require the same tensor object. Distinct views sharing storage have
+separate records. All source paths for an object must agree on its binding.
+Quantization outputs must name the canonical replacement module. An FP8 weight
+and its FP32 scale can coexist. `require_complete()` checks reported dtype
+violations, without requiring a uniform component or tensor-kind dtype.
+Layout digests sort entries by canonical name and use the qualified PyTorch
+dtype spelling, such as `torch.float8_e4m3fn`.
 
 `expected_manifest()` describes the layout before allocation. A strided
 tensor's storage span includes gaps and is zero for an empty dimension.

@@ -58,6 +58,7 @@ def test_queries_keep_declaration_order_canonical_aliases_and_tensorless_ranks(u
 
 def test_legacy_queries_evaluate_original_callbacks_without_a_catalog():
     model = nn.Module()
+    assert not queries.using_unified_weights()
     for query in (
         lambda callback: queries.component_paths(model, "dit", legacy=callback),
         lambda callback: queries.lora_target_paths(model, legacy=callback),
