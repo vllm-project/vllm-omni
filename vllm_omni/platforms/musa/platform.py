@@ -33,6 +33,12 @@ class MUSAOmniPlatform(OmniPlatform, MUSAPlatformBase):
         return "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker"
 
     @classmethod
+    def is_graph_capturing(cls) -> bool:
+        # Older torch_musa builds do not expose a stream-capture query.
+        is_capturing = getattr(getattr(torch, "musa", None), "is_current_stream_capturing", None)
+        return callable(is_capturing) and bool(is_capturing())
+
+    @classmethod
     def has_flash_attn_package(cls) -> bool:
         from vllm_omni.diffusion.attention.backends.utils.fa import is_flash_attn_installed
 
