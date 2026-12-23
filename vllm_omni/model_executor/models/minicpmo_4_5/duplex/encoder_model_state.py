@@ -6,6 +6,7 @@ from dataclasses import replace
 
 import torch
 from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
@@ -19,6 +20,37 @@ class MiniCPMOEncoderModelState(OmniModelState):
 
     _missing_cache_keys: set[str] | None = None
     _encoder_errors: dict[int, str] | None = None
+    _recovery_idle = False
+    _encoder_cache_epoch = 0
+
+    def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> None:
+        """Keep failed cache reservations until eviction, scanning only while referenced."""
+        if scheduler_output.encoder_cache_epoch != self._encoder_cache_epoch:
+            self._encoder_cache_epoch = scheduler_output.encoder_cache_epoch
+            self._missing_cache_keys = None
+        missing = self._missing_cache_keys
+        if not missing:
+            return
+        missing.difference_update(scheduler_output.free_encoder_mm_hashes)
+        if not missing:
+            self._missing_cache_keys = None
+            return
+
+        finished = scheduler_output.finished_req_ids
+        preempted = scheduler_output.preempted_req_ids
+        if not self._recovery_idle and (finished or preempted or scheduler_output.free_encoder_mm_hashes):
+            self._recovery_idle = not any(
+                feature.identifier in missing
+                for req_id, features in self.encoder_cache.mm_features.items()
+                if req_id not in finished and not (preempted and req_id in preempted)
+                for feature in features
+            )
+        if self._recovery_idle:
+            self._recovery_idle = not any(
+                feature.identifier in missing
+                for req in scheduler_output.scheduled_new_reqs
+                for feature in req.mm_features
+            )
 
     def _missing_features(self, batch: InputBatch):
         cache = self.encoder_cache
@@ -62,6 +94,7 @@ class MiniCPMOEncoderModelState(OmniModelState):
         return inputs
 
     def _record_missing_keys(self, inputs) -> None:
+        self._recovery_idle = False
         cache = self.encoder_cache
         missing = self._missing_cache_keys
         if missing is None:
@@ -77,8 +110,7 @@ class MiniCPMOEncoderModelState(OmniModelState):
 
     def _prune_missing_keys(self) -> bool:
         missing = self._missing_cache_keys
-        if not missing:
-            self._missing_cache_keys = None
+        if self._recovery_idle or missing is None:
             return False
         missing.difference_update(self.encoder_cache.encoder_outputs)
         if not missing:

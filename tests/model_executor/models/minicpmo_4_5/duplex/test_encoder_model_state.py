@@ -13,6 +13,7 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItem,
     PlaceholderRange,
 )
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
@@ -94,6 +95,54 @@ def test_chat_encoder_error_is_scoped_to_missing_media_and_next_request_can_reco
     # Once recovered, steady-state prefill steps skip missing-feature scans.
     state._missing_features = Mock(side_effect=AssertionError("unexpected scan"))
     state.prepare_inputs_embeds({}, _batch("text"), None)
+
+
+@pytest.mark.parametrize("action", ["evict", "reset", "retry"])
+def test_failed_media_stops_scanning_after_last_owner_and_tracks_scheduler_eviction(state, action):
+    cache = state.encoder_cache
+    cache.add_request("failed", [_image("x")])
+    cache.add_request("shared", [replace(_image("x"), data=None)])
+    cache.add_request("text", [])
+    rpc = state.model._duplex_data_plane_helper().multimodal_embeddings
+    rpc.side_effect = [EncoderRequestError("offline"), [torch.ones(1, 2)]]
+    state.prepare_inputs_embeds({"failed": [0]}, _batch("failed"), None)
+
+    step = SchedulerOutput.make_empty()
+    step.finished_req_ids = {"failed"}
+    state.get_request_lifecycle(step)
+    cache.remove_request("failed")
+    state.prepare_inputs_embeds({}, _batch("shared"), None)
+    assert state._encoder_errors == {0: "Missing MiniCPM-o encoder input after an earlier failure"}
+
+    step = SchedulerOutput.make_empty()
+    if action == "reset":
+        step.preempted_req_ids = {"shared"}
+    else:
+        step.finished_req_ids = {"shared"}
+    state.get_request_lifecycle(step)
+    cache.remove_request("shared")
+    scan = state._missing_features
+    state._missing_features = Mock(side_effect=AssertionError("unexpected scan"))
+    state.prepare_inputs_embeds({}, _batch("text"), None)
+    step = SchedulerOutput.make_empty()
+    if action != "retry":
+        if action == "evict":
+            step.free_encoder_mm_hashes = ["x"]
+        else:
+            step.encoder_cache_epoch += 1
+        state.get_request_lifecycle(step)
+        assert state._missing_cache_keys is None
+        return
+
+    state._missing_features = scan
+    retry = Mock(spec=NewRequestData, req_id="retry", mm_features=[_image("x")])
+    step.scheduled_new_reqs = [retry]
+    state.get_request_lifecycle(step)
+    cache.add_request(retry.req_id, retry.mm_features)
+    state.prepare_inputs_embeds({}, _batch("retry"), None)
+    torch.testing.assert_close(cache.encoder_outputs["x"], torch.ones(1, 2))
+    assert state._missing_cache_keys is None
+    assert rpc.call_count == 2
 
 
 def test_unexpected_model_error_is_not_suppressed(state):

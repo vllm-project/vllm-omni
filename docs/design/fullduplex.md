@@ -103,6 +103,8 @@ separately. Transport failures skip that retry. The worker reports errors
 for the rows that need missing media,
 including requests sharing a cache key. Other rows retain their embeddings.
 A later request can supply fresh inputs for an unpopulated cache entry.
+The worker pauses recovery scans when no active request references a failed
+entry and forgets it when the scheduler evicts the entry or resets its cache.
 
 The local socket carries processed inputs and cache descriptors. It lives
 in a private directory shared by the two processes.
