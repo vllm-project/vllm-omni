@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 from torch.library import Library
 from vllm.logger import init_logger
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_omni.platforms import current_omni_platform
@@ -19,6 +19,17 @@ _MAX_1D_GRID_SIZE = 65535
 _GATE_BLOCK_N = 2048
 _EAGLE_INDEXED_GATE_SUPPORTED_SOC_PREFIXES = ("ascend910b", "ascend950")
 _EAGLE_INDEXED_GATE_MAX_HIDDEN_SIZE = 7168
+_TRITON_DEVICE_TYPES = frozenset({"cuda", "xpu", "npu", "musa"})
+
+
+def _use_pytorch_reference(tensor: torch.Tensor) -> bool:
+    """Return True when ``tensor`` should use the PyTorch reference path."""
+    return not HAS_TRITON or tensor.device.type not in _TRITON_DEVICE_TYPES
+
+
+def _bypass_custom_op(tensor: torch.Tensor) -> bool:
+    """Return True when a public wrapper should call the Python impl directly."""
+    return _use_pytorch_reference(tensor) and tensor.device.type != "npu"
 
 
 def _supports_eagle_indexed_gate_norm_modulate(device: torch.device, hidden_size: int) -> bool:
@@ -431,7 +442,7 @@ def indexed_scale_shift_(
     indices: torch.Tensor,
 ) -> torch.Tensor:
     """Apply indexed scale/shift in-place to a disposable contiguous input."""
-    if x.is_cpu:
+    if _use_pytorch_reference(x):
         x.copy_((x * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(x.dtype))
         return x
     rows, hidden_size = x.shape
@@ -479,6 +490,9 @@ def _indexed_gate_impl(
         else:
             return mindiesd_indexed_gate(x, gate, other, indices)
 
+    if _use_pytorch_reference(x):
+        return (x + gate.index_select(0, indices) * other).to(x.dtype)
+
     output = torch.empty_like(x)
     # Measured and checked bit-identical on NVIDIA only; ROCm keeps the row kernel.
     if x.device.type == "cuda" and torch.version.hip is None:
@@ -519,6 +533,22 @@ def _indexed_gate_impl(
     return output
 
 
+def _rms_norm_indexed_scale_shift_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    input_dtype = x.dtype
+    normalized = x.float()
+    variance = normalized.pow(2).mean(-1, keepdim=True)
+    normalized = normalized * torch.rsqrt(variance + eps)
+    normalized = (weight.float() * normalized).to(input_dtype)
+    return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
+
+
 def _rms_norm_indexed_scale_shift_impl(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -529,12 +559,7 @@ def _rms_norm_indexed_scale_shift_impl(
 ) -> torch.Tensor:
     """Fuse RMSNorm with an indexed affine transform."""
     if x.is_cpu:
-        input_dtype = x.dtype
-        normalized = x.float()
-        variance = normalized.pow(2).mean(-1, keepdim=True)
-        normalized = normalized * torch.rsqrt(variance + eps)
-        normalized = (weight.float() * normalized).to(input_dtype)
-        return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
+        return _rms_norm_indexed_scale_shift_ref(x, weight, shift, scale, indices, eps)
     if current_omni_platform.is_npu():
         if x.shape[0] == 0:
             return torch.empty_like(x)
@@ -544,6 +569,8 @@ def _rms_norm_indexed_scale_shift_impl(
             pass
         else:
             return mindiesd_rms_norm(x, weight, shift, scale, indices, eps)
+    if _use_pytorch_reference(x):
+        return _rms_norm_indexed_scale_shift_ref(x, weight, shift, scale, indices, eps)
     output = torch.empty_like(x)
     rows, hidden_size = x.shape
     if rows:
@@ -569,6 +596,28 @@ def _rms_norm_indexed_scale_shift_impl(
     return output
 
 
+def _indexed_gate_rms_norm_scale_shift_ref(
+    residual: torch.Tensor,
+    gate: torch.Tensor,
+    branch: torch.Tensor,
+    weight: torch.Tensor,
+    shift: torch.Tensor,
+    scale: torch.Tensor,
+    indices: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    input_dtype = residual.dtype
+    residual_out = (residual + gate.index_select(0, indices) * branch).to(input_dtype)
+    normalized = residual_out.float()
+    variance = normalized.pow(2).mean(-1, keepdim=True)
+    normalized = normalized * torch.rsqrt(variance + eps)
+    normalized = (weight.float() * normalized).to(input_dtype)
+    modulated_out = (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(
+        input_dtype
+    )
+    return residual_out, modulated_out
+
+
 def _indexed_gate_rms_norm_scale_shift_impl(
     residual: torch.Tensor,
     gate: torch.Tensor,
@@ -581,16 +630,7 @@ def _indexed_gate_rms_norm_scale_shift_impl(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse gated residual, the following RMSNorm, and AdaLN affine."""
     if residual.is_cpu:
-        input_dtype = residual.dtype
-        residual_out = (residual + gate.index_select(0, indices) * branch).to(input_dtype)
-        normalized = residual_out.float()
-        variance = normalized.pow(2).mean(-1, keepdim=True)
-        normalized = normalized * torch.rsqrt(variance + eps)
-        normalized = (weight.float() * normalized).to(input_dtype)
-        modulated_out = (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(
-            input_dtype
-        )
-        return residual_out, modulated_out
+        return _indexed_gate_rms_norm_scale_shift_ref(residual, gate, branch, weight, shift, scale, indices, eps)
     rows, hidden_size = residual.shape
     if _supports_eagle_indexed_gate_norm_modulate(residual.device, hidden_size):
         if rows == 0:
@@ -611,6 +651,8 @@ def _indexed_gate_rms_norm_scale_shift_impl(
                 norm_type=0,
                 epsilon=eps,
             )
+    if _use_pytorch_reference(residual):
+        return _indexed_gate_rms_norm_scale_shift_ref(residual, gate, branch, weight, shift, scale, indices, eps)
     residual_out = torch.empty_like(residual)
     modulated_out = torch.empty_like(residual)
     args = (
@@ -721,7 +763,7 @@ def indexed_gate(
     indices: torch.Tensor,
 ) -> torch.Tensor:
     """Return ``x + gate[indices] * other`` without indexed temporaries."""
-    if x.is_cpu:
+    if _bypass_custom_op(x):
         return _indexed_gate_impl(x, gate, other, indices)
     return torch.ops.vllm_omni.indexed_gate(x, gate, other, indices)
 
@@ -735,7 +777,7 @@ def rms_norm_indexed_scale_shift(
     eps: float,
 ) -> torch.Tensor:
     """Fuse RMSNorm with an indexed affine transform."""
-    if x.is_cpu:
+    if _bypass_custom_op(x):
         return _rms_norm_indexed_scale_shift_impl(x, weight, shift, scale, indices, eps)
     return torch.ops.vllm_omni.rms_norm_indexed_scale_shift(x, weight, shift, scale, indices, eps)
 
@@ -751,7 +793,7 @@ def indexed_gate_rms_norm_scale_shift(
     eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fuse gated residual, the following RMSNorm, and AdaLN affine."""
-    if residual.is_cpu:
+    if _bypass_custom_op(residual):
         return _indexed_gate_rms_norm_scale_shift_impl(residual, gate, branch, weight, shift, scale, indices, eps)
     return torch.ops.vllm_omni.indexed_gate_rms_norm_scale_shift(
         residual, gate, branch, weight, shift, scale, indices, eps
