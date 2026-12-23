@@ -19,8 +19,26 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 FAKE_WHISPER_DEVICE = "fake_device:0"
 
 
+def _assert_hf_whisper_loader_uses_parent_device_without_omni() -> None:
+    """Ensure that the spawned child process doesn't need to import omni (HF path)."""
+    with (
+        patch("transformers.WhisperProcessor.from_pretrained"),
+        patch("transformers.WhisperForConditionalGeneration.from_pretrained") as load_model,
+        patch.object(media.torch, "get_device_module") as get_device_module,
+    ):
+        media._get_hf_whisper_model("openai/whisper-large-v3-turbo")
+
+    # Ensure we passed the patched fake device through properly
+    get_device_module.return_value.set_device.assert_called_once_with(FAKE_WHISPER_DEVICE)
+    load_model.return_value.to.assert_called_once_with(FAKE_WHISPER_DEVICE)
+
+    # Ensure that nothing from Omni is imported, since this is slow
+    omni_modules = sorted(name for name in sys.modules if name.partition(".")[0] == "vllm_omni")
+    assert not omni_modules, "spawned worker imports vllm_omni modules"
+
+
 def _assert_whisper_worker_uses_parent_device_without_omni() -> None:
-    """Ensure that the spawned child process doesn't need to import omni."""
+    """Ensure that the spawned child process doesn't need to import omni (whisper path)."""
     activated_devices: list[str] = []
     # Fake device module, which we will patch to torch to keep things device agnostic
     device_module = SimpleNamespace(
@@ -263,7 +281,14 @@ def test_parent_reuses_one_spawned_worker_across_calls(monkeypatch):
     assert mp_context.get_start_method() == "spawn"
 
 
-def test_spawned_whisper_worker_uses_parent_device_without_omni(monkeypatch):
+@pytest.mark.parametrize(
+    "fake_init_and_transcribe",
+    [
+        _assert_whisper_worker_uses_parent_device_without_omni,
+        _assert_hf_whisper_loader_uses_parent_device_without_omni,
+    ],
+)
+def test_spawned_whisper_worker_uses_parent_device_without_omni(monkeypatch, fake_init_and_transcribe):
     """Ensure that _whisper_transcribe_in_current_process doesn't import omni."""
     # Unset backend autoload since we use a fake device name to avoid confusion
     monkeypatch.setattr(media, "_select_whisper_device", lambda: FAKE_WHISPER_DEVICE)
@@ -271,7 +296,7 @@ def test_spawned_whisper_worker_uses_parent_device_without_omni(monkeypatch):
 
     # Run the patched wrapper around transcribe in proc that validates omni isn't needed
     transcriber = media._get_transcriber()
-    transcriber.submit(_assert_whisper_worker_uses_parent_device_without_omni).result(timeout=60)
+    transcriber.submit(fake_init_and_transcribe).result(timeout=60)
 
 
 def test_release_forces_a_new_process_pool(monkeypatch):
