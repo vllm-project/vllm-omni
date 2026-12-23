@@ -742,6 +742,11 @@ source_file_dependencies:
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
 
+  rocm_fp8_d256_long:
+    - tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip_long.py
+    - vllm_omni/diffusion/attention/
+    - tests/helpers/mark.py
+
   rocm_aiter_mha_prewarm:
     - .buildkite/amd/scripts/prewarm_aiter_mha.py
     - .buildkite/amd/scripts/aiter_mha_cache.py
