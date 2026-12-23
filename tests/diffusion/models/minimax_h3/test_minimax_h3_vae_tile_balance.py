@@ -281,7 +281,7 @@ def test_gather_buffers_are_released_before_the_next_window():
     model = Model()
     x = torch.arange(8, dtype=torch.float32).view(1, 1, 8, 1, 1).expand(-1, -1, -1, 4, 4)
     plan = balance._plan(model, x, world_size=2, max_tasks=4)
-    previous = []
+    previous: list[weakref.ReferenceType[torch.Tensor]] = []
 
     def gather(stacked, group=None):
         assert all(ref() is None for ref in previous)
@@ -395,10 +395,10 @@ def test_active_context_falls_back_before_querying_parallel_state(parallel_tilin
         assert torch.equal(model.encode_temporal(x), x + 1)
 
 
-def test_opted_in_npu_reports_missing_checkpoint_collective():
+def test_opted_in_npu_reports_missing_checkpoint_collective(monkeypatch):
     model = Model()
     empty_gather = FunctionType((lambda *_: None).__code__, {})
-    model._all_gather_tiled_results = empty_gather
+    monkeypatch.setattr(model, "_all_gather_tiled_results", empty_gather)
     adapter = SimpleNamespace(_device_target=Device("npu"), decode_only=False, model=model)
     with pytest.raises(ValueError, match="h3_vae_encode_tile_balance_max_tasks.*all_gather_var_shape"):
         balance.install_video_tile_balance(adapter, 8)
