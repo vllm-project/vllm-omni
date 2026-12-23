@@ -655,6 +655,46 @@ def test_device_lanczos_taps_cache_eviction_device_keys_and_memory_bound():
         _device_lanczos_taps.cache_clear()
 
 
+def test_device_lanczos_cache_is_independent_of_ambient_default_device():
+    from vllm_omni.diffusion.models.minimax_h3.image_resize import (
+        _device_lanczos_taps,
+        _lanczos_coefficients,
+        resize_lanczos_uint8,
+    )
+
+    array = np.random.default_rng(3).integers(0, 256, (96, 128, 3), dtype=np.uint8)
+    expected = np.asarray(Image.fromarray(array).resize((64, 48), Image.Resampling.LANCZOS))
+    cpu_img = torch.from_numpy(array.copy()).permute(2, 0, 1)[None]
+
+    _lanczos_coefficients.cache_clear()
+    _device_lanczos_taps.cache_clear()
+    try:
+        # Order 1: warm CPU cache, then resize under an ambient meta default device.
+        got_cpu = resize_lanczos_uint8(cpu_img, 64, 48)
+        assert np.array_equal(got_cpu[0].permute(1, 2, 0).numpy(), expected)
+        with torch.device("meta"):
+            got_meta = resize_lanczos_uint8(torch.empty((1, 3, 96, 128), dtype=torch.uint8), 64, 48)
+            got_cpu_in_meta = resize_lanczos_uint8(cpu_img, 64, 48)
+        assert got_meta.device.type == "meta" and got_meta.shape == (1, 3, 48, 64)
+        assert np.array_equal(got_cpu_in_meta[0].permute(1, 2, 0).numpy(), expected)
+        first, weights = _lanczos_coefficients(128, 64)
+        assert first.device.type == "cpu" and weights.device.type == "cpu"
+
+        # Order 2: warm under an ambient meta default device, then resize on CPU.
+        _lanczos_coefficients.cache_clear()
+        _device_lanczos_taps.cache_clear()
+        with torch.device("meta"):
+            got_meta_first = resize_lanczos_uint8(torch.empty((1, 3, 96, 128), dtype=torch.uint8), 64, 48)
+        assert got_meta_first.device.type == "meta" and got_meta_first.shape == (1, 3, 48, 64)
+        got_cpu_after = resize_lanczos_uint8(cpu_img, 64, 48)
+        assert np.array_equal(got_cpu_after[0].permute(1, 2, 0).numpy(), expected)
+        first, weights = _lanczos_coefficients(128, 64)
+        assert first.device.type == "cpu" and weights.device.type == "cpu"
+    finally:
+        _lanczos_coefficients.cache_clear()
+        _device_lanczos_taps.cache_clear()
+
+
 def test_post_process_accepts_hwc_uint8():
     post = h3i.get_minimax_h3_image_post_process_func(None)
     chw = h3i.minimax_h3_quantize_image(torch.rand(1, 3, 20, 30))

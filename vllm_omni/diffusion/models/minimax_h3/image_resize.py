@@ -59,7 +59,10 @@ def _lanczos_coefficients(in_size: int, out_size: int) -> tuple[torch.Tensor, to
         fixed = [int((-0.5 if tap < 0 else 0.5) + tap * (1 << _PRECISION_BITS)) for tap in taps]
         first.append(start)
         weights.append(fixed + [0] * (ksize - count))
-    return torch.tensor(first, dtype=torch.long), torch.tensor(weights, dtype=torch.int32)
+    return (
+        torch.tensor(first, dtype=torch.long, device="cpu"),
+        torch.tensor(weights, dtype=torch.int32, device="cpu"),
+    )
 
 
 @functools.lru_cache(maxsize=32)
@@ -69,7 +72,9 @@ def _device_lanczos_taps(
     """Pre-clamped per-tap gather indices and weights (zero on clamped taps) cached on ``device``."""
     first, weights = _lanczos_coefficients(in_size, out_size)
     ksize = weights.shape[1]
-    indices = (first.unsqueeze(0) + torch.arange(ksize, dtype=torch.long).unsqueeze(1)).clamp_(max=in_size - 1)
+    indices = (first.unsqueeze(0) + torch.arange(ksize, dtype=torch.long, device="cpu").unsqueeze(1)).clamp_(
+        max=in_size - 1
+    )
     return indices.to(device).unbind(0), weights.T.contiguous().to(device).unbind(0)
 
 
