@@ -110,7 +110,6 @@ def _supports_full_graph_aux_outputs(model: Any) -> bool:
 
 
 def _unpack_drafter_output(output: object) -> tuple[torch.Tensor, list[torch.Tensor]]:
-    # OmniOutput is itself a NamedTuple, but belongs to the model-owned path.
     if not isinstance(output, tuple) or isinstance(output, OmniOutput) or len(output) != 2:
         actual = f"tuple of length {len(output)}" if type(output) is tuple else type(output).__name__
         raise TypeError(f"MRv2 drafter expects (hidden_states, aux_hidden_states), got {actual}")
@@ -173,8 +172,6 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             _require_buffer_method(state, "update", "Native MRv2 data plane")
             _require_buffer_rows(state, "Native MRv2 data plane")
 
-        # Only the primary Omni config can enable send or receive. The core
-        # KV config fallback supplies connector settings with both flags off.
         kv_config = getattr(self.model_config, "omni_kv_config", None)
         if isinstance(kv_config, dict) and (kv_config.get("need_send_cache") or kv_config.get("need_recv_cache")):
             _require_buffer_rows(state, "Omni KV transfer")
@@ -192,8 +189,6 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         return sizes
 
     def _validate_unconverted_output(self, output: object) -> None:
-        # Check before unpacking model-owned outputs. An OmniOutput with an
-        # empty payload or a tuple with None auxiliaries can look like a tensor.
         if (
             not isinstance(output, torch.Tensor)
             and _optional_state_hook(self.model_state, "postprocess_model_output") is None
@@ -423,18 +418,24 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         static_staged_writes = (type(sampler) is Sampler or getattr(sampler, "omni_static_staged_writes", False)) and [
             type(p) for p in getattr(sampler, "logits_processors", ())
         ] == [LogitBiasState, PenaltiesState, BadWordsState]
+        new_reqs = scheduler_output.scheduled_new_reqs
+        apply_update = getattr(self.model, "apply_text_input_update", None) if new_reqs else None
+        rows = None
+        if callable(apply_update) and any(getattr(data, "model_intermediate_buffer", None) for data in new_reqs):
+            rows = _require_buffer_rows(self.model_state, "New text input")
+
         hidden_state_req_ids = self._hidden_state_req_ids
         if hidden_state_req_ids is None:
             # object.__new__-constructed runners (unit-test doubles) skip __init__.
             hidden_state_req_ids = self._hidden_state_req_ids = set()
-        for request_data in scheduler_output.scheduled_new_reqs:
+        for request_data in new_reqs:
             if getattr(request_data, "return_hidden_states", False):
                 hidden_state_req_ids.add(request_data.req_id)
         hidden_state_req_ids.difference_update(scheduler_output.finished_req_ids)
-        if not scheduler_output.scheduled_new_reqs and static_staged_writes:
+        if not new_reqs and static_staged_writes:
             return
         if self._mm_rng_state is not None:
-            for request_data in scheduler_output.scheduled_new_reqs:
+            for request_data in new_reqs:
                 self._mm_rng_state.add_request(request_data.req_id, request_data.mm_features)
         logits_processor = getattr(self.model, "logits_processor", None)
         logits_vocab = getattr(logits_processor, "vocab_size", None)
@@ -442,7 +443,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             # Narrow model heads without a vLLM LogitsProcessor (codec heads).
             logits_vocab = getattr(self.model, "logits_vocab_size", None)
         if isinstance(logits_vocab, int) and logits_vocab > 0:
-            for request_data in scheduler_output.scheduled_new_reqs:
+            for request_data in new_reqs:
                 sampling_params = request_data.sampling_params
                 if sampling_params is not None:
                     sanitize_sampling_params_min_tokens_stop_ids(
@@ -454,13 +455,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         with self._staged_writes.deferred() if static_staged_writes else nullcontext():
             super().add_requests(scheduler_output)
 
-        apply_update = getattr(self.model, "apply_text_input_update", None)
-        if callable(apply_update):
-            for data in scheduler_output.scheduled_new_reqs:
+        if rows is not None and apply_update is not None:
+            for data in new_reqs:
                 payload = getattr(data, "model_intermediate_buffer", None)
                 if payload:
                     req_idx = self.req_states.req_id_to_index[data.req_id]
-                    apply_update(self.model_state.intermediate_buffer.buffers[req_idx], payload, replace=True)
+                    apply_update(rows[req_idx], payload, replace=True)
 
     def shutdown(self) -> None:
         if self._mm_rng_state is not None:
