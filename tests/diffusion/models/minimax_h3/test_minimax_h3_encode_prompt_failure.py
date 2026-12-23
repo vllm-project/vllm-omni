@@ -26,7 +26,7 @@ strands a peer inside an encoder collective is not publishable and is not
 covered here.
 
 With ``text_encoder_tp_size > 1`` more than one rank runs the encoder, so
-the failure can come from any of them. ``_broadcast_rank0_exception`` only
+the failure can come from any of them. ``_broadcast_rank0_result`` only
 carries rank 0's failure and ignores the payload of every other rank, so a
 non-zero encoder rank's failure was dropped and the surviving ranks entered
 the output broadcast, which every DiT rank has to join, without it. That is
@@ -172,7 +172,7 @@ def test_two_rank_encoder_failure_reaches_every_rank(tmp_path):
 def test_two_rank_encoder_failure_on_rank_one_reaches_every_rank(tmp_path):
     """With two encoder ranks, a rank-1 failure must not be dropped.
 
-    ``_broadcast_rank0_exception`` only carries rank 0's failure, so before
+    ``_broadcast_rank0_result`` only carries rank 0's failure, so before
     the fix rank 1's failure was dropped and the surviving ranks entered the
     output broadcast without it: they either waited there until the
     collective timed out or, when the failed rank's process had already

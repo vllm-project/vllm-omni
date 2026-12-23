@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+import gc
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -13,13 +15,56 @@ from vllm.forward_context import BatchDescriptor
 from vllm.logger import init_logger
 from vllm.platforms import Platform
 from vllm.platforms.interface import PlatformEnum
+from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
+
+_gc_pause_lock = threading.Lock()
+_gc_pause_depth = 0
+_gc_was_enabled = False
+
+
+@contextmanager
+def pause_gc_during_capture() -> Iterator[None]:
+    """Keep automatic garbage collection out of a device-graph capture.
+
+    torch no longer collects before capture by default, so a dead reference
+    cycle can still own captured graphs. If an automatic collection frees one
+    mid-capture, destroying it invalidates the capture. The garbage is
+    collected after capture instead.
+
+    A process-wide counter under a lock keeps automatic GC disabled across
+    nested or concurrent captures until the last capture finishes.
+    """
+    global _gc_pause_depth, _gc_was_enabled
+    with _gc_pause_lock:
+        if _gc_pause_depth == 0:
+            _gc_was_enabled = gc.isenabled()
+        gc.disable()
+        _gc_pause_depth += 1
+    try:
+        yield
+    finally:
+        with _gc_pause_lock:
+            _gc_pause_depth -= 1
+            if _gc_pause_depth == 0:
+                should_enable = _gc_was_enabled
+                _gc_was_enabled = False
+                if should_enable:
+                    gc.enable()
 
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+
+def supports_xpu_graph() -> bool:
+    """Whether the installed torch ships ``torch.xpu`` graph capture.
+
+    Local copy of ``vllm.utils.torch_utils.supports_xpu_graph``, removed in vLLM 0.35.
+    """
+    return is_torch_equal_or_newer("2.11.0.dev")
 
 
 class OmniPlatformEnum(Enum):
@@ -53,6 +98,10 @@ class OmniPlatform(Platform):
 
     def is_cuda(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.CUDA
+
+    @classmethod
+    def is_ppu(cls) -> bool:
+        return False
 
     def is_rocm(self) -> bool:
         return self._omni_enum == OmniPlatformEnum.ROCM
@@ -95,6 +144,11 @@ class OmniPlatform(Platform):
         from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
 
         return SharedMemoryConnector
+
+    @classmethod
+    def create_diffusion_fused_moe(cls, **kwargs: Any) -> nn.Module | None:
+        """Return a platform runner, or use the upstream diffusion adapter."""
+        return None
 
     @classmethod
     def prepare_diffusion_op_runtime(cls, op_name: str, **kwargs: Any) -> None:
@@ -186,10 +240,8 @@ class OmniPlatform(Platform):
             raise ValueError(f"Unknown diffusion attention method: {method}")
         if selected_backend is None:
             raise ValueError("block_sparse requires an explicit backend")
-        # The current shared selector/orchestration requires CUDA, independently
-        # of which provider executes its selected blocks.
-        if cls._omni_enum != OmniPlatformEnum.CUDA:
-            raise ValueError(f"block_sparse requires CUDA; current platform is {cls._omni_enum.value}")
+        if cls._omni_enum not in (OmniPlatformEnum.CUDA, OmniPlatformEnum.XPU):
+            raise ValueError(f"block_sparse requires CUDA or XPU; current platform is {cls._omni_enum.value}")
 
         from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 
@@ -197,6 +249,12 @@ class OmniPlatform(Platform):
         adapter_cls = backend.get_class().get_block_sparse_adapter()
         if adapter_cls is None:
             raise ValueError(f"{backend.name}: no adapter for the shared block selection")
+        adapter_platforms = getattr(adapter_cls, "supported_platforms", ("cuda",))
+        if cls._omni_enum.value not in adapter_platforms:
+            raise ValueError(
+                f"{backend.name}: the shared block-sparse adapter supports {', '.join(adapter_platforms)} only, "
+                f"but the current platform is {cls._omni_enum.value}"
+            )
         adapter_cls.validate_selection(implementation, head_size)
         return backend.get_path()
 
@@ -255,6 +313,11 @@ class OmniPlatform(Platform):
     def has_flash_attn_package(cls) -> bool:
         """Check if a Flash Attention package is available and usable on this platform."""
         return False
+
+    @classmethod
+    def get_vae_tile_backend_cls(cls) -> type | None:
+        """Return a platform backend lazily. Other platforms can still batch in eager mode."""
+        return None
 
     @classmethod
     def get_diffusion_worker_cls(cls) -> str:
@@ -362,20 +425,42 @@ class OmniPlatform(Platform):
     # ── Async diffusion output: cross-stream sync ──
 
     @classmethod
-    def record_device_event(cls):
+    def record_device_event(cls) -> torch.Event | None:
         """Record a device event on the default stream to mark tensor readiness.
 
-        On platforms where distributed communication (e.g. HCCL) may use
-        internal streams not visible to the default stream, this method
-        should synchronize the default stream before recording the event
-        to ensure the event captures all completed work including
-        cross-device communication results.
+        The async diffusion output consumer waits on this event with
+        ``torch.Stream.wait_event`` before its side-stream D2H copies, so the
+        event must be recorded on the compute stream *after* the forward has
+        enqueued its work -- not preceded by a host-side synchronize, which
+        blocks the worker's event loop for the whole device tail without
+        ordering any other stream.
 
-        Returns ``None`` by default so that platforms without a native
-        implementation (ROCm, XPU, MUSA) fall through to a safe no-op.
-        Override in platform subclasses to provide real event support.
+        Deliberately a device-agnostic ``torch.Event`` rather than a
+        backend-native one: ``wait_event`` silently drops the dependency for a
+        native event (``torch.xpu.Event``, ``torch.npu.Event``) instead of
+        enqueuing it, leaving the D2H copy racing the still-running forward.
+        ``torch.Event`` dispatches through the accelerator hooks and stays
+        cross-stream compatible, so this one implementation serves CUDA, ROCm,
+        XPU, MUSA and NPU.
+
+        Returns ``None`` when no accelerator is available or the record fails,
+        which is the safe no-op the callers already handle.
         """
-        return None
+        if not torch.accelerator.is_available():
+            return None
+        try:
+            event = torch.Event()
+            event.record()
+            return event
+        except Exception:
+            # vLLM's Platform subclasses carry a class-level ``device_name``
+            # ("cuda", "rocm", "xpu", ...); the base class has only the
+            # annotation, hence the fallback to the class name.
+            logger.warning(
+                "Failed to record device event for cross-stream sync on %s",
+                getattr(cls, "device_name", None) or cls.__name__,
+            )
+            return None
 
     @classmethod
     def get_free_memory(cls, device: torch.device | None = None) -> int:
@@ -485,7 +570,10 @@ class OmniPlatform(Platform):
         for generator in generators:
             graph.register_generator_state(generator)
         # Share vLLM's pool, which is cached per platform class, with the runner's graphs.
-        with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool(), capture_error_mode="thread_local"):
+        with (
+            pause_gc_during_capture(),
+            torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool(), capture_error_mode="thread_local"),
+        ):
             capture()
         return graph
 
@@ -533,6 +621,10 @@ class UnspecifiedOmniPlatform(OmniPlatform):
     _omni_enum = OmniPlatformEnum.UNSPECIFIED
     _enum = PlatformEnum.UNSPECIFIED
     device_type = "cpu"
+
+    @classmethod
+    def empty_cache(cls) -> None:
+        """CPU execution has no accelerator allocator cache to release."""
 
     @classmethod
     def get_torch_device(cls, local_rank: int | None = None) -> torch.device:
