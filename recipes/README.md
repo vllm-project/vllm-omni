@@ -167,6 +167,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`Qwen/Qwen-Image-2.1-NPU-A3.md`](./Qwen/Qwen-Image-2.1-NPU-A3.md) | Text-to-image and multi-image edit performance on Atlas 800I A3 (TP1/TP2/SP2/SP4) | 1x Ascend A3 node (16 physical cards; 1/2/4 visible dies) |
 | [`Qwen/Qwen-Image-2.1-Turbo-RTX3090.md`](./Qwen/Qwen-Image-2.1-Turbo-RTX3090.md) | Offline eight-step text-to-image with Ulysses sequence parallelism and CPU offload | 2x RTX 3090 24 GiB each, NVLink |
 | [`Qwen/Qwen-Image-2512.md`](./Qwen/Qwen-Image-2512.md) | Text-to-image serving with step-wise continuous batching replay and ModelOpt FP8 / mixed FP8/NVFP4 | 1x A800 80GB / 2x B200 |
+| [`Qwen/Qwen-Image-2512-NPU-A3.md`](./Qwen/Qwen-Image-2512-NPU-A3.md) | Text-to-image performance on Atlas 800I A3 at the official aspect ratios (TP1/TP2/SP2/SP4) | 1x Ascend A3 node (16 physical cards; 1/2/4 visible dies) |
 | [`Qwen/Qwen-Image-Edit.md`](./Qwen/Qwen-Image-Edit.md) | Text-guided single-image editing | 1x or 2x H200 141GB |
 | [`Qwen/Qwen3-Omni.md`](./Qwen/Qwen3-Omni.md) | Online serving for multimodal chat; offline end-to-end text-to-speech on XPU | 1x A100 80GB / 5x Intel Arc Pro B70 32GB |
 | [`Qwen/Qwen3-TTS.md`](./Qwen/Qwen3-TTS.md) | Text-to-speech serving (CustomVoice / VoiceDesign / Base) | 1x H100/A100 80GB / 1x AMD MI300X |
