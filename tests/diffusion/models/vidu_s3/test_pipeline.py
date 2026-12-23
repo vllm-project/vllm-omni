@@ -741,8 +741,11 @@ def test_int8_tile_follows_the_product_size_and_the_card(
 ):
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
-    monkeypatch.setattr(gemm.current_omni_platform, "is_cuda", lambda: is_cuda)
-    monkeypatch.setattr(gemm.current_omni_platform, "get_device_capability", lambda device_id=0: capability)
+    monkeypatch.setattr(
+        gemm,
+        "current_omni_platform",
+        SimpleNamespace(is_cuda=lambda: is_cuda, get_device_capability=lambda device_id=0: capability),
+    )
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("cuda", 0)) == expected
     assert gemm._int8_tile(m, n, group_size, _DeviceDouble("musa", 0)) == expected_musa
 
