@@ -60,11 +60,19 @@ from vllm_omni.diffusion.models.qwen_image_21.xpu_fused_ops import (
     gated_residual,
     gated_residual_ln,
     ln_modulate,
+    qkv_decode_into,
+    qkv_decode_into_eligible,
+    qkv_norm_rope_cat,
+    qkv_norm_rope_cat_eligible,
     silu_mul_eligible,
     tanh_bf16,
 )
 from vllm_omni.diffusion.models.qwen_image_21.xpu_fused_ops import silu_mul as xpu_silu_mul
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
+
+# Prefix K / V cache entries of the XPU in-place decode path: the request's full (P + S) K / V from the prefill step,
+# whose rows [P, P + S) each decode step overwrites (xpu_fused_ops.qkv_decode_into). "key" / "value" view rows [0, P).
+_XPU_KV_FULL_KEYS = ("_xpu_key_full", "_xpu_value_full")
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -576,10 +584,12 @@ class QwenImage21Attention(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         prefix_kv_cache_dtype: str | None = None,
+        decode_kv_in_place: bool = False,
     ):
         super().__init__()
         self.head_dim = dim_head
         self.prefix_kv_cache_dtype = prefix_kv_cache_dtype
+        self.decode_kv_in_place = decode_kv_in_place
 
         self.to_qkv = QKVParallelLinear(
             hidden_size=dim,
@@ -591,6 +601,7 @@ class QwenImage21Attention(nn.Module):
         )
         self.num_heads = self.to_qkv.num_heads
         self.num_kv_heads = self.to_qkv.num_kv_heads
+        self._unquantized_qkv = quant_config is None
 
         # Diffusers normalizes in FP32, then casts before the learned scale.
         # Keep that rounding order for BF16 Q/K; TP shards whole heads.
@@ -641,6 +652,67 @@ class QwenImage21Attention(nn.Module):
         # Platform fallback without complex-tensor kernels (the CustomOp rope layer
         # dispatches by platform, not tensor device, so it cannot serve CPU tensors).
         return _apply_qwen_image21_rotary_emb_native(x, freqs)
+
+    def _xpu_decode_cache(
+        self,
+        hidden_states: torch.Tensor,
+        kv_cache: dict[str, dict[str, torch.Tensor]] | None,
+        cache_branch: str,
+        cache_write_len: int | None,
+        sp_prefix_len: int,
+        sp_decode: bool,
+    ) -> dict[str, torch.Tensor] | None:
+        """The branch cache of a plain (no SP, native-dtype prefix) decode step the XPU decode kernels can serve."""
+        if not (
+            hidden_states.device.type == "xpu"
+            and kv_cache is not None
+            and cache_write_len is None
+            and sp_prefix_len == 0
+            and not sp_decode
+            and self._unquantized_qkv
+            and self.prefix_kv_cache_dtype is None
+            and self.num_heads == self.num_kv_heads
+            and self.norm_q.weight is not None
+            and self.norm_k.weight is not None
+            and self.norm_q.bias is None
+            and self.norm_k.bias is None
+            and self.norm_q.eps == self.norm_k.eps
+            and getattr(self.to_qkv, "bias", None) is None
+        ):
+            return None
+        branch_cache = kv_cache.get(cache_branch)
+        return branch_cache if branch_cache is not None and "key" in branch_cache else None
+
+    def _keeps_full_decode_kv(
+        self, key: torch.Tensor, value: torch.Tensor, cache_write_len: int, sp_prefix_len: int
+    ) -> bool:
+        """Prefill of a single BF16 XPU request whose decode steps can use qkv_decode_into."""
+        return (
+            self.decode_kv_in_place
+            and key.device.type == "xpu"
+            and sp_prefix_len == 0
+            and self._unquantized_qkv
+            and self.num_heads == self.num_kv_heads
+            and key.dtype == torch.bfloat16
+            and value.dtype == key.dtype
+            and key.shape[0] == 1
+            and key.shape == value.shape
+            and key.shape[1] > cache_write_len
+        )
+
+    def _attend_cached_prefix(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        """Decode attention over K / V = [cached prefix, target] (the generic path's XPU `cached_prefix_kv` case)."""
+        metadata = copy.copy(attn_metadata) if attn_metadata is not None else AttentionMetadata()
+        metadata.extra = {**metadata.extra, "cached_prefix_kv": True}
+        attn_output = self.attn(query, key, value, metadata)
+        return self.to_out(attn_output.flatten(2, 3).type_as(hidden_states))
 
     def _ring_prefill(
         self,
@@ -725,7 +797,65 @@ class QwenImage21Attention(nn.Module):
         """
         batch_size, seq_len, _ = hidden_states.shape
 
+        decode_cache = self._xpu_decode_cache(
+            hidden_states, kv_cache, cache_branch, cache_write_len, sp_prefix_len, sp_decode
+        )
+        if (
+            decode_cache is not None
+            and _XPU_KV_FULL_KEYS[0] in decode_cache
+            and qkv_decode_into_eligible(
+                hidden_states,
+                self.to_qkv.weight,
+                decode_cache[_XPU_KV_FULL_KEYS[0]],
+                decode_cache[_XPU_KV_FULL_KEYS[1]],
+                freqs,
+                decode_cache["key"].shape[1],
+                self.num_heads,
+                self.head_dim,
+            )
+        ):
+            # Single-request decode: the V GEMM rows and the normalized + roped K rows go straight behind the cached
+            # prefix of the request's (P + S) K / V buffers, so neither V nor the prefix is copied.
+            key = decode_cache[_XPU_KV_FULL_KEYS[0]]
+            value = decode_cache[_XPU_KV_FULL_KEYS[1]]
+            query = qkv_decode_into(
+                hidden_states,
+                self.to_qkv.weight,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                torch.view_as_real(freqs),
+                key,
+                value,
+                self.num_heads,
+                self.head_dim,
+                self.norm_q.eps,
+            )
+            return self._attend_cached_prefix(query, key, value, attn_metadata, hidden_states)
+
         qkv, _ = self.to_qkv(hidden_states)
+        if decode_cache is not None and qkv_norm_rope_cat_eligible(
+            qkv,
+            decode_cache["key"],
+            decode_cache["value"],
+            freqs,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+        ):
+            # Decode: q / k RMSNorm + RoPE and the K / V concat behind the cached prefix in one pass.
+            query, key, value = qkv_norm_rope_cat(
+                qkv,
+                self.norm_q.weight,
+                self.norm_k.weight,
+                torch.view_as_real(freqs),
+                decode_cache["key"],
+                decode_cache["value"],
+                self.num_heads,
+                self.head_dim,
+                self.norm_q.eps,
+            )
+            return self._attend_cached_prefix(query, key, value, attn_metadata, hidden_states)
+
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
         query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
@@ -768,8 +898,18 @@ class QwenImage21Attention(nn.Module):
                     branch_cache["value"] = prefix_value
                 else:
                     # Own the prefix storage instead of retaining the full prefill tensors.
-                    branch_cache["key"] = key[:, :cache_write_len].clone()
-                    branch_cache["value"] = value[:, :cache_write_len].clone()
+                    if self._keeps_full_decode_kv(key, value, cache_write_len, sp_prefix_len):
+                        # XPU in-place decode: keep the full (P + S) K / V; decode steps overwrite rows [P, P + S)
+                        # (qkv_decode_into). The prefix entries are views of rows [0, P), so it is stored once.
+                        full_key = key.clone(memory_format=torch.contiguous_format)
+                        full_value = value.clone(memory_format=torch.contiguous_format)
+                        branch_cache[_XPU_KV_FULL_KEYS[0]] = full_key
+                        branch_cache[_XPU_KV_FULL_KEYS[1]] = full_value
+                        branch_cache["key"] = full_key[:, :cache_write_len]
+                        branch_cache["value"] = full_value[:, :cache_write_len]
+                    else:
+                        branch_cache["key"] = key[:, :cache_write_len].clone()
+                        branch_cache["value"] = value[:, :cache_write_len].clone()
             else:
                 cached_key = branch_cache["key"]
                 cached_value = branch_cache["value"]
@@ -849,6 +989,7 @@ class QwenImage21TransformerBlock(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         prefix_kv_cache_dtype: str | None = None,
+        decode_kv_in_place: bool = False,
     ):
         super().__init__()
         self.img_norm1 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
@@ -860,6 +1001,7 @@ class QwenImage21TransformerBlock(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             prefix_kv_cache_dtype=prefix_kv_cache_dtype,
+            decode_kv_in_place=decode_kv_in_place,
         )
         self.img_norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=eps)
         self.img_mlp = QwenImage21SwiGLUFeedForward(
@@ -1249,6 +1391,11 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         # quantizes attention Q/K/V *compute* per forward on supported backends.
         extras = getattr(od_config, "extras", None) or {}
         self.prefix_kv_cache_dtype = _normalize_prefix_kv_cache_dtype(extras.get("prefix_kv_cache_dtype"))
+        # Opt-in `extras["decode_kv_in_place"]` (Intel XPU, single request): keep each block's full (P + S) K / V
+        # from the prefill step and write the decode steps' K / V into it in place, instead of concatenating the
+        # cached prefix every step. Costs S rows of K and V per block and CFG branch for the whole request
+        # (~4.3 GiB at 1024 x 1024 with CFG).
+        self.decode_kv_in_place = bool(extras.get("decode_kv_in_place", False))
 
         self.pos_embed = QwenImage21Rope(theta=10000, axes_dim=list(axes_dims_rope))
         self.time_text_embed = QwenImage21TimestepProjEmbeddings(
@@ -1290,6 +1437,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                     quant_config=quant_config,
                     prefix=f"{prefix}.transformer_blocks.{i}",
                     prefix_kv_cache_dtype=self.prefix_kv_cache_dtype,
+                    decode_kv_in_place=self.decode_kv_in_place,
                 )
                 for i in range(num_layers)
             ]
