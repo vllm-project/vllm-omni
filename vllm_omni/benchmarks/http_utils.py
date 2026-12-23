@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -14,6 +16,7 @@ __all__ = [
     "RETRYABLE_CLIENT_STATUS_CODES",
     "RedactedApiKey",
     "build_httpx_client_limits",
+    "build_image_generation_payload",
     "is_retryable_http_status",
     "redacted_api_key",
     "resolve_openai_api_url",
@@ -21,6 +24,33 @@ __all__ = [
     "unwrap_api_key",
     "validate_http_endpoint_url",
 ]
+
+
+def build_image_generation_payload(
+    model: str, prompt: object, extra_body: Mapping[str, Any] | None
+) -> dict[str, object]:
+    """Build the JSON body for warmup and measured image generation requests."""
+    body = dict(extra_body or {})
+    size = body.get("size")
+    if size is None:
+        width, height = body.get("width"), body.get("height")
+        if width is not None and height is not None:
+            size = f"{width}x{height}"
+
+    payload: dict[str, object] = {
+        "model": model,
+        "prompt": prompt,
+        "n": int(body.pop("n", body.pop("num_outputs_per_prompt", 1)) or 1),
+        "response_format": "b64_json",
+    }
+    if size is not None:
+        payload["size"] = str(size)
+
+    for key, value in body.items():
+        if key in {"height", "width"}:
+            continue
+        payload.setdefault(key, value)
+    return payload
 
 
 class RedactedApiKey:
