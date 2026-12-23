@@ -22,6 +22,9 @@ elif current_omni_platform.is_musa():
     from .musa import Magi2MultiHeadMoE, MHCHandler, varlen_attention_with_sink
 elif current_omni_platform.is_npu():
     from .npu import Magi2MultiHeadMoE, MultiModalityRMSNorm, apply_rotary_emb, varlen_attention_with_sink
+elif current_omni_platform.is_rocm():
+    from .cuda import Magi2MultiHeadMoE
+    from .rocm import varlen_attention_with_sink
 
 if current_omni_platform.is_npu() and os.environ.get("MAGI2_NORM_ROPE") == "1":
     from .npu.norm_rope import try_fused_qkv

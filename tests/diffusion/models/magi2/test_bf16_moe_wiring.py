@@ -396,7 +396,10 @@ def _gpu_device(device_type: str) -> torch.device:
     if device_type == "musa":
         if getattr(torch.version, "musa", None) is None or not hasattr(torch, "musa") or not torch.musa.is_available():
             pytest.skip("MUSA runtime and device required")
-    elif not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() == 0:
+    elif (
+        not (current_omni_platform.is_cuda() or current_omni_platform.is_rocm())
+        or current_omni_platform.get_device_count() == 0
+    ):
         pytest.skip("CUDA runtime and device required")
     return torch.device(device_type)
 
