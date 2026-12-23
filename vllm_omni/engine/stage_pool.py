@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.outputs import PoolingRequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.v1.engine import EngineCoreOutputs
+from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.output_processor import RequestState
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
@@ -2396,7 +2397,8 @@ class StagePool:
         if not engines or world_size < 1:
             raise WeightUpdateUnavailableError("No workers available for weight transfer")
 
-        results = await client.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+        call = client.call_utility_all_async("collective_rpc", method, timeout, args, kwargs)
+        results = await asyncio.wait_for(call, timeout=timeout)
         if tuple(client.core_engines) != engines or len(results) != len(engines):
             raise WeightUpdateUnavailableError(f"{method} did not confirm all {len(engines)} EngineCores")
         for engine, replies in zip(engines, results):
@@ -2477,12 +2479,15 @@ class StagePool:
                     return await asyncio.wait_for(result, timeout=timeout)
                 return await result
 
-            return await client.collective_rpc_async(
+            result = await client.collective_rpc_async(
                 method=method,
                 timeout=timeout,
                 args=args,
                 kwargs=kwargs,
             )
+            if method in WEIGHT_TRANSFER_RPC_METHODS and isinstance(result, dict) and result.get("error") is True:
+                raise RuntimeError(result.get("reason", "Diffusion weight RPC failed"))
+            return result
         except Exception as exc:
             logger.exception(
                 "[StagePool] collective_rpc failed: stage=%s replica=%s method=%s",
@@ -2496,14 +2501,22 @@ class StagePool:
                 # Same bool contract as above; the reason is in the log line
                 # emitted just above this branch.
                 return False
-            if isinstance(exc, TimeoutError):
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
                 error = f"{type(exc).__name__}: {method} timed out after {timeout}s"
             else:
                 error = str(exc) or repr(exc)
-            return {
-                "supported": False,
-                "error": error,
-            }
+            failure: dict[str, str | bool] = {"supported": False, "error": error}
+            if method in WEIGHT_TRANSFER_RPC_METHODS:
+                worker_error = isinstance(exc, (TypeError, ValueError, RuntimeError)) or error.startswith(
+                    "Call to collective_rpc method failed:"
+                )
+                failure["unavailable"] = (
+                    not worker_error
+                    or isinstance(exc, (OSError, asyncio.TimeoutError, EngineDeadError, WeightUpdateUnavailableError))
+                    or "timed out" in error.lower()
+                    or "timeout" in error.lower()
+                )
+            return failure
 
     def shutdown_replica(self, replica_id: int) -> None:
         """Shutdown one backend handle in this stage pool."""

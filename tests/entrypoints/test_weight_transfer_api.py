@@ -81,7 +81,9 @@ def test_weight_transfer_api_hides_internal_error_details():
     assert "0xdeadbeef" not in resp.text
 
 
-@pytest.mark.parametrize("error, status_code", [(WeightUpdateConflictError, 409), (WeightUpdateUnavailableError, 503)])
+@pytest.mark.parametrize(
+    "error, status_code", [(WeightUpdateConflictError, 409), (WeightUpdateUnavailableError, 503), (TimeoutError, 503)]
+)
 def test_weight_transfer_api_maps_session_errors(error, status_code):
     engine = SimpleNamespace(start_weight_update=AsyncMock(side_effect=error("private path /tmp/model")))
     with _weight_transfer_api_client(engine) as client:
@@ -166,6 +168,28 @@ def test_weight_transfer_api_start_weight_update_optional_update_id():
     engine.start_weight_update.assert_not_awaited()
 
 
+@pytest.mark.parametrize("reason, status", [("bad init_info", 500), ("RPC timed out", 503)])
+def test_diffusion_worker_error_through_stage_pool(reason, status):
+    from vllm_omni.engine.stage_pool import StagePool
+    from vllm_omni.entrypoints.async_omni import AsyncOmni
+
+    worker = SimpleNamespace(stage_type="diffusion", collective_rpc_async=AsyncMock())
+    worker.collective_rpc_async.return_value = {"error": True, "reason": reason}
+    cfg = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    pool = StagePool(stage_id=0, clients=[worker], stage_vllm_config=cfg)
+
+    async def dispatch(method, timeout, args, stage_ids):
+        return [await pool.collective_rpc(0, method, timeout, args)]
+
+    omni = object.__new__(AsyncOmni)
+    omni.engine = SimpleNamespace(stage_pools=[pool])
+    omni.collective_rpc = dispatch
+    with _weight_transfer_api_client(omni) as client:
+        response = client.post("/init_weight_transfer_engine", json={"init_info": {}})
+        assert response.status_code == status
+        assert reason not in response.text
+
+
 def test_dev_routes_use_omni_lifecycle_and_upstream_weight_info():
     from vllm.entrypoints.rl.online.api_router import router as upstream_router
 
@@ -180,6 +204,14 @@ def test_dev_routes_use_omni_lifecycle_and_upstream_weight_info():
     omni.collective_rpc = AsyncMock(return_value=[[True]])
     app.state.engine_client = omni
     with TestClient(app) as client:
+        for route in (
+            "weight_checker",
+            "start_draft_weight_update",
+            "update_weight_version",
+            "shutdown_weight_transfer_engine",
+        ):
+            assert client.post(f"/{route}", json={"action": "reset"}).status_code == 404
+        omni.collective_rpc.assert_not_awaited()
         assert client.post("/init_weight_transfer_engine", json={"init_info": {}}).status_code == 200
         assert client.post("/start_weight_update", json={"update_id": "A"}).json()["update_id"] == "A"
         assert client.post("/update_weights", json={"update_info": {"names": ["w"]}}).status_code == 409
@@ -219,6 +251,11 @@ def test_named_session_abort_retry_and_commit():
         assert client.post("/finish_weight_update", json={**body, "weight_version": "19"}).status_code == 409
         assert client.get("/get_weight_version").json()["inference_ready"]
 
+        committed = client.post("/abort_weight_update", json={"update_id": "B"}).json()
+        assert committed["outcome"] == "COMMITTED"
+        assert not committed["aborted"]
+        assert committed["committed_weight_version"] == "18"
+        assert client.post("/start_weight_update", json={"update_id": "A"}).status_code == 409
         assert client.post("/start_weight_update", json={"update_id": "C"}).status_code == 200
         chunk = {"names": ["weight"], "update_id": "C"}
         assert client.post("/update_weights", json={"update_info": chunk}).status_code == 200

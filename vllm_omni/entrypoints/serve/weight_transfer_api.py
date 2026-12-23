@@ -45,6 +45,13 @@ def register_routes(app: FastAPI, api_server_count: int) -> None:
         "These mutate model weights and must not be exposed in "
         "untrusted environments."
     )
+    for path in (
+        "/weight_checker",
+        "/update_weight_version",
+        "/start_draft_weight_update",
+        "/shutdown_weight_transfer_engine",
+    ):
+        remove_route_from_app(app, path, {"POST"})
     for route in router.routes:
         if isinstance(route, APIRoute):
             remove_route_from_app(app, route.path, route.methods)
@@ -103,11 +110,11 @@ def _weight_version_from_body(body: dict[str, Any] | None) -> str | None:
 
 def _engine_error(message: str, err: Exception) -> JSONResponse:
     """Keep worker diagnostics, including IPC handles, in the server log."""
-    if isinstance(err, (WeightUpdateConflictError, WeightUpdateUnavailableError)):
+    if isinstance(err, (WeightUpdateConflictError, WeightUpdateUnavailableError, TimeoutError)):
         logger.warning("%s: %s", message, err)
     if isinstance(err, WeightUpdateConflictError):
         return JSONResponse(content={"error": "Weight update conflict"}, status_code=HTTPStatus.CONFLICT)
-    if isinstance(err, WeightUpdateUnavailableError):
+    if isinstance(err, (WeightUpdateUnavailableError, TimeoutError)):
         return JSONResponse(
             content={"error": "Weight transfer unavailable"}, status_code=HTTPStatus.SERVICE_UNAVAILABLE
         )
@@ -225,7 +232,7 @@ async def abort_weight_update(request: Request):
     try:
         engine = _get_engine_client(request)
         info = await engine.abort_weight_update(update_id=update_id)
-        resp = {"message": "Weight update aborted"}
+        resp = {"message": "Weight update abort processed"}
         if isinstance(info, dict):
             resp.update(info)
         return JSONResponse(content=resp)

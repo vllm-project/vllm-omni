@@ -109,11 +109,17 @@ may already have modified live weights, the session stays active and
 inference stays blocked until the owner finishes with a fresh version or
 aborts and follows the recovery protocol. A matching committed retry still
 returns the original receipt. Retaining each published version and named
-receipt prevents stale retries from being accepted as new updates. Memory
-use grows linearly with publications and resets on frontend restart.
+receipt prevents stale retries from being accepted as new updates. The
+frontend also remembers aborted IDs so a delayed start cannot reopen them.
+With no active session, aborting a committed ID returns `COMMITTED` and
+`aborted: false`. The original receipt version is `committed_weight_version`.
+The current model version remains `weight_version`. Memory use grows linearly
+with publications and aborted IDs and resets on frontend restart.
 
 Each transfer RPC has a 300-second deadline. Abort has a separate 30-second
-deadline. Both limits apply to the frontend wait and the collective RPC.
+deadline. Both limits apply to the frontend wait, the EngineCore utility
+call and the collective RPC. A worker rejection can leave the previous
+version usable if every worker confirms that abort left it intact.
 After a timeout, a worker can still be writing. Even a clean abort cannot
 prove that the model will stay unchanged, so the frontend requires recovery.
 
@@ -123,6 +129,8 @@ that the weights are intact. A rejected abort preserves the frontend owner
 and blocks further writes. A failed chunk clears the active attempt. Unless
 every worker confirms a clean abort, the engine requires recreation. A lost
 finish reply always requires recreation because some workers may have committed.
+Recovery wakes paused requests so they can fail immediately. Sleep and LoRA
+changes are refused during a transfer or while recovery is required.
 
 AR workers inherit upstream worker methods. Diffusion workers expose the same
 methods and delegate to upstream WTE, with guards against invalid call ordering.

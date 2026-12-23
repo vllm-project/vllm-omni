@@ -15,10 +15,11 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 from torch.multiprocessing.reductions import reduce_tensor
+from typing_extensions import Self
 from vllm.config import VllmConfig
 from vllm.config.weight_transfer import WeightTransferConfig
 from vllm.distributed.weight_transfer.base import (
@@ -900,19 +901,16 @@ class MergedLoRAIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
             try:
                 if update_id is not None:
                     aborted = abort_fn(update_id=update_id)
-                    if aborted is False:
-                        logger.debug(
-                            "Skipped remote omni_lora_ipc abort for update_id=%s because another session is active.",
-                            update_id,
-                        )
-                        return
                 else:
-                    abort_fn()
+                    aborted = abort_fn()
                 if finish_attempted:
                     logger.warning(
-                        "Remote omni_lora_ipc session aborted after an interrupted finish_weight_update; "
-                        "if only the finish reply was lost, the worker may already have committed."
+                        "Interrupted finish_weight_update for update_id=%s. The worker may already have committed. "
+                        "Check the published version and readiness before resuming.",
+                        update_id,
                     )
+                elif aborted is False:
+                    logger.debug("No remote omni_lora_ipc session aborted for update_id=%s.", update_id)
                 else:
                     logger.debug("Remote omni_lora_ipc session aborted via client.abort_weight_update")
             except Exception as abort_exc:

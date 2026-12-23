@@ -90,8 +90,12 @@ Pause and drain generation before starting. For a named update, send
 `{"update_id": "A"}` to start. Include `"update_id": "A"` inside
 `update_info` on **every** chunk. Send
 `{"update_id": "A", "weight_version": "18"}` to finish. Use a fresh ID for
-each attempt. Use the same ID to abort. Anonymous clients can omit the ID
-throughout. Serialize chunks and avoid retrying an unacknowledged chunk.
+each attempt. Use the same ID to abort. A delayed start with an aborted
+ID returns HTTP 409. Anonymous clients can omit the ID throughout.
+Serialize chunks and avoid retrying an unacknowledged chunk.
+
+Send one JSON object in `update_info`. Omni does not accept the per-rank
+list of payloads supported by some vLLM workers.
 
 Choose a fresh version for each publication, including anonymous updates.
 The initial version and all previously published versions are reserved for
@@ -108,7 +112,9 @@ before dispatching more work. An abort cannot undo a partial dense write.
 The `init_info` / `update_info` bodies are opaque to the HTTP layer; their schema is defined by the chosen backend (see `IPCWeightTransferInitInfo` / `IPCWeightTransferUpdateInfo` in upstream vLLM for the IPC shapes). Use the trainer-side engines above to produce them.
 
 When weight transfer is enabled, Omni handles these routes even in vLLM
-developer mode. `GET /weight_info` reports the committed version. Use
+developer mode. The upstream weight checker, draft update, version setter
+and transfer shutdown routes are disabled because they bypass the session.
+`GET /weight_info` reports the committed version. Use
 `GET /get_weight_version` to check readiness as well. Both generation and
 stage-by-stage `/v1/run` requests are blocked during updates and recovery.
 A missing replica at start returns HTTP 503 before any worker is contacted.

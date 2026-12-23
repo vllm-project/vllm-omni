@@ -286,21 +286,19 @@ class OmniGPUWorkerBase(GPUWorker):
         self._weight_update_id = None
         engine = getattr(self, "weight_transfer_engine", None)
         live_weights_untouched = False
-        if isinstance(engine, MergedLoRAIPCWeightTransferEngine):
-            live_weights_untouched = engine.abort_weight_update() is True
-        elif engine is not None:
-            try:
+        try:
+            if isinstance(engine, MergedLoRAIPCWeightTransferEngine):
+                live_weights_untouched = engine.abort_weight_update() is True
+            elif engine is not None:
                 engine.reset_weight_update_target()
-            except Exception:
-                logger.warning(
-                    "Failed to reset weight update target during abort_weight_update.",
-                    exc_info=True,
-                )
+        except Exception:
+            logger.warning("Failed to abort weight update.", exc_info=True)
         kv_loan = getattr(self, "_weight_update_kv_cache_loan", None)
         if kv_loan is not None and callable(getattr(kv_loan, "close", None)):
             try:
                 kv_loan.close()
             except Exception:
+                live_weights_untouched = False
                 logger.warning(
                     "Failed to close KV cache loan during abort_weight_update.",
                     exc_info=True,

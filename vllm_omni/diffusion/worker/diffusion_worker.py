@@ -481,6 +481,7 @@ class DiffusionWorker:
     """
 
     rank_vote_methods = WEIGHT_TRANSFER_RPC_METHODS
+    _weight_update_id: str | None = None
     _async_output_drain: Callable[[float | None], bool] | None = None
     _vae_tile_update_closure: GateClosure | None = None
     _vae_tile_sleeping_pools: frozenset[str] = frozenset()
@@ -1320,7 +1321,7 @@ class DiffusionWorker:
             self._end_vae_tile_weight_mutation()
             raise
         self._weight_update_active = True
-        self._weight_update_id: str | None = update_id
+        self._weight_update_id = update_id
 
     def start_weight_update_with_id(self, update_id: str) -> None:
         """Start a weight update session tagged with a caller-supplied ``update_id``."""
@@ -1388,8 +1389,7 @@ class DiffusionWorker:
         """Validate ownership before touching the worker's active session."""
         if not isinstance(update_id, str) or not update_id.strip():
             raise ValueError("update_id must be a non-empty string")
-        active = getattr(self, "_weight_update_id", None)
-        if not self._weight_update_active or active != update_id:
+        if not self._weight_update_active or self._weight_update_id != update_id:
             raise WeightUpdateConflictError("Weight update_id does not match the active session on this worker")
         self.finish_weight_update()
 
@@ -1400,7 +1400,7 @@ class DiffusionWorker:
             raise ValueError("update_id must be a non-empty string")
         if not self._weight_update_active:
             return None
-        if getattr(self, "_weight_update_id", None) != update_id:
+        if self._weight_update_id != update_id:
             return False
         self._weight_update_active = False
         self._weight_update_id = None
@@ -1409,6 +1409,9 @@ class DiffusionWorker:
             if callable(abort_fn):
                 return True if abort_fn() is True else None
             engine.reset_weight_update_target()
+            return None
+        except Exception:
+            logger.warning("Failed to abort diffusion weight update.", exc_info=True)
             return None
         finally:
             self._end_vae_tile_weight_mutation()
@@ -2510,7 +2513,7 @@ class WorkerProc:
             "bool_result": None,
         }
 
-        rank_vote = method in getattr(self.worker, "rank_vote_methods", ())
+        rank_vote = collect_rank_status and method in getattr(self.worker, "rank_vote_methods", ())
         try:
             if method == "synchronize_device" and not self.drain_async_outputs(timeout=kwargs.get("timeout")):
                 raise TimeoutError("Diffusion async outputs did not drain before pause")

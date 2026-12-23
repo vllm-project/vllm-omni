@@ -591,6 +591,61 @@ def _omni_with_internal_dp():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "recoverable"),
+    [
+        (RuntimeError("bad adapter"), True),
+        (Exception("Call to collective_rpc method failed: bad adapter"), True),
+        (Exception("unknown transport failure"), False),
+        (TimeoutError(), False),
+        (Exception("Call to collective_rpc method failed: RPC call to update_weights timed out."), False),
+        (ConnectionError(), False),
+    ],
+)
+async def test_internal_dp_failed_chunk_requires_confirmed_cleanup(error, recoverable):
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    omni, client = _omni_with_internal_dp()
+    client.call_utility_all_async = AsyncMock(side_effect=[[[None] * 2] * 2, error, [[True] * 2] * 2])
+    await omni.start_weight_update("A")
+    with pytest.raises(RuntimeError) as failure:
+        await omni.update_weights({"update_id": "A"})
+    assert isinstance(failure.value, WeightUpdateUnavailableError) is not recoverable
+    assert omni.weight_transfer_status()["inference_ready"] is recoverable
+    assert client.call_utility_all_async.await_args_list[-1].args[1] == "abort_weight_update"
+
+
+@pytest.mark.asyncio
+async def test_worker_rejection_does_not_hide_another_replica_timeout():
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    cfg = SimpleNamespace(weight_transfer_config={"backend": "ipc"})
+    omni = _omni_with_stages([cfg, cfg])
+    rejected = {"supported": False, "unavailable": False, "error": "invalid payload"}
+    timed_out = {"supported": False, "unavailable": True, "error": "timeout"}
+    omni.collective_rpc = AsyncMock(side_effect=[[None, None], [rejected, timed_out], [True, True]])
+    await omni.start_weight_update("A")
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.update_weights({"update_id": "A"})
+    assert omni.weight_transfer_status()["requires_recovery"]
+
+
+@pytest.mark.asyncio
+async def test_internal_dp_stalled_utility_does_not_block_cleanup():
+    omni, client = _omni_with_internal_dp()
+    pool = omni.engine.stage_pools[0]
+
+    async def stalled(*args):
+        await asyncio.Event().wait()
+
+    client.call_utility_all_async = stalled
+    reply = await asyncio.wait_for(pool.collective_rpc(0, "update_weights", timeout=0.05), timeout=2)
+    assert reply["unavailable"]
+    client.call_utility_all_async = AsyncMock(return_value=[[True] * 2] * 2)
+    assert await pool.collective_rpc(0, "abort_weight_update") == [True] * 4
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("foreign_engine", [None, b"engine0", b"engine1"])
 async def test_internal_dp_abort_requires_every_engine(foreign_engine):
     from vllm_omni.errors import WeightUpdateConflictError
@@ -1036,6 +1091,53 @@ async def test_worker_rejecting_abort_preserves_owner():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["chunk", "abort", "rejected_abort"])
+async def test_weight_recovery_wakes_paused_requests(failure):
+    from vllm_omni.errors import WeightUpdateConflictError, WeightUpdateUnavailableError
+
+    omni = _omni_with_rpc(AsyncMock(return_value=[None]))
+    omni._output_loop = asyncio.get_running_loop()
+    omni._frontend_shutting_down = False
+    omni._pause_cond = asyncio.Condition()
+    omni._paused = True
+    waiting = asyncio.create_task(omni._wait_for_admission())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    await omni.start_weight_update("A")
+    if failure == "chunk":
+        omni.collective_rpc.side_effect = [RuntimeError("bad chunk"), [None]]
+        with pytest.raises(RuntimeError, match="bad chunk"):
+            await omni.update_weights({"update_id": "A"})
+    elif failure == "rejected_abort":
+        omni.collective_rpc.return_value = [False]
+        with pytest.raises(WeightUpdateConflictError):
+            await omni.abort_weight_update("A")
+    else:
+        await omni.abort_weight_update("A")
+    with pytest.raises(WeightUpdateUnavailableError):
+        await asyncio.wait_for(waiting, timeout=2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recovering", [True, False])
+async def test_weight_fence_blocks_sleep_and_lora(recovering):
+    from vllm_omni.errors import WeightUpdateUnavailableError
+
+    omni = _omni_with_rpc(AsyncMock(return_value=[None]))
+    await omni.start_weight_update("A")
+    if recovering:
+        await omni.abort_weight_update("A")
+    omni.collective_rpc.reset_mock()
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.add_lora(MagicMock())
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.remove_lora(1)
+    with pytest.raises(WeightUpdateUnavailableError):
+        await omni.sleep()
+    omni.collective_rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_partial_write_blocks_admission_and_resume():
     import torch
 
@@ -1098,6 +1200,20 @@ async def test_cancelled_start_releases_session_after_confirmed_cleanup():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert omni.weight_transfer_status()["inference_ready"]
+
+
+def test_ar_abort_cannot_confirm_failed_kv_loan_cleanup():
+    from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
+    from vllm_omni.worker.base import OmniGPUWorkerBase
+
+    worker = object.__new__(OmniGPUWorkerBase)
+    worker._weight_update_active = True
+    worker.weight_transfer_engine = MagicMock(spec=MergedLoRAIPCWeightTransferEngine)
+    worker.weight_transfer_engine.abort_weight_update.return_value = True
+    worker._weight_update_kv_cache_loan = MagicMock()
+    worker._weight_update_kv_cache_loan.close.side_effect = RuntimeError("KV restore failed")
+    assert worker.abort_weight_update() is None
+    worker._weight_update_kv_cache_loan.close.assert_called_once_with()
 
 
 def test_ar_dense_abort_cannot_confirm_untouched_weights():

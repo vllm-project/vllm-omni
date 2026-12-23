@@ -104,7 +104,7 @@ def _weight_rpc_replies(result: object) -> Iterator[object]:
     """Unpack worker replies without treating a non-empty list as success."""
     if isinstance(result, (list, tuple)):
         if not result:
-            raise RuntimeError("Missing weight transfer reply")
+            raise WeightUpdateUnavailableError("Missing weight transfer reply")
         for item in result:
             yield from _weight_rpc_replies(item)
     else:
@@ -1666,6 +1666,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # ``_paused = True`` would wedge generate() for good: nothing was
         # slept, so wake_up() has no tags to restore and never reaches the
         # block that clears ``_paused``.
+        self._check_weight_readiness()
         self._check_idle_lifecycle()
         ar_stage_ids, diffusion_stage_ids = self._split_stage_ids_by_type(stage_ids)
         for stage_id in diffusion_stage_ids:
@@ -1925,6 +1926,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
         Returns True only if all concretely-implemented stages report success.
         """
+        self._check_weight_readiness()
         results = await self.collective_rpc(method="add_lora", args=(lora_request,))
         concrete_results = [r for r in results if not (isinstance(r, dict) and r.get("todo"))]
         return all(self._coerce_stage_bool(r) for r in concrete_results) if concrete_results else False
@@ -1934,6 +1936,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
         TODO(AsyncOmni): add richer per-stage error reporting to the public API.
         """
+        self._check_weight_readiness()
         results = await self.collective_rpc(method="remove_lora", args=(adapter_id,))
         concrete_results = [r for r in results if not (isinstance(r, dict) and r.get("todo"))]
         return all(self._coerce_stage_bool(r) for r in concrete_results) if concrete_results else False
@@ -2035,7 +2038,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     _weight_rpc_busy = False
     _weight_chunk_received = False
     _active_update_id: str | None = None
-    _last_aborted_id: str | None = None
     _weight_reload_required = False
     _weight_targets: tuple[_WeightTarget, ...] = ()
     _weight_reply_counts: tuple[int, ...] = ()
@@ -2043,6 +2045,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
     @cached_property
     def _committed_update_ids(self) -> dict[str, str]:
         return {}
+
+    @cached_property
+    def _aborted_update_ids(self) -> set[str]:
+        return set()
 
     @cached_property
     def _published_weight_versions(self) -> set[str]:
@@ -2093,8 +2099,14 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
         counts = []
         confirmed = True
-        for result in results:
+        worker_error = None
+        for index, result in enumerate(results):
+            if isinstance(result, dict) and result.get("supported") is False and result.get("unavailable") is False:
+                worker_error = RuntimeError(f"{method} failed on a worker: {result.get('error')}")
+                continue
             replies = list(_weight_rpc_replies(result))
+            if self._weight_reply_counts and len(replies) != self._weight_reply_counts[index]:
+                raise WeightUpdateUnavailableError("Weight transfer rank count changed during the update")
             counts.append(len(replies))
             for reply in replies:
                 if isinstance(reply, dict) and reply.get("supported") is False:
@@ -2104,8 +2116,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 if reply is not None and reply is not True:
                     raise RuntimeError(f"{method} failed on a worker: {reply}")
                 confirmed &= reply is True
-        if self._weight_reply_counts and tuple(counts) != self._weight_reply_counts:
-            raise WeightUpdateUnavailableError("Weight transfer rank count changed during the update")
+        if worker_error is not None:
+            raise worker_error
         if self._active_update_id is not None:
             self._weight_reply_counts = tuple(counts)
         return confirmed
@@ -2157,17 +2169,23 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         args = () if self._active_update_id == UNNAMED_UPDATE_ID else (self._active_update_id,)
         return await self._weight_transfer_rpc("abort_weight_update", args)
 
-    async def _fail_weight_update(self, *, uncertain: bool = False) -> None:
+    async def _require_weight_reload(self) -> None:
         self._weight_reload_required = True
+        if hasattr(self, "_pause_cond"):
+            await self._notify_generation_waiters()
+
+    async def _fail_weight_update(self, *, uncertain: bool = False) -> None:
+        untouched = False
         try:
             untouched = await self._abort_stages()
-            if untouched and not uncertain:
-                self._weight_reload_required = False
-            self._last_aborted_id = self._active_update_id
+            if self._active_update_id is not None and self._active_update_id != UNNAMED_UPDATE_ID:
+                self._aborted_update_ids.add(self._active_update_id)
         except Exception:
             logger.exception("Failed to clean up weight update %s", self._active_update_id)
         finally:
             self._clear_weight_update()
+            if uncertain or not untouched:
+                await self._require_weight_reload()
 
     async def start_weight_update(self, update_id: str | None = None) -> dict[str, str]:
         """Reserve the session before sending the first worker RPC."""
@@ -2182,6 +2200,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             if self._active_update_id is not None:
                 if update_id != self._active_update_id:
                     raise WeightUpdateConflictError("Another weight update session is already active")
+            elif session in self._aborted_update_ids:
+                raise WeightUpdateConflictError("This update was aborted. Start with a fresh update_id.")
             elif session in self._committed_update_ids:
                 return {
                     "outcome": "COMMITTED",
@@ -2193,7 +2213,6 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     raise WeightUpdateConflictError("Drain generation before starting a weight update")
                 self._weight_targets = self._weight_transfer_targets(self._weight_transfer_stage_ids())
                 self._active_update_id = session
-                self._last_aborted_id = None
                 try:
                     if update_id is None:
                         await self._weight_transfer_rpc("start_weight_update")
@@ -2269,17 +2288,26 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         """Close a matching session. Never infer rollback from cleanup alone."""
         with self._weight_operation():
             if self._active_update_id is None:
-                aborted = update_id is not None and update_id == self._last_aborted_id
+                if update_id is not None and update_id in self._committed_update_ids:
+                    return {
+                        "outcome": "COMMITTED",
+                        "aborted": False,
+                        "committed_weight_version": self._committed_update_ids[update_id],
+                        **self.weight_transfer_status(),
+                    }
+                aborted = update_id in self._aborted_update_ids
             else:
                 self._check_update_owner(update_id)
                 try:
                     untouched = await self._abort_stages()
                 except BaseException:
-                    self._weight_reload_required = True
+                    await self._require_weight_reload()
                     raise
-                self._weight_reload_required |= not untouched
+                if not untouched:
+                    await self._require_weight_reload()
                 logger.info("Weight update aborted, recovery required: %s", self._weight_reload_required)
-                self._last_aborted_id = self._active_update_id
+                if update_id is not None:
+                    self._aborted_update_ids.add(update_id)
                 self._clear_weight_update()
                 aborted = True
             return {

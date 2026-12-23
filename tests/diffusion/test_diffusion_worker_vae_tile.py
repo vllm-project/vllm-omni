@@ -534,14 +534,18 @@ def test_worker_retires_registered_runner(mocker, replace):
         runner.run(_tiles())
 
 
-@pytest.mark.parametrize("update_id", [None, "A"])
-def test_shutdown_aborts_active_weight_update_before_retiring_tiles(mocker: MockerFixture, update_id: str | None):
+@pytest.mark.parametrize(("update_id", "fail_abort"), [(None, False), ("A", False), ("A", True)])
+def test_shutdown_aborts_active_weight_update_before_retiring_tiles(
+    mocker: MockerFixture, update_id: str | None, fail_abort: bool
+):
     worker = _worker(mocker)
     worker.weight_transfer_engine = engine = mocker.Mock()
     mocker.patch.object(worker_module, "destroy_distributed_env")
     mocker.patch.object(worker_module, "shutdown_kv_connector")
     worker.register_vae_tile_runner(_runner(), lambda: [_tiles()])
     runtime = _vae_tile_runtime_of(worker)
+    if fail_abort:
+        engine.abort_weight_update.side_effect = RuntimeError("cleanup failed")
     worker.start_weight_update(update_id)
     assert runtime.mutation_open
 
