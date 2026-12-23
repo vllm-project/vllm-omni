@@ -63,7 +63,6 @@ connectors:
       # below (the vendored talker drains chunks model-side and keeps the
       # 1-position-per-chunk default).
       native_talker: true
-      talker_init_len: &speaker_prompt_len 37
 
 stages:
   - stage_id: 0
@@ -85,7 +84,7 @@ stages:
     max_num_batched_tokens: 64
     hf_overrides:
       use_native_talker: true
-      talker_init_len: *speaker_prompt_len
+      talker_init_len: &speaker_prompt_len 37
       # The prewarmed placeholder prompt must cover the speaker-prompt
       # prefill positions (read by the orchestrator's async-chunk prewarm).
       async_chunk_prewarm_prompt_len: *speaker_prompt_len

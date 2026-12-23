@@ -1714,20 +1714,11 @@ class ModelChannel:
             session.complete_model_turn(model_turn_id)
         await self._release_ephemeral_request(data_plane_request_id, whole_turn=True)
 
-    def _apply_call_runtime(self, request_id: object, runtime: Mapping[str, object] | None) -> None:
-        if runtime is None:
-            return
+    def _note_function_call_decision(self) -> None:
         session = self._ctx.session
-        run = self._ctx.run
-        previous = session.config_generation
-        session.replace_runtime_config(runtime)
-        if (
-            request_id is not None
-            and request_id == session.active_request_id
-            and run.ack_path_active
-            and run.ack_path_config_generation == previous
-        ):
-            run.ack_path_config_generation = session.config_generation
+        runtime = self._ctx.plugin.note_function_call_decision(session.runtime_config)
+        if runtime is not None:
+            session.replace_runtime_config(runtime)
 
     async def _expose_function_call(
         self,
@@ -1745,7 +1736,7 @@ class ModelChannel:
         call inside that response; without it the call gets its own response.
         """
         session = self._ctx.session
-        self._apply_call_runtime(request_id, self._ctx.plugin.note_function_call_decision(session.runtime_config))
+        self._note_function_call_decision()
         call_id, name = function_call.get("call_id"), function_call.get("name")
         if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
             self._out.emit_error("invalid_function_call", _MISSING_CALL_ID)
@@ -1796,7 +1787,8 @@ class ModelChannel:
             )
             await self._close_from_runtime("tool_call_lifecycle")
             return
-        self._apply_call_runtime(request_id, updated_runtime)
+        if updated_runtime is not None:
+            session.replace_runtime_config(updated_runtime)
         event: dict[str, object] = {
             "type": "function_call.done",
             "session_id": session.session_id,
@@ -1892,16 +1884,14 @@ class ModelChannel:
         if model_result.get("function_call_rejected") is True:
             model_result = dict(model_result)
             model_result.pop("function_call_rejected", None)
-            self._apply_call_runtime(
-                data_plane_request_id, self._ctx.plugin.note_function_call_decision(session.runtime_config)
-            )
+            self._note_function_call_decision()
             run = self._ctx.run
             if (
                 isinstance(model_result.get("error_code"), str)
                 and data_plane_request_id is not None
                 and data_plane_request_id == session.active_request_id
                 and run.ack_path_active
-                and run.ack_path_config_generation == session.config_generation
+                and run.ack_path_config_revision == session.config_revision
             ):
                 self._out.emit_error(
                     str(model_result["error_code"]), str(model_result.get("error") or "Invalid tool call")
@@ -2641,7 +2631,7 @@ class ModelChannel:
             and (session.active_response_id is not None or (self._out.auto_responds() and session.turn_id == turn_id))
         )
         self._ctx.run.ack_path_active = active
-        self._ctx.run.ack_path_config_generation = self._ctx.session.config_generation if active else None
+        self._ctx.run.ack_path_config_revision = self._ctx.session.config_revision if active else None
         return active
 
     def _bootstrap_ack_path(
@@ -2665,7 +2655,7 @@ class ModelChannel:
         ):
             return
         self._ctx.run.ack_path_active = True
-        self._ctx.run.ack_path_config_generation = session.config_generation
+        self._ctx.run.ack_path_config_revision = session.config_revision
         turn_id = model_turn_id if model_turn_id is not None else session.turn_id
         self._ctx.services.spawn(
             self._continue_ack_path(
@@ -2691,7 +2681,7 @@ class ModelChannel:
             return
         if session.active_request_id != request_id or not self._ctx.run.ack_path_active:
             return
-        if self._ctx.run.ack_path_config_generation != session.config_generation:
+        if self._ctx.run.ack_path_config_revision != session.config_revision:
             self._ctx.run.ack_path_active = False
             return
         response_id = session.active_response_id

@@ -288,6 +288,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         "nvc_function_response_consumed_generation",
         "nvc_function_fast_path",
         "nvc_ack_continuation",
+        "nvc_ack_progress",
     )
 
     @classmethod
@@ -568,6 +569,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             if any(bool(flag.item()) for flag in fast_path):
                 multimodal_outputs["nvc_function_fast_path"] = fast_path
             ack_continuations = []
+            ack_progress = []
             for info, fast_flag in zip(info_dicts, fast_path):
                 session = self._sessions.get(info.get("request_id"), {}) if isinstance(info, dict) else {}
                 queues = session.get("nvc_tool_ack_queues")
@@ -583,9 +585,27 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                     remaining += len(session.get("forced_function_tokens", ()))
                 remaining += len(session.get("nvc_finishing_ack", ()))
                 owns_frame = bool(fast_flag.item())
-                ack_continuations.append(torch.tensor([int(remaining > 1 and not owns_frame)], dtype=torch.int64))
+                waiting = bool(session.get("nvc_awaiting_publication"))
+                needs_more = remaining > (0 if waiting else 1)
+                ack_continuations.append(torch.tensor([int(needs_more and not owns_frame)], dtype=torch.int64))
+                pad = session.get("nvc_text_pad_id")
+                finishing = session.get("nvc_finishing_ack")
+                speaking = (
+                    finishing[0] != pad
+                    if finishing
+                    else isinstance(queues, dict)
+                    and isinstance(order, list)
+                    and any(
+                        isinstance(q := queues.get(call_id), list) and any(t != pad for t in q)
+                        for call_id in order
+                        if isinstance(call_id, str)
+                    )
+                )
+                progress = speaking and not waiting and not owns_frame and session.get("forced_function_token") is None
+                ack_progress.append(torch.tensor([int(progress)], dtype=torch.int64))
             if any(bool(flag.item()) for flag in ack_continuations):
                 multimodal_outputs["nvc_ack_continuation"] = ack_continuations
+                multimodal_outputs["nvc_ack_progress"] = ack_progress
             if len(info_dicts) == 1:
                 if function_tokens[0] is not None:
                     multimodal_outputs["nvc_function_token"] = function_tokens[0]

@@ -114,7 +114,7 @@ class DuplexRunState:
     submitted_unit_ledger: list[SubmittedUnitAudioSpan] = field(default_factory=list)
     submitted_unit_ledger_generation: int = 0
     ack_path_active: bool = False
-    ack_path_config_generation: int | None = None
+    ack_path_config_revision: int | None = None
 
     @property
     def interruption_pending(self) -> bool:

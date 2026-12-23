@@ -1763,3 +1763,48 @@ async def test_second_span_keeps_one_ack_continuation(monkeypatch, rejected):
         assert len(h.session.runtime_config["nvc_outstanding_tool_calls"]) == (1 if rejected else 2)
         assert len(h.port.submissions) == before + 1
         assert not submitted_payloads(h)[-1].get("fast_path")
+
+
+@pytest.mark.asyncio
+async def test_abandoning_one_call_preserves_paced_ack_for_the_other(monkeypatch):
+    paced = record_ack_deadlines(monkeypatch)
+    tools = [{"type": "function", "name": "lookup", "ack_messages": ["One moment."]}]
+    async with open_timed_harness(monkeypatch, extra_body={"realtime_tools": tools}) as h:
+        await h.run(append_audio(samples=1280))
+        real_decode = h.tokenizer.decode
+
+        def two_calls(ids, **kwargs):
+            if list(ids) == [7]:
+                return json.dumps(
+                    [
+                        {"name": "lookup", "arguments": {"x": 1}},
+                        {"name": "lookup", "arguments": {"x": 2}},
+                    ]
+                )
+            return real_decode(ids, **kwargs)
+
+        h.tokenizer.decode = two_calls
+        call_a, events = await expose_function_call(h)
+        done_calls = [event for event in events if event.type == "response.function_call_arguments.done"]
+        call_b = done_calls[1].call_id
+        assert call_a != call_b
+        assert h.runner.run.ack_path_active is True
+
+        h.clock.advance(TIMEOUT_S)
+        h.scheduler.timers[0][2]()
+        expired = await h.settle()
+        assert error_codes(expired) == ["tool_result_timeout"]
+        assert h.runner.tool_calls.record(call_a).state is ToolCallState.TIMED_OUT
+        assert h.runner.tool_calls.record(call_b).state is ToolCallState.PENDING
+        assert h.runner.run.ack_path_active is True
+
+        before = len(h.port.submissions)
+        await h.runner.model._continue_ack_path(
+            request_id=h.stage0_request_id(),
+            expected_epoch=h.session.epoch,
+            model_turn_id=h.session.turn_id,
+        )
+        assert h.runner.run.ack_path_active is True
+        assert len(h.port.submissions) == before + 1
+        assert not any(decode_pcm_f32le(submitted_payloads(h)[-1]))
+        assert paced

@@ -517,17 +517,23 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         ``nvc_function_fast_path`` so the data plane does not suppress the ACK
         audio it is supposed to play.
         """
-        flag = output_metadata.get("nvc_ack_continuation")
-        if isinstance(flag, list | tuple):
-            flag = flag[-1] if flag else 0
-        item = getattr(flag, "item", None)
-        if callable(item):
-            flag = item()
-        try:
-            active = int(flag) == 1
-        except (TypeError, ValueError):
-            active = False
-        return self.data_plane.advance_ack_path(request_id, active=active, max_steps=_ACK_PATH_MAX_STEPS)
+
+        def enabled(key: str) -> bool:
+            flag = output_metadata.get(key)
+            if isinstance(flag, list | tuple):
+                flag = flag[-1] if flag else 0
+            item = getattr(flag, "item", None)
+            try:
+                return int(item() if callable(item) else flag) == 1
+            except (TypeError, ValueError):
+                return False
+
+        return self.data_plane.advance_ack_path(
+            request_id,
+            active=enabled("nvc_ack_continuation"),
+            progress=enabled("nvc_ack_progress"),
+            max_steps=_ACK_PATH_MAX_STEPS,
+        )
 
     # ---- session policy ----
 
@@ -569,6 +575,13 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         _require_native_full_duplex(config)
         instructions = str(config.instructions or _DEFAULT_SYSTEM_PROMPT)
         tools, tools_signature = _normalized_tools(config)
+        policy = _tool_input_policy(config)
+        ack_phrases = _tool_ack_phrases(tools)
+        if policy == "buffer" and ack_phrases:
+            raise NemotronVoiceChatClientRuntimeConfigError(
+                "Nemotron VoiceChat buffered tool input does not support ack_messages; "
+                "use tool_input_policy=realtime or omit ack_messages"
+            )
         rendered_prompt = _render_tool_prompt(instructions, _model_visible_tools(tools))
         special, tokenizer = await self._tokenizer_runtime(model_config)
         prompt_ids = await asyncio.to_thread(
@@ -590,8 +603,7 @@ class NemotronVoiceChatDuplexPlugin(DuplexModelPlugin):
         # the rendered prompt token ids enter Stage-0 KV.
         runtime["instructions"] = instructions
         runtime["nvc_tools_signature"] = tools_signature
-        runtime["nvc_tool_input_policy"] = _tool_input_policy(config)
-        ack_phrases = _tool_ack_phrases(tools)
+        runtime["nvc_tool_input_policy"] = policy
         if ack_phrases:
             bos_id = int(special["nvc_text_bos_id"])
             pad_id = int(special["nvc_text_pad_id"])

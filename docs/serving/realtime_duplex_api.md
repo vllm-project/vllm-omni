@@ -2848,7 +2848,8 @@ call is pending. If the phrase finishes before the result arrives, the model
 keeps the text channel silent until the call settles. If the result arrives
 before playback starts, the queued phrase is dropped. A phrase already in
 progress can finish before the answer. For a fast tool, the first audible
-words may arrive after the result. Omitting `ack_messages` leaves the wait silent.
+words may arrive after the result. Omitting `ack_messages` leaves the wait silent. Buffered tool input cannot drive paced acknowledgements.
+Use `tool_input_policy="realtime"` with ACK phrases or omit them in buffer mode.
 
 #### Playback
 

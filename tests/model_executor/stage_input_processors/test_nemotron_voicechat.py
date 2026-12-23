@@ -760,14 +760,30 @@ def test_talker_sync_mode_drains_whole_timeline_in_one_wake() -> None:
     assert float(embeds[0, 0]) == 1.0  # stop flag on the same wake
 
 
-def test_duplex_native_speaker_prefill_precedes_single_frame_updates() -> None:
-    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import thinker2talker_async_chunk
+@pytest.mark.parametrize("length", [37, 19])
+def test_duplex_native_speaker_prefill_precedes_single_frame_updates(length: int) -> None:
+    from vllm_omni.model_executor.stage_input_processors.nemotron_voicechat import (
+        resolve_speaker_prefill,
+        thinker2talker_async_chunk,
+    )
 
     tm = _fake_transfer_manager()
-    tm.connector.config["extra"].update(native_talker=True, talker_init_len=37)
+    spec: dict[str, Any] = {"extra": {"native_talker": True}}
+    stage: Any
+    overrides = {"talker_init_len": length, "async_chunk_prewarm_prompt_len": length}
+    if length == 37:
+        stage = {"stage_id": 1, "engine_args": {"hf_overrides": overrides}}
+    else:
+        spec["extra"]["talker_init_len"] = 51
+        stage = SimpleNamespace(stage_id=1, model_config=SimpleNamespace(hf_overrides=overrides))
+    tm.connector.config = resolve_speaker_prefill(None, spec, [stage], None)
     req = _streaming_request(3, [], {"duplex": {"data_plane": True}})
-    for token, positions in [(7, 37), (8, 1), (9, 1)]:
+    for token, positions in [(7, length), (8, 1), (9, 1)]:
         req.output_token_ids.append(token)
         payload = thinker2talker_async_chunk(tm, {}, req, new_token_ids=[token])
         assert payload.meta.next_stage_prompt_len == positions
         assert payload.ids.all == [_PAD, *req.output_token_ids]
+
+    overrides["async_chunk_prewarm_prompt_len"] = length + 1
+    with pytest.raises(ValueError, match="async_chunk_prewarm_prompt_len"):
+        resolve_speaker_prefill(None, spec, [stage], None)
