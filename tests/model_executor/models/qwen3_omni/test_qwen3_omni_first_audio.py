@@ -67,7 +67,11 @@ def test_first_frame_is_a_prefix_of_a_longer_first_chunk():
     torch.testing.assert_close(chunk0.reshape(-1)[: first.numel()].float(), first)
 
 
-def test_chunk_ramp_adds_exact_code2wav_graph_sizes(monkeypatch):
+@pytest.mark.parametrize(
+    ("max_num_seqs", "expected_batches", "steady_batches"),
+    [(1, [], [1]), (3, [2, 3], [1, 2, 3]), (16, [2, 4, 8], [1, 2, 4])],
+)
+def test_chunk_ramp_adds_exact_code2wav_graph_sizes(monkeypatch, max_num_seqs, expected_batches, steady_batches):
     import vllm_omni.model_executor.models.qwen3_tts.cuda_graph_decoder_wrapper as wrapper_module
 
     real = wrapper_module.CUDAGraphDecoderWrapper
@@ -82,9 +86,10 @@ def test_chunk_ramp_adds_exact_code2wav_graph_sizes(monkeypatch):
     torch.nn.Module.__init__(model)
     model.code2wav = code2wav
     model.vllm_config = SimpleNamespace(
-        model_config=SimpleNamespace(async_chunk=True, enforce_eager=False, stage_connector_config={"extra": extra})
+        model_config=SimpleNamespace(async_chunk=True, enforce_eager=False, stage_connector_config={"extra": extra}),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
     )
-    for batches in ([], [2, 4, 8]):
+    for batches, bounded in (([], []), ([2, 4, 8], expected_batches)):
         extra["codec_graph_batch_sizes"] = batches
         Qwen3OmniMoeForConditionalGeneration._maybe_enable_code2wav_cudagraph(model)
         args = wrapper.call_args.kwargs
@@ -92,9 +97,9 @@ def test_chunk_ramp_adds_exact_code2wav_graph_sizes(monkeypatch):
         assert {1, 3, 7, 15, 31, 50} <= set(sizes)
         assert set(real.compute_capture_sizes(codec_chunk_frames=25, codec_left_context_frames=25)) <= set(sizes)
         assert set(args["extra_capture_shapes"]) == {
-            (b, size) for b in batches for size in sizes if size <= 50 and b * size <= 325
+            (b, size) for b in bounded for size in sizes if size <= 50 and b * size <= 325
         }
-    assert code2wav._streaming_batch_sizes[50] == [1, 2, 4]
+    assert code2wav._streaming_batch_sizes.get(50, [1]) == steady_batches
     extra.pop("codec_chunk_ramp")
     extra.pop("codec_graph_batch_sizes")
     Qwen3OmniMoeForConditionalGeneration._maybe_enable_code2wav_cudagraph(model)

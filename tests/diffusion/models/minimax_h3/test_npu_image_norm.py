@@ -32,8 +32,8 @@ def _backend(monkeypatch, fused=None, soc="Ascend910B4", queries=None):
 
     backend = ModuleType("torch_npu")
     if fused is not None:
-        backend.npu_group_norm_silu = fused
-    backend.npu = SimpleNamespace(get_device_name=get_device_name)
+        monkeypatch.setattr(backend, "npu_group_norm_silu", fused, raising=False)
+    monkeypatch.setattr(backend, "npu", SimpleNamespace(get_device_name=get_device_name), raising=False)
     monkeypatch.setitem(sys.modules, "torch_npu", backend)
     return backend
 
@@ -213,9 +213,7 @@ def test_temporal_merge_materializes_contiguous_kernel_input(monkeypatch):
     assert len(fused_inputs) == 1
     assert fused_inputs[0].is_contiguous()
 
-    batched = F.silu(
-        F.group_norm(merged_views[0].contiguous(), norm.num_groups, norm.weight, norm.bias, norm.eps)
-    )
+    batched = F.silu(F.group_norm(merged_views[0].contiguous(), norm.num_groups, norm.weight, norm.bias, norm.eps))
     batched_actual = _split_time_from_batch(batched, x.shape[0]) + x
     assert torch.equal(actual, batched_actual)
 
@@ -287,7 +285,7 @@ def _fused_calls():
 
 def test_910b_target_device_installs_fusion(monkeypatch):
     calls, fused = _fused_calls()
-    queries = []
+    queries: list[Device] = []
     _backend(monkeypatch, fused, soc="Ascend910B4", queries=queries)
     model = nn.Module()
     model.encoder = EncoderFCN3D().eval()
@@ -304,7 +302,7 @@ def test_910b_target_device_installs_fusion(monkeypatch):
 @pytest.mark.parametrize("soc", ["Ascend950PR_9579", "Ascend950DT_9582"])
 def test_ascend950_target_device_installs_fusion(monkeypatch, soc):
     calls, fused = _fused_calls()
-    queries = []
+    queries: list[Device] = []
     _backend(monkeypatch, fused, soc=soc, queries=queries)
     model = nn.Module()
     model.encoder = EncoderFCN3D().eval()

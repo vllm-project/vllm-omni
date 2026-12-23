@@ -12,6 +12,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
     AttentionImpl,
     AttentionMetadata,
+    BlockSparseAdapter,
 )
 from vllm_omni.diffusion.attention.backends.utils.attn_runtime_selector import can_sdpa_use_fused_gqa
 from vllm_omni.diffusion.attention.capabilities import (
@@ -22,6 +23,7 @@ from vllm_omni.diffusion.attention.capabilities import (
     PackingMode,
     ParallelStrategy,
 )
+from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -158,7 +160,17 @@ def _maybe_reshape_attn_mask(
 
 
 class SDPABackend(AttentionBackend):
+    strategy_capabilities = MethodCapabilities(local_execution=True)
+
     accept_output_buffer: bool = True
+
+    @classmethod
+    def get_block_sparse_adapter(cls) -> type[BlockSparseAdapter] | None:
+        if not current_omni_platform.is_xpu():
+            return None
+        from vllm_omni.diffusion.attention.backends.xpu_block_sparse import XPUBlockSparseSDPAAdapter
+
+        return XPUBlockSparseSDPAAdapter
 
     @classmethod
     def resolve_capabilities(cls, context: ExecutionContext) -> ExecutionPathResult:

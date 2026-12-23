@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -123,7 +123,10 @@ class T5GemmaAttention(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-        q, k = self.rotary_emb(positions, q, k)
+        if q.device.type == "cpu" and hasattr(self.rotary_emb, "forward_native"):
+            q, k = self.rotary_emb.forward_native(positions, q, k)
+        else:
+            q, k = self.rotary_emb(positions, q, k)
 
         # Scale Q appropriately. T5Gemma uses query_pre_attn_scalar=256 => 256**-0.5 = 1/16
         # The standard scaling is head_dim**-0.5. For T5Gemma, head_dim=256.
