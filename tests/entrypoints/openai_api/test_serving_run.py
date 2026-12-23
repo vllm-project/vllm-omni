@@ -32,7 +32,6 @@ from vllm_omni.entrypoints.openai.serving_run import (
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
-from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -116,7 +115,7 @@ def test_non_final_call_returns_only_next_stage_id_and_stage_input():
 
 def test_call_that_ends_early_returns_only_output():
     completion = CompletionOutput(index=0, text="Hi ", token_ids=[], cumulative_logprob=None, logprobs=None)
-    completion.multimodal_output = {"audio": torch.zeros(0), "sr": 24000, SPEECH_SKIPPED_KEY: True}
+    completion.multimodal_output = {"audio": torch.zeros(0), "sr": 24000, "skip_generation": True}
     terminal = RequestOutput("run", None, [], None, [completion], finished=True)
     client = _run_client(
         _engine_client(OutputMessage(request_id="run", stage_id=1, engine_outputs=terminal, finished=True))

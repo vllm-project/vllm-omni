@@ -106,7 +106,6 @@ from vllm_omni.metrics.prometheus import OmniRequestCounter
 from vllm_omni.metrics.stat_logger import OmniPrometheusStatLogger
 from vllm_omni.metrics.utils import DIFFUSION_METRICS_ONLY_REQUEST_ID
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
-from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 from vllm_omni.tracing import RequestTrace
 
 if TYPE_CHECKING:
@@ -3681,7 +3680,7 @@ class OrchestratorBase:
         if callable(decode):
             req_state.streaming.source_token_decoder = decode
 
-        speech_skipped = (
+        skip_generation = (
             not req_state.session_owned
             and getattr(next_metadata.custom_process_input_func, "_skip_when_source_aborted", False)
             and req_id in self.stage_pools[src_stage_id].frontend_aborted_request_ids
@@ -3689,7 +3688,7 @@ class OrchestratorBase:
         try:
             next_inputs = (
                 []
-                if speech_skipped
+                if skip_generation
                 else StageEngineCoreClientBase.process_engine_inputs(
                     next_metadata,
                     next_pool.stage_vllm_config,
@@ -3741,10 +3740,10 @@ class OrchestratorBase:
                 final_output_type=final_output_type,
                 audio_sample_rate=final_pool._infer_audio_sample_rate(),
             )
-            if speech_skipped:
+            if skip_generation:
                 completion = terminal_output.outputs[0]
                 if final_output_type == "audio":
-                    completion.multimodal_output[SPEECH_SKIPPED_KEY] = True
+                    completion.multimodal_output["skip_generation"] = True
                 if req_state.yield_stage_output is output:
                     completion.text = output.outputs[0].text
             submit_ts = stamp_stage_submit(req_state, final_stage_id, refresh=True)

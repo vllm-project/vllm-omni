@@ -80,7 +80,6 @@ from vllm_omni.model_executor.stage_input_processors import (
     step_audio2,
 )
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
-from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase
 
@@ -1002,7 +1001,7 @@ async def test_stop_string_skips_qwen_talker(orchestrator_factory, model, run, l
     completion = terminal.engine_outputs.outputs[0]
     assert completion.text == ("hello " if run else "")
     assert completion.multimodal_output["audio"].numel() == 0
-    assert completion.multimodal_output[SPEECH_SKIPPED_KEY] is True
+    assert completion.multimodal_output["skip_generation"] is True
     batches = 1 if late_finish is None else 2
     assert await _drain_after_terminal(orchestrator_fixture, clients, batches=batches) == []
     assert clients[0].abort_calls == [[_CALL1_REQUEST_ID]]
@@ -1020,7 +1019,7 @@ async def test_stop_string_reply_completes_while_talker_is_down(orchestrator_fac
     assert (text.stage_id, text.engine_outputs.outputs[0].text) == (0, "hello ")
     terminal = await _get_output_message(orchestrator_fixture)
     assert (terminal.stage_id, terminal.finished) == (2, True)
-    assert terminal.engine_outputs.outputs[0].multimodal_output[SPEECH_SKIPPED_KEY] is True
+    assert terminal.engine_outputs.outputs[0].multimodal_output["skip_generation"] is True
     assert await _drain_after_terminal(orchestrator_fixture, clients, batches=1) == []
     thinker_pool, talker_pool, _ = orchestrator_fixture.orchestrator.stage_pools
     assert talker_pool.live_replica_ids() == [0]
@@ -1042,7 +1041,7 @@ async def test_detached_talker_fails_a_stop_string_chat_but_not_a_run_call(orche
         [response] = _get_messages_until_response(orchestrator_fixture)
         assert (response.stage_id, response.finished) == (2, True)
         completion = response.engine_outputs.outputs[0]
-        assert (completion.text, completion.multimodal_output[SPEECH_SKIPPED_KEY]) == ("hello ", True)
+        assert (completion.text, completion.multimodal_output["skip_generation"]) == ("hello ", True)
     else:
         text = await _get_output_message(orchestrator_fixture)
         assert (text.stage_id, text.engine_outputs.outputs[0].text) == (0, "hello ")
@@ -1120,7 +1119,7 @@ async def test_engine_finish_queued_before_the_abort_still_skips_speech(
     text = await _get_output_message(orchestrator_fixture)
     assert (text.stage_id, text.engine_outputs.outputs[0].text) == (0, "hello assist")
     terminal = await _get_output_message(orchestrator_fixture)
-    assert terminal.engine_outputs.outputs[0].multimodal_output[SPEECH_SKIPPED_KEY] is True
+    assert terminal.engine_outputs.outputs[0].multimodal_output["skip_generation"] is True
     assert await _drain_after_terminal(orchestrator_fixture, clients, batches=2) == []
     assert clients[0].batches_queued_at_abort == [1]
     assert clients[1].add_request_calls == []
@@ -1169,7 +1168,7 @@ async def test_aborted_source_without_speech_codes_is_not_skipped_speech(orchest
     terminal = await _get_output_message(orchestrator_fixture)
     assert (terminal.stage_id, terminal.finished) == (2, True)
     assert terminal.engine_outputs.outputs[0].multimodal_output["audio"].numel() == 0
-    assert SPEECH_SKIPPED_KEY not in terminal.engine_outputs.outputs[0].multimodal_output
+    assert "skip_generation" not in terminal.engine_outputs.outputs[0].multimodal_output
     assert clients[1].add_request_calls == []
 
 

@@ -182,13 +182,16 @@ A next-stage input function whose stage can't run on that entry declares
 `thinker2talker_token_only` functions do, because their Talkers need the
 Thinker's hidden states. For a request in that set, the orchestrator doesn't call
 such a function. It submits no next-stage request and ends the request with an
-empty output marked with `SPEECH_SKIPPED_KEY`. Non-streaming chat returns that
-reply with a null `audio`; there, an empty audio output without the mark is an error.
+empty output that has the `skip_generation` flag. Chat reads the same flag when a
+payload with `meta.skip_generation` ends the audio stages. Non-streaming chat then
+returns the text, even an empty string, with a null `audio`. A request for `["audio"]`
+alone has no text to return and gets an error. So does an empty audio output without
+the flag.
 
-The mark belongs to an audio output. If the request's final stage has another
+The flag belongs to an audio output. If the request's final stage has another
 output type, such as the `timestamps` stage that `--forced-aligner` appends, the
 source reply still completes and the next stage is still skipped, but the empty
-output has that type, without audio and without the mark. Chat doesn't render a
+output has that type, without audio and without the flag. Chat doesn't render a
 `timestamps` output, so the client gets the text alone if the request asked for text.
 With `["audio", "timestamps"]` nothing is left to render: a non-streaming reply has an
 empty `choices` list, and a stream has no choice and no `finish_reason`, only `[DONE]`

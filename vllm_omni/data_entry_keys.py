@@ -125,6 +125,7 @@ class Ids(TypedDict, total=False):
 
 class OmniPayloadMeta(TypedDict, total=False):
     finished: torch.Tensor
+    skip_generation: bool
     is_segment_finished: torch.Tensor
     stream_finished: torch.Tensor
     request_id: str
@@ -254,6 +255,7 @@ class IdsStruct(_StructBase):
 
 class MetaStruct(_StructBase):
     finished: torch.Tensor | None = None
+    skip_generation: bool | None = None
     is_segment_finished: torch.Tensor | None = None
     stream_finished: torch.Tensor | None = None
     request_id: str | None = None

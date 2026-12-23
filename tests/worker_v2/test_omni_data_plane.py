@@ -61,6 +61,7 @@ def _bare_plane(*, delivery_timeout_s=1.0, shutdown_timeout_s=1.0):
         _native_output_closed=False,
         _native_outputs_in_flight=defaultdict(int),
         _native_terminal_pending=set(),
+        _local_stage_payload_cache={},
         _native_resumable=False,
         _uncommitted_payloads={},
         _paused_chunk_receivers=set(),
@@ -102,6 +103,67 @@ def plane():
     yield p
     if getattr(p, "_native_output_worker", None) is not None:
         p._stop_output_worker()
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_skip_flag_is_control_only(raw_plane, skip):
+    raw_plane._model_mode = "ar"
+    payload = {"meta": {"skip_generation": skip}}
+    assert not raw_plane._payload_is_consumable(payload)
+    assert raw_plane._extract_scheduling_metadata_update(payload) is None
+    payload["meta"]["finished"] = torch.tensor(True)
+    assert not raw_plane._payload_is_consumable(payload)
+    update = raw_plane._extract_scheduling_metadata_update(payload)
+    assert update.input_terminal and update.skip_generation is skip
+
+
+@pytest.mark.parametrize("can_send, connected", [(True, True), (False, True), (True, False)])
+def test_terminal_skip_relays_without_a_model_slot(monkeypatch, can_send, connected):
+    marker = {"meta": {"finished": torch.tensor(True), "skip_generation": True}}
+    packets = []
+    sent = []
+
+    def broadcast(packet, src):
+        if packet is not None:
+            packets.append(packet)
+        return packets[0]
+
+    for rank in (0, 1):
+        plane = _bare_plane()
+        plane.init_omni_connectors(SimpleNamespace(stage_id=1, async_chunk=True), SimpleNamespace(), synchronous=True)
+        plane._omni_connector = object() if connected else None
+        plane._can_send = can_send
+        group = SimpleNamespace(world_size=2, rank_in_group=rank, broadcast_object=broadcast)
+        monkeypatch.setattr(plane, "_get_local_tp_group", lambda group=group: group)
+        plane._request_ids_mapping["internal"] = "external"
+        plane._chunk_receiver_handles["internal"] = OmniChunkRecvHandle("internal", "external")
+        if rank == 0:
+            plane._local_stage_payload_cache["internal"] = {**marker, "ids": {"output": [42]}}
+            plane._chunk_finished_req_ids.add("internal")
+            plane._local_request_metadata["internal"] = plane._extract_scheduling_metadata_update(marker)
+
+        def enqueue(request, payload, **kwargs):
+            sent.append((plane._resolve_external_req_id(request, request.req_id), payload))
+            return True, None
+
+        monkeypatch.setattr(plane, "_enqueue_chunk_payload", enqueue)
+        update = plane.get_omni_connector_output().request_metadata["internal"]
+        assert update.input_terminal and update.skip_generation
+        assert plane.get_local_stage_payload("internal") is not None
+        assert plane.request_terminal({"internal"}) == int(can_send and connected and rank == 0)
+        assert "internal" not in plane._local_stage_payload_cache
+        assert "internal" not in plane._chunk_receiver_handles
+        assert "internal" not in plane._request_ids_mapping
+        assert plane.request_terminal({"internal"}) == 0
+    assert sent == ([("external", marker)] if can_send and connected else [])
+
+
+@pytest.mark.parametrize("payload", [torch.ones(2), {"meta": None}, {"meta": {"skip_generation": True}}])
+def test_terminal_ignores_incomplete_skip_marker(raw_plane, payload):
+    raw_plane._can_send = False
+    raw_plane._local_stage_payload_cache["internal"] = payload
+    assert raw_plane.request_terminal({"internal"}) == 0
+    assert not raw_plane.record.cleaned
 
 
 def test_deferred_frame_keeps_other_requests_and_terminal_flush(plane):

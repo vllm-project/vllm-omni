@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
+from packaging.version import InvalidVersion, Version
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import (
@@ -150,6 +151,8 @@ class FA4SparseAdapter(BlockSparseAdapter):
     provider = "FLASH_ATTN"
     kernel_variant = "fa4"
     compilation_mode = CompilationMode.CUSTOM_OP
+    _MIN_SM80_SM120_SPARSE_VERSION = Version("4.0.0b42")
+    _SM80_SPARSE_AFFECTED_MAJORS = (8, 12)
 
     @staticmethod
     @cache
@@ -159,6 +162,32 @@ class FA4SparseAdapter(BlockSparseAdapter):
         from flash_attn.cute.block_sparsity import BlockSparseTensorsTorch
 
         return flash_attn_func, BlockSparseTensorsTorch, version("flash-attn-4")
+
+    @classmethod
+    def _validate_device_support(cls, device: torch.device, dependency_version: str) -> None:
+        if device.type != "cuda":
+            return
+        try:
+            if Version(dependency_version) >= cls._MIN_SM80_SM120_SPARSE_VERSION:
+                return
+        except InvalidVersion:
+            return
+        if device.index is not None:
+            device_id = device.index
+        elif torch.cuda.is_available():
+            device_id = torch.accelerator.current_device_index()
+        else:
+            return
+        capability = current_omni_platform.get_device_capability(device_id)
+        if capability is not None and capability.major in cls._SM80_SPARSE_AFFECTED_MAJORS:
+            raise ValueError(
+                f"FA4 block-sparse attention is unsupported with flash-attn-4=={dependency_version} "
+                f"on CUDA compute capability {capability.major}.{capability.minor}. "
+                f"flash-attn-4 releases before {cls._MIN_SM80_SM120_SPARSE_VERSION} silently ignore "
+                "block_sparse_tensors on SM 8.x and SM 12.x and compute dense attention. "
+                f"Upgrade flash-attn-4 to >={cls._MIN_SM80_SM120_SPARSE_VERSION}, run on Hopper SM 9.x or "
+                "datacenter Blackwell SM 10.x, or select another attention backend."
+            )
 
     @classmethod
     def _run(cls, query, key, value, indices, scale, block_size, counts):
@@ -204,9 +233,13 @@ class FA4SparseAdapter(BlockSparseAdapter):
         block_size: tuple[int, int],
     ) -> None:
         self.validate_selection(implementation, head_size)
+        if device.type != "cuda":
+            raise ValueError(f"The FA4 shared-block adapter requires CUDA tensors; got device type {device.type!r}")
         # FA4 tile compatibility is intentionally deferred to execute() with
         # actual Q/K/V; see docs/design/feature/fa4_subblock_poc.md.
-        _, _, self.dependency_version = self._load_api()
+        _, _, dependency_version = self._load_api()
+        self._validate_device_support(device, dependency_version)
+        self.dependency_version = dependency_version
 
     def execute(
         self,
@@ -482,7 +515,7 @@ class FlashAttentionBackend(AttentionBackend):
     supports_paged_kv: bool = True
 
     @classmethod
-    def get_block_sparse_adapter(cls) -> type[FA4SparseAdapter]:
+    def get_block_sparse_adapter(cls) -> type[FA4SparseAdapter] | None:
         return FA4SparseAdapter
 
     @classmethod
