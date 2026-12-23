@@ -1375,6 +1375,7 @@ def headless_llm(mocker: MockerFixture) -> SimpleNamespace:
     stage_cfg.engine_args["async_chunk"] = True
     parallel_config = SimpleNamespace(
         data_parallel_size_local=1,
+        local_world_size=1,
         data_parallel_rank=0,
         data_parallel_rank_local=0,
         node_rank_within_dp=0,
@@ -1515,6 +1516,7 @@ def test_run_headless_llm_launches_one_manager_per_omni_dp_size_local(
     stage_cfg.final_output_type = None
     parallel_config = SimpleNamespace(
         data_parallel_size_local=1,
+        local_world_size=1,
         data_parallel_rank=0,
         data_parallel_rank_local=0,
         node_rank_within_dp=0,

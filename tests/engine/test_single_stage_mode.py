@@ -1327,7 +1327,9 @@ class TestSingleStageReplicaInitialization:
         runtime._stage_configs = []
 
         mocker.patch("vllm_omni.engine.cuda_mps.physical_gpu_uuid", return_value="GPU-A")
-        fake_vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_size_local=1))
+        fake_vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_size_local=1, local_world_size=1)
+        )
         fake_addresses = SimpleNamespace(
             inputs=["tcp://in"], outputs=["tcp://out"], frontend_stats_publish_address=None
         )
@@ -1896,7 +1898,7 @@ def test_init_gpu_uuids_preserves_mig_instance(mocker):
 
     mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
     instance = "MIG-9a02e946-cc58-5170-8f81-054dc1432a52"
-    pc = SimpleNamespace(data_parallel_size_local=1, data_parallel_size=2)
+    pc = SimpleNamespace(data_parallel_size_local=1, data_parallel_size=2, local_world_size=1)
     assert startup.init_gpu_uuids(f"{instance},1", pc) == (instance,)
 
 
@@ -1929,6 +1931,7 @@ def test_shared_gpu_waits_for_ready_while_disjoint_gpu_starts(mocker, monkeypatc
     )
     runtime._omni_master_server = master
     pc = SimpleNamespace(
+        local_world_size=1,
         data_parallel_size=1,
         data_parallel_size_local=1,
         data_parallel_rank=0,
@@ -2023,3 +2026,115 @@ def test_gpu_reservation_releases_full_set_after_failure():
             raise RuntimeError("handshake failed")
     with runtime._reserve_init_gpus(("B", "A", "C")):
         assert runtime._initializing_gpus == {"A", "B", "C"}
+
+
+@pytest.mark.parametrize(("local_dp", "workers"), [(1, 4), (2, 2)])
+def test_init_gpu_uuids_uses_host_local_workers(mocker, local_dp, workers):
+    from vllm_omni.engine import stage_engine_startup as startup
+
+    mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
+    resolve = mocker.patch("vllm_omni.engine.cuda_mps.physical_gpu_uuid", side_effect=lambda d: f"GPU-{d}")
+    pc = SimpleNamespace(data_parallel_size_local=local_dp, tensor_parallel_size=2 * workers, local_world_size=workers)
+    assert startup.init_gpu_uuids(None, pc) == ("GPU-0", "GPU-1", "GPU-2", "GPU-3")
+    assert resolve.call_count == 4
+
+
+@pytest.mark.parametrize("failure", ["cancel", "disconnect", "no-ready"])
+def test_queued_replica_failure_releases_gpu(mocker, failure):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import msgspec
+    import zmq
+    from vllm.utils.network_utils import get_open_port
+
+    from vllm_omni.engine.stage_engine_startup import register_stage_with_omni_master
+
+    master = OmniMasterServer("127.0.0.1", get_open_port(), [1])
+    runtime = DistStageRuntime(
+        stage_configs=[],
+        model="test",
+        config_path=None,
+        stage_init_timeout=1,
+        async_chunk=False,
+        single_stage_id_filter=0,
+        omni_master_address=master.address,
+        omni_master_port=master.port,
+    )
+    runtime._omni_master_server = master
+    pc = SimpleNamespace(
+        data_parallel_size=1, data_parallel_rank=0, data_parallel_hybrid_lb=False, data_parallel_external_lb=False
+    )
+    plan = _make_llm_plan(
+        1, stage_id=1, launch_mode="remote", vllm_config=SimpleNamespace(parallel_config=pc, cache_config=None)
+    ).replicas[0]
+    queued = threading.Event()
+    wait = runtime._init_condition.wait
+
+    def signal_wait(*args, **kwargs):
+        queued.set()
+        return wait(*args, **kwargs)
+
+    mocker.patch.object(runtime._init_condition, "wait", side_effect=signal_wait)
+    gpu = ("GPU-A",)
+    master.start()
+    pool = ThreadPoolExecutor(1)
+    peer = None
+    ctx = zmq.Context()
+    sock = ctx.socket(zmq.DEALER)
+    try:
+        reg = register_stage_with_omni_master(
+            omni_master_address=master.address,
+            omni_master_port=master.port,
+            omni_stage_id=1,
+            omni_stage_config={"stage_id": 1},
+            gpu_uuids=gpu,
+        )
+        sock.setsockopt(zmq.IDENTITY, bytes(2))
+        sock.connect(reg.handshake_address)
+        sock.send(msgspec.msgpack.encode(dict(status="HELLO", local=False, headless=True)))
+        with runtime._reserve_init_gpus(gpu):
+            peer = pool.submit(runtime._initialize_remote_replica, plan, 1)
+            assert queued.wait(3)
+            if failure == "cancel":
+                runtime.cancel_initialization()
+                with pytest.raises(RuntimeError, match="cancelled"):
+                    peer.result(timeout=0.8)
+                assert not sock.poll(50)
+                return
+            if failure == "disconnect":
+                sock.close(linger=0)
+        if failure == "no-ready":
+            assert sock.poll(2000)
+            assert sock.recv()
+        with pytest.raises(TimeoutError, match="stage-1"):
+            peer.result(timeout=3)
+        with runtime._reserve_init_gpus(gpu):
+            assert runtime._initializing_gpus == set(gpu)
+    finally:
+        if peer is not None and not peer.done():
+            if sock.closed:
+                sock = ctx.socket(zmq.DEALER)
+                sock.setsockopt(zmq.IDENTITY, bytes(2))
+                sock.connect(reg.handshake_address)
+                sock.send(msgspec.msgpack.encode(dict(status="HELLO", local=False, headless=True)))
+            sock.send(msgspec.msgpack.encode(dict(status="READY", local=False, headless=True)))
+        sock.close(linger=500)
+        ctx.term()
+        pool.shutdown(wait=False)
+        master.stop()
+
+
+def test_remote_handshake_charges_queue_time_only_to_hello(mocker):
+    from contextlib import nullcontext
+
+    from vllm_omni.engine import stage_engine_startup as startup
+
+    sock = mocker.Mock()
+    mocker.patch.object(startup, "zmq_socket_ctx", return_value=nullcontext(sock))
+    mocker.patch.object(startup, "time", monotonic=lambda: 196.0)
+    timer = mocker.patch.object(startup.threading, "Timer")
+    with startup._remote_handshake_socket("unused", "stage-2", hello_deadline=300, timeout=300):
+        sock.poll.assert_called_once_with(104_000)
+        timer.assert_called_once_with(300, sock.context.term)
+    timer.return_value.join.assert_called_once()

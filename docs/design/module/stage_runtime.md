@@ -95,6 +95,13 @@ the head waits for that stage to reach `READY` before sending `INIT`.
 Replicas on disjoint GPUs can initialize concurrently. Coordination is
 scoped to one head and does not prescribe which stage starts first.
 
+For a remote EngineCore, waiting for GPUs and the first `HELLO` share one
+`--stage-init-timeout` budget. Once the peer connects, the head allows one
+more stage timeout for all EngineCores in the replica to reach `READY`.
+This gives a queued stage time to load its model after the previous stage
+finishes. The overall `--init-timeout` still applies. Cancelling startup
+wakes queued replicas. A failed handshake releases the GPU reservation.
+
 For local multi-API serving, the parent runtime owns and launches each stage
 engine once. It supplies a distinct input/output channel for every API
 frontend and stage replica; frontend workers attach clients to those engines

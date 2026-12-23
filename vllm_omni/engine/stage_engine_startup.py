@@ -10,6 +10,7 @@ import dataclasses
 import os
 import socket
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -738,15 +739,7 @@ def init_gpu_uuids(devices: str | None, parallel_config: Any) -> tuple[str, ...]
         return ()
     from vllm_omni.engine.cuda_mps import physical_gpu_uuid
 
-    count = _engine_count(parallel_config)
-    for axis in (
-        "tensor_parallel_size",
-        "pipeline_parallel_size",
-        "prefill_context_parallel_size",
-        "sequence_parallel_size",
-        "cfg_parallel_size",
-    ):
-        count *= getattr(parallel_config, axis, 1)
+    count = _engine_count(parallel_config) * parallel_config.local_world_size
     visible = [d.strip() for d in devices.split(",")] if devices else [str(i) for i in range(count)]
     return tuple(d if d.startswith("MIG-") else physical_gpu_uuid(d) for d in visible[:count])
 
@@ -892,11 +885,41 @@ def ensure_matching_deployment_id(*, expected: str, actual: str) -> None:
 
 
 @contextlib.contextmanager
+def _remote_handshake_socket(
+    address: str, stage_label: str, hello_deadline: float | None, timeout: float
+) -> Iterator[zmq.Socket]:
+    """Bound admission through HELLO, then allow one stage timeout for READY.
+
+    The socket owns a private ZMQ context. Terminating it interrupts upstream's
+    poll even without a local child sentinel. Close the socket before joining
+    the timer because context termination waits for all sockets to close.
+    """
+    with zmq_socket_ctx(address, zmq.ROUTER, bind=True) as sock:
+        remaining = timeout if hello_deadline is None else hello_deadline - time.monotonic()
+        if remaining <= 0 or not sock.poll(int(remaining * 1000)):
+            raise TimeoutError(f"{stage_label} timed out waiting for HELLO after GPU admission")
+        timer = threading.Timer(timeout, sock.context.term)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield sock
+        except zmq.ContextTerminated as exc:
+            raise TimeoutError(f"{stage_label} did not report READY within {timeout}s") from exc
+        finally:
+            timer.cancel()
+            sock.close(linger=0)
+            timer.join()
+
+
+@contextlib.contextmanager
 def connect_remote_engine_cores(
     vllm_config: VllmConfig,
     omni_master_server: OmniMasterServer,
     stage_id: int,
     replica_id: int = 0,
+    *,
+    hello_deadline: float | None = None,
+    stage_init_timeout: float = _DEFAULT_STARTUP_TIMEOUT_S,
 ) -> Iterator[StageReplicaResources]:
     """Wait for remote engine cores to connect through the omni handshake."""
     addresses = omni_master_server.get_zmq_addresses(stage_id, replica_id=replica_id)
@@ -931,7 +954,9 @@ def connect_remote_engine_cores(
         data=False,
     )
     try:
-        with zmq_socket_ctx(handshake_bind_address, zmq.ROUTER, bind=True) as handshake_socket:
+        with _remote_handshake_socket(
+            handshake_bind_address, f"stage-{stage_id} replica-{replica_id}", hello_deadline, stage_init_timeout
+        ) as handshake_socket:
             yield StageReplicaResources(
                 coordinator=coordinator,
                 addresses=addresses,

@@ -10,6 +10,7 @@ import contextlib
 import copy
 import os
 import threading
+import time
 import uuid as _uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -723,7 +724,7 @@ class StageRuntime:
         self._init_cancelled.set()
 
     def shutdown(self) -> None:
-        self._init_cancelled.set()
+        self.cancel_initialization()
         if self.sharing is not None:
             # The orchestrator must finish async, consumer-first teardown.
             # In particular, never bypass an unconfirmed consumer exit here.
@@ -1718,14 +1719,22 @@ class DistStageRuntime(StageRuntime):
         self._init_condition = threading.Condition()
         self._initializing_gpus: set[str] = set()
 
+    def cancel_initialization(self) -> None:
+        with self._init_condition:
+            super().cancel_initialization()
+            self._init_condition.notify_all()
+
     @contextmanager
     def _reserve_init_gpus(self, devices: tuple[str, ...]) -> Iterator[None]:
         """Delay INIT until all overlapping EngineCores have reported READY."""
         with self._init_condition:
             if not self._init_condition.wait_for(
-                lambda: self._initializing_gpus.isdisjoint(devices), timeout=self._stage_init_timeout
+                lambda: self._init_cancelled.is_set() or self._initializing_gpus.isdisjoint(devices),
+                timeout=self._stage_init_timeout,
             ):
                 raise TimeoutError(f"Timed out waiting for EngineCore initialization on {devices}")
+            if self._init_cancelled.is_set():
+                raise RuntimeError("Stage initialization was cancelled while waiting for GPUs")
             self._initializing_gpus.update(devices)
         try:
             yield
@@ -2059,6 +2068,7 @@ class DistStageRuntime(StageRuntime):
         try:
             logger.info("[DistStageRuntime] Remote LLM handshake started stage=%d replica=%d", stage_id, replica_id)
             alloc = self._omni_master_server.get_allocation(stage_id, replica_id)
+            hello_deadline = time.monotonic() + self._stage_init_timeout
             with (
                 self._reserve_init_gpus(alloc.init_gpu_uuids),
                 connect_remote_engine_cores(
@@ -2066,6 +2076,8 @@ class DistStageRuntime(StageRuntime):
                     omni_master_server=self._omni_master_server,
                     stage_id=stage_id,
                     replica_id=replica_id,
+                    hello_deadline=hello_deadline,
+                    stage_init_timeout=self._stage_init_timeout,
                 ) as remote_resources,
             ):
                 resources = remote_resources
