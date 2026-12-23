@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import inspect
 import sys
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import wraps
-from threading import RLock, local
+from threading import RLock, get_ident, local
 from types import MethodType, ModuleType
 from typing import Any
 
@@ -28,6 +29,8 @@ from ..errors import ConstructionError, FinalizeError, LifecycleError, WeightMan
 _ACTIVE: ReadTrap | None = None
 _PATCH_LOCK = RLock()
 _ABSENT = object()
+_ReaderMap = dict[int, tuple[Callable[..., Any], Callable[..., Any]]]
+_IN_FLIGHT: set[_ImportLoader] = set()
 _CLASSES = (
     ("transformers.modeling_utils", "PreTrainedModel", "from_pretrained"),
     ("transformers.models.auto.auto_factory", "_BaseAutoModelClass", "from_pretrained"),
@@ -63,6 +66,8 @@ class Violation:
     kind: str
     call: str
     where: str
+    thread_id: int
+    blocked: bool = True
 
 
 def _has_real_tensor(value: object) -> bool:
@@ -85,8 +90,8 @@ class ReadTrap:
         self._constructing = constructing
         self._local = local()
         self._patches: dict[tuple[int, str], tuple[object, object]] = {}
-        self._functions: dict[int, tuple[Callable[..., Any], Callable[..., Any]]] = {}
-        self.violations: list[Violation] = []
+        self._functions: _ReaderMap = {}
+        self.violations: deque[Violation] = deque(maxlen=64)
         self._finder = _ImportFinder(self)
 
     def _patch(self, owner: object, name: str, replacement: object, *, restore: object = _ABSENT) -> None:
@@ -190,17 +195,10 @@ class ReadTrap:
                 restore = value if value.__func__ is original else MethodType(original, value.__self__)
                 self._patch(module, name, MethodType(guarded, value.__self__), restore=restore)
 
-    def imported(self, module: ModuleType) -> None:
-        """Patch framework definitions and aliases after successful module execution."""
-        with _PATCH_LOCK:
-            if _ACTIVE is self:
-                self._patch_classes(module)
-                self._scan_aliases(module)
-
     def check(self, kind: str, call: str) -> None:
         """Record and reject an untrusted call before it can consume tensor bytes."""
         if _ACTIVE is self and not getattr(self._local, "depth", 0):
-            violation = Violation(kind, call, call_location())
+            violation = Violation(kind, call, call_location(), get_ident())
             self.violations.append(violation)
             raise self._error_type()(
                 f"checkpoint read rejected: {call}",
@@ -215,7 +213,7 @@ class ReadTrap:
     def check_violations(self) -> None:
         """Raise with every retained violation, including exceptions caught by models."""
         if self.violations:
-            details = "\n".join(f"{item.call} at {item.where}" for item in self.violations)
+            details = "\n".join(f"{item.call} at {item.where}" for item in tuple(self.violations))
             raise self._error_type()(f"checkpoint read violations:\n{details}", fix="use --weight-backend legacy")
 
     @contextmanager
@@ -233,6 +231,10 @@ class ReadTrap:
         with _PATCH_LOCK:
             if _ACTIVE is self:
                 _ACTIVE = None
+            self._restore()
+
+    def _restore(self) -> None:
+        """Restore bindings under the patch lock and retire the reader map."""
         if self._finder in sys.meta_path:
             sys.meta_path.remove(self._finder)
         active_error = sys.exc_info()[0] is not None
@@ -250,9 +252,22 @@ class ReadTrap:
                     error = exc
             else:
                 del self._patches[key]
+        # A single import can span more than one startup. Keep each retired
+        # wrapper identifiable until the delegated loader finishes.
+        for loader in _IN_FLIGHT:
+            loader.retired.update(self._functions)
         self._functions.clear()
         if error is not None and not active_error:
             raise error
+
+
+def reset_after_fork() -> None:
+    """Drop a possibly orphaned parent lock before restoring inherited readers."""
+    global _PATCH_LOCK
+    _PATCH_LOCK = RLock()
+    _IN_FLIGHT.clear()
+    if _ACTIVE is not None:
+        _ACTIVE.close()
 
 
 class _SafeHandle:
@@ -319,9 +334,10 @@ class _SafeSlice:
 class _ImportLoader:
     """Delegate import execution then let ReadTrap patch the completed namespace."""
 
-    def __init__(self, loader: Any, trap: ReadTrap) -> None:
+    def __init__(self, loader: Any) -> None:
         """Retain the upstream import loader without changing its other protocols."""
-        self._loader, self._trap = loader, trap
+        self._loader = loader
+        self.retired: _ReaderMap = {}
 
     def __getattr__(self, name: str) -> Any:
         """Preserve optional loader operations such as package resource access."""
@@ -336,8 +352,28 @@ class _ImportLoader:
         """Track loader restoration, execute upstream code, and guard completed globals."""
         if module.__loader__ is self:
             module.__loader__ = self._loader
-        self._loader.exec_module(module)
-        self._trap.imported(module)
+        with _PATCH_LOCK:
+            _IN_FLIGHT.add(self)
+        try:
+            self._loader.exec_module(module)
+        finally:
+            with _PATCH_LOCK:
+                _IN_FLIGHT.discard(self)
+                if self.retired:
+                    self._restore_aliases(module)
+                if _ACTIVE is not None:
+                    _ACTIVE._patch_classes(module)
+                    _ACTIVE._scan_aliases(module)
+
+    def _restore_aliases(self, module: ModuleType) -> None:
+        """Undo only retired wrappers, preserving bindings installed by a newer trap."""
+        for name, value in tuple(vars(module).items()):
+            func = value.__func__ if type(value) is MethodType else value
+            pair = self.retired.get(id(func))
+            if pair is not None and func is pair[1]:
+                original = pair[0] if func is value else MethodType(pair[0], value.__self__)
+                setattr(module, name, original)
+        self.retired.clear()
 
 
 class _ImportFinder:
@@ -365,6 +401,6 @@ class _ImportFinder:
                 if spec.loader is not None and hasattr(spec.loader, "exec_module"):
                     with _PATCH_LOCK:
                         if _ACTIVE is self._trap:
-                            self._trap._patch(spec, "loader", _ImportLoader(spec.loader, self._trap))
+                            self._trap._patch(spec, "loader", _ImportLoader(spec.loader))
                 return spec
         return None

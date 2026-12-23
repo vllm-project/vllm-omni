@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Behavior of the process-wide structure context and its meta postchecks."""
 
+import multiprocessing
+
 import pytest
 import torch
 from torch import nn
@@ -37,7 +39,7 @@ def test_registration_preserves_parameter_identity_attrs_and_ties():
         assert not hasattr(parameter, "unset")
         assert model.buffer.device.type == "cpu"
         assert current_context() is context
-        with pytest.raises(LifecycleError, match="already"):
+        with pytest.raises(LifecycleError, match="already.*reuse the outer context"):
             StructureContext().__enter__()
         context.seal()
         assert nn.Module.register_parameter is original
@@ -127,3 +129,33 @@ def test_registration_composes_with_vllm_meta_construction():
     with StructureContext(), init_on_device_without_buffers("meta"):
         layer = nn.Linear(2, 2)
         assert layer.weight.is_meta
+
+
+def _check_forked_child(load, register):
+    assert current_context() is None
+    assert torch.load is load
+    assert nn.Module.register_parameter is register
+    assert nn.Linear(2, 2).weight.device.type == "cpu"
+    with StructureContext():
+        assert nn.Linear(2, 2).weight.is_meta
+        with pytest.raises(ConstructionError):
+            torch.load("no-checkpoint")
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+def test_fork_drops_parent_patches_and_trust():
+    child = multiprocessing.get_context("fork").Process(
+        target=_check_forked_child, args=(torch.load, nn.Module.register_parameter)
+    )
+    with StructureContext() as context:
+        with context.trap.trusted():
+            child.start()
+            child.join(timeout=20)
+            if child.is_alive():
+                child.kill()
+                child.join()
+            assert child.exitcode == 0
+        assert current_context() is context
+        assert nn.Linear(2, 2).weight.is_meta
+        with pytest.raises(ConstructionError):
+            torch.load("no-checkpoint")

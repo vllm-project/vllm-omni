@@ -8,7 +8,7 @@ import importlib.machinery
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError
-from threading import Event
+from threading import Event, get_ident
 from types import ModuleType
 
 import pytest
@@ -549,21 +549,32 @@ def test_retained_readers_follow_the_live_trap_and_its_trust(tmp_path):
                     second.check_violations()
 
 
-def test_close_during_delegated_find_spec(monkeypatch):
+@pytest.mark.parametrize("pause", ["find", "exec", "exec_restart", "exec_twice"])
+def test_close_during_background_import(monkeypatch, pause):
     started, resume = Event(), Event()
+    captured, finish = Event(), Event()
     name = "trap_inflight_import"
 
     class Loader(importlib.abc.Loader):
         def exec_module(self, module):
-            module.read = torch.load
+            saved = module.read = torch.load
+            if pause != "find":
+                started.set()
+                assert resume.wait(10)
+            module.saved = saved
+            module.current = torch.load
+            if pause == "exec_twice":
+                captured.set()
+                assert finish.wait(10)
 
     loader = Loader()
 
     class Finder(importlib.abc.MetaPathFinder):
         def find_spec(self, fullname, path=None, target=None):
             if fullname == name:
-                started.set()
-                assert resume.wait(10)
+                if pause == "find":
+                    started.set()
+                    assert resume.wait(10)
                 return importlib.machinery.ModuleSpec(name, loader)
             return None
 
@@ -574,11 +585,42 @@ def test_close_during_delegated_find_spec(monkeypatch):
             with StructureContext():
                 future = pool.submit(importlib.import_module, name)
                 assert started.wait(10)
-            resume.set()
-            module = future.result(timeout=10)
+            if pause == "exec_twice":
+                with StructureContext():
+                    resume.set()
+                    assert captured.wait(10)
+                finish.set()
+                module = future.result(timeout=10)
+            elif pause == "exec_restart":
+                with StructureContext():
+                    resume.set()
+                    module = future.result(timeout=10)
+                    assert module.read is module.saved is module.current is torch.load
+                    with pytest.raises(ConstructionError):
+                        module.read("no-checkpoint")
+            else:
+                resume.set()
+                module = future.result(timeout=10)
         assert module.__spec__ is not None
         assert module.__loader__ is module.__spec__.loader is loader
-        assert module.read is original
+        assert module.read is module.saved is module.current is original
     finally:
         resume.set()
+        finish.set()
         sys.modules.pop(name, None)
+
+
+def test_close_returns_bounded_blocked_reads():
+    with StructureContext() as context:
+        for _ in range(70):
+            with pytest.raises(ConstructionError):
+                torch.load("no-checkpoint")
+        with pytest.raises(ConstructionError):
+            safetensors.torch.load_file("no-checkpoint")
+        records = context.close()
+    assert len(records) == 64
+    assert records[-1].call == "safetensors.torch.load_file"
+    assert all(item.blocked and item.thread_id == get_ident() for item in records)
+    assert records == context.close()
+    with pytest.raises(ConstructionError, match="violations"):
+        context.check_violations()

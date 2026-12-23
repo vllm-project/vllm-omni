@@ -27,7 +27,7 @@ last_reviewed: 2026-12-15
 The `vllm_omni/diffusion/weight_management/` package owns the unified startup
 transaction, replica-wide coordination, implementation selector, error hierarchy,
 and shared interfaces for the unified Loader, Host Weight Manager, and Offloader
-(RFC #9536 / RFC #9874).
+(RFC #9536, startup RFC #9874 and loader RFC #9875).
 
 ## Structure construction and checkpoint reads
 
@@ -35,6 +35,10 @@ and shared interfaces for the unified Loader, Host Weight Manager, and Offloader
 parameter registration and module transfer hooks. Registered parameters retain
 their identity, ties and attributes on the meta device. Buffers remain real.
 Constructors can still allocate temporary tensors before registration.
+Nested constructors must reuse the outer context. Enter after worker creation.
+Do not hold a context across fork. On platforms with `os.register_at_fork`,
+the child restores inherited hooks and starts without an active context or
+trusted reader scope.
 
 `seal()` restores module hooks while keeping the checkpoint read guard active.
 Previously captured module methods follow the current construction phase.
@@ -42,9 +46,24 @@ Retained readers, handles and slices use the active startup’s trust scope.
 Readers may inspect safetensors headers. Only a thread inside `trap.trusted()`
 may read checkpoint payloads through the guarded APIs. Call `check_violations()`
 at phase boundaries to catch reads even when a constructor swallowed the
-original exception. Closing restores the patched readers and releases the
-context on success or failure. The guard covers known reader APIs and aliases,
-and cannot prevent arbitrary file I/O.
+original exception. `close()` restores hooks, releases the context and returns
+up to 64 recent blocked reads (API, caller location, thread ID and status).
+Allowed calls are not logged. Cleanup preserves the original exception.
+
+Outside a context the guard does not restrict reads. Inside it, the guarded
+APIs and their module-level aliases include the following.
+
+- `torch.load`, `torch.serialization.load` and, during construction, real
+  tensors passed to `nn.Module.load_state_dict`.
+- `safetensors.torch.load` and `load_file`. Both `safetensors.safe_open`
+  and `safetensors.torch.safe_open` permit `keys`, `metadata`, `offset_keys`
+  and slice shape/dtype inspection. `get_tensor`, `get_tensors` and indexing
+  the result of `get_slice` require trust.
+- `from_pretrained` on Transformers `PreTrainedModel` and `_BaseAutoModelClass`,
+  Diffusers `ModelMixin` and `DiffusionPipeline`, and `from_single_file` on
+  `FromOriginalModelMixin`, including subclass overrides.
+
+The guard cannot prevent arbitrary file I/O.
 
 See `tests/diffusion/weight_management/loader/test_context.py`,
 `test_context_gpu.py` and `test_trap.py` for lifecycle and read enforcement.

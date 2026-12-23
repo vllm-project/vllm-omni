@@ -8,6 +8,7 @@ Payload traps remain active after construction patches are removed by seal().
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from functools import wraps
 from threading import Lock
@@ -18,7 +19,7 @@ import torch
 from torch import nn
 
 from ..errors import ConstructionError, LifecycleError
-from .trap import ReadTrap
+from .trap import ReadTrap, Violation, reset_after_fork
 
 _LOCK = Lock()
 _CURRENT: StructureContext | None = None
@@ -69,8 +70,10 @@ class StructureContext:
         """Claim the singleton and patch construction; reject repeated/live entry."""
         global _CURRENT
         with _LOCK:
-            if _CURRENT is not None or self._entered:
-                raise LifecycleError("a structure context is already open or was previously entered")
+            if _CURRENT is not None:
+                raise LifecycleError("a structure context is already open, reuse the outer context")
+            if self._entered:
+                raise LifecycleError("this structure context has already been entered")
             _CURRENT = self
             self._entered = True
             self.phase = "CONSTRUCT"
@@ -166,8 +169,8 @@ class StructureContext:
             raise LifecycleError("structure context is closed")
         self.operation = operation
 
-    def close(self) -> None:
-        """Idempotently restore globals and release the singleton claim."""
+    def close(self) -> tuple[Violation, ...]:
+        """Restore globals idempotently and return the most recent blocked reads."""
         global _CURRENT
         try:
             self._restore()
@@ -177,7 +180,21 @@ class StructureContext:
             with _LOCK:
                 if _CURRENT is self:
                     _CURRENT = None
+        return tuple(self.trap.violations)
 
     def check_violations(self) -> None:
-        """Report every recorded payload violation using the current operation."""
+        """Report each retained payload violation using the current operation."""
         self.trap.check_violations()
+
+
+def _after_fork() -> None:
+    """Restore process-local defaults even if a parent thread held a lock."""
+    global _LOCK
+    _LOCK = Lock()
+    reset_after_fork()
+    if _CURRENT is not None:
+        _CURRENT.close()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
