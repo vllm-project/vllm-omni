@@ -3,6 +3,7 @@
 """CPU contracts for MiniMax H3 cross-clip encode tile balancing."""
 
 import importlib.util
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from types import FunctionType, SimpleNamespace
@@ -223,6 +224,24 @@ def test_reassemble_restores_global_order_and_rejects_bad_counts():
         balance._reassemble([gathered[0][:-1], *gathered[1:]], task_start=0, task_end=9, world_size=4)
     with pytest.raises(RuntimeError, match="3 ranks, expected 4"):
         balance._reassemble(gathered[:-1], task_start=0, task_end=9, world_size=4)
+
+
+def test_gather_buffers_are_released_before_the_next_window():
+    model = Model()
+    x = torch.arange(8, dtype=torch.float32).view(1, 1, 8, 1, 1).expand(-1, -1, -1, 4, 4)
+    plan = balance._plan(model, x, world_size=2, max_tasks=4)
+    previous = []
+
+    def gather(stacked, group=None):
+        assert all(ref() is None for ref in previous)
+        # Both ranks see the same spatially uniform frames.
+        buffers = (stacked.clone(), stacked.clone())
+        previous.extend(weakref.ref(buffer) for buffer in buffers)
+        return buffers
+
+    result = balance._run(model, x, plan, rank=0, group=None, all_gather_var_shape=gather)
+    assert len(previous) == 4
+    assert torch.equal(result, x)
 
 
 def test_empty_local_share_fails_before_the_collective():

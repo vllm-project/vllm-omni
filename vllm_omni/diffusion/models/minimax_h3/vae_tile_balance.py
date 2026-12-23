@@ -167,6 +167,54 @@ def _reassemble(
     return cast(list[torch.Tensor], encoded)
 
 
+def _run_window(
+    model: Any,
+    x: torch.Tensor,
+    plan: Mapping[str, Any],
+    window: Mapping[str, int],
+    rank: int,
+    group: Any,
+    all_gather_var_shape: Any,
+) -> list[torch.Tensor]:
+    """Keep gather buffers and their tile views local to one window."""
+    column_count = plan["tile_grid"][1]
+    task_start = window["task_start"]
+    task_end = window["task_end"]
+    local_ids = _task_ids(task_start, task_end, rank, plan["world_size"])
+    tasks = []
+    clips: dict[int, torch.Tensor] = {}
+    for task_index in local_ids:
+        clip_index, tile_index = divmod(task_index, plan["tiles"])
+        row, column = divmod(tile_index, column_count)
+        clip = clips.get(clip_index)
+        if clip is None:
+            clip = _clip(model, x, clip_index, plan)
+            clips[clip_index] = clip
+        tile = clip[
+            ...,
+            plan["y_idx"][row] : plan["y_idx"][row] + plan["y_len"][row],
+            plan["x_idx"][column] : plan["x_idx"][column] + plan["x_len"][column],
+        ]
+        tasks.append(model.encode(tile))
+    if plan["world_size"] > 1:
+        if not tasks:
+            # Same rule as the checkpoint's own tiled gather: a rank that
+            # owns no task must fail loudly instead of stacking an empty
+            # list (which raises a shape error after the fact) or, worse,
+            # skipping the collective that the rest of the group has entered.
+            raise ValueError(f"tile-balance found no local tasks on sp rank {rank}")
+        stacked = torch.stack(tasks)
+        gathered = all_gather_var_shape(stacked, group=group)
+        encoded = _reassemble(gathered, task_start, task_end, plan["world_size"])
+    else:
+        encoded = tasks
+    outputs = []
+    for local_clip in range(window["clip_end"] - window["clip_start"]):
+        start = local_clip * plan["tiles"]
+        outputs.append(_blend_clip(model, encoded[start : start + plan["tiles"]], x, plan))
+    return outputs
+
+
 def _run(
     model: Any,
     x: torch.Tensor,
@@ -176,41 +224,8 @@ def _run(
     all_gather_var_shape: Any,
 ) -> torch.Tensor:
     outputs = []
-    column_count = plan["tile_grid"][1]
     for window in plan["windows"]:
-        task_start = window["task_start"]
-        task_end = window["task_end"]
-        local_ids = _task_ids(task_start, task_end, rank, plan["world_size"])
-        tasks = []
-        clips: dict[int, torch.Tensor] = {}
-        for task_index in local_ids:
-            clip_index, tile_index = divmod(task_index, plan["tiles"])
-            row, column = divmod(tile_index, column_count)
-            clip = clips.get(clip_index)
-            if clip is None:
-                clip = _clip(model, x, clip_index, plan)
-                clips[clip_index] = clip
-            tile = clip[
-                ...,
-                plan["y_idx"][row] : plan["y_idx"][row] + plan["y_len"][row],
-                plan["x_idx"][column] : plan["x_idx"][column] + plan["x_len"][column],
-            ]
-            tasks.append(model.encode(tile))
-        if plan["world_size"] > 1:
-            if not tasks:
-                # Same rule as the checkpoint's own tiled gather: a rank that
-                # owns no task must fail loudly instead of stacking an empty
-                # list (which raises a shape error after the fact) or, worse,
-                # skipping the collective that the rest of the group has entered.
-                raise ValueError(f"tile-balance found no local tasks on sp rank {rank}")
-            stacked = torch.stack(tasks)
-            gathered = all_gather_var_shape(stacked, group=group)
-            encoded = _reassemble(gathered, task_start, task_end, plan["world_size"])
-        else:
-            encoded = tasks
-        for local_clip in range(window["clip_end"] - window["clip_start"]):
-            start = local_clip * plan["tiles"]
-            outputs.append(_blend_clip(model, encoded[start : start + plan["tiles"]], x, plan))
+        outputs.extend(_run_window(model, x, plan, window, rank, group, all_gather_var_shape))
     result = torch.cat(outputs, dim=2)
     if model.token_drop > 0:
         result = result[:, :, : -model.token_drop]
