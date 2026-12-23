@@ -81,11 +81,14 @@
   // AURA vision clock only. Other profiles leave this empty and never read it.
   let visionFollowQueue = [];
   let visionTurnLocked = false;
-  const cameraCommitGenerations = new Map();
+  const cameraInputGenerations = new Map();
   const recentCameraTurns = new Map();
   const MAX_RECENT_CAMERA_TURNS = 32;
   const responseCameraGenerations = new Map();
   let speechCameraGeneration = null;
+  let userVadActive = false;
+  let pendingVadInput = false;
+  let ignoreVadStartUntilCleared = false;
   let suppressedPlaybackId = null;
   let pttHeld = false;
   let pttUploadedInput = false;
@@ -277,12 +280,22 @@
   }
 
   function appendEventLog(event) {
+    if (event.type === 'overlap.decision' && event.action === 'drop' && event.reason === 'silence_or_noise') return;
     const detail = compactEvent(event);
     appendLog(`${event.type || 'unknown'}${detail ? `  ${detail}` : ''}`, event.type === 'error');
   }
 
   function responseIdOf(event) {
     return event.response_id || (event.response && event.response.id) || null;
+  }
+
+  function isSilenceOrNoiseListen(event) {
+    if (!event) return false;
+    if (event.reason === 'silence_or_noise') return true;
+    const metadata = event.response && event.response.metadata;
+    if (metadata && metadata.reason === 'silence_or_noise') return true;
+    const details = event.details;
+    return Boolean(details && details.reason === 'silence_or_noise');
   }
 
   let videoHighlightBoxes = [];
@@ -487,19 +500,11 @@
     if (history.size > MAX_RECENT_CAMERA_TURNS) history.delete(history.keys().next().value);
   }
 
-  function commitAuraTurn(generation) {
-    const eventId = `web-camera-${++commitCounter}`;
-    rememberCameraGeneration(cameraCommitGenerations, eventId, generation);
-    for (const event of profile.commitMessages()) {
-      socket.send(JSON.stringify({ ...event, event_id: eventId }));
-    }
-  }
-
   function trackAuraCameraResponse(event, responseId) {
-    const commitId = event.event?.realtime_event_id;
-    if (event.type === 'input_audio_buffer.committed' && cameraCommitGenerations.has(commitId)) {
-      const generation = cameraCommitGenerations.get(commitId);
-      cameraCommitGenerations.delete(commitId);
+    const inputId = event.event?.realtime_event_id ?? event.event?.input_event_id;
+    if (event.type === 'input_audio_buffer.committed' && cameraInputGenerations.has(inputId)) {
+      const generation = cameraInputGenerations.get(inputId);
+      cameraInputGenerations.delete(inputId);
       const { turn_id: turnId, no_response: noResponse, overlap_deferred: deferred } = event.event;
       if (noResponse || deferred || !Number.isInteger(turnId)) return;
       const previous = recentCameraTurns.get(turnId);
@@ -508,7 +513,7 @@
       return;
     }
     if (event.type === 'error') {
-      cameraCommitGenerations.delete(event.error?.event_id);
+      cameraInputGenerations.delete(event.error?.event_id);
       return;
     }
     const turnId = event.metadata?.vllm_omni?.model_turn_id;
@@ -524,10 +529,12 @@
     // the server packs them as a single <|video_pad|>, same as Native.
     const frames = visionFollowQueue.slice();
     visionFollowQueue = [];
-    const silent = new Int16Array(SILENT_PCM_SAMPLES);
-    const event = profile.append(int16ToBase64(silent), frames, { isSpeech: false });
+    if (!frames.length || !socket || socket.readyState !== WebSocket.OPEN) return;
+    const event = profile.visionFollowAppend
+      ? profile.visionFollowAppend(frames)
+      : profile.append(int16ToBase64(new Int16Array(SILENT_PCM_SAMPLES)), frames, { isSpeech: false });
     socket.send(JSON.stringify(event));
-    commitAuraTurn(cameraRequest);
+    sendCommitMessages({ visionFollow: true });
   }
 
   function releaseVisionTurn(responseId) {
@@ -575,6 +582,18 @@
       return;
     }
 
+    // VAD idle watch: video-only commits, never mic silence + JPEG (that was
+    // dropped as echo). Locked while the user is speaking, a reply is in
+    // flight, or that reply still has audio in the worklet.
+    if (!profile.pushToTalk && profile.visionFollowWhileSpeaking) {
+      const idleWatch = !userVadActive && !visionTurnLocked && playbackComplete;
+      if (idleWatch && cameraPendingFrame) {
+        queueVisionFrame(cameraPendingFrame);
+        cameraPendingFrame = null;
+      }
+      if (idleWatch && visionFollowQueue.length >= 2) commitVisionFollow();
+    }
+
     // MiniCPM VISION units advance on fresh camera frames even with a muted mic.
     // Never reuse a sticky frame at the faster audio flush cadence.
     if (profile.videoOnlyMessages && muted) {
@@ -589,7 +608,12 @@
     }
 
     if (pendingCapture.length === 0) return;
-    if (!microphoneUploadEnabled() && !(running && muted && profile.silenceWhenMuted)) {
+    const mutedTurn = running && muted && (profile.silenceWhenMuted || userVadActive);
+    if (!microphoneUploadEnabled() && !mutedTurn) {
+      pendingCapture = [];
+      return;
+    }
+    if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
       pendingCapture = [];
       return;
     }
@@ -623,11 +647,20 @@
     const appendEvent = profile.pushToTalk
       ? profile.append(int16ToBase64(pcm), frame, { isSpeech: true })
       : profile.append(int16ToBase64(pcm), frame);
-    socket.send(JSON.stringify(appendEvent));
-    if (profile.pushToTalk) pttUploadedInput = true;
-    if (appendEvent.video_frames?.length && profile.visionFollowWhileSpeaking) {
-      speechCameraGeneration = cameraRequest;
+    if (profile.pushToTalk) {
+      pttUploadedInput = true;
+      if (profile.visionFollowWhileSpeaking && appendEvent.video_frames?.length) {
+        speechCameraGeneration = cameraRequest;
+      }
+    } else if (appendEvent.is_speech !== false && appendEvent.audio) {
+      pendingVadInput = true;
+      // VAD commits on the server and echoes the last audio append ID.
+      if (profile.visionFollowWhileSpeaking && appendEvent.video_frames?.length) {
+        appendEvent.event_id = `web-audio-${++commitCounter}`;
+        rememberCameraGeneration(cameraInputGenerations, appendEvent.event_id, cameraRequest);
+      }
     }
+    socket.send(JSON.stringify(appendEvent));
   }
 
   function submitObservation(frame) {
@@ -637,10 +670,30 @@
     submitTurn();
   }
 
+  function assignCommitEventId(event) {
+    if (!event || event.type !== 'input_audio_buffer.commit') return event;
+    if (typeof event.event_id !== 'string' || !event.event_id) {
+      event.event_id = `web-commit-${++commitCounter}`;
+    }
+    return event;
+  }
+
+  function sendCommitMessages(opts) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    for (const event of profile.commitMessages(opts)) {
+      assignCommitEventId(event);
+      if (profile.visionFollowWhileSpeaking && event.type === 'input_audio_buffer.commit') {
+        const generation = opts?.visionFollow ? cameraRequest : speechCameraGeneration;
+        rememberCameraGeneration(cameraInputGenerations, event.event_id, generation);
+      }
+      socket.send(JSON.stringify(event));
+    }
+  }
+
   function submitTurn() {
     for (const event of profile.commitMessages()) {
+      assignCommitEventId(event);
       if (event.type === 'input_audio_buffer.commit') {
-        event.event_id = `web-commit-${++commitCounter}`;
         pendingCommits.add(event.event_id);
         if (!assistantActive && !turnSubmitted) pendingCommitsOwnBusy = true;
       }
@@ -675,8 +728,7 @@
     const committed = pttUploadedInput && socket && socket.readyState === WebSocket.OPEN;
     if (committed) {
       if (profile.cameraObservations) submitTurn();
-      else if (profile.visionFollowWhileSpeaking) commitAuraTurn(speechCameraGeneration);
-      else for (const event of profile.commitMessages()) socket.send(JSON.stringify(event));
+      else sendCommitMessages();
     }
     // Lock vision before clearing pttHeld. Stage0/1 are max_num_seqs=1: a
     // vision-follow commit in the gap before response.begin aborts the speech
@@ -848,10 +900,16 @@
         if (!assistantActive) setModel(profile.waiting);
         break;
       case 'interrupt': {
+        if (action.userSpeech) {
+          if (ignoreVadStartUntilCleared || (profile.requireVideoFrames && !cameraStream)) break;
+          userVadActive = true;
+          visionFollowQueue = [];
+        }
         if (responseId) interruptedResponses.add(responseId);
         // A late cancellation belongs to its own response, not the newer one
         // currently playing. Speech-start events interrupt the local playback.
         if (responseId && responseId !== currentResponseId) break;
+        if (!responseComplete && (currentResponseId || assistantActive)) releaseVisionTurn(currentResponseId);
         if (currentResponseId) interruptedResponses.add(currentResponseId);
         sessionGeneration += 1;
         audioChain = Promise.resolve();
@@ -877,12 +935,23 @@
         setModel(profile.waiting);
         break;
       }
+      case 'vadIdle':
+        userVadActive = false;
+        pendingVadInput = false;
+        if (event.type === 'input_audio_buffer.cleared') ignoreVadStartUntilCleared = false;
+        break;
       case 'listen':
+        // Mic-silence listen is not the end of the tool wait. Unlocking here
+        // lets idle camera frames commit and cancel the follow-up.
+        if (isSilenceOrNoiseListen(event) && visionTurnLocked) break;
         assistantActive = false;
         releaseVisionTurn(responseId);
         setModel(profile.waiting);
         break;
       case 'begin':
+        // Speech-start owns userVadActive. A vision-follow commit also maps
+        // committed→begin; clearing the flag here reopened idle camera commits
+        // in the middle of an utterance and flushed VAD PCM as 1s turns.
         if (profile.halfDuplex) armTurnTimeout();
         if (echoTimer !== null) { clearTimeout(echoTimer); echoTimer = null; }
         beginAssistant(responseId);
@@ -1011,8 +1080,13 @@
     captureNode.port.onmessage = (message) => {
       const pcm = new Int16Array(message.data);
       updateMeter(pcm);
+      if (profile.requireVideoFrames && !(cameraPendingFrame || cameraLastFrame)) {
+        return;
+      }
       if (microphoneUploadEnabled()) pendingCapture.push(pcm);
-      else if (running && muted && profile.silenceWhenMuted) pendingCapture.push(new Int16Array(pcm.length));
+      else if (running && muted && (profile.silenceWhenMuted || userVadActive)) {
+        pendingCapture.push(new Int16Array(pcm.length));
+      }
     };
     const silentSink = captureContext.createGain();
     silentSink.gain.value = 0;
@@ -1143,6 +1217,14 @@
       pendingEvents.clear();
       await openPlayback(signal);
       signal.throwIfAborted();
+      if (profile.autoCamera) {
+        runtimeDetail.textContent = 'Requesting camera access';
+        await startCamera();
+        signal.throwIfAborted();
+        if (profile.requireVideoFrames && !cameraLastFrame && !cameraPendingFrame) {
+          throw new Error('This profile needs a camera frame before audio can be sent.');
+        }
+      }
       if (!profile.videoOnly) await openCapture(signal);
       await openSocket(signal);
       signal.throwIfAborted();
@@ -1153,6 +1235,9 @@
       assistantActive = false;
       visionFollowQueue = [];
       visionTurnLocked = false;
+      userVadActive = false;
+      pendingVadInput = false;
+      ignoreVadStartUntilCleared = false;
       suppressedPlaybackId = null;
       sendTimer = window.setInterval(flushCapture, profile.sendIntervalMs || SEND_INTERVAL_MS);
       startClock();
@@ -1180,7 +1265,7 @@
   }
 
   function cameraRequestIsCurrent(request) {
-    return running && request === cameraRequest;
+    return request === cameraRequest && (running || Boolean(starting));
   }
 
   async function openCameraStream(video, request, preferredFacing) {
@@ -1196,7 +1281,7 @@
     cameraPreview.style.display = '';
     await cameraPreview.play().catch(() => {});
     if (!cameraRequestIsCurrent(request)) return false;
-    // JPEG quality defaults to 0.7; no client-side resize (server scale_resolution=448).
+    // Profiles can cap the longest edge before JPEG encoding.
     // Interval is per-profile: AURA 2 fps, MiniCPM/Qwen stay at 1 s.
     const cameraIntervalMs = profile.cameraIntervalMs || 1000;
     const cameraJpegQuality = profile.cameraJpegQuality || 0.7;
@@ -1219,6 +1304,14 @@
     };
     // Do not make the first spoken turn race a one-second timer.
     captureCameraFrame();
+    if (profile.requireVideoFrames) {
+      for (let i = 0; i < 30 && !cameraLastFrame && !cameraPendingFrame; i++) {
+        if (cameraStream !== stream) return false;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (cameraStream !== stream) return false;
+        captureCameraFrame();
+      }
+    }
     cameraTimer = window.setInterval(captureCameraFrame, cameraIntervalMs);
     return true;
   }
@@ -1230,6 +1323,18 @@
       for (const track of cameraStream.getTracks()) track.stop();
     }
     cameraStream = null;
+    if (profile.requireVideoFrames) {
+      // AURA rejects audio-only silence. Drop the open VAD utterance instead
+      // of padding zeros after the last JPEG is gone. Appends can leave before
+      // speech_started, so userVadActive alone misses that race.
+      if ((userVadActive || pendingVadInput) && socket && socket.readyState === WebSocket.OPEN) {
+        ignoreVadStartUntilCleared = true;
+        socket.send(JSON.stringify({ type: 'input_audio_buffer.clear' }));
+      }
+      pendingCapture = [];
+      userVadActive = false;
+      pendingVadInput = false;
+    }
     cameraPendingFrame = null;
     cameraLastFrame = null;
     visionFollowQueue = [];
@@ -1251,7 +1356,8 @@
   }
 
   async function startCamera() {
-    if (!running || !profile.camera || cameraButton.disabled) return;
+    if (!profile.camera || cameraStream) return;
+    if (!(starting && profile.autoCamera) && (!running || cameraButton.disabled)) return;
     const request = ++cameraRequest;
     const supportsFacing = navigator.mediaDevices?.getSupportedConstraints?.().facingMode;
     cameraButton.disabled = true;
@@ -1271,11 +1377,12 @@
     } catch (error) {
       if (!cameraRequestIsCurrent(request)) return;
       stopCamera();
+      if (starting) throw error;
       cameraButton.disabled = false;
       setCameraNotice('Could not start the camera.');
       appendLog(`camera failed: ${error.message || error}`, true);
     } finally {
-      if (cameraRequestIsCurrent(request)) cameraButton.disabled = false;
+      if (cameraRequestIsCurrent(request)) cameraButton.disabled = !running;
     }
   }
 
@@ -1370,7 +1477,7 @@
     playbackComplete = true;
     turnSubmitted = false;
     pendingCommits.clear();
-    cameraCommitGenerations.clear();
+    cameraInputGenerations.clear();
     recentCameraTurns.clear();
     responseCameraGenerations.clear();
     pendingCommitsOwnBusy = false;

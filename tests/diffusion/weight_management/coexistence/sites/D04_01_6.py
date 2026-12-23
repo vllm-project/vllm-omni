@@ -9,8 +9,8 @@ PR = "01-6"
 SITES = (
     "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.load_model",
     "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.shutdown",
-    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.sleep",
-    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.wake_up",
-    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.wake_up",
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker._sleep",
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker._wake_up",
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker._wake_up",
 )
 NEW_ROW = None
