@@ -670,7 +670,7 @@ class MiniMaxH3Attention(nn.Module):
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
-            **({"laser_exchange": laser_exchange} if laser_exchange is not None else {}),
+            laser_exchange=laser_exchange,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             local_heads=projected is not None,
         )
@@ -1013,7 +1013,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             reference_kv_compact=reference_kv_compact,
             reference_isolation=reference_isolation,
             vdn_window=vdn_window,
-            **({"laser_exchange": laser_exchange} if laser_exchange is not None else {}),
+            laser_exchange=laser_exchange,
             **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             **({"input_exchange": input_exchange} if input_exchange is not None else {}),
         )

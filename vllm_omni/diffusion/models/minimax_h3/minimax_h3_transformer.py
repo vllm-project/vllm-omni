@@ -2155,7 +2155,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 vdn_window=vdn_window,
                 **handover,
                 **({"input_exchange": exchange} if exchange is not None else {}),
-                **({"laser_exchange": laser_exchange} if laser_exchange is not None else {}),
+                laser_exchange=laser_exchange,
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )

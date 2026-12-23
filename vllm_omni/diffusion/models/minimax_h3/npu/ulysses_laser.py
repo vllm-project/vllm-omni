@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Overlap H3 Ulysses transfers with Laser preparation under a rank-wide request verdict.
+
+Logical prefix lengths belong to the request; padded buffers belong to one eager step.
+"""
+
 from __future__ import annotations
 
 import inspect
@@ -199,7 +204,11 @@ class LaserExchange:
             and (request.reverse is None or request.reverse.ulysses_pg is group)
             and dist.get_world_size(group) == _WORLD
             and dist.get_backend(group) == "hccl"
-            and all(_supports_layer(block.attn, group) for block in blocks)
+            and len(blocks) > 0
+            and all(
+                (layer := getattr(block, "attn", None)) is not None and _supports_layer(layer, group)
+                for block in blocks
+            )
         )
         if eligible and request.kernel is None:
             request.kernel = _resolve_laser(total, valid)

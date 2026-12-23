@@ -10,6 +10,8 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.models.minimax_h3.npu import ulysses_laser as laser
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion, pytest.mark.parallel]
@@ -60,11 +62,10 @@ def test_uses_only_the_pinned_laser_wrapper(monkeypatch):
     assert laser._resolve_laser(37760, 37736) is None
 
 
-def test_only_standard_dense_h3_ulysses_is_eligible(monkeypatch):
+def test_only_standard_dense_h3_ulysses_is_eligible(monkeypatch, tmp_path):
     from vllm_omni.diffusion.attention import layer as attention_layer
     from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
     from vllm_omni.diffusion.attention.parallel.ulysses import UlyssesParallelAttention
-    from vllm_omni.diffusion.data import DiffusionParallelConfig
 
     group = object()
     sp = SimpleNamespace(ulysses_group=group, ulysses_world_size=4, ring_world_size=1, allgather_world_size=1)
@@ -85,12 +86,10 @@ def test_only_standard_dense_h3_ulysses_is_eligible(monkeypatch):
         vdn=None,
     )
     blocks = [SimpleNamespace(attn=layer)]
-    config = SimpleNamespace(
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        model_class_name="MiniMaxH3Pipeline",
         enforce_eager=True,
-        diffusion_use_graph=False,
-        dtype=torch.bfloat16,
-        cache_backend="none",
-        diffusion_attention_schedule=None,
         parallel_config=DiffusionParallelConfig(ulysses_degree=4),
     )
     assert laser.LaserRequest.supports(config, blocks)
@@ -148,12 +147,57 @@ def test_step_agrees_before_any_exchange(monkeypatch, npu, case):
     monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
     monkeypatch.setattr(laser, "_supports_layer", lambda layer, group: True)
     monkeypatch.setattr(laser, "_resolve_laser", lambda *args: None if case == "unknown_sdk" else torch.mul)
-    args = (request, object(), [SimpleNamespace(attn=None)], hidden, 37760, 37736, torch.tensor([0, 37736, 37760]))
+    args = (
+        request,
+        object(),
+        [SimpleNamespace(attn=torch.nn.Identity())],
+        hidden,
+        37760,
+        37736,
+        torch.tensor([0, 37736, 37760]),
+    )
     if case in ("wrong_length", "wrong_shard", "wrong_verdict"):
         with pytest.raises(RuntimeError, match="differs across ranks"):
             laser.LaserExchange.for_step(*args)
     else:
         assert (laser.LaserExchange.for_step(*args) is not None) == (case == "ready")
+
+
+@torch.inference_mode()
+def test_dynamic_cache_blocks_veto_only_the_current_request(monkeypatch, npu, tmp_path):
+    from vllm_omni.diffusion.models.minimax_h3.quality_policy import MiniMaxH3QualityPolicy
+
+    config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="MiniMaxH3Pipeline")
+    policy = MiniMaxH3QualityPolicy(config)
+    group = object()
+    block = torch.nn.Module()
+    block.attn = torch.nn.Identity()
+    blocks = torch.nn.ModuleList([block])
+    wrapper = torch.nn.Module()
+    wrapper.transformer_blocks = blocks
+    hidden = SimpleNamespace(
+        device=SimpleNamespace(type="npu"), shape=(9440, 7168), dtype=torch.bfloat16, new_tensor=torch.tensor
+    )
+    votes = []
+
+    def gather(out, vote, *, group):
+        votes.append(vote[0].item())
+        out.view(4, -1).copy_(vote)
+
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
+    monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
+    monkeypatch.setattr(laser, "_supports_layer", lambda layer, group: layer is block.attn)
+    monkeypatch.setattr(laser, "_resolve_laser", lambda *args: torch.mul)
+    for quality in ("lossless", "high", "lossless"):
+        plan = policy.resolve(quality=quality, num_inference_steps=50)
+        current = blocks if plan.cache_dit is None else torch.nn.ModuleList([wrapper])
+        request = laser.LaserRequest(37760, 37736)
+        step = laser.LaserExchange.for_step(
+            request, group, current, hidden, 37760, 37736, torch.tensor([0, 37736, 37760])
+        )
+        assert (step is None) == (quality == "high")
+    assert votes == [1, 0, 1]
 
 
 @pytest.mark.parametrize("valid", [255, 256, 257, 260])
@@ -213,7 +257,7 @@ def test_overlap_preserves_head_order_scaling_and_independent_padding(monkeypatc
     )
     attention = SimpleNamespace(parallel_strategy=strategy, _run_local_attention=reference, softmax_scale=128**-0.5)
     request.kernel = kernel
-    meta = SimpleNamespace(extra={"laser_input_scale": 256.0})
+    meta = AttentionMetadata(extra={"laser_input_scale": 256.0})
     result = exchange.run(attention, *inputs, meta)
     assert request.verified and torch.equal(result, expected[0])
     assert order == ["reference", "send", "wait", "send", "prepare", "wait", "send", "prepare", "wait", "vote"]
@@ -251,7 +295,7 @@ def test_first_use_veto_is_request_local_and_preserves_reference(monkeypatch, np
         def __call__(self, *args):
             return query
 
-    args = (Attention(), query, query, query, SimpleNamespace(extra={"laser_input_scale": 256.0}))
+    args = (Attention(), query, query, query, AttentionMetadata(extra={"laser_input_scale": 256.0}))
     assert exchange.run(*args) is reference
     assert request.verified is False
     assert not exchange.buffers
