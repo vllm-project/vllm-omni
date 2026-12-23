@@ -7,8 +7,6 @@ from functools import partial
 from .minicpmo_4_5_omni import llm2tts as _llm2tts
 from .minicpmo_4_5_omni import tts2code2wav_async_chunk
 
-# MiniCPM-o 5.5 checkpoint delimiters. Listen-only units can be present
-# in the cumulative output even though they bypass the Talker.
 _SPOKEN_END = 248160
 _NON_SPOKEN_END = 248162
 

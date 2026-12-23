@@ -623,7 +623,7 @@ For speech output, select `minicpmo_5_5_audio.yaml` and request both
 `audio` and `text`. The Thinker spans both GPUs. The Talker shares GPU 0
 and the vocoder shares GPU 1. This profile needs the checkpoint's
 `assets/token2wav_causal_vocoder` directory
-and the causal StepAudio2 implementation from `minicpmo-utils`. Supply a
+and the causal StepAudio2 implementation from `minicpmo-utils[tts]>=2.0.2`. Supply a
 reference WAV in `ref_audio`, for example the checkpoint's `assets/ref_audio_en.wav`.
 
 When customizing stage 1, keep both RoPE overrides in `hf_overrides`.

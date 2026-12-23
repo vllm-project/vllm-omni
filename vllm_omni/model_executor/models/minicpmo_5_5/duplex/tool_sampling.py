@@ -37,9 +37,6 @@ class SlotDecoder:
         options: DuplexOptions,
         generator: torch.Generator | None,
     ) -> int:
-        # The first listen/speak decision is shared with ordinary duplex.
-        # Keep the slot cursor in the *accepted* segment, including forced
-        # boundaries. A retried step must not advance a second mutable cursor.
         last = generated[-1]
         if self.non_spoken_start not in generated:
             if last == self.spoken_end:

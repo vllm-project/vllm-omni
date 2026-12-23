@@ -82,8 +82,6 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
                 setattr(state, name, [placeholder if token == unit_id else token for token in ids])
 
     def _prepare_tool_context(self, state, runtime):
-        # Reference audio is between the agent prefix and the instructions.
-        # Embed the full header in two batches, not one lookup per token.
         before, after = runtime[CONTEXT]
         ref = self._decode_ref_audio_from_session_config(runtime)
         embed = self._token_embedder()

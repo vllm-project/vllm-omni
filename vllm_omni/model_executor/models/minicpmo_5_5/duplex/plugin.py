@@ -82,7 +82,6 @@ def _apply_options(runtime: dict, opts: DuplexOptions) -> dict:
     sampling = runtime.setdefault("duplex_stage_sampling_params", {}).setdefault("0", {})
     sampling.update(opts.model_dump(include={"temperature", "top_k", "top_p", "repetition_penalty"}))
     if TOOLS in runtime:
-        # One forced chunk boundary, two slot delimiters, budget marker and final stop.
         runtime["duplex_stage_max_tokens"]["0"] += max(opts.listening_budget, opts.speaking_budget) + 5
     return runtime
 
@@ -227,8 +226,6 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         return {EVENTS: events} if events else None
 
     def reconcile_submitted_runtime(self, current, updated):
-        # Consume only events included in this accepted append. A result
-        # arriving while Stage 0 was submitting still belongs to the next unit.
         sent = updated[EVENTS]
         return {**current, EVENTS: [e for e in current.get(EVENTS, ()) if e not in sent]}
 
@@ -257,8 +254,6 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
         if stage_id == 0 and output.request_id in self.data_plane.streams:
             if not segment_finished:
                 return None
-            # The final engine poll may carry just the stop token. Read the
-            # decision from this unit in the cumulative completion instead.
             completion = first_completion(output)
             ids = max(
                 (

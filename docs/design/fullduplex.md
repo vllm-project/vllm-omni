@@ -2862,6 +2862,8 @@ and starts a fresh repetition window for each unit. The causal vocoder owns
 the lookahead, so the connector forwards only fresh codes. The StepAudio2
 solver can return views into shared scratch buffers. Before serving another
 request the vocoder copies any such views into the current turn's state.
+The scratch buffers hold only the ten Euler steps used for synthesis so
+each session stores history for those steps alone.
 
 ## Realtime-Venus delegation speech condition
 

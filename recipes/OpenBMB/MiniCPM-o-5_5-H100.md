@@ -37,7 +37,7 @@ downsampling. The tokenizer and processor must support duplex sessions.
 | --- | --- |
 | vLLM | A build providing `MiniCPMO5_5` in `vllm.model_executor.models.minicpmo5_5` |
 | vLLM-Omni | A checkout containing both profiles above, with the CUDA runtime installed |
-| Speech only | Causal StepAudio2 from `minicpmo-utils`, a working WAV decoder and `assets/token2wav_causal_vocoder` under the checkpoint |
+| Speech only | Causal StepAudio2 from `minicpmo-utils[tts]>=2.0.2`, a working WAV decoder and `assets/token2wav_causal_vocoder` under the checkpoint |
 
 Run this import check in the serving environment before allocating devices.
 
@@ -66,10 +66,12 @@ vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
     --deploy-config vllm_omni/deploy/minicpmo_5_5.yaml
 ```
 
-For speech, verify the additional dependency and select the three-stage profile.
+For speech, verify that StepAudio2 imports and the reference WAV decodes
+before starting the three-stage profile. If your torchaudio build uses
+TorchCodec, make sure it can load the FFmpeg shared libraries.
 
 ```bash
-python -c "from stepaudio2 import Token2wav"
+python -c "from stepaudio2 import Token2wav; import torchaudio; torchaudio.load('reference.wav')"
 vllm-omni serve "$MODEL_PATH" --omni --trust-remote-code --port 8099 \
     --deploy-config vllm_omni/deploy/minicpmo_5_5_audio.yaml
 ```

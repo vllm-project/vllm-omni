@@ -806,7 +806,7 @@ def _native_duplex_segment_output_ids(
     if spoken_tokens is not None:
         spoken = spoken_tokens(segment_ids)
         if spoken != segment_ids:
-            output_text = ""  # The cumulative text can include private tool calls.
+            output_text = ""
         segment_ids = spoken
     decoded_segment_text = _decode_native_duplex_token_ids(
         segment_ids,

@@ -49,7 +49,6 @@ def test_canvas_positions_follow_batch_order_and_expire_after_forward():
 
     canvas = Canvas.build(0, 0, [2, 0, 0, 0, 0, 3], [(8, 8)], 2, 3)
     cache = OmniIntermediateBuffer(max_num_reqs=3)
-    # MRv2 gathers the forward inputs before preprocess updates the request buffers.
     buffers = cache.gather(SimpleNamespace(idx_mapping_np=[2, 1, 0]))
     cache.update(0, {"canvas_positions": canvas.slice(2, 4)})
     cache.update(2, {"canvas_positions": canvas.slice(6, 1)})
@@ -60,7 +59,6 @@ def test_canvas_positions_follow_batch_order_and_expire_after_forward():
     assert (positions[:, [1, 2, 7]] == -1).all()
     assert all("canvas_positions" not in buf for buf in cache.buffers)
 
-    # The next decode reorders the requests and must not reuse the last prefill.
     buffers = cache.gather(SimpleNamespace(idx_mapping_np=[0, 2]))
     cache.update(2, {"canvas_positions": canvas.slice(7, 1)})
     positions.fill_(-1)
@@ -279,7 +277,6 @@ def test_audio_pipeline_mrope_dims(stage_id, expected_dims):
     deploy = load_deploy_config(get_deploy_config_path(name + ".yaml"))
     stage = merge_pipeline_deploy(OMNI_PIPELINES[name], deploy)[stage_id]
 
-    # The checkpoint declares M-RoPE on both configs inspected by vLLM.
     config = PretrainedConfig()
     config.text_config = PretrainedConfig()
     for cfg in (config, config.text_config):

@@ -81,7 +81,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         nn.Module.__init__(self)
         self.vllm_config = vllm_config
         mc = vllm_config.model_config
-        # Full graph replay skips forward(), including the per-step Canvas update.
         graph_mode = vllm_config.compilation_config.cudagraph_mode
         if graph_mode is not None and graph_mode.has_full_cudagraphs():
             raise ValueError(
@@ -181,8 +180,6 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return ids, embeds, updates
 
     def _sample_minicpmo45_native_duplex_stage0(self, logits, sampling_metadata, *, duplex_rows=None):
-        # LISTEN and CHUNK_EOS end speech, but an agent must still decode
-        # its non-spoken slot. Only the final sampled boundary is replayed.
         if (
             not duplex_rows
             or len(duplex_rows) != len(logits)

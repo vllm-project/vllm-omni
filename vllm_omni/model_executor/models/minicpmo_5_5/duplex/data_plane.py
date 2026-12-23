@@ -23,8 +23,6 @@ class MiniCPMO55DataPlane(MiniCPMO45DataPlaneSession):
     def start_tool_stream(self, session_id: str, request_id: str, protocol: ToolProtocol, tools: list[dict]) -> None:
         if request_id in self.streams:
             return
-        # The session ledger retains call IDs across cancellations. Only the
-        # token cursor and the unfinished XML fragment belong to the request.
         stream = ToolStream.create(protocol, tools)
         stream.sequence = self._call_sequences.setdefault(session_id, stream.sequence)
         self.streams[request_id] = stream
