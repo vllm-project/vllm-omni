@@ -530,6 +530,25 @@ Initialization rejects other methods, and `ngram_gpu` with
 `session_mode=duplex`, before loading Thinker weights. Disable `async_chunk`
 to use other methods.
 
+Speculation also needs Thinker prefix caching off. The stock
+`qwen3_omni_moe.yaml` turns it on for stage 0, and the Thinker then fails at
+startup with `OmniPrefixCacheUnmatchError: omni prefix caching is not supported
+together with speculative decoding`. To enable `ngram_gpu`, save this overlay as
+`ngram.yaml`, adjust the base path and add `--deploy-config ngram.yaml` to the
+launch command:
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+stages:
+  - stage_id: 0
+    enable_prefix_caching: false
+    speculative_config:
+      method: ngram_gpu
+      num_speculative_tokens: 4
+      prompt_lookup_min: 2
+      prompt_lookup_max: 4
+```
+
 ## Example materials
 
 ??? abstract "gradio_demo.py"
