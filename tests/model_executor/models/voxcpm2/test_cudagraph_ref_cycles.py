@@ -8,6 +8,7 @@ import gc
 import inspect
 import weakref
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import torch
@@ -124,9 +125,10 @@ def test_model_state_keeps_owner_attached_when_local_state_dropped(monkeypatch: 
     state_ref = weakref.ref(state)
 
     del state
-    assert state_ref() is not None
-    assert model._mrv2_model_state is state_ref()
-    assert model._mrv2_model_state.model is model
+    retained = state_ref()
+    assert retained is not None
+    assert model._mrv2_model_state is retained
+    assert retained.model is model
 
 
 def test_model_state_supports_non_weakrefable_model(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -142,6 +144,15 @@ def test_model_state_supports_non_weakrefable_model(monkeypatch: pytest.MonkeyPa
             "_audio_emit_every",
             "_mrv2_model_state",
         )
+        tts: Any
+        _patch_size: int
+        _feat_dim: int
+        _side_dtype: torch.dtype
+        config: Any
+        _n_decode_pad_frames: int
+        _vae_decode_every: int
+        _audio_emit_every: int
+        _mrv2_model_state: Any
 
     model = _SlottedModel()
     model.tts = SimpleNamespace(audio_vae=SimpleNamespace(decode_chunk_size=4))
@@ -171,8 +182,17 @@ def test_compiled_projections_release_talker_and_graphs_without_gc(monkeypatch: 
     with monkeypatch.context() as mp:
         mp.setattr(talker, "_compiled_dit_proj", None)
         mp.setattr(talker, "_compiled_stop_fn", None)
-        mp.setattr(talker, "_dit_proj_fn", lambda a, b: (calls.append("dit"), torch.cat([a, b], dim=-1))[1])
-        mp.setattr(talker, "_stop_fn", lambda a: (calls.append("stop"), a[:, :2])[1])
+
+        def _fake_dit_proj(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            calls.append("dit")
+            return torch.cat([a, b], dim=-1)
+
+        def _fake_stop(a: torch.Tensor) -> torch.Tensor:
+            calls.append("stop")
+            return a[:, :2]
+
+        mp.setattr(talker, "_dit_proj_fn", _fake_dit_proj)
+        mp.setattr(talker, "_stop_fn", _fake_stop)
         assert talker._call_dit_proj(lm_h, res_h).shape == (2, 8)
         assert talker._call_stop_fn(lm_h).shape == (2, 2)
     assert calls == ["dit", "stop"]
@@ -201,12 +221,12 @@ def test_compile_instance_method_and_paged_forward_release_without_gc() -> None:
 
     vae = _ToyVAE()
     expected_sig = inspect.signature(vae.decode)
-    vae.decode = _compile_instance_method(vae, vae.decode, mode="default", fullgraph=False)
+    compiled_decode: Any = _compile_instance_method(vae, vae.decode, mode="default", fullgraph=False)
+    cast(Any, vae).decode = compiled_decode
     assert inspect.signature(vae.decode) == expected_sig
     x = torch.randn(2, 4)
-    torch.testing.assert_close(vae.decode(x), vae.decode._torchdynamo_orig_callable(x))
-    compiled_decode = vae.decode
-    eager_decode = vae.decode._torchdynamo_orig_callable
+    eager_decode = compiled_decode._torchdynamo_orig_callable
+    torch.testing.assert_close(vae.decode(x), eager_decode(x))
     vae_ref = weakref.ref(vae)
 
     was_enabled = gc.isenabled()
@@ -232,11 +252,11 @@ def test_compile_instance_method_and_paged_forward_release_without_gc() -> None:
 
     lm = _ToyLM()
     lm_sig = inspect.signature(lm.forward)
-    lm.forward = _compile_bound_forward(lm)
+    compiled_fwd: Any = _compile_bound_forward(lm)
+    cast(Any, lm).forward = compiled_fwd
     assert inspect.signature(lm.forward) == lm_sig
-    torch.testing.assert_close(lm(x), lm.forward._torchdynamo_orig_callable(x))
-    compiled_fwd = lm.forward
-    eager_fwd = lm.forward._torchdynamo_orig_callable
+    eager_fwd = compiled_fwd._torchdynamo_orig_callable
+    torch.testing.assert_close(lm(x), eager_fwd(x))
     lm_ref = weakref.ref(lm)
 
     was_enabled = gc.isenabled()
