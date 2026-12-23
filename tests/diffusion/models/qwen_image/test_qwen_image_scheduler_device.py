@@ -18,7 +18,7 @@ from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit_plus import 
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": "L4", "xpu": "B60"}, num_cards=1),
+    *hardware_marks(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1),
 ]
 
 

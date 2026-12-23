@@ -68,15 +68,16 @@ class ReplayGraph:
         return self.output.audio, self.output.audio_lengths, 1
 
 
-def make_decoder(*, v2=True, channels=2, device="cpu", model_type="moss_tts_local", streaming=True):
+def make_decoder(*, gpu_stream_output=True, channels=2, device="cpu", model_type="moss_tts_local", streaming=True):
     config = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(n_vq=2, model_type=model_type),
             async_chunk=streaming,
-            use_v2_model_runner=v2,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=8),
     )
+    if not gpu_stream_output:
+        config.model_config.stage_connector_config = {"extra": {"codec_gpu_stream_output": 0}}
     decoder = MossTTSCodecDecoder(vllm_config=config)
     decoder._codec = CausalCodec(channels).to(device)
     decoder._n_channels = channels
@@ -124,7 +125,6 @@ def test_ramp_chunks_are_captured_at_exact_frame_counts(ramp, frames):
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(n_vq=2, model_type="moss_tts_local"),
             async_chunk=True,
-            use_v2_model_runner=True,
             stage_connector_config={
                 "extra": {
                     "initial_codec_chunk_frames": 1,
@@ -142,7 +142,7 @@ def test_ramp_chunks_are_captured_at_exact_frame_counts(ramp, frames):
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    "v2,streaming,model_type",
+    "gpu_stream_output,streaming,model_type",
     [
         (False, True, "moss_tts_local"),
         (True, False, "moss_tts_local"),
@@ -150,9 +150,9 @@ def test_ramp_chunks_are_captured_at_exact_frame_counts(ramp, frames):
         (True, True, "moss_tts_local"),
     ],
 )
-def test_gpu_output_requires_local_streaming_mrv2_and_cuda(v2, streaming, model_type):
-    decoder = make_decoder(v2=v2, streaming=streaming, model_type=model_type)
-    assert decoder._gpu_stream_output == (v2 and streaming and model_type == "moss_tts_local")
+def test_gpu_output_requires_local_streaming_and_cuda(gpu_stream_output, streaming, model_type):
+    decoder = make_decoder(gpu_stream_output=gpu_stream_output, streaming=streaming, model_type=model_type)
+    assert decoder._gpu_stream_output == (gpu_stream_output and streaming and model_type == "moss_tts_local")
     assert decoder._stream_ring_headroom == (model_type == "moss_tts_local")
     session = decoder._ensure_stream_session()
     slot = session.acquire()
@@ -172,11 +172,11 @@ def test_whole_sequence_v2_does_not_use_v1_graph_api(mocker):
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("gpu_stream_output", [False, True])
 @pytest.mark.parametrize("channels", [1, 2])
 @pytest.mark.parametrize("graph", [False, True])
 @torch.no_grad()
-def test_replays_terminal_tails_and_slot_reuse_preserve_pending_waveforms(v2, channels, graph):
+def test_replays_terminal_tails_and_slot_reuse_preserve_pending_waveforms(gpu_stream_output, channels, graph):
     from vllm_omni.outputs import OmniModelRunnerOutput
     from vllm_omni.worker_v2.omni_generation_model_runner import (
         OmniGenerationAsyncOutput,
@@ -184,7 +184,7 @@ def test_replays_terminal_tails_and_slot_reuse_preserve_pending_waveforms(v2, ch
         _contains_cuda_tensor,
     )
 
-    decoder = make_decoder(v2=v2, channels=channels, device="cuda")
+    decoder = make_decoder(gpu_stream_output=gpu_stream_output, channels=channels, device="cuda")
     # Real Local-v1.5 weights replace the class's 24 kHz default at load time.
     decoder._sr_tensor = torch.tensor(48_000, dtype=torch.int32)
     session = decoder._ensure_stream_session()
@@ -207,9 +207,9 @@ def test_replays_terminal_tails_and_slot_reuse_preserve_pending_waveforms(v2, ch
         # The runner may overwrite its input buffer before codec completion.
         codes.fill_(-100)
         payload = output.multimodal_outputs
-        assert _contains_cuda_tensor(payload) == v2
-        assert isinstance(payload, PackedOutputSnapshot) == v2
-        if v2:
+        assert _contains_cuda_tensor(payload) == gpu_stream_output
+        assert isinstance(payload, PackedOutputSnapshot) == gpu_stream_output
+        if gpu_stream_output:
             # Exactly one waveform slab, regardless of request/chunk count.
             assert sum(slab.is_cuda for _, slab in payload._groups) == 1
             result = OmniModelRunnerOutput(
@@ -232,7 +232,7 @@ def test_replays_terminal_tails_and_slot_reuse_preserve_pending_waveforms(v2, ch
         assert not session._leased_slots
 
     for round_index, item in enumerate(pending):
-        rows = item.get_output().multimodal_outputs if v2 else item
+        rows = item.get_output().multimodal_outputs if gpu_stream_output else item
         for index, (frames, value) in enumerate([(7, round_index + 1), (0, 0), (3, round_index + 11)]):
             expected = 2 * value * torch.arange(1, frames + 1, dtype=torch.float32)
             if channels > 1:

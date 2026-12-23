@@ -63,3 +63,32 @@ def test_audio_encoding_bounds_batches_and_preserves_embeddings(feature_length, 
     assert all(shape[1] == min(feature_length, 64) for shape, _ in calls)
     assert [length for _, lengths in calls for length in lengths] == list(iter_chunk_lengths(feature_length, 64))
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("decline_batch", [False, True])
+def test_embed_multimodal_batches_short_clips_and_preserves_order(decline_batch, monkeypatch):
+    model = _model(normalize=False)
+    lengths = [3, 7, 1, 2, 4, 1]
+    features = torch.full((len(lengths), max(lengths), 8), float("nan"))
+    for i, length in enumerate(lengths):
+        features[i, :length] = i
+
+    batches = []
+    singles = []
+
+    def encode_batch(clips):
+        batches.append([len(clip) for clip in clips])
+        return None if decline_batch else tuple(clips)
+
+    def encode_one(feature, length):
+        singles.append(length)
+        return feature[:length]
+
+    model._audio_graphs = SimpleNamespace(max_clips_per_group=2, max_batch_frames=4, encode_batch=encode_batch)
+    monkeypatch.setattr(model, "_encode_audio_item", encode_one)
+    actual = model.embed_multimodal(audio_feats=features, audio_feats_lengths=lengths)
+
+    assert batches == [[3, 1], [2, 4]]
+    assert sorted(singles) == sorted(lengths if decline_batch else [7, 1])
+    for i, (embedding, length) in enumerate(zip(actual, lengths, strict=True)):
+        torch.testing.assert_close(embedding, features[i, :length])

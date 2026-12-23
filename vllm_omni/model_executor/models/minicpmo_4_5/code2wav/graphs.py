@@ -3,7 +3,6 @@
 
 import functools
 import itertools
-import os
 import time
 import weakref
 from collections import Counter
@@ -18,6 +17,7 @@ from torch.cuda import CUDAGraph
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
 logger = init_logger(__name__)
@@ -187,6 +187,9 @@ class HiFTGraphWrapper:
         parameter = next(token2wav.hift.parameters())
         self.device = parameter.device
         self.dtype = parameter.dtype
+        enable_parallel = getattr(token2wav.hift, "enable_parallel_cuda_resblocks", None)
+        if self.device.type == "cuda" and torch.version.hip is None and callable(enable_parallel):
+            enable_parallel(self.device)
         if self.device.type == "npu":
             token2wav.hift.enable_npu_graph_stft()
         self.max_lazy_graphs = int(connector_config.get("hift_max_lazy_graphs", 8))
@@ -302,6 +305,7 @@ class HiFTGraphWrapper:
             with (
                 torch.no_grad(),
                 _graph_execution_context(self.device),
+                pause_gc_during_capture(),
                 _graph_api(self.device).graph(graph, pool=current_platform.get_global_graph_pool()),
             ):
                 static_magnitude_output, static_phase_output, static_cache_source_output = self.graph_fn(
@@ -416,6 +420,16 @@ class HiFTGraphWrapper:
         target_b = next((b for b in sorted(self.capture_batch_sizes) if b >= batch_size), None)
 
         if target_b is None:
+            buckets = sorted(self.capture_batch_sizes)
+            if self.device.type == "cuda" and buckets and batch_size <= 2 * buckets[-1]:
+                split = buckets[-1]
+                remainder = next(b for b in buckets if b >= batch_size - split)
+                first = (split, num_frames, cache_source_len)
+                second = (remainder, num_frames, cache_source_len)
+                if first in self.graph and second in self.graph:
+                    audio1, src1 = self._replay_key(first, speech_feat[:split], cache_source[:split])
+                    audio2, src2 = self._replay_key(second, speech_feat[split:], cache_source[split:])
+                    return torch.cat((audio1, audio2)), torch.cat((src1, src2))
             if 1 in self.capture_batch_sizes and 1 < batch_size <= self.max_serial_batch:
                 speeches = []
                 sources = []
@@ -532,7 +546,7 @@ _ATT_FRAME_ALIGN = 16
 _minus_ones = functools.partial(torch.full, fill_value=-1)
 
 
-def _capture_query_width(mel_width: int, bucket: int | tuple[int, ...]) -> int:
+def _capture_query_width(mel_width: int, bucket: int | tuple[int, ...], tail_width: int = 0) -> int:
     """Snap the query axis onto the Whole-Euler capture grid.
 
     ``_cfm_pad_frames`` already aligns onto ``bucket_frames=16``, which is why
@@ -552,6 +566,8 @@ def _capture_query_width(mel_width: int, bucket: int | tuple[int, ...]) -> int:
         return int(mel_width)
     if mel_width <= bucket:
         return int(bucket)
+    if mel_width <= tail_width:
+        return tail_width
     return _align_up(int(mel_width), int(bucket))
 
 
@@ -730,15 +746,24 @@ def _resized_frame_view(cache: torch.Tensor, frames: int) -> torch.Tensor | None
     return cache.as_strided((*cache.shape[:-2], frames, width), cache.stride())
 
 
-def _copy_attention_cache(target: torch.Tensor, source: torch.Tensor, *, max_copy_bytes: int | None = None) -> None:
-    """Copy an attention view, splitting the solver-step axis on the secondary NPU."""
-    if max_copy_bytes is None:
-        tight_npu = (
-            target.device.type == "npu"
-            and os.getenv("MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY") == "1"
-            and os.getenv("VLLM_OMNI_REPLICA_ID") == "1"
-        )
-        max_copy_bytes = 64 * 2**20 if tight_npu else 0
+def _copy_attention_cache(target: torch.Tensor, source: torch.Tensor, *, max_copy_bytes: int = 0) -> None:
+    """Copy an attention view in solver-step chunks when a copy limit is configured."""
+    if (
+        target.is_cuda
+        and torch.version.hip is None
+        and source.device == target.device
+        and target.ndim == source.ndim == 7
+        and target.shape == source.shape
+        and target.dtype == source.dtype
+        and target.stride()[-2:] == source.stride()[-2:] == (source.shape[-1], 1)
+        and source.shape[-2] >= 96
+        and source.numel() >= 2**19
+        and not (source.is_contiguous() and target.is_contiguous())
+    ):
+        from ..ops.fused_cnn_cache import copy_kv_planes
+
+        copy_kv_planes(target, source)
+        return
     if not max_copy_bytes or source.numel() * source.element_size() <= max_copy_bytes or source.shape[0] <= 1:
         target.copy_(source)
         return
@@ -749,14 +774,20 @@ def _copy_attention_cache(target: torch.Tensor, source: torch.Tensor, *, max_cop
 
 
 def _copy_frame_segments(
-    dst: torch.Tensor, src: torch.Tensor, segments: list[tuple[int, int]], *, max_copy_bytes: int | None = None
+    dst: torch.Tensor,
+    src: torch.Tensor,
+    segments: list[tuple[int, int]],
+    *,
+    max_copy_bytes: int = 0,
+    old_history_start: int | None = None,
 ) -> None:
     """Write attention history in frame order."""
     position = 0
     for start, length in segments:
         target = dst[..., position : position + length, :]
         source = src[..., start : start + length, :]
-        _copy_attention_cache(target, source, max_copy_bytes=max_copy_bytes)
+        if old_history_start is None or start - old_history_start != position:
+            _copy_attention_cache(target, source, max_copy_bytes=max_copy_bytes)
         position += length
 
 
@@ -901,6 +932,7 @@ class CFMGraphWrapper:
             with (
                 torch.no_grad(),
                 _graph_execution_context(self.device),
+                pause_gc_during_capture(),
                 _graph_api(self.device).graph(graph, pool=current_platform.get_global_graph_pool()),
             ):
                 static_output = self._call_graph_fn(static_inputs)
@@ -1114,8 +1146,8 @@ class WholeEulerExecutionArena:
     def get_speakers_staging(self, batch_size: int, spk_dim: int) -> torch.Tensor:
         return self._buffer("speakers", (2 * batch_size, spk_dim))
 
-    def get_x_staging(self, batch_size: int, channels: int, mel_width: int) -> torch.Tensor:
-        return self._buffer("x", (batch_size, channels, mel_width))
+    def get_x_staging(self, batch_size: int, channels: int, mel_width: int, *, dtype: torch.dtype) -> torch.Tensor:
+        return self._buffer("x", (batch_size, channels, mel_width), dtype=dtype)
 
     def get_mu_staging(self, batch_size: int, channels: int, mel_width: int) -> torch.Tensor:
         return self._buffer("mu", (2 * batch_size, channels, mel_width))
@@ -1179,11 +1211,14 @@ class WholeEulerExecutionArena:
 class AttSlotPool:
     """Resident estimator attention caches, one slot per request, for Whole-Euler graphs."""
 
-    def __init__(self, arena: WholeEulerExecutionArena, *, slots: int, frames: int, suffix: int) -> None:
+    def __init__(
+        self, arena: WholeEulerExecutionArena, *, slots: int, frames: int, suffix: int, att_copy_max_bytes: int = 0
+    ) -> None:
         """Slots shaped like ``arena``'s attention cache rows."""
         self.n_timesteps, self.depth = arena.n_timesteps, arena.depth
         self.heads, self.head_dim = arena.heads, arena.head_dim
         self.slots, self.frames, self.suffix = int(slots), int(frames), int(suffix)
+        self.att_copy_max_bytes = att_copy_max_bytes
         self.device, self.dtype = arena.device, arena.att_cache_dtype
         # ``(n_t, depth, 2, 2 * slots, heads, frames, head_dim)``: the split
         # K/V layout of the arena storage, one slot per request holding its
@@ -1218,7 +1253,10 @@ class AttSlotPool:
         slot = self._free.pop()
         streaming = frames - self.suffix
         _copy_frame_segments(
-            self.storage[:, :, :, 2 * slot : 2 * slot + 2], cache, [(streaming, self.suffix), (0, streaming)]
+            self.storage[:, :, :, 2 * slot : 2 * slot + 2],
+            cache,
+            [(streaming, self.suffix), (0, streaming)],
+            max_copy_bytes=self.att_copy_max_bytes,
         )
         return ResidentAttCache(self, slot, list(range(self.suffix, self.suffix + streaming)))
 
@@ -1264,8 +1302,175 @@ class ResidentAttCache:
         return self.pool.storage[:, :, :, 2 * self.slot : 2 * self.slot + 2].index_select(5, index)
 
 
-def _materialize_att_rows(rows: list) -> list[torch.Tensor]:
-    return [row.materialize() if isinstance(row, ResidentAttCache) else row for row in rows]
+class SegmentedAttCache:
+    def __init__(self, parts: tuple[torch.Tensor, ...], *, max_copy_bytes: int = 0) -> None:
+        self.parts = parts
+        self.max_copy_bytes = max_copy_bytes
+        first = parts[0]
+        self.shape = torch.Size((*first.shape[:-2], sum(part.shape[-2] for part in parts), first.shape[-1]))
+        self.dtype = first.dtype
+        self.device = first.device
+
+    def frames(self, start: int, length: int) -> tuple[torch.Tensor, ...]:
+        parts = []
+        for part in self.parts:
+            width = int(part.shape[-2])
+            if start < width:
+                take = min(length, width - start)
+                parts.append(part[..., start : start + take, :])
+                length -= take
+                if length == 0:
+                    break
+            start = max(0, start - width)
+        return tuple(parts)
+
+    def copy_to(self, target: torch.Tensor, *, step: int | None = None) -> None:
+        offset = 0
+        for part in self.parts:
+            end = offset + int(part.shape[-2])
+            source = part if step is None else part[step : step + 1]
+            _copy_attention_cache(target[..., offset:end, :], source, max_copy_bytes=self.max_copy_bytes)
+            offset = end
+
+    def materialize(self) -> torch.Tensor:
+        target = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        self.copy_to(target)
+        return target
+
+    @classmethod
+    def from_replay(
+        cls,
+        old: "torch.Tensor | SegmentedAttCache",
+        source: torch.Tensor,
+        segments: list[tuple[int, int]],
+        mel_width: int,
+        query_cap: int,
+        *,
+        max_copy_bytes: int,
+    ) -> "SegmentedAttCache":
+        history = old if isinstance(old, cls) else cls((old,), max_copy_bytes=max_copy_bytes)
+        parts = []
+        for start, length in segments:
+            end = start + length
+            if start < mel_width:
+                current = source[..., start : min(end, mel_width), :]
+                owned = torch.empty(current.shape, dtype=current.dtype, device=current.device)
+                _copy_attention_cache(owned, current, max_copy_bytes=history.max_copy_bytes)
+                parts.append(owned)
+            if end > query_cap:
+                parts.extend(history.frames(max(start, query_cap) - query_cap, end - max(start, query_cap)))
+        return cls(tuple(parts), max_copy_bytes=history.max_copy_bytes)
+
+
+class PromptBackedAttCache:
+    """Immutable history while generated frames and the original prompt still fit without trimming."""
+
+    def __init__(self, prompt: torch.Tensor, chunks: tuple[torch.Tensor, ...], frames: int):
+        self.prompt = prompt
+        self.chunks = chunks
+        self.shape = torch.Size((*prompt.shape[:-2], frames, prompt.shape[-1]))
+
+    @property
+    def dtype(self):
+        return self.prompt.dtype
+
+    @property
+    def device(self):
+        return self.prompt.device
+
+    def spans(self):
+        yield from self.chunks
+        yield self.prompt
+
+    def materialize(self):
+        return torch.cat(list(self.spans()), dim=-2)
+
+    def data_ptr(self):
+        return self.prompt.data_ptr()
+
+    @classmethod
+    def prepend(cls, old, current):
+        prompt = old.prompt if isinstance(old, cls) else old
+        chunks = old.chunks if isinstance(old, cls) else ()
+        chunk = torch.empty(current.shape, dtype=current.dtype, device=current.device)
+        _copy_attention_cache(chunk, current)
+        return cls(prompt, (chunk, *chunks), old.shape[-2] + current.shape[-2])
+
+
+class StreamingAttCache:
+    """Request-owned KV history with the newest prefix in a ring and the oldest suffix fixed.
+
+    The DiT prepends each chunk and retains the first P and last S frames.
+    Moving the head writes just the new frames. Capacity remains P + S,
+    the same allocation as the dense CUDA arena path.
+    """
+
+    def __init__(self, old: torch.Tensor, keep: tuple[int, int]):
+        self.capacity, self.suffix = keep
+        self.head = 0
+        self.recent = int(old.shape[-2]) - self.suffix
+        self.storage = old.new_empty((*old.shape[:-2], sum(keep), old.shape[-1]))
+        if self.recent:
+            _copy_attention_cache(self.storage[..., : self.recent, :], old[..., : self.recent, :])
+        if self.suffix:
+            _copy_attention_cache(self.storage[..., self.capacity :, :], old[..., self.recent :, :])
+
+    @classmethod
+    def from_trimmed_graph(cls, source, keep, segments):
+        """Promote a growing prompt history using the graph's already ordered output."""
+        ring = cls.__new__(cls)
+        ring.capacity, ring.suffix = keep
+        ring.head = 0
+        ring.recent = ring.capacity
+        ring.storage = source.new_empty((*source.shape[:-2], sum(keep), source.shape[-1]))
+        _copy_frame_segments(ring.storage, source, segments)
+        return ring
+
+    @property
+    def shape(self):
+        return torch.Size((*self.storage.shape[:-2], self.recent + self.suffix, self.storage.shape[-1]))
+
+    @property
+    def device(self):
+        return self.storage.device
+
+    @property
+    def dtype(self):
+        return self.storage.dtype
+
+    def spans(self):
+        first = min(self.recent, self.capacity - self.head)
+        if first:
+            yield self.storage[..., self.head : self.head + first, :]
+        if self.recent > first:
+            yield self.storage[..., : self.recent - first, :]
+        if self.suffix:
+            yield self.storage[..., self.capacity :, :]
+
+    def materialize(self):
+        return torch.cat(list(self.spans()), dim=-2)
+
+    def data_ptr(self):
+        return self.storage.data_ptr()
+
+    def prepend(self, current: torch.Tensor):
+        count = min(int(current.shape[-2]), self.capacity)
+        self.head = (self.head - count) % self.capacity
+        first = min(count, self.capacity - self.head)
+        if first:
+            _copy_attention_cache(self.storage[..., self.head : self.head + first, :], current[..., :first, :])
+        if count > first:
+            _copy_attention_cache(self.storage[..., : count - first, :], current[..., first:count, :])
+        self.recent = min(self.recent + count, self.capacity)
+
+
+def _materialize_att_rows(rows: list, *, keep_streaming: bool = False, keep_segmented: bool = False) -> list:
+    types: tuple[type, ...] = (ResidentAttCache,)
+    if not keep_streaming:
+        types += (StreamingAttCache, PromptBackedAttCache)
+    if not keep_segmented:
+        types += (SegmentedAttCache,)
+    return [row.materialize() if isinstance(row, types) else row for row in rows]
 
 
 def _pack_att_cache(att: object) -> object:
@@ -1366,8 +1571,11 @@ class WholeEulerCFMGraphWrapper:
         ragged_body: Callable[..., torch.Tensor] | None = None,
         offset_bucket_frames: int = 0,
         modulation_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        segmented_att_copy_max_bytes: int = 0,
         att_slots: int = 0,
         row_offsets: bool = False,
+        att_copy_max_bytes: int = 0,
+        max_companions: int = 3,
     ) -> None:
         """``ragged_body(estimator, input, t_emb, mask, cnn, att, cnn_out, att_out, lengths)``
         replaces ``estimator.blocks_forward_chunk`` in the captured solve when
@@ -1387,10 +1595,12 @@ class WholeEulerCFMGraphWrapper:
         """
         self.estimator = estimator
         self.ragged_body = ragged_body
+        self.segmented_att_copy_max_bytes = segmented_att_copy_max_bytes
         self.modulation_fn = modulation_fn if ragged_body is not None else None
         self.n_timesteps = int(n_timesteps)
         self.inference_cfg_rate = float(inference_cfg_rate)
         self.att_cache_dtype = att_cache_dtype
+        self.att_copy_max_bytes = att_copy_max_bytes
         self.max_graphs = int(max_graphs)
         # The capture widths, narrowest first (``_capture_query_width``); the widest sizes the arena.
         if isinstance(query_bucket_frames, (tuple, list)):
@@ -1399,6 +1609,7 @@ class WholeEulerCFMGraphWrapper:
         else:
             self.query_bucket_frames = int(query_bucket_frames or 0)
             self.query_widths = (self.query_bucket_frames,) if self.query_bucket_frames > 1 else ()
+        self._tail_query_width = 0
         self.offset_bucket_frames = int(offset_bucket_frames)
         self.micro_batch_size = 4 if micro_batch_size is None else int(micro_batch_size)
         # ``max_serial_batch`` only caps the default ``max_graph_batch``.
@@ -1414,6 +1625,7 @@ class WholeEulerCFMGraphWrapper:
         self.pad_max_rows = max(0, int(pad_max_rows))
         # Largest steady cache length a caller announced; sizes the arena storage.
         self._att_capacity = 0
+        self._reserved_frames = 0
         parameter = next(estimator.parameters(), None)
         if parameter is not None:
             self.device = parameter.device
@@ -1437,8 +1649,9 @@ class WholeEulerCFMGraphWrapper:
             "peak_reserved": 0,
         }
 
-        self.timeline, self.dt_steps = _euler_timeline(self.n_timesteps, self.device, self.dtype)
-        self.time_steps = [self.timeline[i] for i in range(self.n_timesteps)]
+        self.timeline, self.dt_steps = _euler_timeline(self.n_timesteps, self.device, self._euler_dtype)
+        time_inputs = self.timeline.to(dtype=self.dtype)
+        self.time_steps = [time_inputs[i] for i in range(self.n_timesteps)]
         arena_args = {
             "estimator": self.estimator,
             "n_timesteps": self.n_timesteps,
@@ -1457,10 +1670,15 @@ class WholeEulerCFMGraphWrapper:
         self.row_offsets = bool(row_offsets) and self.att_slots > 0
         self._slot_arena = WholeEulerExecutionArena(**arena_args)
         self._slot_graphs: dict[tuple, tuple] = {}
+        self._companions = []
+        self._max_companions = max(0, int(max_companions))
+        self._capture_stream = None
+        self._capture_pool = None
 
     def stats_snapshot(self) -> dict[str, int]:
         """Bounded cumulative telemetry for the graph cache."""
-        return {**self._stats, "cache_size": len(self._cache) + len(self._slot_graphs)}
+        companion_entries = sum(len(peer._cache) for peer in self._companions)
+        return {**self._stats, "cache_size": len(self._cache) + len(self._slot_graphs) + companion_entries}
 
     def _record_peak(self) -> None:
         peak = _memory_peak(self.device)
@@ -1482,6 +1700,8 @@ class WholeEulerCFMGraphWrapper:
             self._stats["flushes"] += 1
             logger.info("Whole-Euler CFM graph cache flushed; stats=%s", self.stats_snapshot())
         self.arena.clear()
+        self._release_companions()
+        self._reserved_frames = 0
 
     def _disable(self, reason: str, key: tuple) -> None:
         logger.warning(
@@ -1493,6 +1713,14 @@ class WholeEulerCFMGraphWrapper:
         self.enabled = False
         self._flush()
         self._retire(self._slot_graphs)
+        self._slot_arena.clear()
+        self.slot_pool = None
+        self._capture_key_masks.clear()
+
+    @property
+    def _euler_dtype(self) -> torch.dtype:
+        # Keep the solver state and step sizes in FP32 for the FP16 Ascend DiT.
+        return torch.float32 if self.device.type == "npu" and self.dtype == torch.float16 else self.dtype
 
     def _run_euler_loop(
         self,
@@ -1507,9 +1735,11 @@ class WholeEulerCFMGraphWrapper:
         # A slot-pool graph attends to the pool in place: no cache goes in.
         slotted = statics.slot_rows is not None
         no_cache = [None] * len(self.estimator.blocks)
+        mixed_precision = self._euler_dtype != self.dtype
         for step in range(self.n_timesteps):
             dt = self.dt_steps[step]
-            x_cfg = torch.cat((cur_x, cur_x), dim=0)
+            model_x = cur_x.to(dtype=self.dtype) if mixed_precision else cur_x
+            x_cfg = torch.cat((model_x, model_x), dim=0)
             speaker_features = statics.speakers_cfg.unsqueeze(-1).expand(-1, -1, width)
             estimator_input = torch.cat((x_cfg, statics.mu_cfg, speaker_features, statics.cond_cfg), dim=1)
             args = (
@@ -1545,6 +1775,8 @@ class WholeEulerCFMGraphWrapper:
                 )
                 _unpack_att_cache(packed_out, out_att_cache[step])
 
+            if mixed_precision:
+                estimate = estimate.float()
             cur_x = _euler_step(cur_x, estimate, dt, self.inference_cfg_rate, batch_size)
 
         return cur_x
@@ -1603,6 +1835,7 @@ class WholeEulerCFMGraphWrapper:
         att_rows: list[torch.Tensor] | None,
         offset: int,
         lengths: torch.Tensor | int | None = None,
+        att_copy_max_bytes: int = 0,
     ) -> None:
         """Copy requests ``start:stop`` into a graph's static inputs.
 
@@ -1650,13 +1883,25 @@ class WholeEulerCFMGraphWrapper:
             _copy_attention_cache(
                 static_att_rows[:, :, :, :, :rows],
                 att_cache.unflatten(3, (2, batch_size))[:, :, :, :, start:stop],
+                max_copy_bytes=att_copy_max_bytes,
             )
         else:
-            for row, source in enumerate(_materialize_att_rows(att_rows[start:stop])):
-                # A mixed-reference batch right-pads shorter histories. Their
-                # remaining arena columns are excluded by the per-row mask.
-                row_offset = int(source.shape[5])
-                _copy_attention_cache(static_att_rows[:, :, :, :, row, :, :row_offset], source)
+            for row, source in enumerate(att_rows[start:stop]):
+                row_offset = int(source.shape[-2])
+                target = static_att_rows[:, :, :, :, row, :, :row_offset]
+                if isinstance(source, SegmentedAttCache):
+                    source.copy_to(target)
+                    continue
+                spans = source.spans() if isinstance(source, (StreamingAttCache, PromptBackedAttCache)) else (source,)
+                position = 0
+                for span in spans:
+                    stop_frame = position + int(span.shape[-2])
+                    _copy_attention_cache(
+                        target[..., position:stop_frame, :],
+                        span,
+                        max_copy_bytes=att_copy_max_bytes,
+                    )
+                    position = stop_frame
 
     def _group_fills(self, groups: list[tuple[int, int]], after=None, **inputs) -> list[Callable]:
         """Per replay group, a ``fill(statics)`` that copies the group's requests in, then runs ``after``."""
@@ -1665,7 +1910,14 @@ class WholeEulerCFMGraphWrapper:
         for graph_batch, rows in groups:
 
             def fill(statics, *, _graph_batch=graph_batch, _start=start, _stop=start + rows):
-                self._fill_static_inputs(statics, graph_batch=_graph_batch, start=_start, stop=_stop, **inputs)
+                self._fill_static_inputs(
+                    statics,
+                    graph_batch=_graph_batch,
+                    start=_start,
+                    stop=_stop,
+                    att_copy_max_bytes=self.att_copy_max_bytes,
+                    **inputs,
+                )
                 if after is not None:
                     after(statics, _graph_batch, _start, _stop)
 
@@ -1686,7 +1938,7 @@ class WholeEulerCFMGraphWrapper:
         **slots: torch.Tensor,
     ) -> _WholeEulerStatics:
         return _WholeEulerStatics(
-            x=arena.get_x_staging(graph_batch, channels, query_cap),
+            x=arena.get_x_staging(graph_batch, channels, query_cap, dtype=self._euler_dtype),
             mu_cfg=arena.get_mu_staging(graph_batch, channels, query_cap),
             speakers_cfg=arena.get_speakers_staging(graph_batch, spk_dim),
             cond_cfg=arena.get_cond_staging(graph_batch, channels, query_cap),
@@ -1724,38 +1976,53 @@ class WholeEulerCFMGraphWrapper:
             # Streaming chunks run from the slot pool; the arena only holds
             # what reaches it (the prompt solve or fallback), not a steady batch.
             capacity, rows = max(capacity, offset + query_cap), max(rows, graph_batch)
+        capacity = _align_up(capacity, _ATT_FRAME_ALIGN)
         if self._cache and not arena.att_cache_fits(max(graph_batch, rows), offset + query_cap):
             # The captured graphs hold views of the current storage: retire
             # them, or they keep it alive beside the larger replacement.
             self._flush()
-        try:
-            statics = self._statics(
-                arena,
+            reserve = _align_up(offset + 2 * query_cap, _ATT_FRAME_ALIGN)
+            if self.device.type == "cuda" and reserve > capacity:
+                self._reserved_frames = reserve
+
+        def capture_at(frames: int, *, retry_oom: bool = False) -> tuple | None:
+            try:
+                statics = self._statics(
+                    arena,
+                    graph_batch=graph_batch,
+                    channels=channels,
+                    query_cap=query_cap,
+                    spk_dim=spk_dim,
+                    att_cache=arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=frames, rows=rows),
+                    key_frames=offset + query_cap,
+                )
+                out_cnn_cache = arena.get_cnn_cache_out(graph_batch)
+                out_att_cache = arena.att_cache_view(graph_batch, offset + query_cap, capacity=frames, rows=rows)
+                fill(statics)
+            except Exception as error:
+                if retry_oom and isinstance(error, torch.OutOfMemoryError):
+                    raise
+                logger.warning("Failed to allocate static buffers for Whole-Euler graph key: %s", key, exc_info=True)
+                self._unsupported.add(key)
+                return None
+            storage = arena._att
+            return self._record(
+                key,
+                statics,
+                out_cnn_cache,
+                out_att_cache,
                 graph_batch=graph_batch,
-                channels=channels,
-                query_cap=query_cap,
-                spk_dim=spk_dim,
-                # Right behind the current chunk in the output view below.
-                att_cache=arena.att_cache_view(graph_batch, offset, start=query_cap, capacity=capacity, rows=rows),
-                key_frames=offset + query_cap,
+                where=f"att storage rows/frames={int(storage.shape[3]) // 2}/{int(storage.shape[5])}",
+                retry_pre_capture_oom=retry_oom,
             )
-            out_cnn_cache = arena.get_cnn_cache_out(graph_batch)
-            # The output view aliases the input view; see WholeEulerExecutionArena.
-            out_att_cache = arena.att_cache_view(graph_batch, offset + query_cap, capacity=capacity, rows=rows)
-            fill(statics)
-        except Exception:
-            logger.warning("Failed to allocate static buffers for Whole-Euler graph key: %s", key, exc_info=True)
-            self._unsupported.add(key)
-            return None
-        storage = arena._att
-        return self._record(
-            key,
-            statics,
-            out_cnn_cache,
-            out_att_cache,
-            graph_batch=graph_batch,
-            where=f"att storage rows/frames={int(storage.shape[3]) // 2}/{int(storage.shape[5])}",
-        )
+
+        if self._reserved_frames > capacity:
+            try:
+                return capture_at(self._reserved_frames, retry_oom=True)
+            except torch.OutOfMemoryError:
+                pass
+            self._flush()
+        return capture_at(capacity)
 
     def _record(
         self,
@@ -1766,36 +2033,60 @@ class WholeEulerCFMGraphWrapper:
         *,
         graph_batch: int,
         where: str,
+        retry_pre_capture_oom: bool = False,
     ) -> tuple | None:
-        """Warm up and capture one graph over filled ``statics``; ``None`` (and disabled) on failure."""
+        """Return a captured graph or decline replay so the caller can fall back."""
         static_x = statics.x
-        # The fused Euler step integrates static_x in place, so every warmup
-        # and the capture itself start from the same initial state.
-        initial_x = static_x.clone()
         loop_args = (statics, out_cnn_cache, out_att_cache)
         memory_before = _memory_snapshot(self.device)
         warmup_started = time.perf_counter()
         try:
+            initial_x = static_x.clone()
+        except torch.OutOfMemoryError:
+            if retry_pre_capture_oom:
+                raise
+            if self.device.type == "cuda":
+                self._disable("input clone ran out of memory", key)
+            else:
+                logger.warning("Skipping Whole-Euler graph %s after input clone OOM", key)
+            return None
+        capture_entered = False
+        try:
             current_stream = _graph_api(self.device).current_stream(self.device)
             warmup_stream = _graph_api(self.device).Stream(device=self.device)
             warmup_stream.wait_stream(current_stream)
-            with _graph_api(self.device).stream(warmup_stream), torch.no_grad(), _graph_execution_context(self.device):
-                for _ in range(3):
-                    static_x.copy_(initial_x)
-                    self._run_euler_loop(*loop_args, batch_size=graph_batch)
-            current_stream.wait_stream(warmup_stream)
+            try:
+                with (
+                    _graph_api(self.device).stream(warmup_stream),
+                    torch.no_grad(),
+                    _graph_execution_context(self.device),
+                ):
+                    for _ in range(3):
+                        static_x.copy_(initial_x)
+                        self._run_euler_loop(*loop_args, batch_size=graph_batch)
+            finally:
+                current_stream.wait_stream(warmup_stream)
             warmup_host_s = time.perf_counter() - warmup_started
             static_x.copy_(initial_x)
             graph = _new_graph(self.device)
+            capture_entered = True
             capture_started = time.perf_counter()
+            capture_kwargs = (
+                {"stream": self._capture_stream, "pool": self._capture_pool}
+                if self._capture_stream is not None
+                else {"pool": current_platform.get_global_graph_pool()}
+            )
             with (
                 torch.no_grad(),
                 _graph_execution_context(self.device),
-                _graph_api(self.device).graph(graph, pool=current_platform.get_global_graph_pool()),
+                pause_gc_during_capture(),
+                _graph_api(self.device).graph(graph, **capture_kwargs),
             ):
                 static_final_x = self._run_euler_loop(*loop_args, batch_size=graph_batch)
             capture_host_s = time.perf_counter() - capture_started
-        except Exception:
+        except Exception as error:
+            if retry_pre_capture_oom and not capture_entered and isinstance(error, torch.OutOfMemoryError):
+                raise
             _raise_npu_capture_failure(self)
             self._disable("capture failed", key)
             return None
@@ -1816,7 +2107,11 @@ class WholeEulerCFMGraphWrapper:
         )
         return (statics, static_final_x, out_cnn_cache, out_att_cache, graph)
 
-    def _entry(
+    @staticmethod
+    def _graph_key(graph_batch, query_cap, offset, x):
+        return ("whole_euler", graph_batch, query_cap, offset, str(x.dtype), str(x.device))
+
+    def _ensure_graph(
         self,
         *,
         graph_batch: int,
@@ -1828,13 +2123,14 @@ class WholeEulerCFMGraphWrapper:
     ) -> tuple | None:
         # One graph per (batch, capture query width, cache offset).
         # Presence of cnn/att/mask is data copied into static buffers, not a key.
-        key = ("whole_euler", graph_batch, query_cap, offset, str(x.dtype), str(x.device))
+        key = self._graph_key(graph_batch, query_cap, offset, x)
         if key in self._unsupported:
             return None
-        entry = self._cache.get(key)
-        if entry is not None:
+        if key in self._cache:
             self._stats["hits"] += 1
-            return entry
+            return key
+        if self._companions and self.stats_snapshot()["cache_size"] >= self.max_graphs:
+            self._release_companions()
         if len(self._cache) + len(self._slot_graphs) >= self.max_graphs:
             self._unsupported.add(key)
             return None
@@ -1847,30 +2143,180 @@ class WholeEulerCFMGraphWrapper:
             offset=offset,
             fill=fill,
         )
-        if entry is not None:
-            self._cache[key] = entry
-        return entry
+        if entry is None:
+            return None
+        self._cache[key] = entry
+        return key
+
+    def _release_companions(self) -> None:
+        for peer in self._companions:
+            peer._flush()
+        self._companions.clear()
+
+    def _new_companion(self):
+        peer = WholeEulerCFMGraphWrapper(
+            self.estimator,
+            n_timesteps=self.n_timesteps,
+            inference_cfg_rate=self.inference_cfg_rate,
+            att_cache_dtype=self.att_cache_dtype,
+            max_graphs=1,
+            micro_batch_size=self.micro_batch_size,
+            query_bucket_frames=self.query_widths,
+            ragged_body=self.ragged_body,
+            modulation_fn=self.modulation_fn,
+            max_companions=0,
+        )
+        peer._capture_stream = torch.cuda.Stream(device=self.device)
+        peer._capture_pool = torch.cuda.graph_pool_handle()
+        return peer
+
+    def _parallel_entry(self, groups, fills, *, x, query_cap, offset, spk_dim, group_caps=None):
+        if (
+            len(groups) < 2
+            or self._max_companions == 0
+            or x.dtype != torch.float16
+            or self.device.type != "cuda"
+            or torch.version.hip is not None
+            or self.att_slots
+            or self.ragged_body is None
+            or not offset
+        ):
+            return []
+        main = torch.cuda.current_stream(self.device)
+        available = []
+        unused = list(self._companions)
+        for lane in range(min(len(groups) - 1, self._max_companions)):
+            if groups[lane + 1][0] != self.micro_batch_size:
+                break
+            width = query_cap if group_caps is None else group_caps[lane + 1]
+            key = self._graph_key(self.micro_batch_size, width, offset, x)
+            peer = next((worker for worker in unused if key in worker._cache), None)
+            if peer is not None:
+                unused.remove(peer)
+                available.append((peer._capture_stream, peer._cache[key]))
+                continue
+            if len(self._companions) >= self._max_companions or self.stats_snapshot()["cache_size"] >= self.max_graphs:
+                break
+            if self.query_widths and offset < self._att_capacity and any(key in w._cache for w in self._companions):
+                break
+            peer = None
+            try:
+                peer = self._new_companion()
+                peer._att_capacity = self._att_capacity
+                stream = peer._capture_stream
+                stream.wait_stream(main)
+                try:
+                    with torch.cuda.stream(stream):
+                        captured = peer._ensure_graph(
+                            graph_batch=self.micro_batch_size,
+                            query_cap=width,
+                            offset=offset,
+                            x=x,
+                            spk_dim=spk_dim,
+                            fill=fills[lane + 1],
+                        )
+                finally:
+                    main.wait_stream(stream)
+                if captured is None:
+                    peer._flush()
+                    self._max_companions = len(self._companions)
+                    break
+                self._companions.append(peer)
+                available.append((stream, peer._cache[key]))
+            except torch.OutOfMemoryError:
+                if peer is not None:
+                    peer._flush()
+                torch.accelerator.empty_cache()
+                self._max_companions = len(self._companions)
+                logger.info("Retaining %d secondary CFM workspaces after insufficient memory", self._max_companions)
+                break
+        return available
+
+    def _run_groups(self, groups, fills, entries, parallel):
+        main = torch.cuda.current_stream(self.device) if parallel else None
+        i = 0
+        try:
+            while i < len(groups):
+                active = []
+                for j, (stream, entry) in enumerate(parallel or (), 1):
+                    if i + j >= len(groups) or groups[i + j][0] != self.micro_batch_size:
+                        break
+                    stream.wait_stream(main)
+                    with torch.cuda.stream(stream):
+                        fills[i + j](entry[0])
+                        entry[4].replay()
+                    active.append((stream, entry))
+                if len(active) > self._stats.get("peak_secondary_streams", 0):
+                    self._stats["peak_secondary_streams"] = len(active)
+                    logger.info("MiniCPM-o replayed %d independent CFM micro-batches concurrently", 1 + len(active))
+                entry = entries[i]
+                fills[i](entry[0])
+                entry[4].replay()
+                yield groups[i], entry
+                i += 1
+                for stream, entry in active:
+                    main.wait_stream(stream)
+                    yield groups[i], entry
+                    i += 1
+        finally:
+            for stream, _ in parallel or ():
+                main.wait_stream(stream)
+
+    def _run_capture_widths(self, groups, fills, entries, caps, *, x, query_cap, offset, spk_dim):
+        args = dict(x=x, query_cap=query_cap, offset=offset, spk_dim=spk_dim)
+        if offset and self._max_companions and groups[-1][0] < self.micro_batch_size:
+            neighbors = (len(groups) - 1) % (self._max_companions + 1)
+            if neighbors and all(size == self.micro_batch_size for size, _ in groups[-neighbors - 1 : -1]):
+                cut = len(groups) - neighbors - 1
+                if cut:
+                    yield from self._run_capture_widths(groups[:cut], fills[:cut], entries[:cut], caps[:cut], **args)
+                groups, fills, entries, caps = (items[cut:] for items in (groups, fills, entries, caps))
+                order = [len(groups) - 1, *range(neighbors)]
+                wave, copies, graphs, widths = ([items[i] for i in order] for items in (groups, fills, entries, caps))
+                peers = self._parallel_entry(wave, copies, group_caps=widths, **args)
+                if peers and len(peers) == neighbors:
+                    results = list(self._run_groups(wave, copies, graphs, peers))
+                    yield from results[1:]
+                    yield results[0]
+                    return
+        if len(set(caps)) == 1:
+            args["query_cap"] = caps[0]
+            parallel = self._parallel_entry(groups, fills, **args)
+            yield from self._run_groups(groups, fills, entries, parallel)
+            return
+        start = 0
+        while start < len(groups):
+            stop = start + self._max_companions + 1
+            parallel = self._parallel_entry(groups[start:stop], fills[start:stop], **args, group_caps=caps[start:stop])
+            stop = start + 1 + len(parallel or ())
+            yield from self._run_groups(groups[start:stop], fills[start:stop], entries[start:stop], parallel)
+            start = stop
 
     def _group_entries(
-        self, entry_fn: Callable[..., tuple | None], groups: list[tuple[int, int]], fills: list, **entry_args
+        self,
+        cache: dict[tuple, tuple],
+        ensure: Callable[..., tuple | None],
+        groups: list[tuple[int, int]],
+        fills: list,
+        group_caps=None,
+        **entry_args,
     ) -> list[tuple] | None:
-        """Every group's graph, acquired before any of them replays.
+        """Acquire every group before replay changes request state in place.
 
-        A replay may update request caches in place, so no group may fall back
-        to eager after an earlier one ran. Capturing a later group can flush the
-        cache (``max_graphs``, arena growth) and retire an earlier group's
-        graph; the groups are then acquired once more, and fit this time.
+        Hold only keys so a later capture can release the old arena. If it
+        retires an earlier group, acquire that group again before replay.
         """
         for _ in range(2):
-            flushes = self._stats["flushes"]
-            entries = []
-            for (graph_batch, _), fill in zip(groups, fills, strict=True):
-                entry = entry_fn(graph_batch=graph_batch, fill=fill, **entry_args)
-                if entry is None:
+            keys = []
+            for i, ((graph_batch, _), fill) in enumerate(zip(groups, fills, strict=True)):
+                if group_caps is not None:
+                    entry_args["query_cap"] = group_caps[i]
+                key = ensure(graph_batch=graph_batch, fill=fill, **entry_args)
+                if key is None:
                     return None
-                entries.append(entry)
-            if self._stats["flushes"] == flushes:
-                return entries
+                keys.append(key)
+            if all(key in cache for key in keys):
+                return [cache[key] for key in keys]
         return None
 
     def _ensure_slot_pool(self, keep: tuple[int, int]) -> AttSlotPool | None:
@@ -1886,7 +2332,13 @@ class WholeEulerCFMGraphWrapper:
             max_query = max(max_query, 200)
             frames = _align_up(prefix + suffix + max_query, _ATT_FRAME_ALIGN)
             try:
-                pool = AttSlotPool(self.arena, slots=self.att_slots, frames=frames, suffix=suffix)
+                pool = AttSlotPool(
+                    self.arena,
+                    slots=self.att_slots,
+                    frames=frames,
+                    suffix=suffix,
+                    att_copy_max_bytes=self.att_copy_max_bytes,
+                )
             except torch.OutOfMemoryError:
                 logger.warning("Whole-Euler slot pool (%d x %d frames) does not fit", self.att_slots, frames)
                 self.att_slots = 0
@@ -1896,13 +2348,14 @@ class WholeEulerCFMGraphWrapper:
             logger.info("Whole-Euler slot pool: %d x %d frames, %.2f GiB", pool.slots, pool.frames, gib)
         return pool if pool.suffix == suffix else None
 
-    def _slot_entry(self, *, graph_batch: int, query_cap: int, channels: int, spk_dim: int, fill) -> tuple | None:
-        """The slot-pool graph of ``graph_batch`` rows at width ``query_cap``, captured on first use."""
+    def _ensure_slot_graph(
+        self, *, graph_batch: int, query_cap: int, channels: int, spk_dim: int, fill
+    ) -> tuple | None:
+        """Return the slot graph key, capturing on first use."""
         key = ("whole_euler_slots", graph_batch, query_cap)
-        entry = self._slot_graphs.get(key)
-        if entry is not None:
+        if key in self._slot_graphs:
             self._stats["hits"] += 1
-            return entry
+            return key
         if key in self._unsupported:
             return None
         if len(self._cache) + len(self._slot_graphs) >= self.max_graphs:
@@ -1934,9 +2387,10 @@ class WholeEulerCFMGraphWrapper:
             return None
         where = f"slot pool {pool.slots} x {pool.frames} frames"
         entry = self._record(key, statics, out_cnn_cache, pool.rows(), graph_batch=graph_batch, where=where)
-        if entry is not None:
-            self._slot_graphs[key] = entry
-        return entry
+        if entry is None:
+            return None
+        self._slot_graphs[key] = entry
+        return key
 
     def _replay_slots(
         self,
@@ -2053,7 +2507,8 @@ class WholeEulerCFMGraphWrapper:
             lengths=lengths,
         )
         entries = self._group_entries(
-            self._slot_entry,
+            self._slot_graphs,
+            self._ensure_slot_graph,
             groups,
             fills,
             query_cap=query_cap,
@@ -2100,7 +2555,7 @@ class WholeEulerCFMGraphWrapper:
             )
             keys = keys[: max(0, room)]
         for graph_batch, query_cap in keys:
-            if self._slot_entry(graph_batch=graph_batch, query_cap=query_cap, **shape) is None:
+            if self._ensure_slot_graph(graph_batch=graph_batch, query_cap=query_cap, **shape) is None:
                 break
         return self._stats["captures"] - before
 
@@ -2119,6 +2574,7 @@ class WholeEulerCFMGraphWrapper:
         channels: int,
         spk_dim: int,
         max_graph_bytes: int = 1 << 30,
+        setup_batch_limit: int = 1,
         keep: tuple[int, int] | None = None,
         tail_frames: int = 0,
     ) -> int:
@@ -2133,14 +2589,26 @@ class WholeEulerCFMGraphWrapper:
         if not widths:
             return 0
         keys = [(b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in widths for o in grid]
-        # Final chunks include lookahead (50 + 6 -> 100). Warm their
-        # existing replay buckets before serving, after the steady graphs
-        # so a tight cache budget still prioritizes the common shapes.
         if tail_frames > 0:
-            tail_widths = sorted({_capture_query_width(w + tail_frames, widths) for w in widths} - set(widths))
+            if (
+                self.device.type == "cuda"
+                and torch.version.hip is None
+                and len(widths) == 1
+                and tail_frames < widths[0]
+            ):
+                self._tail_query_width = widths[0] + tail_frames
+            tail_widths = sorted(
+                {_capture_query_width(w + tail_frames, widths, self._tail_query_width) for w in widths} - set(widths)
+            )
             keys.extend(
                 (b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in tail_widths for o in grid
             )
+        if setup_batch_limit > 1 and keep is not None:
+            prompt_width = _capture_query_width(keep[0], widths, self._tail_query_width)
+            for batch in self._graph_batches():
+                key = (batch, prompt_width, 0)
+                if 1 < batch <= setup_batch_limit and key not in keys:
+                    keys.append(key)
         room = self.max_graphs - (len(self._cache) + len(self._slot_graphs))
         if len(keys) > room:
             logger.warning(
@@ -2151,13 +2619,12 @@ class WholeEulerCFMGraphWrapper:
                 room,
             )
             keys = keys[: max(0, room)]
-        x = torch.empty((1, int(channels), 1), device=self.device, dtype=self.dtype)
-        entry_fn = functools.partial(self._entry, x=x, spk_dim=int(spk_dim), fill=self._precapture_fill)
+        x = torch.empty((1, int(channels), 1), device=self.device, dtype=self._euler_dtype)
+        ensure = functools.partial(self._ensure_graph, x=x, spk_dim=int(spk_dim), fill=self._precapture_fill)
         before = self._stats["captures"]
         for graph_batch, query_cap, offset in keys:
             memory_before, arena_before = _memory_snapshot(self.device), self.arena.att_bytes()
-            entry = entry_fn(graph_batch=graph_batch, query_cap=query_cap, offset=offset)
-            if entry is None:
+            if ensure(graph_batch=graph_batch, query_cap=query_cap, offset=offset) is None:
                 break
             memory_after = _memory_snapshot(self.device)
             if memory_before is not None and memory_after is not None:
@@ -2188,13 +2655,17 @@ class WholeEulerCFMGraphWrapper:
         valid_lengths: list[int] | None = None,
         att_keep: tuple[int, int] | None = None,
         prompt_lengths: list[int] | None = None,
+        discard_att_rows: list[bool] | None = None,
+        discard_history: list[bool] | None = None,
+        prompt_rows: bool = False,
+        trim_masked_queries: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | list[torch.Tensor]] | None:
         """Solve the chunk through captured graphs; ``None`` sends it to the step/eager path.
 
         ``att_cache`` is the stacked ``(n_t, depth, 2, 2B, heads, L, head_dim)``
         split K/V estimator cache, or one ``(n_t, depth, 2, B, heads, L, head_dim)``
-        tensor per request; the new cache comes back in the same form, trimmed
-        by ``att_keep`` (``_att_keep_ranges``) on the way out. Per request,
+        tensor per request. The result has the same form, or exact-size immutable rows
+        for prompt setup, trimmed by ``att_keep`` (``_att_keep_ranges``) on the way out. Per request,
         caches move straight into and out of the arena and no stacked copy of
         the batch's cache is ever built. ``sum(att_keep)`` is also the steady
         cache length the arena reserves.
@@ -2216,6 +2687,8 @@ class WholeEulerCFMGraphWrapper:
         ``prompt_lengths`` overrides the prefix in ``att_keep`` per request.
         Arena rows are written directly at their final retained length, so a
         shorter prompt does not require a second allocation to trim its cache.
+        With `discard_att_rows`, marked arena rows return their input cache
+        unchanged as a placeholder. The caller discards those terminal states.
         """
         _check_graph_failure(self)
         self._stats["calls"] += 1
@@ -2258,7 +2731,7 @@ class WholeEulerCFMGraphWrapper:
             offset = int(att_cache.shape[5]) if att_cache is not None else 0
             row_offsets = [offset] * batch_size
         mel_width = int(mu_cfg.shape[2])
-        att_rows_out = att_rows is not None or valid_lengths is not None or prompt_lengths is not None
+        att_rows_out = prompt_rows or att_rows is not None or valid_lengths is not None or prompt_lengths is not None
         if valid_lengths is not None:
             if self.ragged_body is None or len(valid_lengths) != batch_size:
                 return None
@@ -2269,7 +2742,7 @@ class WholeEulerCFMGraphWrapper:
         if att_keep is not None:
             self._att_capacity = max(self._att_capacity, sum(att_keep))
 
-        query_cap = _capture_query_width(mel_width, self.query_widths)
+        query_cap = _capture_query_width(mel_width, self.query_widths, self._tail_query_width)
         x_cap, mu_cap, cond_cap = _pad_query_for_capture(x, mu_cfg, cond_cfg, query_cap)
         row_lengths = [mel_width] * batch_size if valid_lengths is None else [int(n) for n in valid_lengths]
         lengths: torch.Tensor | int | None = None
@@ -2283,6 +2756,7 @@ class WholeEulerCFMGraphWrapper:
             and pad_frames == 0
             and att_keep is not None
             and (not mixed_offsets or self.row_offsets)
+            and not any(discard_att_rows or ())
         ):
             slotted = self._replay_slots(
                 x_cap=x_cap,
@@ -2304,12 +2778,17 @@ class WholeEulerCFMGraphWrapper:
                     for cache, length in zip(slotted[2], prompt_lengths, strict=True):
                         cache.layout = cache.layout[:length]
                 return slotted
+            if not self.enabled:
+                return None
         # NPU mixed-offset arena replay is controlled by the NPU batching configuration.
         if mixed_offsets and x.device.type != "cuda" and not (x.device.type == "npu" and self.npu_mixed_history):
             return None
+        stream_history = x.is_cuda and not self.att_slots and discard_history is not None and pad_frames == 0
         if att_rows is not None:
-            # A refused slot replay can leave resident rows; the arena path reads tensors.
-            att_rows = _materialize_att_rows(att_rows)
+            att_rows = _materialize_att_rows(att_rows, keep_streaming=stream_history, keep_segmented=True)
+        segment_att_rows = (
+            valid_lengths is not None and x.device.type == "npu" and self.segmented_att_copy_max_bytes > 0
+        )
         offset_cap = _capture_offset(offset, self.offset_bucket_frames, sum(att_keep) if att_keep is not None else 0)
         mask_cap = _build_capture_mask(
             attn_mask=attn_mask,
@@ -2326,13 +2805,24 @@ class WholeEulerCFMGraphWrapper:
             # Queries past a row's length take its first query's mask, as
             # capture padding does.
             mask_cap = _pad_invalid_queries(mask_cap, lengths)
+        group_caps = [query_cap] * len(groups)
+        row_caps = [query_cap] * batch_size
+        if trim_masked_queries and stream_history and valid_lengths is not None and len(groups) > 1:
+            start = 0
+            for index, (_, rows) in enumerate(groups):
+                stop = start + rows
+                cap = _capture_query_width(max(row_lengths[start:stop]), self.query_widths, self._tail_query_width)
+                if 0 < cap < query_cap:
+                    group_caps[index] = cap
+                    row_caps[start:stop] = [cap] * rows
+                start = stop
         segments_by_shape = {
-            (length, row_offset, keep): _whole_euler_att_segments(
-                mel_width=length, query_cap=query_cap, offset=row_offset, keep=keep
+            (length, row_offset, keep, cap): _whole_euler_att_segments(
+                mel_width=length, query_cap=cap, offset=row_offset, keep=keep
             )
-            for length, row_offset, keep in set(zip(row_lengths, row_offsets, row_keeps, strict=True))
+            for length, row_offset, keep, cap in set(zip(row_lengths, row_offsets, row_keeps, row_caps, strict=True))
         }
-        segments = segments_by_shape[row_lengths[0], row_offsets[0], row_keeps[0]]
+        segments = segments_by_shape[row_lengths[0], row_offsets[0], row_keeps[0], row_caps[0]]
         keep_len = sum(length for _, length in segments)
 
         arena = self.arena
@@ -2345,7 +2835,7 @@ class WholeEulerCFMGraphWrapper:
         out_cnn_rows = out_cnn.unflatten(2, (2, batch_size))
         out_att: torch.Tensor | None = None
         out_att_rows = None
-        request_att: list[torch.Tensor] = []
+        request_att: list[torch.Tensor | SegmentedAttCache] = []
         if not att_rows_out:
             out_att = torch.empty(
                 (self.n_timesteps, arena.depth, 2, 2 * batch_size, arena.heads, keep_len, arena.head_dim),
@@ -2357,23 +2847,34 @@ class WholeEulerCFMGraphWrapper:
         # padding (``pad_frames``) is then cleared. Otherwise every padded position is.
         cnn_pad = pad_frames if self.ragged_body is not None else query_cap - mel_frames
 
-        fills = self._group_fills(
-            groups,
-            x=x_cap,
-            mu_cfg=mu_cap,
-            speakers_cfg=speakers_cfg,
-            cond_cfg=cond_cap,
-            attn_mask=mask_cap,
-            cnn_cache=cnn_cache,
-            att_cache=att_cache if att_rows is None else None,
-            att_rows=att_rows,
-            offset=offset,
-            lengths=lengths,
-        )
+        def fills_for_width(width):
+            mask = (
+                mask_cap
+                if width == query_cap
+                else torch.cat((mask_cap[:, :width, :width], mask_cap[:, :width, query_cap:]), dim=-1)
+            )
+            return self._group_fills(
+                groups,
+                x=x_cap[..., :width],
+                mu_cfg=mu_cap[..., :width],
+                speakers_cfg=speakers_cfg,
+                cond_cfg=cond_cap[..., :width],
+                attn_mask=mask,
+                cnn_cache=cnn_cache,
+                att_cache=att_cache if att_rows is None else None,
+                att_rows=att_rows,
+                offset=offset,
+                lengths=lengths,
+            )
+
+        by_width = {width: fills_for_width(width) for width in set(group_caps)}
+        fills = by_width[group_caps[0]] if len(by_width) == 1 else [by_width[w][i] for i, w in enumerate(group_caps)]
         entries = self._group_entries(
-            self._entry,
+            self._cache,
+            self._ensure_graph,
             groups,
             fills,
+            group_caps=group_caps,
             query_cap=query_cap,
             offset=offset_cap,
             x=x,
@@ -2381,16 +2882,27 @@ class WholeEulerCFMGraphWrapper:
         )
         if entries is None:
             return None
-        owners = Counter(row.data_ptr() for row in att_rows) if att_rows is not None else Counter()
+        owners = Counter(row.data_ptr() for row in (att_rows or ()) if hasattr(row, "data_ptr"))
 
         start = 0
-        for (graph_batch, rows), fill, entry in zip(groups, fills, entries, strict=True):
+        for (graph_batch, rows), entry in self._run_capture_widths(
+            groups,
+            fills,
+            entries,
+            group_caps,
+            x=x,
+            query_cap=query_cap,
+            offset=offset_cap,
+            spk_dim=int(speakers_cfg.shape[1]),
+        ):
             stop = start + rows
-            statics, static_final_x, out_cnn_cache, out_att_cache, graph = entry
-            fill(statics)
-            graph.replay()
+            _, static_final_x, out_cnn_cache, out_att_cache, _ = entry
 
-            chunk_mel[start:stop].copy_(static_final_x[:rows, :, :mel_frames])
+            cap = row_caps[start]
+            emitted_width = min(cap, mel_frames)
+            chunk_mel[start:stop, :, :emitted_width].copy_(static_final_x[:rows, :, :emitted_width])
+            if emitted_width < mel_frames:
+                chunk_mel[start:stop, :, emitted_width:].zero_()
             if cnn_pad > 0:
                 # (n_timesteps, depth, ...): put the block axis first for the helper.
                 _zero_padded_cnn_cache(out_cnn_cache.transpose(0, 1), self.estimator, cnn_pad)
@@ -2401,11 +2913,52 @@ class WholeEulerCFMGraphWrapper:
                 # padded frames are cleared once here rather than per copy.
                 att_src[..., mel_frames:mel_width, :] = 0.0
             if out_att_rows is not None:
-                _copy_frame_segments(out_att_rows[:, :, :, :, start:stop], att_src, segments)
+                _copy_frame_segments(
+                    out_att_rows[:, :, :, :, start:stop], att_src, segments, max_copy_bytes=self.att_copy_max_bytes
+                )
             else:
                 for row in range(rows):
+                    discard = (discard_att_rows is not None and discard_att_rows[start + row]) or (
+                        discard_history is not None and discard_history[start + row]
+                    )
+                    if discard:
+                        if isinstance(att_cache, list):
+                            request_att.append(att_cache[start + row])
+                            continue
+                        if att_rows is not None:
+                            request_att.append(att_rows[start + row])
+                            continue
                     keep = row_keeps[start + row]
-                    row_segments = segments_by_shape[row_lengths[start + row], row_offsets[start + row], keep]
+                    old = att_rows[start + row] if att_rows is not None else None
+                    if (
+                        stream_history
+                        and old is not None
+                        and old.dtype == self.att_cache_dtype
+                        and keep is not None
+                        and keep[0] > 0
+                    ):
+                        if keep[1] <= int(old.shape[-2]) <= sum(keep):
+                            width = row_lengths[start + row]
+                            current = att_src[:, :, :, :, row, :, :width, :]
+                            if not isinstance(old, StreamingAttCache) and int(old.shape[-2]) + width <= sum(keep):
+                                request_att.append(PromptBackedAttCache.prepend(old, current))
+                                continue
+                            if isinstance(old, PromptBackedAttCache):
+                                row_segments = segments_by_shape[width, row_offsets[start + row], keep, cap]
+                                request_att.append(
+                                    StreamingAttCache.from_trimmed_graph(att_src[:, :, :, :, row], keep, row_segments)
+                                )
+                                continue
+                            if isinstance(old, StreamingAttCache):
+                                if (old.capacity, old.suffix) != keep or owners[old.data_ptr()] != 1:
+                                    old = old.materialize()
+                            ring = old if isinstance(old, StreamingAttCache) else StreamingAttCache(old, keep)
+                            ring.prepend(current)
+                            request_att.append(ring)
+                            continue
+                    if isinstance(old, (StreamingAttCache, PromptBackedAttCache)):
+                        old = old.materialize()
+                    row_segments = segments_by_shape[row_lengths[start + row], row_offsets[start + row], keep, cap]
                     shape = (
                         self.n_timesteps,
                         arena.depth,
@@ -2416,17 +2969,50 @@ class WholeEulerCFMGraphWrapper:
                         arena.head_dim,
                     )
                     # The row's old cache was copied into the arena by ``fill``.
-                    old = att_rows[start + row] if att_rows is not None else None
+                    if isinstance(old, SegmentedAttCache) or (
+                        segment_att_rows
+                        and keep is not None
+                        and old is not None
+                        and old.shape[5] == keep[0]
+                        and old.dtype == self.att_cache_dtype
+                        and _resized_frame_view(old, keep[0]) is not None
+                        and _resized_frame_view(old, keep[0] + 1) is None
+                    ):
+                        if "segmented_att_rows" not in self._stats:
+                            logger.info(
+                                "Whole-Euler segmented cache first hit: %s old frames, %s new frames",
+                                old.shape[5],
+                                row_lengths[start + row],
+                            )
+                        request_att.append(
+                            SegmentedAttCache.from_replay(
+                                old,
+                                att_src[:, :, :, :, row],
+                                row_segments,
+                                row_lengths[start + row],
+                                query_cap,
+                                max_copy_bytes=self.segmented_att_copy_max_bytes,
+                            )
+                        )
+                        self._stats["segmented_att_rows"] = self._stats.get("segmented_att_rows", 0) + 1
+                        continue
                     request = None
                     if old is not None and old.dtype == self.att_cache_dtype and owners[old.data_ptr()] == 1:
                         request = _resized_frame_view(old, shape[5])
+                    reused = request is not None
                     if request is None:
                         # Room for the steady length, so the cache grows into it in place.
-                        room = max(shape[5], sum(keep) if keep is not None else 0)
+                        room = shape[5] if prompt_rows else max(shape[5], sum(keep) if keep is not None else 0)
                         request = torch.empty(
                             (*shape[:5], room, shape[6]), device=x.device, dtype=self.att_cache_dtype
                         )[..., : shape[5], :]
-                    _copy_frame_segments(request, att_src[:, :, :, :, row], row_segments)
+                    _copy_frame_segments(
+                        request,
+                        att_src[:, :, :, :, row],
+                        row_segments,
+                        max_copy_bytes=self.att_copy_max_bytes,
+                        old_history_start=cap if reused and x.is_cuda else None,
+                    )
                     request_att.append(request)
             start = stop
 

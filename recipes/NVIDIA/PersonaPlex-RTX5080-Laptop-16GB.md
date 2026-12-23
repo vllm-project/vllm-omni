@@ -9,7 +9,7 @@
   inner-monologue text out, in 80 ms lockstep, with per-session voice and
   persona control.
 - Mode: Live duplex WebSocket serving through the unified duplex stack
-  (`/v1/realtime?duplex=1`, alias `/v1/duplex`)
+  (`/v1/realtime?duplex=1`)
 - Hardware: 1x NVIDIA GeForce RTX 5080 Laptop GPU, 16 GB (16303 MiB visible),
   Ubuntu 24.04 on WSL2
 - Maintainer: [`@ziyuanLi-alex`](https://github.com/ziyuanLi-alex)

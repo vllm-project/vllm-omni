@@ -15,7 +15,7 @@ from .install import SPATIAL_LEVEL_ATTR
 
 
 class WanFamilyVaeFastPath:
-    """Every VAE with a registered :class:`~.families.WanVaeFamily`, on CUDA and XPU."""
+    """Every VAE with a registered :class:`~.families.WanVaeFamily`, on CUDA, XPU and MUSA."""
 
     name = "wan_family"
 
@@ -24,7 +24,7 @@ class WanFamilyVaeFastPath:
 
     def supported(self, ctx: VaeFastPathContext) -> bool:
         platform = ctx.platform
-        return platform is not None and bool(platform.is_cuda() or platform.is_xpu())
+        return platform is not None and bool(platform.is_cuda() or platform.is_xpu() or platform.is_musa())
 
     def install(self, vae: nn.Module, component: str, level: str, ctx: VaeFastPathContext):
         # Resolved through the package at call time, so the installers stay patchable there.

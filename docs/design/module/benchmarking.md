@@ -16,6 +16,7 @@ depends_on:
 validation_paths:
   - tests/benchmarks/**
   - tests/dfx/perf/**
+  - tests/entrypoints/test_bench_startup.py
 upstream_refs:
   - vllm.benchmarks
 last_reviewed: 2026-07-16
@@ -47,10 +48,51 @@ outputs before using timings as performance evidence.
 Test workload parsing and metric calculations with deterministic fixtures. Do
 not compare materially different workloads or runtime settings.
 
+The DFX Omni runner resolves model IDs through ModelScope when vLLM's
+`VLLM_USE_MODELSCOPE` setting is enabled. It forwards the requested revision and
+`HF_HUB_OFFLINE` policy to ModelScope's snapshot resolver, so offline runs reuse
+that backend's cache instead of querying the Hugging Face cache. Subfolder model
+paths retain their suffix and filter the selected snapshot. Existing local model
+directories and explicit MiniMax model-path overrides take precedence. When
+ModelScope is disabled, the existing Hugging Face resolution behavior is retained.
+
+The WAN2.2 NPU job uses the image's ModelScope SDK and resolves the preloaded
+checkpoint offline. ModelScope 1.37.1 needs writable cache metadata even for an
+offline lookup. The custom dataset repeats SGLang's fixed text prompt and skips
+client tokenizer initialization, so the job needs no separate GPT-2 snapshot.
+The server still uses the checkpoint's own tokenizer.
+
 The DFX Omni runner validates the local Silero backend before model startup
 when an enabled workload requires `server_vad`. This CPU preflight uses the
 effective deploy configuration, including inherited VAD model paths. It does
 not create the model engine or a duplex session.
+
+HunyuanImage distilled performance cases on A3 share the GPU workload
+JSONs and DFX Omni runner. The four-device layouts are AR TP2 plus DiT SP2
+(EP2, VAE patch2, image edits, concurrency 1/16), and standalone DiT SP4
+(EP4, VAE patch4, image generation, concurrency 1/4).
+DiT uses `quantization_config: {method: int8, quantize_experts: true}` for
+online INT8 routed experts and supported dense linears. Unsupported wide
+linear shards retain the existing BF16 fallback. HunyuanImage3 AR uses
+`quantization_config: {moe: {weight: int8_per_channel_static}}` to quantize
+routed experts and keep its dense linears in BF16.
+VAE tiling is enabled.
+The A3 image-edit case enables `custom_ensure_client_side_data` so the shared
+dataset loader fetches the input image and encodes it as a PNG data URL before
+warmup and measurement. Requests reuse that payload instead of asking the
+server to download the remote image for every request. The image-edit backend
+uploads fully inlined images as multipart image files, avoiding the server's
+size limit for ordinary text fields. Mixed HTTP/inline image references retain
+URL fields to preserve their order; their existing text-field limit remains.
+Initial dataset preparation still requires access to the image source.
+Two excluded warmups precede the fixed eight-step, guidance-2.5, seed-42
+workloads. The A3 DiT SP4 case checks its baseline calibrated from
+[NPU CI build #13654](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/13654).
+The A3 AR plus DiT case checks its baseline calibrated from
+[NPU CI build #13665](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/13665),
+which completed all 16 C1 and 96 C16 measured requests without failures.
+Both are independent of the GPU FP8 and legacy chat-client baselines.
+The legacy diffusion runner remains available for other models.
 
 The Realtime benchmark probe lives in `vllm_omni.clients.realtime` and reuses
 the public duplex event collector. Benchmark modules import client libraries
@@ -58,10 +100,34 @@ only when executing a workload, keeping the server CLI import graph free of
 client code. Metrics consume the collected events directly without a replay
 copy.
 
+Omni-DuplexEval server VAD reports per-reply `real_time_factor` from client
+PCM arrival times. The interval starts at the first nonempty packet and ends
+at the last. Its denominator excludes the last packet. Percentiles pool
+measurable replies across successful sessions, with coverage reported alongside.
+
 The probe's PCM/video streaming uses the public client's native unit boundaries:
 the first frame accompanies the 1000 ms reservation, then each subsequent
 1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside
 Stage 0; clients do not delay the first camera frame to 1030 ms.
+
+With `extra_body.unit_receipts=true`, Omni-DuplexEval keeps the default
+clock and commit path. Each client audio unit is timed from the send that
+completes its input to delivery of `input_audio_buffer.unit_done`. The final
+partial unit becomes ready when the commit and last packet have both been
+sent. Server-generated continuation units consume no client audio.
+
+The replay sends fixed-size packets except for the tail. With 80 ms
+packets and one-second model units, packets 13 and 25 complete the first
+two units. Count the clip before reserving the commit residual or sending
+drain padding. A missing completion counts as a miss.
+
+With `extra_body.clock=input`, Omni-DuplexEval sends one padded audio unit
+per append. The client times each unit from send completion to its processed
+receipt. Missing and late units count against the clip's expected unit count.
+Silence appended to drain the response is outside that count. If a session
+fails after its budget is known, the entire budget counts as missed once
+so that a dropped session cannot improve the rate. A late receipt counts
+as both completed and missed.
 
 The Realtime benchmark client treats `server_vad_unavailable` and
 `semantic_vad_unavailable` as terminal backend configuration errors. It stops
@@ -73,6 +139,17 @@ finalization. Ordinary transport retries and advisory errors keep their
 existing behavior.
 Request failures are logged with their cause, and the DFX assertion includes
 the completed count and the first recorded request error.
+
+For `/v1/images/generations`, a DFX benchmark can set `image_warmup_batches`
+to a list of prompt lists. Before the first concurrency above one, the runner
+sends each group concurrently and validates all its images before starting the
+next group. Warmup and measured requests use the same image parameters from
+`extra_body` or `extra-body`, including image size, step count and the number
+of outputs per prompt. A failed warmup stops the sweep. These requests are separate from
+the per-point `num_warmups` and the measured requests. The Qwen-Image-2.1
+single-GPU step sweep uses mixed-length and equal-length groups to exercise
+both padded and unpadded paths. Three requests per group leave two available
+to batch even if the scheduler admits the first request alone.
 
 For opted-in multi-stage serving diagnostics, DFX result JSON preserves one
 compact stage snapshot per measured request. The snapshot keeps generation,
@@ -87,19 +164,10 @@ matching baseline. Existing `--assert-baseline` callers retain their warning and
 skip behavior for missing calibration. Baselines are selected by runtime device
 labels; a pytest selection marker does not establish physical hardware identity.
 
-An opt-in baseline confirmation repeats only the configured request-rate or
-max-concurrency sweep point and metrics. Repeated attempts are internal
-evidence, not independent report rows:
-the runner replaces the first attempt's JSON with one canonical result whose
-configured metrics contain the confirmed median and whose
-`baseline_confirmation_result` records every attempt value, applied tolerance,
-and verdict. Retry
-JSON files are removed after consolidation, so nightly collection observes one
-result for one sweep point. Non-confirmed baseline metrics remain hard failures
-on every attempt at the standard tolerance. A confirmation policy may provide a
-scalar `tolerance` or one value per sweep point; that tolerance applies only to
-the configured metrics after their repeated values have been reduced to the
-confirmed median.
+In Buildkite, a DFX pytest run exits with status 42 when all reported failures
+are performance metrics exceeding baseline thresholds. Hardware steps using
+the shared retry policy and opted-in AMD nightly steps rerun the job up to twice
+for that status. Benchmark sweeps evaluate each point once per job.
 
 ## Qwen3-Omni dataset accuracy and performance
 
@@ -164,7 +232,11 @@ eight-chunk warmup; six attention-window chunks and the terminal chunk are
 excluded from steady cadence. Readiness does not inject an unrecorded full
 rollout. The 12 FPS playback target is a measurement basis, not an absolute
 acceptance gate. The H100 and A2 baselines come from recorded CI runs (latency
-x 1.10, throughput and FPS x 0.90).
+x 1.10, throughput and FPS x 0.90). The A2 eight-card case stores limits that
+already include their margin and sets `baseline_tolerance` to 0, so the runner
+does not add its default 10% to them. The comparison is inclusive at the limit.
+The eight-card nightly job is measurement-only for now and runs without
+`--assert-baseline`, while execution failures still fail it.
 
 `tests/e2e/accuracy/lingbot_world` contains three independent numerical, WBench
 and VBench tests. Each CI run captures one candidate server

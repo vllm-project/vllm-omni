@@ -7,11 +7,9 @@ Source <https://github.com/vllm-project/vllm-omni/tree/main/examples/offline_inf
 Use `--deploy-config` for deployment overrides such as stage memory allocation.
 See the [pipeline and deploy configuration documentation](https://docs.vllm.ai/projects/vllm-omni/en/latest/configuration/stage_configs/).
 
-For experimental DFlash Thinker decoding, follow the
-[DFlash configuration requirements and limitations](../online_serving/qwen3_omni.md#experimental-dflash-thinker-decoding).
-They also apply to offline inference: use MRv1 with Thinker prefix caching
-disabled, and run both Thinker and drafter eagerly for speech output.
-CUDA Graph DFlash speech is outside the supported scope.
+Offline DFlash speech uses MRv2 with Thinker prefix caching disabled and
+both the Thinker and drafter running eagerly. See the
+[DFlash configuration requirements and validation limits](../online_serving/qwen3_omni.md#dflash-thinker-decoding).
 
 ## Run examples
 
@@ -54,7 +52,7 @@ bash run_single_prompt_tp.sh
 If you want to control output modalities, e.g. only output text, you can run the command below:
 
 ```bash
-python end2end.py --output-wav output_audio \
+python end2end.py --output-dir output_audio \
                   --query-type use_audio \
                   --modalities text
 ```
@@ -74,7 +72,7 @@ python end2end.py --query-type use_image --image-path /path/to/image.jpg
 python end2end.py --query-type use_audio --audio-path /path/to/audio.wav
 
 # Combine multiple local media files
-python end2end.py --query-type mixed_modalities \
+python end2end.py --query-type use_mixed_modalities \
     --video-path /path/to/video.mp4 \
     --image-path /path/to/image.jpg \
     --audio-path /path/to/audio.wav
@@ -86,8 +84,9 @@ If media file paths are not provided, the script will use default assets. Suppor
 - `use_image`: Image input
 - `use_audio`: Audio input
 - `text`: Text-only query
-- `multi_audios`: Multiple audio inputs
-- `mixed_modalities`: Combination of video, image, and audio inputs
+- `use_multi_audios`: Two audio clips. Use `--audio-path` to replace the first clip.
+- `use_mixed_modalities`: Combination of video, image, and audio inputs
+- `use_audio_in_video`: Video frames and the audio track from the same video
 
 ### Async-chunk (offline)
 

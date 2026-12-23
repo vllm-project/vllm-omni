@@ -13,6 +13,7 @@ from vllm_omni.diffusion.attention.selector import get_attn_backend_for_capabili
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, OmniDiffusionConfig
 from vllm_omni.diffusion.models.qwen_image import qwen_image_transformer as qwen
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -72,7 +73,7 @@ def test_torch_sdpa_resolves_to_reference_backend_name():
     assert backend.get_name() == "SDPA"
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("bias", [False, True])
 @torch.inference_mode()
@@ -100,7 +101,7 @@ def test_reference_text_qkv_cuda_preserves_provider_and_loaded_partitions(single
         torch.testing.assert_close(actual, packed, rtol=0, atol=0)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("reference_eager", [False, True])
 def test_qwen_reference_gate_uses_resolved_sdpa(single_rank, reference_eager):
     config = OmniDiffusionConfig(
@@ -118,7 +119,10 @@ def test_qwen_reference_gate_uses_resolved_sdpa(single_rank, reference_eager):
         )
 
     assert attention.attn.attn_backend.get_name() == "SDPA"
-    assert attention.reference_precision is reference_eager
-    expected_method = qwen._ReferenceTextQKVMethod if reference_eager else linear.UnquantizedLinearMethod
+    # Reference precision is CUDA-only: on MI325X it lowers Qwen-Image's match to
+    # Diffusers (SSIM 0.983 -> 0.976, PSNR 32.1 -> 30.7 dB), so ROCm keeps it off.
+    expected = reference_eager and current_omni_platform.is_cuda()
+    assert attention.reference_precision is expected
+    expected_method = qwen._ReferenceTextQKVMethod if expected else linear.UnquantizedLinearMethod
     assert type(attention.add_kv_proj.quant_method) is expected_method
     assert type(attention.to_qkv.quant_method) is linear.UnquantizedLinearMethod

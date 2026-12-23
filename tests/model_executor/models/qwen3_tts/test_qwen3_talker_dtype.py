@@ -37,7 +37,6 @@ _PATCHED_NAMES = [
     "get_speaker_cache",
     "maybe_prefix",
     "talker_first_audio_enabled",
-    "_qwen3_tts_gpu_resident_buffer_keys",
 ]
 
 
@@ -60,12 +59,11 @@ def _make_vllm_config(dtype: torch.dtype):
         ),
         dtype=dtype,
         silence_ban_frames=0,
-        use_v2_model_runner=False,
         subtalker_sampling_params=None,
     )
     return SimpleNamespace(
         model_config=model_config,
-        compilation_config=SimpleNamespace(static_forward_context=None),
+        compilation_config=SimpleNamespace(static_forward_context=None, cudagraph_capture_sizes=None),
         scheduler_config=SimpleNamespace(max_num_seqs=1),
         quant_config=None,
     )

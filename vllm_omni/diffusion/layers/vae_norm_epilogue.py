@@ -43,8 +43,7 @@ from vllm.triton_utils import HAS_TRITON, tl, tldevice, triton
 from vllm_omni.diffusion.distributed.autoencoders.wan_spatial_context import in_multi_gpu_spatial_decode
 from vllm_omni.platforms import current_omni_platform
 
-# Devices whose Triton backend runs the fused kernels: NVIDIA (CUDA) and Intel (XPU) GPUs.
-KERNEL_DEVICE_TYPES = frozenset({"cuda", "xpu"})
+KERNEL_DEVICE_TYPES = frozenset({"cuda", "xpu", "musa"})
 
 
 def on_kernel_device(x: torch.Tensor) -> bool:

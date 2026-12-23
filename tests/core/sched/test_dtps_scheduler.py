@@ -773,12 +773,18 @@ class TestDeployConfigWiring:
         model_config = OmniStageModelConfig(**_config_kwargs(engine_model))
         assert model_config.dit_load_aware_config == dtps_pair
 
-    def test_reserved_deploy_fields_roundtrip(self):
+    def test_reserved_deploy_fields_roundtrip(self, monkeypatch):
         """Class guard: every reserved StageDeployConfig field must survive
         _parse_stage_deploy via its explicit parse (reserved fields are
-        excluded from the generic _STAGE_DEPLOY_FIELDS copy)."""
+        excluded from the generic _STAGE_DEPLOY_FIELDS copy). The retired
+        ``model_runner`` selector is ignored, not forwarded to the engine."""
+        from vllm_omni.config import stage_config as stage_config_module
         from vllm_omni.config.stage_config import _parse_stage_deploy
 
+        warnings_seen: list[str] = []
+        monkeypatch.setattr(
+            stage_config_module.logger, "warning_once", lambda msg, *args, **_: warnings_seen.append(msg % args)
+        )
         sd = _parse_stage_deploy(
             {
                 "stage_id": 0,
@@ -788,8 +794,10 @@ class TestDeployConfigWiring:
             }
         )
         assert sd.async_chunk is False
-        assert sd.model_runner == "v1"
         assert sd.dit_load_aware is True
+        assert not hasattr(sd, "model_runner")
+        assert "model_runner" not in sd.engine_extras
+        assert any("retired `model_runner`" in message for message in warnings_seen)
 
 
 # ---------------------------------------------------------------------------
@@ -820,7 +828,6 @@ def _make_finish_hook_scheduler(
     sched.finished_req_ids = set()
     sched.finished_req_ids_dict = None
     sched._new_prompt_len_snapshot = {}
-    sched._finished_req_output_token_ids = {}
     sched.num_spec_tokens = 0
     sched.chunk_transfer_adapter = None
     sched._should_transfer_kv_for_request = lambda request_id: kv_transfer

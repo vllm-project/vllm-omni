@@ -8,6 +8,7 @@ from typing import Any, Literal, Protocol
 
 from PIL import Image
 
+from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
 from vllm_omni.model_executor.stage_input_processors.glm_image import (
     compute_max_tokens as glm_image_ar_max_tokens,
 )
@@ -28,9 +29,17 @@ from vllm_omni.model_extras.cosmos3 import (
     COSMOS3_EXTRA_OUTPUT_PARAMS,
     COSMOS3_MULTIVIEW_EXTRA_BODY_PARAMS,
 )
+from vllm_omni.model_extras.cosmos3_nano_sim_auto import (
+    COSMOS3_NANO_SIM_AUTO_EXTRA_BODY_PARAMS,
+    COSMOS3_NANO_SIM_AUTO_EXTRA_OUTPUT_PARAMS,
+)
 from vllm_omni.model_extras.cosmos3_nano_sim_bimanual import (
     COSMOS3_NANO_SIM_BIMANUAL_EXTRA_BODY_PARAMS,
     COSMOS3_NANO_SIM_BIMANUAL_EXTRA_OUTPUT_PARAMS,
+)
+from vllm_omni.model_extras.cosmos3_nano_sim_transfer import (
+    COSMOS3_NANO_SIM_TRANSFER_EXTRA_BODY_PARAMS,
+    COSMOS3_NANO_SIM_TRANSFER_EXTRA_OUTPUT_PARAMS,
 )
 from vllm_omni.model_extras.helios import (
     HELIOS_EXTRA_BODY_PARAMS,
@@ -49,6 +58,7 @@ from vllm_omni.model_extras.hunyuan_image3 import (
     validate_ar_tokenizer as validate_hunyuan_image3_ar_tokenizer,
 )
 from vllm_omni.model_extras.hy_nomas import HY_NOMAS_EXTRA_BODY_PARAMS, get_hy_nomas_video_generation_defaults
+from vllm_omni.model_extras.invoker_render import invoker_render_proxy_stream_spec
 from vllm_omni.model_extras.kandinsky6 import (
     KANDINSKY6_EXTRA_BODY_PARAMS,
     KANDINSKY6_EXTRA_OUTPUT_PARAMS,
@@ -103,7 +113,10 @@ from vllm_omni.model_extras.ming_image import (
     build_text_to_image_prompt as build_ming_image_text_to_image_prompt,
 )
 from vllm_omni.model_extras.minimax_h3 import minimax_h3_transformer_subfolder
-from vllm_omni.model_extras.pan2 import get_pan2_video_generation_defaults
+from vllm_omni.model_extras.pan2 import (
+    get_pan2_checkpoint_video_generation_defaults,
+    get_pan2_video_generation_defaults,
+)
 from vllm_omni.model_extras.qwen_image_21 import (
     QWEN_IMAGE_21_EXTRA_BODY_PARAMS,
 )
@@ -267,6 +280,14 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "extra_body_params": COSMOS3_NANO_SIM_BIMANUAL_EXTRA_BODY_PARAMS,
         "extra_output_params": COSMOS3_NANO_SIM_BIMANUAL_EXTRA_OUTPUT_PARAMS,
     },
+    "Cosmos3NanoSimTransferPipeline": {
+        "extra_body_params": COSMOS3_NANO_SIM_TRANSFER_EXTRA_BODY_PARAMS,
+        "extra_output_params": COSMOS3_NANO_SIM_TRANSFER_EXTRA_OUTPUT_PARAMS,
+    },
+    "Cosmos3NanoSimAutoPipeline": {
+        "extra_body_params": COSMOS3_NANO_SIM_AUTO_EXTRA_BODY_PARAMS,
+        "extra_output_params": COSMOS3_NANO_SIM_AUTO_EXTRA_OUTPUT_PARAMS,
+    },
     "Magi2Pipeline": {
         "extra_body_params": MAGI2_EXTRA_BODY_PARAMS,
         "extra_output_params": MAGI2_EXTRA_OUTPUT_PARAMS,
@@ -295,6 +316,10 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         # forward() returns uint8 frames already; declared for completeness.
         "output_tensor_range": "zero_to_one",
     },
+    "InvokerRenderPipeline": {
+        "reference_image_size_resolver": _always_preserve_reference_image_size,
+        "proxy_stream_spec_resolver": invoker_render_proxy_stream_spec,
+    },
     "HeliosPyramidPipeline": {
         "extra_body_params": HELIOS_EXTRA_BODY_PARAMS,
         "extra_output_params": HELIOS_EXTRA_OUTPUT_PARAMS,
@@ -315,10 +340,28 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
             "MiniMaxH3ModularPipeline",
         )
     },
+    # TaoMate-R1 resizes each ordered reference to a 2048-pixel short edge itself.
+    "TaoMateR1Pipeline": {
+        "reference_image_size_resolver": _always_preserve_reference_image_size,
+    },
+    "RegenerateH3Pipeline": {
+        "video_generation_defaults_builder": lambda _: VideoGenerationDefaults(
+            width=1344,
+            height=768,
+            num_frames=124,
+            num_inference_steps=3,
+            fps=24.0,
+            flow_shift=12.0,
+            dimension_multiple=32,
+            output="regenerate-ic.mp4",
+            default_negative_prompt=None,
+        ),
+    },
     # PAN 2 scales and center crops the first frame to the requested size itself.
     "PAN2ModularPipeline": {
         "reference_image_size_resolver": _always_preserve_reference_image_size,
         "video_generation_defaults_builder": get_pan2_video_generation_defaults,
+        "checkpoint_video_generation_defaults_builder": get_pan2_checkpoint_video_generation_defaults,
     },
     **{
         model_class_name: {
@@ -457,11 +500,20 @@ def get_extra_output_params(model_class_name: str | None) -> frozenset[str]:
 def get_video_generation_defaults(
     model_class_name: str | None,
     extra_body: Mapping[str, Any] | None = None,
+    model: str | None = None,
+    revision: str | None = None,
 ) -> VideoGenerationDefaults | None:
-    """Return model-owned defaults for the shared video examples, if declared."""
+    """Return model-owned defaults for the shared video examples, if declared.
+
+    Given the served ``model`` (and ``revision``), a pipeline class whose checkpoints differ in their defaults
+    declares a ``checkpoint_video_generation_defaults_builder`` that reads them from the checkpoint.
+    """
     spec = _get_spec(model_class_name)
     if spec is None:
         return None
+    checkpoint_builder = spec.get("checkpoint_video_generation_defaults_builder")
+    if checkpoint_builder is not None and model is not None:
+        return checkpoint_builder(extra_body, model, revision)
     builder = spec.get("video_generation_defaults_builder")
     return builder(extra_body) if builder is not None else None
 
@@ -490,6 +542,11 @@ def get_transformer_config_subfolder(
         spec.get("transformer_config_subfolder_resolver") if spec else None
     )
     return resolver(model=model, revision=revision) if resolver else "transformer"
+
+
+def get_proxy_stream_spec_resolver(model_class_name: str | None) -> Callable[[str], ProxyStreamSpec] | None:
+    spec = _get_spec(model_class_name)
+    return spec.get("proxy_stream_spec_resolver") if spec else None
 
 
 def should_preserve_reference_image_size(

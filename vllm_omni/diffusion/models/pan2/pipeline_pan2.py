@@ -24,14 +24,17 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
 from vllm_omni.diffusion.cache.cachedit import CacheDiTBackend, CacheDiTRequestSpec, RequestScopedCacheDiTRuntime
-from vllm_omni.diffusion.data import DiffusionCacheConfig, DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import AttentionSpec, DiffusionCacheConfig, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
-from vllm_omni.diffusion.models.pan2.pan2_transformer import PAN2Transformer3DModel
+from vllm_omni.diffusion.models.minimax_h3.pdd import PDD_STEPS
+from vllm_omni.diffusion.models.pan2.fastpan2 import FASTPAN2_STEPS, FastPAN2Contract, load_fastpan2_contract
+from vllm_omni.diffusion.models.pan2.pan2_transformer import PAN2_JOINT_ATTENTION_ROLE, PAN2Transformer3DModel
+from vllm_omni.diffusion.models.pan2.vsa2_attention import PAN2VSA2Impl
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin, _is_rank_zero
 from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
@@ -238,11 +241,13 @@ def get_pan2_pre_process_func(
 
     patch_size = od_config.tf_model_config.get("patch_size") or (1, 2, 2)
     spatial_multiple = PAN2_VAE_SCALE_FACTOR_SPATIAL * patch_size[1]
+    fastpan2 = load_fastpan2_contract(od_config.model, od_config.revision)
 
     def pre_process_func(request: OmniDiffusionRequest) -> OmniDiffusionRequest:
         # Reject unsupported requests here, in the engine process: an OmniClientError raised in `forward` on the
         # workers reaches the client as a 500 under the multi-process executor, which drops its 4xx status.
-        _check_pan2_request(request.sampling_params, request.prompt, spatial_multiple)
+        student = None if request.is_dummy_run() else fastpan2
+        _check_pan2_request(request.sampling_params, request.prompt, spatial_multiple, student)
         if is_guardrails_enabled(od_config, request.sampling_params):
             prompt = request.prompt
             _check_text_safety(prompt if isinstance(prompt, str) else prompt.get("prompt") or "")
@@ -451,12 +456,41 @@ def _resolve_pan2_num_outputs(sampling_params: OmniDiffusionSamplingParams) -> i
     return value
 
 
+def _check_fastpan2_request(
+    sampling_params: OmniDiffusionSamplingParams, prompt: OmniPromptType, fastpan2: FastPAN2Contract
+) -> None:
+    """Reject sampler settings a FastPAN2 student cannot run: it samples 1 to 32 unguided forwards.
+
+    Eight forwards (the default) run the trained partition; other counts run FastVideo's balanced partition of the
+    same 32-interval grid.
+    """
+    steps = sampling_params.num_inference_steps
+    if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= PDD_STEPS):
+        raise OmniClientError(
+            f"FastPAN2 runs 1 to {PDD_STEPS} transformer forwards ({FASTPAN2_STEPS} by default); "
+            f"got num_inference_steps={steps!r}."
+        )
+    if sampling_params.guidance_scale_provided and sampling_params.guidance_scale != 1.0:
+        raise OmniClientError(
+            f"FastPAN2 samples without classifier-free guidance; got guidance_scale={sampling_params.guidance_scale}. "
+            "Leave it unset or pass 1.0."
+        )
+    if isinstance(prompt, dict) and prompt.get("negative_prompt"):
+        raise OmniClientError("FastPAN2 samples without classifier-free guidance and takes no negative prompt.")
+    flow_shift = (sampling_params.extra_args or {}).get("flow_shift")
+    if flow_shift is not None and flow_shift != fastpan2.shift:
+        raise OmniClientError(
+            f"FastPAN2 was distilled at flow shift {fastpan2.shift:g}; got flow_shift={flow_shift!r}."
+        )
+
+
 def _check_pan2_request(
     sampling_params: OmniDiffusionSamplingParams,
     prompt: OmniPromptType,
     spatial_multiple: int,
+    fastpan2: FastPAN2Contract | None = None,
 ) -> None:
-    """Reject the inputs PAN 2 does not support."""
+    """Reject the inputs PAN 2 (or, with ``fastpan2``, its FastPAN2 student) does not support."""
     height, width, num_frames = sampling_params.height, sampling_params.width, sampling_params.num_frames
     if (height is not None and height % spatial_multiple != 0) or (width is not None and width % spatial_multiple != 0):
         raise OmniClientError(
@@ -485,6 +519,40 @@ def _check_pan2_request(
     if isinstance(image, list) and len(image) != 1:
         raise OmniClientError(f"PAN 2 conditions on a single first frame, got {len(image)} images.")
     _resolve_pan2_num_outputs(sampling_params)
+    if fastpan2 is not None:
+        _check_fastpan2_request(sampling_params, prompt, fastpan2)
+
+
+def _select_fastpan2_attention(od_config: OmniDiffusionConfig) -> None:
+    """Run the student's joint attention on ``FASTVIDEO_VSA`` (VSA2) unless the server configured that role itself.
+
+    A configured backend, for the role, its ``self`` category or the default, is kept; if it is not
+    ``FASTVIDEO_VSA``, ``_check_fastpan2_deployment`` refuses it. The text refiner keeps its own resolution.
+    """
+    attention_config = od_config.diffusion_attention_config
+    spec, _ = attention_config.resolve_with_source(PAN2_JOINT_ATTENTION_ROLE, "self")
+    if spec is None:
+        attention_config.per_role[PAN2_JOINT_ATTENTION_ROLE] = AttentionSpec(backend="FASTVIDEO_VSA")
+
+
+def _check_fastpan2_deployment(od_config: OmniDiffusionConfig, transformer: PAN2Transformer3DModel) -> None:
+    """Refuse server settings the FastPAN2 student cannot run under, before any request reaches it."""
+    if not current_omni_platform.is_cuda():
+        raise ValueError("FastPAN2's VSA2 attention runs on CUDA GPUs only.")
+    if od_config.parallel_config.cfg_parallel_size > 1:
+        raise ValueError("FastPAN2 samples without classifier-free guidance; serve it without CFG parallelism.")
+    if (od_config.cache_backend or "none") != "none":
+        raise ValueError(
+            "FastPAN2 runs eight distilled forwards with nothing to cache; serve it without a cache backend."
+        )
+    if not all(isinstance(block.attn.attn.attention, PAN2VSA2Impl) for block in transformer.transformer_blocks):
+        raise ValueError(
+            "FastPAN2 was distilled for VSA2 sparse attention at 90% sparsity; any other backend would run it as dense "
+            "attention. FastPAN2 selects FASTVIDEO_VSA by itself: drop the attention backend override, or set it to "
+            "FASTVIDEO_VSA."
+        )
+    if any(block.attn.attn.attention.precision != "bf16" for block in transformer.transformer_blocks):
+        raise ValueError("FastPAN2's VSA2 attention runs in bf16; serve it without the FASTVIDEO_VSA sage precision.")
 
 
 class PAN2Pipeline(
@@ -557,11 +625,24 @@ class PAN2Pipeline(
             self.scheduler._shift = od_config.flow_shift
         # The flow shift of the requests that do not set their own `flow_shift`.
         self.default_flow_shift = self.scheduler.shift
+        self.fastpan2 = load_fastpan2_contract(model, revision)
+        if self.fastpan2 is not None and self.default_flow_shift != self.fastpan2.shift:
+            raise ValueError(
+                f"FastPAN2 was distilled at flow shift {self.fastpan2.shift:g}; "
+                f"this server sets {self.default_flow_shift:g}."
+            )
 
+        if self.fastpan2 is not None:
+            _select_fastpan2_attention(od_config)
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, PAN2Transformer3DModel)
         self.transformer = PAN2Transformer3DModel(
-            od_config=od_config, quant_config=od_config.quantization_config, **transformer_kwargs
+            od_config=od_config,
+            quant_config=od_config.quantization_config,
+            fastpan2=self.fastpan2,
+            **transformer_kwargs,
         )
+        if self.fastpan2 is not None:
+            _check_fastpan2_deployment(od_config, self.transformer)
         # Cache-DiT tells the CFG branches apart by counting transformer calls in pairs, which only holds when the
         # branches run as two calls on the same rank. CFG parallelism makes one call per step on each rank.
         self.sequential_cfg_branches = od_config.parallel_config.cfg_parallel_size == 1
@@ -733,7 +814,9 @@ class PAN2Pipeline(
         sampling_params = req.sampling_params
         prompt_data = req.prompts[0]
         spatial_multiple = self.vae_scale_factor_spatial * self.transformer.patch_size[1]
-        _check_pan2_request(sampling_params, prompt_data, spatial_multiple)
+        _check_pan2_request(
+            sampling_params, prompt_data, spatial_multiple, None if req.is_dummy_run() else self.fastpan2
+        )
         num_outputs = _resolve_pan2_num_outputs(sampling_params)
         if isinstance(prompt_data, str):
             prompt, negative_prompt, multi_modal_data = prompt_data, None, {}
@@ -757,6 +840,8 @@ class PAN2Pipeline(
         num_frames = resolve_video_num_frames(
             sampling_params.num_frames, default_num_frames=num_frames, is_dummy_run=req.is_dummy_run()
         )
+        if self.fastpan2 is not None:
+            num_inference_steps, guidance_scale = FASTPAN2_STEPS, 1.0
         num_steps = sampling_params.num_inference_steps or num_inference_steps
         if sampling_params.guidance_scale_provided:
             guidance_scale = sampling_params.guidance_scale
@@ -809,8 +894,90 @@ class PAN2Pipeline(
         )
         condition_latents = self.prepare_condition_latents(latents, image, height, width).to(dtype)
 
-        # PAN 2 samples on uniformly spaced sigmas from 1 down to (excluding) 0; the scheduler applies the shift, the
-        # request's `flow_shift` if it sets one.
+        if self.fastpan2 is not None:
+            latents = self._denoise_fastpan2(latents, condition_latents, prompt_embeds, dtype, num_steps)
+        else:
+            latents = self._denoise(
+                latents,
+                condition_latents,
+                prompt_embeds,
+                negative_prompt_embeds,
+                sampling_params,
+                num_steps=num_steps,
+                guidance_scale=guidance_scale,
+                do_cfg=do_cfg,
+            )
+
+        self._current_timestep = None
+        if current_omni_platform.is_available():
+            current_omni_platform.empty_cache()
+
+        return DiffusionOutput(
+            output=latents if output_type == "latent" else self._decode_videos(latents),
+            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+        )
+
+    def _decode_videos(self, latents: torch.Tensor) -> torch.Tensor:
+        """Decode one video at a time, so the VAE peak memory does not grow with the number of videos."""
+        latents_mean = torch.tensor(self.vae.config.latents_mean).view(1, -1, 1, 1, 1).to(latents)
+        latents_std = torch.tensor(self.vae.config.latents_std).view(1, -1, 1, 1, 1).to(latents)
+        latents = (latents * latents_std + latents_mean).to(self.vae.dtype)
+        return torch.cat([self.vae.decode(video_latents, return_dict=False)[0] for video_latents in latents.split(1)])
+
+    def _denoise_fastpan2(
+        self,
+        latents: torch.Tensor,
+        condition_latents: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        dtype: torch.dtype,
+        num_steps: int,
+    ) -> torch.Tensor:
+        """FastPAN2's sampler, FastVideo's ``PAN2PDDDenoisingStage``: ``num_steps`` unguided forwards on the PDD grid.
+
+        The fp32 state starts as the noise scaled to the first node's sigma. Each forward fuses its block's heads into
+        their weighted mean velocity, and the state advances by the block's total sigma increment. Eight steps run the
+        trained partition; other counts run FastVideo's balanced partition of the grid.
+        """
+        fastpan2 = self.fastpan2
+        assert fastpan2 is not None
+        partition = fastpan2.partition(num_steps)
+        state = latents * fastpan2.initial_sigma
+        self._num_timesteps = num_steps
+        with self._resident_dit_layers_on_device(), self.progress_bar(total=num_steps) as pbar:
+            for step in range(num_steps):
+                timestep = torch.full(
+                    (state.shape[0],), fastpan2.timestep(partition, step), device=state.device, dtype=torch.float32
+                )
+                self._current_timestep = timestep[0]
+                velocity = self.transformer(
+                    hidden_states=torch.cat([state.to(dtype), condition_latents], dim=1),
+                    timestep=timestep,
+                    encoder_hidden_states=prompt_embeds,
+                    pdd_step=step,
+                    pdd_partition=partition,
+                )
+                state = state + velocity.float() * fastpan2.increment(partition, step)
+                pbar.update()
+        return state
+
+    def _denoise(
+        self,
+        latents: torch.Tensor,
+        condition_latents: torch.Tensor,
+        prompt_embeds: torch.Tensor,
+        negative_prompt_embeds: torch.Tensor | None,
+        sampling_params: OmniDiffusionSamplingParams,
+        *,
+        num_steps: int,
+        guidance_scale: float,
+        do_cfg: bool,
+    ) -> torch.Tensor:
+        """PAN 2's guided flow-matching loop.
+
+        PAN 2 samples on uniformly spaced sigmas from 1 down to (excluding) 0; the scheduler applies the shift, the
+        request's ``flow_shift`` if it sets one.
+        """
+        device, dtype = latents.device, condition_latents.dtype
         flow_shift = (sampling_params.extra_args or {}).get("flow_shift")
         self.scheduler._shift = float(flow_shift) if flow_shift is not None else self.default_flow_shift
         sigmas = np.linspace(1.0, 0.0, num_steps + 1)[:-1]
@@ -843,26 +1010,7 @@ class PAN2Pipeline(
                 )
                 latents = self.scheduler_step_maybe_with_cfg(noise_pred.float(), t, latents, do_true_cfg=do_cfg)
                 pbar.update()
-
-        self._current_timestep = None
-        if current_omni_platform.is_available():
-            current_omni_platform.empty_cache()
-
-        if output_type == "latent":
-            output = latents
-        else:
-            latents_mean = torch.tensor(self.vae.config.latents_mean).view(1, -1, 1, 1, 1).to(latents)
-            latents_std = torch.tensor(self.vae.config.latents_std).view(1, -1, 1, 1, 1).to(latents)
-            latents = (latents * latents_std + latents_mean).to(self.vae.dtype)
-            # Decode one video at a time, so the VAE peak memory does not grow with the number of videos.
-            output = torch.cat(
-                [self.vae.decode(video_latents, return_dict=False)[0] for video_latents in latents.split(1)]
-            )
-
-        return DiffusionOutput(
-            output=output,
-            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
-        )
+        return latents
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return AutoWeightsLoader(self).load_weights(weights)

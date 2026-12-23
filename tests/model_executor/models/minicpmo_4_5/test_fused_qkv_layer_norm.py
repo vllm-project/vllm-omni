@@ -129,3 +129,20 @@ def test_slot_positions_scatter_kv(device: str, affine: bool) -> None:
         for slot in range(pool_frames):
             if slot not in seen[pool_row]:
                 assert torch.count_nonzero(pooled[:, pool_row, :, slot]) == 0
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_needs_accelerator)])
+def test_projection_bias_matches_explicit_packed_add(device):
+    torch.manual_seed(17)
+    n, frames, heads, dim = 2, 7, 2, 16
+    qkv = torch.randn(n, frames, 3 * heads * dim, device=device, dtype=torch.float16)
+    bias = torch.randn(3 * heads * dim, device=device, dtype=torch.float16)
+    q_norm = torch.nn.LayerNorm(dim, device=device, dtype=torch.float16)
+    k_norm = torch.nn.LayerNorm(dim, device=device, dtype=torch.float16)
+    kw = dict(num_heads=heads, head_dim=dim, q_norm=q_norm, k_norm=k_norm)
+    expected_kv = qkv.new_zeros((2, n, heads, frames, dim))
+    actual_kv = torch.zeros_like(expected_kv)
+    expected = qkv_head_layer_norm(qkv + bias, expected_kv, **kw)
+    actual = qkv_head_layer_norm(qkv, actual_kv, projection_bias=bias, **kw)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_kv, expected_kv)
