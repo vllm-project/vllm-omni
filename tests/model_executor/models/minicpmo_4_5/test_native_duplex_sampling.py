@@ -853,7 +853,7 @@ def test_early_listen_leaves_the_reference_rng_for_the_next_stochastic_step(seed
     assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))
 
 
-@pytest.mark.parametrize("case", ["accept", "reject", "stop", "capture", "decline", "partial_prefill"])
+@pytest.mark.parametrize("case", ["accept", "reject", "stop", "capture", "decline", "partial_prefill", "mixed_chat"])
 def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, case):
     import numpy as np
     from vllm.v1.worker.cpu.input_batch import get_num_sampled_and_rejected
@@ -898,6 +898,27 @@ def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, cas
     if case == "stop":
         logits[1, CHUNK_EOS] = 100
     verifier = sampling.DuplexDSparkVerifier(policy, None, 2)
+    if case == "mixed_chat":
+        from unittest.mock import Mock
+
+        mixed = batch(0, [])
+        mixed.req_ids = ["chat", "r"]
+        mixed.num_reqs = 2
+        mixed.idx_mapping_np = [1, 0]
+        mixed.num_computed_tokens_np = [4, 0]
+        mixed.num_scheduled_tokens = np.array([1, 1])
+        mixed.is_prefilling_np = [False, False]
+        stock = SimpleNamespace(sampled_token_ids=torch.tensor([[25], [25]]))
+        policy.base_sampler = Mock(req_states=policy.req_states, return_value=stock)
+        expected = target(logits[1:2].clone(), batch(0, [])).sampled_token_ids.item()
+        output = verifier(logits[:2], mixed)
+        assert output is stock
+        assert output.sampled_token_ids.tolist() == [[25], [expected]]
+        policy.base_sampler.assert_called_once()
+        mixed.num_draft_tokens = 1
+        with pytest.raises(RuntimeError, match="must not carry"):
+            verifier(logits, mixed)
+        return
     if case == "decline":
         policy.model._minicpmo45_native_duplex_token_ids_cache = {"unit_token_id": -1}
         with pytest.raises(RuntimeError, match="declined"):

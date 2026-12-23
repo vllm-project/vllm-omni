@@ -239,7 +239,11 @@ class DuplexDSparkVerifier:
         if not rows:
             return self.ordinary(logits, b, draft_logits)
         if len(rows) != b.num_reqs:
-            raise RuntimeError("Use a dedicated duplex endpoint for DSpark")
+            # Mixed batches have their drafts removed before scheduling. Keep
+            # native sampling for duplex rows and stock sampling for chat.
+            if not b.num_draft_tokens:
+                return policy(logits, b)
+            raise RuntimeError("Mixed duplex and chat batches must not carry DSpark drafts")
         offsets = b.cu_num_logits_np
         widths = offsets[1:] - offsets[:-1] - 1
         base = copy(b)

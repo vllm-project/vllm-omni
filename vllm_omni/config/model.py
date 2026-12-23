@@ -176,6 +176,7 @@ class OmniModelConfig(ModelConfig):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     # Stage-1 active stream slots; 0 keeps legacy chunk-level round-robin.
@@ -249,20 +250,6 @@ class OmniModelConfig(ModelConfig):
     @property
     def registry(self):
         return me_models.OmniModelRegistry
-
-    @property
-    def duplex_verifier_method(self) -> str | None:
-        """Draft method requiring homogeneous native/ordinary sampling batches."""
-        if (
-            self.model_stage == "llm"
-            and self.session_mode == "duplex"
-            and any(
-                arch in {"MiniCPMO45OmniForConditionalGeneration", "MiniCPMO45OmniLLMForConditionalGeneration"}
-                for arch in self.architectures
-            )
-        ):
-            return "dspark"
-        return None
 
     @property
     def architectures(self) -> list[str]:
