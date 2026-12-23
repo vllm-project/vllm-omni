@@ -344,6 +344,19 @@ verification is required for both CUDA worker drafts and Ascend scheduler
 drafts. On every platform, a batch containing native duplex requests drops
 its drafts before the scheduler accounts for the scheduled tokens.
 
+The MiniCPM-o 4.5 Ascend profile enables `ngram_single_token_graphs` by
+default. With MRv2, FA3, static seven-draft Ngram and `FULL_DECODE_ONLY`,
+the Thinker adds one-token decode graphs for 2, 4 and 8 requests when
+the verification plan covers those batch sizes. Native duplex and other
+draft-free decode steps can replay these graphs. Three requests pad to
+four and five through seven pad to eight. Width-eight verification keeps
+its own graphs, including the single-request graph with eight tokens.
+
+The extra captures can increase startup time and HBM use. Set
+`ngram_single_token_graphs: false` under NPU stage 0
+`engine_extras.additional_config` to restore the previous capture plan
+while keeping Ngram enabled. Other attention backends retain that plan.
+
 To disable Thinker Ngram, set `speculative_config: null` for stage 0 under
 `platforms.npu.stages` in a deploy overlay. Use `async_scheduling: true` there
 to restore asynchronous scheduling for ordinary decoding.

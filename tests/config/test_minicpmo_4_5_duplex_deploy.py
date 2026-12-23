@@ -340,10 +340,22 @@ def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
     assert thinker.yaml_engine_args["worker_cls"] == talker.yaml_engine_args["worker_cls"] == MINICPMO_NPU_AR_WORKER
     assert thinker.yaml_engine_args["additional_config"]["vision_resampler_max_frames"] == 16
+    assert thinker.yaml_engine_args["additional_config"]["ngram_single_token_graphs"] is True
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["code2wav_encoder_padded_flow_history"] == 416
     assert vocoder.yaml_engine_args["async_scheduling"] is False
+
+
+def test_npu_deploy_can_disable_ngram_single_token_graphs(monkeypatch, tmp_path) -> None:
+    stage = {"stage_id": 0, "engine_extras": {"additional_config": {"ngram_single_token_graphs": False}}}
+    profile = {"base_config": get_deploy_config_path(_DEPLOY), "platforms": {"npu": {"stages": [stage]}}}
+    path = tmp_path / "derived.yaml"
+    path.write_text(yaml.safe_dump(profile))
+    _, stages = _resolve_stages(monkeypatch, "npu", str(path))
+    thinker = stages[0].yaml_engine_args
+    assert thinker["additional_config"]["ngram_single_token_graphs"] is False
+    assert thinker["speculative_config"]["method"] == "ngram"
 
 
 @pytest.mark.parametrize(
