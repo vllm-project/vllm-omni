@@ -452,6 +452,27 @@ def test_enabled_encode_does_not_construct_a_complete_device_video(monkeypatch, 
     assert rows.shape == (8 * 4 * 5, 12)
 
 
+def test_legacy_preparation_takes_precedence_over_tile_streaming(monkeypatch):
+    vae, frames = _vae(), _frames()
+    monkeypatch.setenv("VLLM_OMNI_H3_VAE_STREAM_TILE", "1")
+    monkeypatch.setenv("VLLM_OMNI_VAE_ENCODE_LEGACY_PREP", "1")
+
+    def unexpected(*args):
+        pytest.fail("legacy preparation must bypass both streaming paths")
+
+    def encode_videos(videos, *, use_fp16_latent):
+        assert videos is frames
+        assert use_fp16_latent
+        return [torch.zeros(3, 8, 8, 10, dtype=torch.float16)]
+
+    vae._stream_encode_video_tiles = unexpected
+    vae._stream_prepare_video_tensor = unexpected
+    vae.model.encode_videos = encode_videos
+    rows, shape = vae.encode_video(frames)
+    assert shape == (8, 8, 10)
+    assert rows.shape == (8 * 4 * 5, 12)
+
+
 def test_enabled_encode_falls_back_to_whole_video_preparation(monkeypatch):
     vae, frames = _vae(), _frames()
     vae.model.stack_tiling = True

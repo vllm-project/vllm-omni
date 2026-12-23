@@ -1398,8 +1398,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         ratio = int(model.vae_ratio)
 
         def encode_clip(start: int) -> torch.Tensor | None:
-            # Gathered tiles can be views into one large buffer. Only the
-            # stitched clip should survive until the next encode and gather.
             tasks = []
             if local_error is None:
                 with local_work():
@@ -1435,8 +1433,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                         columns.append(value)
                     rows.append(torch.cat(columns, dim=-1))
                 return torch.cat(rows, dim=-2)
-            # A stitch failed after gather. Join the peers' next pre-gather
-            # agreement (or their final agreement for the last clip).
             should_fall_back()
             return None
 
@@ -1450,9 +1446,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             moments = torch.cat(clips, dim=2)
             if model.token_drop > 0:
                 moments = moments[:, :, : -int(model.token_drop)]
-            # Use the checkpoint's own posterior and scaling. A shallow copy
-            # shares the weights without patching a live model across requests.
-            # The native video branch reads ndim and delegates to encode_temporal.
             video = SimpleNamespace(ndim=5)
             consumed = False
 

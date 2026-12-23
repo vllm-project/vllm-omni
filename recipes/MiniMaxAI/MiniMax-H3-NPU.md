@@ -742,18 +742,15 @@ All participating ranks agree before entering the next gather and after
 sampling. On fallback, the ordinary path samples from the original seeded
 state. Collective communication errors propagate.
 
-On one Ascend 950DT, reference encoding for 124 frames at 1344×768 used
-4.99 GiB peak allocated with ordinary preparation and 3.40 GiB with tile
-streaming. Both runs peaked at 5.16 GiB reserved. Across four measured
-encodes per arm, average latency was 24.137 s and 24.298 s, respectively.
-Encoder rows matched bit for bit. A 37-frame, two-rank center-crop comparison
-also produced identical rows and lowered peak allocation by 125.35 MiB per
-rank. The 124-frame multi-rank case remains unverified.
+On eight Ascend 950DTs, encoding 124 frames at 1344×768 reduced peak
+allocated memory per rank from 5100 to 3460 MiB. Peak reserved memory stayed
+at 5278 MiB. The slowest rank averaged 3.640 s with streaming off and 3.661 s
+with it on. Conditioning matched bit for bit. The same input also matched
+on four ranks. On two ranks, native AllGather timed out on the ordinary
+path before the streaming run.
 
-The [validation archive](https://github.com/cflin27/ai-infra-skills/tree/d3024fd6f2473458a06715c9d4b6a60f76c9cd30/materials/prs/vllm-omni-11003-h3-stream-tile/review-2026-12-08-de416328)
-records both comparisons at tested revision `de416328` and includes the
-byte-identical output MP4s from one matched single-card Ref2VA request per
-arm at 1 NFE.
+[Tested revision](https://github.com/vllm-project/vllm-omni/commit/8b9abd7493ce47d8ed4e694c485256f33d69c7da) ·
+[Measurements and replay instructions](https://github.com/cflin27/ai-infra-skills/tree/8ffd16076d569ef24940f38bba69c89dfb4264e3/materials/prs/vllm-omni-h3-20261223)
 
 ## Known limitations
 
