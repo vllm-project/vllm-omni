@@ -614,31 +614,36 @@ def _conditioning_pipeline(monkeypatch, **topology):
     encoder.tokenizer = tokenize
     pipe.text_encoder.module = encoder
     pipe._text_encoder_weight_bytes = encoder.weight_storage_bytes()
-    pipe._init_parallel_groups(_topology_config(**topology))
+    pipe._init_conditioning(_topology_config(**topology))
     pipe.device_str = "cuda:0"
     pipe.dtype = torch.float32
-    pipe._dit_can_offload = True
-    pipe._dit_needs_restore = False
     pipe._offload_aux_after_use = True
     monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.empty_cache", Mock())
     return pipe, encoder, stagers[0]
 
 
 @pytest.mark.parametrize(
-    ("available", "failure", "can_offload", "expected"),
+    ("available", "failure", "topology", "expected"),
     [
-        pytest.param(28, None, True, "load positive negative release", id="tp1-fits"),
-        pytest.param(27, None, True, "cpu load positive negative release cuda:0", id="tp1-workspace"),
-        pytest.param(28, "load", True, "load cpu load positive negative release cuda:0", id="tp1-load-oom"),
+        pytest.param(28, None, {}, "load positive negative release", id="tp1-fits"),
+        pytest.param(27, None, {}, "cpu load positive negative release cuda:0", id="tp1-workspace"),
+        pytest.param(28, "load", {}, "load cpu load positive negative release cuda:0", id="tp1-load-oom"),
         pytest.param(
-            28, "encode", True, "load positive release cpu load positive negative release cuda:0", id="tp1-active-oom"
+            28, "encode", {}, "load positive release cpu load positive negative release cuda:0", id="tp1-active-oom"
         ),
-        pytest.param(0, None, False, "load positive negative release", id="managed-dit"),
+        pytest.param(0, None, {"use_hsdp": True}, "load positive negative release", id="hsdp"),
+        pytest.param(0, None, {"enable_layerwise_offload": True}, "load positive negative release", id="layerwise"),
+        pytest.param(
+            0,
+            None,
+            {"custom_pipeline_args": {"magi2_magi_cpu_offload": True}},
+            "load positive negative release",
+            id="magi-cpu-offload",
+        ),
     ],
 )
-def test_text_conditioning_placement_and_release_order(monkeypatch, available, failure, can_offload, expected):
-    pipe, encoder, stager = _conditioning_pipeline(monkeypatch)
-    pipe._dit_can_offload = can_offload
+def test_text_conditioning_placement_and_release_order(monkeypatch, available, failure, topology, expected):
+    pipe, encoder, stager = _conditioning_pipeline(monkeypatch, **topology)
     events = []
 
     def record(operation, *, fault=None):
@@ -695,7 +700,6 @@ def _check_encoder_tp_failures(rank, monkeypatch, *, coupled):
         text_encoder_tp_size=tp_size,
         enable_distributed_layerwise_offload=coupled,
     )
-    pipe._dit_can_offload = not coupled
     monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.get_free_memory", Mock(return_value=0))
     prompts = ("positive", "negative")
     seen: list[str] = []
@@ -752,7 +756,7 @@ def _check_dp_conditioning(rank):
             vae_patch_parallel_size=vae_size,
         )
         _validate_native_topology(config)
-        pipe._init_parallel_groups(config)
+        pipe._init_conditioning(config)
         coupled = allgather or vae_size > 1
         group = parallel_state.get_world_group() if coupled else parallel_state.get_sp_group()
         assert pipe._conditioning_completion_group is group.cpu_group
@@ -766,6 +770,34 @@ def _check_dp_conditioning(rank):
             assert pipe.encode_prompt("prompt").item() == 2
         pipe._encode_local_prompts.side_effect = None
         assert pipe.encode_prompt("retry").item() == rank // 2 * 2
+
+
+def _check_conditioning_graphs(rank, monkeypatch, tp_size):
+    pipe, encoder, _ = _conditioning_pipeline(
+        monkeypatch,
+        sequence_parallel_size=4,
+        ulysses_degree=4,
+        text_encoder_tp_size=tp_size,
+        additional_config={"magi2_compiler_backend": "magi", "magi2_magi_cudagraph": "FULL"},
+    )
+    pipe.device_str = "cpu"
+    encoder.text_model.forward = lambda input_ids, **kwargs: SimpleNamespace(last_hidden_state=input_ids.float())
+    free = Mock(return_value=4 * 1024**3)
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.get_free_memory", free)
+    move = Mock()
+    monkeypatch.setattr(pipe.transformer, "to", move)
+    pipe.transformer.block._magi2_graph_manager = manager = object()
+
+    pipe.encode_prompt("positive")
+    assert pipe.transformer.block._magi2_graph_manager is manager
+    move.assert_not_called()
+
+    staging_rank = tp_size - 1
+    if rank == staging_rank:
+        free.return_value = 0
+    pipe.encode_prompt("positive")
+    assert not hasattr(pipe.transformer.block, "_magi2_graph_manager")
+    assert move.call_count == (2 if rank == staging_rank else 0)
 
 
 def _conditioning_worker(rank, init_file):
@@ -786,6 +818,9 @@ def _conditioning_worker(rank, init_file):
             allgather_group=allgather,
         )
         _check_dp_conditioning(rank)
+        for tp_size in (1, 4):
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                _check_conditioning_graphs(rank, monkeypatch, tp_size)
         for coupled in (False, True):
             with pytest.MonkeyPatch.context() as monkeypatch:
                 _check_encoder_tp_failures(rank, monkeypatch, coupled=coupled)
@@ -805,6 +840,7 @@ class _FakeLayerwiseHook:
         self.current_slot = 0
         self.dp_size = 1
         self.rank_local_mmap = False
+        self.cpu_shards: dict[torch.dtype, torch.Tensor] = {}
         self.prefetch_layer = Mock()
         self.get_weights = Mock()
 

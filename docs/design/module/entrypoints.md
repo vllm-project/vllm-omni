@@ -88,20 +88,11 @@ vLLM `EngineClient` versions (`checkpoint_prepare`, `checkpoint_restore`, and
 checkpoint support. All three raise `NotImplementedError` before accessing or
 changing stage state; sleep and weight-transfer APIs retain their own contracts.
 
-Standalone model services live under `entrypoints/joyvl` (HTTP orchestration
-over an external OpenAI backend) and `entrypoints/mage_vl` (WebSocket sessions
-over Transformers). Mage-VL owns the scaffold runtime and protocol required by
-its adapter; these are separate from the engine-resident duplex plugin contract.
-JoyAI's native pipeline uses the engine-resident contract. Its action parser and
-prompts live in the JoyAI model package and are shared with the HTTP service.
-See [standalone services](../../serving/standalone_servers.md) for their routes.
-
-`entrypoints/mage_vl/core` is intentionally internal to Mage-VL, its only
-production consumer. Its `DuplexRuntime`, `DuplexAdapter`, `DuplexSession`, and
-protocol helpers are not a shared model-integration API. The scaffold cases in
-`tests/e2e/features/fullduplex/test_runtime.py` and `test_core_contracts.py`
-retain coverage for this service's lifecycle behavior. Shared native duplex
-integrations use `engine/duplex`.
+Duplex models use the shared Realtime transport in `entrypoints/duplex` and
+the session runtime in `engine/duplex`. Model-specific decisions, prompts and
+output parsing belong to the model plugin, as in
+`model_executor/models/joyai_vl_interaction/duplex`. See the
+[full-duplex design](../fullduplex.md) for the plugin contract.
 
 ## Contract status
 
@@ -161,6 +152,14 @@ fault-tolerant, elastic-EP, Ray, and runtime-LoRA combinations before startup.
 
 `DuplexOmni` supports an optional session-only process runtime. See
 [process runtime usage, ownership, and limits](../../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
+
+Ming3's default single-stage speech pipeline carries its model decode-limit
+decision with the final audio chunk. The speech adapter rejects capped output
+through the existing JSON or SSE error envelope, naming `max_new_tokens` and
+the split-input alternative. Without that marker, Ming3 leaves the cutoff reason
+unknown and omits the truncation flag. These deterministic failures do not trigger seed retries;
+natural stop-head endings remain successful. Raw audio streams cannot add a
+terminal JSON message after audio bytes have begun.
 
 It does not own configuration precedence, cross-stage routing, stage
 placement, payload implementation, or semantic error classification.
@@ -245,7 +244,9 @@ Test request validation, protocol conversion, model-adapter routing,
 streaming, session identity, disconnect/cancellation, and error mapping for
 each affected offline or serving entrypoint. Sleep must wait for in-flight
 `generate()` admission before EngineCore offload; `wake_up` does not resume
-admission — callers must `resume_generation()`. Sleeping tags are tracked per
+admission — callers must `resume_generation()`. A wake that started before a
+later sleep or pause must not reopen admission after that later transition
+has taken the gate. Sleeping tags are tracked per
 stage so `wake_up(stage_ids=[0])` does not skip a later `wake_up(stage_ids=[1])`.
 Streaming input pumps take an admission slot immediately before each EngineCore
 ADD or update, not while waiting for the next client chunk. Frontend abort
@@ -284,3 +285,18 @@ stage lifecycle ownership in the parent composition root.
   import boundaries enforce it.
 - Obtain approval from a technical owner and an independent validation
   reviewer.
+
+## Robot transport boundary
+
+Robot transports share `ServingRealtimeRobotOpenPI`: `build_request` creates
+an engine request, `generate_result` returns the final structured policy output,
+and `close_sessions` releases worker state. `get_policy_model_config` resolves
+the model-owned configuration; adapters must not reach into engine internals to
+resolve it again. `await_policy` handles disconnects while policy work runs.
+OpenPI `infer` additionally extracts and validates actions against the declared
+shape contract. Control requests such as reservation and cleanup may have no
+actions, so `generate_result` does not apply OpenPI action extraction.
+
+Praxis deployments advertise a maximum/default horizon rather than an exact
+horizon because the first chunk is shorter. The shared action validator retains
+its exact-horizon semantics for policies that declare `action_horizon`.

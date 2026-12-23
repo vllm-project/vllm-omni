@@ -8,7 +8,7 @@ placement, attention, eight inference steps, and video decoding.
 
 | GPU | Default checkpoint | Configuration |
 | --- | --- | --- |
-| RTX 5090 (32 GB), DGX Spark (128 GB), RTX PRO 6000 Blackwell (96 GB) | NVFP4 QAD | [Blackwell YAML](fasth3-omni-quantized.yaml) |
+| RTX 5090 (32 GB), DGX Spark (128 GB), RTX PRO 5000 Blackwell (72 GB), RTX PRO 6000 Blackwell (96 GB) | NVFP4 QAD | [Blackwell YAML](fasth3-omni-quantized.yaml) |
 | RTX 4090 (24 GB) | BF16 with online FP8 | [RTX 4090 YAML](fasth3-omni-rtx4090.yaml) |
 
 ## 1. Install
@@ -30,7 +30,7 @@ model's access terms and run `hf auth login` once.
 
 ## 2. Start the server
 
-**RTX 5090, DGX Spark, or RTX PRO 6000 Blackwell:**
+**RTX 5090, DGX Spark, RTX PRO 5000 Blackwell, or RTX PRO 6000 Blackwell:**
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 VLLM_WORKER_MULTIPROC_METHOD=spawn \
@@ -75,6 +75,24 @@ Open `output.mp4`: it contains 124 frames at 24 fps and 32 kHz stereo audio.
 For 768P, change `size=832x480` to `size=1344x768`.
 For multiple images, video, or audio references, see the
 [H3 reference API](../MiniMaxAI/MiniMax-H3.md).
+
+### RTX PRO 5000 Blackwell validation
+
+On one RTX PRO 5000 Blackwell (72 GB), the Blackwell YAML generated
+5-second clips at both sizes with the NVFP4 QAD checkpoint, FlashInfer VSA,
+and the `fast-8L` decoder. All timed clips decoded to 124 frames at 24 fps
+with 32 kHz stereo audio.
+
+| Output | HTTP time, median (range) | Peak device memory | Valid runs |
+| --- | ---: | ---: | ---: |
+| 832×480 | 19.10 s (18.97–19.20 s) | 12.93 GiB | 3/3 |
+| 1344×768 | 51.59 s (51.54–51.61 s) | 18.14 GiB | 3/3 |
+
+Each size used one warmup and three serial requests with the same reference,
+prompt, and seed 1234. Times include receiving the MP4 over loopback. Device
+memory was sampled every 50 ms. With cached weights, model loading took
+26.34 s. The run used vLLM-Omni `67688ee17`, vLLM 0.34.0, PyTorch 2.14.0,
+CUDA 13.0, FlashInfer 0.7.3, and NVIDIA driver 580.126.09.
 
 ## Optional settings
 

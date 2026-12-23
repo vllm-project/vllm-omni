@@ -102,6 +102,8 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         reply rank is named, a one-element list otherwise).
         """
         self._ensure_open()
+        worker = self.driver_worker
+        assert worker is not None  # _ensure_open raised otherwise
         if timeout is not None and not self._warned_about_timeout:
             self._warned_about_timeout = True
             logger.info(
@@ -109,7 +111,7 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
                 "the worker runs on the calling thread, so a hung call blocks it."
             )
         try:
-            result = self.driver_worker.execute_method(method, *(args or ()), **(kwargs or {}))
+            result = worker.execute_method(method, *(args or ()), **(kwargs or {}))
             if isinstance(result, DiffusionOutput):
                 result._record_device_ready()
             elif isinstance(result, RunnerOutput):
@@ -244,24 +246,27 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         self._ensure_open()
 
     def shutdown(self) -> None:
-        if self._closed:
+        if self._closed and self.driver_worker is None:
             return
         self._closed = True
-        worker = self.driver_worker
-        self.driver_worker = None
         self._failure_callbacks.clear()
-        if worker is not None:
-            try:
-                worker.shutdown()
-            except Exception as exc:
-                logger.warning("Diffusion worker shutdown encountered an error: %s", exc)
+        if self.driver_worker is not None:
+            self.driver_worker.shutdown()
+            self.driver_worker = None
         # Unlike the multiprocess executor, tearing down an inline worker does
         # not exit its process. Drop the final model reference and return cached
         # allocations to the driver so a subsequent engine can use the device.
-        del worker
         gc.collect()
         try:
             if current_omni_platform.is_available():
                 current_omni_platform.empty_cache()
+                # CPU offload keeps the weights in pinned host memory. Freed pinned
+                # blocks stay in torch's host allocator cache, so the next engine in
+                # this process would load on top of the whole previous model.
+                empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None) or getattr(
+                    torch._C, "_host_emptyCache", None
+                )
+                if callable(empty_host_cache):
+                    empty_host_cache()
         except Exception as exc:
             logger.warning("Failed to release accelerator cache during diffusion worker shutdown: %s", exc)

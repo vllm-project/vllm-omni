@@ -149,7 +149,7 @@ def _recording_omni_init(recorder: _KvInitRecorder, *, is_profiling: bool) -> No
 
 
 def _install_recorder(monkeypatch, runner, recorder: _KvInitRecorder) -> None:
-    from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniV2RunnerMixin
+    from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniV2RunnerMixin
 
     runner._kv_recorder = recorder
     monkeypatch.setattr(NPUOmniV2RunnerMixin, "initialize_kv_cache", _recording_native_init)
@@ -169,7 +169,7 @@ class _SpecConfig:
 
 @pytest.mark.parametrize("profiling", [False, True])
 def test_npu_v2_initializes_stage_output_cache_after_native_kv(monkeypatch, profiling):
-    from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
+    from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
 
     runner = object.__new__(NPUOmniARModelRunner)
     recorder = _KvInitRecorder(Mock(), profiling)
@@ -186,7 +186,7 @@ def test_npu_v2_reads_speculative_config_only_when_scheduler_ngram_armed(monkeyp
     AttributeError for any runner built without ``__init__`` — which is exactly
     how the test above builds one.
     """
-    from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
+    from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
 
     runner = object.__new__(NPUOmniARModelRunner)
     assert NPUOmniARModelRunner._scheduler_ngram is False
@@ -200,7 +200,7 @@ def test_npu_v2_reads_speculative_config_only_when_scheduler_ngram_armed(monkeyp
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_npu_v2_narrows_speculator_only_for_static_ngram(monkeypatch, dynamic):
     """An armed scheduler-Ngram run narrows widths during native KV init only."""
-    from vllm_omni.platforms.npu.worker.npu_omni_v2_model_runner import NPUOmniARModelRunner
+    from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
 
     spec = _SpecConfig(dynamic=dynamic)
     runner = object.__new__(NPUOmniARModelRunner)

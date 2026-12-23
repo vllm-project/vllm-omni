@@ -46,6 +46,7 @@ class DuplexInputCapacity:
 class DuplexAppendPlan:
     prompt: dict[str, object]
     input_capacity: DuplexInputCapacity | None = None
+    sampling_params: object | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +121,11 @@ class DuplexOutputContext:
     # Snapshot the producer's model turn before the bridge advances it. The
     # protocol response can still belong to an earlier, draining Talker turn.
     model_turn_id: int | None = None
+    # Set on capture-step deliveries only: the step's serialized payload,
+    # validated at ledger ingest, ``None`` when the step sampled no unit.
+    segment_capture_payload: bytes | None = None
+    # Fail closed: only a producer-marked non-unit step may omit the payload.
+    segment_unit_bearing: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "segment_token_ids", tuple(self.segment_token_ids))
@@ -168,6 +174,24 @@ class DuplexStagePort(ABC):
     @abstractmethod
     async def abort_requests(self, request_ids: list[str]) -> None: ...
 
+    def turn_controller_stage_id(self) -> int | None:
+        """Stage id of the decoupled control-plane sidecar (``duplex_plane_role='turn_controller'``), or None."""
+        return None
+
+    async def submit_turn_controller(
+        self,
+        context: DuplexStageRequestContext,
+        prompt: Mapping[str, object],
+        *,
+        already_submitted: bool,
+    ) -> DuplexStageSubmissionResult:
+        """Submit one chunk to the persistent control-plane sidecar stage."""
+        raise NotImplementedError("This stage port does not host a control-plane turn_controller stage")
+
+    async def close_turn_controller(self, request_id: str, *, abort: bool = True) -> None:
+        """Explicitly tear down a control-plane sidecar request (session close or SessionResetPolicy reset)."""
+        del request_id, abort
+
 
 def duplex_data_plane_request_info(result: dict[str, object]) -> tuple[str | None, int | None]:
     stage_results = result.get("stage_results")
@@ -205,6 +229,17 @@ def duplex_ephemeral_stage_request_id(fence: DuplexFence, *, stage_id: int) -> s
 def duplex_is_auxiliary_request(request_id: str | None) -> bool:
     fields = _duplex_resource_request_fields(request_id)
     return fields is not None and fields[2].startswith("auxiliary-")
+
+
+def duplex_turn_controller_request_id(session_id: str) -> str:
+    """Epoch-independent persistent request id for a session's control-plane sidecar."""
+    return duplex_resource_request_id(DuplexFence(session_id=session_id, epoch=0, turn_id=0), "turn_controller")
+
+
+def duplex_is_turn_controller_request(request_id: str | None) -> bool:
+    """True when ``request_id`` belongs to a decoupled control-plane sidecar stage."""
+    fields = _duplex_resource_request_fields(request_id)
+    return fields is not None and fields[2] == "turn_controller"
 
 
 _EPHEMERAL_TURN_IN_REQUEST_ID = re.compile(r"\.r\.stage\d+-turn(\d+)$")
@@ -307,6 +342,8 @@ __all__ = [
     "DuplexStageRequestContext",
     "DuplexStageSubmission",
     "DuplexStageSubmissionResult",
+    "DuplexToolCall",
+    "DuplexToolExchange",
     "duplex_data_plane_request_info",
     "duplex_ephemeral_stage_request_id",
     "duplex_turn_id_from_request_id",
@@ -317,6 +354,24 @@ __all__ = [
     "duplex_same_turn_request_ids",
     "duplex_session_id_from_request_id",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class DuplexToolCall:
+    """A function invocation as issued, including its original JSON arguments."""
+
+    call_id: str
+    name: str
+    arguments: str
+
+
+@dataclass(frozen=True, slots=True)
+class DuplexToolExchange:
+    """One call and its result, carried through response preparation and commit."""
+
+    call: DuplexToolCall
+    output: str
+    source_id: int | None = None
 
 
 class ToolCallAbandonReason(str, Enum):

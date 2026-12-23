@@ -200,6 +200,29 @@ def test_release_request_resources_skips_without_async_chunk():
 
 
 @pytest.mark.cpu
+def test_release_request_resources_runs_on_native_mrv2_data_plane_without_async_chunk():
+    async def run() -> None:
+        call = AsyncMock()
+        pool = StagePool(
+            0,
+            [SimpleNamespace(call_utility_async=call)],  # type: ignore[list-item]
+            stage_vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    async_chunk=False,
+                    use_v2_model_runner=True,
+                    supports_native_mrv2_data_plane=True,
+                )
+            ),
+        )
+
+        pool.schedule_release_request_resources(["req-1"])
+        await asyncio.wait_for(asyncio.gather(*pool._release_flushers.values()), timeout=2.0)
+        call.assert_awaited_once_with("omni_release_request_resources", ["req-1"])
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("method", ["reset_prefix_cache", "reset_encoder_cache", "reset_mm_cache"])
 @pytest.mark.parametrize("failure", ["error", "timeout", "missing"])
 def test_cache_reset_failure_is_serialized_and_pool_remains_usable(method, failure):

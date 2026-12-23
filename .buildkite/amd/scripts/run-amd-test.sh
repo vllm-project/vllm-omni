@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 # Run vLLM-Omni ROCm tests directly in the MI300 Kubernetes pod. The pod's
 # container image is selected by test-template-amd-omni.j2; MI300 has no DinD.
@@ -62,7 +64,6 @@ fi
 
 rocminfo
 
-expected_gpus="${VLLM_CI_EXPECTED_GPU_COUNT:-1}"
 python3 - <<'PY'
 import os
 
@@ -74,6 +75,23 @@ assert torch.cuda.is_available(), "ROCm GPU is not available to PyTorch"
 actual = torch.cuda.device_count()
 assert actual == expected, f"Expected {expected} ROCm GPU(s), found {actual}"
 PY
+
+# Steps that list models in VLLM_CI_PREWARM_HF_MODELS read the cached weights
+# into the page cache first, outside the servers' startup timeouts. Best effort.
+if [[ -n "${VLLM_CI_PREWARM_HF_MODELS:-}" ]]; then
+    python3 "$(dirname "${BASH_SOURCE[0]}")/prewarm_hf_weights.py" || echo "Weight prewarm failed; continuing." >&2
+fi
+
+# Steps that list models in VLLM_CI_HF_OFFLINE_MODELS run with HF_HUB_OFFLINE=1
+# when all of them are fully cached, so a Hub or DNS outage cannot fail them.
+if [[ -n "${VLLM_CI_HF_OFFLINE_MODELS:-}" ]]; then
+    if python3 "$(dirname "${BASH_SOURCE[0]}")/hf_offline_check.py"; then
+        export HF_HUB_OFFLINE=1
+        echo "All listed models are cached; running with HF_HUB_OFFLINE=1."
+    else
+        echo "Not every listed model is cached; keeping Hugging Face network access."
+    fi
+fi
 
 echo "Commands:${commands}"
 if /bin/bash -o pipefail -c '

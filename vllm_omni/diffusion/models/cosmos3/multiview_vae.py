@@ -10,6 +10,7 @@ decides which rank runs each task.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import cached_property, partial
@@ -123,6 +124,7 @@ class MultiviewVaeMixin:
                     )
                 )
 
+        os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
         results = self._vae_scheduler.run_on_all(tasks)
         vision = control = lidar_control = None
         if vision_views:

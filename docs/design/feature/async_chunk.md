@@ -201,6 +201,7 @@ In sequential mode, each stage must wait for the previous stage to complete enti
    - A chunk processor that derives deltas from cumulative token IDs declares `_requires_full_token_history = True`. This keeps token-only decode steps eligible for publication and preserves the complete prefix after the first emitted chunk, including the terminal flush. Processors consuming per-step codec tensors or explicit token deltas do not need this capability.
    - A processor that sends a cumulative field rather than a delta marks that field in `meta.override_keys`. For example, Nemotron VoiceChat marks `("ids", "all")` so AR receive accumulation replaces its text timeline on each chunk, including the independent terminal flush, instead of concatenating repeated prefixes.
    - Native MRv2 publishes EOF after deferred outputs drain, independently of the last model payload. Chunk processors retain any unsent tail in per-request state and flush it on this empty terminal call. If every frame was already emitted, they publish an empty terminal marker without replaying audio. Connector dispatch prefers the processor's explicit `pooling_output` or `multimodal_output` parameter over a `**kwargs` fallback.
+   - A native MRv2 producer can mark its only payload with `meta.finished` and `meta.skip_generation` when the remaining stages have no work. Each receiver completes normally without scheduling a model step and relays the marker to the next stage. Ordinary EOF still allows a coalesced prompt to run. Qwen3-Omni uses this for non-resumable responses that start with `<tool_call>`. A spoken preface still goes to the Talker. Non-streaming Chat Completions omits explicitly skipped audio when the same choice has text or tool calls. Missing audio without a skip marker remains an error.
    - Generation request slots may be released between chunks. Conditioning needed by later chunks must either travel with each chunk (CosyVoice3) or be retained by the decoder under the external request ID (GLM-TTS); the runner's intermediate buffer is not a persistent conditioning cache.
    - **OmniGenerationScheduler atomic scheduling contract**: Connector-delivered async chunks are indivisible scheduling units on both the legacy adapter and native MRv2 coordinator receive paths. Atomicity follows the async-chunk receive contract, not the presence of a legacy adapter. The generation scheduler must either admit a ready chunk in its entirety or defer it intact with its codes and metadata unchanged. This applies to waiting and running requests, including when chunked prefill is enabled. It must never slice a chunk to fit the remaining step token budget, because consumers such as the Qwen3-TTS ICL first chunk validate received chunks against their declared metadata.
    - Oversized rejection inspects only chunks already handed to the scheduler, using the adapter's `requests_with_ready_chunks` on the legacy path or the coordinator's set on the native path. A ready chunk larger than the full step budget (`max_num_scheduled_tokens`) can never be admitted in any step. Such a request is terminated through the standard cleanup path with `FINISHED_ERROR` and exactly one terminal ERROR engine output carrying the rejection reason. Placeholders and requests still waiting for a chunk must not be rejected based on their prompt length.
@@ -332,13 +333,22 @@ Both AR and generation schedulers accept these keys in stage
 taking precedence for compatibility. Waiting is disabled by default and requires
 a batch target greater than one and a positive wait bound. Enabling it together
 with active prefill admission batching (`ar_prefill_admission_min_batch > 1`)
-or `minicpmo_talker_refill_coalesce: true` raises a configuration error on AR
+or `coalesce_kstep_refill: true` raises a configuration error on AR
 stages. Inactive prefill admission settings do not conflict.
 The legacy admission-only policy retains its existing behavior when execution
-coalescing is disabled.
+coalescing is disabled. The Ascend two-card MiniCPM-o deployment explicitly
+enables K-step refill for its Talker. The policy can defer admission for one
+decode step when the batch is nearly full.
 
-For both AR and generation schedulers, `generation_min_batch_size` must be in
-`[1, max_num_seqs]`, including when batch waiting is disabled.
+For both AR and generation schedulers, a numeric `generation_min_batch_size`
+must be in `[1, max_num_seqs]`, including when batch waiting is disabled.
+Use `auto` to target up to four requests, bounded by the effective
+`max_num_seqs`. The default target is one.
+An AR deployment can supply `ar_default_generation_min_batch_size` as a
+fallback. The fixed coalescing policy uses this target at TP1/PP1 when it fits
+the resolved capacity and neither prefill admission batching nor Talker refill coalescing
+is active. Otherwise it runs ready work immediately. An explicit
+`generation_min_batch_size` takes precedence and follows the validation above.
 
 The AR gate counts distinct input-ready streams, runnable waiting requests,
 and running requests with outstanding token work. In-flight execution alone

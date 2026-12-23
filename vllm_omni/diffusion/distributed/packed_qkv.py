@@ -12,6 +12,7 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from vllm_omni.diffusion import envs
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -39,6 +40,28 @@ def _synchronize(tensor: torch.Tensor, use_sync: bool) -> None:
         current_omni_platform.synchronize()
 
 
+def _fused_qkv_eligible(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, world_size: int) -> bool:
+    """Qualify the optional ROCm kernels and their signed-int32 address spans.
+
+    Producers may have independent positive strides. Lazy negative/conjugate
+    views retain the portable copies, which resolve their logical values.
+    """
+    return (
+        packed_qkv_eligible(query, key, value, world_size)
+        and query.device.type == "cuda"
+        and torch.version.hip is not None
+        and query.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.int32)
+        and 3 * query.numel() < 2**31
+        and all(
+            not tensor.is_neg()
+            and not tensor.is_conj()
+            and all(stride > 0 for stride in tensor.stride())
+            and sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())) < 2**31
+            for tensor in (query, key, value)
+        )
+    )
+
+
 def packed_qkv_all_to_all(
     group: dist.ProcessGroup,
     query: torch.Tensor,
@@ -55,10 +78,24 @@ def packed_qkv_all_to_all(
     accept strided Q/K/V views without assuming a common producer/storage.
     Every call owns its send/receive buffers; returned tensors are independent,
     contiguous allocations and remain valid after later calls.
+
+    VLLM_OMNI_ROCM_FUSED_QKV_PACK opts eligible ROCm inputs into two Triton
+    layout kernels with the same wire order and collective. Unsupported inputs
+    or a runtime without Triton retain the portable copies. Imports stay lazy
+    while the experimental fusion option is disabled.
     """
     world_size = dist.get_world_size(group)
     if not packed_qkv_eligible(query, key, value, world_size):
         raise ValueError("Packed Ulysses Q/K/V requires equal 4D inference tensors and divisible heads")
+    if envs.VLLM_OMNI_ROCM_FUSED_QKV_PACK and _fused_qkv_eligible(query, key, value, world_size):
+        from vllm_omni.diffusion.distributed import fused_qkv_pack
+
+        if fused_qkv_pack.HAS_TRITON:
+            send = fused_qkv_pack._pack_qkv(query, key, value, world_size)
+            receive = torch.empty_like(send)
+            dist.all_to_all_single(receive, send, group=group)
+            _synchronize(query, use_sync)
+            return fused_qkv_pack._unpack_qkv(receive)
     batch, tokens, heads, width = query.shape
     local_heads = heads // world_size
     send = torch.empty((world_size, batch, tokens, local_heads, 3, width), dtype=query.dtype, device=query.device)

@@ -9,25 +9,29 @@ rows stay pinned to their noised step-0 anchors.
 
 from __future__ import annotations
 
+import logging
+import math
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import torch
 
-from vllm_omni.diffusion.attention.backends.abstract import VideoTokenLayout, VideoTokenSpan
+from vllm_omni.diffusion.attention.backends.abstract import ImageTokenSpan, VideoTokenLayout, VideoTokenSpan
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.forward_context import (
     set_forward_context_denoise_sigma,
     set_forward_context_denoise_step_idx,
     set_forward_context_denoise_timestep,
     set_forward_context_denoise_total_steps,
+    start_attention_schedule_sequence,
 )
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 from vllm_omni.diffusion.sampler import SamplingState, sampler_object
 from vllm_omni.platforms import current_omni_platform
 
 from .latent_mask import MiniMaxH3LatentEdit
+from .packed_sequence import MINIMAX_H3_SEQ_ALIGN
 from .reference_isolation import MiniMaxH3ReferenceIsolation, reference_isolation_enabled
 from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
 
@@ -38,6 +42,7 @@ MINIMAX_H3_AUDIO_REF_COND_TIMESTEP = 1.0
 # (24 * 1 * 2 * 2 = 96); audio rows carry the 32-dim audio latent.
 MINIMAX_H3_VIDEO_ROW_WIDTH = 96
 MINIMAX_H3_AUDIO_ROW_WIDTH = 32
+_LOG = logging.getLogger(__name__)
 
 
 def minimax_h3_publish_denoise_progress(
@@ -173,6 +178,10 @@ class MiniMaxH3DenoiseBranch:
             self.static_kwargs["video_token_layout"] = VideoTokenLayout(
                 used_len=int(cu[1]),
                 video_spans=spans,
+                image_spans=tuple(
+                    ImageTokenSpan(start=int(span["start"]), latent_grid=tuple(span["latent_grid"]))
+                    for span in packed.get("image_spans", ())
+                ),
             )
             # FastH3-specific prefix geometry belongs to MiniMax-H3's packed
             # attention contract, not the shared VideoTokenLayout interface.
@@ -184,6 +193,71 @@ class MiniMaxH3DenoiseBranch:
                 latent_grid=(int(grid[0]), int(grid[1]), int(grid[2])),
             )
 
+    def prepare_reference_kv_sp_padding(self, model: Any) -> None:
+        """Reserve only padding that compact reference-KV SP may need.
+
+        Real rows keep their original positions. On reuse, the transformer
+        removes at most SP-1 trailing padding rows to make equal SP shards.
+        Do this before RoPE preparation and before any reference-KV capture.
+        """
+        config = getattr(model, "od_config", None)
+        if not reference_isolation_enabled(config) and getattr(config, "kv_offload_config", None) is None:
+            return
+        local_span = getattr(model, "_rope_local_span", None)
+        if not callable(local_span):
+            return
+        local_start, local_len = local_span(self.seq_len)
+        if local_len == self.seq_len:
+            return
+        if local_len <= 0 or self.seq_len % local_len:
+            raise ValueError("reference-KV requires equal original SP shards")
+        sp_size = self.seq_len // local_len
+        reference_rows = int((~self.update_mask).sum())
+        trim = (self.seq_len - reference_rows) % sp_size
+        if trim <= self.seq_len - self.used_len:
+            return
+
+        # Keep both the existing 64-row packing buckets and SP alignment.
+        # MINIMAX_H3_MAX_PAD_SEQ_LEN caps request pins, not internal SP padding.
+        alignment = math.lcm(MINIMAX_H3_SEQ_ALIGN, sp_size)
+        old_len = self.seq_len
+        self.seq_len = ((self.used_len + trim + alignment - 1) // alignment) * alignment
+        extra = self.seq_len - old_len
+        self.x_base = torch.cat(
+            (self.x_base, self.x_base.new_zeros((1, extra, self.x_base.shape[-1]))),
+            dim=1,
+        )
+        self.audio_x_base = torch.cat(
+            (
+                self.audio_x_base,
+                self.audio_x_base.new_zeros((1, extra, self.audio_x_base.shape[-1])),
+            ),
+            dim=1,
+        )
+        self.token_tags_dev = torch.cat((self.token_tags_dev, self.token_tags_dev.new_full((extra,), -1)))
+        self.timestep_group_dev = torch.cat((self.timestep_group_dev, self.timestep_group_dev.new_zeros((extra,))))
+        self.timestep_groups_present = tuple(sorted({0, *self.timestep_groups_present}))
+        self.img_position_ids_dev = torch.cat(
+            (self.img_position_ids_dev, self.img_position_ids_dev.new_zeros((extra, 3)))
+        )
+        self.static_kwargs["token_tags"] = self.token_tags_dev
+        self.static_kwargs["img_position_ids"] = self.img_position_ids_dev[None]
+        packed_params = dict(self.static_kwargs["packed_seq_params"])
+        cu = packed_params["cu_seqlens_q"].clone()
+        cu[-1] = self.seq_len
+        packed_params["cu_seqlens_q"] = cu
+        self.static_kwargs["packed_seq_params"] = packed_params
+        self.static_kwargs.pop("rope_table", None)
+        if local_start == 0:
+            _LOG.info(
+                "MiniMax H3 reference-KV SP padding: original=%d padded=%d used=%d reference=%d sp=%d",
+                old_len,
+                self.seq_len,
+                self.used_len,
+                reference_rows,
+                sp_size,
+            )
+
     def prepare_rope_table(self, model: Any) -> None:
         """Materialize the branch-local DiT RoPE table once per denoise run.
 
@@ -192,6 +266,9 @@ class MiniMaxH3DenoiseBranch:
         ``static_kwargs`` makes every model call reuse the exact same BF16
         tensor without extending its lifetime beyond this request branch.
         """
+        from .attention.rf_reorder_hoist import maybe_hoist_branch
+
+        maybe_hoist_branch(self, model)
         prepare = getattr(model, "prepare_rope_table", None)
         if not callable(prepare):
             return
@@ -220,7 +297,7 @@ class MiniMaxH3DenoiseBranch:
         audio_x = self.audio_x_base.clone()
         audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
         if video_target_timesteps is None and audio_target_timesteps is None:
-            unique_timesteps, inverse_indices = self._unique_step_timesteps(
+            unique_timesteps, inverse_indices = self.unique_step_timesteps(
                 t_video=t_video,
                 t_audio=t_audio,
                 imgvid_cond_timestep=imgvid_cond_timestep,
@@ -246,7 +323,7 @@ class MiniMaxH3DenoiseBranch:
             "inverse_indices": inverse_indices,
         }
 
-    def _unique_step_timesteps(
+    def unique_step_timesteps(
         self,
         *,
         t_video: float,
@@ -254,7 +331,11 @@ class MiniMaxH3DenoiseBranch:
         imgvid_cond_timestep: float,
         audio_ref_cond_timestep: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync."""
+        """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync.
+
+        The unique tensor carries ``_h3_host_key`` so the AdaLN projection cache
+        can name the step without hashing the embedding on the host.
+        """
         audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
         sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
         values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
@@ -262,6 +343,7 @@ class MiniMaxH3DenoiseBranch:
         lookup = [unique.index(value) if value in unique else 0 for value in values]
         unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
         lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
+        setattr(unique_dev, "_h3_host_key", repr(unique))
         return unique_dev, lookup_dev[self.timestep_group_dev]
 
     def _upload(self, host: torch.Tensor) -> torch.Tensor:
@@ -413,6 +495,7 @@ def minimax_h3_denoise_loop(
     imgvid_cond_noise_aug_for_inference: float = MINIMAX_H3_IMGVID_COND_TIMESTEP,
     audio_cond_noise_aug_for_inference: float = MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
     update_progress: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
+    begin_step: Callable[[int, int], None] | None = None,
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     sampler: str = "euler",
     base: MiniMaxH3DenoiseBranch | None = None,
@@ -437,6 +520,7 @@ def minimax_h3_denoise_loop(
         raise ValueError("video/audio sigma schedules must have equal length")
     if len(sigmas_video) < 2:
         raise ValueError("sigma schedules need at least 2 entries")
+    positive.prepare_reference_kv_sp_padding(model)
     # Keep CUDA/CPU on the reference path: its accuracy CI compares the
     # generated video against the official artifact. The table reuse is an
     # Ascend-specific performance optimization and must not alter that path.
@@ -467,6 +551,7 @@ def minimax_h3_denoise_loop(
     # ranges runs only calls with the main num_steps. Sigma windows select from
     # the sigma each call publishes, including the refine call.
     num_steps = len(sigmas_video) - 1
+    start_attention_schedule_sequence()
     if base is not None:
         if type(keep_steps) is not int or not 1 <= keep_steps < num_steps:
             raise ValueError(f"keep_steps must be an integer in [1, {num_steps}) when a base branch is supplied")
@@ -548,7 +633,10 @@ def minimax_h3_denoise_loop(
 
         def step_context(states):
             check_request_cancellation()
-            return step_profiler(states[0].step_index) if step_profiler is not None else nullcontext()
+            step = states[0].step_index
+            if begin_step is not None:
+                begin_step(step, num_steps - step)
+            return step_profiler(step) if step_profiler is not None else nullcontext()
 
         with torch.inference_mode():
             sampler_object(sampler).sample(

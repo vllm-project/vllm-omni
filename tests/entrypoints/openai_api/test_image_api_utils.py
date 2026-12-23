@@ -63,7 +63,15 @@ def test_jpeg_output_compression_maps_to_quality(image):
 
 @pytest.mark.parametrize(
     ("mode", "shape"),
-    [("RGB", (256, 256, 3)), ("RGBA", (40, 1500, 4)), ("L", (300, 200)), ("RGB", (1500, 3000, 3)), ("RGB", (1, 1, 3))],
+    [
+        ("RGB", (256, 256, 3)),
+        ("RGBA", (40, 1500, 4)),
+        ("L", (300, 200)),
+        ("RGB", (1500, 3000, 3)),
+        ("RGB", (1, 1, 3)),
+        ("RGB", (771, 28, 3)),  # Exactly one 65,535-byte stored block.
+        ("RGB", (1, 21845, 3)),  # The last pixel straddles two stored blocks.
+    ],
 )
 def test_uncompressed_png_decodes_to_the_same_pixels(mode, shape):
     import numpy as np
@@ -73,8 +81,10 @@ def test_uncompressed_png_decodes_to_the_same_pixels(mode, shape):
     array = np.random.default_rng(1).integers(0, 256, shape, dtype=np.uint8)
     image = Image.fromarray(array, mode=mode)
     data = bytes(encode_png_uncompressed(image))
+    with Image.open(io.BytesIO(data)) as png:
+        png.verify()  # Validate chunk CRCs, including IDAT.
     decoded = Image.open(io.BytesIO(data))
-    decoded.load()  # validates every chunk CRC and the zlib checksum
+    decoded.load()
     assert decoded.mode == mode and decoded.size == image.size
     assert np.array_equal(np.asarray(decoded), array)
     encoded = encode_image_base64_with_compression(image, format="png", output_compression=100)
@@ -90,7 +100,7 @@ def test_compressed_png_still_uses_pil(image):
 def _encode_uncompressed_png() -> None:
     from vllm_omni.entrypoints.openai.image_api_utils import encode_png_uncompressed
 
-    image = Image.new("RGB", (64, 64), color=(12, 34, 56))
+    image = Image.new("RGBA", (64, 64), color=(12, 34, 56, 255))
     with Image.open(io.BytesIO(encode_png_uncompressed(image))) as decoded:
         assert decoded.size == image.size and decoded.mode == image.mode
         assert decoded.tobytes() == image.tobytes()

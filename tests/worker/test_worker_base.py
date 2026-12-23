@@ -176,6 +176,166 @@ def test_determine_available_memory_clamps_to_zero(monkeypatch):
     assert out == 0
 
 
+def _window_profiling(
+    *,
+    from_init: int,
+    before_window: int,
+    after_window: int,
+    torch_peak: int = 0,
+    free_after: int | None = None,
+    total_consumed: int | None = None,
+):
+    """``memory_profiling`` stand-in whose device-level non-torch memory moved
+    by ``from_init`` since the init snapshot, ``after_window - before_window``
+    of it inside the profiling window."""
+
+    @contextmanager
+    def _mp(snapshot, weights_memory):  # noqa: ARG001 - signature parity only
+        after_ns = (
+            SimpleNamespace(non_torch_memory=after_window)
+            if free_after is None
+            else SimpleNamespace(non_torch_memory=after_window, free_memory=free_after)
+        )
+        consumed = weights_memory + from_init if total_consumed is None else total_consumed
+        yield SimpleNamespace(
+            before_profile=SimpleNamespace(torch_allocated=weights_memory, non_torch_memory=before_window),
+            after_profile=after_ns,
+            non_torch_increase=from_init,
+            torch_peak_increase=torch_peak,
+            total_consumed=consumed,
+            transient_peak_headroom=torch_peak,
+            non_kv_cache_memory=consumed + torch_peak,
+        )
+
+    return _mp
+
+
+def test_parallel_init_measures_non_torch_memory_over_the_locked_window(monkeypatch):
+    """Co-located stages loaded 9 GiB of weights after this stage's init snapshot.
+    Under parallel_stage_init only the 1 GiB growth inside the exclusive window is
+    this stage's own, so the peers' memory must not shrink its KV budget."""
+    worker = _make_worker(requested_memory=30 * GIB, model_memory_usage=10 * GIB)
+    worker.profile_in_quiescent_window()
+    monkeypatch.setattr(
+        base,
+        "memory_profiling",
+        _window_profiling(from_init=10 * GIB, before_window=12 * GIB, after_window=13 * GIB, torch_peak=2 * GIB),
+    )
+
+    assert worker.determine_available_memory() == 30 * GIB - (10 + 2 + 1) * GIB
+    assert worker.non_torch_memory == 1 * GIB
+    # The --kv-cache-memory suggestion uses the same corrected consumption.
+    assert worker.total_consumed == (10 + 1) * GIB
+    # The window applies to one profiling only.
+    assert worker._quiescent_profiling_window is False
+    assert worker.determine_available_memory() == 30 * GIB - (10 + 2 + 10) * GIB
+
+
+def test_sequential_init_keeps_measuring_non_torch_memory_from_the_init_snapshot(monkeypatch):
+    """Without the locked window, the stage's own non-torch memory allocated while
+    loading (e.g. kernel modules its first launches load) is only visible from the
+    init snapshot."""
+    worker = _make_worker(requested_memory=30 * GIB, model_memory_usage=10 * GIB)
+    monkeypatch.setattr(
+        base,
+        "memory_profiling",
+        _window_profiling(from_init=3 * GIB, before_window=2 * GIB, after_window=3 * GIB, torch_peak=2 * GIB),
+    )
+
+    assert worker.determine_available_memory() == 30 * GIB - (10 + 2 + 3) * GIB
+
+
+@pytest.mark.parametrize("window", [False, True])
+def test_memory_released_elsewhere_does_not_raise_the_budget_above_the_request(monkeypatch, caplog, window):
+    """A co-located stage that exits (or any other process freeing memory) makes the
+    device-level non-torch delta negative; the budget must stay within the request."""
+    worker = _make_worker(requested_memory=14 * GIB, model_memory_usage=6 * GIB)
+    if window:
+        worker.profile_in_quiescent_window()
+    monkeypatch.setattr(
+        base,
+        "memory_profiling",
+        _window_profiling(from_init=-54 * GIB, before_window=60 * GIB, after_window=6 * GIB),
+    )
+
+    with caplog.at_level("WARNING", logger=base.logger.name):
+        assert worker.determine_available_memory() == 8 * GIB
+    assert worker.non_torch_memory == 0
+    assert worker.total_consumed == 6 * GIB
+    assert "Counting 0 for this stage" in caplog.text
+
+
+def test_parallel_init_restores_requested_memory_after_transient_startup_cap(monkeypatch):
+    """A peer's concurrent warmup can transiently cap requested_memory during
+    init_device (LOCK_SH); once LOCK_EX is quiescent, restore up to the admitted
+    gpu_memory_utilization share."""
+    worker = _make_worker(requested_memory=24 * GIB, model_memory_usage=10 * GIB)
+    # 40 GiB * 0.8 = 32 GiB desired, transiently capped to 24 GiB at init_device.
+    worker.init_snapshot = SimpleNamespace(total_memory=40 * GIB, free_memory=24 * GIB)
+    worker.profile_in_quiescent_window()
+    monkeypatch.setattr(
+        base,
+        "memory_profiling",
+        _window_profiling(
+            from_init=10 * GIB,
+            before_window=12 * GIB,
+            after_window=13 * GIB,
+            torch_peak=2 * GIB,
+            free_after=22 * GIB,
+        ),
+    )
+
+    # profiled_usage = 10 + 1 + 2 = 13 GiB; quiescent free allows 13 + (22 - 2) = 33 GiB >= 32 GiB desired.
+    assert worker.determine_available_memory() == 32 * GIB - 13 * GIB
+    assert worker.requested_memory == 32 * GIB
+
+
+def test_parallel_init_restoration_stays_bounded_by_quiescent_free_memory(monkeypatch):
+    """If external consumers still hold memory under LOCK_EX, restoration must not
+    exceed what physically fits in after_profile.free_memory."""
+    worker = _make_worker(requested_memory=20 * GIB, model_memory_usage=10 * GIB)
+    worker.init_snapshot = SimpleNamespace(total_memory=40 * GIB, free_memory=20 * GIB)
+    worker.profile_in_quiescent_window()
+    monkeypatch.setattr(
+        base,
+        "memory_profiling",
+        _window_profiling(
+            from_init=10 * GIB,
+            before_window=12 * GIB,
+            after_window=13 * GIB,
+            torch_peak=2 * GIB,
+            free_after=14 * GIB,
+        ),
+    )
+
+    # profiled_usage = 13 GiB; quiescent ceiling = 13 + (14 - 2) = 25 GiB < 32 GiB desired.
+    assert worker.determine_available_memory() == 12 * GIB
+    assert worker.requested_memory == 25 * GIB
+
+
+def test_parallel_init_total_consumed_preserves_weights_under_pluggable_allocator(monkeypatch):
+    """With pluggable allocators (e.g. CuMemAllocator for sleep mode), weights bypass
+    torch.memory_reserved() and show up in non_torch_increase; total_consumed must
+    still keep weights_memory rather than dropping them to zero."""
+    worker = _make_worker(requested_memory=30 * GIB, model_memory_usage=10 * GIB)
+    worker.profile_in_quiescent_window()
+    # Both total_consumed and non_torch_increase carry the 10 GiB weights + 9 GiB peer + 1 GiB window.
+    monkeypatch.setattr(
+        base,
+        "memory_profiling",
+        _window_profiling(
+            from_init=20 * GIB,
+            before_window=19 * GIB,
+            after_window=20 * GIB,
+            torch_peak=2 * GIB,
+            total_consumed=20 * GIB,
+        ),
+    )
+
+    assert worker.determine_available_memory() == 30 * GIB - (10 + 2 + 1) * GIB
+    assert worker.total_consumed == (10 + 1) * GIB
+
+
 @pytest.mark.parametrize("apply_estimate", [True, False])
 def test_determine_available_memory_reserves_cudagraph_memory(monkeypatch, apply_estimate):
     worker = _make_worker(requested_memory=30 * GIB, model_memory_usage=10 * GIB)
@@ -697,7 +857,7 @@ def test_xpu_workers_always_build_the_v2_runner(monkeypatch, module_name, class_
     # vLLM 0.34 removed Model Runner V1: the XPU workers have no runner choice.
     module = pytest.importorskip(module_name)
     worker_cls = getattr(module, class_name)
-    v2_module = pytest.importorskip("vllm_omni.platforms.xpu.worker.xpu_omni_v2_model_runner")
+    v2_module = pytest.importorskip("vllm_omni.platforms.xpu.worker.xpu_omni_model_runner")
     assert worker_cls.model_runner_cls is getattr(v2_module, v2_runner)
     assert worker_cls.use_v2_model_runner is True
 

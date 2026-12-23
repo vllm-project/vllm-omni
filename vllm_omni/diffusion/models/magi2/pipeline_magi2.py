@@ -66,6 +66,14 @@ from .configuration_magi2 import (
     MAGI2_GENERATION_CONFIG,
     MAGI2_PREVIEW_CONFIG,
 )
+from .magi_compile_integration import (
+    ensure_magi2_compiler_available,
+    install_magi2_preload_cpu_guard,
+    invalidate_magi2_graphs,
+    is_magi2_whole_block_enabled,
+    maybe_compile_magi2_transformer,
+    resolve_magi2_compiler_settings,
+)
 from .parallel import get_magi2_replica_group
 from .preview_data_proxy import Magi2DataProxy
 from .sampler_magi2 import (
@@ -310,6 +318,28 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
     strategy = resolved_offload.strategy
     layerwise_offload = strategy is OffloadStrategy.LAYER_WISE
     distributed_offload = strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+    magi_settings = resolve_magi2_compiler_settings(od_config)
+    magi_cpu_offload = magi_settings.cpu_offload
+    magi_whole_block = is_magi2_whole_block_enabled(magi_settings, od_config)
+    raw_cache_backend = str(getattr(od_config, "cache_backend", "none") or "none").strip().lower()
+    if (magi_cpu_offload or magi_whole_block) and raw_cache_backend != "none":
+        raise ValueError(
+            "MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with "
+            f"cache_backend={getattr(od_config, 'cache_backend', None)!r}"
+        )
+    if (magi_cpu_offload or magi_whole_block) and strategy is not OffloadStrategy.NONE:
+        raise ValueError(
+            "MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with "
+            "vLLM-Omni offload strategies"
+        )
+    if (magi_cpu_offload or magi_whole_block) and getattr(parallel, "use_hsdp", False):
+        raise ValueError("MAGI-2 MagiCompiler whole-block compilation and CPU offload cannot be combined with HSDP")
+    if magi_cpu_offload or magi_settings.backend == "magi":
+        if not current_omni_platform.supports_torch_inductor():
+            raise ValueError(
+                "MAGI-2 MagiCompiler compilation and CPU offload require a TorchInductor-capable platform."
+            )
+        ensure_magi2_compiler_available(magi_settings)
     if strategy is OffloadStrategy.MODEL_LEVEL:
         raise ValueError(
             "MAGI-2 already stages its auxiliary components from CPU, while "
@@ -362,7 +392,13 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         )
     )
     supported_single_worker = layerwise_offload and configured_world_size == 1
-    if configured_world_size not in {4, 8} and not supported_single_worker and not allow_unsupported:
+    supported_magi_offload = magi_cpu_offload and configured_world_size in {1, 2, 4, 8}
+    if (
+        configured_world_size not in {4, 8}
+        and not supported_single_worker
+        and not supported_magi_offload
+        and not allow_unsupported
+    ):
         raise ValueError(
             "MAGI-2 Preview is qualified for one worker with ordinary layerwise "
             "offload, or four/eight workers; got "
@@ -575,12 +611,8 @@ class Magi2Pipeline(
         # process-wide PyTorch mode once instead of mutating it per request;
         # warn-only avoids rejecting otherwise valid third-party CUDA kernels.
         torch.use_deterministic_algorithms(self.deterministic, warn_only=True)
-        self._init_parallel_groups(od_config)
+        self._init_conditioning(od_config)
         self._offload_aux_after_use = True
-        self._dit_can_offload = not (
-            should_offload_component(od_config, DIT_COMPONENT) or od_config.parallel_config.use_hsdp
-        )
-        self._dit_needs_restore = False
 
         # Importing here keeps config-only model detection light.  The class is
         # an in-tree implementation; there is no dynamic remote-code import.
@@ -602,6 +634,13 @@ class Magi2Pipeline(
             # lets the shared DLO backend shard views without a MAGI-specific
             # detach branch.
             self.transformer.requires_grad_(False)
+        elif self._transformer_is_magi_offloaded:
+            ensure_magi2_compiler_available(self._magi_compiler_settings)
+            with torch.device("cpu"):
+                self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+            self.transformer.pre_adapter.to(self.device_str)
+            self.transformer.post_adapter.to(self.device_str)
+            install_magi2_preload_cpu_guard(self.transformer)
         else:
             self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
         self.data_proxy = Magi2DataProxy()
@@ -696,8 +735,16 @@ class Magi2Pipeline(
             enable_diffusion_pipeline_profiler=bool(getattr(od_config, "enable_diffusion_pipeline_profiler", False)),
         )
 
-    def _init_parallel_groups(self, od_config: OmniDiffusionConfig) -> None:
+    def _init_conditioning(self, od_config: OmniDiffusionConfig) -> None:
         parallel = od_config.parallel_config
+        self._magi_compiler_settings = resolve_magi2_compiler_settings(od_config)
+        self._transformer_is_magi_offloaded = self._magi_compiler_settings.cpu_offload
+        self._dit_can_offload = not (
+            self._transformer_is_magi_offloaded
+            or parallel.use_hsdp
+            or should_offload_component(od_config, DIT_COMPONENT)
+        )
+        self._dit_needs_restore = False
         dp_size = parallel.data_parallel_size or 1
         self._parallel_group = get_magi2_replica_group(dp_size)
         self._is_output_rank = self._parallel_group.rank == 0
@@ -729,10 +776,23 @@ class Magi2Pipeline(
 
         # The mHC connections chain bf16 ops that eager rounds after every op.
         # Emulating those casts keeps the compiled rounding boundaries equal.
+        compile_dynamic = self.od_config.diffusion_compile_dynamic
+        compile_options: dict[str, object] = {"emulate_precision_casts": True}
+        settings = resolve_magi2_compiler_settings(self.od_config)
+        self._magi_compiler_settings = settings
+        if maybe_compile_magi2_transformer(
+            self.transformer,
+            settings=settings,
+            od_config=self.od_config,
+            target_device=getattr(self, "device_str", None),
+            dynamic=compile_dynamic,
+            options=compile_options,
+        ):
+            return
         self.transformer.compile_regions(
             fullgraph=True,
-            dynamic=self.od_config.diffusion_compile_dynamic,
-            options={"emulate_precision_casts": True},
+            dynamic=compile_dynamic,
+            options=compile_options,
         )
 
     def load_weights(
@@ -750,6 +810,8 @@ class Magi2Pipeline(
         if not hasattr(self.transformer, "load_weights"):
             raise RuntimeError("Native MAGI-2 transformer has no strict weight loader")
         loaded = self.transformer.load_weights(stripped_weights())
+        if getattr(self, "_transformer_is_magi_offloaded", False):
+            self.setup_compile()
         return {prefix + name for name in loaded}
 
     @contextmanager
@@ -767,6 +829,8 @@ class Magi2Pipeline(
             self._dit_needs_restore = False
 
     def _stage_dit_on_cpu(self, stage: ExitStack) -> None:
+        self._dit_was_staged = True
+        invalidate_magi2_graphs(self.transformer)
         stage.callback(self._restore_dit)
         self._dit_needs_restore = True
         self.transformer.to("cpu")
@@ -881,11 +945,30 @@ class Magi2Pipeline(
                     encoded.append(encoder.encode_tokens(tokens).to(self.dtype))
             return tuple(encoded)
 
+    def _sync_dit_graphs(self) -> None:
+        group = self._parallel_group.cpu_group
+        settings = self._magi_compiler_settings
+        if (
+            group is None
+            or not self._dit_can_offload
+            or settings.backend != "magi"
+            or settings.cudagraph_mode == "NONE"
+        ):
+            return
+        staged = torch.tensor(self._dit_was_staged, dtype=torch.int32, device="cpu")
+        dist.all_reduce(staged, op=dist.ReduceOp.MAX, group=group)
+        if staged.item() and not self._dit_was_staged:
+            invalidate_magi2_graphs(self.transformer)
+
     def _encode_prompts(self, prompts: tuple[str, ...]) -> tuple[torch.Tensor, ...]:
-        with self._sync_conditioning("MAGI-2 text conditioning", self._conditioning_completion_group):
-            if self._text_encoder_tp > 1:
-                return self._encode_tp_prompts(prompts)
-            encoded = self._encode_local_prompts(prompts) if self._is_output_rank else (None,) * len(prompts)
+        self._dit_was_staged = False
+        try:
+            with self._sync_conditioning("MAGI-2 text conditioning", self._conditioning_completion_group):
+                if self._text_encoder_tp > 1:
+                    return self._encode_tp_prompts(prompts)
+                encoded = self._encode_local_prompts(prompts) if self._is_output_rank else (None,) * len(prompts)
+        finally:
+            self._sync_dit_graphs()
         return tuple(self._broadcast_tensor(value) for value in encoded)
 
     def encode_prompt(self, prompt: str) -> torch.Tensor:
@@ -992,6 +1075,10 @@ class Magi2Pipeline(
         height: int,
         num_inference_steps: int,
     ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        if getattr(self, "_transformer_is_magi_offloaded", False) and not getattr(
+            self.transformer.block, "_magi2_cpu_offload_compiled", False
+        ):
+            raise RuntimeError("MAGI-2 MagiCompiler CPU offload was not initialized during startup.")
         ref_image_feat = None
         ref_image_feat_len = None
         if image is not None:
@@ -1222,4 +1309,3 @@ class Magi2Pipeline(
             stage_durations=stage_durations,
             peak_memory_mb=peak_memory_mb,
         )
-

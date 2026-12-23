@@ -64,6 +64,21 @@ full model-and-hardware end-to-end test.
 
 ## Design
 
+### CUDA pinned-memory allocator defaults
+
+When host pinning is enabled on CUDA, DLO adds missing allocator settings for
+`pinned_max_round_threshold_mb:64`, `pinned_use_cuda_host_register:True`, and
+`pinned_num_register_threads:8` before preparing host shards. These settings
+affect subsequent pinned allocations throughout the worker process.
+
+The backend reads PyTorch's current allocator configuration and preserves its
+options when appending defaults, including runtime settings and bracketed
+`roundup_power2_divisions` values. Replacing the configuration with only the
+pinned defaults would reset unrelated device-allocator options. Existing
+pinned settings take precedence, including `pinned_use_hip_host_register`,
+which PyTorch treats as an alias of `pinned_use_cuda_host_register`. Non-CUDA
+platforms are unchanged.
+
 ### DLO consumes the existing parallel topology
 
 DLO does not create a new DP, TP, or SP topology. It reads the configured
@@ -88,7 +103,9 @@ accepted only when preflight proves all of the following:
 
 - every required DiT parameter and persistent buffer has exactly one source;
 - runtime names, checkpoint keys, shapes, and dtypes match;
-- the runtime topology is TP1 without HSDP or online quantization; and
+- the runtime topology is TP1 without HSDP or online quantization;
+- the model does not require a load-time weight transformation (for example,
+  fused LoRA adapters such as VDN-H3); and
 - every custom loader operation is represented by a loader-owned checkpoint
   adapter.
 
@@ -161,6 +178,13 @@ offload shard size to one and streams complete blocks using H2D copies only.
 The host backing may be either a loader-approved checkpoint mapping or
 ordinary runtime tensors.
 
+For ordinary-loader DiT weights, a pipeline can request lossless BF16 packing
+on pinned rank-local CUDA DLO. Each packed shard replaces its raw CPU shard and
+shares one device staging buffer with the other packs on the copy stream.
+Decoding writes into the normal device slot before the ready event is
+recorded. Disable restores the original bits and tensor layout on the host.
+Incompressible BF16 shards and other dtypes keep their regular storage path.
+
 For direct mmap, each process retains immutable safetensors views and uses two
 bounded pinned host staging slots. Processes on the same node that map the same
 files share physical checkpoint pages through the OS page cache. This removes
@@ -202,10 +226,20 @@ AllGather, HSDP, and loader-owned host plans fail before placement. Startup
 failure still releases any host lease already owned by the backend.
 
 Native MiniMax-H3-Image uses this boundary to compose its existing exact AdaLN
-cache with rank-local CUDA TP2 DLO. AdaLN projection masters stay on CPU and
-stage on cache misses. DLO owns the remaining block tensors. The qualified
-image path requires USP1, DP1, unquantized weights, exact caching, and disabled
-Host Weight Runtime. Other models and topologies keep their existing policy.
+cache with rank-local CUDA TP1 or TP2 DLO. AdaLN projection masters stay on CPU
+and stage on cache misses. DLO owns the remaining block tensors. The image path
+requires USP1, DP1, unquantized weights, exact caching, and disabled Host
+Weight Runtime. The loader uses ordinary CPU weights for independent roots.
+
+At TP1, the image pipeline derives all timestep groups from its denoise
+schedule and prefills the bounded exact cache. A projection stages its weights
+once for the missing groups that fit in the cache and restores CPU bindings
+before storing results. The denoise loop reuses each prepared timestep embedding
+and its exact cache digest. Prefill copies the embeddings to the host together
+and hashes each group with its original dtype and shape.
+The prefill preserves each group's projection shape and uses the existing cache
+checks for effective weights and numerical settings. Uncached outputs can still
+use the original projection path. The TP2 path stages on demand.
 
 ### Resident-core device storage
 
