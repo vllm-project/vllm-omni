@@ -126,3 +126,53 @@ def test_qwen_reference_gate_uses_resolved_sdpa(single_rank, reference_eager):
     expected_method = qwen._ReferenceTextQKVMethod if expected else linear.UnquantizedLinearMethod
     assert type(attention.add_kv_proj.quant_method) is expected_method
     assert type(attention.to_qkv.quant_method) is linear.UnquantizedLinearMethod
+
+
+@hardware_test(res={"rocm": "MI325"}, num_cards=1)
+@torch.inference_mode()
+def test_layered_sdpa_preserves_rope_rounding_on_mi3xx(single_rank, monkeypatch):
+    from vllm.platforms import rocm
+
+    config = OmniDiffusionConfig(
+        dtype=torch.bfloat16,
+        enforce_eager=False,
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
+    )
+
+    def attention(layered: bool):
+        return qwen.QwenImageCrossAttention(
+            dim=256, num_heads=2, head_dim=128, added_kv_proj_dim=256, use_layer3d_rope=layered
+        )
+
+    with set_current_diffusion_config(config):
+        assert not attention(False).fp32_rope
+        layered = attention(True)
+        assert not layered.reference_precision
+        assert layered.fp32_rope == rocm.on_mi3xx()
+        with monkeypatch.context() as mp:
+            mp.setattr(rocm, "on_mi3xx", lambda: False)
+            assert not attention(True).fp32_rope
+
+    if not layered.fp32_rope:
+        return
+
+    generator = torch.Generator(device="cuda").manual_seed(19435)
+    norm_q = layered.norm_q.to(device="cuda", dtype=torch.bfloat16)
+    norm_k = layered.norm_k.to(device="cuda", dtype=torch.bfloat16)
+
+    def run(query, key, table):
+        return qwen._qwen_image_qk_norm_rope(
+            query, key, norm_q, norm_k, table, layered.rope, layered.eps, fp32_rope=layered.fp32_rope
+        )
+
+    compiled = torch.compile(run, fullgraph=True)
+    for seq_len in (73, 2112):
+        q, k, _ = torch.randn(1, seq_len, 3, 2, 128, device="cuda", dtype=torch.bfloat16, generator=generator).unbind(2)
+        angles = torch.randn(seq_len, 64, device=q.device, generator=generator)
+        freqs = torch.polar(torch.ones_like(angles), angles)
+        reference = qwen._reference_qk_norm_rope(q, k, norm_q, norm_k, freqs)
+        eager = run(q, k, freqs)
+        for actual, plain, expected in zip(compiled(q, k, freqs), eager, reference, strict=True):
+            assert actual.dtype == q.dtype
+            torch.testing.assert_close(actual, plain, rtol=0, atol=0)
+            assert (actual.float() - expected.float()).abs().mean().item() < 1e-5

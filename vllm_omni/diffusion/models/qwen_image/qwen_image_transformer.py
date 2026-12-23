@@ -201,15 +201,16 @@ def _qwen_image_qk_norm_rope(
     eps: float,
     *,
     use_fused: bool = True,
+    fp32_rope: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     head_dim = q.shape[-1]
     rotary_dim = freqs.shape[-1] * 2
     batch, seq_len, num_heads, _ = q.shape
     tokens = batch * seq_len
-    if (
-        use_fused
-        and tokens >= _fused_min_tokens()
-        and _fused_cuda_supported(q, k, head_dim, rotary_dim, interleaved=True)
+    preserve_rounding = fp32_rope and q.is_cuda and q.dtype == k.dtype == torch.bfloat16
+    if use_fused and (
+        preserve_rounding
+        or (tokens >= _fused_min_tokens() and _fused_cuda_supported(q, k, head_dim, rotary_dim, interleaved=True))
     ):
         num_kv_heads = k.shape[2]
         rope_table = torch.cat((freqs.real, freqs.imag), dim=-1)
@@ -227,6 +228,7 @@ def _qwen_image_qk_norm_rope(
             rope_table,
             eps,
             interleaved=True,
+            preserve_rounding=preserve_rounding,
         )
         return (
             fused_q.reshape(batch, seq_len, num_heads, head_dim),
@@ -821,6 +823,8 @@ def _reference_qk_norm_rope(
 
 
 class QwenImageCrossAttention(nn.Module):
+    fp32_rope = False
+
     def __init__(
         self,
         dim: int,  # query_dim
@@ -837,6 +841,7 @@ class QwenImageCrossAttention(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         reference_eager: bool = False,
+        use_layer3d_rope: bool = False,
     ) -> None:
         super().__init__()
         assert dim % num_heads == 0
@@ -903,12 +908,12 @@ class QwenImageCrossAttention(nn.Module):
         self.rope = RotaryEmbedding(is_neox_style=False)
         # TORCH_SDPA is the existing conservative correctness reference. Do not
         # change the selected attention backend or compiled/FA arithmetic.
-        self.reference_precision = bool(
-            reference_eager
-            and current_omni_platform.is_cuda()
-            and self.attn.attn_backend is not None
-            and self.attn.attn_backend.get_name() == "SDPA"
-        )
+        sdpa = self.attn.attn_backend is not None and self.attn.attn_backend.get_name() == "SDPA"
+        self.reference_precision = reference_eager and current_omni_platform.is_cuda() and sdpa
+        if use_layer3d_rope and sdpa and current_omni_platform.is_rocm():
+            from vllm.platforms.rocm import on_mi3xx
+
+            self.fp32_rope = on_mi3xx()
         norm_cls = DiffusersRMSNorm if self.reference_precision else nn.RMSNorm
         self.norm_q = norm_cls(head_dim, eps=eps) if qk_norm else nn.Identity()
         self.norm_k = norm_cls(head_dim, eps=eps) if qk_norm else nn.Identity()
@@ -1010,6 +1015,7 @@ class QwenImageCrossAttention(nn.Module):
                     self.rope,
                     self.eps,
                     use_fused=self.qk_norm,
+                    fp32_rope=self.fp32_rope,
                 )
                 txt_query, txt_key = _qwen_image_qk_norm_rope(
                     txt_query,
@@ -1019,6 +1025,7 @@ class QwenImageCrossAttention(nn.Module):
                     txt_freqs,
                     self.rope,
                     self.eps,
+                    fp32_rope=self.fp32_rope,
                 )
             if mixfusion_plan is not None:
                 # MixFusion chunked layout: image chunks stay stacked on the
@@ -1138,6 +1145,7 @@ class QwenImageTransformerBlock(nn.Module):
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
         reference_eager: bool = False,
+        use_layer3d_rope: bool = False,
     ):
         super().__init__()
 
@@ -1161,6 +1169,7 @@ class QwenImageTransformerBlock(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
             reference_eager=reference_eager,
+            use_layer3d_rope=use_layer3d_rope,
         )
         self.reference_precision = self.attn.reference_precision
         norm_cls = _ReferenceAdaLayerNorm if self.reference_precision else AdaLayerNorm
@@ -1517,6 +1526,7 @@ class QwenImageTransformer2DModel(CachedTransformer):
                     quant_config=quant_config,
                     prefix=f"transformer_blocks.{i}",
                     reference_eager=od_config.enforce_eager and od_config.dtype == torch.bfloat16,
+                    use_layer3d_rope=use_layer3d_rope,
                 )
                 for i in range(num_layers)
             ]

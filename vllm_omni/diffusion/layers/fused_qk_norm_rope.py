@@ -1407,11 +1407,14 @@ def fused_qk_norm_rope(
     rotary_dim: int | None = None,
     interleaved: bool = False,
     cuda_rms_norm: bool = False,
+    preserve_rounding: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply Q/K RMSNorm and packed RoPE (half-split or adjacent pairs).
 
     ``cuda_rms_norm`` preserves the CUDA RMSNorm reduction for BF16 D=128
-    followed by eager interleaved RoPE.
+    followed by eager interleaved RoPE. With ``preserve_rounding``, keep the
+    fallback behind the registered op when compiling so RMSNorm rounds to the
+    activation dtype before the FP32 rotation.
     """
     if q.ndim != 3 or k.ndim != 3:
         raise ValueError(f"q and k must be [tokens, heads, head_dim], got {q.shape} and {k.shape}")
@@ -1450,7 +1453,8 @@ def fused_qk_norm_rope(
     q_weight = q_weight.contiguous()
     k_weight = k_weight.contiguous()
     rope_table = rope_table.contiguous()
-    if not _fused_cuda_supported(q, k, head_dim, rotary_dim, interleaved):
+    keep_op = preserve_rounding and q.is_cuda and torch.compiler.is_compiling()
+    if not keep_op and not _fused_cuda_supported(q, k, head_dim, rotary_dim, interleaved):
         return _fused_qk_norm_rope_impl(
             q,
             k,
