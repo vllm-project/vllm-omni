@@ -279,6 +279,16 @@ class DuplexPath:
     def on_text_click(self, point: tuple[float, float]) -> None:
         self._unattributed["speak"].append(self.world.click(point, "text"))
 
+    async def _on_click_call(self, event: DuplexEvent, call: Mapping[str, object]) -> None:
+        """Apply a call of the declared ``click`` tool, and answer it unless the server held it back."""
+        point = parse_click_arguments(call.get("arguments")) if call.get("name") == "click" else None
+        if point is None:
+            self.world.note("unusable_action", text=str(call.get("arguments")))
+        else:
+            self.world.click(point, "tool")
+        if event.type == "response.output_item.done":
+            await self.client.send_function_call_output(str(call["call_id"]), CALL_RESULT)
+
     def _on_receipt(self, receipt: Mapping[str, object]) -> None:
         """Tie clicks to the newest frame the model had finished when their unit completed.
 
@@ -440,6 +450,35 @@ class SagePlannerPath(SagePath):
             await asyncio.gather(self._loop, return_exceptions=True)
 
 
+class NativeToolPath(DuplexPath):
+    """A full-duplex model that calls the declared ``click`` tool while audio and frames keep coming.
+
+    No model served here takes continuous audio and video, supports declared tools and goes on by
+    itself after a call result, so everything assumed about such a model belongs in this class. It
+    gets the session settings of :class:`DuplexPath`, and the client never sends ``response.create``.
+    Left open: its default instructions, and which unit receipt a call belongs to, so a click gets
+    no frame. A repeat the server held back is not applied, because no client would receive it.
+    """
+
+    instructions = (
+        _TASK + f"Always click with the click tool. {_COORDINATES} Stay silent when there is nothing to click."
+    )
+
+    def session_config(self) -> SessionConfig:
+        config = super().session_config()
+        config.extra_body["realtime_tools"] = [CLICK_TOOL]
+        return config
+
+    async def on_event(self, event: DuplexEvent) -> None:
+        if event.type == "response.output_item.done" and (call := _function_call(event)) is not None:
+            await self._on_click_call(event, call)
+        else:
+            await super().on_event(event)
+
+    def on_text_click(self, point: tuple[float, float]) -> None:
+        self.world.note("unusable_action", text=f"click at {point} in text")
+
+
 class QwenVadPath(DuplexPath):
     """Qwen3-Omni behind server VAD: turns from speech, then a client-driven tool loop.
 
@@ -512,19 +551,10 @@ class QwenVadPath(DuplexPath):
             if not self._busy and not self._speaking:
                 self._arm(self.options.reprompt_s)
         elif (call := _function_call(event)) is not None:
-            await self._on_call(event, call)
+            self._called |= event.type == "response.output_item.done"
+            await self._on_click_call(event, call)
         else:
             await super().on_event(event)
-
-    async def _on_call(self, event: DuplexEvent, call: Mapping[str, object]) -> None:
-        point = parse_click_arguments(call.get("arguments")) if call.get("name") == "click" else None
-        if point is None:
-            self.world.note("unusable_action", text=str(call.get("arguments")))
-        else:
-            self.world.click(point, "tool")
-        if event.type == "response.output_item.done":
-            self._called = True
-            await self.client.send_function_call_output(str(call["call_id"]), CALL_RESULT)
 
     def _disarm(self) -> None:
         """Drop the planned request, unless it is already on its way."""
@@ -569,6 +599,7 @@ PATHS: dict[str, type[DuplexPath]] = {
     "minicpmo": DuplexPath,
     "sage": SagePath,
     "sage-planner": SagePlannerPath,
+    "native-tools": NativeToolPath,
     "qwen-vad": QwenVadPath,
 }
 

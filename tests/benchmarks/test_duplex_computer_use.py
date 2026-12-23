@@ -289,6 +289,13 @@ def _click_in_delegate(server: _ScriptedServer, frame: str) -> str | None:
     return "delegate"
 
 
+def _click_with_tool(server: _ScriptedServer, frame: str) -> str | None:
+    if (point := server.next_click(frame)) is None:
+        return None
+    server.respond(call=("click", {"x": point[0], "y": point[1]}))
+    return "listen"
+
+
 class _TurnServer(_ScriptedServer):
     """Server VAD and a tool loop. The first answer after each turn is words, to exercise the re-prompt."""
 
@@ -362,6 +369,50 @@ def test_native_paths_hit_every_target_and_name_the_frame(path, act, frame_mode,
         assert set(outputs) == {"ok"}
 
 
+@pytest.mark.parametrize("frame_mode", ["paired", "standalone"])
+def test_native_tool_path_clicks_with_calls_and_never_prompts_the_model(frame_mode, monkeypatch):
+    server = _NativeServer(_click_with_tool)
+    world, summary = _play("native-tools", server, monkeypatch, frame_mode=frame_mode)
+    assert summary["clicks"]["outcomes"] == {"hit": 4, "during_speech": 1}
+    assert all(row["first_click_right"] == 1.0 for row in summary["kinds"].values())
+    assert summary["clicks"]["with_known_frame"] == summary["reprompts"] == 0
+    assert {row["source"] for row in world.trace if row["kind"] == "click"} == {"tool"}
+    assert "response.create" not in {message["type"] for message in server.sent}
+    items = [message["item"] for message in server.sent if message["type"] == "conversation.item.create"]
+    assert [(item["call_id"], item["output"]) for item in items[:5]] == [(f"cr{n}", "ok") for n in range(1, 6)]
+
+
+@pytest.mark.parametrize("path", ["native-tools", "qwen-vad"])
+def test_a_call_without_a_click_is_answered_but_not_applied(path, monkeypatch):
+    def act(server: _ScriptedServer, frame: str) -> str | None:
+        if not server.responses:
+            server.respond(call=("click", {"x": 5}))
+            server.respond(call=("scroll", {"x": 5, "y": 5}))
+        return None
+
+    server = _NativeServer(act)
+    if path == "qwen-vad":
+        monkeypatch.setattr(server, "handle", lambda message: act(server, ""))
+    _, summary = _play(path, server, monkeypatch, timeout_s=0.3)
+    assert (summary["clicks"]["total"], summary["unusable_actions"]) == (0, 2)
+    outputs = [m["item"]["call_id"] for m in server.sent if m.get("item", {}).get("type") == "function_call_output"]
+    assert outputs == ["cr1", "cr2"]
+
+
+def test_native_tool_path_ignores_a_repeat_the_server_held_back(monkeypatch):
+    def act(server: _ScriptedServer, frame: str) -> str | None:
+        decision = _click_with_tool(server, frame)
+        if decision and server.clicked:
+            arguments = json.dumps(dict(zip("xy", server.clicked, strict=True)))
+            server.emit("duplex.function_call.suppressed", event={"name": "click", "arguments": arguments})
+        return decision
+
+    server = _NativeServer(act)
+    world, summary = _play("native-tools", server, monkeypatch)
+    assert summary["clicks"]["outcomes"] == {"hit": 4, "during_speech": 1}
+    assert "duplex.function_call.suppressed" in {row["event"]["type"] for row in world.trace if "event" in row}
+
+
 def test_silent_model_misses_everything_without_failing(monkeypatch):
     _, summary = _play("minicpmo", _NativeServer(lambda server, frame: None), monkeypatch, timeout_s=0.3)
     assert summary["failed_trials"] == 0
@@ -411,8 +462,9 @@ def test_qwen_path_asks_again_when_the_server_drops_a_request(monkeypatch):
     assert summary["errors"] == 1
 
 
-def test_a_click_sage_says_aloud_is_not_an_action(monkeypatch):
-    world, summary = _play("sage", _NativeServer(_click_in_text), monkeypatch, timeout_s=0.3)
+@pytest.mark.parametrize("path", ["sage", "native-tools"])
+def test_a_click_said_aloud_instead_of_called_is_not_an_action(path, monkeypatch):
+    world, summary = _play(path, _NativeServer(_click_in_text), monkeypatch, timeout_s=0.3)
     assert summary["clicks"]["outcomes"] == {}
     assert "unusable_action" in {row["kind"] for row in world.trace}
 
@@ -484,22 +536,54 @@ def test_a_dropped_session_is_reported_as_a_failed_trial(tmp_path, monkeypatch):
     assert result["config"]["instructions"] == PATHS["minicpmo"].instructions
 
 
+def test_a_model_without_tools_refuses_the_session_and_fails_the_trial(tmp_path, monkeypatch):
+    from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError, validate_session_tools
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
+
+    capabilities = MiniCPMO45DuplexPlugin(lambda audio, rate, fmt, speed: None).capabilities(max_sessions=1)
+
+    class Refusing(_NativeServer):
+        async def send(self, raw: str) -> None:
+            message = json.loads(raw)
+            with pytest.raises(DuplexRuntimeConfigError) as refusal:
+                validate_session_tools(capabilities, message["session"]["extra_body"])
+            self.emit("error", error={"code": refusal.value.code, "message": str(refusal.value)})
+
+    monkeypatch.setattr(cli, "load_voice", lambda directory: (_voice(), {}))
+    server = Refusing(_click_with_tool)
+    monkeypatch.setattr(paths.DuplexClient, "_default_connect", lambda self, url: server.connect(url))
+    argv = ["run", "--path", "native-tools", "--model", "m", "--output-dir", str(tmp_path), "--trials", "1"]
+    assert cli.main([*argv, "--warmup", "0"]) == 1
+    assert "does not support tools" in json.loads((tmp_path / "trial-0.json").read_text())["failure"]
+
+
 @pytest.mark.parametrize("path", sorted(PATHS))
 def test_the_real_plugins_accept_each_session(path):
     from vllm_omni.engine.duplex.config import DuplexSessionConfig
     from vllm_omni.engine.duplex.plugin import validate_session_tools
+    from vllm_omni.engine.duplex.session.input_clock import check_input_clock_supported
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
+    from vllm_omni.model_executor.models.nemotron_voicechat.duplex.plugin import NemotronVoiceChatDuplexPlugin
     from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
     from vllm_omni.model_executor.models.sage_interaction.duplex.plugin import SageInteractionDuplexPlugin
 
-    plugin_type = {"minicpmo": MiniCPMO45DuplexPlugin, "qwen-vad": Qwen3OmniDuplexPlugin}.get(
-        path, SageInteractionDuplexPlugin
-    )
+    plugin_type = {
+        "minicpmo": MiniCPMO45DuplexPlugin,
+        "native-tools": NemotronVoiceChatDuplexPlugin,
+        "qwen-vad": Qwen3OmniDuplexPlugin,
+    }.get(path, SageInteractionDuplexPlugin)
     plugin = plugin_type(lambda audio, rate, fmt, speed: None)
-    options = PathOptions(url="ws://test", model="m", ref_audio="data:audio/wav;base64,AA==", planner_url="http://test")
+    options = PathOptions(
+        url="ws://test",
+        model="m",
+        unit_receipts=path != "native-tools",
+        ref_audio="data:audio/wav;base64,AA==",
+        planner_url="http://test",
+    )
     session = PATHS[path](options, World(Episode(0)))
     config = DuplexSessionConfig.from_realtime(session.client.config.to_session_payload(model="m"), model="m")
     plugin.validate_client_extra_body(config.extra_body)
     validate_session_tools(plugin.capabilities(max_sessions=1), config.extra_body)
+    check_input_clock_supported(plugin, config.extra_body)
     assert config.instructions == PATHS[path].instructions
     assert (config.extra_body.get("realtime_turn_detection") is not None) == (path == "qwen-vad")

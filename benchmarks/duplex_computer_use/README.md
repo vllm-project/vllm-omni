@@ -1,7 +1,7 @@
 # Duplex computer use: comparing model paths
 
 A closed-loop client that asks a served model to click coloured squares on a small simulated screen, applies the
-clicks and scores them. It compares three ways to build a realtime computer-use agent on
+clicks and scores them. It compares several ways to build a realtime computer-use agent on
 `/v1/realtime?duplex=1` (the question comes from [#12492](https://github.com/vllm-project/vllm-omni/issues/12492)):
 
 | `--path` | Who sees the screen | How a click arrives | What starts the next action |
@@ -9,11 +9,19 @@ clicks and scores them. It compares three ways to build a realtime computer-use 
 | `minicpmo` | MiniCPM-o 4.5 | `click(x, y)` in its text, because the server has no tool support for this model | the model |
 | `sage` | Sage-Interaction | a `delegate` call whose query is `click(x, y)` | the model |
 | `sage-planner` | Sage-Interaction hears the user; a vision model behind `/v1/chat/completions` looks at its own screenshots | `click(x, y)` from the planner | the planner loop, until Sage delegates something new |
+| `native-tools` | a full-duplex model with video and declared tools; none fits yet (see below) | a declared `click` tool | the model |
 | `qwen-vad` | Qwen3-Omni, as image items | a declared `click` tool | server VAD after speech, otherwise the client: tool result, fresh image, `response.create` |
 | `oracle`, `random` | nobody | simulated | a timer; no server needed |
 
 The last column matters when reading the results. A good follow-up score on `sage-planner` or `qwen-vad` shows that
 the loop around the model works, not that the model acts on its own.
+
+`native-tools` streams audio and frames like `minicpmo`, but clicks through real tool calls. It is for a model that
+takes continuous audio and video, supports declared tools and goes on by itself after a call result
+(`function_call_output_continuation: automatic`). No model in this repository does all of that yet, so only CPU tests
+with a scripted server cover this path. A model without tools refuses the session, and the trial's `failure` says so.
+A session that opens doesn't prove that the model fits: one that ignores video or waits for `response.create` just
+scores badly. Pass `--no-unit-receipts` for a model without unit receipts.
 
 ## The task
 
@@ -81,8 +89,8 @@ event.
   after the correction, `wrong_square` and `empty` are the rest. The screen ignores clicks made while the user is
   still speaking, right or wrong: they are listed but not scored.
 - **Unusable replies** are clicks that name numbers but not in the requested format, calls whose arguments hold no
-  click, and clicks Sage says aloud instead of delegating. They are not applied to the screen. A target with neither a
-  click nor an unusable reply is one the model did not act on.
+  click, and clicks that `sage` or `native-tools` puts in its speech or text. They are not applied to
+  the screen. A target with neither a click nor an unusable reply is one the model did not act on.
 - **Re-prompts** count how often the client had to ask Qwen again after an answer without a call.
 - Qwen gets a new screenshot when the screen has changed and before each request. All screenshots of a trial stay in
   its context, up to the server's limit of 200.
@@ -96,6 +104,7 @@ that the unit finished, not that this frame caused the click. If a click spans t
 | --- | --- |
 | `minicpmo`, `sage` | from the `speak` or `delegate` receipt that follows the click |
 | `sage-planner` | the screenshot in the planner's request |
+| `native-tools` | unknown until a served model shows which receipt a call belongs to; the receipts are in the trace |
 | `qwen-vad` | unknown, the model has no unit receipts |
 
 `--frame-mode paired` (the default) puts each frame in the audio append that completes a second.
