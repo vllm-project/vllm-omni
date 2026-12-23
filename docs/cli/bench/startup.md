@@ -22,7 +22,7 @@ Add `--measure-shutdown` to also time `Omni.close()` in every measured iteration
 
 | Outcome | Meaning |
 | --- | --- |
-| `clean` | Every stage was released without error, and every process exited normally. |
+| `clean` | No stage replica died before `close()`, no stage client raised during it, and every process exited normally. |
 | `deferred` | The orchestrator did not stop in time, and cleanup moved to a background thread. |
 | `failed` | Cleanup raised an error, a process crashed, or a stage process was still alive after `close()`. |
 | `killed` | A stage process was killed, for example because it outlived its grace period. |
@@ -30,4 +30,4 @@ Add `--measure-shutdown` to also time `Omni.close()` in every measured iteration
 
 The process checks cover the stage processes that the benchmark process starts. Workers that a stage starts itself, for example for tensor parallelism, are not checked.
 
-Only `clean` iterations count toward the shutdown average and percentiles. The JSON output adds `avg_cold_shutdown_time`, `cold_shutdown_times` and `cold_shutdown_percentiles` for them (omitted if no iteration was clean), and `cold_shutdowns` with the outcome and `close()` time of every measured iteration, in the same order as `cold_startup_times`. `close_time` is `null` if `close()` raised or did not return. Warm iterations use the `warm_` prefix. Warmup iterations are not reported. Without the flag, the output is unchanged.
+Only `clean` iterations count toward the shutdown average and percentiles. The JSON output adds `avg_cold_shutdown_time`, `cold_shutdown_times` and `cold_shutdown_percentiles` for them (omitted if no iteration was clean), and `cold_shutdowns` with the outcome and `close()` time of every measured iteration, in the same order as `cold_startup_times`. `close_time` is `null` if `close()` raised or did not return. Warm iterations use the `warm_` prefix. Warmup iterations are not reported. The command exits with 0 even if no shutdown was clean, so scripts should check the outcomes. Without the flag, the output is unchanged.

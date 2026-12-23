@@ -255,6 +255,13 @@ def test_runtime_shutdown_does_not_bypass_unconfirmed_consumer_exit(host, mocker
     client.shutdown.assert_not_called()
 
 
+@pytest.mark.parametrize("mps_error", [None, RuntimeError("boom")])
+def test_shared_runtime_shutdown_reports_unclosed_mps_server(host, mocker, mps_error):
+    host.runtime.sharing = mocker.Mock(spec=SharingRuntime, termination_complete=True)
+    host.runtime._mps_servers = {"GPU-0": mocker.Mock(close=mocker.Mock(side_effect=mps_error))}
+    assert host.runtime.shutdown() is (mps_error is None)
+
+
 def test_dead_shared_rank_escalates_instead_of_independent_eviction(host, mocker):
     orchestrator = object.__new__(Orchestrator)
     group = SharingRuntime(host.plan, host)

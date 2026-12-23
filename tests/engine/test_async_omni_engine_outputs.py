@@ -115,7 +115,7 @@ def test_fatal_error_message_surfaces_through_try_get_output(mocker: MockerFixtu
 
 
 def test_output_remains_on_shared_output_path(mocker: MockerFixture):
-    raw_queue = queue.Queue()
+    raw_queue: queue.Queue[OutputMessage] = queue.Queue()
     raw_queue.put_nowait(
         OutputMessage(
             request_id="shared-path-request",
@@ -144,7 +144,7 @@ def test_collective_rpc_preserves_request_queue_backpressure(mocker: MockerFixtu
     request_q = SignallingQueue()
     request_q.put("queue-is-full")
     request_q.put_attempted.clear()
-    rpc_q = queue.Queue()
+    rpc_q: queue.Queue[CollectiveRPCResultMessage] = queue.Queue()
     engine = object.__new__(AsyncOmniEngine)
     engine.request_queue = SimpleNamespace(sync_q=request_q)
     engine.rpc_output_queue = SimpleNamespace(sync_q=rpc_q)
@@ -325,7 +325,7 @@ def test_shutdown_outcome_covers_stage_resources(
     runtime._stage_init_executor = None
     runtime._mps_servers = {"GPU-0": mocker.MagicMock(close=mocker.MagicMock(side_effect=mps_error))}
     runtime._omni_master_server = None
-    runtime._coordinator_runtime = None
+    coordinator = runtime._coordinator_runtime = mocker.MagicMock()
     runtime.stage_pools = [pool]
     engine = _make_engine_for_shutdown(mocker, orchestrator_alive=[True, False])
     engine._runtime = runtime
@@ -334,6 +334,7 @@ def test_shutdown_outcome_covers_stage_resources(
     engine.shutdown()
 
     assert client.shutdown.call_count == 2
+    assert coordinator.close.called is (runtime_cls is DistStageRuntime)
     assert engine.shutdown_outcome == expected
 
 

@@ -95,6 +95,20 @@ def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, float]:
     return result_queue.get()
 
 
+def all_replicas_alive(omni: OmniBase) -> bool:
+    """Whether no stage replica has died, even one whose stage still has another live replica."""
+    try:
+        omni.check_health()
+        for pool in omni.engine.stage_pools:
+            for client in pool.clients:
+                if client is None:
+                    return False
+                client.check_health()
+    except EngineDeadError:
+        return False
+    return True
+
+
 def close_and_time(omni: OmniBase) -> ShutdownResult:
     """Time ``omni.close()`` and check that the teardown really finished.
 
@@ -102,11 +116,7 @@ def close_and_time(omni: OmniBase) -> ShutdownResult:
     killed without the engine noticing. The child processes are listed before
     closing, since reaped children disappear from ``active_children()``.
     """
-    healthy = True
-    try:
-        omni.check_health()
-    except EngineDeadError:
-        healthy = False
+    healthy = all_replicas_alive(omni)
     children = multiprocessing.active_children()
 
     start_time = time.perf_counter()

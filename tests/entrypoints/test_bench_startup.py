@@ -9,6 +9,7 @@ import signal
 import subprocess
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import psutil
 import pytest
@@ -18,7 +19,9 @@ from vllm.v1.utils import shutdown as shutdown_processes
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.config.omni_config import normalize_and_validate_diffusion_engine_ingress_kwargs
+from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.entrypoints.cli.benchmark import startup
+from vllm_omni.entrypoints.omni_base import OmniBase
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 MODEL = "akshan-main/tiny-ernie-image-modular-pipe"
@@ -115,22 +118,42 @@ def raise_error(signum, frame):
     raise RuntimeError("teardown failed")
 
 
-class FakeOmni:
-    """An ``Omni`` whose engine reports ``engine_outcome`` whatever happens to its stage process."""
+def exit_with_zero(signum, frame):
+    raise SystemExit(0)
 
-    def __init__(self, stage, engine_outcome="clean", healthy=True, stops_stage=True):
-        self.engine = SimpleNamespace(shutdown_outcome=None)
-        self.stage = stage
-        self.engine_outcome = engine_outcome
-        self.healthy = healthy
-        self.stops_stage = stops_stage
+
+class FakeClient:
+    def __init__(self, dead=False):
+        self.dead = dead
 
     def check_health(self):
-        if not self.healthy:
+        if self.dead:
             raise EngineDeadError()
 
+
+class FakeEngine:
+    def __init__(self, clients, alive):
+        self.stage_pools = [StagePool(0, clients)]
+        self.alive = alive
+        self.shutdown_outcome = None
+
+    def is_alive(self):
+        return self.alive
+
+
+class FakeOmni(OmniBase):
+    """An ``Omni`` whose engine reports ``engine_outcome`` whatever happens to its stage process."""
+
+    def __init__(self, stage=None, engine_outcome="clean", clients=None, engine_alive=True, on_close=None):
+        self.engine = FakeEngine(clients or [FakeClient()], engine_alive)
+        self.stage = stage
+        self.engine_outcome = engine_outcome
+        self.on_close = on_close
+
     def close(self):
-        if self.stops_stage:
+        if self.on_close is not None:
+            self.on_close()
+        if self.stage is not None:
             shutdown_processes([self.stage], timeout=1.0)
         self.engine.shutdown_outcome = self.engine_outcome
 
@@ -220,12 +243,16 @@ class TestMeasureShutdown:
         ("on_sigterm", "omni_kwargs", "expected"),
         [
             pytest.param(exit_like_a_stage, {}, "clean", id="stage-exit-code"),
+            pytest.param(exit_with_zero, {}, "clean", id="exit-zero"),
             pytest.param(signal.SIG_DFL, {}, "clean", id="terminated"),
             pytest.param(crash, {}, "failed", id="stage-aborts"),
             pytest.param(raise_error, {}, "failed", id="stage-raises"),
             pytest.param(signal.SIG_IGN, {}, "killed", id="stage-ignores-sigterm"),
-            pytest.param(exit_like_a_stage, {"stops_stage": False}, "failed", id="stage-left-running"),
-            pytest.param(exit_like_a_stage, {"healthy": False}, "failed", id="engine-dead-before-close"),
+            pytest.param(exit_like_a_stage, {"engine_alive": False}, "failed", id="orchestrator-dead-before-close"),
+            pytest.param(exit_like_a_stage, {"clients": [FakeClient(), None]}, "failed", id="replica-evicted"),
+            pytest.param(
+                exit_like_a_stage, {"clients": [FakeClient(), FakeClient(dead=True)]}, "failed", id="replica-dead"
+            ),
             pytest.param(exit_like_a_stage, {"engine_outcome": "deferred"}, "deferred", id="engine-deferred"),
             pytest.param(exit_like_a_stage, {"engine_outcome": "failed"}, "failed", id="engine-failed"),
         ],
@@ -235,7 +262,31 @@ class TestMeasureShutdown:
         result = startup.close_and_time(FakeOmni(start_stage(on_sigterm), **omni_kwargs))
 
         assert result["outcome"] == expected
-        assert result["close_time"] >= 0
+
+    def test_stage_left_running_is_not_clean(self, start_stage):
+        start_stage(exit_like_a_stage)
+        assert startup.close_and_time(FakeOmni())["outcome"] == "failed"
+
+    def test_startup_and_close_are_timed_separately(self, fork, monkeypatch):
+        """The startup time must be sent before ``close()``, because it starts the parent's deadline."""
+        events: list[Any] = []
+
+        def close_slowly():
+            events.append("close")
+            time.sleep(0.4)
+
+        def start(args):
+            time.sleep(0.2)
+            return FakeOmni(on_close=close_slowly)
+
+        monkeypatch.setattr(startup.Omni, "from_cli_args", start)
+        startup.run_startup_and_shutdown(None, SimpleNamespace(put=events.append))
+
+        started, closing, closed = events
+        assert started["total_startup_time"] >= 0.2
+        assert closing == "close"
+        assert closed["outcome"] == "clean"
+        assert closed["close_time"] >= 0.4
 
     @pytest.mark.parametrize(
         ("target", "expected"),
