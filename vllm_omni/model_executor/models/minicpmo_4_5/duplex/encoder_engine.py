@@ -16,6 +16,7 @@ from concurrent.futures import Future
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic_ns
 from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
@@ -106,6 +107,7 @@ class _Work:
     descriptor: tuple | None = None
     error: str | None = None
     slot: _IpcSlot | None = None
+    spans: list[tuple[int, int]] | None = None
 
     def reply(self, ok: bool, value: object) -> None:
         if self.slot is not None:
@@ -225,6 +227,20 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
             results.extend(self._encode_group(group))
         return results
 
+    def _dispatch(self, group: list[_Work], payload):
+        """Time the host dispatch once per batch, outside the queue and EC transfer."""
+        operation = group[0].operation
+        if not any(work.spans is not None for work in group):
+            return self.runtime.dispatch(operation, payload)
+        start = monotonic_ns()
+        try:
+            return self.runtime.dispatch(operation, payload)
+        finally:
+            end = monotonic_ns()
+            for work in group:
+                if work.spans is not None:
+                    work.spans.append((start, end))
+
     def _encode_group(self, group: list[_Work]) -> list[torch.Tensor]:
         """Run compatible slots once, keeping the EC descriptor private to each request."""
         if len(group) == 1:
@@ -232,7 +248,7 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
         operation = group[0].operation
         payload = [item for work in group for item in work.payload]
         try:
-            output = self.runtime.dispatch(operation, payload)
+            output = self._dispatch(group, payload)
             if output is None or len(output) != len(payload):
                 raise ValueError("MiniCPM-o encoder returned an incomplete batch")
         except Exception as exc:  # noqa: BLE001
@@ -250,7 +266,7 @@ class MiniCPMODuplexEncoder(MiniCPMO45OmniLLMForConditionalGeneration):
     def _encode(self, work: _Work, output=None) -> torch.Tensor:
         try:
             if output is None:
-                output = self.runtime.dispatch(work.operation, work.payload)
+                output = self._dispatch([work], work.payload)
             packed, layout, rows = _pack_embeddings(output)
             work.descriptor = (work.key if packed is not None else None, layout, rows)
             if packed is not None:
@@ -377,7 +393,9 @@ class _Connection(socketserver.BaseRequestHandler):
         try:
             _send(self.request, self.server.info)
             while True:
-                operation, payload = _receive(self.request)
+                message = _receive(self.request)
+                operation, payload = message[:2]
+                timed = len(message) == 3 and message[2] is True
                 if operation == "open_ipc":
                     if not self.server.ipc or slot is not None:
                         return
@@ -396,7 +414,7 @@ class _Connection(socketserver.BaseRequestHandler):
                         (None if sid is None else (peer, sid), index, features) for sid, index, features in payload
                     ]
                     sessions.update(sid for sid, _, _ in payload if sid is not None)
-                work = _Work(operation, payload, slot=slot)
+                work = _Work(operation, payload, slot=slot, spans=[] if timed else None)
                 self.server.inbox.put(work)
                 reply = work.result.result()
                 if reply[0] and isinstance(reply[1][0], dict):
@@ -408,6 +426,8 @@ class _Connection(socketserver.BaseRequestHandler):
                         sessions.difference_update(sid for sid, _, _ in payload if sid is not None)
                     shutil.rmtree(self.server.directory / work.key, ignore_errors=True)
                     last_key = None
+                if reply[0] and timed:
+                    reply = (True, (reply[1], work.spans))
                 _send(self.request, reply)
         except (EOFError, OSError):
             return

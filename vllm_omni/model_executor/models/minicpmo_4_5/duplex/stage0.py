@@ -22,6 +22,7 @@ from numpy.typing import NDArray
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
+from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
@@ -2476,7 +2477,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             inputs = tuple(frames)
             discarded = Event()
             try:
-                future = pool.submit(self._prepare_early_vision_payload, inputs, discarded)
+                future = pool.submit(self._prepare_early_vision_payload, inputs, discarded, duplex_input_work(buffer))
             except (OSError, RuntimeError):
                 discarded.set()
                 self._early_vision_slots.release()
@@ -2505,7 +2506,9 @@ class MiniCPMO45Stage0DuplexRuntime:
         logger.info_once("MiniCPM-o early CPU frame preprocessing used")
         return future
 
-    def _prepare_early_vision_payload(self, frames: tuple[object, ...], discarded: Event) -> list[Any] | None:
+    def _prepare_early_vision_payload(
+        self, frames: tuple[object, ...], discarded: Event, work: DuplexInputWork | None = None
+    ) -> list[Any] | None:
         if discarded.is_set():
             return None
         try:

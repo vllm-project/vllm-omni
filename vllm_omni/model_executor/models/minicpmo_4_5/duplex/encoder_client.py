@@ -26,11 +26,14 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from transformers import BatchFeature
 from vllm.logger import init_logger
 
+from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
+
 from .encoder_transport import (
     _DEFAULT_ENCODER_TOKEN_BUDGET,
     _RPC_TIMEOUT_S,
     EncoderBatchRejectedError,
     _audio_rows,
+    _capture_encoder_work,
     _Channel,
     _check_socket_directory,
     _encoder_revision,
@@ -239,6 +242,8 @@ class _PendingFrame:
     discarded: threading.Event
     ready: torch.Event | None = None
     result: Future[list[torch.Tensor] | None] = field(default_factory=Future)
+    work: DuplexInputWork | None = None
+    spans: list[tuple[int, int]] | None = None
 
 
 @dataclass
@@ -248,6 +253,8 @@ class _PendingAudio:
     waveform: np.ndarray
     chunk: np.ndarray
     result: Future = field(default_factory=Future)
+    work: DuplexInputWork | None = None
+    spans: list[tuple[int, int]] | None = None
 
 
 class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
@@ -377,7 +384,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 ThreadPoolExecutor(max_workers=1, thread_name_prefix="minicpmo-vision")
             )
 
-    def _prepare_early_vision_payload(self, frames, discarded):
+    def _prepare_early_vision_payload(self, frames, discarded, work=None):
         """Overlap stateless vision with the Thinker, keeping audio history on the scheduled path."""
         processed = super()._prepare_early_vision_payload(frames, discarded)
         if not processed or discarded.is_set() or self._vision_executor is None:
@@ -390,7 +397,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                     self._vision_executor.submit(self._encode_queued_frames)
                 except (RuntimeError, OSError):
                     return processed
-            pending = [_PendingFrame(frame, discarded) for frame in processed]
+            pending = [_PendingFrame(frame, discarded, work=work) for frame in processed]
             self._vision_queue.extend(pending)
             return pending
 
@@ -402,7 +409,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         if not active:
             return
         try:
-            with self._vision_stream:
+            with self._vision_stream, _capture_encoder_work(any(item.work is not None for item in active)) as spans:
                 encoded = self._encode_frames([item.frame for item in active], early=True)
                 ready = self._vision_stream.record_event()
             if encoded is not None and len(encoded) != len(active):
@@ -415,6 +422,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
             return
         for item, blocks in zip(active, encoded or [None] * len(active), strict=True):
             item.ready = ready
+            item.spans = spans
             item.result.set_result(blocks)
 
     def _encode_processed_vision_batch(self, processed):
@@ -426,6 +434,8 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
             if isinstance(item, _PendingFrame):
                 if not item.result.cancel():
                     blocks = item.result.result()
+                    if blocks and item.work is not None and item.spans:
+                        item.work.spans.update(item.spans)
                     if blocks and item.ready is not None:
                         item.ready.wait()
                 item = item.frame
@@ -631,7 +641,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         if not len(waveform) or len(state.audio_buffer) + len(waveform) < size:
             return vision_ready
         chunk = np.concatenate((state.audio_buffer, waveform))[:size]
-        pending = _PendingAudio(state, (epoch, seq), waveform, chunk)
+        pending = _PendingAudio(state, (epoch, seq), waveform, chunk, work=duplex_input_work(buffer))
         self._pending_audio[session_id] = pending
         self._queued_audio.append(pending)
         return False
@@ -685,7 +695,8 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
 
     def _send_audio_batch(self, group, units):
         try:
-            embeddings = self._call("audio", units)
+            with _capture_encoder_work(any(item.work is not None for item in group)) as spans:
+                embeddings = self._call("audio", units)
             if len(embeddings) != len(group):
                 raise EncoderRequestError("MiniCPM-o encoder returned an incomplete audio batch")
             ready = self._audio_stream.record_event()
@@ -699,6 +710,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
             if embedding is None:
                 item.result.set_exception(EncoderRequestError("MiniCPM-o streaming audio embedding returned empty"))
             else:
+                item.spans = spans
                 item.result.set_result((len(item.chunk), embedding, ready))
 
     def _stage_prefill_steps(self, state, audio_waveform, **kwargs):
@@ -716,6 +728,8 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
                 size, embedding, ready = pending.result.result()
                 if not matches:
                     raise EncoderRequestError("MiniCPM-o pending audio no longer matches the accepted append")
+                if pending.work is not None and pending.spans:
+                    pending.work.spans.update(pending.spans)
                 ready.wait()
                 embedding.record_stream(torch.accelerator.current_stream(embedding.device))
                 kwargs["first_audio"] = (size, embedding)

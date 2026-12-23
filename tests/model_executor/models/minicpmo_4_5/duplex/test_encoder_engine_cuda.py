@@ -21,7 +21,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
     MiniCPMOIPCConnector,
     _EncoderServer,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_transport import _receive
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_transport import _capture_encoder_work, _receive
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import EncoderRequestError
 
 pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
@@ -149,7 +149,12 @@ def test_encoder_engine_ipc_connector_reuse_fallback_and_clean_exit(tmp_path):
                 if value == 4:
                     with pytest.raises(EncoderRequestError):
                         endpoint.call("vision", [dict(inputs[0], tgt_sizes=[]), inputs[1]])
-                frames, missing = endpoint.call("vision", inputs)
+                with _capture_encoder_work(value % 2 == 0) as spans:
+                    frames, missing = endpoint.call("vision", inputs)
+                if value % 2 == 0:
+                    assert spans and len(spans) == 1 and spans[0][0] < spans[0][1]
+                else:
+                    assert spans is None
                 assert missing is None and frames[1].shape == (0, 7)
                 outputs.append((frames[0], frames[0] + 1))
 

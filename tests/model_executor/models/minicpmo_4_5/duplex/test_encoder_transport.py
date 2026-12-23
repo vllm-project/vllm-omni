@@ -4,7 +4,7 @@
 import socket
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from threading import Event, Lock, Timer
+from threading import BoundedSemaphore, Event, Lock, Timer
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
+from vllm_omni.core.sched.duplex_stage_work import duplex_input_work
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import ExternalEncoderRuntime, _Endpoint
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import _ProducerRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_transport import (
@@ -302,6 +303,49 @@ def test_early_vision_batches_live_frames_and_merges_scheduled_misses(early_visi
     assert runtime._vision_stream.record_event.return_value.wait.call_count == 2
     for block in (a, b):
         block.record_stream.assert_called_once_with("thinker")
+
+
+def test_only_consumed_measured_frames_receive_fused_dispatch_time(early_vision, monkeypatch, tmp_path):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import stage0
+
+    runtime = early_vision
+    runtime._early_vision_frames = {}
+    runtime._early_vision_frames_lock = Lock()
+    runtime._early_vision_slots = BoundedSemaphore(3)
+    runtime._vision_prefetch_workers = 1
+    appends = [
+        {"duplex": dict(session_id=sid, epoch=1, seq=2, data_plane=True, payload={"video_frames": [sid]})}
+        for sid in ("used", "unused", "off")
+    ]
+    for buffer in appends[:2]:
+        buffer["duplex"]["perf_chunk"] = [1, 2]
+    with ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(stage0, "_frame_preprocess_pool", lambda *args, **kwargs: pool)
+        for buffer in appends:
+            runtime.prefetch_vision_cpu(buffer)
+
+    def encode(frames, *, early):
+        assert early
+        channel.call("vision", frames)
+        return [[Mock()] for _ in frames]
+
+    runtime._encode_frames.side_effect = encode
+    local, peer = socket.socketpair()
+    with local, peer:
+        peer.settimeout(5)
+        channel = _Channel(local, str(tmp_path))
+        _send(peer, (True, (_pack_embeddings([None]), [[10, 20]])))
+        runtime._encode_queued_frames()
+        assert list(_receive(peer)) == ["vision", ["used", "unused", "off"], True]
+        _send(peer, (True, _pack_embeddings([None])))
+        channel.call("vision", [])
+        assert list(_receive(peer)) == ["vision", []]
+    for sid in ("used", "off"):
+        prepared = runtime._take_early_vision_frames((sid, 1, 2), (sid,)).result()
+        runtime._encode_processed_vision_batch(prepared)
+    assert duplex_input_work(appends[0]).spans == {(10, 20)}
+    assert not duplex_input_work(appends[1]).spans
+    assert duplex_input_work(appends[2]) is None
 
 
 def test_scheduler_claims_queued_vision_without_duplicate_encoding(early_vision):

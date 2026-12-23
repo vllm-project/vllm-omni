@@ -15,7 +15,13 @@ import numpy as np
 import pytest
 import torch
 from huggingface_hub import ResolvedRevision
+from vllm import SamplingParams
 
+from vllm_omni.benchmarks.duplex_session_metrics import session_stats_turn_metrics
+from vllm_omni.core.sched.duplex_stage_work import DuplexStageWorkRecorder
+from vllm_omni.core.sched.output import OmniNewRequestData, OmniSchedulerOutput
+from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
+from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import (
     ExternalEncoderRuntime,
     _connect,
@@ -52,6 +58,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMOConfig,
 )
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.request import OmniRequest
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
@@ -742,6 +749,69 @@ def pipeline(monkeypatch):
         yield runtime, state, buffer, waveform
 
 
+def test_prefetched_encoder_dispatch_reaches_busy_rtf(pipeline, tmp_path, monkeypatch):
+    """Exercise the producer, Unix socket, host EC, consumed audio and session stats together."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
+
+    runtime, state, buffer, waveform = pipeline
+    runtime._tp = None
+    ledger = SessionPerfLedger(stages=[(0, "thinker"), (1, "talker")], opened_at_ns=0)
+    chunk = dict(epoch=1, seq=6, turn_id=0, turn_seq=0, submitted_ns=0)
+    ledger.drop_chunk(ledger.open_chunk(**chunk))
+    retry = ledger.open_chunk(**chunk)
+    buffer["duplex"]["perf_chunk"] = list(retry)
+    ms = 1_000_000
+    monkeypatch.setattr(encoder_engine, "monotonic_ns", Mock(side_effect=[10 * ms, 40 * ms]))
+    monkeypatch.setattr(
+        "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
+    )
+    model = _slot_model([])
+    model.runtime.dispatch.return_value = [torch.ones(1, 2)]
+    mc = SimpleNamespace(model="mini", revision=None, dtype=torch.float32)
+    engine = Mock()
+    engine.vllm_config.model_config = mc
+    engine.model_executor.driver_worker.worker.get_model.return_value = model
+    producer = _connector(str(tmp_path), "ec_producer")
+    tmp_path.chmod(0o700)
+    path = tmp_path / "e"
+    with _EncoderServer(path, tmp_path, engine) as server, ExitStack() as stack:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        stack.callback(thread.join)
+        stack.callback(server.shutdown)
+        runtime._main_channels = [_connect(str(path), mc, stack)[0]]
+        assert not runtime.input_ready("request", buffer)
+        runtime.flush_encoder_inputs()
+        work = server.inbox.get(timeout=5)
+        packed = model._encode(work)
+        producer.save_caches({work.key: packed}, work.key)
+        work.reply(True, work.descriptor)
+        runtime._pending_audio["session"].result.result(timeout=5)
+
+    recorder = DuplexStageWorkRecorder(clock=Mock(side_effect=[50 * ms, 70 * ms]))
+    request = OmniRequest("request", [1], SamplingParams(max_tokens=1), None, model_intermediate_buffer=buffer)
+    step = OmniSchedulerOutput.make_empty()
+    step.num_scheduled_tokens["request"] = 1
+    step.scheduled_new_reqs.append(OmniNewRequestData.from_request(request, ([],), [1]))
+    output = OmniEngineCoreOutput(request_id="request", new_token_ids=[])
+    recorder.step_begin(step, {"request": request})
+    runtime.stage_prefill_batch([(state, waveform, {"epoch": 1, "seq": 6})])
+    assert runtime.take_staged_prefill(state, 1, 6)["success"]
+    recorder.step_end(step, {0: OmniEngineCoreOutputs(outputs=[output])})
+    assert output.stage_work == [[1, -1, 10 * ms, 30 * ms], [1, -1, 50 * ms, 20 * ms]]
+
+    ledger.record_stage_work([(0, *row) for row in output.stage_work])
+    ledger.record_stage_work([(1, *retry, 60 * ms, 30 * ms)])
+    ledger.mark_handled([retry])
+    ledger.bind_response(epoch=1, turn_id=0, response_id="r")
+    ledger.record_audio(response_id="r", duration_ms=100)
+    ledger.end_response("r")
+    ledger.close_turns(epoch=1, up_to_turn_id=0)
+    metrics = session_stats_turn_metrics(ledger.snapshot()["turns"][0], stage_ids=[0, 1])
+    assert (metrics["generation_ms"], metrics["stall_ms"]) == (70, 20)
+    assert (metrics["busy_rtf"], metrics["stall_ratio"]) == (0.7, 0.2)
+
+
 def test_pending_audio_runs_once_and_preserves_carry(pipeline):
     runtime, state, buffer, waveform = pipeline
     started, resume = Event(), Event()
@@ -977,15 +1047,19 @@ def test_audio_submit_failure_leaves_foreground_path_available(pipeline):
 
 
 @pytest.mark.parametrize("operation", ["audio", "vision"])
-def test_encoder_fuses_slots_and_restores_each_ec_payload(operation):
+def test_encoder_fuses_slots_and_restores_each_ec_payload(operation, monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import encoder_engine
+
+    monkeypatch.setattr(encoder_engine, "monotonic_ns", Mock(side_effect=[123, 456]))
     items: list = [(sid, 0, {}) for sid in ("a", "b", "c")] if operation == "audio" else ["frame0", "frame1", "frame2"]
-    first = _Work(operation, items[:2])
-    last = _Work(operation, items[2:])
+    first = _Work(operation, items[:2], spans=[])
+    last = _Work(operation, items[2:], spans=[])
     model = _slot_model([first, last])
     values = [torch.full((n, 2), n) for n in (3, 1, 2)]
     model.runtime.dispatch.return_value = values if operation == "audio" else [[v] for v in values]
     outputs = model.embed_multimodal(duplex_slot=torch.tensor([1, 0]))
     model.runtime.dispatch.assert_called_once_with(operation, items[2:] + items[:2])
+    assert first.spans == last.spans == [(123, 456)]
     torch.testing.assert_close(outputs[0], values[0])
     torch.testing.assert_close(outputs[1], torch.cat(values[1:]))
     assert first.descriptor[0] == first.key and first.descriptor[2] == [1, 2]

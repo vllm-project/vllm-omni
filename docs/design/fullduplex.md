@@ -1661,7 +1661,14 @@ for queue updates and the final validity check before delivery.
   into connector payloads. Stage schedulers (`DuplexStageWorkRecorder`) time
   every step of a request that carries a chunk and return the spans on
   `OmniEngineCoreOutput.stage_work`, which the orchestrator hands to the
-  session as it collects them. `DuplexEngineSession.perf`
+  session as it collects them. For MiniCPM-o 4.5 duplex, early audio and vision
+  work can run on a separate encoder before Stage 0 schedules the append.
+  The encoder measures host-side model dispatch with the same monotonic clock,
+  excluding RPC queueing and embedding transfer. Stage 0 reports those spans
+  when it consumes the prefetched embeddings. Fused requests share a span and
+  the turn union counts overlapping work once. Foreground encoding already
+  falls within a scheduled step. These intervals do not measure CUDA kernel
+  duration. `DuplexEngineSession.perf`
   (`SessionPerfLedger`) groups chunks by turn with their acceptance times and
   spans (a chunk is done at its last span end), and records each turn's emitted audio through the
   response it belongs to; turns close on model-turn completion, barge-in or

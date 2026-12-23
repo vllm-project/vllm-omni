@@ -10,7 +10,9 @@ import socket
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from math import prod
 from pathlib import Path
@@ -35,11 +37,26 @@ from .stage0 import EncoderRequestError
 logger = init_logger(__name__)
 
 _codec_local = threading.local()
+_dispatch_spans: ContextVar[list[tuple[int, int]] | None] = ContextVar("minicpmo_encoder_dispatch", default=None)
 
 _DEFAULT_ENCODER_TOKEN_BUDGET = 16384
 _RPC_TIMEOUT_S = 10.0
 _RELEASE_TIMEOUT_S = 1
 _IPC_BUFFER_BYTES = 16 * 1024 * 1024
+
+
+@contextmanager
+def _capture_encoder_work(enabled: bool) -> Iterator[list[tuple[int, int]] | None]:
+    """Scope producer timings to one synchronous RPC on a prefetch worker."""
+    if not enabled:
+        yield None
+        return
+    spans: list[tuple[int, int]] = []
+    token = _dispatch_spans.set(spans)
+    try:
+        yield spans
+    finally:
+        _dispatch_spans.reset(token)
 
 
 class EncoderBatchRejectedError(EncoderRequestError):
@@ -335,7 +352,12 @@ class _Channel:
                             operation, payload = "vision_ipc", descriptor
                             logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
                     slot.sent.record()
-            result = self.exchange((operation, payload))
+            spans = _dispatch_spans.get()
+            if spans is None:
+                result = self.exchange((operation, payload))
+            else:
+                result, intervals = self.exchange((operation, payload, True))
+                spans.extend((start, end) for start, end in intervals)
             if slot is None or slot.stream is None or not isinstance(result[0], dict):
                 return _consume(self.consumer, self.directory, result)
             owner = torch.accelerator.current_stream(slot.buffer.device)
