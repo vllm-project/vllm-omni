@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import base64
+import gc
+import weakref
 from functools import partial
 from types import SimpleNamespace
 
@@ -272,3 +274,50 @@ def test_mrv2_sampling_emits_audio_and_preserves_conversations(tiny_haru: _TinyH
 
         next_frame = run_step(["b"], [1], [1], [PROMPT_LEN + 2, PROMPT_LEN], [3])
         assert next_frame["meta"]["req_id"] == ["b"]
+
+
+def test_dropped_haru_model_frees_runtime_and_graphs_without_gc(monkeypatch) -> None:
+    """Dropping the owning Haru model must release HaruRuntime and attached graphs immediately."""
+    monkeypatch.setattr(runtime_module, "load_tokenizer", lambda _path: _Tokenizer())
+    model = _TinyHaru()
+    model.runtime = HaruRuntime(model, model_path="unused")
+
+    class _FakeGraph:
+        pass
+
+    model.runtime._codec_pool = SimpleNamespace(graph=_FakeGraph())
+    model_ref = weakref.ref(model)
+    runtime_ref = weakref.ref(model.runtime)
+    graph_ref = weakref.ref(model.runtime._codec_pool.graph)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del model
+        assert model_ref() is None
+        assert runtime_ref() is None
+        assert graph_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
+def test_haru_runtime_raises_reference_error_when_model_dropped(monkeypatch) -> None:
+    """Holding HaruRuntime alone must not keep the owning model alive."""
+    monkeypatch.setattr(runtime_module, "load_tokenizer", lambda _path: _Tokenizer())
+    model = _TinyHaru()
+    runtime = HaruRuntime(model, model_path="unused")
+    model.runtime = runtime
+
+    model_ref = weakref.ref(model)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del model
+        assert model_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+    with pytest.raises(ReferenceError):
+        _ = runtime._model
