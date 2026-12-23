@@ -231,6 +231,48 @@ def _xpu_v3_hybrid_kernel_call(
     return sageattn_v3_hybrid(query, key, value, tensor_layout="NHD", valid_kv_len=valid_kv_len)
 
 
+def _forced_mxfp8_sageattn(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, sm_scale: float
+) -> torch.Tensor:
+    """SageAttention V2 MXFP8 (deepklox) on packed NHD BF16 Q/K/V, for the SAGE_ATTN_FORCE_SDPA_BLOCKS blocks."""
+    try:
+        from deepklox import sageattn
+    except ImportError as error:
+        raise RuntimeError(
+            "SAGE_ATTN_PRECISION forced blocks at mxfp8 require deepklox.sageattn with SageAttention V2 support"
+        ) from error
+    # Explicit precision/rotation make missing V2 or device support fatal
+    # in DeepKLOX, never a silent downgrade to its V1/FP8 path.
+    return sageattn(
+        query,
+        key,
+        value,
+        tensor_layout="NHD",
+        precision="mxfp8",
+        is_causal=False,
+        sm_scale=sm_scale,
+        smooth_k=False,
+        smooth_v=True,
+        qk_rotation="rh128",
+        rotation_seed=42,
+        return_lse=False,
+    )
+
+
+if not hasattr(torch.ops.vllm_omni, "sage_attn3_forced_mxfp8"):
+
+    @torch.library.custom_op("vllm_omni::sage_attn3_forced_mxfp8", mutates_args=())
+    def _forced_mxfp8_custom_op(
+        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, sm_scale: float
+    ) -> torch.Tensor:
+        # deepklox's quantization calls .item(); traced inline it breaks the compiled block.
+        return _forced_mxfp8_sageattn(query, key, value, sm_scale).contiguous()
+
+    @_forced_mxfp8_custom_op.register_fake
+    def _(query, key, value, sm_scale):
+        return torch.empty(query.shape, dtype=query.dtype, device=query.device)
+
+
 def _make_xpu_flash_fallback(**impl_kwargs) -> AttentionImpl | None:
     """Build a FlashAttentionImpl to serve the calls the V3 kernel cannot take.
 
@@ -324,6 +366,8 @@ class XPUSageAttention3Impl(AttentionImpl):
                 f"expected {expected_scale} for head_size={head_size}, got {softmax_scale}."
             )
         self.layer_idx = _try_extract_layer_index(prefix)
+        # A bool, not layer_idx, reaches forward: Dynamo would otherwise specialize every block on its index.
+        self._forced_layer = self.layer_idx is not None and self.layer_idx in _SAGE_ATTN3_FORCE_SDPA_BLOCKS
         # Reference path for every call the V3 kernel declines. None => torch SDPA.
         self._flash_fallback = _make_xpu_flash_fallback(
             num_heads=num_heads,
@@ -415,7 +459,10 @@ class XPUSageAttention3Impl(AttentionImpl):
             raise ValueError(f"{contract} exceeds the V2 signed 32-bit stride range")
         if self.causal or self.dropout:
             raise ValueError(f"{contract} requires non-causal attention and dropout_p=0")
-        if not math.isclose(self.softmax_scale, dim**-0.5, rel_tol=1e-6):
+        # __init__ already requires softmax_scale == head_size**-0.5, so the standard scale 1/sqrt(D)
+        # follows from D == head_size. An int check: under torch.compile a float math.isclose on
+        # self.softmax_scale is traced symbolically and graph-breaks the compiled block.
+        if dim != self.head_size:
             raise ValueError(f"{contract} requires the standard softmax scale 1/sqrt(D)")
         if attn_metadata is not None:
             unsupported_fields = (
@@ -446,7 +493,7 @@ class XPUSageAttention3Impl(AttentionImpl):
         forced_mxfp8 = (
             _SAGE_ATTN3_FORCED_MXFP8
             and self.role == "self"
-            and self.layer_idx in _SAGE_ATTN3_FORCE_SDPA_BLOCKS
+            and self._forced_layer
             and (query.ndim != 4 or key.ndim != 4 or query.shape[1] == key.shape[1])
         )
         if forced_mxfp8:
@@ -543,36 +590,17 @@ class XPUSageAttention3Impl(AttentionImpl):
         if (seq_q != seq_kv and not cached_prefix) or (_SAGE_ATTN3_FORCED_MXFP8 and self.role != "self"):
             return fallback("cross_sdpa")
 
-        if self.layer_idx is not None and self.layer_idx in _SAGE_ATTN3_FORCE_SDPA_BLOCKS:
+        if self._forced_layer:
             if forced_mxfp8:
-                try:
-                    from deepklox import sageattn
-                except ImportError as error:
-                    raise RuntimeError(
-                        "SAGE_ATTN_PRECISION forced blocks at mxfp8 require deepklox.sageattn with "
-                        "SageAttention V2 support"
-                    ) from error
                 expected = (seq_q * heads_q * head_dim, heads_q * head_dim, head_dim, 1)
                 # contiguous() may retain noncanonical singleton strides.
                 packed_query, packed_key, packed_value = (
                     tensor if tensor.stride() == expected else tensor.clone(memory_format=torch.contiguous_format)
                     for tensor in (query, key, value)
                 )
-                # Explicit precision/rotation make missing V2 or device support fatal
-                # in DeepKLOX, never a silent downgrade to its V1/FP8 path.
-                output = sageattn(
-                    packed_query,
-                    packed_key,
-                    packed_value,
-                    tensor_layout="NHD",
-                    precision="mxfp8",
-                    is_causal=False,
-                    sm_scale=self.softmax_scale,
-                    smooth_k=False,
-                    smooth_v=True,
-                    qk_rotation="rh128",
-                    rotation_seed=42,
-                    return_lse=False,
+                # An opaque custom op, so torch.compile neither traces nor graph-breaks on the kernel call.
+                output = torch.ops.vllm_omni.sage_attn3_forced_mxfp8(
+                    packed_query, packed_key, packed_value, float(self.softmax_scale)
                 )
                 if _SAGE_ATTN3_CHECK_FINITE and not torch.isfinite(output).all():
                     return fallback("nonfinite_sdpa")

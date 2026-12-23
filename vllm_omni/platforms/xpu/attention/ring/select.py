@@ -177,9 +177,10 @@ def select_xpu_ring_attn_kwargs(
         return None
     # A forced block never reaches the deepklox ring: that ring runs only for mxfp4 / mxfp_hybrid without
     # deep_symm, whose forced blocks (mxfp8) need the DeepSymm ring and raised above.
-    if forced:
+    if forced and not torch.compiler.is_compiling():
         # The DeepSymm ring itself is the block kernel: a forced block keeps it but runs
-        # at the forced-block precision instead of the ring's MX / FP8 precision.
+        # at the forced-block precision instead of the ring's MX / FP8 precision. Not logged
+        # while tracing (a log call graph-breaks); XPUOmniPlatform.ring_attention_layer_idx logs it.
         logger.info_once(
             "DeepSymm ring: blocks %s run at %s (SAGE_ATTN_FORCE_SDPA_BLOCKS).",
             ",".join(map(str, sorted(_SAGE_FORCE_FLASH_BLOCKS))),
