@@ -67,6 +67,13 @@ def dispatch_tiles(
 
 #: Backends whose tile gather runs as an all-gather (see ``gather_tensors``).
 _ALL_GATHER_BACKENDS = ("hccl", "xccl")
+#: Backends whose all-gather lands in a persistent per-slot workspace. XCCL
+#: keeps a registration for every distinct receive-buffer address and never
+#: reclaims it; with ``empty_cache()`` between requests a fresh receive buffer
+#: per call lands on a new address each request and device memory grows by the
+#: buffer size per request on every rank. The MiniMax-H3 VAE adapter works
+#: around the same behaviour (``_install_persistent_tile_gather``).
+_PERSISTENT_GATHER_BACKENDS = ("xccl",)
 
 
 class DistributedVaeExecutor:
@@ -93,6 +100,9 @@ class DistributedVaeExecutor:
         self.rank = dist.get_rank(self.group)
         self.parallel_size = 1
         self.parallel_mode = "tile"
+        # Grow-only byte workspaces for the persistent all-gather, one per
+        # gather slot ("meta", "tile") because both results are live together.
+        self._gather_workspaces: dict[str, torch.Tensor] = {}
 
     def set_parallel_size(self, parallel_size: int, mode: str = "tile"):
         self.parallel_size = parallel_size
@@ -101,14 +111,22 @@ class DistributedVaeExecutor:
     def _sync_errors(self, stage: str):
         return sync_stage_errors(f"Distributed VAE {stage}", self._error_group, self._error_status)
 
-    def gather_tensors(self, tensor: torch.Tensor):
-        """Gather tile data to WORLD rank zero with guarded receive allocations."""
+    def gather_tensors(self, tensor: torch.Tensor, slot: str = "tile"):
+        """Gather tile data to WORLD rank zero with guarded receive allocations.
+
+        ``slot`` names the persistent receive workspace on backends that use
+        one; results gathered under different slots may be alive together,
+        a later call under the same slot overwrites the earlier result.
+        """
         # torch_npu implements gather with hidden non-root allocations and
         # all-gather. Keep those allocations inside our error agreement instead.
         # On XPU, oneCCL's first gather on a group is slow (0.5-2 s for ~200 MB
         # tiles on 4 cards, i.e. the first decode on every server); its first
         # all-gather is ~90 ms. Warm, both take ~15 ms.
-        use_all_gather = dist.get_backend(self.group) in _ALL_GATHER_BACKENDS
+        backend = dist.get_backend(self.group)
+        if backend in _PERSISTENT_GATHER_BACKENDS:
+            return self._gather_into_workspace(tensor, slot)
+        use_all_gather = backend in _ALL_GATHER_BACKENDS
         with self._sync_errors("gather allocation"):
             gather_list = (
                 [torch.empty_like(tensor) for _ in range(self.world_size)] if self.rank == 0 or use_all_gather else None
@@ -119,6 +137,44 @@ class DistributedVaeExecutor:
         else:
             dist.gather(tensor, gather_list=gather_list, dst=0, group=self.group)
         return gather_list if self.rank == 0 else None
+
+    def _gather_into_workspace(self, tensor: torch.Tensor, slot: str):
+        """All-gather into a stable receive address carved from a workspace.
+
+        The workspace for ``slot`` only grows: a call that fits reuses it, a
+        larger one drops it before allocating the replacement, so resident
+        memory is one buffer per slot for the largest geometry seen. A single
+        ``all_gather_into_tensor`` writes into it directly; the list form of
+        ``all_gather`` would stage through a fresh flat buffer inside the
+        backend and defeat the stable address.
+        """
+        tensor = tensor.contiguous()
+        need_bytes = self.world_size * tensor.numel() * tensor.element_size()
+        with self._sync_errors("gather allocation"):
+            workspace = self._gather_workspaces.get(slot)
+            if workspace is None or workspace.device != tensor.device or workspace.numel() < need_bytes:
+                # Never hold the old and the new block at once.
+                self._gather_workspaces.pop(slot, None)
+                workspace = None
+                workspace = torch.empty(need_bytes, dtype=torch.uint8, device=tensor.device)
+                self._gather_workspaces[slot] = workspace
+        buffer = workspace[:need_bytes].view(tensor.dtype).view(self.world_size, *tensor.shape)
+        dist.all_gather_into_tensor(buffer, tensor, group=self.group)
+        return list(buffer.unbind(0)) if self.rank == 0 else None
+
+    def _own_storage(self, result: torch.Tensor) -> torch.Tensor:
+        """Copy ``result`` out if it is a view of a gather workspace.
+
+        A merge may return a gathered tile as is (single-tile grids); the next
+        decode overwrites the workspace, so the caller must not keep a view.
+        """
+        workspaces = getattr(self, "_gather_workspaces", None)
+        if not workspaces or result.numel() == 0:
+            return result
+        storage = result.untyped_storage().data_ptr()
+        if any(storage == ws.untyped_storage().data_ptr() for ws in workspaces.values()):
+            return result.clone()
+        return result
 
     def _publish_tensor(self, tensor: torch.Tensor) -> None:
         """Replicate rank 0's ``tensor`` to every rank of the group."""
@@ -211,8 +267,8 @@ class DistributedVaeExecutor:
         del local_results
 
         # 6. gather tiles & meta
-        meta_gather = self.gather_tensors(local_meta_tensor)
-        tile_gather = self.gather_tensors(local_tile_tensor)
+        meta_gather = self.gather_tensors(local_meta_tensor, slot="meta")
+        tile_gather = self.gather_tensors(local_tile_tensor, slot="tile")
         # The synchronous collective owns separate receive buffers for merging.
         del local_tile_tensor
 
@@ -222,7 +278,7 @@ class DistributedVaeExecutor:
             else:
                 # 7. reconstruct full tensor (rank 0)
                 coord_tensor_map = self._unpack_tiles(meta_gather, tile_gather, grid_spec, tid_coord_map)
-                result = operator.merge(coord_tensor_map, grid_spec)
+                result = self._own_storage(operator.merge(coord_tensor_map, grid_spec))
 
         if broadcast_result:
             result = self._sync_final_result(result, z.ndim, z.device, output_dtype)

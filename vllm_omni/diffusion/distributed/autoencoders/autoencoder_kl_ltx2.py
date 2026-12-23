@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from typing import Any
 
@@ -66,7 +66,7 @@ class LTX2VaeExecutor(DistributedVaeExecutor):
             result = torch.empty(0, device=z.device)
         else:
             coord_tensor_map = self._unpack_tiles_with_known_metadata(tile_gather, assigned, tile_output_shapes)
-            result = operator.merge(coord_tensor_map, grid_spec)
+            result = self._own_storage(operator.merge(coord_tensor_map, grid_spec))
 
         if broadcast_result:
             result = self._sync_final_result(result, z.ndim, z.device, output_dtype)
@@ -95,7 +95,7 @@ class DistributedAutoencoderKLLTX2Video(AutoencoderKLLTX2Video, DistributedVaeMi
         sample_num_frames = (num_frames - 1) * self.temporal_compression_ratio + 1
         output_channels = int(getattr(getattr(self, "config", None), "out_channels", 3))
 
-        tiletask_list = []
+        tiletask_list: list[TileTask] = []
         tile_output_shapes = {}
         for i in range(0, height, tile_latent_stride_height):
             for j in range(0, width, tile_latent_stride_width):
