@@ -1110,17 +1110,47 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         extra = dict(thinker.runtime_config.additional_config or {})
         extra.pop(COLOCATED_NPU_DUPLEX_PLACEMENT_KEY, None)
         device = (thinker.runtime_config.devices or "").strip()
+        full_pipeline = (
+            self._pipeline_config is not None
+            and self._pipeline_config.model_type == "minicpmo_4_5"
+            and local_full_pipeline
+            and len(stages) == 3
+            and {stage.model_stage for stage in stages} == {"llm", "tts", "code2wav"}
+        )
+        if current_omni_platform.is_cuda():
+            # Resolve after stage overrides. Code2Wav replicas can share the Thinker's GPU.
+            if (
+                full_pipeline
+                and device.isdecimal()
+                and thinker.runtime_config.num_replicas == 1
+                and all(
+                    stage.parallel_config.tensor_parallel_size == 1
+                    and stage.parallel_config.pipeline_parallel_size == 1
+                    and stage.parallel_config.data_parallel_size == 1
+                    and all(part.strip() == device for part in (stage.runtime_config.devices or "").split(","))
+                    for stage in stages
+                )
+            ):
+                extra.setdefault("minicpmo_duplex_early_cpu_preprocessing", True)
+                extra.setdefault("minicpmo_duplex_split_prefill_decode", True)
+                if extra.get("duplex_encoder_endpoints") is None:
+                    extra.setdefault(
+                        "duplex_encoder_config",
+                        {"max_num_seqs": 1, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.15},
+                    )
+                logger.info(
+                    "MiniCPM-o CUDA duplex: early CPU preprocessing=%s, P/D rotation=%s, managed encoder=%s",
+                    extra["minicpmo_duplex_early_cpu_preprocessing"],
+                    extra["minicpmo_duplex_split_prefill_decode"],
+                    extra.get("duplex_encoder_config") is not None,
+                )
+            thinker.runtime_config.additional_config = extra or None
+            return
         if extra.get(COLOCATED_NPU_DUPLEX_KEY) is False:
             reason = "disabled in the Thinker additional_config"
         elif not current_omni_platform.is_npu():
             reason = "requires Ascend"
-        elif (
-            self._pipeline_config is None
-            or self._pipeline_config.model_type != "minicpmo_4_5"
-            or not local_full_pipeline
-            or len(stages) != 3
-            or {stage.model_stage for stage in stages} != {"llm", "tts", "code2wav"}
-        ):
+        elif not full_pipeline:
             reason = "requires all three local stages"
         elif not device.isdecimal() or any(
             stage.runtime_config.num_replicas != 1
