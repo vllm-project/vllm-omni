@@ -12,9 +12,8 @@
 
 ## Supported model contract
 
-This recipe covers the released Preview stage and the bounded NPU profile
-below. It does not expand the qualification scope of the separate
-[CUDA recipe](MAGI-2-preview-L20X.md).
+This recipe covers the released Preview stage on four NPUs. See the
+[model recipe index](README.md) for NVIDIA deployments.
 
 | Contract | Provided profile |
 | --- | --- |
@@ -29,9 +28,9 @@ below. It does not expand the qualification scope of the separate
 ## References
 
 - [Official model card](https://huggingface.co/sand-ai/MAGI-2-preview)
-- [Shared online video examples](../../examples/online_serving/text_to_video/README.md)
-- [Supported models](../../docs/models/supported_models.md)
-- [Diffusion feature matrix](../../docs/user_guide/diffusion_features.md)
+- [Shared online video examples](../../../examples/online_serving/text_to_video/README.md)
+- [Supported models](../../../docs/models/supported_models.md)
+- [Diffusion feature matrix](../../../docs/user_guide/diffusion_features.md)
 - [NPU support issue](https://github.com/vllm-project/vllm-omni/issues/8119)
 - [Operator-boundary RFC](https://github.com/vllm-project/vllm-omni/issues/6305)
 
@@ -158,12 +157,12 @@ establish visual accuracy or prove that all denoising steps ran.
 
 | Feature | NPU profile in this recipe | Guide |
 | --- | --- | --- |
-| Online T2VA | 272p, 100 steps, one request | [Video examples](../../examples/online_serving/text_to_video/README.md) |
-| Ulysses sequence parallel | Four-device resident SP4 with TP1 | [Sequence parallel](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
-| Auxiliary CPU staging | Active; pinned staging disabled | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) |
-| Offline / I2VA / 540p | Not qualified by this NPU run | [Shared example](../../examples/offline_inference/text_to_video/text_to_video.py) |
-| Other TP/SP/DP/CFG/HSDP/DLO layouts | Not qualified by this NPU run | [Parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) |
-| Cache, quantization, graph execution | Not qualified by this NPU run | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Online T2VA | 272p, 100 steps, one request | [Video examples](../../../examples/online_serving/text_to_video/README.md) |
+| Ulysses sequence parallel | Four-device resident SP4 with TP1 | [Sequence parallel](../../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) |
+| Auxiliary CPU staging | Active; pinned staging disabled | [CPU offload](../../../docs/user_guide/diffusion/cpu_offload.md) |
+| Offline / I2VA / 540p | Not qualified by this NPU run | [Shared example](../../../examples/offline_inference/text_to_video/text_to_video.py) |
+| Other TP/SP/DP/CFG/HSDP/DLO layouts | Not qualified by this NPU run | [Parallelism](../../../docs/user_guide/diffusion/parallelism/overview.md) |
+| Cache, quantization, graph execution | Not qualified by this NPU run | [Feature matrix](../../../docs/user_guide/diffusion_features.md) |
 
 ## Qualification evidence
 

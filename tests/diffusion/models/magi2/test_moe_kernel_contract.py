@@ -7,7 +7,7 @@ import pytest
 import torch
 from vllm.platforms.interface import DeviceCapability
 
-import vllm_omni.diffusion.models.magi2.layers.cuda.fused_moe_kernels as kernels
+import vllm_omni.diffusion.models.magi2.layers.musa.fused_moe_kernels as kernels
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model, pytest.mark.cpu]
 
