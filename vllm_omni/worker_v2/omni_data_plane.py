@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_qwen3_omni_resumable
+from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.core.sched.output import OmniChunkCommit
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, unflatten_payload
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
@@ -153,7 +153,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             if self._async_chunk
             else should_accumulate_full_payload_output(model_config, self._custom_process_func)
         )
-        self._native_resumable = uses_native_qwen3_omni_resumable(model_config)
+        self._native_resumable = uses_native_resumable_speech(model_config)
         spec_config = getattr(vllm_config, "speculative_config", None)
         self.uses_dflash = spec_config is not None and spec_config.method == "dflash"
         self._pending_streaming_prefills: dict[str, Any] = {}
@@ -499,6 +499,26 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         """Emit terminal markers only after all deferred outputs are enqueued."""
         self._raise_output_error()
         with self._native_output_lock:
+            skipped = []
+            for req_id in req_ids - self._native_requests.keys():
+                payload = self.get_local_stage_payload(req_id)
+                if payload is None or not self._payload_finished(payload):
+                    continue
+                if payload["meta"].get("skip_generation") is True:
+                    skipped.append(req_id)
+            relayed = 0
+            if skipped:
+                if self._can_send and self._omni_connector is not None and self.is_data_transfer_rank():
+                    entries = [
+                        (
+                            SimpleNamespace(req_id=rid, additional_information=None),
+                            {"meta": {"finished": torch.tensor(True), "skip_generation": True}},
+                        )
+                        for rid in skipped
+                    ]
+                    with self._native_send_lock:
+                        relayed = self._publish_chunk_cohort(entries, wait_for_delivery=True)
+                self._cleanup_finished_entries(skipped)
             if getattr(self, "_native_resumable", False) and self._can_send:
                 for req_id in req_ids - self._native_requests.keys():
                     handle = self._chunk_receiver_handles.get(req_id)
@@ -511,7 +531,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                             prompt_token_ids=[],
                         )
             self._native_terminal_pending.update(req_id for req_id in req_ids if req_id in self._native_requests)
-            return self._emit_ready_terminals()
+            return relayed + self._emit_ready_terminals()
 
     def abort_requests(self, req_ids: set[str]) -> int:
         """Cancel deferred outputs and terminate each live request once."""

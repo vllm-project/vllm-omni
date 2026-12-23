@@ -22,6 +22,7 @@ from numpy.typing import NDArray
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
+from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
@@ -142,6 +143,10 @@ def _frame_preprocess_pool(max_workers: int | None, *, prefetch: bool = False) -
     return pool
 
 
+class EncoderRequestError(RuntimeError):
+    """The encoder failed a batch but can still serve other sessions."""
+
+
 class _UnrecoverableWindowError(RuntimeError):
     """The admitted request cannot reproduce its accepted history."""
 
@@ -153,6 +158,7 @@ class _MiniCPMO45WindowUnit:
     seq: int | None = None
     input_len: int | None = None
     history_before: list[int] | None = None
+    tool_frames: list[list[int]] = field(default_factory=list)
 
 
 @dataclass
@@ -170,8 +176,10 @@ class _MiniCPMO45CarriedWindow:
     #: Accepted physical prefix and suffix on either side of a context summary.
     header: _MiniCPMO45CarriedWindow | None = None
     sampling_history: list[int] = field(default_factory=list)
+    archived_tools: list[list[int]] = field(default_factory=list)
     #: Units whose embeds could not be packed; kept as they are.
     units: list[_MiniCPMO45WindowUnit] | None = None
+    tool_frames: list[list[list[int]]] = field(default_factory=list)
 
     @classmethod
     def pack(cls, units: list[_MiniCPMO45WindowUnit]) -> _MiniCPMO45CarriedWindow:
@@ -201,16 +209,20 @@ class _MiniCPMO45CarriedWindow:
             rows=[int(t.shape[0]) for t in tensors],
             unit_sizes=[len(unit.embeds) for unit in units],
             token_ids=[list(unit.token_ids) for unit in units],
+            tool_frames=[list(unit.tool_frames) for unit in units],
             device=first.device,
         )
 
     def unpack(self) -> list[_MiniCPMO45WindowUnit]:
         if self.units is not None or self.embeds is None:
-            return [_MiniCPMO45WindowUnit(unit.embeds, unit.token_ids) for unit in self.units or ()]
+            return [
+                _MiniCPMO45WindowUnit(unit.embeds, unit.token_ids, tool_frames=list(unit.tool_frames))
+                for unit in self.units or ()
+            ]
         parts = iter(self.embeds.to(self.device, non_blocking=True).split(self.rows))
         return [
-            _MiniCPMO45WindowUnit(embeds=[next(parts) for _ in range(size)], token_ids=ids)
-            for size, ids in zip(self.unit_sizes, self.token_ids)
+            _MiniCPMO45WindowUnit(embeds=[next(parts) for _ in range(size)], token_ids=ids, tool_frames=tools)
+            for size, ids, tools in zip(self.unit_sizes, self.token_ids, self.tool_frames, strict=True)
         ]
 
 
@@ -230,6 +242,7 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     context_prefix_token_ids: list[int] = field(default_factory=list)
     context_suffix_embeds: list[Any] = field(default_factory=list)
     context_suffix_token_ids: list[int] = field(default_factory=list)
+    archived_tools: list[list[int]] = field(default_factory=list)
     window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
     evicted_sampling_history: EvictionCheckpoints[list[int] | None] = field(default_factory=EvictionCheckpoints)
     window_enabled: bool = False
@@ -241,9 +254,9 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     #: ended it), waiting for the scheduler's first window plan of this one.
     carried_window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
     # Only the latest two append versions can straddle an asynchronous cancel.
-    replay_inputs: dict[int, tuple[list[_MiniCPMO45WindowUnit], int, list[int], torch.Tensor]] = field(
-        default_factory=dict
-    )
+    replay_inputs: dict[
+        int, tuple[list[_MiniCPMO45WindowUnit], int, list[int], torch.Tensor, tuple[int, ...], list[list[int]]]
+    ] = field(default_factory=dict)
     opened_assistant_turn_segment: tuple[str, int] | None = None
     prepared_append_identity: tuple[int | None, int] | None = None
     prepared_inputs_embeds: torch.Tensor | None = None
@@ -252,6 +265,7 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     #: Streaming-encoder state: a ``StreamingAudioKVCache`` on the batched
     #: path, else the opaque transformers cache handed back to the model.
     audio_past_key_values: object | None = None
+    encoder_error: str | None = None
     #: Append identity of the last prefill that did work (successful or not).
     attempted_append_identity: tuple[int | None, int] | None = None
     #: This step's batched prefill result, taken by the append's own preprocess.
@@ -302,6 +316,7 @@ _PrefillSteps = Generator[_MiniCPMO45AudioEncodeRequest, "torch.Tensor | None", 
 class MiniCPMO45Stage0DuplexRuntime:
     """Build scheduler-owned MiniCPM-o 4.5 Stage0 duplex inputs."""
 
+    _reuse_running_vision = False
     unit_token_id: int = -1
     unit_end_token_id: int = -1
     listen_token_id: int = -1
@@ -326,6 +341,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         model_path: str | None = None,
         device: str = "cuda",
         colocated_npu_duplex: bool = False,
+        early_cpu_preprocessing: bool = False,
     ) -> None:
         self.stage_model = stage_model
         self.model_path = model_path
@@ -359,9 +375,22 @@ class MiniCPMO45Stage0DuplexRuntime:
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
+        if (
+            colocated_npu_duplex
+            or early_cpu_preprocessing
+            or getattr(self.thinker, "uses_encoder_engine", False) is True
+        ):
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
+            # Keep the scheduled pool bounded by the visible CPU quota even when
+            # early prefetch falls back below the 4-core threshold.
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
+            if early_cpu_preprocessing and self._vision_prefetch_workers == 0:
+                logger.warning_once(
+                    "minicpmo_duplex_early_cpu_preprocessing requires a CPU budget of at least 4 cores "
+                    "(detected %d). Using scheduled CPU frame preparation instead.",
+                    total_workers,
+                )
         self._early_vision_slots = BoundedSemaphore(_MAX_EARLY_FRAME_BATCHES)
         self._early_vision_frames_lock = Lock()
         self._early_vision_frames: dict[
@@ -414,16 +443,20 @@ class MiniCPMO45Stage0DuplexRuntime:
                         if record is None:
                             logger.error("No accepted MiniCPM-o prefill record for %s, seq=%s", request_id, seq)
                             continue
-                        closed, offset, ids, tensor = record
+                        closed, offset, ids, tensor, lengths, archived_tools = record
                         lo = start - offset
                         if lo < 0 or lo + rows > len(ids):
                             logger.error(
                                 "Invalid MiniCPM-o accepted span for %s: offset=%s rows=%s", request_id, lo, rows
                             )
                             continue
+                        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_spans
+
+                        spans = accepted_tool_spans(len(ids), lengths, lo, lo + rows)
                         last = _MiniCPMO45WindowUnit(
                             [tensor[lo : lo + rows], *(self._embed_token(t) for t in tail)],
                             [*ids[lo : lo + rows], *tail],
+                            tool_frames=[ids[first:end] for first, end in spans],
                         )
                         units = [*closed, last]
                 elif not cut and state is None and self._handed_window_units.get(session_id, ("",))[0] == request_id:
@@ -449,6 +482,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                         logger.error("Missing accepted MiniCPM-o sampling history for %s seq=%s", request_id, seq)
                         continue
                     packed.sampling_history = history
+                    packed.archived_tools = archived_tools
                     packed.header = _MiniCPMO45CarriedWindow.pack(
                         [
                             _MiniCPMO45WindowUnit(state.context_prefix_embeds, state.context_prefix_token_ids),
@@ -668,7 +702,11 @@ class MiniCPMO45Stage0DuplexRuntime:
             state.context_prefix_embeds.append(embed)
             state.context_prefix_token_ids.append(token_id)
         if ref_audio is not None:
-            ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+            try:
+                ref_audio_embeds = self._stage_ref_audio_embeddings(ref_audio, state=state)
+            except EncoderRequestError as exc:
+                state.encoder_error = str(exc)
+                return
             if ref_audio_embeds is not None:
                 ref_audio_embeds = self._as_2d_tensor(ref_audio_embeds)
                 placeholder_ids = [self.unit_token_id] * int(ref_audio_embeds.shape[0])
@@ -774,7 +812,13 @@ class MiniCPMO45Stage0DuplexRuntime:
         while pending:
             round_, pending = pending, []
             requests = [request for _, request in round_]
-            embeds = self._stage_audio_embeddings_batch(requests, streams=streams)
+            try:
+                embeds = self._stage_audio_embeddings_batch(requests, streams=streams)
+            except EncoderRequestError as exc:
+                for request in requests:
+                    assert request.state is not None
+                    request.state.encoder_error = str(exc)
+                embeds = [None] * len(requests)
             # Only the first unit in an append carries the camera frames.
             streams = None
             for (index, _), embed in zip(round_, embeds, strict=True):
@@ -789,6 +833,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         video_frames: list[Image.Image] | None = None,
         encoded_frames: list[list[torch.Tensor]] | None = None,
         prepared_frames: list[Any] | None = None,
+        first_audio: tuple[int, torch.Tensor] | None = None,
         input_text_token_ids: list[int] | None = None,
         text_before_unit: bool = False,
         epoch: int | None = None,
@@ -800,6 +845,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         track_playback_history: bool = False,
         stage0_window: dict[str, object] | None = None,
         text_token_ids: list[int] | None = None,
+        tool_frame_lengths: tuple[int, ...] = (),
         prepend_text_token_ids: list[int] | None = None,
     ) -> _PrefillSteps:
         """Build scheduler-owned Stage0 input embeddings for one input unit.
@@ -812,6 +858,14 @@ class MiniCPMO45Stage0DuplexRuntime:
         import torch
 
         start_time = time.time()
+
+        def encoder_failure() -> dict[str, object]:
+            result = self._stage_prefill_result(False, start_time, state.encoder_error or "")
+            result.update(request_error=state.encoder_error, is_buffering=False)
+            return result
+
+        if state.encoder_error:
+            return encoder_failure()
         processor = self._configure_streaming_processor(state)
         append_identity = (epoch, seq) if seq is not None else None
         if (
@@ -871,7 +925,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             return self._stage_prefill_result(False, start_time, "empty audio")
         if not vision_only:
             state.audio_buffer = np.concatenate([state.audio_buffer, np.asarray(audio_waveform, dtype=np.float32)])
-        chunk_size = self._streaming_chunk_size(processor)
+        chunk_size = first_audio[0] if first_audio is not None else self._streaming_chunk_size(processor)
         if not vision_only:
             self._pad_first_audio_chunk_if_needed(state, processor)
         if not vision_only and len(state.audio_buffer) < chunk_size:
@@ -900,15 +954,27 @@ class MiniCPMO45Stage0DuplexRuntime:
         if num_frames:
             self._require_vision_token_ids()
             if encoded_frames is None:
-                encoded_frames = (
-                    self._encode_processed_vision_batch(prepared_frames)
-                    if prepared_frames is not None
-                    else self._stage_vision_embeddings(video_frames or [])
-                )
-            if encoded_frames is None or len(encoded_frames) != num_frames:
-                return self._stage_prefill_result(False, start_time, "streaming vision embedding failed")
-            if any(not slices for slices in encoded_frames):
-                return self._stage_prefill_result(False, start_time, "streaming vision embedding failed")
+                try:
+                    encoded_frames = (
+                        self._encode_processed_vision_batch(prepared_frames)
+                        if prepared_frames is not None
+                        else self._stage_vision_embeddings(video_frames or [])
+                    )
+                except EncoderRequestError as exc:
+                    state.encoder_error = str(exc)
+                    return encoder_failure()
+            if (
+                encoded_frames is None
+                or len(encoded_frames) != num_frames
+                or any(not slices for slices in encoded_frames)
+            ):
+                reason = "streaming vision embedding failed"
+                if first_audio is not None:
+                    # The streaming processor and encoder have already advanced.
+                    # Buffering this PCM would encode the same chunk twice.
+                    state.encoder_error = reason
+                    return encoder_failure()
+                return self._stage_prefill_result(False, start_time, reason)
             frame_blocks = encoded_frames
 
         embed_parts: list[torch.Tensor] = []
@@ -934,16 +1000,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                     break
                 audio_chunk = state.audio_buffer[:chunk_size]
                 encoder_chunk_idx = state.audio_encoder_chunk_idx
-                batch_feature = self._process_streaming_audio(audio_chunk, encoder_chunk_idx, processor=processor)
-                for name, value in (
-                    ("chunk_idx", encoder_chunk_idx),
-                    ("use_extra_context", True),
-                    ("prefix_extra_frames", 0 if encoder_chunk_idx == 0 else 2),
-                    ("suffix_extra_frames", 2),
-                ):
-                    with suppress(Exception):
-                        setattr(batch_feature, name, value)
-                audio_embeds = yield _MiniCPMO45AudioEncodeRequest(batch_feature, state)
+                if first_audio is not None and units_built == 0:
+                    audio_embeds = first_audio[1]
+                else:
+                    batch_feature = self._streaming_audio_feature(audio_chunk, encoder_chunk_idx, processor)
+                    audio_embeds = yield _MiniCPMO45AudioEncodeRequest(batch_feature, state)
+                if state.encoder_error:
+                    return encoder_failure()
                 if audio_embeds is None:
                     if units_built == 0:
                         return self._stage_prefill_result(False, start_time, "streaming audio embedding returned empty")
@@ -1063,6 +1126,11 @@ class MiniCPMO45Stage0DuplexRuntime:
             if state.pending_window_unit is not None:
                 state.pending_window_unit.embeds.append(text_embeds)
                 state.pending_window_unit.token_ids.extend(text_token_ids)
+                from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_spans
+
+                size = len(text_token_ids)
+                spans = accepted_tool_spans(size, tool_frame_lengths or (size,), 0, size)
+                state.pending_window_unit.tool_frames.extend(text_token_ids[a:z] for a, z in spans)
         # Match official streaming_prefill: a unit carries media and optional text.
         # The assistant turn opens once at session init; re-emitting its prefix per chunk
         # re-opened the turn each chunk -> degenerate repetition. tts_bos/listen/turn_eos are
@@ -1146,6 +1214,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             _MiniCPMO45WindowUnit(
                 embeds=embeds,
                 token_ids=token_ids,
+                tool_frames=pending.tool_frames,
                 seq=pending.seq,
                 input_len=input_len,
                 history_before=pending.history_before,
@@ -1515,6 +1584,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 state.context_embeds = [*prefix.embeds, *suffix.embeds]
                 state.context_token_ids = [*prefix.token_ids, *suffix.token_ids]
             state.generated_tokens = list(record.sampling_history)
+            state.archived_tools = list(record.archived_tools)
             if state.pending_window_unit is not None and state.pending_window_unit.history_before is not None:
                 state.pending_window_unit.history_before = list(record.sampling_history)
             state.explicit_response_awaiting_content = False
@@ -1555,6 +1625,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             placed[-1] = _MiniCPMO45WindowUnit(
                 [*last.embeds[:-2], self._embed_token(self.turn_eos_token_id), *last.embeds[-2:]],
                 [*last.token_ids[:-2], self.turn_eos_token_id, *last.token_ids[-2:]],
+                tool_frames=last.tool_frames,
             )
         elif placed and not stage0_window.get("replay_cut"):
             self._end_carried_speech_with_listen(placed[-1])
@@ -1564,6 +1635,16 @@ class MiniCPMO45Stage0DuplexRuntime:
                 "MiniCPM-o Stage-0 window history is shorter than the scheduler drop plan: "
                 f"drop={drop_units}, completed={len(state.window_units)}"
             )
+        skipped = int(stage0_window.get("evicted_at_cut", 0))
+        if skipped and skipped + carried_units != len(carried):
+            raise _UnrecoverableWindowError("Inconsistent carried unit count at admission")
+        for dropped in [*carried[:skipped], *state.window_units[:drop_units]]:
+            if dropped.tool_frames:
+                state.archived_tools.extend(dropped.tool_frames)
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
+
+        lengths = retained_tool_lengths([len(frame) for frame in state.archived_tools])
+        state.archived_tools = state.archived_tools[-len(lengths) :] if lengths else []
         self._retain_evicted_history(state, state.window_units[:drop_units], stage0_window)
         del state.window_units[:drop_units]
 
@@ -1592,6 +1673,17 @@ class MiniCPMO45Stage0DuplexRuntime:
         else:
             embeds.extend(state.context_embeds)
             token_ids.extend(state.context_token_ids)
+        if state.archived_tools:
+            logger.info(
+                "Duplex window replay session=%s dropped_units=%d tool_frames=%d tool_tokens=%d",
+                state.session_id,
+                drop_units + skipped,
+                len(state.archived_tools),
+                sum(lengths),
+            )
+        for result in state.archived_tools:
+            token_ids.extend(result)
+            embeds.extend(self._embed_token(token_id) for token_id in result)
         for unit in state.window_units:
             embeds.extend(unit.embeds)
             token_ids.extend(unit.token_ids)
@@ -1769,6 +1861,18 @@ class MiniCPMO45Stage0DuplexRuntime:
                 consumed_ms = int(cfg.get("effective_first_chunk_ms", self._stage_param("first_chunk_ms", 1035)))
                 return int(consumed_ms * self._sample_rate(processor) / 1000)
         return default_chunk_size
+
+    def _streaming_audio_feature(self, audio_chunk, encoder_chunk_idx, processor):
+        batch_feature = self._process_streaming_audio(audio_chunk, encoder_chunk_idx, processor=processor)
+        for name, value in (
+            ("chunk_idx", encoder_chunk_idx),
+            ("use_extra_context", True),
+            ("prefix_extra_frames", 0 if encoder_chunk_idx == 0 else 2),
+            ("suffix_extra_frames", 2),
+        ):
+            with suppress(Exception):
+                setattr(batch_feature, name, value)
+        return batch_feature
 
     def _process_streaming_audio(
         self,
@@ -2017,15 +2121,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         # still represented in the same system context location as official
         # MiniCPM-o prepare().
         processor = state.streaming_processor if state is not None else self.processor
-        batch_feature = self._process_streaming_audio(ref_audio, 0, processor=processor)
-        for name, value in (
-            ("chunk_idx", 0),
-            ("use_extra_context", True),
-            ("prefix_extra_frames", 0),
-            ("suffix_extra_frames", 2),
-        ):
-            with suppress(Exception):
-                setattr(batch_feature, name, value)
+        batch_feature = self._streaming_audio_feature(ref_audio, 0, processor)
         return self._stage_audio_embeddings(batch_feature, state=state)
 
     @staticmethod
@@ -2316,7 +2412,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not callable(process_image):
             return None
         fast = getattr(self, "_bf16_vision_processor", None)
-        if fast is not None:
+        if fast is not None and self._colocated_npu_duplex:
             import torch
 
             encoder = next(self._vision_encoders(), None)
@@ -2355,7 +2451,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         return (session_id, _optional_int(duplex.get("epoch")), seq) if session_id and seq is not None else None
 
     def prefetch_vision_cpu(self, buffer: dict[str, Any]) -> None:
-        """Queue only CPU frame work when a native append reaches the stage socket."""
+        """Dispatch frame preparation without blocking the stage socket on encoding."""
         duplex = buffer.get("duplex")
         if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
             return
@@ -2375,13 +2471,13 @@ class MiniCPMO45Stage0DuplexRuntime:
                 completed = next((old for old, (_, work, _) in pending.items() if work.done()), None)
                 if completed is None:
                     return
-                del pending[completed]
+                pending.pop(completed)[2].set()
             if not self._early_vision_slots.acquire(blocking=False):
                 return
             inputs = tuple(frames)
             discarded = Event()
             try:
-                future = pool.submit(self._prepare_early_vision_payload, inputs, discarded)
+                future = pool.submit(self._prepare_early_vision_payload, inputs, discarded, duplex_input_work(buffer))
             except (OSError, RuntimeError):
                 discarded.set()
                 self._early_vision_slots.release()
@@ -2402,7 +2498,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 return None
             del self._early_vision_frames[key]
         _, future, discarded = pending
-        if not future.done():
+        if not (self._reuse_running_vision and future.running()) and not future.done():
             discarded.set()
             return None
         if future.cancelled():
@@ -2410,7 +2506,9 @@ class MiniCPMO45Stage0DuplexRuntime:
         logger.info_once("MiniCPM-o early CPU frame preprocessing used")
         return future
 
-    def _prepare_early_vision_payload(self, frames: tuple[object, ...], discarded: Event) -> list[Any] | None:
+    def _prepare_early_vision_payload(
+        self, frames: tuple[object, ...], discarded: Event, work: DuplexInputWork | None = None
+    ) -> list[Any] | None:
         if discarded.is_set():
             return None
         try:

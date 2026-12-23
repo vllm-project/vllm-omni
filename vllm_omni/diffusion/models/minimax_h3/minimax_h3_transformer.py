@@ -164,6 +164,15 @@ def _compact_reference_video_layout(
     return VideoTokenLayout(used_len=used_length, video_spans=tuple(targets))
 
 
+def _assert_finite_for_dtype(tensor: torch.Tensor, target_dtype: torch.dtype, name: str) -> None:
+    if not tensor.is_floating_point():
+        return
+    cast = target_dtype if target_dtype.is_floating_point and tensor.dtype != target_dtype else None
+    for chunk in tensor.split(4096, dim=0) if tensor.ndim >= 2 else (tensor,):
+        if not torch.isfinite(chunk if cast is None else chunk.to(dtype=cast)).all():
+            raise ValueError(f"{name}: offline weight is non-finite in {target_dtype}")
+
+
 def _reference_kv_video_layout(
     original: VideoTokenLayout,
     reference_positions: torch.Tensor,
@@ -965,6 +974,7 @@ class MiniMaxH3DiTModel(nn.Module):
         from .qat import is_serialized_mxfp4
 
         self._serialized_mxfp4 = is_serialized_mxfp4(quant_config)
+        self._strict_offline_loading = False
         self._rope_theta = float(config_mapping.get("rope_theta", 10000.0))
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
@@ -1072,6 +1082,11 @@ class MiniMaxH3DiTModel(nn.Module):
             online_checkpoint=online_adaln,
         )
         self.od_config = od_config
+        self._use_input_exchange = False
+        if current_omni_platform.is_npu() and quant_config is not None and not conflicting_offload:
+            from .npu.sp_input_exchange import supports_input_exchange
+
+            self._use_input_exchange = supports_input_exchange(od_config, quant_config.get_name())
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
             from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import MiniMaxH3CachedAdapter
 
@@ -1371,11 +1386,13 @@ class MiniMaxH3DiTModel(nn.Module):
             if adaln_cache is not None and adaln_cache.online_checkpoint
             else frozenset()
         )
+        strict_offline = getattr(self, "_strict_offline_loading", False)
         for name, loaded_weight in weights:
             if startup_lora is not None and name.endswith(
                 (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
             ):
                 raise ValueError("startup-merge requires original floating checkpoint weights")
+            source_name = name
             layout = "plain"
             if self._comfy_layout:
                 name = curve_runtime_key(name)
@@ -1389,10 +1406,11 @@ class MiniMaxH3DiTModel(nn.Module):
                 default_weight_loader(params[name], loaded_weight)
                 loaded.add(name)
                 continue
-            if diffusers_weights:
+            if diffusers_weights or strict_offline:
                 if name in source_names:
-                    raise ValueError(f"duplicate Diffusers H3 weight: {name}")
+                    raise ValueError(f"duplicate {'Diffusers' if diffusers_weights else 'offline'} H3 weight: {name}")
                 source_names.add(name)
+            if diffusers_weights:
                 serialized_target = self._serialized_weight_map.get(name)
                 if serialized_target is not None:
                     if startup_lora is not None:
@@ -1416,8 +1434,12 @@ class MiniMaxH3DiTModel(nn.Module):
                     raise ValueError(f"Diffusers H3 weight has no model parameter: {name}")
                 if name in skipped_adaln:
                     continue
+                if strict_offline:
+                    raise ValueError(f"H3 checkpoint weight has no model parameter: {name}")
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
+            if strict_offline:
+                _assert_finite_for_dtype(loaded_weight, param.dtype, source_name)
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             if startup_lora is not None:
                 module_name, _, parameter_name = name.rpartition(".")
@@ -1519,6 +1541,10 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, param in params.items():
             if ".attn.sla_module." in name and name not in loaded and getattr(param, "is_checkpoint_optional", False):
                 nn.init.zeros_(param)
+        if strict_offline:
+            required = {name for name, param in params.items() if not getattr(param, "is_checkpoint_optional", False)}
+            if missing := required - loaded:
+                raise ValueError(f"offline H3 checkpoint is incomplete: {sorted(missing)[:8]}")
         return loaded
 
     @staticmethod
@@ -2097,6 +2123,25 @@ class MiniMaxH3DiTModel(nn.Module):
             self.adaln_cache.prepare(t_emb, key=key)
 
         last_block = len(self.blocks) - 1
+        exchange = None
+        if getattr(self, "_use_input_exchange", False):
+            from vllm.distributed.parallel_state import get_tp_group
+
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            from .npu.sp_input_exchange import InputExchange
+
+            exchange = InputExchange.for_request(
+                block_rope,
+                packed_total=block_packed_total,
+                num_requests=num_requests,
+                has_reference=reference_kv_state is not None or reference_isolation is not None,
+                has_control=control_rows is not None,
+                has_vdn=vdn_window is not None,
+            )
+            exchange = InputExchange.agree(
+                exchange, self.blocks, hidden, get_sp_group().ulysses_group, get_tp_group().device_group
+            )
         handover = {}
         for block_index, block in enumerate(self.blocks):
             defer_gate = block_index < last_block and block_index not in hints
@@ -2116,6 +2161,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
                 **handover,
+                **({"input_exchange": exchange} if exchange is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )

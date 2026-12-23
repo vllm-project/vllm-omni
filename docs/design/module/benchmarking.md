@@ -110,6 +110,17 @@ the first frame accompanies the 1000 ms reservation, then each subsequent
 1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside
 Stage 0; clients do not delay the first camera frame to 1030 ms.
 
+With `extra_body.unit_receipts=true`, Omni-DuplexEval keeps the default
+clock and commit path. Each client audio unit is timed from the send that
+completes its input to delivery of `input_audio_buffer.unit_done`. The final
+partial unit becomes ready when the commit and last packet have both been
+sent. Server-generated continuation units consume no client audio.
+
+The replay sends fixed-size packets except for the tail. With 80 ms
+packets and one-second model units, packets 13 and 25 complete the first
+two units. Count the clip before reserving the commit residual or sending
+drain padding. A missing completion counts as a miss.
+
 With `extra_body.clock=input`, Omni-DuplexEval sends one padded audio unit
 per append. The client times each unit from send completion to its processed
 receipt. Missing and late units count against the clip's expected unit count.
@@ -128,6 +139,17 @@ finalization. Ordinary transport retries and advisory errors keep their
 existing behavior.
 Request failures are logged with their cause, and the DFX assertion includes
 the completed count and the first recorded request error.
+
+For `/v1/images/generations`, a DFX benchmark can set `image_warmup_batches`
+to a list of prompt lists. Before the first concurrency above one, the runner
+sends each group concurrently and validates all its images before starting the
+next group. Warmup and measured requests use the same image parameters from
+`extra_body` or `extra-body`, including image size, step count and the number
+of outputs per prompt. A failed warmup stops the sweep. These requests are separate from
+the per-point `num_warmups` and the measured requests. The Qwen-Image-2.1
+single-GPU step sweep uses mixed-length and equal-length groups to exercise
+both padded and unpadded paths. Three requests per group leave two available
+to batch even if the scheduler admits the first request alone.
 
 For opted-in multi-stage serving diagnostics, DFX result JSON preserves one
 compact stage snapshot per measured request. The snapshot keeps generation,

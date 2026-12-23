@@ -225,6 +225,7 @@ def test_pipeline_loads_file(tmp_path, checkpoint_tensors, base, task, as_symlin
         ("controlnet_model_path", "control.safetensors", "--controlnet-model-path"),
         ("lora_path", "adapter.safetensors", "--lora-path"),
         ("quantization_config", "fp8", "DiT quantization"),
+        ("additional_config", {"offline_quantization": {"path": "offline"}}, "DiT quantization"),
         ("additional_config", {"transformer_checkpoint": "merged/transformer"}, "transformer_checkpoint"),
         ("additional_config", {"minimax_h3_file_backed_offload": True}, "minimax_h3_file_backed_offload"),
     ],
@@ -233,6 +234,7 @@ def test_rejects_incompatible_options(tmp_path, checkpoint_tensors, monkeypatch,
     config = _config(tmp_path / "h3.safetensors", checkpoint_tensors, enforce_eager=True, **{option: value})
     monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cuda"))
     monkeypatch.setattr(pipeline_module, "current_omni_platform", SimpleNamespace(is_cuda=lambda: True))
+    monkeypatch.setattr(pipeline_module, "resolve_offline_components", lambda config: config or {})
     monkeypatch.setattr(pipeline_module, "_resolve_minimax_h3_model_root", pytest.fail)
     with pytest.raises(ValueError, match=f"does not support {name}"):
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
