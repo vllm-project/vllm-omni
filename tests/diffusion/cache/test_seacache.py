@@ -19,6 +19,7 @@ from vllm_omni.diffusion.cache.seacache import (
     apply_sea_cache_hook,
 )
 from vllm_omni.diffusion.cache.seacache.sea_filter import (
+    _apply_sea_filter_matmul,
     apply_sea_filter,
     extrapolate_residual,
     indicator_distance,
@@ -480,7 +481,8 @@ def test_config_validation() -> None:
         SeaCacheConfig(max_consecutive_cached=-1)
 
 
-def test_sea_filter_matches_reference_equation() -> None:
+@pytest.mark.parametrize("sea_filter", [apply_sea_filter, _apply_sea_filter_matmul])
+def test_sea_filter_matches_reference_equation(sea_filter) -> None:
     hidden = torch.randn(3, 4, 5, 2, dtype=torch.float32)
     sigma = 0.4
     power_exp = 3.0
@@ -499,7 +501,7 @@ def test_sea_filter_matches_reference_equation() -> None:
     expected = torch.fft.ifftn(spectrum * gain, dim=(0, 1, 2)).real
 
     torch.testing.assert_close(
-        apply_sea_filter(hidden, sigma=sigma, power_exp=power_exp),
+        sea_filter(hidden, sigma=sigma, power_exp=power_exp),
         expected,
     )
 
