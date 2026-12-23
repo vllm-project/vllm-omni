@@ -72,9 +72,9 @@ async def test_abandoned_result_is_refused_and_its_notice_reaches_the_next_promp
     ]
     notices = deepcopy(h.session.runtime_config["qwen_tool_turns"])
     assert len(notices) == 1 and notices[0]["notice"] is True
-    notice = notices[0]["messages"][-1]
-    assert notice["tool_call_id"] == "call_original"
-    payload = json.loads(notice["content"])
+    exchange = notices[0]["exchange"]
+    assert exchange.call.call_id == "call_original"
+    payload = json.loads(exchange.output)
     assert (payload["status"], payload["reason"]) == ("abandoned", expected_reason)
     assert not h.port.submissions, "A notice waits for new user input"
 
@@ -97,7 +97,10 @@ async def test_abandoned_result_is_refused_and_its_notice_reaches_the_next_promp
     assert len(h.port.submissions) == 1
     submission = h.port.submissions[-1]
     messages = ast.literal_eval(submission.prompt["prompt"])
-    assert [message for message in messages if message["role"] == "tool"] == [notice]
+    assert h.session.runtime_config["qwen_tool_turns_inflight"][0]["notice"] is True
+    assert [message for message in messages if message["role"] == "tool"] == [
+        {"role": "tool", "tool_call_id": "call_original", "content": exchange.output}
+    ]
     assert rejected_output not in submission.prompt["prompt"]
     response_id = h.session.active_response_id
     # This text is supplied at the model boundary; its meaning is irrelevant.
