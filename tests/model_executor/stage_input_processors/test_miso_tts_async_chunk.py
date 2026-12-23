@@ -98,7 +98,7 @@ def test_async_chunk_emits_codebook_major_tensor() -> None:
     assert payload is not None
     audio = payload.codes.audio
     assert len(audio) == _Q * 2
-    # Layout: for each codebook q, all frames f — window[f][q]
+    # Layout: for each codebook q, all frames f 鈥?window[f][q]
     assert audio[0].item() == f0[0]
     assert audio[1].item() == f1[0]
     assert audio[2].item() == f0[1]
@@ -140,6 +140,42 @@ def test_full_payload_flushes_accumulated_frames_on_finish() -> None:
     assert audio[0].item() == _FRAME[0]
     assert audio[1].item() == _FRAME[0] + 1
     assert tm.code_prompt_token_ids[rid] == []
+
+
+def test_full_payload_reads_unaccumulated_frames_on_finish() -> None:
+    """--no-async-chunk calls the builder once with the whole sequence in pooling_output."""
+    tm = _tm()
+    rid = "req-no-async"
+    frames = torch.tensor([_FRAME, [x + 100 for x in _FRAME]], dtype=torch.long)
+    payload = talker2mimi_full_payload(
+        transfer_manager=tm,
+        pooling_output={"codes.audio": frames},
+        request=_req(rid, finished=True),
+        is_finished=True,
+    )
+    assert payload is not None
+    audio = payload.codes.audio
+    assert len(audio) == _Q * 2
+    # Codebook-major: frame 0's codebook q sits next to frame 1's codebook q.
+    assert audio[0].item() == _FRAME[0]
+    assert audio[1].item() == _FRAME[0] + 100
+    assert audio[_Q * 2 - 2].item() == _FRAME[-1]
+    assert payload.meta.finished.item() is True
+    assert tm.code_prompt_token_ids[rid] == []
+
+
+def test_full_payload_reads_nested_frames_on_finish() -> None:
+    tm = _tm()
+    rid = "req-no-async-nested"
+    frames = torch.tensor([_FRAME], dtype=torch.long)
+    payload = talker2mimi_full_payload(
+        transfer_manager=tm,
+        pooling_output={"codes": {"audio": frames}},
+        request=_req(rid, finished=True),
+        is_finished=True,
+    )
+    assert payload is not None
+    assert payload.codes.audio.tolist() == _FRAME
 
 
 def test_async_chunk_windows_cover_every_frame_once() -> None:
