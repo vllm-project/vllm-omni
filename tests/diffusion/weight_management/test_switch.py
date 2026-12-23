@@ -65,56 +65,56 @@ def test_unified_rejects_prompt_cache_environment(monkeypatch, setting, value):
 
 @pytest.mark.parametrize("value", [None, "legacy", "unified"])
 def test_parse_and_config_defaults(value):
-    from vllm_omni.diffusion.weight_management.startup import WeightStack, is_unified, parse_weight_stack
+    from vllm_omni.diffusion.weight_management.startup import WeightBackend, is_unified, parse_weight_backend
 
-    expected = WeightStack.UNIFIED if value == "unified" else WeightStack.LEGACY
-    assert parse_weight_stack(value) is expected
+    expected = WeightBackend.UNIFIED if value == "unified" else WeightBackend.LEGACY
+    assert parse_weight_backend(value) is expected
     config = OmniDiffusionConfig(weight_backend=value)
     assert config.weight_backend == expected.value
-    assert is_unified(config) is (expected is WeightStack.UNIFIED)
+    assert is_unified(config) is (expected is WeightBackend.UNIFIED)
     assert not is_unified(object())
 
 
 @pytest.mark.parametrize("value", ["", "invalid", "UNIFIED", 1, True, [], {}])
 def test_invalid_selector(value):
-    from vllm_omni.diffusion.weight_management.startup import parse_weight_stack
+    from vllm_omni.diffusion.weight_management.startup import parse_weight_backend
 
     with pytest.raises(ConfigError, match="weight_backend"):
-        parse_weight_stack(value)
+        parse_weight_backend(value)
     with pytest.raises(ConfigError, match="weight_backend"):
         OmniDiffusionConfig(weight_backend=value)
 
 
 def test_process_owners_share_value_and_reject_conflicts():
     from vllm_omni.diffusion.weight_management.startup import (
-        WeightStack,
-        clear_process_weight_stack,
-        process_weight_stack,
-        set_process_weight_stack,
+        WeightBackend,
+        clear_process_weight_backend,
+        process_weight_backend,
+        set_process_weight_backend,
     )
 
     first, second, conflicting = [SimpleNamespace(stage_id=index) for index in range(3)]
     try:
-        assert process_weight_stack() is WeightStack.LEGACY
-        set_process_weight_stack(WeightStack.UNIFIED, owner=first)
-        set_process_weight_stack(WeightStack.UNIFIED, owner=first)
-        set_process_weight_stack(WeightStack.UNIFIED, owner=second)
+        assert process_weight_backend() is WeightBackend.LEGACY
+        set_process_weight_backend(WeightBackend.UNIFIED, owner=first)
+        set_process_weight_backend(WeightBackend.UNIFIED, owner=first)
+        set_process_weight_backend(WeightBackend.UNIFIED, owner=second)
         with pytest.raises(ConfigError) as error:
-            set_process_weight_stack(WeightStack.LEGACY, owner=conflicting)
+            set_process_weight_backend(WeightBackend.LEGACY, owner=conflicting)
         assert "stage 0" in str(error.value) and "stage 2" in str(error.value)
         assert "legacy" in str(error.value) and "unified" in str(error.value)
-        clear_process_weight_stack(owner=conflicting)
-        clear_process_weight_stack(owner=first)
-        clear_process_weight_stack(owner=first)
-        assert process_weight_stack() is WeightStack.UNIFIED
-        clear_process_weight_stack(owner=second)
-        assert process_weight_stack() is WeightStack.LEGACY
-        set_process_weight_stack(WeightStack.LEGACY, owner=first)
+        clear_process_weight_backend(owner=conflicting)
+        clear_process_weight_backend(owner=first)
+        clear_process_weight_backend(owner=first)
+        assert process_weight_backend() is WeightBackend.UNIFIED
+        clear_process_weight_backend(owner=second)
+        assert process_weight_backend() is WeightBackend.LEGACY
+        set_process_weight_backend(WeightBackend.LEGACY, owner=first)
         with pytest.raises(ConfigError):
-            set_process_weight_stack(WeightStack.UNIFIED, owner=conflicting)
+            set_process_weight_backend(WeightBackend.UNIFIED, owner=conflicting)
     finally:
         for owner in (first, second, conflicting):
-            clear_process_weight_stack(owner=owner)
+            clear_process_weight_backend(owner=owner)
 
 
 @pytest.mark.parametrize("value", [None, "legacy", "unified"])
@@ -161,7 +161,7 @@ def test_yaml_propagation_and_cli_precedence(tmp_path, value):
     )
     from vllm_omni.config.pipeline_registry import resolve_pipeline_config
 
-    deploy = tmp_path / "weight-stack.yaml"
+    deploy = tmp_path / "weight-backend.yaml"
     deploy.write_text(f"pipeline: dreamzero\nstages:\n  - stage_id: 0\n    weight_backend: {value}\n")
     pipeline = resolve_pipeline_config("dreamzero")
     config = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(deploy))
@@ -191,13 +191,13 @@ def test_unified_rejects_legacy_policy_config_from_kwargs():
 
 @pytest.fixture
 def worker_environment(monkeypatch):
-    from vllm_omni.diffusion.weight_management.startup import process_weight_stack
+    from vllm_omni.diffusion.weight_management.startup import process_weight_backend
     from vllm_omni.diffusion.worker import diffusion_worker as module
 
     seen = []
 
     def runner(**kwargs):
-        seen.append(process_weight_stack())
+        seen.append(process_weight_backend())
         return SimpleNamespace(offload_backend=None, kv_transfer_manager=None)
 
     monkeypatch.setattr(module.DiffusionWorker, "init_device", lambda self: None)
@@ -208,40 +208,40 @@ def worker_environment(monkeypatch):
     return module, seen
 
 
-def _worker_config(stack="unified"):
+def _worker_config(backend="unified"):
     return OmniDiffusionConfig(
         stage_id=1,
-        weight_backend=stack,
+        weight_backend=backend,
         diffusion_model_runner_cls="test.Runner",
         diffusion_load_format="default",
     )
 
 
-@pytest.mark.parametrize("stack", ["legacy", "unified"])
-def test_worker_sets_selector_before_runner_and_clears_on_shutdown(worker_environment, stack):
-    from vllm_omni.diffusion.weight_management.startup import WeightStack, process_weight_stack
+@pytest.mark.parametrize("backend", ["legacy", "unified"])
+def test_worker_sets_selector_before_runner_and_clears_on_shutdown(worker_environment, backend):
+    from vllm_omni.diffusion.weight_management.startup import WeightBackend, process_weight_backend
 
     module, seen = worker_environment
-    worker = module.DiffusionWorker(0, 0, _worker_config(stack), skip_load_model=True)
+    worker = module.DiffusionWorker(0, 0, _worker_config(backend), skip_load_model=True)
     try:
-        assert seen == [WeightStack(stack)]
-        assert process_weight_stack() is WeightStack(stack)
+        assert seen == [WeightBackend(backend)]
+        assert process_weight_backend() is WeightBackend(backend)
     finally:
         worker.shutdown()
     worker.shutdown()
-    assert process_weight_stack() is WeightStack.LEGACY
+    assert process_weight_backend() is WeightBackend.LEGACY
 
 
 @pytest.mark.parametrize("phase", ["init_device", "runner", "load_model"])
 @pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
 def test_failed_worker_initialization_releases_selector(worker_environment, monkeypatch, phase, error_type):
-    from vllm_omni.diffusion.weight_management.startup import WeightStack, process_weight_stack
+    from vllm_omni.diffusion.weight_management.startup import WeightBackend, process_weight_backend
 
     module, _ = worker_environment
     original = error_type("initialization failed")
 
     def fail(*args, **kwargs):
-        assert process_weight_stack() is WeightStack.UNIFIED
+        assert process_weight_backend() is WeightBackend.UNIFIED
         raise original
 
     if phase == "runner":
@@ -251,12 +251,12 @@ def test_failed_worker_initialization_releases_selector(worker_environment, monk
     with pytest.raises(error_type) as error:
         module.DiffusionWorker(0, 0, _worker_config())
     assert error.value is original
-    assert process_weight_stack() is WeightStack.LEGACY
+    assert process_weight_backend() is WeightBackend.LEGACY
 
 
 @pytest.mark.parametrize("phase", ["offload", "distributed", "lora"])
 def test_shutdown_failure_still_releases_selector(worker_environment, monkeypatch, phase):
-    from vllm_omni.diffusion.weight_management.startup import WeightStack, process_weight_stack
+    from vllm_omni.diffusion.weight_management.startup import WeightBackend, process_weight_backend
 
     module, _ = worker_environment
     worker = module.DiffusionWorker(0, 0, _worker_config(), skip_load_model=True)
@@ -274,7 +274,7 @@ def test_shutdown_failure_still_releases_selector(worker_environment, monkeypatc
         monkeypatch.setattr(module, "destroy_distributed_env", fail)
     with pytest.raises(error_type, match="cleanup failed"):
         worker.shutdown()
-    assert process_weight_stack() is WeightStack.LEGACY
+    assert process_weight_backend() is WeightBackend.LEGACY
 
 
 @pytest.mark.parametrize(
@@ -288,7 +288,7 @@ def test_legacy_keeps_offload_flags_and_accepts_prompt_cache_env(monkeypatch, se
 
 
 def test_failed_worker_does_not_clear_another_owner(worker_environment, monkeypatch):
-    from vllm_omni.diffusion.weight_management.startup import WeightStack, process_weight_stack
+    from vllm_omni.diffusion.weight_management.startup import WeightBackend, process_weight_backend
 
     module, _ = worker_environment
     first = module.DiffusionWorker(0, 0, _worker_config(), skip_load_model=True)
@@ -303,10 +303,10 @@ def test_failed_worker_does_not_clear_another_owner(worker_environment, monkeypa
         with pytest.raises(ConfigError):
             module.DiffusionWorker(0, 0, _worker_config("legacy"), skip_load_model=True)
         assert destroyed == []
-        assert process_weight_stack() is WeightStack.UNIFIED
+        assert process_weight_backend() is WeightBackend.UNIFIED
     finally:
         first.shutdown()
-    assert process_weight_stack() is WeightStack.LEGACY
+    assert process_weight_backend() is WeightBackend.LEGACY
 
 
 def test_unified_skips_legacy_flag_materialization(monkeypatch):
@@ -333,11 +333,11 @@ def test_yaml_rejects_legacy_policy_before_parsing(tmp_path):
         VllmOmniConfig.from_pipeline_config(resolve_pipeline_config("dreamzero"), deploy_config_path=str(deploy))
 
 
-def test_package_root_exports_weight_stack():
-    from vllm_omni.diffusion.weight_management import WeightStack
+def test_package_root_exports_weight_backend():
+    from vllm_omni.diffusion.weight_management import WeightBackend
 
-    assert WeightStack.LEGACY.value == "legacy"
-    assert WeightStack.UNIFIED.value == "unified"
+    assert WeightBackend.LEGACY.value == "legacy"
+    assert WeightBackend.UNIFIED.value == "unified"
 
 
 @pytest.mark.parametrize("projected", [False, True], ids=["direct", "projection"])
@@ -353,7 +353,7 @@ def test_unified_normalizes_boolean_strings(projected):
 
 
 def test_failed_second_worker_in_init_device_preserves_first_worker_groups(worker_environment, monkeypatch):
-    from vllm_omni.diffusion.weight_management.startup import WeightStack, process_weight_stack
+    from vllm_omni.diffusion.weight_management.startup import WeightBackend, process_weight_backend
 
     module, _ = worker_environment
     first = module.DiffusionWorker(0, 0, _worker_config("unified"), skip_load_model=True)
@@ -368,30 +368,30 @@ def test_failed_second_worker_in_init_device_preserves_first_worker_groups(worke
         with pytest.raises(RuntimeError, match="model parallel state must be empty"):
             module.DiffusionWorker(0, 0, _worker_config("unified"), skip_load_model=True)
         assert destroyed == []
-        assert process_weight_stack() is WeightStack.UNIFIED
+        assert process_weight_backend() is WeightBackend.UNIFIED
     finally:
         first.shutdown()
-    assert process_weight_stack() is WeightStack.LEGACY
+    assert process_weight_backend() is WeightBackend.LEGACY
 
 
 def test_unclosed_owner_released_on_gc():
     import gc
 
     from vllm_omni.diffusion.weight_management.startup import (
-        WeightStack,
-        process_weight_stack,
-        set_process_weight_stack,
+        WeightBackend,
+        process_weight_backend,
+        set_process_weight_backend,
     )
 
     class _Owner:
         stage_id = 7
 
     owner = _Owner()
-    set_process_weight_stack(WeightStack.UNIFIED, owner=owner)
-    assert process_weight_stack() is WeightStack.UNIFIED
+    set_process_weight_backend(WeightBackend.UNIFIED, owner=owner)
+    assert process_weight_backend() is WeightBackend.UNIFIED
     del owner
     gc.collect()
-    assert process_weight_stack() is WeightStack.LEGACY
+    assert process_weight_backend() is WeightBackend.LEGACY
 
 
 @pytest.mark.parametrize("phase", ["init_device", "after_parallel", "load_model"])
