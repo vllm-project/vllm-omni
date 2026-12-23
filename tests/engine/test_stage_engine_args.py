@@ -590,6 +590,30 @@ def test_typed_llm_engine_args_preserve_legacy_adapter_behavior(tmp_path, adapte
     assert talker_args["enable_prefix_caching"] is False
 
 
+def test_generation_stage_forces_prefix_caching_off(tmp_path):
+    """A pipeline-wide --enable-prefix-caching must not reach generation stages.
+
+    vLLM builds a HybridKVCacheCoordinator for such a stage and asserts that it
+    has a cacheable KV-cache group, which Code2Wav stages do not have.
+    """
+    pipeline, deploy, model = _engine_arg_inputs(tmp_path)
+    legacy_stages, omni_config = _legacy_and_typed_stages(
+        pipeline,
+        deploy,
+        model,
+        cli_overrides={"enable_prefix_caching": True},
+    )
+
+    for stage_id, expected in ((0, True), (1, False)):
+        legacy_args = build_legacy_engine_args_dict(legacy_stages[stage_id], model)
+        typed_args = build_engine_args_dict_from_omni_stage_config(
+            omni_config.stage_by_id(stage_id),
+            model,
+        )
+        assert legacy_args["enable_prefix_caching"] is expected
+        assert typed_args["enable_prefix_caching"] is expected
+
+
 def test_stage_lora_reaches_projected_engine_args_only_on_owning_stage(tmp_path):
     pipeline, deploy, model = _engine_arg_inputs(tmp_path)
     deploy.stages[0].engine_extras.update({"enable_lora": True, "max_lora_rank": 64, "max_loras": 2})

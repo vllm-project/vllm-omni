@@ -1449,9 +1449,19 @@ def _finalize_engine_args_dict(
     if engine_args_dict.get("worker_type") == "generation":
         # Non-AR generation stages (e.g. code2wav) do not benefit from
         # prefix caching and can expose hybrid KV-cache layouts that vLLM's
-        # prefix-cache coordinator does not handle.
+        # prefix-cache coordinator does not handle. A pipeline-wide
+        # --enable-prefix-caching must not opt these stages in: vLLM then
+        # builds a HybridKVCacheCoordinator for a stage with no cacheable
+        # KV-cache group and aborts during startup.
+        if engine_args_dict.get("enable_prefix_caching"):
+            logger.warning(
+                "Stage %s has worker_type='generation'; disabling prefix caching "
+                "because vLLM's prefix-cache coordinator requires at least one "
+                "cacheable KV-cache group.",
+                stage_id,
+            )
         engine_args_dict.setdefault("disable_hybrid_kv_cache_manager", True)
-        engine_args_dict.setdefault("enable_prefix_caching", False)
+        engine_args_dict["enable_prefix_caching"] = False
 
     engine_args_dict["has_sampling_extra_args"] = has_sampling_extra_args
     engine_args_dict["sampling_extra_args_keys"] = sampling_extra_args_keys
