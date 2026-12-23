@@ -1469,6 +1469,11 @@ when its unit completes with `listen` or `speak`. The receipt carries
 or times out sends no receipt, and a vision-only commit merged into retained
 speech completes as that audio unit.
 
+Some models merge a retained vision commit into the next commit instead of
+keeping it as its own unit. The earlier frames then get no receipt of their own.
+If the next commit is vision-only too, its receipt echoes only the newer
+`event_id`. MiniCPM-o keeps the units separate, so each gets a receipt.
+
 #### Input-clocked sessions
 
 By default a duplex session runs on wall-clock time: the client paces its
