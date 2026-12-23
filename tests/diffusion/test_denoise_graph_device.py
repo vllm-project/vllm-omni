@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Denoise-graph runners against real device graphs (CUDA graphs / XPU graphs)."""
 
+import gc
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -88,12 +89,18 @@ def test_flux3_flow_map_replays_changed_inputs_and_reuses_shapes():
 
 @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"})
 @torch.inference_mode()
-def test_step_replay_matches_eager_across_shapes_and_invalidation():
+def test_step_replay_matches_eager_across_shapes_and_invalidation(request: pytest.FixtureRequest):
+    was_gc_enabled = gc.isenabled()
+    request.addfinalizer(gc.enable if was_gc_enabled else gc.disable)
+    gc.enable()
     device = torch.device(current_omni_platform.device_type, 0)
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(256, 512), nn.GELU(), nn.Linear(512, 256)).to(device, torch.bfloat16)
+    captured_gc_states: list[bool] = []
 
     def step(*, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        if current_omni_platform.is_graph_capturing():
+            captured_gc_states.append(gc.isenabled())
         return model(x) * t
 
     runner = build_denoise_graph_runner(_graph_config(), step, "device")
@@ -114,6 +121,9 @@ def test_step_replay_matches_eager_across_shapes_and_invalidation():
     stats = runner.stats()
     assert runner.enabled
     assert (stats["captures"], stats["eager_calls"]) == (5, 0)
+    assert len(captured_gc_states) == stats["captures"]
+    assert not any(captured_gc_states)
+    assert gc.isenabled()
 
 
 @hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"})

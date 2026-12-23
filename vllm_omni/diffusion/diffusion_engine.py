@@ -73,7 +73,7 @@ from vllm_omni.diffusion.sched.interface import (
     DiffusionSchedulerOutput,
     SchedulerRequestState,
 )
-from vllm_omni.diffusion.utils.future_utils import try_set_exception
+from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
 from vllm_omni.diffusion.utils.pipeline_utils import (
     pipeline_supports,
     resolve_custom_pipeline_cls,
@@ -509,6 +509,8 @@ class DiffusionEngine:
         self._closed = False
         self._shutting_down = False
         self._shutdown_complete = False
+        self._failed = False
+        self._close_waiting = False
         self.abort_queue: queue.Queue[str] = queue.Queue()
         self._request_cancellations = None
         if supports_request_cancellation(self.od_config):
@@ -543,14 +545,14 @@ class DiffusionEngine:
 
     async def _check_and_start_background_loop(self):
         if self._closed:
-            raise RuntimeError("DiffusionEngine is closed.")
+            raise self._closed_error()
         if self._loop_started:
             return
 
         async with self._init_lock:
             # double check, in case of lock queue issue
             if self._closed:
-                raise RuntimeError("DiffusionEngine is closed.")
+                raise self._closed_error()
             if self._loop_started:
                 return
 
@@ -870,7 +872,7 @@ class DiffusionEngine:
                     for rid in sched_output.scheduled_request_ids
                     if (entry := runner_output.get_request_output(rid)) is not None
                     and entry.result is not None
-                    and entry.result.error
+                    and entry.result.error is not None
                 }
                 self._fail_engine(EngineDeadError(), failed_outputs=failures)
                 break
@@ -1234,8 +1236,7 @@ class DiffusionEngine:
         if task.deadline is not None:
             remaining = task.deadline - time.monotonic()
             if remaining <= 0:
-                if not fut.done():
-                    fut.set_exception(TimeoutError(f"RPC call to {task.method} timed out before execution."))
+                try_set_exception(fut, TimeoutError(f"RPC call to {task.method} timed out before execution."))
                 return
 
         result: object = None
@@ -1246,8 +1247,7 @@ class DiffusionEngine:
             ):
                 # Accepted controls expire with their request, even if the ID
                 # has since been reused. No worker state remains to update.
-                if not fut.done():
-                    fut.set_result(None)
+                try_set_result(fut, None)
                 return
             if task.method == "pause_scheduler":
                 self._run_pause_barrier(remaining)
@@ -1262,20 +1262,16 @@ class DiffusionEngine:
                     unique_reply_rank=task.unique_reply_rank,
                 )
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
-            # The future may have been cancelled (e.g. by a sync timeout
-            # or asyncio cancellation) while the executor call was
-            # running. Setting state on a cancelled/done future raises
-            # InvalidStateError, which would kill the busy loop.
-            if not fut.done():
-                fut.set_exception(exc)
+            try_set_exception(fut, exc)
+            if self._uni_executor_unavailable():
+                self._fail_engine(exc)
         else:
             if task.method == "submit_interaction":
                 request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
                 with self._cv:
                     self.scheduler.notify_interaction(request_id)
                     self._cv.notify_all()
-            if not fut.done():
-                fut.set_result(result)
+            try_set_result(fut, result)
 
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
         while True:
@@ -1383,13 +1379,19 @@ class DiffusionEngine:
     def _uni_executor_unavailable(self) -> bool:
         return isinstance(getattr(self, "executor", None), UniProcDiffusionExecutor) and self.executor.is_dead
 
+    def _closed_error(self) -> Exception:
+        if getattr(self, "_failed", False):
+            return EngineDeadError()
+        return RuntimeError("DiffusionEngine is closed.")
+
     def _fail_engine(self, exc: Exception, *, failed_outputs: dict[str, DiffusionOutput] | None = None) -> None:
         """Stop the engine, preserving the executing requests' own terminal errors."""
         with self._cv:
             if getattr(self, "_shutdown_complete", False) or getattr(self, "_shutting_down", False):
                 return
-            if failed_outputs is not None and self._closed:
+            if failed_outputs is not None and getattr(self, "_close_waiting", False):
                 return
+            self._failed = True
             # Mark shutdown before invoking any component callbacks.  A
             # failing shutdown can re-enter this method from another error
             # path, and repeating executor.shutdown() is unsafe.
@@ -1744,7 +1746,7 @@ class DiffusionEngine:
                 raise ValueError("playback feedback requires step execution, streaming_output=True and max_num_seqs=1")
         with self._cv:
             if self._closed:
-                raise RuntimeError("DiffusionEngine is closed.")
+                raise self._closed_error()
             # Check before scheduler admission so a refused stream cannot leave a
             # scheduler-only request behind.
             self._ensure_request_stream_admitable(request.request_id)
@@ -1895,7 +1897,7 @@ class DiffusionEngine:
         request = self._prepare_request_for_admission(request)
         with self._rpc_lock:
             if self._closed:
-                raise RuntimeError("DiffusionEngine is closed.")
+                raise self._closed_error()
             target_request_id = self.scheduler.add_request(request)
 
             # keep scheduling and executing until the target request is finished
@@ -1909,7 +1911,8 @@ class DiffusionEngine:
                 if sched_output.is_empty:
                     state = self.scheduler.get_request_state(target_request_id)
                     if target_request_id in sched_output.finished_req_ids and state is not None and state.is_finished():
-                        self._remove_diffusion_kv_requests([target_request_id])
+                        if not self._uni_executor_unavailable():
+                            self._remove_diffusion_kv_requests([target_request_id])
                         return self._finalize_finished_request(target_request_id)
                     if not self.scheduler.has_requests():
                         raise RuntimeError("Diffusion scheduler has no runnable requests.")
@@ -1925,7 +1928,8 @@ class DiffusionEngine:
                         if sched_output.scheduled_request_ids
                         else BatchRunnerOutput.from_list([])
                     )
-                    self._poll_native_kv()
+                    if not self._uni_executor_unavailable():
+                        self._poll_native_kv()
                 except EngineDeadError:
                     raise
                 except Exception as exc:
@@ -1951,7 +1955,8 @@ class DiffusionEngine:
                 ):
                     raise ValueError("Sync func should receive one result at one time")
                 if target_request_id in finished_req_ids:
-                    self._remove_diffusion_kv_requests([target_request_id])
+                    if not self._uni_executor_unavailable():
+                        self._remove_diffusion_kv_requests([target_request_id])
                     req_output = runner_output.get_request_output(target_request_id)
                     output = self._finalize_finished_request(
                         target_request_id,
@@ -2008,30 +2013,24 @@ class DiffusionEngine:
 
     def run_startup_warmup(self) -> None:
         try:
-            self._dummy_run()
-        except Exception as e:
-            logger.error(f"Dummy run failed: {e}")
-            self.close()
-            raise
-
-        additional_config = getattr(self.od_config, "additional_config", None) or {}
-        graph_profiles = additional_config.get("diffusion_graph_warmup_profiles")
-        if graph_profiles is not None:
-            try:
+            ran_warmup = self._dummy_run()
+            additional_config = getattr(self.od_config, "additional_config", None) or {}
+            graph_profiles = additional_config.get("diffusion_graph_warmup_profiles")
+            if graph_profiles is not None:
                 self._warmup_denoise_graph_profiles(graph_profiles)
-            except Exception:
-                self.close()
-                raise
-        profiles = additional_config.get("helios_vae_warmup_profiles")
-        if profiles is None or (
-            isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
-        ):
-            return
+                ran_warmup = True
 
-        try:
-            self.collective_rpc(method="run_helios_vae_warmup")
-        except Exception as e:
-            logger.error(f"Helios VAE warmup failed: {e}")
+            profiles = additional_config.get("helios_vae_warmup_profiles")
+            if profiles is not None and not (
+                isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
+            ):
+                self.collective_rpc(method="run_helios_vae_warmup")
+                ran_warmup = True
+
+            if ran_warmup:
+                self.collective_rpc(method="synchronize_device")
+        except Exception:
+            logger.exception("Diffusion startup warmup failed")
             self.close()
             raise
 
@@ -2225,8 +2224,8 @@ class DiffusionEngine:
         logger.info("Attention strategy warmup evidence: %s", status)
         return status
 
-    def _dummy_run(self):
-        """A dummy run to warm up the model."""
+    def _dummy_run(self) -> bool:
+        """Run the generic warmup and report whether a request was submitted."""
         req = self._make_dummy_request(
             height=512,
             width=512,
@@ -2239,7 +2238,7 @@ class DiffusionEngine:
         )
         if req is None:
             logger.info("Skipping dummy warmup run (num_frames=0)")
-            return
+            return False
         logger.info("dummy run to warm up the model")
         if getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None:
             self.warmup_attention_strategy([req])
@@ -2247,6 +2246,7 @@ class DiffusionEngine:
             output = self.add_req_and_wait_for_response(req)
             if output.error:
                 raise RuntimeError(f"Dummy run failed: {output.error}")
+        return True
 
     def _submit_rpc(
         self,
@@ -2266,12 +2266,6 @@ class DiffusionEngine:
             unique_reply_rank=unique_reply_rank,
         )
         with self._cv:
-            if method == "submit_interaction":
-                request_id = args[0] if args else (kwargs or {})["request_id"]
-                task.interaction_state = self.scheduler.get_request_state(request_id)
-                if task.interaction_state is None:
-                    task.future.set_exception(ValueError(f"No active request state for interaction: {request_id!r}"))
-                    return task
             # Feedback changes host-only state and must not wait behind a GPU
             # chunk, otherwise its RPC reply would hold up the control channel.
             if method == "update_streaming_playback":
@@ -2286,7 +2280,13 @@ class DiffusionEngine:
                 task.future.set_result(self.track_streaming_interaction(*args, **(kwargs or {})))
                 return task
             if self._closed:
-                raise EngineDeadError()
+                raise self._closed_error()
+            if method == "submit_interaction":
+                request_id = args[0] if args else (kwargs or {})["request_id"]
+                task.interaction_state = self.scheduler.get_request_state(request_id)
+                if task.interaction_state is None:
+                    task.future.set_exception(ValueError(f"No active request state for interaction: {request_id!r}"))
+                    return task
             if method == "pause_scheduler":
                 self._check_pause_request(kwargs)
                 self._scheduling_paused = True
@@ -2340,6 +2340,8 @@ class DiffusionEngine:
                         return self.release_streaming_output(*args, **(kwargs or {}))
                     if method == "track_streaming_interaction":
                         return self.track_streaming_interaction(*args, **(kwargs or {}))
+                    if self._closed:
+                        raise self._closed_error()
                     return self.executor.collective_rpc(
                         method=method,
                         timeout=timeout,
@@ -2407,6 +2409,11 @@ class DiffusionEngine:
             return
         self._put_queue_output(queue, output)
 
+    @property
+    def shutdown_complete(self) -> bool:
+        """Return whether executor and scheduler cleanup has finished."""
+        return self._shutdown_complete
+
     def close(self) -> None:
         pending_streams: list[asyncio.Queue[DiffusionOutput]] = []
         abandoned_ids: set[str] = set()
@@ -2455,7 +2462,13 @@ class DiffusionEngine:
         worker_thread = self.worker_thread
         if worker_thread is not None:
             if worker_thread.is_alive():
-                worker_thread.join(timeout=10)
+                with self._cv:
+                    self._close_waiting = True
+                try:
+                    worker_thread.join(timeout=10)
+                finally:
+                    with self._cv:
+                        self._close_waiting = False
             if worker_thread.is_alive():
                 # Keep cancellation names available: an in-flight worker may
                 # not have attached its readers yet. A later close releases
@@ -2469,8 +2482,10 @@ class DiffusionEngine:
         else:
             self._loop_started = False
 
-        if self._shutdown_complete:
-            return
+        with self._cv:
+            if self._shutdown_complete or self._shutting_down:
+                return
+            self._shutting_down = True
 
         if getattr(self.scheduler, "_native_prefetch_enabled", False):
             # No new schedules after the busy loop exits. Finish outstanding
@@ -2484,7 +2499,8 @@ class DiffusionEngine:
             self.executor.shutdown()
         if self._request_cancellations is not None:
             self._request_cancellations.close()
-        self._shutdown_complete = True
+        with self._cv:
+            self._shutdown_complete = True
 
     def abort(self, request_id: str | Iterable[str]) -> None:
         request_ids = [request_id] if isinstance(request_id, str) else list(request_id)

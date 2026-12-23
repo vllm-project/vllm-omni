@@ -130,6 +130,10 @@ and the supporting regression evidence. Report checks not run explicitly.
 
 **Also run the Code-Quality sweep on every PR**, regardless of type or mode: the five diff-scoped checks in [references/code-quality.md](references/code-quality.md) — kwargs fragility, broad-except swallow, `Any`/wrong type hints, hot-path `.clone()`/`deepcopy`, and event-loop blocking — plus the advisory conventions (log level, structured logging, synchronization, cleanup, dependencies, naming) in [checklists.md](references/checklists.md). These count only lines the PR *adds* — the pre-existing backlog across the repo is out of scope.
 
+In both modes, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md)
+on every production diff. For each gap, report the consumer and consequence.
+Block broken contracts and warn on avoidable coupling with safe behavior.
+
 **Also run the Examples-Policy check on every PR** using [references/examples-policy.md](references/examples-policy.md). Inspect only Python paths introduced by the diff. Treat a new model-, checkpoint-, vendor-, or family-specific Python example as blocking; do not report pre-existing example debt.
 
 **Also run the Simplification pass on every PR** using [find-simplifications](../find-simplifications/SKILL.md). Keep it diff-scoped: inspect added or modified public APIs, state, abstractions, fallback and compatibility paths, data movement, and only the adjacent ownership needed to prove a candidate. Do not expand the pass into a repository-wide audit. Zero candidates is a valid pass; report only evidence-backed opportunities. Mark a candidate as blocking only when it proves a correctness or merge-readiness problem, such as newly unreachable code. Otherwise report it as a warning.
@@ -175,6 +179,7 @@ Pre-check report for <branch>
   ─────────────────  ──────
   PR title format    ✓
   Code quality       ⚠ 1 broad except, 2 Any hints
+  Boundaries         ✗ preset ignores explicit decoder opt-out
   Examples policy    ✗ new model-specific Python example
   Simplification     ⚠ helper duplicates an existing owner
   PR desc integrity  ✓
@@ -184,7 +189,7 @@ Pre-check report for <branch>
   Benchmark          ✗ missing software versions
   Independent review <score and head | pending | human-authored PR>
 
-  Verdict: 1 blocking | 2 warnings | recommend fixing ✗ before PR
+  Verdict: 3 blocking dimensions | 3 dimensions with warnings | fix ✗ before PR
 ```
 
 **Severity:**
