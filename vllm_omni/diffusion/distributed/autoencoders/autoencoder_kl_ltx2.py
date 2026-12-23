@@ -49,7 +49,10 @@ class LTX2VaeExecutor(DistributedVaeExecutor):
 
         assigned = self._balance_tasks(tiletask_list, pp_size)
         local_tasks = assigned[self.rank] if self.rank < pp_size else []
-        local_results = [(t.tile_id, operator.exec(t)) for t in local_tasks]
+        exec_one = operator.exec
+        if exec_one is None:
+            raise ValueError("Native tiling requires a tile callback")
+        local_results = [(t.tile_id, exec_one(t)) for t in local_tasks]
 
         output_dtype = grid_spec.output_dtype if grid_spec.output_dtype is not None else z.dtype
         max_local_tile_count = max(len(tasks) for tasks in assigned)

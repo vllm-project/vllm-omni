@@ -544,7 +544,7 @@ def test_image_tiles_share_dispatch(monkeypatch, distributed):
     )
     vae = DummyMixin()
     vae.distributed_executor.world_size = 1
-    monkeypatch.setattr(vae.distributed_executor, "gather_tensors", lambda x: [x.clone()])
+    monkeypatch.setattr(vae.distributed_executor, "gather_tensors", lambda x, slot="tile": [x.clone()])
     monkeypatch.setattr(vae, "is_distributed_enabled", lambda: distributed)
     inputs = torch.arange(3, dtype=torch.float32).reshape(1, 1, 1, 1, 3)
 
