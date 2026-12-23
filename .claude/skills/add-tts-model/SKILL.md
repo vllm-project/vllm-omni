@@ -7,6 +7,10 @@ description: "Integrate a new text-to-speech model into vLLM-Omni from HuggingFa
 
 ## Overview
 
+Before coding, check [implementation boundaries](../review-pr/references/checks/implementation-boundaries.md).
+Identify the owner of each optimization and verify its selection and fallback
+against the implemented diff before submission.
+
 ```
 HF Reference -> Stage Separation -> Online Serving -> Async Chunk -> CUDA Graph -> Pre-commit/DCO
    (Phase 1)      (Phase 2)          (Phase 3)        (Phase 4)     (Phase 5)      (Phase 6)

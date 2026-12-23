@@ -31,6 +31,12 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         apply_patches()
 
     @classmethod
+    def get_vae_tile_backend_cls(cls) -> type:
+        from vllm_omni.platforms.xpu.vae_tile_backend import XpuVaeTileBackend
+
+        return XpuVaeTileBackend
+
+    @classmethod
     def get_omni_ar_worker_cls(cls) -> str:
         return "vllm_omni.platforms.xpu.worker.xpu_ar_worker.XPUARWorker"
 

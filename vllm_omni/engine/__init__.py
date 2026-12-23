@@ -190,6 +190,8 @@ class OmniEngineCoreOutput(EngineCoreOutput):
     # onto processed outputs so sentence-TTS park can tell leftover 2150 from
     # the next utterance. Not the chunk-transfer adapter watermark.
     segment_generation: int | None = None
+    # An upstream stage explicitly completed this request without a model step.
+    skip_generation: bool = False
 
 
 class OmniEngineCoreOutputs(EngineCoreOutputs):

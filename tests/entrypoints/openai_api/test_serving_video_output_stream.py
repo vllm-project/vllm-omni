@@ -1741,6 +1741,13 @@ class TestStreamingVideoOutputExtraParams:
 
         assert gen_params.extra_args["flow_shift"] == 3.0
 
+    async def test_clients_cannot_name_the_latent_cache_key(self):
+        request = VideoGenerationRequest(prompt="p", extra_params={"latent_cache_key": "video_gen_victim"})
+
+        _, gen_params, _ = await self._handler()._build_prompt_and_sampling_params(request)
+
+        assert "latent_cache_key" not in gen_params.extra_args
+
 
 @pytest.mark.asyncio
 async def test_blocked_encoder_allows_controls_and_serializes_cancel_cleanup(mocker: MockerFixture):
