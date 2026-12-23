@@ -47,10 +47,7 @@ RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
       --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple \
       --default-timeout=60
 
-# voxcpm pulls the default CUDA build of torchcodec on Linux aarch64; replace it
-# with the CPU wheel matching the CPU PyTorch in this image. This lives here
-# instead of requirements/npu.txt because setup.py exposes npu.txt entries as
-# install_requires, and the +cpu wheel is only hosted on the PyTorch CPU index.
+# Replace voxcpm's CUDA torchcodec with the CPU wheel (not in npu.txt, which setup.py exposes as install_requires).
 RUN python3 -m pip install --no-cache-dir --force-reinstall --no-deps \
         --index-url https://download.pytorch.org/whl/cpu \
         "torchcodec==1.0.0+cpu" && \
