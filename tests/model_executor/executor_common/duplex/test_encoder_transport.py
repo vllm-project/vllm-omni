@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.common.duplex.encoder.client import EncoderEndpoint
-from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderRequestError
+from vllm_omni.model_executor.common.duplex.encoder.errors import EncoderBatchRejectedError, EncoderRequestError
 from vllm_omni.model_executor.common.duplex.encoder.transport import (
     _Channel,
     _connector,
@@ -84,6 +84,17 @@ def test_ipc_event_unavailable_releases_allocation(monkeypatch):
         assert _IpcSlot.open(resources, torch.device("cuda"), exchange) is None
         assert released.is_set()
     exchange.assert_not_called()
+
+
+def test_rejected_reply_keeps_private_details_off_the_client_and_channel_usable():
+    peer, sock = socket.socketpair()
+    with peer, sock:
+        channel = _Channel(sock, ".")
+        _send(peer, (False, "Permission denied: /private/encoder/cache"))
+        with pytest.raises(EncoderBatchRejectedError, match="^Encoder request failed$"):
+            channel.exchange(("patches", []))
+        _send(peer, (True, "next"))
+        assert channel.exchange(("patches", [])) == "next"
 
 
 def test_closed_channel_never_writes_ipc_slot(monkeypatch):

@@ -147,6 +147,8 @@ def test_managed_encoder_command_and_cleanup(monkeypatch, status):
     )
     mc.hf_config = MiniCPMOConfig()
     mc.hf_config.vision_config._attn_implementation = "sdpa"
+    mc.hf_config.audio_config._attn_implementation = "eager"
+    mc.hf_config.vision_batch_size = 12
     mc.hf_config.vision_packed_encode = False
     mc.hf_config.duplex_audio_encoder_batching = False
     mc.hf_config.vision_fused_layers = True
@@ -182,6 +184,8 @@ def test_managed_encoder_command_and_cleanup(monkeypatch, status):
         hf = effective["hf_overrides"]
         assert hf["vision_packed_encode"] is False and hf["duplex_audio_encoder_batching"] is False
         assert hf["vision_fused_layers"] is True
+        assert hf["vision_batch_size"] == 12
+        assert hf["audio_config"]["_attn_implementation"] == "eager"
         assert hf["vision_config"]["_attn_implementation"] == (mc._attn_implementation or "sdpa")
         assert "architectures" not in hf
         with socket.fromfd(args.control_fd, socket.AF_UNIX, socket.SOCK_STREAM) as child:

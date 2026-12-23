@@ -331,7 +331,7 @@ class _Channel:
             self.slot.received.wait(self.slot.stream)
         if not ok:
             logger.error("Encoder request failed:\n%s", result)
-            raise EncoderBatchRejectedError(str(result) or "Encoder request failed")
+            raise EncoderBatchRejectedError("Encoder request failed")
         return result
 
     def call(self, operation: str, payload, *, prepare_ipc: Callable[..., IpcInputs] | None = None):
