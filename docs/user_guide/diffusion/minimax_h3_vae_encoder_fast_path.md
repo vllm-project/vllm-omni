@@ -96,6 +96,10 @@ anything outside the supported envelope runs the original forward: spatial
 parallel convs, conditioned norms (`zq`), `MINIMAX_H3_USE_FUSED_NORM=1` and
 gradient checkpointing.
 
+A Pika H3 Flex six-step server (`--lora-path` naming a
+[Pika-Labs/Pika-H3-Flex](https://huggingface.co/Pika-Labs/Pika-H3-Flex) adapter
+directory) refuses `VLLM_OMNI_H3_VAE_ENCODER_FASTPATH=1` at startup.
+
 Weights derived by the fast path (the single-tap FP32 weights and the bf16 weight
 copies) live only for one `encode_image` / `encode_video` call and are released
 when it returns, so they do not stay on the device after the encoder is offloaded.
