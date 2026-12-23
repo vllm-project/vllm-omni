@@ -205,6 +205,49 @@ def test_compiler_settings_defaults_env_and_config_precedence(monkeypatch: pytes
 
 
 @pytest.mark.cpu
+def test_compiler_opt_out_routes_keep_magi_compiler_lazy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Torch and eager opt-out routes must not import or configure MagiCompiler."""
+
+    import sys
+
+    import torch._inductor
+
+    saved_magi_modules = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "magi_compiler" or name.startswith("magi_compiler.")
+    }
+    for name in saved_magi_modules:
+        sys.modules.pop(name, None)
+
+    standalone_compile = getattr(torch._inductor, "standalone_compile", None)
+    inductor_emulate_precision_casts = getattr(torch._inductor.config, "emulate_precision_casts", None)
+    try:
+        monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "magi")
+
+        torch_config = _TopologyStub(additional_config={"magi2_compiler_backend": "torch"})
+        resolved_torch = resolve_magi2_compiler_settings(torch_config)
+        assert resolved_torch.backend == "torch"
+        assert maybe_compile_magi2_transformer(_tiny_magi_model(), settings=resolved_torch) is False
+
+        monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "none")
+        resolved_none = resolve_magi2_compiler_settings()
+        assert resolved_none.backend == "none"
+        assert maybe_compile_magi2_transformer(_tiny_magi_model(), settings=resolved_none) is True
+
+        assert not any(name == "magi_compiler" or name.startswith("magi_compiler.") for name in sys.modules)
+        assert getattr(torch._inductor, "standalone_compile", None) is standalone_compile
+        assert getattr(torch._inductor.config, "emulate_precision_casts", None) == inductor_emulate_precision_casts
+    finally:
+        for name in list(sys.modules):
+            if name == "magi_compiler" or name.startswith("magi_compiler."):
+                sys.modules.pop(name, None)
+        sys.modules.update(saved_magi_modules)
+
+
+@pytest.mark.cpu
 def test_cpu_offload_settings_implicit_upgrade_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MAGI2_MAGI_CPU_OFFLOAD", "1")
     resolved = resolve_magi2_compiler_settings()
