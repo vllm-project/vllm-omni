@@ -193,12 +193,24 @@ class Magi2GroupedLinear(nn.Module):
                 raise ValueError("modality_dispatcher is required for grouped linear")
             if modality_dispatcher.num_modalities != self.num_experts:
                 raise ValueError("grouped linear expert count does not match modality dispatcher")
-            inputs = modality_dispatcher.dispatch(tensor)
-            outputs = [
-                F.linear(part, weight[index], None if linear_bias is None else linear_bias[index])
-                for index, part in enumerate(inputs)
-            ]
-            output = torch.cat(outputs, dim=0)
+            perm_mod = getattr(modality_dispatcher, "permuted_modality_mapping", None)
+            if perm_mod is not None and tensor.ndim >= 2 and self.local_out_features * self.num_experts <= 128:
+                all_out = F.linear(
+                    tensor,
+                    self.weight,
+                    None if linear_bias is None else linear_bias.reshape(-1),
+                )
+                shaped = all_out.view(*tensor.shape[:-1], self.num_experts, self.local_out_features)
+                idx_shape = (perm_mod.shape[0], *([1] * (tensor.ndim - 2)), 1, 1)
+                idx = perm_mod.long().view(*idx_shape).expand(*tensor.shape[:-1], 1, self.local_out_features)
+                output = shaped.gather(-2, idx).squeeze(-2)
+            else:
+                inputs = modality_dispatcher.dispatch(tensor)
+                outputs = [
+                    F.linear(part, weight[index], None if linear_bias is None else linear_bias[index])
+                    for index, part in enumerate(inputs)
+                ]
+                output = torch.cat(outputs, dim=0)
 
         if self.parallel_mode == "row" and self.tp_group.world_size > 1:
             dist.all_reduce(output, group=self.tp_group.group)

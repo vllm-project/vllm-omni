@@ -142,6 +142,20 @@ def _load_component_config(component_path: str) -> dict[str, Any]:
     return config
 
 
+MINIMAX_H3_VAE_BUILD_FP32_KEY = "minimax_h3_vae_build_fp32"
+
+
+def resolve_minimax_h3_vae_build_fp32(additional_config: Mapping[str, object] | None) -> bool:
+    value = (additional_config or {}).get(MINIMAX_H3_VAE_BUILD_FP32_KEY, False)
+    if type(value) is not bool:
+        raise ValueError(f"{MINIMAX_H3_VAE_BUILD_FP32_KEY} must be a boolean")
+    return value
+
+
+def _vae_build_dtype(build_fp32: bool) -> AbstractContextManager:
+    return set_default_torch_dtype(torch.float32) if build_fp32 else nullcontext()
+
+
 def _load_remote_component(
     component_path: str,
     config: dict[str, Any],
@@ -422,6 +436,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        build_fp32: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -451,18 +466,27 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if self.encode_only:
             self.remote = _load_video_vae_encoder(component_path, self.config_dict)
         else:
-            self.remote = _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
+            with _vae_build_dtype(build_fp32):
+                self.remote = _load_remote_component(
+                    component_path, self.config_dict, trust_remote_code=trust_remote_code
+                )
             if self.decode_only:
                 _remove_modules(self.remote.model, ("encoder", "quant_conv"))
             if lightvae_decoder_path is not None:
                 from .lightvae import install_h3_lite_decoder, read_h3_lite_decoder_checkpoint
 
-                checkpoint = read_h3_lite_decoder_checkpoint(lightvae_decoder_path)
+                blocks = getattr(self.remote.model.decoder, "transformer_blocks", None)
+                teacher_num_layers = len(blocks) if blocks is not None else None
+                checkpoint = read_h3_lite_decoder_checkpoint(
+                    lightvae_decoder_path,
+                    teacher_num_layers=teacher_num_layers,
+                )
                 install_h3_lite_decoder(self.remote.model, checkpoint, native_config=self.config_dict)
                 logger.info(
-                    "Loaded H3 Lite video decoder: path=%s layers=%d device=%s",
+                    "Loaded H3 Lite video decoder: path=%s student_layers=%d teacher_layers=%s device=%s",
                     lightvae_decoder_path,
                     len(checkpoint.kept_layers),
+                    teacher_num_layers if teacher_num_layers is not None else "unknown",
                     device,
                 )
                 del checkpoint
@@ -914,6 +938,11 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         resolves identically on every rank.
         """
 
+        from .lightvae.native import lightvae_decoder_tile_count
+
+        release_count = lightvae_decoder_tile_count(self.model, latent)
+        if release_count is not None:
+            return release_count
         ratio = int(self.model.vae_ratio)
         rows, _, _ = self.model.split_tiles(int(latent.shape[-2]) * ratio, True)
         cols, _, _ = self.model.split_tiles(int(latent.shape[-1]) * ratio, True)
@@ -966,7 +995,17 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         of the latent shape and the checkpoint's tile parameters, so every
         rank resolves it identically -- which is what lets the gather protocol
         and its expected shape be chosen without any rank-local input.
+
+        When a LightVAE release profile is installed, the release split (not the
+        native splitter) defines the geometry the decode actually uses, so the
+        prediction must come from the same splitter as the decoded tiles.
         """
+
+        from .lightvae.native import lightvae_decoder_tile_grid_hw
+
+        is_release, release_hw = lightvae_decoder_tile_grid_hw(self.model, latent)
+        if is_release:
+            return release_hw
 
         ratio = int(self.model.vae_ratio)
         hw: list[int] = []
@@ -1440,8 +1479,16 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         # is dispatched. It comes from the grid geometry alone, so every rank
         # records the same value and the gather never has to choose a
         # collective from rank-local tile shapes.
-        with self._tile_gather_protocol(latent), self._decode_tiling_context(latent):
-            decoded = self.model.decode_base(self._denormalize_latent(latent))
+        profile = getattr(self.model, "_h3_lite_decode_profile", None)
+        if profile is not None and int(latent.shape[2]) == 1 and profile.image_context_tokens is not None:
+            context = self._denormalize_latent(latent.expand(-1, -1, profile.image_context_tokens, -1, -1).contiguous())
+            with self._tile_gather_protocol(latent), self._decode_tiling_context(latent):
+                decoded = self.model.tiled_decode(context, is_image=True)
+            phase = profile.image_context_output_phase or 0
+            decoded = decoded[:, :, phase : phase + 1]
+        else:
+            with self._tile_gather_protocol(latent), self._decode_tiling_context(latent):
+                decoded = self.model.decode_base(self._denormalize_latent(latent))
         if decoded.dtype == torch.uint8:
             # The streaming uint8 write-back already ran the revert and the
             # output quantizer inside write_part; nothing remains but the
@@ -1563,6 +1610,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         pin_memory: bool = True,
         trust_remote_code: bool = False,
         additional_config: dict[str, Any] | None = None,
+        build_fp32: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -1575,7 +1623,10 @@ class MiniMaxH3AudioVAE(nn.Module):
         if self.encode_only:
             self.remote = _load_audio_vae_encoder(component_path, self.config_dict)
         else:
-            self.remote = _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
+            with _vae_build_dtype(build_fp32):
+                self.remote = _load_remote_component(
+                    component_path, self.config_dict, trust_remote_code=trust_remote_code
+                )
             if self.decode_only:
                 _remove_modules(self.remote.model, ("encoder", "pre_block", "mean_proj"))
         # The checkpoint's audio VAE contract is FP32 for both reference

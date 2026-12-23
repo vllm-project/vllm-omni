@@ -21,10 +21,8 @@ this page describes how it is produced.
 
 Client-side camera-frame tiling lives in `vllm_omni.clients.video_stacking`.
 The benchmark wire probe in `vllm_omni.clients.realtime` reuses the public
-`EventCollector`; application sessions use `DuplexClient`. JoyAI's shared action
-parser and prompts live under its model's `duplex` package. Standalone JoyVL and
-Mage-VL services are owned by `entrypoints/joyvl` and `entrypoints/mage_vl`; see
-the [standalone serving guide](../serving/standalone_servers.md).
+`EventCollector`; application sessions use `DuplexClient`. JoyAI's action parser
+and prompts live under its model's `duplex` package.
 
 ## Purpose
 
@@ -49,6 +47,131 @@ the default remains mono for existing speech plugins.
 
 The optional process runtime isolates the orchestrator from the frontend GIL
 and serves sessions only. See [process runtime usage, ownership, and limits](../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
+
+### MiniCPM-o encoder placement
+
+For a local, unsharded three-stage deployment on one CUDA GPU with one
+Thinker replica, the MiniCPM-o 4.5 duplex plugin enables a managed encoder,
+early CPU frame preparation and local P/D rotation after resolving overrides.
+It respects explicit Stage 0 options and skips the managed encoder when
+external endpoints are set. Set `duplex_encoder_config` to `null` to run both
+towers in the Thinker.
+The Thinker always owns the language KV cache for combined prefill and decode.
+Talker and Code2Wav remain downstream stages.
+
+#### Independent encoder engines
+
+Stage 0 supports two ways to place a native encoder engine on a CUDA host.
+
+- [Single-GPU deployment](../serving/full_duplex_api.md#run-minicpm-o-e-and-pd-on-one-gpu)
+  sets `additional_config.duplex_encoder_config` to an object. The single-rank
+  Thinker launches one E process on its own GPU, passes the checkpoint and
+  dtype, then verifies the device UUID. E returns its private socket path
+  over a control socket. Closing the control connection stops E and removes
+  its temporary EC directory. An empty object selects the E defaults.
+- `additional_config.duplex_encoder_endpoints` lists one or more separately
+  launched encoder engines. The operator owns their lifetime.
+
+When vLLM resolves a Hugging Face revision, the Thinker launches its managed
+encoder with that commit hash. During the socket handshake, both managed and
+external encoders must match the Thinker's model, revision and dtype. The
+revision check uses the resolved commit when available, so a moving branch
+cannot silently pair different checkpoints.
+
+Each encoder runs
+vLLM V1's encoder-only EngineCore, scheduler, MMEncoderModelRunner and
+an EC producer. The unsharded audio and vision towers live
+only on E. Each E has its own device, memory budget and scheduler limits.
+Stage 0 uses its own parallel configuration. Only its first tensor parallel
+rank contacts E and broadcasts the resulting embeddings to its peers.
+Background encoding is disabled with tensor parallelism so that all ranks
+enter collectives in scheduled order.
+
+The [vLLM disaggregated encoder](https://docs.vllm.ai/en/v0.35.0/features/disagg_encoder/)
+uses a proxy for independent prompts. Duplex appends instead carry state
+across requests. Stage 0 routes a session's audio chunks and release to one
+endpoint. Each connection has a private session namespace. Disconnecting
+releases its audio histories. Stateless batches use round robin.
+Online socket operations have a separate deadline from managed encoder
+startup. A timed-out or broken socket invalidates only its own connection.
+Stateless work can try another replica. An interrupted audio batch fails without replay because
+the encoder may already have advanced its cache. New requests reconnect
+to the same configured endpoint. They cannot recover the lost history.
+E drops audio history for rejected batches, including failures before
+scheduler admission. On shutdown the Thinker interrupts pending RPCs
+before joining its workers, stopping the managed E and freeing IPC memory.
+
+Ordinary multimodal chat requests can share a duplex Thinker. Each chat
+multimodal batch reserves E's full token budget so it runs alone in an encoder
+step while duplex media waits for the next step. When E
+explicitly rejects a stateless batch, the worker retries each request
+separately. Transport failures skip that retry. The worker reports errors
+for the rows that need missing media,
+including requests sharing a cache key. Other rows retain their embeddings.
+A later request can supply fresh inputs for an unpopulated cache entry.
+The worker pauses recovery scans when no active request references a failed
+entry and forgets it when the scheduler evicts the entry or resets its cache.
+
+The local socket carries processed inputs and cache descriptors. It lives
+in a private directory shared by the two processes.
+
+Each scheduled item represents one already batched duplex operation. A CPU
+slot indexes its payload in the single-process executor. A unique identifier
+per operation prevents reuse across different audio histories. The native
+producer publishes the packed tensor. Stage 0 restores the frame and request
+boundaries. This happens before the Thinker's duplex prefill because it builds
+the language input from the returned embeddings. See the
+[launch commands](../serving/full_duplex_api.md#run-independent-minicpm-o-encoder-engines).
+
+The managed encoder uses `MiniCPMOIPCConnector` by default. Stage 0 owns
+separate CUDA IPC buffers for scheduled requests and background vision.
+The producer matches each scheduled cache key to its channel, waits on the
+input event and records an output event before replying. Stage 0 copies the
+result into its own storage before reusing the buffer. This lets the GPU
+order data transfers without a host copy of the embeddings. Each RPC still waits for a reply on its calling thread.
+
+For a managed single-rank encoder, PD can defer an accepted streaming update
+while other requests run. The update retains its place in vLLM's waiting
+queue and its KV ownership. At each admission attempt PD checks for completed
+work; when [local P/D phase rotation](#local-pd-phase-rotation) is also
+enabled, deferred updates stay out of prefill rotation so decode steps keep
+running instead of taking an empty step. After 40 ms from the segment's first
+deferral, or whenever PD has no runnable active work, prefill joins any
+unfinished work directly. This bounds deliberate deferral at scheduling
+opportunities. Consumers wait on CUDA events on their own stream.
+
+Once frame preprocessing has queued packed vision, PD can queue one complete audio
+unit per session for the immediate successor of its last prepared append.
+At the end of the scheduling pass, a worker prepares the queued units and
+sends compatible sessions together over the ordered audio connection. It
+splits batches at the encoder token budget. One encoder request can therefore
+carry several sessions even with `max_num_seqs=1`. The worker borrows each
+session's mel processor and leaves token and window history to prefill.
+First chunks, interrupts, incomplete input, foreground vision misses and
+additional units use the existing prefill path.
+
+When vLLM schedules several encoder requests together, the encoder combines
+compatible audio or packed vision inputs in slot order and splits the results
+back into separate EC entries. Audio entries sharing a session are kept apart.
+Only stateless vision can fall back to individual calls after a batch failure.
+
+Prefill checks the session, epoch, sequence and PCM before consuming the
+embedding on its own stream. An ambiguous audio failure ends the request
+without replay. A failed vision result also ends the request if pipelined
+audio has already advanced the streaming state. Cancellation skips queued
+audio and schedules cache release behind in-flight audio on the same worker,
+so the scheduler can continue serving other requests. The first audio chunk
+for a reused session ID waits for the previous release. External endpoints
+and integrated encoders keep their existing scheduling behavior.
+
+External endpoints, explicit `ECExampleConnector` configurations, channels
+without an IPC mapping and oversized outputs use the host-backed connector.
+Stage 0 removes the corresponding entry after loading it. If a host write
+fails, the encoder removes the partial entry, discards the affected audio
+history and reports an error only to that request. The managed encoder
+shuts down before Stage 0 frees the exported buffers.
+
+See the [MiniCPM-o quick start](../serving/full_duplex_api.md#minicpm-o-quick-start).
 
 ## Incremental text input
 
@@ -1538,7 +1661,14 @@ for queue updates and the final validity check before delivery.
   into connector payloads. Stage schedulers (`DuplexStageWorkRecorder`) time
   every step of a request that carries a chunk and return the spans on
   `OmniEngineCoreOutput.stage_work`, which the orchestrator hands to the
-  session as it collects them. `DuplexEngineSession.perf`
+  session as it collects them. For MiniCPM-o 4.5 duplex, early audio and vision
+  work can run on a separate encoder before Stage 0 schedules the append.
+  The encoder measures host-side model dispatch with the same monotonic clock,
+  excluding RPC queueing and embedding transfer. Stage 0 reports those spans
+  when it consumes the prefetched embeddings. Fused requests share a span and
+  the turn union counts overlapping work once. Foreground encoding already
+  falls within a scheduled step. These intervals do not measure CUDA kernel
+  duration. `DuplexEngineSession.perf`
   (`SessionPerfLedger`) groups chunks by turn with their acceptance times and
   spans (a chunk is done at its last span end), and records each turn's emitted audio through the
   response it belongs to; turns close on model-turn completion, barge-in or
@@ -2327,7 +2457,127 @@ can expose function tokens. Model-local postprocess feedback alone does not
 expose a client tool call. Forced feedback remains queued until an eligible
 frame's postprocess consumes it once.
 
-Inside a call, and while a tool response is injected, Nemotron decodes back to
+Nemotron's Realtime E2E follow-up check waits for the matching tool-result
+acceptance item, then requires non-silent PCM (RMS at least the configured
+minimum), the configured expected text and a
+successful completion on the same response. An unrelated response or an
+`incomplete` continuation-limit ending cannot satisfy the check. Checking the
+returned value is stronger than checking a generic phrase such as "random
+number"; event correlation alone still does not establish semantic correctness
+when later user questions overlap the pending result.
+
+`tests/e2e/online_serving/test_nvidia_nemotronlabs_voicechat.py::test_delayed_tool_result_preserves_overlapping_user_input`
+boots the native MRv2 deployment and streams the checkpoint's `tool_call.wav`
+at its 80 ms cadence. Its two cases delay the random-number result by 10 seconds
+or the weather result by 25 seconds while later speech continues. The test
+requires actual speech overlapping the pending tool, completed audible replies
+grounded in the returned values (31 and 8 degrees), and a distinct later clothing
+answer grounded in the weather. Wrong tool arguments and random-number leakage
+into the temperature fail the test. Set `NEMOTRON_VOICECHAT_MODEL_PATH` to a local
+checkpoint containing that recording and `NEMOTRON_VOICECHAT_LLM_PATH` to the local
+LLM, then run `pytest tests/e2e/online_serving/test_nvidia_nemotronlabs_voicechat.py`.
+Each case retains wire events, output audio, workload settings and response timing
+under pytest's temporary directory. Client E2E timing is explicitly measured
+from `response.created` to `response.done`; it is not user end-of-speech latency.
+
+Nemotron can leave its text channel on PAD after a spoken answer without
+emitting EOS. Its data plane therefore also ends an automatic response when a
+sentence has finished, rendered speech has been observed, audio has covered
+the text, and both text PAD and near-silent codec output persist for 20 native
+80 ms frames (1.6 seconds). Near-silence means frame RMS at most `1e-4`;
+the observed idle codec RMS was about `2.5e-5`. PAD alone never ends speech. Pending native EOS and active function calls
+exclude this fallback. Native EOS keeps its existing audio-coverage ordering.
+A late EOS cannot end the same response twice. After a silence-derived end,
+idle codec frames are suppressed until native
+BOS or new text resumes speech. Suppression preserves frame accounting and
+does not release the resident model request. Audio-only clients use the same
+boundary policy without receiving text deltas. This policy can divide a
+  multi-sentence answer at a sustained near-silent sentence pause. Speech-end
+  detection does not guarantee that the model uses a delayed tool result in
+  its answer.
+Nemotron permits up to 128 automatic silence units (10.24 seconds) so codec
+backlog after burst input can drain before this boundary is tested. A plugin
+may size this budget with `auto_response_max_continuation_units`; `None` keeps
+the shared 64-unit default. Explicit response budgets are unchanged. Exhausting
+the model-sized budget without an end signal still reports `incomplete` with
+reason `continuation_limit`.
+
+Nemotron sessions declaring tools keep streaming input by default
+(`tool_input_policy: realtime`). To queue overlapping speech on the
+server-owned clock, set `extra_body.tool_input_policy` to `buffer`.
+`NativeToolInput` retains audio, commits and `response.create` in wire order.
+User audio in `conversation.item.create` reserves the wire bytes and one implicit
+commit together. The mailbox applies earlier format updates, then charges the
+decoded speech bytes before acknowledging the item. Clearing queued items or
+deleting one releases the corresponding audio and turn reservations.
+After replay begins, deletion returns `item_in_progress` until the implicit
+commit seals the item. This keeps partial PCM out of the next message.
+These parts replay in order alongside ordinary microphone frames.
+Audio keeps its byte reservation. Each buffered commit or `response.create`
+holds one pending turn until replay or discard. A model-owned mode selects ordinary input,
+back-to-back silent call generation, a frozen timeline awaiting a result, or
+80 ms silent reply draining. Only one eligible Stage-0 frame is in flight.
+The scheduler allows two frame periods of microphone jitter before inserting
+idle silence. It checks the result boundary on each Stage-0 completion so that
+two consecutive tool calls cannot share a generated-frame budget.
+If that frame produces no eligible completion metadata within 60 seconds, the
+session closes with `tool_reply_stalled` and releases retained admission charges.
+This frame deadline does not run while the native timeline is frozen awaiting
+an external tool result. Nemotron does not advertise text input: text appends,
+including the Realtime text-append aliases, are rejected at admission with
+`native_text_append_unsupported` before reaching this queue.
+Tool results and control commands bypass the retained audio queue. EOTR alone
+does not release it: a speech boundary must cover content produced after that
+result, so an older acknowledgement finishing in the codec cannot release
+later microphone audio. Cancellation and teardown release retained charges;
+input-buffer clear discards queued input without cancelling the tool.
+Clearing or cancelling releases only the discarded commands' turn reservations.
+Later mailbox entries retain their quota until replay or discard.
+It also retires a refused microphone frame's pending retry, while preserving
+the retry allowance already spent by a live tool or still-inflight frame.
+The shared buffer limits call generation and reply decoding to 512 generated
+frames each. This safety limit counts frames, so its duration depends on the
+model cadence (40.96 seconds at 80 ms per frame). A capacity refusal retries
+the generated frame once after one frame period without spending its allowance.
+A second refusal closes the session and releases queued input. The same bounded
+retry applies to refused microphone replay when an already admitted command can
+resubmit the rolled-back PCM. A complete rolled-back frame goes first when
+another microphone packet is queued.
+
+A weight-sync refusal discards a raw microphone frame for the client to resend.
+Once the server acknowledges a user audio item, it owns the replay. It keeps
+each refused frame and its byte reservation ahead of later input, including
+a partial final frame flushed by the implicit commit. An ordinary capacity
+refusal gets one retry after a frame period. A second refusal closes the
+session with `tool_reply_stalled` and releases the queued input. Weight sync
+pauses submission until the gate reopens and neither spends nor resets that
+retry. Resuming a frame does not repeat the commit or require a client resend.
+Generated frames also wait for the gate to reopen without spending the capacity
+retry.
+Accepted forced result tokens receive their own
+exact frame allowance, retained after
+worker queue retirement. Returning to the tool wait ends that allowance.
+Failure to finish closes with
+`tool_reply_stalled`. Idle draining keeps the model's existing continuation
+allowance and incomplete status. Paced silence pauses at the playback lead
+limit until an acknowledgement or a configuration update permits more audio.
+Fast call generation bypasses that limit. A non-retryable continuation failure
+closes the session without waiting for more client input.
+The model clock pauses during external tool
+execution, matching the reference's two-phase call policy; queued speech adds
+latency. No packet is dropped or compressed in this mode.
+
+Rejected call registration and abandonment without a replacement result release
+the input barrier once all ledger settlements have been applied in mailbox order.
+An unapplied abandonment remains pending until its recovery hook runs, so queued
+audio cannot overtake a replacement result.
+
+The explicit input clock (`silence_continuation: false`) requires realtime
+input. Requesting buffered input with it is refused. Tool input policy is fixed
+when a tool-enabled session opens. Models that do not opt in keep their
+existing scheduling and input handling.
+
+Inside a call in realtime mode, and while a tool response is injected, Nemotron decodes back to
 back. The thinker publishes `nvc_function_fast_path` on frames decoded while its
 function head is inside a tool call, using the current frame's function decision
 before MRv2 sampling commits the call state (value 1), and on frames that
@@ -2725,3 +2975,44 @@ change. These tests verify model input only. The online tests separately check
 what the model says. Use isolated servers and capture window replay or summary
 commit logs alongside transcripts. Elapsed streaming time alone cannot prove
 that compression ran.
+
+## Independent early CPU frame preparation
+
+MiniCPM-o Stage 0 accepts the boolean additional-config option
+`minicpmo_duplex_early_cpu_preprocessing`. It defaults to `true` for the
+[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. In native duplex,
+the option enables the existing append-admission CPU frame prefetch hook and
+its CPU-budgeted worker pools even when the encoders remain in the Thinker.
+The engine binds the hook only for `UniProcExecutor` (including subclasses)
+when the visible CPU budget is at least four cores. On unsupported executors
+or smaller CPU budgets, the option logs a warning once and falls back to
+scheduled CPU preparation.
+This does not move GPU encoder work to the CPU or change the unit payload,
+session ownership or language KV placement. Prepared frames remain keyed by
+session, epoch and append sequence. Pending or mismatched futures use the
+existing scheduled fallback, and the pending-work bound remains unchanged.
+The independent encoder and colocated NPU paths can also activate this
+hook when the option is false. Enabling the option in turn mode or on non-Thinker stages logs a
+warning once and leaves the duplex hook unbound.
+
+## Local P/D phase rotation
+
+The boolean Stage 0 additional-config option
+`minicpmo_duplex_split_prefill_decode` defaults to `true` for the
+[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. It applies only
+to the MiniCPM-o 4.5 native-duplex Thinker (enabling it on turn mode, Talker
+or other models logs a warning once and keeps normal scheduling). When
+enabled, ready prefill and decode requests run in separate local scheduler
+steps while all running and queued requests use native duplex. An ordinary
+chat request in either group, or an active seeded-isolation step, suspends
+rotation for the step. Both phases share the Thinker's language weights
+and KV cache. Rotation leaves encoder placement unchanged.
+CPU frame preprocessing and local P/D rotation are independent options.
+
+The scheduler alternates runnable prefill and decode work when both exist;
+otherwise it serves the available phase. It respects upstream prefill
+throttling, pause state, KV admission capacity and asynchronous output
+placeholders. Temporary holds are restored after scheduling, including on
+failure. This introduces no separate encoder worker, KV transfer or encoder
+staging policy. Validate BusyRTF, client latency, throughput and correction
+quality together; a lower recorded BusyRTF alone is not a serving speedup.
