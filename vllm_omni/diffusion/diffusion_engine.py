@@ -2483,7 +2483,7 @@ class DiffusionEngine:
             self._loop_started = False
 
         with self._cv:
-            if self._shutdown_complete or self._shutting_down:
+            if getattr(self, "_shutdown_complete", False) or getattr(self, "_shutting_down", False):
                 return
             self._shutting_down = True
 
