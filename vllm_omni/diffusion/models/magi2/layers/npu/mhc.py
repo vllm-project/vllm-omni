@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import regex as re
 import torch
 from vllm.logger import init_logger
 
@@ -26,6 +27,11 @@ def _unsupported(error: RuntimeError | TypeError) -> bool:
     if _is_mhc_oom_error(error):
         return False
     message = str(error).lower()
+    op = r"\w+::npu_mhc_(?:pre|sinkhorn|post)"
+    if re.match(rf"unknown keyword argument '[^']+' for operator '{op}'", message) or re.match(
+        rf"{op}\(\) expected at most \d+ argument\(s\) but received \d+ argument\(s\)", message
+    ):
+        return True
     return isinstance(error, NotImplementedError) or any(
         reason in message for reason in ("unexpected keyword argument", "not implemented for", "unsupported operator")
     )

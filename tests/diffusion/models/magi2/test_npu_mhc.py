@@ -206,6 +206,38 @@ def test_mhc_post_fallback_reuses_prepared_weights(case, fault):
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    "op, schema",
+    [
+        ("npu_mhc_pre", "(Tensor x, Tensor phi, Tensor alpha, Tensor bias, *, Tensor? gamma=None) -> Tensor"),
+        ("npu_mhc_sinkhorn", "(Tensor x, *, float eps=0., int num_iters=20, int old_flag=0) -> Tensor"),
+        ("npu_mhc_post", "(Tensor x, Tensor h_res, Tensor h_out) -> Tensor"),
+    ],
+)
+@torch.no_grad()
+def test_mhc_legacy_dispatcher_schema(case, op, schema):
+    """Use the PyTorch dispatcher to reject the call before any device kernel runs."""
+    layer, x, ops = case
+    lib = torch.library.Library("magi2_mhc_test", "FRAGMENT")
+    lib.define(op + schema)
+    legacy = Mock(wraps=getattr(torch.ops.magi2_mhc_test, op))
+    setattr(ops, op, legacy)
+
+    state, hin = layer._prepare_branch(x, "attn", None)
+    out = layer._connect(x, hin, "attn", state)
+    legacy.assert_called_once()
+    ops.npu_mhc_pre.assert_called_once()
+    if op == "npu_mhc_post":
+        assert isinstance(state, model.MHCWeights)
+        torch.testing.assert_close(out, layer.mhc_handler.hyper_connect(x, hin, *state), atol=0, rtol=0)
+    else:
+        assert not isinstance(state, model.MHCWeights)
+        torch.testing.assert_close(hin, torch.ones_like(hin))
+        torch.testing.assert_close(out, torch.full_like(x, 1.5))
+        ops.npu_mhc_post.assert_not_called()
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("op", ["npu_mhc_pre", "npu_mhc_sinkhorn", "npu_mhc_post"])
 @pytest.mark.parametrize("message", ["NPU out of memory", "device execution failed"])
 @torch.no_grad()
@@ -215,6 +247,23 @@ def test_mhc_runtime_errors_propagate(case, op, message):
     with pytest.raises(RuntimeError, match=message):
         weights, y = layer._prepare_branch(x, "attn", None)
         layer._connect(x, y, "attn", weights)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Unknown keyword argument 'out_flag' for operator 'aten::other'.",
+        "aten::other() expected at most 2 argument(s) but received 3 argument(s).",
+    ],
+)
+@torch.no_grad()
+def test_mhc_unrelated_schema_error_propagates(case, message):
+    layer, x, ops = case
+    ops.npu_mhc_pre.side_effect = RuntimeError(message)
+    with pytest.raises(RuntimeError) as exc:
+        layer._prepare_branch(x, "attn", None)
+    assert str(exc.value) == message
 
 
 @hardware_test(res={"npu": "A5"}, num_cards=1)
