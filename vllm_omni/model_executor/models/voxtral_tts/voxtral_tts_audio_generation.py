@@ -24,7 +24,7 @@ except ImportError:
 
     rms_norm = RMSNorm
 
-from mistral_common.protocol.instruct.chunk import AudioChunk, RawAudio
+from mistral_common.protocol.instruct.chunk import AudioChunk
 from mistral_common.tokens.tokenizers.audio import Audio, AudioEncoder
 from transformers import BatchFeature
 from transformers.tokenization_utils_base import TextInput
@@ -826,12 +826,7 @@ class VoxtralTTSDummyInputsBuilder(BaseDummyInputsBuilder[VoxtralTTSProcessingIn
                 sampling_rate=self.info.get_hf_processor().sampling_rate,
                 format="wav",
             )
-            chunk = AudioChunk(
-                input_audio=RawAudio(
-                    format="wav",
-                    data=audio_item.to_base64(format="wav"),
-                ),
-            )
+            chunk = AudioChunk.from_audio(audio_item)
             audio_chunks.append(chunk)
 
         # hacked dummy tokens to make tts work
