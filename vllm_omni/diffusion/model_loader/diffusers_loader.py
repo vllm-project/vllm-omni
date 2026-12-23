@@ -4,13 +4,14 @@ import contextlib
 import dataclasses
 import fnmatch
 import glob
+import inspect
 import json
 import os
 import re
 import time
 from collections.abc import Callable, Generator, Iterable, Sequence
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
 import huggingface_hub
 import torch
@@ -30,6 +31,8 @@ from vllm.model_executor.model_loader.weight_utils import (
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_omni.diffusion.attention.backends.trtllm_calibration import apply_skip_softmax_calibration
+from vllm_omni.diffusion.attention.layer import validate_attention_schedule_candidates
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.hsdp import (
@@ -60,12 +63,18 @@ from vllm_omni.diffusion.offloader.config import (
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
     resolve_offload,
+    validate_disk_backing,
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery, PipelineModules
-from vllm_omni.diffusion.offloader.offload_plan import get_offload_plan
-from vllm_omni.diffusion.registry import initialize_model
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan, get_offload_plan
+from vllm_omni.diffusion.registry import DiffusionModelRegistry, initialize_model
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.transformers_utils.repo_utils import hf_api
+
+if TYPE_CHECKING:
+    from vllm_omni.distributed.weight_sharing.adapters import WeightSharingAdapter
+    from vllm_omni.distributed.weight_sharing.backend import ImportedWeights
+    from vllm_omni.distributed.weight_sharing.contracts import WeightSharingBackend
 
 
 # download_gguf was removed from upstream vLLM (commit 6635279d8).
@@ -107,6 +116,30 @@ def _natural_sort_key(filepath: str) -> list:
     """Natural sort key for filenames with numeric components, e.g.
     model-00001-of-00005.safetensors -> ['model-', 1, '-of-', 5, '.safetensors']."""
     return [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", os.path.basename(filepath))]
+
+
+def _is_offline_quantized_checkpoint(quant_config: object) -> bool:
+    """Return True when quantized weights are serialized in the checkpoint."""
+    return (
+        getattr(quant_config, "data_type", None) == "mx_fp"
+        or bool(getattr(quant_config, "is_checkpoint_quantized", False))
+        or _is_serialized_fp8_or_nvfp4(quant_config)
+    )
+
+
+def _is_serialized_fp8_or_nvfp4(quant_config: object) -> bool:
+    checkpoint_markers = (
+        "is_checkpoint_fp8_serialized",
+        "is_checkpoint_nvfp4_serialized",
+    )
+    if any(bool(getattr(quant_config, marker, False)) for marker in checkpoint_markers):
+        return True
+    layers = getattr(quant_config, "quantized_layers", None)
+    return bool(
+        getattr(getattr(quant_config, "nvfp4_config", None), "is_checkpoint_nvfp4_serialized", False)
+        and layers
+        and all(layer.get("quant_algo") in ("FP8", "NVFP4") for layer in layers.values())
+    )
 
 
 DIFFUSION_MODEL_WEIGHTS_INDEX = "diffusion_pytorch_model.safetensors.index.json"
@@ -158,6 +191,25 @@ def _is_distributed_rank_zero() -> bool:
     )
 
 
+def _encoder_transport_group_size(*, data_parallel_size: int, sequence_parallel_size: int, uses_allgather: bool) -> int:
+    """Return the collective group size that stages one encoder's weights.
+
+    The backend derives its AllGather group from the effective data-parallel
+    size, which falls back to the sequence-parallel size when data parallel is
+    one, and only uses that group for a component whose own transfer is
+    AllGather. Mirror that rule here so the loader and the backend agree under
+    sequence parallelism.
+    """
+    if not uses_allgather:
+        return 1
+    return data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
+
+
+def _host_weight_plan_transfer(dit_uses_allgather: bool, group_size: int) -> str:
+    """Describe a host-weight plan with the same group the sources use."""
+    return "AllGather" if dit_uses_allgather and group_size > 1 else "rank-local"
+
+
 @dataclasses.dataclass(frozen=True)
 class _HSDPLoadRoot:
     name: str
@@ -178,6 +230,41 @@ class _PreShardedHSDPLoadPlan:
     groups: list[_HSDPModuleLoadGroup]
     bindings: dict[str, TensorBinding]
     binding_names: frozenset[str]
+
+
+def _dit_modules_for_mmap_plan(
+    modules: PipelineModules, plan: OffloadPlan | None, *, selected: bool = True
+) -> tuple[tuple[str, nn.Module], ...]:
+    """DiTs whose resolved backing keeps the checkpoint-mmap plan.
+
+    A DiT declaring ``PINNED`` (or a reserved ``DISK`` declaration the resolver
+    degrades) keeps the ordinary loader and pinned staging; planning it from
+    the checkpoint would leave meta parameters behind. A DiT the run did not
+    select is not planned at all: the ordinary loader must keep its weights,
+    because the backend only realizes selected components.
+    """
+    if not selected:
+        return ()
+    declared = plan.component_backing if plan is not None else {}
+    return tuple(
+        (name, dit)
+        for name, dit in zip(modules.dit_names, modules.dits)
+        if declared.get(name, BackingKind.CHECKPOINT_MMAP) is BackingKind.CHECKPOINT_MMAP
+    )
+
+
+def _meta_components_outside_plan(
+    plan: HostWeightPlan,
+    component_modules: Sequence[tuple[str, nn.Module]],
+) -> list[str]:
+    """Components left on meta although the plan does not own their source."""
+    planned = plan.planned_source_prefixes
+    return [
+        prefix
+        for prefix, module in component_modules
+        if f"{prefix}." not in planned
+        and any(getattr(tensor, "is_meta", False) for tensor in (*module.parameters(), *module.buffers()))
+    ]
 
 
 class DiffusersPipelineLoader(HWRLoaderMixin):
@@ -207,6 +294,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         weight_name_patterns: tuple[str, ...] | None = None
         """Optional tensor-name globs applied before safetensor materialization."""
+
+        weight_iterator_factory: Callable[[], Iterable[tuple[str, torch.Tensor]]] | None = None
+        """Optional streaming reader yielding unprefixed names; bypasses default prep and DLO mmap."""
+
+        _prepared_weights: tuple[str, list[str], bool] | None = dataclasses.field(
+            default=None, init=False, repr=False, compare=False
+        )
 
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
@@ -284,12 +378,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
     def _prepare_weights(
         self,
-        model_name_or_path: Path | str,
+        model_name_or_path: str,
         subfolder: str | None,
         revision: str | None,
         fall_back_to_pt: bool,
         allow_patterns_overrides: list[str] | None,
-    ) -> tuple[Path | str, list[str], bool]:
+    ) -> tuple[str, list[str], bool]:
         """Prepare weights for the model.
 
         If the model is not local, it will be downloaded."""
@@ -372,7 +466,27 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if len(hf_weights_files) == 0:
             raise RuntimeError(f"Cannot find any model weights with `{model_name_or_path}`")
 
-        return hf_folder, hf_weights_files, use_safetensors
+        return str(hf_folder), hf_weights_files, use_safetensors
+
+    def prepare_source(self, source: "ComponentSource") -> tuple[str, list[str], bool]:
+        """Resolve a component once when construction needs to inspect its checkpoint."""
+        if source._prepared_weights is None:
+            source._prepared_weights = self._prepare_weights(
+                source.model_or_path,
+                source.subfolder,
+                source.revision,
+                source.fall_back_to_pt,
+                source.allow_patterns_overrides,
+            )
+        return source._prepared_weights
+
+    @staticmethod
+    def _notify_weight_source_resolved(
+        model: nn.Module | None, prefix: str, weights_dir: str, weight_files: Sequence[str] | None
+    ) -> None:
+        callback = getattr(model, "on_weight_source_resolved", None) if model is not None else None
+        if callable(callback):
+            callback(prefix, weights_dir, tuple(weight_files) if weight_files is not None else None)
 
     def _get_weights_iterator(
         self,
@@ -380,29 +494,32 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         model: nn.Module | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
-        _, hf_weights_files, use_safetensors = self._prepare_weights(
-            source.model_or_path,
-            source.subfolder,
-            source.revision,
-            source.fall_back_to_pt,
-            source.allow_patterns_overrides,
-        )
-        quant_config = self._get_source_quant_config(source)
+        if source.weight_iterator_factory is not None:
+            if self.counter_before_loading_weights == 0.0:
+                self.counter_before_loading_weights = time.perf_counter()
+            factory = source.weight_iterator_factory
+
+            def prefixed_weights() -> Generator[tuple[str, torch.Tensor], None, None]:
+                reader = iter(factory())
+                try:
+                    for name, tensor in reader:
+                        yield source.prefix + name, tensor
+                finally:
+                    if close := getattr(reader, "close", None):
+                        close()
+
+            return prefixed_weights()
+        hf_folder, hf_weights_files, use_safetensors = self.prepare_source(source)
+        source._prepared_weights = None
+        self._notify_weight_source_resolved(model, source.prefix, hf_folder, hf_weights_files)
         use_multithread = (
             use_safetensors
             and source.weight_name_patterns is None
-            and getattr(self.od_config, "enable_multithread_weight_load", False)
+            and self.od_config.enable_multithread_weight_load
             and self.load_config.safetensors_load_strategy != "torchao"
         )
-        use_torchao = (
-            not use_safetensors
-            and quant_config is not None
-            and hasattr(quant_config, "get_name")
-            and quant_config.get_name() == "torchao"
-            and getattr(quant_config, "is_checkpoint_torchao_serialized", False)
-        )
         if use_multithread:
-            num_threads = getattr(self.od_config, "num_weight_load_threads", 4)
+            num_threads = self.od_config.num_weight_load_threads
             # Keep deterministic shard order before passing to vLLM helper.
             sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
             weights_iterator = multi_thread_safetensors_weights_iterator(
@@ -410,7 +527,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 self.load_config.use_tqdm_on_load,
                 max_workers=num_threads,
             )
-        elif use_torchao:
+        elif not use_safetensors:
+            # PyTorch pickles (.bin/.pt/.pth); torchao-serialized checkpoints take this path too.
             sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
             weights_iterator = pt_weights_iterator(
                 sorted_hf_weights_files,
@@ -447,6 +565,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if model is not None:
             checkpoint_adapter = self._get_checkpoint_adapter(model, source, use_safetensors)
             if checkpoint_adapter is not None:
+                if getattr(self.od_config, "lora_application", "runtime") == "startup-merge":
+                    raise ValueError("startup-merge requires original floating checkpoints without quantized adapters")
                 return checkpoint_adapter.adapt(prefixed_weights_iterator)
         return prefixed_weights_iterator
 
@@ -590,16 +710,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
     def _maybe_fuse_distilled_lora(self, model: nn.Module) -> None:
         """Fuse distilled LoRA weights into the model before sharding or quantization."""
-        if self.od_config is None:
-            return
-        lora_backend = getattr(self.od_config, "lora_backend", None)
+        lora_backend = self.od_config.lora_backend
         if lora_backend != LoRABackend.DISTILL and lora_backend != "distill":
             return
 
         if getattr(model, "lora_is_fused", False):
             return
 
-        lora_path = getattr(self.od_config, "lora_path", None)
+        lora_path = self.od_config.lora_path
         if not lora_path:
             return
 
@@ -607,8 +725,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             lora_path = lora_path[0]
 
         if hasattr(model, "load_lora_weights"):
-            lora_scale = getattr(self.od_config, "lora_scale", 1.0)
-            if lora_scale > 1.0:
+            lora_scale = self.od_config.lora_scale
+            if any(scale > 1.0 for scale in (lora_scale if isinstance(lora_scale, list) else [lora_scale])):
                 logger.warning("lora_scale > 1.0 may not take any effect when using distilled LoRA backend.")
             logger.info("Fusing distilled LoRA weights from %s into %s", lora_path, model.__class__.__name__)
             model.load_lora_weights(lora_path)
@@ -727,8 +845,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         load_format: str | None = "default",
         custom_pipeline_name: str | type[nn.Module] | None = None,
         device: torch.device | None = None,
+        weight_sharing_backend: "WeightSharingBackend | None" = None,
     ) -> nn.Module:
-        """Load a model with the given configurations."""
+        """Load a model, using the runner-owned backend when weight sharing is enabled.
+
+        The caller retains the backend and session identity across load failures;
+        a failed shared load must not be replayed with a replacement backend.
+        The runner validates the load format before requesting shared loading.
+        """
         self.host_weight_plan = None
         self._hwr_state = None
         self._last_load_request = {
@@ -744,22 +868,42 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         # For online quantization, load on device so quantization can run on accelerator,
         # then move back to CPU afterward.
         offload_after_quant = False
+        post_load_device = None
         if load_device == "cpu" and self.quant_config is not None and device is not None:
             quant_cfg = self.quant_config
-            is_offline = getattr(quant_cfg, "data_type", None) == "mx_fp" or getattr(
-                quant_cfg, "is_checkpoint_quantized", False
-            )
-            if not is_offline:
-                load_device = device.type
-                offload_after_quant = True
-                logger.info(
-                    "Online quantization with CPU offload, using %s for weight loading (will offload back to CPU)",
-                    load_device,
-                )
-            else:
+            if _is_offline_quantized_checkpoint(quant_cfg):
+                # Marlin repacking requires CUDA even when the checkpoint lives on CPU.
+                if _is_serialized_fp8_or_nvfp4(quant_cfg):
+                    post_load_device = device
                 logger.info("Offline-quantized model with CPU offload, loading weights directly on CPU")
+            else:
+                pipeline_cls = None
+                if load_format == "default":
+                    pipeline_cls = DiffusionModelRegistry._try_load_model_cls(
+                        getattr(self.od_config, "model_class_name", None)
+                    )
+                supports_cpu_load = getattr(pipeline_cls, "supports_cpu_load_with_online_quantization", None)
+                if supports_cpu_load is not None and supports_cpu_load(quant_cfg, device):
+                    logger.info("Pipeline handles online quantization during CPU weight loading")
+                else:
+                    load_device = device.type
+                    offload_after_quant = True
+                    logger.info(
+                        "Online quantization with CPU offload, using %s for weight loading (will offload back to CPU)",
+                        load_device,
+                    )
 
         target_device = torch.device(load_device)
+
+        shared_group = self._get_shared_weight_group()
+        if shared_group is not None:
+            if weight_sharing_backend is None:
+                raise ValueError("shared-backbone loading requires a runner-owned weight-sharing backend")
+            return self._load_model_with_shared_backbone(
+                shared_group, custom_pipeline_name, target_device, weight_sharing_backend
+            )
+
+        skipped_pipeline_load = False
         with set_default_torch_dtype(self.od_config.dtype):
             if self.parallel_config.use_hsdp:
                 model = self._load_model_with_hsdp(
@@ -780,13 +924,17 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     model = self._init_from_load_format(load_format, target_device, custom_pipeline_name, is_hsdp=False)
 
                 resolved_offload = resolve_offload(self.od_config)
-                distributed_offload = resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                startup_merge = getattr(self.od_config, "lora_application", "runtime") == "startup-merge"
+                distributed_offload = resolved_offload.strategy in (
+                    OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                    OffloadStrategy.SUBMODULE,
+                )
                 dit_distributed_offload = distributed_offload and resolved_offload.offloads(DIT_COMPONENT)
                 dit_uses_allgather = dit_distributed_offload and resolved_offload.uses_allgather(DIT_COMPONENT)
-                tensor_parallel_size = int(getattr(self.parallel_config, "tensor_parallel_size", 1))
-                use_hsdp = bool(getattr(self.parallel_config, "use_hsdp", False))
-                data_parallel_size = int(getattr(self.parallel_config, "data_parallel_size", 1))
-                sequence_parallel_size = int(getattr(self.parallel_config, "sequence_parallel_size", 1))
+                tensor_parallel_size = int(self.parallel_config.tensor_parallel_size)
+                use_hsdp = bool(self.parallel_config.use_hsdp)
+                data_parallel_size = int(cast(int, self.parallel_config.data_parallel_size))
+                sequence_parallel_size = int(cast(int, self.parallel_config.sequence_parallel_size))
                 dlo_group_size = data_parallel_size if data_parallel_size > 1 else sequence_parallel_size
                 modules = ModuleDiscovery.discover(model)
                 plan = get_offload_plan(model)
@@ -816,17 +964,27 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     if unsupported_methods:
                         raise ValueError(
                             "DLO+AllGather supports online quantization only for "
-                            "per-tensor FP8, INT8, and MXFP8 linears "
+                            "per-tensor FP8, INT8, MXFP8, MXFP4, and opt-in plain-byte MX linears "
                             "(host-loaded unquantized fallback layers are also allowed); "
                             f"unsupported online methods: {', '.join(sorted(unsupported_methods))}. "
                             "Use rank-local transfer for the affected component or "
                             "disable online quantization."
                         )
                     logger.info(
-                        "Validated online methods (per-tensor FP8, INT8, MXFP8) for every component using DLO+AllGather"
+                        "Validated online methods (per-tensor FP8, INT8, MXFP8, MXFP4, opt-in plain-byte MX) "
+                        "for every component using DLO+AllGather"
                     )
 
                 plan_result = None
+                # A DiT that resolves to PINNED (declared explicitly, or a
+                # reserved DISK declaration the resolver degrades) must keep the
+                # ordinary loader and its pinned staging. Planning it from the
+                # checkpoint would skip ordinary materialization while the
+                # backend's per-component eligibility keeps it out of mmap
+                # realization, leaving meta parameters behind.
+                dit_mmap_modules = _dit_modules_for_mmap_plan(
+                    modules, plan, selected=resolved_offload.offloads(DIT_COMPONENT)
+                )
                 weight_sources = self._get_weight_sources(model)
                 hwr_state = None
                 if not self._force_canonical_load:
@@ -842,7 +1000,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     except _HWRCommitError:
                         from vllm_omni.host_weight_runtime import RuntimeMode
 
-                        mode = RuntimeMode(getattr(self.od_config, "host_weight_runtime_mode", "disabled"))
+                        mode = RuntimeMode(self.od_config.host_weight_runtime_mode)
                         if mode is not RuntimeMode.PREFERRED:
                             raise
                         logger.warning(
@@ -855,32 +1013,91 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 hwr_active = hwr_state is not None
                 if hwr_active and hwr_state is not None:
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
-                if dit_distributed_offload and not hwr_active and not self._force_canonical_load:
-                    lora_backend = getattr(self.od_config, "lora_backend", None)
+                plan_result = None
+                encoder_mmap_modules: tuple[tuple[str, nn.Module], ...] = ()
+                quantized_encoders: list[str] = []
+                if (
+                    distributed_offload
+                    and not hwr_active
+                    and not self._force_canonical_load
+                    and not (plan and plan.independently_managed_submodules)
+                    and not startup_merge
+                    and not any(source.weight_iterator_factory is not None for source in weight_sources)
+                ):
+                    lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
-                        getattr(self.od_config, "lora_path", None)
+                        self.od_config.lora_path
                     )
-                    plan_result = build_checkpoint_mmap_plan(
-                        model,
-                        dit_modules=tuple(zip(modules.dit_names, modules.dits)),
-                        sources=weight_sources,
-                        model_path=str(getattr(self.od_config, "model", "")) or None,
-                        tensor_parallel_size=tensor_parallel_size,
+                    encoder_uses_allgather = (
+                        resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+                        and resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
+                    )
+                    encoder_mmap_modules = self._mmap_encoder_modules(
+                        modules,
+                        plan,
+                        selected=resolved_offload.offloads(TEXT_ENCODER_COMPONENT),
                         use_hsdp=use_hsdp,
-                        online_quantization=any(self._has_online_quant(dit) for dit in modules.dits),
-                        has_distilled_lora=has_distilled_lora,
+                        dp_size=_encoder_transport_group_size(
+                            data_parallel_size=data_parallel_size,
+                            sequence_parallel_size=sequence_parallel_size,
+                            uses_allgather=encoder_uses_allgather,
+                        ),
+                        uses_allgather=encoder_uses_allgather,
+                        dit_mmap_ready=not dit_uses_allgather or dlo_group_size <= 1,
                     )
-                    self.host_weight_plan = plan_result.plan
+                    quantized_encoders = [
+                        name for name, module in encoder_mmap_modules if self._has_online_quant(module)
+                    ]
+                    if quantized_encoders:
+                        logger.info(
+                            "Keeping online-quantized encoder(s) %s on the ordinary loader; "
+                            "the checkpoint-mmap path skips quantization finalization",
+                            quantized_encoders,
+                        )
+                        encoder_mmap_modules = tuple(
+                            (name, module) for name, module in encoder_mmap_modules if name not in quantized_encoders
+                        )
+                    if dit_mmap_modules or encoder_mmap_modules:
+                        plan_result = build_checkpoint_mmap_plan(
+                            model,
+                            dit_modules=dit_mmap_modules,
+                            sources=weight_sources,
+                            model_path=str(self.od_config.model) or None,
+                            tensor_parallel_size=tensor_parallel_size,
+                            use_hsdp=use_hsdp,
+                            online_quantization=any(self._has_online_quant(module) for _, module in dit_mmap_modules),
+                            has_distilled_lora=has_distilled_lora,
+                            encoder_modules=encoder_mmap_modules,
+                        )
+                        self.host_weight_plan = plan_result.plan
 
                 host_weight_plan = self.host_weight_plan
 
                 if host_weight_plan is not None:
+                    stranded = _meta_components_outside_plan(
+                        host_weight_plan, (*dit_mmap_modules, *encoder_mmap_modules)
+                    )
+                    if stranded:
+                        raise RuntimeError(
+                            "DLO checkpoint-mmap planning left meta tensors in component(s) "
+                            f"{stranded} whose weight sources are outside the host-weight plan; "
+                            "the ordinary loader cannot materialize meta parameters "
+                            "(planning reason: "
+                            f"{getattr(plan_result, 'fallback_reason', None) or 'component preflight failed'})"
+                        )
                     logger.info(
                         "DLO host-weight plan active (%s, %s): skipping ordinary materialization for %s",
-                        "AllGather" if dit_uses_allgather and dlo_group_size > 1 else "rank-local",
+                        _host_weight_plan_transfer(dit_uses_allgather, dlo_group_size),
                         host_weight_plan.backing_kind,
                         sorted(host_weight_plan.planned_source_prefixes) or "legacy DiT sources",
                     )
+                    if host_weight_plan.backing_kind != "host_weight_runtime":
+                        for prefix in sorted(host_weight_plan.planned_source_prefixes):
+                            for name, b in host_weight_plan.bindings.items():
+                                path = getattr(b, "file_path", None) or (getattr(b, "file_paths", ()) or (None,))[0]
+                                if name.startswith(prefix) and path:
+                                    self._notify_weight_source_resolved(model, prefix, str(Path(path).parent), None)
+                                    break
                     ordinary_sources = tuple(
                         source
                         for source in weight_sources
@@ -896,12 +1113,34 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             sources=ordinary_sources,
                             planned_weights=host_weight_plan.bindings,
                         )
+                        ordinary_roots = [
+                            name
+                            for name in dict.fromkeys(source.prefix.rstrip(".") for source in ordinary_sources)
+                            if getattr(model, name, None) is not None
+                        ]
+                        if ordinary_roots:
+                            self._process_weights_after_loading(
+                                model,
+                                post_load_device or target_device,
+                                only_modules=frozenset(ordinary_roots),
+                            )
+                    else:
+                        skipped_pipeline_load = True
                 else:
-                    if dit_distributed_offload and plan_result is not None:
+                    if distributed_offload and plan_result is not None:
                         logger.info(
                             "DLO direct checkpoint mmap unavailable; using ordinary loader: %s",
                             plan_result.fallback_reason,
                         )
+                        meta_tensors = [name for name, parameter in model.named_parameters() if parameter.is_meta]
+                        if meta_tensors and not has_online_quantization(model):
+                            raise RuntimeError(
+                                "DLO checkpoint-mmap planning failed after the model was built on meta, "
+                                "so the ordinary loader cannot materialize it "
+                                f"({plan_result.fallback_reason}); first meta tensors: {meta_tensors[:5]}"
+                            )
+                    if dit_distributed_offload and startup_merge:
+                        logger.info("DLO startup LoRA uses the ordinary loader to fuse weights before offload")
                     logger.debug("Loading weights on %s ...", load_device)
                     if offload_after_quant:
                         marked = self._request_offload_after_quant(model)
@@ -918,7 +1157,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                         else:
                             self.load_weights(model)
                     self._maybe_fuse_distilled_lora(model)
-                    self._process_weights_after_loading(model, target_device)
+                    self._process_weights_after_loading(model, post_load_device or target_device)
 
                 # A warm final-layout hit has already completed all
                 # byte-changing work through the restorer.  Shared runtime
@@ -931,6 +1170,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 logger.info("Quantization complete, offloaded model back to CPU")
 
         try:
+            if skipped_pipeline_load:
+                post_load = getattr(model, "post_load_weights", None)
+                if callable(post_load):
+                    post_load()
             self._apply_skip_softmax_calibration(model)
             model = model.eval()
             if self._hwr_state is not None:
@@ -946,7 +1189,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     carrier.close()
                 from vllm_omni.host_weight_runtime import RuntimeMode
 
-                mode = RuntimeMode(getattr(self.od_config, "host_weight_runtime_mode", "disabled"))
+                mode = RuntimeMode(self.od_config.host_weight_runtime_mode)
                 if mode is RuntimeMode.PREFERRED:
                     logger.warning(
                         "HWR warm finalization failed; discarding the model and retrying a fresh canonical load",
@@ -955,6 +1198,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     del model
                     return self.load_fresh_canonical_model()
             raise
+        self._validate_attention_schedule_candidates(model)
         self._log_w4a8_fallback_load_summaries(model)
         self._attach_offload_startup_state(model)
         return model
@@ -1005,11 +1249,62 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         return has_online_quantization(model)
 
     @staticmethod
+    def _mmap_encoder_modules(
+        modules: PipelineModules,
+        plan: OffloadPlan | None,
+        *,
+        selected: bool,
+        use_hsdp: bool,
+        dp_size: int,
+        uses_allgather: bool,
+        dit_mmap_ready: bool = True,
+    ) -> tuple[tuple[str, nn.Module], ...]:
+        """Encoders whose declaration the loader can serve from checkpoint mmap.
+
+        The same fail-closed rule the resolver applies decides eligibility here,
+        so an encoder never joins the plan with a backing the backend will
+        refuse to stream; every other encoder keeps the ordinary loader.
+
+        The backend enables rank-local mmap from the DiT transport, and a
+        multi-rank AllGather DiT group releases the mmap handles after loading.
+        An encoder added to the plan in that topology would therefore skip its
+        ordinary weight source without anyone realizing it from the plan, so
+        ``dit_mmap_ready`` keeps the encoder on the ordinary loader instead.
+
+        A rank that owns no encoder shard holds a weight-less stub. It has no
+        weight source to plan from, and planning it would fail the whole plan,
+        the DiT included, so the stub stays on the ordinary loader.
+        """
+        if plan is None or not selected or not dit_mmap_ready:
+            return ()
+        selected_encoders: list[tuple[str, nn.Module]] = []
+        for name, encoder in zip(modules.encoder_names, modules.encoders):
+            if getattr(encoder, "is_loaded", True) is False:
+                continue
+            if encoder_component_type(name, plan) != TEXT_ENCODER_COMPONENT:
+                continue
+            requested = plan.component_backing.get(name)
+            if requested is None or requested is BackingKind.PINNED:
+                continue
+            unsupported = validate_disk_backing(
+                backing=requested,
+                one_shot=name in plan.one_shot_component_paths,
+                use_hsdp=use_hsdp,
+                dp_size=dp_size,
+                uses_allgather=uses_allgather,
+            )
+            if unsupported is not None:
+                continue
+            selected_encoders.append((name, encoder))
+        return tuple(selected_encoders)
+
+    @staticmethod
     def _unsupported_dlo_allgather_online_quant_methods(model: nn.Module) -> tuple[str, ...]:
         """Return unsupported online-quant methods for DLO AllGather.
 
-        Per-tensor online FP8, online INT8, and online MXFP8 are safe after
-        the ordinary loader has finalized their weight and scale parameters.
+        Per-tensor online FP8, online INT8, online MXFP8, and the vLLM XPU
+        MXFP4 online method are safe after the ordinary loader has finalized
+        their weight and scale parameters.
         DLO shards those runtime tensors by dtype and reconstructs their
         recorded shapes and strides before the kernel consumes them. They all
         keep plain transportable 1-byte dtypes over ordinary strided views:
@@ -1020,6 +1315,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
           (NPU: (K, N) weight with (K_groups/2, N, 2) scale) or with the
           scale stored as a transposed view (vLLM kernel, .t() over a
           contiguous (K/32, N) buffer).
+        - online MXFP4 (vLLM XPU kernel): packed float4_e2m1fn_x2 weight plus
+          a uint8/e8m0 block scale, both one-byte transport dtypes.
+        - H3 native MX: plain ND uint8 weight and E8M0 scale tensors.
 
         Both shape families are already covered by the physical-order packing
         that online FP8 requires. Other online methods may create different
@@ -1057,12 +1355,23 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             # as absent when the module cannot be imported.
             mxfp8_online_methods = ()
 
+        try:
+            from vllm_omni.quantization.mxfp4_config import (
+                VllmMxfp4OnlineLinearMethod,
+            )
+
+            mxfp4_online_methods: tuple[type, ...] = (VllmMxfp4OnlineLinearMethod,)
+        except ImportError:
+            # MXFP4 requires a vLLM build with Mxfp4OnlineLinearMethod support.
+            mxfp4_online_methods = ()
+
         allowed_online_methods: tuple[type, ...] = (
             Fp8PerTensorOnlineLinearMethod,
             Int8OnlineLinearMethod,
             NPUInt8OnlineLinearMethod,
             UnquantizedHostLinearMethod,
             *mxfp8_online_methods,
+            *mxfp4_online_methods,
         )
 
         unsupported: set[str] = set()
@@ -1070,24 +1379,60 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             quant_method = getattr(module, "quant_method", None)
             if not getattr(quant_method, "uses_meta_device", False):
                 continue
-            if not isinstance(quant_method, allowed_online_methods):
+            if not isinstance(quant_method, allowed_online_methods) and (
+                getattr(quant_method, "supports_dlo_allgather_plain_bytes", False) is not True
+            ):
                 unsupported.add(type(quant_method).__name__)
         return tuple(sorted(unsupported))
 
     def _apply_skip_softmax_calibration(self, model: nn.Module) -> None:
-        from vllm_omni.diffusion.attention.backends.trtllm_calibration import (
-            apply_skip_softmax_calibration,
-        )
+        cfg = self.od_config.diffusion_attention_config
+        # A schedule profile can be the only spec carrying calibration, so discovery has to
+        # look past the baseline config or that candidate would stay dense at runtime.
+        schedule = self.od_config.diffusion_attention_schedule
+        apply_skip_softmax_calibration(cfg, model, schedule=schedule)
 
-        cfg = getattr(self.od_config, "diffusion_attention_config", None)
-        apply_skip_softmax_calibration(cfg, model)
+    def _validate_attention_schedule_candidates(self, model: nn.Module) -> None:
+        """Reject an incompatible prepared candidate before the model is served.
 
-    def _process_weights_after_loading(self, model: nn.Module, target_device: torch.device) -> None:
+        The traversal resolves the same per-candidate calibration dict that stamping uses. It does
+        not read stamped impl state. Without a schedule it walks nothing.
+        """
+        if self.od_config.diffusion_attention_schedule is None:
+            return
+        validated = validate_attention_schedule_candidates(model, self.od_config)
+        logger.debug("Attention schedule: %d prepared candidate(s) passed startup checks.", validated)
+
+    def _process_weights_after_loading(
+        self,
+        model: nn.Module,
+        target_device: torch.device,
+        *,
+        preprocessed_module_names: frozenset[str] = frozenset(),
+        only_modules: frozenset[str] = frozenset(),
+        modules_to_process: Sequence[nn.Module] | None = None,
+    ) -> None:
         """Process weights after loading for quantization methods.
 
         This handles vLLM's quantization methods that need to process weights
         after loading (e.g., FP8 online quantization from BF16/FP16 weights).
+        Shared modules must pass the preprocessed-weight capability check before
+        import; they initialize local kernels without transforming shared tensors.
+
+        ``only_modules`` scopes the pass to the named component roots and
+        everything under them. The plan-active load path must finalize a
+        component it kept on the ordinary loader without touching the
+        mmap-planned components: a model-wide pass would move those onto the
+        target device, which defeats streaming (and raises on the file-backed
+        meta reservations).
+
+        ``modules_to_process`` scopes the pass to the given module objects
+        (identity match); pre-sharded HSDP can use it to limit processing to
+        the current load group.
         """
+        if preprocessed_module_names:
+            from vllm.model_executor.utils import weights_already_processed
+
         # Newer upstream vLLM online-quant methods (uses_meta_device=True) create
         # weights on the ``meta`` device and materialize them just-in-time as each
         # layer's weights finish loading (via the layerwise online-process loader).
@@ -1112,9 +1457,21 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             # have none, so passing None is safe here.
             finalize_layerwise_processing(model, model_config=None)
 
-        for _, module in model.named_modules():
+        selected_module_ids = None if modules_to_process is None else {id(module) for module in modules_to_process}
+        for module_name, module in model.named_modules():
+            if only_modules and not any(
+                module_name == root or module_name.startswith(f"{root}.") for root in only_modules
+            ):
+                continue
+            if selected_module_ids is not None and id(module) not in selected_module_ids:
+                continue
             quant_method = getattr(module, "quant_method", None)
             if quant_method is None or not isinstance(quant_method, QuantizeMethodBase):
+                continue
+
+            if module_name in preprocessed_module_names:
+                with weights_already_processed():
+                    quant_method.process_weights_after_loading(module)
                 continue
 
             # Layers finished during loading would only be staged onto the target
@@ -1152,10 +1509,11 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 module_device = next(module.parameters(), None)
                 if module_device is not None:
                     module_device = module_device.device
-                needs_device_move = module_device != target_device
+                postprocess_device = getattr(module, "_quant_weight_postprocess_device", target_device)
+                needs_device_move = module_device != postprocess_device
 
                 if needs_device_move:
-                    module.to(target_device)
+                    module.to(postprocess_device)
 
                 quant_method.process_weights_after_loading(module)
 
@@ -1169,16 +1527,43 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         stream_online_quant_to_cpu: bool = False,
         sources: Sequence["ComponentSource"] | None = None,
         planned_weights: Iterable[str] = (),
+        weight_name_filter: Callable[[str], bool] | None = None,
+        disallow_weights: Iterable[str] = (),
     ) -> None:
+        if getattr(self.od_config, "lora_application", "runtime") == "startup-merge":
+            prepare = getattr(model, "prepare_startup_lora", None)
+            model_class = type(model)
+            if model_class.__dict__.get("supports_startup_lora_fusion") is not True or not callable(prepare):
+                raise ValueError(f"startup-merge is not supported by {model_class.__name__}")
+            prepare()
         weights_to_load = self._get_expected_parameter_names(model)
-        weights = self.get_all_weights(model) if sources is None else self.get_all_weights(model, sources=sources)
-        if stream_online_quant_to_cpu:
-            weights = self._stream_online_quant_weights_to_cpu(model, weights)
-        loaded_weights = model.load_weights(weights)
+        reader = self.get_all_weights(model) if sources is None else self.get_all_weights(model, sources=sources)
+        try:
+            weights = reader
+            if weight_name_filter is not None:
+                weights = ((name, tensor) for name, tensor in weights if not weight_name_filter(name))
+            if stream_online_quant_to_cpu:
+                weights = self._stream_online_quant_weights_to_cpu(model, weights)
+            loaded_weights = model.load_weights(weights)
+        finally:
+            if close := getattr(reader, "close", None):
+                close()
         if stream_online_quant_to_cpu:
             self._finalize_online_quant_weights_to_cpu(model)
-        if loaded_weights is not None:
-            loaded_weights = set(loaded_weights).union(planned_weights)
+        if loaded_weights is None:
+            if disallow_weights:
+                raise ValueError(
+                    "shared-backbone loading requires load-weight tracking, but model.load_weights returned None"
+                )
+        else:
+            loaded_weights = set(loaded_weights)
+            overlap = loaded_weights.intersection(disallow_weights)
+            if overlap:
+                raise ValueError(
+                    "a checkpoint key wrote into a shared weight and may have corrupted "
+                    f"the AR provider's storage: {sorted(overlap)}"
+                )
+            loaded_weights = loaded_weights.union(planned_weights)
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
@@ -1270,6 +1655,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         target_device: torch.device,
         custom_pipeline_name: str | type[nn.Module] | None = None,
         is_hsdp: bool = False,
+        backbone_meta: bool = False,
     ) -> nn.Module:
         """Initialize the model from a specified load format."""
         if load_format == "custom_pipeline":
@@ -1287,7 +1673,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             # tracked by CuMemAllocator.
             model_cls = _resolve_custom_pipeline_cls(custom_pipeline_name)
             with set_current_diffusion_config(self.od_config):
-                model = model_cls(od_config=self.od_config)
+                kwargs = (
+                    {"checkpoint_loader": self}
+                    if "checkpoint_loader" in inspect.signature(model_cls).parameters
+                    else {}
+                )
+                model = model_cls(od_config=self.od_config, **kwargs)
             # HSDP normally defers GPU placement to apply_hsdp_to_model to keep peak
             # load-time memory on CPU. Online quantization (e.g. fp8) runs CUDA-only
             # kernels inside load_weights via the layerwise loader, so when a quant
@@ -1301,12 +1692,148 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             device_ctx = contextlib.nullcontext() if hsdp_defer_to_cpu else target_device
             with device_ctx:
                 if load_format == "default":
-                    model = initialize_model(self.od_config)
+                    model_init_kwargs = {"backbone_meta": True} if backbone_meta else None
+                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs, loader=self)
                 elif load_format == "diffusers":
                     model = DiffusersAdapterPipeline(od_config=self.od_config, device=target_device)
                 else:
                     raise ValueError(f"Unknown load_format: {load_format}")
         prepare_model_for_weight_reload(model, self.od_config, target_device)
+        return model
+
+    def _get_shared_weight_group(self) -> Any | None:
+        """Return the startup layer's shared-group config, if one is attached."""
+        return getattr(self.od_config, "weight_sharing", None)
+
+    def _load_model_with_shared_backbone(
+        self,
+        shared_group: Any,
+        custom_pipeline_name: str | type[nn.Module] | None,
+        target_device: torch.device,
+        backend: "WeightSharingBackend",
+    ) -> nn.Module:
+        """Build a consumer pipeline with a meta backbone and bind the provider.
+
+        This is the step-2 consumer branch: construct the shared backbone on
+        ``meta`` (private components stay on the target device), import the AR
+        final weights through CUDA IPC, bind the views, then load only the
+        stage-private weights from disk.  It intentionally bypasses the
+        ordinary (whole-backbone) load path to avoid a second backbone peak.
+        """
+        if getattr(shared_group, "role", None) != "consumer":
+            raise ValueError("diffusion weight sharing requires role='consumer'")
+        if self.quant_config is not None:
+            raise ValueError("shared-backbone loading does not support quantization in v1")
+        if self.parallel_config.use_hsdp:
+            raise ValueError("shared-backbone loading does not support HSDP in v1")
+        if self.od_config.lora_application in ("merged", "startup-merge"):
+            raise ValueError("shared-backbone loading does not support merged LoRA adapters or startup-merge")
+        resolved_offload = resolve_offload(self.od_config)
+        if resolved_offload.strategy is not OffloadStrategy.NONE and resolved_offload.offloads(DIT_COMPONENT):
+            raise ValueError("shared-backbone loading does not support DiT offload; imported weights must remain bound")
+
+        from vllm_omni.platforms import current_omni_platform
+
+        device_index = current_omni_platform.current_device()
+        expected_device = current_omni_platform.get_torch_device(device_index)
+        if target_device.type not in ("cpu", "meta") and (
+            target_device.type != expected_device.type or target_device.index not in (None, device_index)
+        ):
+            raise ValueError(
+                f"Weight-sharing target device {target_device} does not match current device {expected_device}"
+            )
+
+        with set_default_torch_dtype(self.od_config.dtype):
+            model = self._init_from_load_format(
+                "default",
+                target_device,
+                custom_pipeline_name,
+                is_hsdp=False,
+                backbone_meta=True,
+            )
+
+        get_adapter = getattr(model, "get_weight_sharing_adapter", None)
+        if not callable(get_adapter):
+            raise ValueError(f"consumer model {type(model).__name__} has no get_weight_sharing_adapter hook")
+        adapter: WeightSharingAdapter = get_adapter()
+
+        payload = getattr(shared_group, "payload", None)
+        if payload is None:
+            raise ValueError("consumer weight sharing requires the provider's claimed payload")
+        # Reject unsupported finalization before creating any IPC mappings.
+        shared = adapter.shared_param_full_names(model)
+        shared_module_names = frozenset(name.rsplit(".", 1)[0] for name in shared)
+        shared_set = set(shared)
+        for full_name, _param in model.named_parameters():
+            if full_name.rsplit(".", 1)[0] in shared_module_names and full_name not in shared_set:
+                raise ValueError(f"shared-backbone module owns a non-shared param: {full_name}")
+        for full_name, _buffer in model.named_buffers():
+            owner_name = full_name.rsplit(".", 1)[0]
+            if owner_name not in shared_module_names:
+                continue
+            owner = model.get_submodule(owner_name) if owner_name else model
+            if full_name.rsplit(".", 1)[1] not in owner._non_persistent_buffers_set:
+                raise ValueError(f"shared-backbone module owns a persistent buffer: {full_name}")
+        for name, module in model.named_modules():
+            if name not in shared_module_names:
+                continue
+            method = getattr(module, "quant_method", None)
+            if method is not None and (
+                not isinstance(method, QuantizeMethodBase)
+                or not getattr(method, "supports_pre_processed_weights", False)
+            ):
+                raise ValueError(f"{name}: {type(method).__name__} does not support preprocessed shared weights")
+
+        # The runner already owns the backend; keep the successful pipeline's
+        # lifecycle handles here too for normal teardown.
+        model._weight_share_backend = backend
+        model._weight_share_import = None
+        imported: ImportedWeights | None
+        try:
+            imported = adapter.open_backbone_import(
+                backend, model, payload=payload, group=shared_group, device_index=device_index
+            )
+            model._weight_share_import = imported
+
+            params_by_name = dict(model.named_parameters())
+            # Local kernel initialization must preserve the imported bindings.
+            shared_data_ptrs = {name: params_by_name[name].data_ptr() for name in shared}
+
+            # Mark shared params as planned and drop checkpoint keys that feed
+            # them. disallow_weights is a backstop that fails loudly if the
+            # predicate misses a key that would write into the provider storage.
+            self.load_weights(
+                model,
+                planned_weights=shared,
+                weight_name_filter=adapter.is_shared_checkpoint_name,
+                disallow_weights=shared,
+            )
+            self._process_weights_after_loading(model, target_device, preprocessed_module_names=shared_module_names)
+
+            params_by_name = dict(model.named_parameters())
+            for name in shared:
+                param = params_by_name.get(name)
+                if param is None:
+                    raise ValueError(f"shared backbone weight disappeared after import: {name}")
+                if param.data_ptr() != shared_data_ptrs[name]:
+                    raise ValueError(f"shared backbone weight was repacked after import: {name}")
+            meta_left = [name for name in shared if params_by_name[name].device.type == "meta"]
+            if meta_left:
+                raise ValueError(f"shared backbone parameters remain on meta after attach: {meta_left[:16]}")
+        except Exception:
+            imported = model._weight_share_import
+            if imported is not None:
+                try:
+                    result = backend.close_import(imported)
+                except Exception:
+                    backend.mark_failed(imported)
+                else:
+                    if result.status != "CLOSED":
+                        backend.mark_failed(imported)
+            raise
+
+        model = model.eval()
+        self._attach_offload_startup_state(model)
         return model
 
     def _load_model_with_pre_sharded_hsdp(
@@ -1317,8 +1844,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         target_device: torch.device,
     ) -> nn.Module:
         """Shard meta DiT parameters before reading their rank-local checkpoint slices."""
-        from torch.distributed.checkpoint import HuggingFaceStorageReader
         from torch.distributed.checkpoint import load as dcp_load
+
+        from vllm_omni.diffusion.model_loader.checkpoint_load_proxy import _PlannedFilesReader
 
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
@@ -1349,7 +1877,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             targets,
         )
 
-        thread_count = int(getattr(self.od_config, "num_weight_load_threads", 4))
+        thread_count = int(self.od_config.num_weight_load_threads)
         if _is_distributed_rank_zero():
             directory_label = "directory" if len(checkpoint_states) == 1 else "directories"
             logger.info(
@@ -1361,8 +1889,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 thread_count,
             )
 
+        checkpoint_files: dict[Path, dict[str, str]] = {}
+        for binding in load_plan.bindings.values():
+            checkpoint_dir = Path(binding.file_path).parent
+            checkpoint_files.setdefault(checkpoint_dir, {})[binding.checkpoint_key] = binding.file_path
+
         for checkpoint_dir in sorted(checkpoint_states, key=str):
-            reader = HuggingFaceStorageReader(str(checkpoint_dir), thread_count=thread_count)
+            reader = _PlannedFilesReader(checkpoint_dir, checkpoint_files[checkpoint_dir], thread_count)
             # Each worker has the full checkpoint available and each DTensor
             # already describes its rank-local destination slice. Avoid DCP's
             # coordinator collectives, which can leave rank 0 with less GPU
@@ -1615,8 +2148,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             model,
             dit_modules=tuple(zip(outer_dit_names, outer_dits)),
             sources=sources,
-            model_path=str(getattr(self.od_config, "model", "")) or None,
-            tensor_parallel_size=int(getattr(self.parallel_config, "tensor_parallel_size", 1)),
+            model_path=str(self.od_config.model) or None,
+            tensor_parallel_size=int(self.parallel_config.tensor_parallel_size),
             online_quantization=False,
         )
         if plan_result.plan is None:
@@ -1653,7 +2186,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         parameters = dict(model.named_parameters())
         targets: dict[str, torch.Tensor] = {**dict(model.named_buffers()), **parameters}
         preserved_params = {param for root in roots for param in root.context.ignored_params or ()}
-        binding_names = frozenset(plan.bindings)
+        # Pre-sharded HSDP streams one checkpoint slice per runtime tensor; a
+        # fused binding has no single slice, so it cannot join this plan.
+        dit_bindings = {name: binding for name, binding in plan.bindings.items() if isinstance(binding, TensorBinding)}
+        if len(dit_bindings) != len(plan.bindings):
+            raise ValueError("Pre-sharded HSDP cannot serve fused checkpoint bindings")
+        binding_names = frozenset(dit_bindings)
         self._release_hsdp_checkpoint_targets_to_meta(
             model,
             targets,
@@ -1665,7 +2203,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         return _PreShardedHSDPLoadPlan(
             roots=roots,
             groups=groups,
-            bindings=plan.bindings,
+            bindings=dit_bindings,
             binding_names=binding_names,
         )
 
@@ -1773,6 +2311,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             enabled=True,
             hsdp_replicate_size=self.parallel_config.hsdp_replicate_size,
             hsdp_shard_size=self.parallel_config.hsdp_shard_size,
+            hsdp_shard_layers=self.parallel_config.hsdp_shard_layers,
             param_dtype=self.od_config.dtype,
         )
 
@@ -1783,15 +2322,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         # mapping (QKV fusion, etc.).
         if load_format == "diffusers":
             raise ValueError("HSDP is not supported with the diffusers adapter load format")
-        strategy = getattr(self.od_config, "hsdp_weight_load_strategy", "full")
+        strategy = self.od_config.hsdp_weight_load_strategy
         if strategy == "pre_sharded":
             if load_format != "default":
                 raise ValueError(
                     f"hsdp_weight_load_strategy={strategy!r} currently supports only diffusion_load_format='default'"
                 )
-            if self.quant_config is not None:
-                raise ValueError(f"hsdp_weight_load_strategy={strategy!r} does not support quantization yet")
-            if getattr(self.od_config, "lora_path", None):
+            if self.od_config.lora_path:
                 raise ValueError(f"hsdp_weight_load_strategy={strategy!r} does not support LoRA yet")
         elif strategy != "full":
             raise ValueError(f"Unknown hsdp_weight_load_strategy: {strategy!r}")
@@ -1799,6 +2336,25 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if strategy == "pre_sharded":
             model = self._init_from_load_format(load_format, target_device, custom_pipeline_name, is_hsdp=True)
             discovered_modules = ModuleDiscovery.discover(model)
+            _, outer_dits = discovered_modules.outermost_dits()
+            if outer_dits and all(getattr(dit, "_hsdp_pre_sharded_block_load", False) for dit in outer_dits):
+                from vllm_omni.diffusion.model_loader.checkpoint_load_proxy import load_with_checkpoint_proxies
+
+                if self.counter_before_loading_weights == 0.0:
+                    self.counter_before_loading_weights = time.perf_counter()
+                load_with_checkpoint_proxies(self, model, discovered_modules, hsdp_config, target_device)
+                self.counter_after_loading_weights = time.perf_counter()
+                logger.info_once(
+                    "Loading weights took %.2f seconds",
+                    self.counter_after_loading_weights - self.counter_before_loading_weights,
+                )
+                self._move_non_hsdp_modules(discovered_modules, target_device)
+                return model
+            if self.quant_config is not None or self._has_online_quant(model):
+                raise ValueError(
+                    f"hsdp_weight_load_strategy={strategy!r} does not support quantization for models without "
+                    "block-local weight loading (_hsdp_pre_sharded_block_load)"
+                )
             return self._load_model_with_pre_sharded_hsdp(
                 model,
                 discovered_modules,
@@ -1829,7 +2385,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             has_online_quant = self._has_online_quant(model) or (
                 self.quant_config is not None and not getattr(self.quant_config, "is_checkpoint_quantized", False)
             )
-            enable_broadcast = bool(getattr(self.od_config, "enable_broadcast_weight_load", False)) and world_size > 1
+            enable_broadcast = bool(self.od_config.enable_broadcast_weight_load) and world_size > 1
 
             if enable_broadcast and has_online_quant:
                 logger.info(
@@ -1846,8 +2402,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 self._broadcast_model_weights(model, target_device=target_device, src_rank=0)
                 if (
                     rank != 0
-                    and getattr(self.od_config, "lora_backend", None) in (LoRABackend.DISTILL, "distill")
-                    and getattr(self.od_config, "lora_path", None)
+                    and self.od_config.lora_backend in (LoRABackend.DISTILL, "distill")
+                    and self.od_config.lora_path
                     and hasattr(model, "load_lora_weights")
                 ):
                     setattr(model, "lora_is_fused", True)

@@ -3,12 +3,13 @@
 
 import asyncio
 import base64
+import copy
 import json
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from io import BytesIO
 from typing import Any, Final, cast
 
@@ -34,9 +35,11 @@ from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     apply_normalized_diffusion_request_extra_args,
+    bound_diffusion_stage_args,
     normalize_diffusion_request_args,
 )
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
+    OmniChatCompletionRequest,
     OmniChatCompletionResponse,
     OmniChatCompletionResponseChoice,
     OmniChatCompletionResponseStreamChoice,
@@ -52,6 +55,7 @@ from vllm_omni.metrics.modality import (
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO45_REFERENCE_AUDIO_KEY
 from vllm_omni.model_extras import (
     build_text_to_image_prompt,
+    get_ar_max_tokens_builder,
     get_extra_body_params,
     get_extra_output_params,
     should_init_extra_args_for_non_diffusion_stages,
@@ -96,9 +100,12 @@ from vllm.entrypoints.serve.engine.protocol import (
     ErrorResponse,
     UsageInfo,
 )
-from vllm.entrypoints.serve.engine.typing import ChatLikeRequest
+from vllm.entrypoints.serve.engine.types import ChatLikeRequest
 from vllm.entrypoints.serve.utils.api_utils import should_include_usage
-from vllm.entrypoints.serve.utils.tool_calls_utils import maybe_filter_parallel_tool_calls
+from vllm.entrypoints.serve.utils.tool_calls_utils import (
+    maybe_filter_parallel_tool_calls,
+    resolve_finish_reason,
+)
 from vllm.inputs import PromptType
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
@@ -119,12 +126,13 @@ from vllm.tokenizers.mistral import (
     validate_request_params,
 )
 from vllm.tool_parsers import ToolParser
-from vllm.tool_parsers.streaming import extract_required_tool_call_streaming
+from vllm.tool_parsers.streaming import RequiredToolCallScanner, extract_required_tool_call_streaming
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine.exceptions import EngineDeadError
 
-from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
+from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, create_wav_header
 from vllm_omni.entrypoints.openai.image_api_utils import (
+    encode_image_base64,
     encode_image_base64_with_compression,
     validate_layered_layers,
 )
@@ -145,22 +153,25 @@ from vllm_omni.entrypoints.openai.stage_params import (
     build_stage_sampling_params_list,
     get_default_sampling_params_list,
     merge_llm_sampling_params,
+    resolve_diffusion_sampling_params,
     to_sampling_params_list,
 )
 from vllm_omni.entrypoints.openai.utils import (
     get_stage_type,
     is_image_generation_stage,
     is_single_stage_diffusion,
-    parse_lora_request,
+    parse_lora_requests,
     resolve_diffusion_od_config,
 )
 from vllm_omni.errors import OmniClientError
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_metadata import DiffusionMetadataMapping, DiffusionMetadataValue
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
 from vllm_omni.utils.speakers import (
-    get_supported_speakers_from_hf_config,
+    get_supported_speakers,
+    set_prompt_speaker,
     validate_requested_speaker,
 )
 
@@ -169,6 +180,23 @@ logger = init_logger(__name__)
 
 async def _identity_async(value: Any) -> Any:
     return value
+
+
+def _is_short_text_chat(messages: list[ChatCompletionMessageParam]) -> bool:
+    """Bound synchronous rendering on the event loop to small text-only turns."""
+    if not 0 < len(messages) <= 3:
+        return False
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") not in ("user", "system"):
+            return False
+        content = message.get("content")
+        if isinstance(content, list):
+            if len(content) != 1 or not isinstance(content[0], dict) or content[0].get("type") != "text":
+                return False
+            content = content[0].get("text")
+        if not isinstance(content, str) or len(content) > 2048:
+            return False
+    return True
 
 
 class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
@@ -235,21 +263,27 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         except Exception:
             return "random"
 
+    def _tool_parser_supports_required_and_named(self) -> bool:
+        tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
+        return bool(getattr(tp_cls, "supports_required_and_named", True))
+
     def _should_stream_with_auto_tool_parsing(self, request: ChatCompletionRequest) -> bool:
         """Check if streamed tokens should go through the tool-call parser.
 
-        We only want to do this IF user-provided tools are set, a tool parser
-        is configured, "auto" tool choice is enabled, and the request's tool
-        choice field indicates that "auto" tool choice should be used.
-
-        This method existed in upstream vLLM commit 91df0fad4 (OpenAIServingChat)
-        but was removed in the Harmony refactoring (PR #45171, #45104).  Omni's
-        independently-maintained ``chat_completion_stream_generator`` still calls
-        it, so we keep a local copy.
+        Returns True when user-provided tools and a tool parser are configured,
+        either for ``"auto"`` tool choice (when ``enable_auto_tools`` is set) or
+        as the upstream fallback for ``tool_choice="required"`` when the
+        configured parser has ``supports_required_and_named = False``.
         """
         # parser_cls may be None (no tool parser configured); guard accordingly
         tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
-        return request.tools and tp_cls is not None and self.enable_auto_tools and request.tool_choice in ["auto", None]
+        if not request.tools or tp_cls is None:
+            return False
+        if request.tool_choice in ["auto", None]:
+            return bool(self.enable_auto_tools)
+        if request.tool_choice == "required" and not self._tool_parser_supports_required_and_named():
+            return True
+        return False
 
     @staticmethod
     def _stage_get(obj: Any, key: str, default: Any = None) -> Any:
@@ -390,8 +424,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     ) -> list[Any]:
         """Keep completion-only text handoffs coherent under ``stream=true``.
 
-        MiniCPM-o and synchronous Ming3 talkers need completed thinker text;
-        the async Ming3 bridge instead consumes the running token stream.
+        MiniCPM-o and synchronous Ming3 hand off to the Talker on completion.
+        CUDA and Ascend Turn can stream text deltas while retaining that full handoff.
         """
         if not output_modalities or "audio" not in output_modalities:
             return sampling_params_list
@@ -406,7 +440,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             model_arch, model_stage = self._stage_model_metadata(stage)
             if model_arch == "MiniCPMO45OmniForConditionalGeneration":
                 if model_stage == "llm":
-                    sp.output_kind = RequestOutputKind.FINAL_ONLY
+                    model_config = getattr(self.engine_client, "model_config", None)
+                    if (
+                        "text" in output_modalities
+                        and getattr(model_config, "session_mode", None) == "turn"
+                        and (current_omni_platform.is_npu() or current_omni_platform.is_cuda())
+                    ):
+                        sp.output_kind = RequestOutputKind.DELTA
+                    else:
+                        sp.output_kind = RequestOutputKind.FINAL_ONLY
                 elif model_stage == "tts":
                     sp.output_kind = RequestOutputKind.DELTA
             elif model_arch == "BailingMoeV3AudioForConditionalGeneration" and model_stage == "thinker":
@@ -524,6 +566,35 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             self._multistage_model_class_name = model_class_name
         return model_class_name
 
+    def _cap_ar_stage_max_tokens(
+        self,
+        engine: AsyncOmni,
+        sampling_params_list: list[Any],
+        ar_idx: int | None,
+        height: int | None,
+        width: int | None,
+        is_i2i: bool = False,
+    ) -> None:
+        """Cap a multistage request's AR-stage ``max_tokens`` at the model's grid budget.
+
+        Models whose AR stage emits a size-dependent token count (GLM-Image:
+        preview + target + 1, the count the reference implementation truncates
+        at) declare an ``ar_max_tokens_builder``. Calling it here matches the
+        reference's truncation budget, so generation stops at the grid's token
+        count instead of running to the deploy-YAML ceiling. A size-less
+        request is capped at the model's default grid budget — the builder
+        resolves the absent size itself. Models without a builder keep their
+        configured ceiling.
+        """
+        if ar_idx is None or ar_idx >= len(sampling_params_list):
+            return
+        builder = get_ar_max_tokens_builder(self._resolve_multistage_model_class_name(engine))
+        if builder is None:
+            return
+        sp = sampling_params_list[ar_idx]
+        if hasattr(sp, "max_tokens"):
+            sp.max_tokens = builder(height, width, is_i2i=is_i2i)
+
     def _normalize_diffusion_request_args(
         self,
         request: ChatCompletionRequest,
@@ -589,7 +660,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if self._supported_speakers is not None:
             return self._supported_speakers
         try:
-            self._supported_speakers = get_supported_speakers_from_hf_config(self.model_config.hf_config)
+            self._supported_speakers = get_supported_speakers(self.model_config)
             return self._supported_speakers
         except Exception as e:
             logger.warning("Could not load speakers from model config: %s", e)
@@ -650,6 +721,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if serves_diffusion:
             try:
                 normalized_extra_args, diffusion_request_args = self._normalize_diffusion_request_args(request)
+                bound_diffusion_stage_args(stage_configs, getattr(request, "sampling_params_list", None))
             except ValueError as exc:
                 return self._create_error_response(str(exc), status_code=400)
 
@@ -826,11 +898,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 height, width = self._resolve_height_width_from_extra_body(extra_body)
 
                 num_inference_steps = extra_body.get("num_inference_steps")
-                if num_inference_steps is not None:
-                    try:
-                        num_inference_steps = int(num_inference_steps)
-                    except Exception:
-                        num_inference_steps = None
 
                 negative_prompt = extra_body.get("negative_prompt")
                 engine_prompt_image: dict[str, Any] | None = None
@@ -867,6 +934,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # detect image-generation requests and apply their own prompt
                 # rewrites (e.g. query-token expansion, placeholder injection).
                 mm_processor_kwargs["modalities"] = ["img2img"] if is_img2img else ["image"]
+                image_seed = extra_body.get("seed")
+                if image_seed is None:
+                    image_seed = getattr(request, "seed", None)
+                if is_img2img and image_seed is not None:
+                    mm_processor_kwargs["vae_generator_seed"] = image_seed
                 tprompt["mm_processor_kwargs"] = mm_processor_kwargs
                 if engine_prompt_image is not None:
                     tprompt["multi_modal_data"] = engine_prompt_image
@@ -885,10 +957,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # Store height/width for applying to diffusion stage sampling params later
                 _image_gen_height = height
                 _image_gen_width = width
+                _image_gen_is_i2i = is_img2img
             except Exception as e:
                 logger.warning("Failed to build image-generation prompt for omni multistage: %s", e)
                 _image_gen_height = None
                 _image_gen_width = None
+                _image_gen_is_i2i = False
         elif request.modalities and ("text" in request.modalities) and is_single_stage_diffusion(self.engine_client):
             # Single-stage diffusion text output (img2text / text2text).
             # Build a diffusion-style prompt with modalities=["text"] so the
@@ -916,9 +990,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.warning("Failed to build text-output prompt for single-stage diffusion: %s", e)
             _image_gen_height = None
             _image_gen_width = None
+            _image_gen_is_i2i = False
         else:
             _image_gen_height = None
             _image_gen_width = None
+            _image_gen_is_i2i = False
 
         # Schedule the request and get the result generator.
         generators: list[AsyncGenerator[RequestOutput, None]] = []
@@ -947,15 +1023,23 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         request.modalities,
                     )
 
+                # The AR stage index does not depend on the request size;
+                # only the extra_args write below does. Size-less multistage
+                # requests still cap their AR budget — the registered
+                # builder resolves the absent size to the model's default
+                # grid. Single-stage engines have no AR stage to cap.
+                # Multi-stage pipelines that mark no comprehension stage get
+                # None, which the AR cap treats as a no-op.
                 comprehension_idx = (
-                    self._get_comprehension_stage_index()
-                    if _image_gen_height is not None and _image_gen_width is not None
-                    else None
+                    None
+                    if is_single_stage_diffusion(self.engine_client)
+                    else self._find_comprehension_stage_index(self.engine_client.stage_configs)
                 )
                 self._apply_text_chat_ar_task_mode(sampling_params_list, request)
                 # Apply user-specified overrides to diffusion stage(s) for image generation
                 for idx, sp in enumerate(sampling_params_list):
-                    if idx == comprehension_idx:
+                    has_image_size = _image_gen_height is not None and _image_gen_width is not None
+                    if idx == comprehension_idx and has_image_size:
                         extra_args = dict(getattr(sp, "extra_args", {}) or {})
                         extra_args["target_h"] = int(_image_gen_height)
                         extra_args["target_w"] = int(_image_gen_width)
@@ -967,10 +1051,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     if hasattr(sp, "num_inference_steps") and num_inference_steps is not None:
                         sp.num_inference_steps = num_inference_steps
                     if isinstance(sp, OmniDiffusionSamplingParams):
-                        quality = extra_body.get("quality")
+                        has_stage_seed = idx < len(getattr(request, "sampling_params_list", ())) and sp.seed is not None
                         self._set_if_supported(
                             sp,
-                            quality=quality,
+                            quality=extra_body.get("quality"),
+                            seed=None if has_stage_seed else extra_body.get("seed"),
                         )
                         apply_normalized_diffusion_request_extra_args(sp, normalized_extra_args)
                     else:
@@ -979,6 +1064,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             self._get_diffusion_extra_body_params(),
                             extra_body,
                         )
+
+                # GLM-Image-style AR stages stop at the grid's exact token
+                # budget instead of running every request to the deploy-YAML
+                # max_tokens ceiling (see _cap_ar_stage_max_tokens).
+                self._cap_ar_stage_max_tokens(
+                    self.engine_client,
+                    sampling_params_list,
+                    comprehension_idx,
+                    _image_gen_height,
+                    _image_gen_width,
+                    is_i2i=_image_gen_is_i2i,
+                )
 
                 self._log_inputs(
                     request_id,
@@ -1058,7 +1155,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         # Keep OMNI compatibility args wired while delegating rendering
         # to the upstream async renderer pipeline.
-        default_template_kwargs = merge_kwargs(
+        resolved_template_kwargs = merge_kwargs(
             default_template_kwargs,
             dict(
                 tools=tool_dicts,
@@ -1069,17 +1166,29 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 tokenize=isinstance(renderer.tokenizer, MistralTokenizer),
             ),
         )
-
         tok_params = request.build_tok_params(self.model_config)
         mm_config = self.model_config.multimodal_config
         chat_params = request.build_chat_params(
             default_template,
             default_template_content_format,
         ).with_defaults(
-            default_template_kwargs,
+            resolved_template_kwargs,
             default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
             default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
+        # HF templates such as MiMo-Audio's use output modalities to select
+        # model task tokens. Apply this server-owned value after request-level
+        # chat_template_kwargs so clients cannot select a task that disagrees
+        # with the public request. Mistral's renderer does not accept arbitrary
+        # template variables.
+        if not isinstance(renderer.tokenizer, MistralTokenizer):
+            chat_params = replace(
+                chat_params,
+                chat_template_kwargs={
+                    **chat_params.chat_template_kwargs,
+                    "vllm_omni_output_modalities": getattr(request, "modalities", None),
+                },
+            )
 
         deferred_multi_modal_data: dict[str, Any] | None = None
         if entry_stage_id == 0 and self._needs_multistage_multimodal_split():
@@ -1088,16 +1197,35 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 request,
             )
 
-        render_chat = partial(self._render_chat_deferred, renderer) if entry_stage_id else renderer.render_chat_async
-        (conversation,), (engine_prompt,) = await render_chat(
-            [messages],
-            chat_params,
-            tok_params,
+        render_kwargs: dict[str, Any] = dict(
             prompt_extras={
                 k: v for k in ("mm_processor_kwargs", "cache_salt") if (v := getattr(request, k, None)) is not None
             },
             skip_mm_cache=skip_mm_cache,
         )
+
+        connector = getattr(self.model_config, "stage_connector_config", None) or {}
+        if entry_stage_id:
+            (conversation,), (engine_prompt,) = await self._render_chat_deferred(
+                renderer, [messages], chat_params, tok_params, **render_kwargs
+            )
+        elif (
+            (connector.get("extra") or {}).get("inline_short_text") is True
+            and not tool_dicts
+            and not documents
+            and not deferred_multi_modal_data
+            and not getattr(request, "chat_template", None)
+            and not getattr(request, "chat_template_kwargs", None)
+            and _is_short_text_chat(messages)
+        ):
+            logger.info_once("Using inline short text rendering")
+            (conversation,), (engine_prompt,) = renderer.render_chat(
+                [messages], chat_params, tok_params, **render_kwargs
+            )
+        else:
+            (conversation,), (engine_prompt,) = await renderer.render_chat_async(
+                [messages], chat_params, tok_params, **render_kwargs
+            )
 
         tokenizer = renderer.get_tokenizer()
 
@@ -1149,8 +1277,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         speaker = getattr(request, "voice", None) or getattr(request, "speaker", None)
         normalized = validate_requested_speaker(speaker, self._get_supported_speakers())
         if normalized is not None:
-            prompt_additional_information = self._ensure_prompt_additional_information(engine_prompt)
-            prompt_additional_information["speaker"] = [normalized]
+            set_prompt_speaker(engine_prompt, normalized)
 
         language = getattr(request, "language", None)
         if language is not None and isinstance(language, str) and language.strip():
@@ -1438,14 +1565,24 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         return new_messages
 
-    def _get_comprehension_stage_index(self) -> int:
-        for idx, stage in enumerate(self.engine_client.stage_configs):
+    @staticmethod
+    def _find_comprehension_stage_index(stage_configs: Sequence[Any]) -> int | None:
+        """Return the first ``is_comprehension`` stage index, or None if no stage is marked."""
+        for idx, stage in enumerate(stage_configs):
             is_comprehension = (
-                stage.get("is_comprehension", False) if isinstance(stage, Mapping) else stage.is_comprehension
+                stage.get("is_comprehension", False)
+                if isinstance(stage, Mapping)
+                else getattr(stage, "is_comprehension", False)
             )
             if is_comprehension:
                 return idx
-        raise ValueError("No comprehension stage (is_comprehension=True) found in stage configs")
+        return None
+
+    def _get_comprehension_stage_index(self) -> int:
+        idx = self._find_comprehension_stage_index(self.engine_client.stage_configs)
+        if idx is None:
+            raise ValueError("No comprehension stage (is_comprehension=True) found in stage configs")
+        return idx
 
     # OpenAI API standard sampling parameters that can be safely overridden.
     # These are the most commonly used parameters with compatible types
@@ -1463,6 +1600,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         "stop_token_ids",
         "frequency_penalty",
         "presence_penalty",
+        "n",
     }
 
     def _request_sampling_overrides(self, request: ChatCompletionRequest) -> dict[str, Any]:
@@ -1482,6 +1620,24 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         if "max_completion_tokens" in explicit_fields and request.max_completion_tokens is not None:
             overrides["max_tokens"] = request.max_completion_tokens
+
+        if "skip_special_tokens" in explicit_fields and request.skip_special_tokens is not None:
+            overrides["skip_special_tokens"] = request.skip_special_tokens
+
+        # The chat API uses a boolean; SamplingParams uses None (off) or an
+        # integer (0 still requests the sampled token's log probability).
+        if "logprobs" in explicit_fields:
+            selected_ids = request.logprob_token_ids if request.logprobs else None
+            overrides["logprob_token_ids"] = selected_ids or None
+            overrides["logprobs"] = (request.top_logprobs or 0) if request.logprobs and not selected_ids else None
+        if "prompt_logprobs" in explicit_fields:
+            overrides["prompt_logprobs"] = request.prompt_logprobs
+
+        if {"structured_outputs", "response_format"} & explicit_fields:
+            extract_so = getattr(request, "extract_structured_outputs", None)
+            structured_outputs = extract_so() if callable(extract_so) else getattr(request, "structured_outputs", None)
+            if structured_outputs is not None:
+                overrides["structured_outputs"] = structured_outputs
 
         return overrides
 
@@ -1506,7 +1662,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         """
         return (
             output.finish_reason is not None
-            and self.enable_auto_tools
+            and (self.enable_auto_tools or not self._tool_parser_supports_required_and_named())
             and self.parser_cls is not None
             and self.parser_cls.tool_parser_cls is not None
             and delta_message is not None
@@ -1560,7 +1716,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             List of SamplingParams, one for each stage.
         """
         default_params_list = self.engine_client.default_sampling_params_list
-        comprehension_idx = self._get_comprehension_stage_index()
+        # Without a comprehension stage every stage keeps its YAML defaults.
+        comprehension_idx = self._find_comprehension_stage_index(self.engine_client.stage_configs)
 
         sampling_params_list = []
         for idx, default_params in enumerate(default_params_list):
@@ -1596,6 +1753,25 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             lora_request=lora_request,
         )
 
+    def _make_choice_reasoning_parsers(
+        self,
+        reasoning_parser: ReasoningParser | None,
+        num_choices: int,
+        tokenizer: AnyTokenizer,
+        request: ChatCompletionRequest,
+    ) -> list[ReasoningParser | None]:
+        if reasoning_parser is None or num_choices == 1:
+            return [reasoning_parser] * num_choices
+
+        parser_cls = self.parser_cls.reasoning_parser_cls if self.parser_cls is not None else None
+        if parser_cls is not None and isinstance(reasoning_parser, parser_cls):
+            kwargs = self._effective_chat_template_kwargs(request)
+            return [
+                reasoning_parser,
+                *(parser_cls(tokenizer, chat_template_kwargs=kwargs) for _ in range(1, num_choices)),
+            ]
+        return [reasoning_parser, *(copy.deepcopy(reasoning_parser) for _ in range(1, num_choices))]
+
     async def chat_completion_stream_generator(
         self,
         request: ChatCompletionRequest,
@@ -1625,8 +1801,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         modality_finished: list[set[str]] = [set() for _ in range(num_choices)]
         modality_seen: list[set[str]] = [set() for _ in range(num_choices)]
         stop_reason_emitted: list[bool] = [False] * num_choices
-        # Preserve text truncation until the final audio/terminal event.
-        text_limit_reached = [False] * num_choices
+        wav_header_sent: set[int] = set()
+        text_finish_reason: list[str | None] = [None] * num_choices
         num_prompt_tokens = 0
         num_cached_tokens = None
         num_cache_creation_tokens = None
@@ -1640,31 +1816,33 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         else:
             tool_choice_function_name = None
 
-        # Determine whether tools are in use with "auto" tool choice
         tool_choice_auto = not tool_choice_function_name and self._should_stream_with_auto_tool_parsing(request)
 
         all_previous_token_ids: list[list[int]] | None
         function_name_returned = [False] * num_choices
-        if self.tool_call_id_type == "kimi_k2":
-            history_tool_call_cnt = get_history_tool_calls_cnt(conversation)
-        else:
-            history_tool_call_cnt = 0
+        required_tool_call_scanners = (
+            [RequiredToolCallScanner() for _ in range(num_choices)]
+            if request.tool_choice == "required" and self._tool_parser_supports_required_and_named()
+            else None
+        )
+        base_tool_call_cnt = get_history_tool_calls_cnt(conversation) if self.tool_call_id_type == "kimi_k2" else 0
+        history_tool_call_cnts = [base_tool_call_cnt] * num_choices
+        prompt_reasoning_checked = [False] * num_choices
 
         # Always track previous_texts for comprehensive output logging
         previous_texts = [""] * num_choices
 
         # Only one of these will be used, thus previous_texts and
         # all_previous_token_ids will not be used twice in the same iteration.
-        if tool_choice_auto or reasoning_parser:
-            # These are only required in "auto" tool choice case
-            all_previous_token_ids = [[]] * num_choices
+        if tool_choice_auto or reasoning_parser is not None:
+            all_previous_token_ids = [[] for _ in range(num_choices)]
             # For reasoning parser and tool call all enabled
             added_content_delta_arr = [False] * num_choices
             reasoning_end_arr = [False] * num_choices
         else:
             all_previous_token_ids = None
-        # Prepare the tool parser if it's needed
         try:
+            reasoning_parsers = self._make_choice_reasoning_parsers(reasoning_parser, num_choices, tokenizer, request)
             tool_parser_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
             if tool_choice_auto and tool_parser_cls is not None:
                 tool_parsers: list[ToolParser | None] = [
@@ -1673,7 +1851,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             else:
                 tool_parsers = [None] * num_choices
         except Exception as e:
-            logger.exception("Error in tool parser creation.")
+            logger.exception("Error creating streaming parsers.")
             data = self.create_streaming_error_response(e)
             yield f"data: {data}\n\n"
             yield "data: [DONE]\n\n"
@@ -1805,13 +1983,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         if finish_reason_sent[i]:
                             continue
 
-                        if request.logprobs and request.top_logprobs is not None:
+                        if request.logprobs:
                             assert output.logprobs is not None, "Did not output logprobs"
                             logprobs = self._create_chat_logprobs(
                                 token_ids=output.token_ids,
                                 top_logprobs=output.logprobs,
                                 tokenizer=tokenizer,
                                 num_output_top_logprobs=request.top_logprobs,
+                                logprob_token_ids=request.logprob_token_ids,
                                 return_as_token_id=request.return_tokens_as_token_ids,
                             )
                         else:
@@ -1834,9 +2013,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             continue
 
                         delta_message: DeltaMessage | None
+                        choice_reasoning_parser = reasoning_parsers[i]
 
                         # just update previous_texts and previous_token_ids
-                        if tool_choice_auto or reasoning_parser:
+                        if tool_choice_auto or choice_reasoning_parser is not None:
                             assert previous_texts is not None
                             assert all_previous_token_ids is not None
                             previous_text = previous_texts[i]
@@ -1847,6 +2027,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 current_token_ids = previous_token_ids + as_list(output.token_ids)
                             else:
                                 current_token_ids = as_list(output.token_ids)
+
+                        if choice_reasoning_parser is not None and not prompt_reasoning_checked[i]:
+                            if res.prompt_token_ids is not None:
+                                prompt_reasoning_checked[i] = True
+                                if hasattr(choice_reasoning_parser, "set_prompt_token_ids"):
+                                    choice_reasoning_parser.set_prompt_token_ids(res.prompt_token_ids)
+                                if res.prompt_token_ids and choice_reasoning_parser.is_reasoning_end(
+                                    res.prompt_token_ids
+                                ):
+                                    reasoning_end_arr[i] = True
+                                elif hasattr(choice_reasoning_parser, "adjust_initial_state_from_prompt"):
+                                    choice_reasoning_parser.adjust_initial_state_from_prompt(res.prompt_token_ids)
 
                         if self.use_harmony:
                             if cur_channel == "final":
@@ -1903,12 +2095,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         # handle streaming deltas for tools with named tool_choice
                         elif tool_choice_function_name:
                             if (
-                                reasoning_parser
+                                choice_reasoning_parser is not None
                                 and not reasoning_end_arr[i]
-                                and not reasoning_parser.is_reasoning_end(previous_token_ids)
+                                and not choice_reasoning_parser.is_reasoning_end(previous_token_ids)
                             ):
-                                assert reasoning_parser is not None
-                                delta_message = reasoning_parser.extract_reasoning_streaming(
+                                delta_message = choice_reasoning_parser.extract_reasoning_streaming(
                                     previous_text,
                                     current_text,
                                     delta_text,
@@ -1921,19 +2112,34 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 # i.e {"enable_thinking": False},
                                 # set reasoning status to end.
                                 # Only keep 'content', remove 'reasoning'.
-                                if reasoning_parser.is_reasoning_end(as_list(output.token_ids)) or (
-                                    res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
+                                is_engine_rp = getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
+                                ended_now = (
+                                    choice_reasoning_parser.has_engine_confirmed_reasoning_end()
+                                    if is_engine_rp
+                                    and hasattr(choice_reasoning_parser, "has_engine_confirmed_reasoning_end")
+                                    else choice_reasoning_parser.is_reasoning_end(as_list(output.token_ids))
+                                )
+                                if ended_now or (
+                                    res.prompt_token_ids
+                                    and choice_reasoning_parser.is_reasoning_end(res.prompt_token_ids)
                                 ):
                                     reasoning_end_arr[i] = True
-                                    if delta_message and delta_message.content:
-                                        # This need to be added to next `delta_text`
-                                        current_text = delta_message.content
+                                    flush_delta = (
+                                        choice_reasoning_parser.finish_streaming()
+                                        if ended_now
+                                        and is_engine_rp
+                                        and hasattr(choice_reasoning_parser, "finish_streaming")
+                                        else None
+                                    )
+                                    carried = ((delta_message.content if delta_message else None) or "") + (
+                                        (flush_delta.content if flush_delta else None) or ""
+                                    )
+                                    current_text = carried
+                                    if delta_message:
                                         delta_message.content = None
-                                    else:
-                                        current_text = ""
                             else:
                                 # Just to add remaining `content`
-                                if reasoning_parser:
+                                if choice_reasoning_parser is not None:
                                     delta_text = previous_text + delta_text
                                     current_text = ""
 
@@ -1961,23 +2167,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 )
                                 tools_streamed[i] = True
 
-                        elif request.tool_choice == "required":
-                            assert previous_texts is not None
-                            previous_text = previous_texts[i]
-                            current_text = previous_text + delta_text
-                            fn_name_returned = function_name_returned[i]
-                            output_token_ids = as_list(output.token_ids)
-
-                            if (
-                                reasoning_parser is not None
-                                and not reasoning_end_arr[i]
-                                and res.prompt_token_ids
-                                and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
-                            ):
-                                reasoning_end_arr[i] = True
-
-                            if reasoning_parser and not reasoning_end_arr[i]:
-                                delta_message = reasoning_parser.extract_reasoning_streaming(
+                        elif required_tool_call_scanners is not None:
+                            reasoning_from_this_batch: str | None = None
+                            scanner_delta_text = delta_text
+                            if choice_reasoning_parser is not None and not reasoning_end_arr[i]:
+                                output_token_ids = as_list(output.token_ids)
+                                delta_message = choice_reasoning_parser.extract_reasoning_streaming(
                                     previous_text,
                                     current_text,
                                     delta_text,
@@ -1985,45 +2180,63 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                     current_token_ids,
                                     output_token_ids,
                                 )
-                                if reasoning_parser.is_reasoning_end(output_token_ids):
+                                is_engine_rp = getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
+                                ended_now = (
+                                    choice_reasoning_parser.has_engine_confirmed_reasoning_end()
+                                    if is_engine_rp
+                                    and hasattr(choice_reasoning_parser, "has_engine_confirmed_reasoning_end")
+                                    else choice_reasoning_parser.is_reasoning_end(output_token_ids)
+                                )
+                                if ended_now:
                                     reasoning_end_arr[i] = True
-                                    if delta_message and delta_message.content:
-                                        current_text = delta_message.content
+                                    flush_delta = (
+                                        choice_reasoning_parser.finish_streaming()
+                                        if is_engine_rp and hasattr(choice_reasoning_parser, "finish_streaming")
+                                        else None
+                                    )
+                                    combined_reasoning = (
+                                        (delta_message.reasoning if delta_message else None) or ""
+                                    ) + ((flush_delta.reasoning if flush_delta else None) or "")
+                                    if combined_reasoning:
+                                        reasoning_from_this_batch = combined_reasoning
+                                    current_text = ((delta_message.content if delta_message else None) or "") + (
+                                        (flush_delta.content if flush_delta else None) or ""
+                                    )
+                                    if delta_message:
                                         delta_message.content = None
-                                    else:
-                                        # reasoning ended
-                                        current_text = ""
+                                    scanner_delta_text = current_text
 
-                            else:
-                                # either finished reasoning or no reasoning at all
-                                content = current_text
-
-                                delta_message, function_name_returned[i] = extract_required_tool_call_streaming(
-                                    previous_text=previous_text,
-                                    current_text=content,
-                                    delta_text=delta_text,
-                                    function_name_returned=fn_name_returned,
-                                    tool_call_idx=history_tool_call_cnt,
+                            if choice_reasoning_parser is None or reasoning_end_arr[i]:
+                                tool_delta, _ = extract_required_tool_call_streaming(
+                                    delta_text=scanner_delta_text,
+                                    scanner=required_tool_call_scanners[i],
+                                    tool_call_idx=history_tool_call_cnts[i],
                                     tool_call_id_type=self.tool_call_id_type,
                                 )
-                                if (
-                                    delta_message
-                                    and delta_message.tool_calls
-                                    and delta_message.tool_calls[0].id is not None
-                                ):
-                                    history_tool_call_cnt += 1
-                                    tools_streamed[i] = True
+                                if tool_delta and tool_delta.tool_calls:
+                                    started = sum(tc.id is not None for tc in tool_delta.tool_calls)
+                                    if started:
+                                        history_tool_call_cnts[i] += started
+                                        tools_streamed[i] = True
 
-                        # handle streaming deltas for tools with "auto" tool choice
-                        # and reasoning parser
-                        elif tool_choice_auto and reasoning_parser:
+                                if reasoning_from_this_batch is not None:
+                                    if tool_delta is None:
+                                        delta_message = DeltaMessage(reasoning=reasoning_from_this_batch)
+                                    else:
+                                        if not tool_delta.reasoning:
+                                            tool_delta.reasoning = reasoning_from_this_batch
+                                        delta_message = tool_delta
+                                else:
+                                    delta_message = tool_delta
+
+                        elif tool_choice_auto and choice_reasoning_parser is not None:
                             assert tool_parser is not None
-                            assert reasoning_parser is not None
                             assert added_content_delta_arr is not None
                             assert reasoning_end_arr is not None
                             output_token_ids = as_list(output.token_ids)
+                            reasoning_from_this_batch = None
                             if not reasoning_end_arr[i]:
-                                delta_message = reasoning_parser.extract_reasoning_streaming(
+                                delta_message = choice_reasoning_parser.extract_reasoning_streaming(
                                     previous_text,
                                     current_text,
                                     delta_text,
@@ -2031,34 +2244,37 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                     current_token_ids,
                                     output_token_ids,
                                 )
-                                # When encountering think end id in prompt_token_ids
-                                # i.e {"enable_thinking": False},
-                                # set reasoning status to end.
-                                # Remove the text and token ids related
-                                # to 'reasoning'.
-                                if res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids):
+                                is_engine_rp = getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
+                                ended_now = (
+                                    choice_reasoning_parser.has_engine_confirmed_reasoning_end()
+                                    if is_engine_rp
+                                    and hasattr(choice_reasoning_parser, "has_engine_confirmed_reasoning_end")
+                                    else choice_reasoning_parser.is_reasoning_end(output_token_ids)
+                                )
+                                if ended_now:
                                     reasoning_end_arr[i] = True
-                                    current_token_ids = output_token_ids
-                                    if delta_message and delta_message.content:
-                                        current_text = delta_message.content
+                                    current_token_ids = (
+                                        choice_reasoning_parser.extract_content_ids(output_token_ids)
+                                        if hasattr(choice_reasoning_parser, "extract_content_ids")
+                                        else output_token_ids
+                                    )
+                                    flush_delta = (
+                                        choice_reasoning_parser.finish_streaming()
+                                        if is_engine_rp and hasattr(choice_reasoning_parser, "finish_streaming")
+                                        else None
+                                    )
+                                    combined_reasoning = (
+                                        (delta_message.reasoning if delta_message else None) or ""
+                                    ) + ((flush_delta.reasoning if flush_delta else None) or "")
+                                    if combined_reasoning:
+                                        reasoning_from_this_batch = combined_reasoning
+                                    current_text = ((delta_message.content if delta_message else None) or "") + (
+                                        (flush_delta.content if flush_delta else None) or ""
+                                    )
+                                    if delta_message:
                                         delta_message.content = None
-                                    else:
-                                        current_text = ""
-                                # When encountering think end id in delta_token_ids,
-                                # set reasoning status to end.
-                                # Remove the text and token ids related
-                                # to 'reasoning'.
-                                if reasoning_parser.is_reasoning_end(output_token_ids):
-                                    reasoning_end_arr[i] = True
-                                    current_token_ids = reasoning_parser.extract_content_ids(output_token_ids)
-                                    if delta_message and delta_message.content:
-                                        current_text = delta_message.content
-                                        delta_message.content = None
-                                    else:
-                                        current_text = ""
 
-                            # handle tool calls only after reasoning is done,
-                            else:
+                            if reasoning_end_arr[i]:
                                 delta_token_ids = output_token_ids
                                 # First time to tool call,
                                 # add the remaining text and token ids
@@ -2070,7 +2286,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                     delta_text = current_text
                                     delta_token_ids = current_token_ids
 
-                                delta_message = tool_parser.extract_tool_calls_streaming(
+                                tool_delta = tool_parser.extract_tool_calls_streaming(
                                     previous_text=previous_text,
                                     current_text=current_text,
                                     delta_text=delta_text,
@@ -2079,8 +2295,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                     delta_token_ids=delta_token_ids,
                                     request=request,
                                 )
-                                if delta_message and delta_message.tool_calls:
+                                if tool_delta and tool_delta.tool_calls:
                                     tools_streamed[i] = True
+
+                                if reasoning_from_this_batch is not None:
+                                    if tool_delta is None:
+                                        delta_message = DeltaMessage(reasoning=reasoning_from_this_batch)
+                                    else:
+                                        if not tool_delta.reasoning:
+                                            tool_delta.reasoning = reasoning_from_this_batch
+                                        delta_message = tool_delta
+                                else:
+                                    delta_message = tool_delta
                         # when only tool calls
                         elif tool_choice_auto:
                             assert tool_parser is not None
@@ -2097,8 +2323,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 tools_streamed[i] = True
 
                         # when only reasoning
-                        elif reasoning_parser:
-                            delta_message = reasoning_parser.extract_reasoning_streaming(
+                        elif choice_reasoning_parser is not None:
+                            delta_message = choice_reasoning_parser.extract_reasoning_streaming(
                                 previous_text,
                                 current_text,
                                 delta_text,
@@ -2106,12 +2332,28 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 current_token_ids,
                                 output.token_ids,
                             )
+                            if (
+                                output.finish_reason is not None
+                                and getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
+                                and hasattr(choice_reasoning_parser, "finish_streaming")
+                            ):
+                                flush_delta = choice_reasoning_parser.finish_streaming()
+                                if flush_delta is not None:
+                                    if delta_message is None:
+                                        delta_message = flush_delta
+                                    else:
+                                        if flush_delta.reasoning:
+                                            delta_message.reasoning = (
+                                                delta_message.reasoning or ""
+                                            ) + flush_delta.reasoning
+                                        if flush_delta.content:
+                                            delta_message.content = (delta_message.content or "") + flush_delta.content
                         # handle streaming just a content delta
                         else:
                             delta_message = DeltaMessage(content=delta_text)
 
                         # update the previous values for the next iteration
-                        if (tool_choice_auto or reasoning_parser) and not self.use_harmony:
+                        if (tool_choice_auto or choice_reasoning_parser is not None) and not self.use_harmony:
                             assert previous_texts is not None
                             assert all_previous_token_ids is not None
                             previous_texts[i] = current_text
@@ -2123,6 +2365,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                         # set the previous values for the next iteration
                         previous_num_tokens[i] += len(output.token_ids)
+
+                        if delta_message is not None and not request.include_reasoning:
+                            delta_message.reasoning = None
+                            delta_message.model_fields_set.discard("reasoning")
+                            if delta_message.content is None and not delta_message.tool_calls:
+                                delta_message = None
 
                         # if the message delta is None (e.g. because it was a
                         # "control token" for tool calls or the parser otherwise
@@ -2179,67 +2427,44 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 index = 0
 
                             if self._should_check_for_unstreamed_tool_arg_tokens(delta_message, output) and tool_parser:
-                                latest_delta_len = 0
-                                if (
-                                    isinstance(
-                                        delta_message.tool_calls[0].function,
-                                        DeltaFunctionCall,
-                                    )
-                                ) and isinstance(delta_message.tool_calls[0].function.arguments, str):
-                                    latest_delta_len = len(delta_message.tool_calls[0].function.arguments)
-
-                                # get the expected call based on partial JSON
-                                # parsing which "autocompletes" the JSON.
-                                # Tool parsers (e.g. Qwen3Coder) store
-                                # arguments as a JSON string in
-                                # prev_tool_call_arr. Calling json.dumps()
-                                # on an already-serialized string would
-                                # double-serialize it (e.g. '{"k":1}' becomes
-                                # '"{\\"k\\":1}"'), which then causes the
-                                # replace() below to fail and append the
-                                # entire double-serialized string as a
-                                # spurious final delta.
-                                args = tool_parser.prev_tool_call_arr[index].get("arguments", {})
-                                if isinstance(args, str):
-                                    expected_call = args
+                                get_remaining = getattr(tool_parser, "get_remaining_unstreamed_args", None)
+                                if callable(get_remaining):
+                                    remaining_call = get_remaining()
                                 else:
-                                    expected_call = json.dumps(args, ensure_ascii=False)
+                                    args = tool_parser.prev_tool_call_arr[index].get("arguments", {})
+                                    expected_call = (
+                                        args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+                                    )
+                                    actual_call = (
+                                        tool_parser.streamed_args_for_tool[index]
+                                        if index < len(tool_parser.streamed_args_for_tool)
+                                        else ""
+                                    )
+                                    remaining_call = (
+                                        expected_call[len(actual_call) :]
+                                        if expected_call.startswith(actual_call)
+                                        else ""
+                                    )
+                                if remaining_call and delta_message.tool_calls:
+                                    last_tc = delta_message.tool_calls[-1]
+                                    if isinstance(last_tc.function, DeltaFunctionCall):
+                                        last_tc.function.arguments = (last_tc.function.arguments or "") + remaining_call
+                                    elif isinstance(last_tc.function, dict):
+                                        last_tc.function["arguments"] = (
+                                            last_tc.function.get("arguments") or ""
+                                        ) + remaining_call
 
-                                # get what we've streamed so far for arguments
-                                # for the current tool
-                                actual_call = tool_parser.streamed_args_for_tool[index]
-                                if latest_delta_len > 0:
-                                    actual_call = actual_call[:-latest_delta_len]
-
-                                # check to see if there's anything left to stream
-                                remaining_call = expected_call.replace(actual_call, "", 1)
-                                # set that as a delta message
-                                delta_message = DeltaMessage(
-                                    tool_calls=[
-                                        DeltaToolCall(
-                                            index=index,
-                                            function=DeltaFunctionCall(arguments=remaining_call).model_dump(
-                                                exclude_none=True
-                                            ),
-                                        )
-                                    ]
-                                )
-
-                            # Send the finish response for each request.n only once
-                            # In OpenAI's API, when a tool is called, the
-                            # finish_reason is:
-                            # "tool_calls" for "auto" or "required" tool calls,
-                            # and "stop" for named tool calls.
-                            finish_reason_: str | None
-                            if (
+                            tool_calls_made = bool(
                                 auto_tools_called
-                                or (tools_streamed[i] and not tool_choice_function_name)
+                                or tools_streamed[i]
                                 or (self.use_harmony and harmony_tools_streamed[i])
-                            ):
-                                finish_reason_ = "tool_calls"
-                            else:
-                                finish_reason_ = output.finish_reason if output.finish_reason else "stop"
-                            text_limit_reached[i] |= finish_reason_ == "length"
+                            )
+                            finish_reason_: str | None = resolve_finish_reason(
+                                output.finish_reason,
+                                request,
+                                tool_calls_made,
+                            )
+                            text_finish_reason[i] = finish_reason_
                             # Only emit finish_reason on the last modality to
                             # comply with OpenAI streaming spec: exactly one
                             # chunk per choice carries a terminal finish_reason.
@@ -2300,7 +2525,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     if req_state is not None and req_state_audio_ref is None:
                         req_state_audio_ref = req_state
                     now_ts = time.time()
-                    if req_state is not None and req_state.first_audio_ts is None:
+                    chunk_bytes = audio_chunk_pcm_bytes(omni_res) if req_state is not None else 0
+                    if req_state is not None and req_state.first_audio_ts is None and chunk_bytes > 0:
                         req_state.first_audio_ts = now_ts
                         replica_id = getattr(omni_res, "replica_id", None)
                         if replica_id is None:
@@ -2326,7 +2552,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         )
 
                     role = self.get_chat_request_role(request)
-                    choices_data = self._create_audio_choice(omni_res, role, request, stream=True)
+                    choices_data, header_emitted_indices = self._create_audio_choice(
+                        omni_res,
+                        role,
+                        request,
+                        stream=True,
+                        wav_header_sent=wav_header_sent,
+                    )
                     if isinstance(choices_data, ErrorResponse):
                         logger.error(
                             "Skipping audio chunk for request %s: %s",
@@ -2334,6 +2566,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             choices_data.error.message,
                         )
                         continue
+                    wav_header_sent.update(header_emitted_indices)
                     # Only emit finish_reason on the last modality to
                     # comply with OpenAI streaming spec.
                     for choice in choices_data:
@@ -2345,17 +2578,20 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             choice.finish_reason = None
                         else:
                             stop_reason_emitted[choice.index] = True
-                            if text_limit_reached[choice.index]:
+                            if text_finish_reason[choice.index] == "length":
                                 choice.finish_reason = "length"
+                            elif text_finish_reason[choice.index] == "tool_calls" and choice.finish_reason in (
+                                None,
+                                "stop",
+                            ):
+                                choice.finish_reason = "tool_calls"
                     # Record per-chunk PCM byte count + arrival timestamp for
                     # audio_underrun_s / audio_continuity_ok_total at finalize.
-                    if req_state is not None and req_state.request_arrival_ts > 0:
-                        chunk_bytes = audio_chunk_pcm_bytes(omni_res)
-                        if chunk_bytes > 0:
-                            req_state.audio_chunk_arrivals_s.append(max(now_ts - req_state.request_arrival_ts, 0.0))
-                            req_state.audio_chunk_bytes.append(chunk_bytes)
-                            if req_state.audio_sample_rate is None:
-                                req_state.audio_sample_rate = audio_chunk_sample_rate(omni_res)
+                    if req_state is not None and req_state.request_arrival_ts > 0 and chunk_bytes > 0:
+                        req_state.audio_chunk_arrivals_s.append(max(now_ts - req_state.request_arrival_ts, 0.0))
+                        req_state.audio_chunk_bytes.append(chunk_bytes)
+                        if req_state.audio_sample_rate is None:
+                            req_state.audio_sample_rate = audio_chunk_sample_rate(omni_res)
                     chunk = OmniChatCompletionStreamResponse(
                         id=request_id,
                         object=chunk_object_type,
@@ -2396,6 +2632,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             stream_choice.finish_reason = None
                         else:
                             stop_reason_emitted[stream_choice.index] = True
+                            if text_finish_reason[stream_choice.index] == "length":
+                                stream_choice.finish_reason = "length"
+                            elif text_finish_reason[
+                                stream_choice.index
+                            ] == "tool_calls" and stream_choice.finish_reason in (None, "stop"):
+                                stream_choice.finish_reason = "tool_calls"
                         choices_data.append(stream_choice)
                     chunk = OmniChatCompletionStreamResponse(
                         id=request_id,
@@ -2424,7 +2666,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     stop_choice = ChatCompletionResponseStreamChoice(
                         index=i,
                         delta=DeltaMessage(),
-                        finish_reason="length" if text_limit_reached[i] else "stop",
+                        finish_reason=(
+                            text_finish_reason[i] if text_finish_reason[i] in ("length", "tool_calls") else "stop"
+                        ),
                     )
                     stop_chunk = OmniChatCompletionStreamResponse(
                         id=request_id,
@@ -2569,6 +2813,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         # merge them into the matching text choice after the loop instead
         # of appending duplicate-index choices (#7376).
         pending_audio_choices: list[OmniChatCompletionResponseChoice] = []
+        skipped_audio_indexes: set[int] = set()
 
         # Build requested modalities set for filtering
         requested_modalities = (
@@ -2619,7 +2864,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         )
                     ]
             elif omni_outputs.final_output_type == "audio":
-                audio_data = self._create_audio_choice(omni_outputs, role, request, stream=False)
+                # Audio may arrive before the corresponding text/tool result.
+                active_audio = []
+                for output in omni_outputs.outputs:
+                    if (getattr(output, "multimodal_output", None) or {}).get("skip_generation") is True:
+                        skipped_audio_indexes.add(output.index)
+                    else:
+                        active_audio.append(output)
+                if len(active_audio) != len(omni_outputs.outputs):
+                    if not active_audio:
+                        continue
+                    omni_outputs = replace(omni_outputs, outputs=active_audio)
+                audio_data, _ = self._create_audio_choice(omni_outputs, role, request, stream=False)
                 if isinstance(audio_data, ErrorResponse):
                     return audio_data
                 pending_audio_choices.extend(audio_data)
@@ -2642,6 +2898,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     response_metrics.update(extra)
             choices.extend(choices_data)
 
+        if skipped_audio_indexes and skipped_audio_indexes.difference(
+            choice.index for choice in choices if choice.message.content or choice.message.tool_calls
+        ):
+            return self._create_error_response("Audio generation completed but no audio was produced.")
         if pending_audio_choices:
             choices = self._merge_audio_choices(choices, pending_audio_choices)
 
@@ -2722,12 +2982,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             out_logprobs = output.logprobs
             tool_call_info = None
 
-            if request.logprobs and request.top_logprobs is not None:
+            if request.logprobs:
                 assert out_logprobs is not None, "Did not output logprobs"
                 logprobs = self._create_chat_logprobs(
                     token_ids=token_ids,
                     top_logprobs=out_logprobs,
                     num_output_top_logprobs=request.top_logprobs,
+                    logprob_token_ids=request.logprob_token_ids,
                     tokenizer=tokenizer,
                     return_as_token_id=request.return_tokens_as_token_ids,
                 )
@@ -2783,6 +3044,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         else (output.finish_reason if output.finish_reason else "stop")
                     ),
                     stop_reason=output.stop_reason,
+                    weight_versions=(
+                        getattr(output, "weight_versions", None) if request.return_weight_versions else None
+                    ),
                 )
                 choices.append(choice_data)
                 continue
@@ -2823,7 +3087,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     ],
                 )
 
-            elif request.tool_choice and request.tool_choice == "required":
+            elif request.tool_choice == "required" and self._tool_parser_supports_required_and_named():
                 tool_call_class = MistralToolCall if isinstance(tokenizer, MistralTokenizer) else ToolCall
 
                 # the fields of FunctionDefinition are a superset of the
@@ -2861,11 +3125,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             elif not request.tool_choice or request.tool_choice == "none":
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 
-            # handle when there are tools and tool choice is auto
             elif (
                 request.tools
-                and (request.tool_choice == "auto" or request.tool_choice is None)
-                and self.enable_auto_tools
+                and (
+                    ((request.tool_choice == "auto" or request.tool_choice is None) and self.enable_auto_tools)
+                    or (request.tool_choice == "required" and not self._tool_parser_supports_required_and_named())
+                )
                 and self.parser_cls is not None
                 and self.parser_cls.tool_parser_cls is not None
             ):
@@ -2920,6 +3185,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 ),
                 stop_reason=output.stop_reason,
                 token_ids=(as_list(output.token_ids) if request.return_token_ids else None),
+                weight_versions=(getattr(output, "weight_versions", None) if request.return_weight_versions else None),
             )
             choices.append(choice_data)
 
@@ -2989,115 +3255,156 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         return choices
 
     def _create_audio_choice(
-        self, omni_outputs: OmniRequestOutput, role: str, request: ChatCompletionRequest, stream: bool = False
-    ) -> list[ChatCompletionResponseChoice] | list[ChatCompletionResponseStreamChoice] | ErrorResponse:
+        self,
+        omni_outputs: OmniRequestOutput,
+        role: str,
+        request: ChatCompletionRequest,
+        stream: bool = False,
+        wav_header_sent: set[int] | None = None,
+    ) -> tuple[
+        list[ChatCompletionResponseChoice] | list[ChatCompletionResponseStreamChoice] | ErrorResponse,
+        set[int],
+    ]:
+        """Encode each audio choice and report the indices whose WAV header was emitted."""
         choices: list[ChatCompletionResponseChoice] = []
-        final_res = omni_outputs
-        # OMNI: Access multimodal_output from CompletionOutput (outputs[0]), not from RequestOutput
+        stream_choices: list[ChatCompletionResponseStreamChoice] = []
+        header_emitted_indices: set[int] = set()
+        if wav_header_sent is None:
+            wav_header_sent = set()
+        # OMNI: Access multimodal_output from each CompletionOutput, not from RequestOutput
         # Reference: examples/offline_inference/qwen3_omni/end2end.py line 421
         # The attribute is attached dynamically when stage audio arrives; fall
         # back to the no-audio error response instead of an AttributeError 500
         # when the pipeline produced no audio for this request.
-        mm_output = getattr(final_res.outputs[0], "multimodal_output", None) or {}
-        audio_data = mm_output.get("audio")
-        if isinstance(audio_data, list):
-            if not audio_data:
-                audio_tensor = None
-            elif stream:
-                audio_tensor = audio_data[-1]
+        for output in omni_outputs.outputs:
+            mm_output = getattr(output, "multimodal_output", None) or {}
+            # Waveform producers use (..., channels, samples). A producer using
+            # (..., samples, channels) must declare it, since e.g. (2, 1) can
+            # represent either a stereo frame or two mono samples.
+            audio_layout = mm_output.get("audio_layout", "channels_first")
+            if audio_layout not in ("channels_first", "channels_last"):
+                return self._create_error_response(f"Invalid audio layout '{audio_layout}'."), set()
+            audio_data = mm_output.get("audio")
+            if isinstance(audio_data, list):
+                if not audio_data:
+                    audio_tensor = None
+                elif stream:
+                    audio_tensor = audio_data[-1]
+                else:
+                    time_axis = -2 if audio_layout == "channels_last" and audio_data[0].ndim > 1 else -1
+                    audio_tensor = torch.cat(audio_data, dim=time_axis)
             else:
-                audio_tensor = torch.cat(audio_data, dim=-1)
-        else:
-            audio_tensor = audio_data
-        if audio_tensor is None:
-            if not stream:
-                return self._create_error_response("Audio generation completed but no audio was produced.")
-            # A streamed message can legitimately carry no waveform: the talker
-            # may emit an empty speech segment, and Stage 2 then reports the
-            # chunk with metadata only. Emit an empty audio delta so the
-            # caller's finish_reason bookkeeping still runs and the stream
-            # terminates normally instead of raising mid-generation.
-            return [
-                ChatCompletionResponseStreamChoice(
-                    index=output.index,
-                    delta=DeltaMessage(role=role, content=""),
-                    logprobs=None,
-                    finish_reason=output.finish_reason,
-                    stop_reason=output.stop_reason,
-                    token_ids=(as_list(output.token_ids) if request.return_token_ids else None),
+                audio_tensor = audio_data
+            if audio_tensor is None or audio_tensor.numel() == 0:
+                if not stream:
+                    return self._create_error_response("Audio generation completed but no audio was produced."), set()
+                # Metadata-only and zero-size waveforms must not consume this
+                # choice's WAV header, but still participate in finish handling.
+                stream_choices.append(
+                    ChatCompletionResponseStreamChoice(
+                        index=output.index,
+                        delta=DeltaMessage(role=role, content=""),
+                        logprobs=None,
+                        finish_reason=output.finish_reason,
+                        stop_reason=output.stop_reason,
+                        token_ids=(as_list(output.token_ids) if request.return_token_ids else None),
+                    )
                 )
-                for output in final_res.outputs
-            ]
-        audio_tensor = audio_tensor.detach().cpu().float().numpy()
+                continue
+            audio_tensor = audio_tensor.detach().cpu().float().numpy()
 
-        # Ensure audio is 1D (flatten if needed)
-        if audio_tensor.ndim > 1:
-            audio_tensor = audio_tensor.flatten()
+            # Remove singleton batch axes, then the channels-first mono axis.
+            # A channels-last first axis is time and may contain just one frame.
+            while audio_tensor.ndim > 2 and audio_tensor.shape[0] == 1:
+                audio_tensor = audio_tensor.squeeze(axis=0)
+            if audio_layout == "channels_first" and audio_tensor.ndim == 2 and audio_tensor.shape[0] == 1:
+                audio_tensor = audio_tensor.squeeze(axis=0)
 
-        # Prefer the talker-reported sample rate when present. Qwen3-Omni
-        # omits "sr" and runs at 24kHz; Ming-flash-omni surfaces a 44.1kHz
-        # AudioVAE rate via multimodal_output["sr"].
-        sr_raw = mm_output.get("sr")
-        if isinstance(sr_raw, (list, tuple)):
-            sr_raw = next((item for item in sr_raw if item is not None), None)
-        if sr_raw is None:
-            sample_rate = 24000
-        elif hasattr(sr_raw, "item"):
-            sample_rate = int(sr_raw.item())
-        else:
-            sample_rate = int(sr_raw)
+            # Prefer the talker-reported sample rate when present. Qwen3-Omni
+            # omits "sr" and runs at 24kHz; Ming-flash-omni surfaces a 44.1kHz
+            # AudioVAE rate via multimodal_output["sr"].
+            sr_raw = mm_output.get("sr")
+            if isinstance(sr_raw, (list, tuple)):
+                sr_raw = next((item for item in sr_raw if item is not None), None)
+            if sr_raw is None:
+                sample_rate = 24000
+            elif hasattr(sr_raw, "item"):
+                sample_rate = int(sr_raw.item())
+            else:
+                sample_rate = int(sr_raw)
 
-        audio_format = self._resolve_audio_format(request)
-        if isinstance(audio_format, ErrorResponse):
-            return audio_format
+            audio_format = self._resolve_audio_format(request)
+            if isinstance(audio_format, ErrorResponse):
+                return audio_format, set()
 
-        audio_obj = CreateAudio(
-            audio_tensor=audio_tensor,
-            sample_rate=sample_rate,
-            response_format=audio_format,
-            speed=1.0,
-            base64_encode=True,
-        )
+            stream_wav = stream and audio_format == "wav"
+            audio_request = CreateAudio(
+                audio_tensor=audio_tensor,
+                audio_layout=audio_layout,
+                sample_rate=sample_rate,
+                response_format="pcm" if stream_wav else audio_format,
+                speed=1.0,
+                base64_encode=not stream_wav,
+            )
+            audio_response: AudioResponse = self.create_audio(audio_request)
 
-        audio_response: AudioResponse = self.create_audio(audio_obj)
-        audio_base64 = audio_response.audio_data
+            if stream_wav:
+                # Stream a separate WAV file for each choice. Empty PCM must
+                # leave that choice's header available for its first waveform.
+                pcm_bytes = audio_response.audio_data
+                assert isinstance(pcm_bytes, bytes)
+                if pcm_bytes and output.index not in wav_header_sent:
+                    audio_metadata = audio_response.audio_metadata
+                    assert audio_metadata is not None
+                    pcm_bytes = (
+                        create_wav_header(
+                            sample_rate=audio_metadata.sample_rate_hz,
+                            num_channels=audio_metadata.channels,
+                            bits_per_sample=16,
+                        )
+                        + pcm_bytes
+                    )
+                    header_emitted_indices.add(output.index)
+                audio_base64 = base64.b64encode(pcm_bytes).decode("utf-8")
+                if audio_response.audio_metadata is not None:
+                    audio_response.audio_metadata = audio_response.audio_metadata.model_copy(update={"format": "wav"})
+            else:
+                encoded_audio = audio_response.audio_data
+                assert isinstance(encoded_audio, str)
+                audio_base64 = encoded_audio
 
-        # Generate unique ID for the audio
-        audio_id = f"audio-{uuid.uuid4().hex[:16]}"
-
-        # Set expiration time (e.g., 24 hours from now) as Unix timestamp
-        expires_at = int((datetime.now(timezone.utc) + timedelta(hours=24)).timestamp())
-
-        # Create OpenAIChatCompletionAudio object with all required fields
-        audio_obj = OpenAIChatCompletionAudio(
-            id=audio_id,
-            data=audio_base64,
-            expires_at=expires_at,
-            transcript="",  # Empty transcript if not available
-        )
-
-        for output in final_res.outputs:
             if stream:
-                choice_data = OmniChatCompletionResponseStreamChoice(
-                    index=output.index,
-                    delta=DeltaMessage(role=role, content=audio_base64),
-                    audio_metadata=audio_response.audio_metadata,
-                    logprobs=None,
-                    finish_reason=output.finish_reason,
-                    stop_reason=output.stop_reason,
-                    token_ids=(as_list(output.token_ids) if request.return_token_ids else None),
+                stream_choices.append(
+                    OmniChatCompletionResponseStreamChoice(
+                        index=output.index,
+                        delta=DeltaMessage(role=role, content=audio_base64),
+                        audio_metadata=audio_response.audio_metadata,
+                        logprobs=None,
+                        finish_reason=output.finish_reason,
+                        stop_reason=output.stop_reason,
+                        token_ids=(as_list(output.token_ids) if request.return_token_ids else None),
+                    )
                 )
             else:
-                choice_data = OmniChatCompletionResponseChoice(
-                    index=output.index,
-                    message=ChatMessage(role=role, audio=audio_obj),
-                    audio_metadata=audio_response.audio_metadata,
-                    logprobs=None,
-                    finish_reason="stop",
-                    stop_reason=output.stop_reason,
+                audio_obj = OpenAIChatCompletionAudio(
+                    id=f"audio-{uuid.uuid4().hex[:16]}",
+                    data=audio_base64,
+                    expires_at=int((datetime.now(timezone.utc) + timedelta(hours=24)).timestamp()),
+                    transcript="",
                 )
-            choices.append(choice_data)
-        return choices
+                choices.append(
+                    OmniChatCompletionResponseChoice(
+                        index=output.index,
+                        message=ChatMessage(role=role, audio=audio_obj),
+                        audio_metadata=audio_response.audio_metadata,
+                        logprobs=None,
+                        finish_reason="stop",
+                        stop_reason=output.stop_reason,
+                    )
+                )
+        if stream:
+            return stream_choices, header_emitted_indices
+        return choices, header_emitted_indices
 
     def _create_image_choice(
         self, omni_outputs: OmniRequestOutput, role: str, request: ChatCompletionRequest, stream: bool = False
@@ -3165,11 +3472,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         # Convert images to base64
         image_contents = []
+        output_compression = request.output_compression if isinstance(request, OmniChatCompletionRequest) else None
         for img in images:
-            with BytesIO() as buffer:
-                img.save(buffer, format="PNG")
-                img_bytes = buffer.getvalue()
-            img_base64 = base64.b64encode(img_bytes).decode("utf-8")
+            img_base64 = encode_image_base64(img, output_compression=output_compression)
             image_contents.append(
                 {
                     "type": "image_url",
@@ -3232,11 +3537,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         width = gen_params.width
         seed = gen_params.seed
         generator_device = gen_params.generator_device
-        num_outputs_per_prompt = gen_params.num_outputs_per_prompt
+        num_outputs_per_prompt = extra_body.get("num_outputs_per_prompt")
         num_inference_steps = extra_body.get("num_inference_steps")
         quality = extra_body.get("quality")
         guidance_scale = extra_body.get("guidance_scale")
-        true_cfg_scale = extra_body.get("true_cfg_scale") or extra_body.get("cfg_scale")
+        true_cfg_scale = extra_body.get("true_cfg_scale", extra_body.get("cfg_scale"))
         negative_prompt = extra_body.get("negative_prompt")
         num_frames = extra_body.get("num_frames")
         guidance_scale_2 = extra_body.get("guidance_scale_2")
@@ -3363,16 +3668,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             mm_processor_kwargs["target_w"] = width
         if seed is not None and engine_prompt_data is not None:
             mm_processor_kwargs["vae_generator_seed"] = int(seed)
-        if mm_processor_kwargs:
-            engine_prompt["mm_processor_kwargs"] = mm_processor_kwargs
+        # Always pass the output modalities to the MM processor, as the chat
+        # image-generation path does, so model-specific processors (e.g.
+        # Ming-Image) can detect image-generation requests and apply their
+        # image-generation template. This must not depend on size or seed:
+        # /v1/images/generations without ``size`` and /v1/images/edits with
+        # ``size=auto`` carry neither.
+        mm_processor_kwargs["modalities"] = list(modalities)
+        engine_prompt["mm_processor_kwargs"] = mm_processor_kwargs
         if engine_prompt_data is not None:
             engine_prompt["multi_modal_data"] = engine_prompt_data
 
-        comprehension_idx = None
-        for idx, stage in enumerate(stage_configs):
-            if getattr(stage, "is_comprehension", False):
-                comprehension_idx = idx
-                break
+        comprehension_idx = self._find_comprehension_stage_index(stage_configs)
 
         sampling_params_list = build_stage_sampling_params_list(
             stage_configs,
@@ -3388,6 +3695,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             if stage_type == "llm" and ar_stop_token_ids is not None:
                 setattr(default_stage_params, "stop_token_ids", ar_stop_token_ids)
 
+            # A prompt-grid budget (below) is request-specific; the builder
+            # cap later in this iteration only applies when it did not fire.
+            ar_budget_applied = False
             if stage_type == "llm" and idx == 0 and ar_prompt_info is not None:
                 if should_init_extra_args_for_non_diffusion_stages(model_class_name):
                     extra_args = getattr(default_stage_params, "extra_args", None)
@@ -3407,6 +3717,21 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 ar_grid_budget = ar_grid_max_tokens(ar_width, ar_height)
                 if ar_grid_budget is not None and hasattr(default_stage_params, "max_tokens"):
                     default_stage_params.max_tokens = ar_grid_budget
+                    ar_budget_applied = True
+
+            # GLM-Image-style AR stages stop at the grid's exact token budget
+            # instead of running every request to the deploy-YAML max_tokens
+            # ceiling (see _cap_ar_stage_max_tokens). Skipped when the
+            # prompt-grid budget above already set one.
+            if not ar_budget_applied:
+                self._cap_ar_stage_max_tokens(
+                    engine,
+                    sampling_params_list,
+                    idx if stage_type == "llm" and idx == 0 else None,
+                    height,
+                    width,
+                    is_i2i=bool(reference_images),
+                )
 
             if (
                 comprehension_idx is not None
@@ -3448,13 +3773,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     self._get_diffusion_extra_body_params(),
                     extra_body,
                 )
-                if lora_body and isinstance(lora_body, dict):
+                if lora_body and isinstance(lora_body, (dict, list)):
                     try:
-                        lora_req, lora_scale = parse_lora_request(lora_body)
-                        if lora_req is not None:
-                            default_stage_params.lora_request = lora_req
-                            if lora_scale is not None:
-                                default_stage_params.lora_scale = lora_scale
+                        lora_reqs, lora_scales = parse_lora_requests(lora_body)
+                        if lora_reqs and lora_scales is not None:
+                            default_stage_params.lora_request = lora_reqs
+                            default_stage_params.lora_scale = lora_scales
                     except Exception as e:  # pragma: no cover - safeguard
                         logger.warning("Failed to parse LoRA request: %s", e)
             elif stage_type == "llm" and idx > 0 and is_image_generation_stage(stage_cfg):
@@ -3479,12 +3803,42 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         return engine_prompt, sampling_params_list
 
+    @staticmethod
+    def _snapshot_edit_reference(image: Image.Image) -> Image.Image:
+        """Detach the current frame with the same pixels and metadata as the edit PNG."""
+        image.load()
+        # Saving a single PNG drops JPEG density and WebP animation metadata.
+        # Pillow also populates the animation fields for single-frame WebP.
+        if image.mode in ("L", "LA", "RGB", "RGBA") and image.info.keys() <= {
+            "jfif",
+            "jfif_version",
+            "jfif_unit",
+            "jfif_density",
+            "dpi",
+            "loop",
+            "background",
+            "timestamp",
+            "duration",
+        }:
+            frame = image.copy()
+            frame.info.clear()
+            frame.format = "PNG"
+            return frame
+
+        # Let Pillow handle palette depths, transparency, profiles and uncommon modes.
+        with BytesIO() as buffer:
+            image.save(buffer, format="PNG", compress_level=0)
+            buffer.seek(0)
+            frame = open_image(buffer)
+            frame.load()
+            return frame
+
     def _prepare_diffusion_image_request(
         self,
         *,
         prompt: str,
         extra_body: dict[str, Any] | None = None,
-        reference_images: list[str] | None = None,
+        reference_images: Sequence[str | Image.Image] | None = None,
     ) -> tuple[Any, OmniTextPrompt, OmniDiffusionSamplingParams, list[Image.Image]] | ErrorResponse:
         if extra_body is None:
             extra_body = {}
@@ -3498,30 +3852,36 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         seed = extra_body.get("seed")
         generator_device = extra_body.get("generator_device")
         negative_prompt = extra_body.get("negative_prompt")
-        num_outputs_per_prompt = extra_body.get("num_outputs_per_prompt", 1)
         lora_body = extra_body.get("lora")
 
         pil_images: list[Image.Image] = []
-        for img_b64 in reference_images:
+        for reference in reference_images:
+            if isinstance(reference, Image.Image):
+                pil_images.append(self._snapshot_edit_reference(reference))
+                continue
             try:
-                img_bytes = base64.b64decode(img_b64)
+                img_bytes = base64.b64decode(reference)
                 pil_images.append(open_image(BytesIO(img_bytes)))
             except Exception as e:
                 logger.warning("Failed to decode reference image: %s", e)
 
-        gen_params = OmniDiffusionSamplingParams(
-            height=height,
-            width=width,
-            num_outputs_per_prompt=num_outputs_per_prompt,
-            seed=seed,
-        )
+        stage_configs = getattr(engine, "stage_configs", None) or []
+        if len(stage_configs) > 1:
+            # Multi-stage requests merge explicit fields into each stage's own defaults.
+            gen_params = OmniDiffusionSamplingParams()
+        else:
+            gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine))
         self._set_if_supported(
             gen_params,
+            height=height,
+            width=width,
+            seed=seed,
+            num_outputs_per_prompt=extra_body.get("num_outputs_per_prompt"),
             generator_device=generator_device,
             quality=extra_body.get("quality"),
             num_inference_steps=extra_body.get("num_inference_steps"),
             guidance_scale=extra_body.get("guidance_scale"),
-            true_cfg_scale=extra_body.get("true_cfg_scale") or extra_body.get("cfg_scale"),
+            true_cfg_scale=extra_body.get("true_cfg_scale", extra_body.get("cfg_scale")),
             num_frames=extra_body.get("num_frames"),
             guidance_scale_2=extra_body.get("guidance_scale_2"),
             layers=extra_body.get("layers"),
@@ -3530,13 +3890,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             sigmas=extra_body.get("sigmas"),
         )
 
-        if lora_body and isinstance(lora_body, dict):
+        if lora_body and isinstance(lora_body, (dict, list)):
             try:
-                lora_req, lora_scale = parse_lora_request(lora_body)
-                if lora_req is not None:
-                    gen_params.lora_request = lora_req
-                    if lora_scale is not None:
-                        gen_params.lora_scale = lora_scale
+                lora_reqs, lora_scales = parse_lora_requests(lora_body)
+                if lora_reqs and lora_scales is not None:
+                    gen_params.lora_request = lora_reqs
+                    gen_params.lora_scale = lora_scales
             except Exception as e:  # pragma: no cover - safeguard
                 logger.warning("Failed to parse LoRA request: %s", e)
 
@@ -3571,7 +3930,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         *,
         prompt: str,
         extra_body: dict[str, Any] | None = None,
-        reference_images: list[str] | None = None,
+        reference_images: Sequence[str | Image.Image] | None = None,
         request_id: str | None = None,
         arrival_time: float | None = None,
         stream: bool = False,
@@ -3861,7 +4220,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             if seed is None:
                 seed = getattr(request, "seed", None)
             negative_prompt = extra_body.get("negative_prompt")
-            num_outputs_per_prompt = extra_body.get("num_outputs_per_prompt", 1)
 
             # Text-to-video parameters (ref: text_to_video.py)
             num_frames = extra_body.get("num_frames")
@@ -3906,42 +4264,60 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             )
             if negative_prompt is not None:
                 gen_prompt["negative_prompt"] = negative_prompt
-            gen_params = OmniDiffusionSamplingParams(
-                height=height,
-                width=width,
-                num_outputs_per_prompt=num_outputs_per_prompt,
-                seed=seed,
+            diffusion_engine = cast(AsyncOmni, self._diffusion_engine)
+            stage_configs = list(getattr(diffusion_engine, "stage_configs", []) or [])
+            default_sampling_params_list = get_default_sampling_params_list(diffusion_engine)
+            sampling_params_list = build_stage_sampling_params_list(
+                stage_configs,
+                default_sampling_params_list,
+                diffusion_params=OmniDiffusionSamplingParams(),
             )
+            if not sampling_params_list:
+                sampling_params_list = [resolve_diffusion_sampling_params(default_sampling_params_list)]
+            for gen_params in sampling_params_list:
+                if not isinstance(gen_params, OmniDiffusionSamplingParams):
+                    continue
+                self._set_if_supported(
+                    gen_params,
+                    height=height,
+                    width=width,
+                    num_outputs_per_prompt=extra_body.get("num_outputs_per_prompt"),
+                    seed=seed,
+                )
 
-            # Only override defaults when the user explicitly provides values
-            if num_inference_steps is not None:
-                gen_params.num_inference_steps = num_inference_steps
-            if quality is not None:
-                gen_params.quality = quality
-            if guidance_scale is not None:
-                gen_params.guidance_scale = guidance_scale
-            if true_cfg_scale is not None:
-                gen_params.true_cfg_scale = true_cfg_scale
-            apply_normalized_diffusion_request_extra_args(gen_params, normalized_extra_args)
-            if num_frames is not None:
-                gen_params.num_frames = num_frames
-            if guidance_scale_2 is not None:
-                gen_params.guidance_scale_2 = guidance_scale_2
-            if layers is not None:
-                gen_params.layers = layers
-            if resolution is not None:
-                gen_params.resolution = resolution
+                # Only override defaults when the user explicitly provides values
+                if num_inference_steps is not None:
+                    gen_params.num_inference_steps = num_inference_steps
+                if quality is not None:
+                    gen_params.quality = quality
+                if guidance_scale is not None:
+                    gen_params.guidance_scale = guidance_scale
+                if true_cfg_scale is not None:
+                    gen_params.true_cfg_scale = true_cfg_scale
+                apply_normalized_diffusion_request_extra_args(gen_params, normalized_extra_args)
+                if num_frames is not None:
+                    gen_params.num_frames = num_frames
+                if guidance_scale_2 is not None:
+                    gen_params.guidance_scale_2 = guidance_scale_2
+                if layers is not None:
+                    gen_params.layers = layers
+                if resolution is not None:
+                    gen_params.resolution = resolution
 
-            # Parse per-request LoRA.
-            if lora_body and isinstance(lora_body, dict):
-                try:
-                    lora_req, lora_scale = parse_lora_request(lora_body)
-                    if lora_req is not None:
-                        gen_params.lora_request = lora_req
-                        if lora_scale is not None:
-                            gen_params.lora_scale = lora_scale
-                except Exception as exc:  # pragma: no cover - safeguard
-                    logger.warning("Failed to parse LoRA request: %s", exc)
+                # Parse per-request LoRA.
+                if lora_body and isinstance(lora_body, (dict, list)):
+                    try:
+                        lora_reqs, lora_scales = parse_lora_requests(lora_body)
+                        if lora_reqs and lora_scales is not None:
+                            gen_params.lora_request = lora_reqs
+                            gen_params.lora_scale = lora_scales
+                    except Exception as exc:  # pragma: no cover - safeguard
+                        logger.warning("Failed to parse LoRA request: %s", exc)
+
+                if reference_videos:
+                    gen_params.extra_args["video_path"] = reference_videos[0]
+                if reference_audios:
+                    gen_params.extra_args["audio_path"] = reference_audios[0]
 
             # Route text modality for single-stage diffusion (img2text / text2text)
             requested_modalities = extra_body.get("modalities") or []
@@ -3971,33 +4347,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             "and send multiple images in the user message content.",
                             status_code=400,
                         )
-
-            if reference_videos:
-                gen_params.extra_args["video_path"] = reference_videos[0]
-            if reference_audios:
-                gen_params.extra_args["audio_path"] = reference_audios[0]
-
-            # Generate image or audio via AsyncOmni
-            diffusion_engine = cast(AsyncOmni, self._diffusion_engine)
-            stage_configs = list(getattr(diffusion_engine, "stage_configs", []) or [])
-            default_sampling_params_list = get_default_sampling_params_list(diffusion_engine)
-            sampling_params_list = build_stage_sampling_params_list(
-                stage_configs,
-                default_sampling_params_list,
-                diffusion_params=gen_params,
-                replace_diffusion_params=True,
-            )
-            for index, (stage_config, sampling_params) in enumerate(zip(stage_configs, sampling_params_list)):
-                if get_stage_type(stage_config) != "diffusion" or index >= len(default_sampling_params_list):
-                    continue
-                default_extra_args = getattr(default_sampling_params_list[index], "extra_args", None)
-                if default_extra_args:
-                    sampling_params.extra_args = {
-                        **default_extra_args,
-                        **(getattr(sampling_params, "extra_args", None) or {}),
-                    }
-            if not sampling_params_list:
-                sampling_params_list = [gen_params]
 
             result = None
             async for output in diffusion_engine.generate(
@@ -4116,10 +4465,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     else:
                         flat_images.append(item)
 
+                output_compression = (
+                    request.output_compression if isinstance(request, OmniChatCompletionRequest) else None
+                )
                 for img in flat_images:
-                    with BytesIO() as buffer:
-                        img.save(buffer, format="PNG")
-                        img_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+                    img_base64 = encode_image_base64(img, output_compression=output_compression)
                     image_contents.append(
                         {
                             "type": "image_url",

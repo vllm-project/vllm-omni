@@ -19,6 +19,7 @@ from vllm.sampling_params import SamplingParams
 
 from tests.helpers.serving_chat import build_serving_chat
 from vllm_omni.entrypoints.openai.stage_params import to_sampling_params_list
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -212,6 +213,94 @@ def test_duplicate_extras_return_the_same_bad_request_before_dispatch(
     pure_dispatch.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("diffusion_mode", "request_kwargs", "fields"),
+    [
+        (True, {"num_inference_steps": 100000, "extra_body": {"seed": 2**70}}, ("num_inference_steps", "seed")),
+        (False, {"num_inference_steps": 100000, "extra_body": {"seed": 2**70}}, ("num_inference_steps", "seed")),
+        (
+            False,
+            {"sampling_params_list": [{}, {"num_inference_steps": 100000, "seed": 2**70}]},
+            ("num_inference_steps", "seed"),
+        ),
+        (False, {"sampling_params_list": [{}, {"num_outputs_per_prompt": None}]}, ("num_outputs_per_prompt",)),
+    ],
+    ids=["pure", "mixed", "mixed-stage-params", "mixed-stage-null"],
+)
+def test_out_of_range_common_args_return_bad_request_before_dispatch(
+    mock_engine_client,
+    mocker: MockerFixture,
+    diffusion_mode: bool,
+    request_kwargs: dict[str, Any],
+    fields: tuple[str, ...],
+):
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    serving_chat._diffusion_mode = diffusion_mode
+    serving_chat._diffusion_extra_body_params = frozenset()
+    mock_engine_client.stage_configs = [SimpleNamespace(stage_type="llm"), SimpleNamespace(stage_type="diffusion")]
+    if diffusion_mode:
+        serving_chat.engine_client = None
+    check_model = mocker.patch.object(serving_chat, "_check_model", new=mocker.AsyncMock())
+    pure_dispatch = mocker.patch.object(
+        serving_chat,
+        "_create_diffusion_chat_completion",
+        new=mocker.AsyncMock(),
+    )
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[],
+        modalities=["image"],
+        **request_kwargs,
+    )
+
+    response = asyncio.run(serving_chat._create_chat_completion(request))
+
+    assert response.error.code == 400
+    for name in fields:
+        assert name in response.error.message
+    check_model.assert_not_awaited()
+    pure_dispatch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("sampling_params_list", [1, True, None])
+def test_mixed_chat_rejects_non_list_sampling_params_list(
+    mock_engine_client, mocker: MockerFixture, sampling_params_list: object
+):
+    mock_engine_client.stage_configs = [
+        SimpleNamespace(stage_type="llm", is_comprehension=True),
+        SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+    ]
+    mock_engine_client.errored = False
+    mock_engine_client.renderer = SimpleNamespace(get_tokenizer=lambda: object(), tokenizer=None)
+    serving_chat = build_serving_chat(
+        engine_client=mock_engine_client,
+        models=SimpleNamespace(model_name=lambda _: "test"),
+        online_renderer=SimpleNamespace(validate_chat_template=lambda **_: None),
+        trust_request_chat_template=True,
+    )
+    serving_chat._diffusion_extra_body_params = frozenset()
+    mocker.patch.multiple(
+        serving_chat,
+        _check_model=mocker.AsyncMock(return_value=None),
+        _maybe_get_adapters=mocker.Mock(return_value=None),
+        _effective_chat_template_kwargs=mocker.Mock(return_value={}),
+        _preprocess_chat=mocker.AsyncMock(return_value=([], [{"prompt": "raw"}])),
+        _base_request_id=mocker.Mock(return_value="test"),
+        _log_inputs=mocker.Mock(),
+    )
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[{"role": "user", "content": "prompt"}],
+        sampling_params_list=sampling_params_list,
+    )
+
+    response = asyncio.run(serving_chat._create_chat_completion(request))
+
+    assert response.error.code == 400
+    assert response.error.message == "sampling_params_list must be a list."
+    mock_engine_client.generate.assert_not_called()
+
+
 def test_pure_consumer_preserves_defaults_and_separate_cfg_owners(mock_engine_client, mocker: MockerFixture):
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
@@ -265,7 +354,32 @@ def test_pure_consumer_preserves_defaults_and_separate_cfg_owners(mock_engine_cl
     assert response.error.message == "No output generated from AsyncOmni"
 
 
-def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_client, mocker: MockerFixture):
+@pytest.mark.parametrize(
+    ("seed_fields", "expected_seed"),
+    [
+        ({}, 52),
+        ({"seed": 0}, 0),
+        ({"seed": 42}, 42),
+        ({"extra_body": {"seed": 0, "extra_args": {"solver": "euler"}}}, 0),
+        ({"extra_body": {"seed": None, "extra_args": {"solver": "euler"}}}, 52),
+        ({"seed": 42, "sampling_params_list": [{}]}, 42),
+        ({"seed": 42, "sampling_params_list": [{}, {"num_inference_steps": 5}]}, 42),
+        ({"seed": 42, "sampling_params_list": [{}, {"seed": 0}]}, 0),
+    ],
+    ids=[
+        "omitted",
+        "zero",
+        "explicit",
+        "nested-zero",
+        "nested-null",
+        "omitted-stage",
+        "partial-stage",
+        "stage-override",
+    ],
+)
+def test_mixed_consumer_keeps_root_common_args_with_nested_extras(
+    mock_engine_client, mocker: MockerFixture, seed_fields, expected_seed
+):
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
     mock_engine_client.stage_configs = [
@@ -274,7 +388,7 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_cl
     ]
     mock_engine_client.default_sampling_params_list = [
         SamplingParams(),
-        OmniDiffusionSamplingParams(),
+        OmniDiffusionSamplingParams(seed=52),
     ]
     mock_engine_client.output_modalities = ["image"]
     mock_engine_client.errored = False
@@ -319,7 +433,7 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_cl
         num_inference_steps=7,
         size="768x512",
         negative_prompt="avoid blur",
-        extra_body={"extra_args": {"solver": "euler"}},
+        **{"extra_body": {"extra_args": {"solver": "euler"}}, **seed_fields},
     )
 
     assert asyncio.run(serving_chat._create_chat_completion(request)) == "done"
@@ -329,6 +443,8 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_cl
     diffusion_params = sampling_params_list[1]
     assert isinstance(diffusion_params, OmniDiffusionSamplingParams)
     assert diffusion_params.num_inference_steps == 7
+    assert diffusion_params.seed == expected_seed
+    assert mock_engine_client.default_sampling_params_list[1].seed == 52
     assert diffusion_params.quality is None
     assert (diffusion_params.height, diffusion_params.width) == (512, 768)
     assert diffusion_params.extra_args == {"solver": "euler"}
@@ -413,6 +529,7 @@ def mock_request(mocker: MockerFixture):
     request.stop_token_ids = None
     request.frequency_penalty = None
     request.presence_penalty = None
+    request.n = None
     # Must be real Python objects (not MagicMock) so the code's explicit-field
     # and extra_body checks work correctly.
     request.model_fields_set = set()
@@ -441,6 +558,7 @@ def test_openai_sampling_fields_contains_expected_fields():
         "stop_token_ids",
         "frequency_penalty",
         "presence_penalty",
+        "n",
     }
     assert OmniOpenAIServingChat._OPENAI_SAMPLING_FIELDS == expected_fields
 
@@ -546,6 +664,17 @@ def test_request_presence_penalty_overrides(mock_engine_client, mock_request):
     assert result[0].presence_penalty == 0.3
 
 
+def test_request_n_overrides(mock_engine_client, mock_request):
+    """Test that request n is forwarded to SamplingParams for parallel completions."""
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    mock_request.n = 3
+    mock_request.model_fields_set = {"n"}
+
+    result = serving_chat._build_sampling_params_list_from_request(mock_request)
+
+    assert result[0].n == 3
+
+
 def test_non_comprehension_stages_use_cloned_defaults(mock_engine_client, mock_request):
     """Test that non-comprehension stages always use cloned YAML defaults."""
     serving_chat = build_serving_chat(engine_client=mock_engine_client)
@@ -621,6 +750,36 @@ def test_request_sampling_overrides_preserve_deploy_defaults(mock_engine_client,
     result.stop_token_ids.append(999)
     assert defaults["stop"] == original.stop == ["<|end|>"]
     assert defaults["stop_token_ids"] == original.stop_token_ids == [2, 32000]
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        ({"logprobs": True}, 0),
+        ({"logprobs": True, "top_logprobs": 5}, 5),
+        ({"logprobs": False}, None),
+    ],
+)
+def test_chat_logprobs_only_override_comprehension_stage(mock_engine_client, options, expected):
+    _set_raw_sampling_defaults(mock_engine_client, {"logprobs": 2})
+    chat = build_serving_chat(engine_client=mock_engine_client)
+    request = ChatCompletionRequest(model="test", messages=[], **options)
+    params = chat._build_sampling_params_list_from_request(request)
+    assert params[0].logprobs == expected
+    assert params[1].logprobs is None
+    assert mock_engine_client.default_sampling_params_list[0].logprobs == 2
+
+
+def test_chat_selected_logprob_ids_and_prompt_cache_policy(mock_engine_client):
+    _set_raw_sampling_defaults(mock_engine_client, {})
+    chat = build_serving_chat(engine_client=mock_engine_client)
+    request = ChatCompletionRequest(
+        model="test", messages=[], logprobs=True, logprob_token_ids=[11, 12], prompt_logprobs=1
+    )
+    params = chat._build_sampling_params_list_from_request(request)[0]
+    assert params.logprob_token_ids == [11, 12]
+    assert params.prompt_logprobs == 1
+    assert params.skip_reading_prefix_cache
 
 
 def test_build_sampling_params_list_empty_stop_preserves_yaml(mock_engine_client, mock_request):
@@ -983,3 +1142,156 @@ def test_omitted_pooling_stage_keeps_parameter_type(mock_engine_client):
     assert result[1] is not default
     assert result[1].task == "token_classify"
     assert result[1].requires_token_ids is True
+
+
+@pytest.mark.parametrize(
+    "stage_count", [0, 1, 2], ids=["without-stage-configs", "single-stage", "pure-diffusion-multistage"]
+)
+@pytest.mark.parametrize("explicit", [False, True], ids=["inherit", "override-zero"])
+def test_diffusion_chat_inherits_engine_defaults(
+    mock_engine_client, mocker: MockerFixture, explicit: bool, stage_count: int
+) -> None:
+    defaults = [
+        OmniDiffusionSamplingParams(
+            num_inference_steps=50 - index,
+            guidance_scale=3.0 + index,
+            true_cfg_scale=2.0 + index,
+            seed=42 + index,
+            num_outputs_per_prompt=2 + index,
+            extra_args={"stage_default": index, "pipeline_option": "keep"},
+        )
+        for index in range(max(1, stage_count))
+    ]
+    captured: list[list[OmniDiffusionSamplingParams]] = []
+
+    async def generate(**kwargs):
+        captured.append(kwargs["sampling_params_list"])
+        if False:
+            yield None
+
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_model_name = "test"
+    server._diffusion_engine = SimpleNamespace(
+        stage_configs=[SimpleNamespace(stage_type="diffusion") for _ in range(stage_count)],
+        default_sampling_params_list=defaults,
+        generate=generate,
+    )
+    server._diffusion_mode = True
+    server._diffusion_extra_body_params = frozenset()
+    server._extract_diffusion_prompt_and_media = mocker.Mock(return_value=("cat", [], [], []))
+    for override in (explicit, False):
+        request = ChatCompletionRequest(
+            model="test",
+            messages=[],
+            modalities=["image"],
+            **(
+                {
+                    "guidance_scale": 0.0,
+                    "true_cfg_scale": 0.0,
+                    "seed": 0,
+                    "num_outputs_per_prompt": 1,
+                    "num_inference_steps": 4,
+                    "extra_args": {"pipeline_option": "override"},
+                }
+                if override
+                else {}
+            ),
+        )
+        asyncio.run(server._create_chat_completion(request))
+        assert len(captured[-1]) == len(defaults)
+        for index, (params, default) in enumerate(zip(captured[-1], defaults)):
+            assert params.guidance_scale == (0.0 if override else default.guidance_scale)
+            assert params.true_cfg_scale == (0.0 if override else default.true_cfg_scale)
+            assert params.num_inference_steps == (4 if override else default.num_inference_steps)
+            assert params.seed == (0 if override else default.seed)
+            assert params.num_outputs_per_prompt == (1 if override else default.num_outputs_per_prompt)
+            assert params.extra_args == {
+                "stage_default": index,
+                "pipeline_option": "override" if override else "keep",
+            }
+            params.extra_args["stage_default"] = "mutated"
+    for index, default in enumerate(defaults):
+        assert default.extra_args == {"stage_default": index, "pipeline_option": "keep"}
+
+
+def test_diffusion_chat_overrides_leave_non_diffusion_params_unchanged(
+    mock_engine_client, mocker: MockerFixture
+) -> None:
+    llm_defaults = SamplingParams(seed=7)
+    diffusion_defaults = OmniDiffusionSamplingParams(extra_args={"stage_default": "keep"})
+    captured: list[SamplingParams | OmniDiffusionSamplingParams] = []
+
+    async def generate(**kwargs):
+        captured.extend(kwargs["sampling_params_list"])
+        if False:
+            yield None
+
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_model_name = "test"
+    server._diffusion_engine = SimpleNamespace(
+        stage_configs=[SimpleNamespace(stage_type="llm"), SimpleNamespace(stage_type="diffusion")],
+        default_sampling_params_list=[llm_defaults, diffusion_defaults],
+        generate=generate,
+    )
+    server._extract_diffusion_prompt_and_media = mocker.Mock(
+        return_value=("cat", [], ["reference.mp4"], ["reference.wav"])
+    )
+    asyncio.run(
+        server._create_diffusion_chat_completion(
+            ChatCompletionRequest(model="test", messages=[]),
+            normalized_extra_args={"pipeline_option": "override"},
+            diffusion_request_args={"guidance_scale": 0.0, "seed": 0, "num_inference_steps": 4},
+        )
+    )
+    assert len(captured) == 2
+    assert captured[0].seed == 7
+    assert captured[0].extra_args is None
+    assert not hasattr(captured[0], "num_inference_steps")
+    assert captured[1].seed == 0
+    assert captured[1].guidance_scale == 0.0
+    assert captured[1].num_inference_steps == 4
+    assert captured[1].extra_args == {
+        "stage_default": "keep",
+        "pipeline_option": "override",
+        "video_path": "reference.mp4",
+        "audio_path": "reference.wav",
+    }
+    assert llm_defaults.extra_args is None
+    assert diffusion_defaults.extra_args == {"stage_default": "keep"}
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["inherit", "override-zero"])
+def test_multistage_diffusion_preserves_each_stage_defaults(
+    mock_engine_client, mocker: MockerFixture, explicit: bool
+) -> None:
+    diffusion_defaults = [
+        OmniDiffusionSamplingParams(guidance_scale=3.0, true_cfg_scale=2.0, seed=42, num_outputs_per_prompt=2),
+        OmniDiffusionSamplingParams(guidance_scale=7.0, true_cfg_scale=4.0, seed=43, num_outputs_per_prompt=3),
+    ]
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(stage_type="llm", is_comprehension=True),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[SamplingParams(seed=7), *diffusion_defaults],
+    )
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_engine = engine
+    mocker.patch.object(server, "_resolve_multistage_model_class_name", return_value=None)
+    extra_body = {"guidance_scale": 0.0, "true_cfg_scale": 0.0} if explicit else {}
+    _, _, request_params, _ = server._prepare_diffusion_image_request(prompt="cat", extra_body=extra_body)
+    _, params = server._build_multistage_generation_inputs(
+        engine=engine,
+        prompt="cat",
+        extra_body=extra_body,
+        reference_images=[],
+        gen_params=request_params,
+    )
+    assert params[0].seed == 7
+    for stage_params, default in zip(params[1:], diffusion_defaults):
+        assert stage_params.guidance_scale == (0.0 if explicit else default.guidance_scale)
+        assert stage_params.true_cfg_scale == (0.0 if explicit else default.true_cfg_scale)
+        assert stage_params.seed == default.seed
+        assert stage_params.num_outputs_per_prompt == default.num_outputs_per_prompt
+        assert stage_params is not default

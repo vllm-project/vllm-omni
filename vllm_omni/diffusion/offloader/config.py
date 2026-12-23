@@ -4,47 +4,34 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, TypeVar
+from typing import Any
 
-DIT_COMPONENT = "dit"
-TEXT_ENCODER_COMPONENT = "text_encoder"
-OFFLOAD_COMPONENTS = frozenset({DIT_COMPONENT, TEXT_ENCODER_COMPONENT})
-DEFAULT_OFFLOAD_COMPONENTS = frozenset({DIT_COMPONENT})
+from vllm_omni.diffusion.offload_config import (
+    DEFAULT_OFFLOAD_COMPONENTS,
+    DIT_COMPONENT,
+    OFFLOAD_COMPONENTS,
+    TEXT_ENCODER_COMPONENT,
+    DLOTransfer,
+    OffloadMode,
+    ParsedDiffusionOffloadConfig,
+    _parse_enum,
+    _validate_string_keys,
+    parse_diffusion_offload_config,
+)
+from vllm_omni.diffusion.offload_config import (
+    FrozenMapping as _FrozenMapping,
+)
+from vllm_omni.diffusion.offload_config import (
+    LayerOffloadOptions as LayerOffloadOptions,
+)
+from vllm_omni.diffusion.offload_config import (
+    parse_offload_components as parse_offload_components,
+)
 
-_KeyT = TypeVar("_KeyT")
-_ValueT = TypeVar("_ValueT")
-
-
-class _FrozenMapping(Mapping[_KeyT, _ValueT]):
-    """Small immutable mapping that remains safe to pickle between workers."""
-
-    def __init__(self, value: Mapping[_KeyT, _ValueT]) -> None:
-        self._items = tuple(value.items())
-
-    def __getitem__(self, key: _KeyT) -> _ValueT:
-        for candidate, value in self._items:
-            if candidate == key:
-                return value
-        raise KeyError(key)
-
-    def __iter__(self) -> Iterator[_KeyT]:
-        return (key for key, _ in self._items)
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-    def __reduce__(self):
-        return type(self), (dict(self._items),)
-
-
-class OffloadMode(str, Enum):
-    """User-facing offload granularity."""
-
-    MODULE = "module"
-    LAYER = "layer"
+from .offload_plan import BackingKind
 
 
 class OffloadStrategy(str, Enum):
@@ -54,34 +41,7 @@ class OffloadStrategy(str, Enum):
     MODEL_LEVEL = "model_level"
     LAYER_WISE = "layer_wise"
     DISTRIBUTED_LAYER_WISE = "distributed_layer_wise"
-
-
-class DLOTransfer(str, Enum):
-    """How one component's next block reaches the device."""
-
-    ALLGATHER = "allgather"
-    RANK_LOCAL = "rank-local"
-
-
-@dataclass(frozen=True)
-class LayerOffloadOptions:
-    """Layer-mode settings for one selected diffusion component."""
-
-    weight_transfer: DLOTransfer | None = None
-    resident_layers: int = 0
-
-
-@dataclass(frozen=True)
-class ParsedDiffusionOffloadConfig:
-    """Validated internal form of the raw public offload mapping."""
-
-    mode: OffloadMode
-    components: frozenset[str]
-    layer_options: Mapping[str, LayerOffloadOptions]
-    pin_memory: bool | None = None
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "layer_options", _FrozenMapping(self.layer_options))
+    SUBMODULE = "submodule"
 
 
 @dataclass(frozen=True)
@@ -109,7 +69,7 @@ class ResolvedOffload:
 
     @property
     def any_allgather(self) -> bool:
-        return self.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE and any(
+        return self.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE) and any(
             self.uses_allgather(component) for component in self.components
         )
 
@@ -118,117 +78,14 @@ _LEGACY_STRATEGY_FIELDS = {
     "enable_cpu_offload": OffloadStrategy.MODEL_LEVEL,
     "enable_layerwise_offload": OffloadStrategy.LAYER_WISE,
     "enable_distributed_layerwise_offload": OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+    "enable_submodule_offload": OffloadStrategy.SUBMODULE,
 }
 _LEGACY_STRATEGY_PRIORITY = (
+    OffloadStrategy.SUBMODULE,
     OffloadStrategy.DISTRIBUTED_LAYER_WISE,
     OffloadStrategy.LAYER_WISE,
     OffloadStrategy.MODEL_LEVEL,
 )
-
-
-_EnumT = TypeVar("_EnumT", bound=Enum)
-
-
-def _parse_enum(value: Any, enum_type: type[_EnumT], label: str) -> _EnumT:
-    if isinstance(value, enum_type):
-        return value
-    if not isinstance(value, str):
-        raise TypeError(f"{label} must be a string, got {type(value).__name__}")
-    try:
-        return enum_type(value)
-    except ValueError as exc:
-        choices = ", ".join(item.value for item in enum_type)
-        raise ValueError(f"Unknown {label} {value!r}; choose from: {choices}") from exc
-
-
-def _validate_string_keys(value: Mapping[Any, Any], label: str) -> None:
-    if any(not isinstance(key, str) for key in value):
-        raise TypeError(f"{label} keys must be strings")
-
-
-def _parse_layer_options(component: str, value: Any) -> LayerOffloadOptions:
-    if not isinstance(value, Mapping):
-        raise TypeError(
-            f"diffusion_offload_config.layer_options[{component!r}] must be a mapping, got {type(value).__name__}"
-        )
-    _validate_string_keys(value, f"diffusion_offload_config.layer_options[{component!r}]")
-    unknown = sorted(set(value) - {"weight_transfer", "resident_layers"})
-    if unknown:
-        raise ValueError(
-            f"Unknown diffusion offload setting(s) for {component}: {', '.join(unknown)}; "
-            "choose from: weight_transfer, resident_layers"
-        )
-    weight_transfer = (
-        _parse_enum(value["weight_transfer"], DLOTransfer, "offload transfer") if "weight_transfer" in value else None
-    )
-    resident_layers = value.get("resident_layers", 0)
-
-    if type(resident_layers) is not int or resident_layers < 0:
-        raise ValueError(f"resident_layers for {component} must be a non-negative integer")
-    parsed = LayerOffloadOptions(
-        weight_transfer=weight_transfer,
-        resident_layers=resident_layers,
-    )
-    if component != DIT_COMPONENT and parsed.resident_layers:
-        raise ValueError("resident_layers currently supports only the 'dit' component")
-    return parsed
-
-
-def parse_diffusion_offload_config(value: Any) -> ParsedDiffusionOffloadConfig | None:
-    """Validate the compact ``diffusion_offload_config`` public API."""
-    if value is None:
-        return None
-    if not isinstance(value, Mapping):
-        raise TypeError(f"diffusion_offload_config must be a mapping, got {type(value).__name__}")
-
-    _validate_string_keys(value, "diffusion_offload_config")
-    unknown = sorted(set(value) - {"mode", "components", "layer_options", "pin_memory"})
-    if unknown:
-        raise ValueError(
-            f"Unknown diffusion_offload_config field(s): {', '.join(unknown)}; "
-            "choose from: mode, components, layer_options, pin_memory"
-        )
-    if "mode" not in value:
-        raise ValueError("diffusion_offload_config requires 'mode'")
-    if "components" not in value:
-        raise ValueError("diffusion_offload_config requires 'components'")
-
-    mode = _parse_enum(value["mode"], OffloadMode, "diffusion offload mode")
-    components = parse_offload_components(value["components"])
-
-    raw_layer_options = value.get("layer_options", {})
-    if not isinstance(raw_layer_options, Mapping):
-        raise TypeError("diffusion_offload_config.layer_options must be a mapping")
-    _validate_string_keys(raw_layer_options, "diffusion_offload_config.layer_options")
-    unselected_options = sorted(set(raw_layer_options) - components)
-    if unselected_options:
-        raise ValueError(
-            "diffusion_offload_config.layer_options requires selecting the same component(s): "
-            + ", ".join(unselected_options)
-        )
-    layer_options = {
-        component: _parse_layer_options(component, raw_layer_options.get(component, {})) for component in components
-    }
-
-    pin_memory = value.get("pin_memory")
-    if pin_memory is not None and type(pin_memory) is not bool:
-        raise TypeError("diffusion_offload_config.pin_memory must be a bool")
-
-    if mode is OffloadMode.MODULE and raw_layer_options:
-        raise ValueError(
-            "diffusion_offload_config.layer_options requires mode='layer'; "
-            f"configured for: {', '.join(sorted(raw_layer_options))}"
-        )
-    dit = layer_options.get(DIT_COMPONENT)
-    if dit is not None and dit.resident_layers and dit.weight_transfer is DLOTransfer.ALLGATHER:
-        raise ValueError("resident_layers requires dit.weight_transfer='rank-local'")
-
-    return ParsedDiffusionOffloadConfig(
-        mode=mode,
-        components=components,
-        layer_options=layer_options,
-        pin_memory=pin_memory,
-    )
 
 
 def _legacy_strategy(config: Any) -> OffloadStrategy:
@@ -278,6 +135,21 @@ def _validate_legacy_layer_options(config: Any, public: ParsedDiffusionOffloadCo
 
 def resolve_offload(config: Any) -> ResolvedOffload:
     """Resolve and cache the complete offload policy on its owning config."""
+    from vllm_omni.diffusion.weight_management.startup import is_unified
+
+    if is_unified(config):
+        return ResolvedOffload(
+            strategy=OffloadStrategy.NONE,
+            public=None,
+            components=DEFAULT_OFFLOAD_COMPONENTS,
+            transfers={
+                DIT_COMPONENT: DLOTransfer.ALLGATHER,
+                TEXT_ENCODER_COMPONENT: DLOTransfer.RANK_LOCAL,
+            },
+            pin_memory=bool(getattr(config, "pin_cpu_memory", True)),
+            resident_layers=0,
+        )
+
     cached = getattr(config, "_resolved_diffusion_offload", None)
     if isinstance(cached, ResolvedOffload):
         return cached
@@ -366,32 +238,21 @@ def offload_streams_blocks(config: Any) -> bool:
     return resolve_offload(config).strategy in (
         OffloadStrategy.LAYER_WISE,
         OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+        OffloadStrategy.SUBMODULE,
     )
 
 
 def materialize_legacy_offload_flags(config: Any) -> OffloadStrategy:
     """Keep existing strategy readers working after resolving the compact API."""
+    from vllm_omni.diffusion.weight_management.startup import is_unified
+
+    if is_unified(config):
+        return OffloadStrategy.NONE
     resolved = resolve_offload(config)
     for field, field_strategy in _LEGACY_STRATEGY_FIELDS.items():
         setattr(config, field, resolved.strategy is field_strategy)
     setattr(config, "pin_cpu_memory", resolved.pin_memory)
     return resolved.strategy
-
-
-def parse_offload_components(value: Collection[str]) -> frozenset[str]:
-    """Validate an internal component collection."""
-    if isinstance(value, (str, Mapping)) or not isinstance(value, Collection):
-        raise TypeError("diffusion_offload_config.components must be a non-empty list of component names")
-    if any(not isinstance(item, str) for item in value):
-        raise TypeError("offload component entries must be strings")
-    components = list(value)
-    if not components:
-        raise ValueError("offload components must not be empty")
-    unknown = sorted(set(components) - OFFLOAD_COMPONENTS)
-    if unknown:
-        choices = ", ".join(sorted(OFFLOAD_COMPONENTS))
-        raise ValueError(f"Unknown diffusion offload component(s): {', '.join(unknown)}; choose from: {choices}")
-    return frozenset(components)
 
 
 def parse_dlo_transfer(value: Mapping[str, str | DLOTransfer]) -> dict[str, DLOTransfer]:
@@ -432,6 +293,7 @@ def should_offload_component(config: Any, component: str) -> bool:
     if resolved.strategy not in {
         OffloadStrategy.LAYER_WISE,
         OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+        OffloadStrategy.SUBMODULE,
     }:
         return False
     return resolved.offloads(component)
@@ -440,3 +302,41 @@ def should_offload_component(config: Any, component: str) -> bool:
 def any_selected_component_uses_allgather(config: Any) -> bool:
     """Return whether an enabled layer backend requires weight collectives."""
     return resolve_offload(config).any_allgather
+
+
+def validate_disk_backing(
+    *,
+    backing: BackingKind,
+    one_shot: bool,
+    use_hsdp: bool,
+    dp_size: int,
+    uses_allgather: bool,
+) -> str | None:
+    """Return a fail-closed reason when a disk-streaming backing cannot be served.
+
+    HSDP needs the ordinary loader, and a component the loader will not plan
+    from the checkpoint must not keep its mmap declaration. Planning is per
+    component, with two conditions for an encoder: the encoder's own transfer
+    must be rank-local (checked here), and the loader's ``dit_mmap_ready`` gate
+    must allow the plan, which requires the DiT transfer to be rank-local or
+    the DLO group to be a single rank. A ``None`` result therefore means the
+    declaration is servable, not that the loader will plan it: with a
+    multi-rank AllGather DiT the encoder silently stays on the ordinary loader.
+    The loader-side preflight in ``build_checkpoint_mmap_plan`` separately
+    rejects TP>1 and online quantization, so those constraints do not surface
+    here.
+
+    ``DISK`` is a reserved declaration kind in this release: no backend can
+    serve it yet, so it always reports a reason and callers degrade to
+    ``PINNED``. ``one_shot`` is kept for that future disk-streaming backend;
+    it does not affect validation today.
+    """
+    if backing not in (BackingKind.CHECKPOINT_MMAP, BackingKind.DISK):
+        return None
+    if backing is BackingKind.DISK:
+        return "DISK backing is reserved and not servable in this release"
+    if use_hsdp:
+        return "HSDP requires the ordinary loader"
+    if dp_size > 1 and uses_allgather:
+        return "disk backing requires rank-local transfer"
+    return None

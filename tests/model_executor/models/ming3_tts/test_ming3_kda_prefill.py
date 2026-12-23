@@ -9,7 +9,12 @@ import torch
 from tests.helpers.mark import hardware_marks
 from vllm_omni.platforms import current_omni_platform
 
-pytestmark = [pytest.mark.core_model, pytest.mark.tts, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.tts,
+    *hardware_marks(res={"cuda": "L4"}, num_cards=1),
+    pytest.mark.nvidia_only,
+]
 cuda = pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA required")
 
 HEADS = 4

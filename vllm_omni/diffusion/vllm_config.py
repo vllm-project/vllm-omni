@@ -11,7 +11,9 @@ from typing import Any, cast
 import torch
 from vllm.config import CompilationConfig, DeviceConfig, KernelConfig, KVTransferConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
+from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config
+from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -19,6 +21,8 @@ from vllm_omni.platforms import current_omni_platform
 
 # Dense diffusion has no native scheduler token budget to inherit.
 DEFAULT_DIFFUSION_MOE_LORA_MAX_TOKENS = 65536
+
+logger = init_logger(__name__)
 
 
 def resolve_diffusion_max_model_len(od_config: OmniDiffusionConfig) -> int:
@@ -93,6 +97,9 @@ class _DiffusionVllmModelConfig:
     # narrow compatibility surface here instead of manufacturing a second
     # model configuration object in the Worker backend.
     is_mm_prefix_lm: bool = False
+    # Diffusion supplies attention specs directly and uses native default
+    # grouping rather than a registered model's SupportsKVCacheGrouping hook.
+    supports_kv_cache_grouping: bool = False
     rswa_window: int | None = None
     _attention_num_heads: int | None = field(default=None, init=False, repr=False)
     _attention_num_kv_heads: int | None = field(default=None, init=False, repr=False)
@@ -157,6 +164,11 @@ class _DiffusionVllmModelConfig:
 
     def get_head_size(self) -> int:
         return self._require_attention_geometry()[2]
+
+    def get_num_experts(self) -> int:
+        # Ascend's A2 MoE policy queries the global expert count before the
+        # diffusion worker runs its first layer.
+        return ModelArchConfigConvertorBase(self.hf_config, self.hf_text_config).get_num_experts()
 
     def get_total_num_kv_heads(self) -> int:
         assert self.hf_text_config is not None
@@ -235,7 +247,13 @@ def configure_diffusion_vllm_config(vllm_config: VllmConfig, od_config: OmniDiff
     parallel_config = od_config.parallel_config
     assert parallel_config.data_parallel_size is not None
     vllm_config.parallel_config.tensor_parallel_size = parallel_config.tensor_parallel_size
-    vllm_config.parallel_config.data_parallel_size = parallel_config.data_parallel_size
+    # HSDP rank-local requests use Omni's DP group only for request routing.
+    # They must remain non-DP from vLLM's model-layout perspective; otherwise
+    # FusedMoE folds the request lanes into TP and partitions expert tensors a
+    # second time before HSDP is applied.
+    vllm_config.parallel_config.data_parallel_size = (
+        1 if getattr(parallel_config, "hsdp_data_parallel", False) else parallel_config.data_parallel_size
+    )
     if parallel_config.enable_expert_parallel and od_config.is_moe:
         vllm_config.parallel_config.data_parallel_size = (
             parallel_config.data_parallel_size * parallel_config.cfg_parallel_size
@@ -246,7 +264,17 @@ def configure_diffusion_vllm_config(vllm_config: VllmConfig, od_config: OmniDiff
     vllm_config.model_config = _make_diffusion_vllm_model_config(od_config)  # type: ignore[assignment]
     lora_backend = getattr(od_config, "lora_backend", "peft")
     lora_backend = getattr(lora_backend, "value", lora_backend)
-    if od_config.is_moe and lora_backend == "peft":
+    has_startup_adapter = bool(getattr(od_config, "lora_path", None))
+    enable_moe_lora = bool(getattr(od_config, "enable_moe_lora", False))
+    moe_lora_enabled = od_config.is_moe and lora_backend == "peft" and (has_startup_adapter or enable_moe_lora)
+    if moe_lora_enabled and current_omni_platform.is_xpu() and not has_startup_adapter:
+        logger.info(
+            "Not installing MoE LoRA on XPU without a startup adapter; "
+            "LoRAConfig would select the EMULATION expert backend. "
+            "Pass --lora-path to opt in on XPU."
+        )
+        moe_lora_enabled = False
+    if moe_lora_enabled:
         vllm_config.lora_config = LoRAConfig(
             max_lora_rank=512,
             max_loras=1,

@@ -147,10 +147,8 @@ def test_block_forward_hands_native_kv_heads_to_shared_layer(monkeypatch, modula
 @pytest.mark.parametrize(
     ("with_padding", "mode"), [(False, "none"), (True, "padding")], ids=["all_valid", "right_padded"]
 )
-def test_forward_and_teacache_publish_attention_mask_modes(monkeypatch, path, with_padding, mode):
-    """The plain forward and the TeaCache extractor publish the same modes: the
-    text and joint masks follow their lengths, and the noise refiner, whose
-    image tokens are never padded, gets no mask at all."""
+def test_forward_and_teacache_publish_attention_masks(monkeypatch, path, with_padding, mode):
+    """Both paths publish the expected mask tensors and modes for each stage."""
     torch.manual_seed(0)
     with set_current_diffusion_config(_SDPA_CONFIG):
         model = Transformer2DModel(
@@ -170,13 +168,20 @@ def test_forward_and_teacache_publish_attention_mask_modes(monkeypatch, path, wi
     initialize_block_weights(model)
     model.eval()
 
-    published: dict[str, list[str | None]] = {"context_refiner": [], "noise_refiner": [], "layers": []}
-    for name, modes in published.items():
+    published: dict[str, list[tuple[str, torch.Tensor] | None]] = {
+        "context_refiner": [],
+        "noise_refiner": [],
+        "layers": [],
+    }
+    for name, seen in published.items():
         for block in getattr(model, name):
             original = block.attn.omni_attn.forward
 
-            def spy(query, key, value, attn_metadata=None, *, _original=original, _modes=modes):
-                _modes.append(None if attn_metadata is None else attn_metadata.extra["attention_mask_mode"])
+            def spy(query, key, value, attn_metadata=None, *, _original=original, _seen=seen):
+                if attn_metadata is None:
+                    _seen.append(None)
+                else:
+                    _seen.append((attn_metadata.extra["attention_mask_mode"], attn_metadata.attn_mask.clone()))
                 return _original(query, key, value, attn_metadata)
 
             monkeypatch.setattr(block.attn.omni_attn, "forward", spy)
@@ -197,7 +202,20 @@ def test_forward_and_teacache_publish_attention_mask_modes(monkeypatch, path, wi
         else:
             extract_mammoth_moda2_context(model, **inputs).run_transformer_blocks()
 
-    assert published == {"context_refiner": [mode], "noise_refiner": [None], "layers": [mode]}
+    assert published["noise_refiner"] == [None]
+    # Each 4x4 latent contributes four image tokens with patch_size=2.
+    # Joint assembly packs valid text and image tokens before the padding.
+    expected_joint_mask = torch.ones(BATCH, 8, dtype=torch.bool)
+    if with_padding:
+        expected_joint_mask[1, -1] = False
+
+    for name, expected_mask in (("context_refiner", text_attention_mask), ("layers", expected_joint_mask)):
+        (metadata,) = published[name]
+        assert metadata is not None
+        actual_mode, actual_mask = metadata
+        assert actual_mode == mode
+        assert actual_mask.dtype == torch.bool
+        assert torch.equal(actual_mask, expected_mask), name
 
 
 def test_empty_text_stream_skips_the_entire_context_refiner():

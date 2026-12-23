@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for LayerNorm and RMSNorm custom ops in diffusion layers."""
 
+import gc
 import sys
 import types
+import weakref
 
 import pytest
 import torch
@@ -344,7 +346,7 @@ def test_rmsnorm_dtype_matches_parameter_and_fp32_accumulation_contract():
 
 @pytest.mark.cpu
 def test_rmsnorm_npu_receives_gamma_with_configured_dtype(monkeypatch: pytest.MonkeyPatch):
-    """The NPU fused op receives the bf16 checkpoint gamma used by H3."""
+    """Without a residual, NPU RMSNorm receives the configured checkpoint gamma."""
     from vllm_omni.diffusion.layers.norm import RMSNorm
 
     captured: dict[str, torch.Tensor] = {}
@@ -443,14 +445,18 @@ def test_rmsnorm_non_npu_residual_delegates_to_native(
     assert captured["residual"] is residual
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.cpu
-def test_rmsnorm_npu_residual_uses_torch_npu_fused_op(monkeypatch: pytest.MonkeyPatch):
-    """NPU keeps the direct fused AddRMSNorm path instead of IR fallback."""
+def test_rmsnorm_npu_matching_residual_dtypes_use_fused_op(
+    monkeypatch: pytest.MonkeyPatch, mocker: MockerFixture, dtype: torch.dtype
+):
+    """Public NPU dispatch retains fused AddRMSNorm for matching input dtypes."""
+    from vllm_omni.diffusion.layers import custom_op
     from vllm_omni.diffusion.layers.norm import RMSNorm
 
     captured: dict[str, object] = {}
-    fused_output = torch.randn(2, 4, dtype=torch.bfloat16)
-    fused_residual = torch.randn(2, 4, dtype=torch.bfloat16)
+    fused_output = torch.randn(2, 4, dtype=dtype)
+    fused_residual = torch.randn(2, 4, dtype=dtype)
 
     def npu_add_rms_norm(
         x: torch.Tensor,
@@ -466,12 +472,15 @@ def test_rmsnorm_npu_residual_uses_torch_npu_fused_op(monkeypatch: pytest.Monkey
         "torch_npu",
         types.SimpleNamespace(npu_add_rms_norm=npu_add_rms_norm),
     )
+    mocker.patch.object(custom_op.current_omni_platform, "is_rocm", return_value=False)
+    mocker.patch.object(custom_op.current_omni_platform, "is_cuda", return_value=False)
+    mocker.patch.object(custom_op.current_omni_platform, "is_npu", return_value=True)
     monkeypatch.setattr("vllm_omni.diffusion.layers.norm._is_npu_tensor", lambda _: True)
-    norm = RMSNorm(4, eps=1e-5, dtype=torch.bfloat16)
-    x = torch.randn(2, 4, dtype=torch.bfloat16)
-    residual = torch.randn(2, 4, dtype=torch.bfloat16)
+    norm = RMSNorm(4, eps=1e-5, dtype=dtype)
+    x = torch.randn(2, 4, dtype=dtype)
+    residual = torch.randn(2, 4, dtype=dtype)
 
-    output, updated_residual = norm.forward_npu(x, residual)
+    output, updated_residual = norm(x, residual)
 
     assert output is fused_output
     assert updated_residual is fused_residual
@@ -479,6 +488,74 @@ def test_rmsnorm_npu_residual_uses_torch_npu_fused_op(monkeypatch: pytest.Monkey
     assert captured["residual"] is residual
     assert captured["gamma"] is norm.weight
     assert captured["epsilon"] == 1e-5
+
+
+@pytest.mark.parametrize(
+    ("x_dtype", "residual_dtype"),
+    [
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.bfloat16),
+        (torch.float16, torch.float32),
+        (torch.bfloat16, torch.float16),
+    ],
+)
+@pytest.mark.cpu
+def test_rmsnorm_npu_mixed_residual_dtypes_preserve_promotion(
+    monkeypatch: pytest.MonkeyPatch,
+    mocker: MockerFixture,
+    x_dtype: torch.dtype,
+    residual_dtype: torch.dtype,
+):
+    """Mixed NPU inputs use separate addition with PyTorch dtype promotion."""
+    from vllm_omni.diffusion.layers import custom_op
+    from vllm_omni.diffusion.layers.norm import RMSNorm
+
+    captured: dict[str, object] = {}
+
+    def npu_rms_norm(value: torch.Tensor, gamma: torch.Tensor, epsilon: float):
+        captured.update(value=value, gamma=gamma, epsilon=epsilon)
+        output = torch.nn.functional.rms_norm(value.float(), (value.shape[-1],), gamma.float(), epsilon)
+        return (output.to(value.dtype),)
+
+    fused_add_norm = mocker.Mock(side_effect=AssertionError("Mixed input dtypes must not use fused AddRMSNorm"))
+    monkeypatch.setitem(
+        sys.modules,
+        "torch_npu",
+        types.SimpleNamespace(npu_rms_norm=npu_rms_norm, npu_add_rms_norm=fused_add_norm),
+    )
+    mocker.patch.object(custom_op.current_omni_platform, "is_rocm", return_value=False)
+    mocker.patch.object(custom_op.current_omni_platform, "is_cuda", return_value=False)
+    mocker.patch.object(custom_op.current_omni_platform, "is_npu", return_value=True)
+    monkeypatch.setattr("vllm_omni.diffusion.layers.norm._is_npu_tensor", lambda _: True)
+
+    eps = 1e-5
+    norm = RMSNorm(4, eps=eps, dtype=x_dtype)
+    norm.weight.data.copy_(torch.tensor([1.0, 0.5, 1.5, 2.0], dtype=x_dtype))
+    weight_before = norm.weight.detach().clone()
+    x = torch.tensor([[1.0, -2.0, 3.0, -4.0]], dtype=x_dtype)
+    residual = torch.tensor([[0.00390625, 0.0078125, -0.0078125, 0.015625]], dtype=residual_dtype)
+    x_before = x.clone()
+    residual_before = residual.clone()
+
+    expected_residual = torch.tensor([[1.00390625, -1.9921875, 2.9921875, -3.984375]], dtype=torch.float32)
+    expected_output = expected_residual * torch.rsqrt(expected_residual.square().mean(-1, keepdim=True) + eps)
+    expected_output = expected_output * norm.weight.float()
+
+    output, updated_residual = norm(x, residual)
+
+    fused_add_norm.assert_not_called()
+    assert captured["value"] is updated_residual
+    gamma = captured["gamma"]
+    assert isinstance(gamma, torch.Tensor)
+    assert gamma.dtype == updated_residual.dtype
+    torch.testing.assert_close(gamma, weight_before.float(), atol=0, rtol=0)
+    assert captured["epsilon"] == eps
+    assert output.dtype == updated_residual.dtype == torch.promote_types(x_dtype, residual_dtype)
+    torch.testing.assert_close(updated_residual, expected_residual, atol=0, rtol=0)
+    torch.testing.assert_close(output, expected_output, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(x, x_before, atol=0, rtol=0)
+    torch.testing.assert_close(residual, residual_before, atol=0, rtol=0)
+    torch.testing.assert_close(norm.weight, weight_before, atol=0, rtol=0)
 
 
 # ── RMSNorm compile-path regression tests ──
@@ -823,3 +900,134 @@ def test_rmsnorm_fused_native_parity_custom_weight():
         out_native = norm.forward_native(x)
 
         torch.testing.assert_close(out_fused, out_native, atol=atol_map[dtype], rtol=rtol_map[dtype])
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_rmsnorm_hip_avoids_precompiled_cuda_kernel(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, with_residual: bool
+) -> None:
+    from vllm_omni.diffusion.layers.norm import RMSNorm
+
+    monkeypatch.setenv("VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS", "1")
+    cuda_forward = mocker.patch.object(RMSNorm, "forward_cuda", side_effect=AssertionError("unsupported fused kernel"))
+    norm = RMSNorm(128, eps=1e-5, dtype=dtype)
+    with torch.no_grad():
+        norm.weight.copy_(torch.linspace(0.5, 1.5, 128, dtype=dtype))
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randn(2, 3, 128, generator=generator, dtype=dtype)
+    residual = torch.randn(2, 3, 128, generator=generator, dtype=dtype) if with_residual else None
+    combined = x + residual if residual is not None else x
+    expected = torch.nn.functional.rms_norm(combined.float(), (128,), norm.weight.float(), norm.variance_epsilon).to(
+        dtype
+    )
+
+    result = norm.forward_hip(x, residual)
+    cuda_forward.assert_not_called()
+    if residual is not None:
+        output, updated_residual = result
+        torch.testing.assert_close(updated_residual, combined)
+    else:
+        output = result
+    torch.testing.assert_close(output, expected)
+    assert output.dtype == dtype
+
+
+@pytest.mark.cpu
+def test_rmsnorm_hip_uses_cuda_path_by_default(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.layers.norm import RMSNorm
+
+    monkeypatch.delenv("VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS", raising=False)
+    sentinel = torch.zeros(1)
+    cuda_forward = mocker.patch.object(RMSNorm, "forward_cuda", return_value=sentinel)
+    x = torch.randn(2, 16)
+
+    assert RMSNorm(16).forward_hip(x) is sentinel
+    cuda_forward.assert_called_once_with(x, None)
+
+
+@pytest.mark.cpu
+def test_layernorm_forward_npu_falls_back_to_native_on_cpu_tensor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LayerNorm.forward_npu must fall back to forward_native for CPU tensors even when mindiesd is present."""
+    from vllm_omni.diffusion.layers import norm as norm_mod
+    from vllm_omni.diffusion.layers.norm import LayerNorm
+
+    fake_mindiesd = types.ModuleType("mindiesd")
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("mindiesd.fast_layernorm must not be called on CPU tensors")
+
+    fake_mindiesd.fast_layernorm = _boom
+    monkeypatch.setattr(norm_mod, "_HAS_MINDIESD", True)
+    monkeypatch.setitem(sys.modules, "mindiesd", fake_mindiesd)
+
+    layer = LayerNorm(32, eps=1e-6)
+    x = torch.randn(2, 4, 32, dtype=torch.bfloat16)
+    out = layer.forward_npu(x)
+    expected = layer.forward_native(x)
+    torch.testing.assert_close(out, expected)
+    assert out.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu
+def test_wan_rmsnorm_vae_forward_npu_falls_back_to_native_on_cpu_tensor() -> None:
+    """RMSNormVAE.forward_npu must fall back to forward_native on CPU tensors without calling torch_npu."""
+    from vllm_omni.diffusion.models.wan2_2.norm import RMSNormVAE
+
+    layer = RMSNormVAE(16, channel_first=True, images=False, bias=True)
+    x = torch.randn(1, 16, 2, 4, 4, dtype=torch.float32)
+    out = layer.forward_npu(x)
+    expected = layer.forward_native(x)
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.cpu
+def test_wan_rmsnorm_vae_forward_npu_uses_current_gamma_after_offload(monkeypatch: pytest.MonkeyPatch) -> None:
+    """RMSNormVAE.forward_npu must not retain a stale gamma view across CPU offload cycles."""
+    from vllm_omni.diffusion.models.wan2_2.norm import RMSNormVAE
+
+    seen_storage_ptrs: list[int] = []
+
+    class _FakeNpuTensor:
+        device = types.SimpleNamespace(type="npu")
+
+        def __init__(self, data: torch.Tensor) -> None:
+            self.data = data
+
+        def transpose(self, dim0: int, dim1: int) -> "_FakeNpuTensor":
+            return _FakeNpuTensor(self.data.transpose(dim0, dim1))
+
+    fake_torch_npu = types.ModuleType("torch_npu")
+
+    def _fake_npu_rms_norm(x: _FakeNpuTensor, gamma: torch.Tensor, epsilon: float = 1e-6) -> tuple[torch.Tensor]:
+        seen_storage_ptrs.append(gamma.untyped_storage().data_ptr())
+        out = torch.nn.functional.rms_norm(x.data, (gamma.shape[0],), gamma, eps=epsilon)
+        return (out,)
+
+    fake_torch_npu.npu_rms_norm = _fake_npu_rms_norm
+    monkeypatch.setitem(sys.modules, "torch_npu", fake_torch_npu)
+
+    layer = RMSNormVAE(16, channel_first=True, images=False, bias=False)
+    x_data = torch.randn(1, 16, 2, 4, 4, dtype=torch.float32)
+
+    # First encode: gamma has initial storage filled with 1.0.
+    first_gamma_data = layer.gamma.data
+    first_ptr = first_gamma_data.untyped_storage().data_ptr()
+    first_ref = weakref.ref(first_gamma_data)
+    out1 = layer.forward_npu(_FakeNpuTensor(x_data))
+    assert seen_storage_ptrs[-1] == first_ptr
+
+    # Simulate CPU offload and re-upload replacing parameter storage with same device/dtype.
+    layer.to("cpu")
+    layer.gamma.data = torch.full_like(layer.gamma.data, 2.0)
+    second_ptr = layer.gamma.untyped_storage().data_ptr()
+    assert second_ptr != first_ptr
+    del first_gamma_data
+    gc.collect()
+    assert first_ref() is None
+
+    # Second encode must read from the current parameter storage, not the previous allocation.
+    out2 = layer.forward_npu(_FakeNpuTensor(x_data))
+    assert seen_storage_ptrs[-1] == second_ptr
+    torch.testing.assert_close(out2, out1 * 2.0)

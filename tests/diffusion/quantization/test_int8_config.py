@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unit tests for Int8 quantization config."""
 
+import math
+
 import pytest
 import torch
 from pytest_mock import MockerFixture
@@ -16,7 +18,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 npu_available = pytest.mark.skipif(not current_omni_platform.is_npu(), reason="NPU platform not available.")
 
-cuda_available = pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="GPU platform not available.")
+gpu_available = pytest.mark.skipif(
+    not (current_omni_platform.is_cuda() or current_omni_platform.is_rocm()),
+    reason="CUDA or ROCm platform not available.",
+)
 
 
 def test_int8_config_creation():
@@ -100,25 +105,32 @@ def test_quantization_config_string_and_dict_equivalent():
     assert config_str.quantization_config.activation_scheme == config_dict.quantization_config.activation_scheme
 
 
-def test_get_quant_method(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
-    """Test for get_quant_method method for GPU"""
-    from vllm_omni.quantization.int8_config import Int8OnlineLinearMethod
+@pytest.mark.parametrize("platform", ["cuda", "rocm"])
+@pytest.mark.parametrize("serialized", [False, True])
+def test_get_quant_method(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, platform, serialized):
+    """Both GPU backends delegate online and serialized INT8 to vLLM."""
+    from vllm_omni.quantization.int8_config import Int8LinearMethod, Int8OnlineLinearMethod
 
-    config = build_quant_config("int8")
-
-    def _fake_init(self, quant_config):
-        pass
+    config = build_quant_config("int8", is_checkpoint_int8_serialized=serialized)
+    kernel = mocker.Mock()
+    init_kernel = mocker.patch("vllm_omni.quantization.int8_config.init_int8_linear_kernel", return_value=kernel)
 
     layer = mocker.Mock(spec=LinearBase)
-    mocker.patch.object(Int8OnlineLinearMethod, "__init__", _fake_init)
-
     prefix = "test_layer"
 
-    # Mock the platform to be GPU
-    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: platform == "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: platform == "rocm")
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     method = config.get_quant_method(layer, prefix)
-    assert isinstance(method, Int8OnlineLinearMethod)
+    expected_method = Int8LinearMethod if serialized else Int8OnlineLinearMethod
+    assert type(method) is expected_method
+    assert method.int8_linear is kernel
+    init_kernel.assert_called_once_with(
+        is_channelwise=False,
+        is_static_input_scheme=False,
+        input_symmetric=True,
+        module_name=expected_method.__name__,
+    )
 
     # Test skipping quantization for a layer
     config.ignored_layers = [prefix]
@@ -137,6 +149,7 @@ def test_get_npu_quant_method(mocker: MockerFixture, monkeypatch: pytest.MonkeyP
 
     # Mock the platform to be NPU
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
     method = config.get_quant_method(layer, prefix)
     assert isinstance(method, NPUInt8OnlineLinearMethod)
@@ -156,6 +169,7 @@ def test_fused_layer_can_be_ignored_by_its_prefix(monkeypatch: pytest.MonkeyPatc
     from vllm_omni.quantization.int8_config import NPUInt8OnlineLinearMethod
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
     config = build_quant_config("int8", ignored_layers=["blocks.0.attn.qkv_proj"])
     layer = mocker.Mock(spec=LinearBase)
@@ -428,18 +442,35 @@ class TestInt8LinearMethod:
         method.process_weights_after_loading(layer)
         patch_deps.process_weights_after_loading.assert_called_once_with(layer)
 
-    def test_apply(self, patch_deps, mock_quant_config):
+    @pytest.mark.parametrize("shape", [(128,), (2, 128), (2, 3, 128), (2, 3, 4, 128)])
+    @pytest.mark.parametrize("with_bias", [False, True])
+    def test_apply(self, patch_deps, mock_quant_config, shape, with_bias):
         from vllm_omni.quantization.int8_config import Int8LinearMethod
 
         method = Int8LinearMethod(mock_quant_config)
         layer = Module()
-        x = torch.randn(1, 128)
-        bias = torch.randn(128)
+        # Strided inputs exercise the same boundary as batched diffusion states.
+        x = torch.arange(2 * math.prod(shape), dtype=torch.float32).reshape(*shape[:-1], 256)[..., ::2]
+        weight = torch.arange(128 * 10, dtype=torch.float32).reshape(128, 10) / 128
+        bias = torch.arange(10, dtype=torch.float32) if with_bias else None
+
+        def matrix_kernel(actual_layer, matrix, actual_bias):
+            assert actual_layer is layer
+            assert matrix.ndim == 2
+            assert matrix.is_contiguous()
+            assert actual_bias is bias
+            output = matrix @ weight
+            return output if actual_bias is None else output + actual_bias
+
+        patch_deps.apply_weights.side_effect = matrix_kernel
 
         output = method.apply(layer, x, bias)
 
-        patch_deps.apply_weights.assert_called_once_with(layer, x, bias)
-        assert isinstance(output, torch.Tensor)
+        expected = x @ weight
+        if bias is not None:
+            expected = expected + bias
+        torch.testing.assert_close(output, expected)
+        patch_deps.apply_weights.assert_called_once()
 
 
 class TestInt8OnlineLinearMethod:
@@ -483,6 +514,7 @@ class TestNPUInt8LinearMethod:
     def mock_torch_npu(self, mocker):
         torch_npu = mocker.MagicMock()
 
+        mocker.patch("vllm_omni.quantization.int8_config._is_npu_310p", return_value=False)
         mocker.patch("vllm_omni.quantization.int8_config.torch_npu", return_value=torch_npu)
         mocker.patch(
             "vllm_omni.quantization.int8_config.torch_npu.npu_dynamic_quant",
@@ -532,6 +564,190 @@ class TestNPUInt8LinearMethod:
         assert torch.equal(mock_layer.weight_scale, self.scale_mock)
 
 
+class TestNPU310PInt8LinearMethod:
+    @pytest.fixture
+    def mock_quant_config(self, mocker: MockerFixture):
+        return mocker.Mock()
+
+    @pytest.fixture
+    def mock_npu_310p(self, mocker: MockerFixture):
+        fake_torch_npu = mocker.MagicMock()
+        mocker.patch("vllm_omni.quantization.int8_config.torch_npu", fake_torch_npu)
+        mocker.patch("vllm_omni.quantization.int8_config._is_npu_310p", return_value=True)
+        return fake_torch_npu
+
+    def test_310p_supported_act_dtypes(self, mocker: MockerFixture):
+        from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+        mocker.patch("vllm_omni.quantization.int8_config._is_npu_310p", return_value=True)
+        assert DiffusionInt8Config.get_supported_act_dtypes() == [torch.float16]
+
+        mocker.patch("vllm_omni.quantization.int8_config._is_npu_310p", return_value=False)
+        assert DiffusionInt8Config.get_supported_act_dtypes() == [torch.bfloat16, torch.float16]
+
+    def test_310p_offline_process_weights_keeps_nk_nd_layout(self, mock_quant_config, mock_npu_310p):
+        from vllm_omni.quantization.int8_config import NPUInt8LinearMethod
+
+        layer = Module()
+        raw_weight = torch.randint(-127, 127, (64, 128), dtype=torch.int8).t()
+        layer.weight = Parameter(raw_weight, requires_grad=False)
+        layer.weight_scale = Parameter(torch.ones((128, 1), dtype=torch.float16), requires_grad=False)
+
+        method = NPUInt8LinearMethod(mock_quant_config)
+        method.process_weights_after_loading(layer)
+
+        assert layer.weight.shape == (128, 64)
+        assert layer.weight.is_contiguous()
+        assert layer.weight_scale.shape == (128,)
+        assert layer.weight_scale.dtype == torch.float32
+        assert layer.weight_scale.is_contiguous()
+        assert layer.weight_scale_fp32.dtype == torch.float32
+        torch.testing.assert_close(layer.weight_scale_fp32, layer.weight_scale.float())
+
+    def test_310p_online_process_weights_keeps_nk_nd_layout(self, mock_quant_config, mock_npu_310p):
+        from vllm_omni.quantization.int8_config import NPUInt8OnlineLinearMethod
+
+        qweight = torch.randint(-127, 127, (128, 64), dtype=torch.int8)
+        scale = torch.ones((128, 1), dtype=torch.float16)
+        mock_npu_310p.npu_dynamic_quant.return_value = (qweight, scale)
+
+        layer = Module()
+        layer.weight = Parameter(torch.randn(128, 64, dtype=torch.float16), requires_grad=False)
+
+        method = NPUInt8OnlineLinearMethod(mock_quant_config)
+        method.process_weights_after_loading(layer)
+
+        mock_npu_310p.npu_dynamic_quant.assert_called_once()
+        assert layer.weight.shape == (128, 64)
+        assert layer.weight.dtype == torch.int8
+        assert layer.weight.is_contiguous()
+        assert layer.weight_scale.shape == (128,)
+        assert layer.weight_scale.dtype == torch.float32
+        assert layer.weight_scale.is_contiguous()
+        assert layer.weight_scale_fp32.dtype == torch.float32
+        torch.testing.assert_close(layer.weight_scale_fp32, layer.weight_scale.float())
+        assert layer._already_called_process_weights_after_loading is True
+
+    @pytest.mark.parametrize("shape", [(4, 64), (2, 8, 64)])
+    @pytest.mark.parametrize("bias_dtype", [None, torch.float16, torch.float32])
+    def test_310p_apply_uses_dequant_and_post_adds_bias(
+        self,
+        mock_quant_config,
+        mock_npu_310p,
+        shape,
+        bias_dtype,
+    ):
+        from vllm_omni.quantization.int8_config import NPUInt8LinearMethod
+
+        out_features = 128
+        rows = math.prod(shape[:-1])
+        base_out = torch.arange(rows * out_features, dtype=torch.float16).reshape(rows, out_features)
+        mock_npu_310p.npu_quant_matmul_dequant.return_value = base_out
+
+        layer = Module()
+        layer.weight = Parameter(torch.randint(-127, 127, (out_features, 64), dtype=torch.int8), requires_grad=False)
+        layer.weight_scale = Parameter(torch.ones(out_features, dtype=torch.float32), requires_grad=False)
+
+        x = torch.randn((*shape[:-2], shape[-1], shape[-2]), dtype=torch.float16).transpose(-1, -2)
+        bias = torch.full((out_features,), 2.0, dtype=bias_dtype) if bias_dtype is not None else None
+
+        method = NPUInt8LinearMethod(mock_quant_config)
+        output = method.apply(layer, x, bias=bias)
+
+        mock_npu_310p.npu_dynamic_quant.assert_not_called()
+        mock_npu_310p.npu_quant_matmul.assert_not_called()
+        mock_npu_310p.npu_quant_matmul_dequant.assert_called_once()
+        call_args, call_kwargs = mock_npu_310p.npu_quant_matmul_dequant.call_args
+        assert call_args[0].shape == (rows, 64)
+        assert call_args[0].is_contiguous()
+        assert call_args[1] is layer.weight
+        assert call_args[2] is layer.weight_scale
+        assert call_kwargs == {"bias": None, "quant_mode": "pertoken"}
+
+        expected = (base_out + bias.to(torch.float16) if bias is not None else base_out).reshape(
+            *shape[:-1], out_features
+        )
+        assert output.dtype == torch.float16
+        assert output.shape == (*shape[:-1], out_features)
+        assert torch.equal(output, expected)
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_310p_process_weights_rejects_non_fp16_orig_dtype(
+        self,
+        mock_quant_config,
+        mock_npu_310p,
+        dtype,
+    ):
+        from vllm_omni.quantization.int8_config import NPUInt8LinearMethod, NPUInt8OnlineLinearMethod
+
+        offline_layer = Module()
+        offline_layer.weight = Parameter(torch.randint(-127, 127, (128, 64), dtype=torch.int8), requires_grad=False)
+        offline_layer.weight_scale = Parameter(torch.ones((128, 1), dtype=torch.float32), requires_grad=False)
+        offline_layer.orig_dtype = dtype
+
+        with pytest.raises(NotImplementedError, match="only supports torch.float16 activations"):
+            NPUInt8LinearMethod(mock_quant_config).process_weights_after_loading(offline_layer)
+
+        online_layer = Module()
+        online_layer.weight = Parameter(torch.randn(128, 64, dtype=dtype), requires_grad=False)
+        online_layer.orig_dtype = dtype
+
+        with pytest.raises(NotImplementedError, match="only supports torch.float16 activations"):
+            NPUInt8OnlineLinearMethod(mock_quant_config).process_weights_after_loading(online_layer)
+
+        mock_npu_310p.npu_dynamic_quant.assert_not_called()
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_310p_apply_rejects_non_fp16_activations(
+        self,
+        mock_quant_config,
+        mock_npu_310p,
+        dtype,
+    ):
+        from vllm_omni.quantization.int8_config import NPUInt8LinearMethod
+
+        layer = Module()
+        layer.weight = Parameter(torch.randint(-127, 127, (128, 64), dtype=torch.int8), requires_grad=False)
+        layer.weight_scale = Parameter(torch.ones(128, dtype=torch.float32), requires_grad=False)
+
+        x = torch.randn(4, 64, dtype=dtype)
+        method = NPUInt8LinearMethod(mock_quant_config)
+
+        with pytest.raises(NotImplementedError, match="only supports torch.float16 activations"):
+            method.apply(layer, x)
+
+        mock_npu_310p.npu_quant_matmul_dequant.assert_not_called()
+
+    def test_non_310p_keeps_quant_matmul_path(self, mocker: MockerFixture, mock_quant_config):
+        from vllm_omni.quantization.int8_config import NPUInt8LinearMethod
+
+        fake_torch_npu = mocker.MagicMock()
+        fake_torch_npu.npu_dynamic_quant.return_value = (
+            torch.zeros((8, 64), dtype=torch.int8),
+            torch.ones(8, dtype=torch.float32),
+        )
+        fake_torch_npu.npu_quant_matmul.return_value = torch.ones((8, 128), dtype=torch.float16)
+        mocker.patch("vllm_omni.quantization.int8_config.torch_npu", fake_torch_npu)
+        mocker.patch("vllm_omni.quantization.int8_config._is_npu_310p", return_value=False)
+
+        layer = Module()
+        layer.weight = Parameter(torch.randint(-127, 127, (128, 64), dtype=torch.int8), requires_grad=False)
+        layer.weight_scale = Parameter(torch.ones((128, 1), dtype=torch.float32), requires_grad=False)
+
+        method = NPUInt8LinearMethod(mock_quant_config)
+        method.process_weights_after_loading(layer)
+        assert layer.weight.shape == (64, 128)
+
+        x = torch.randn(2, 4, 64, dtype=torch.float16)
+        bias = torch.zeros(128, dtype=torch.float16)
+        output = method.apply(layer, x, bias=bias)
+
+        assert output.shape == (2, 4, 128)
+        fake_torch_npu.npu_quant_matmul_dequant.assert_not_called()
+        fake_torch_npu.npu_dynamic_quant.assert_called_once()
+        fake_torch_npu.npu_quant_matmul.assert_called_once()
+
+
 @pytest.fixture
 def quant_config():
     """Shared quant config fixture for smoke tests."""
@@ -575,16 +791,20 @@ class TestNPUInt8Smoke:
 
     def test_real_npu_online_process_weights_after_loading(self, quant_config, real_layer):
         """Smoke test: full process_weights_after_loading with real torch_npu."""
+        from vllm_omni.platforms.npu._310p import is_310p
         from vllm_omni.quantization.int8_config import NPUInt8OnlineLinearMethod
 
         method = NPUInt8OnlineLinearMethod(quant_config)
 
         method.process_weights_after_loading(real_layer)
 
-        assert real_layer.weight.shape == (64, 128)
+        expected_shape = (128, 64) if is_310p() else (64, 128)
+        assert real_layer.weight.shape == expected_shape
         assert real_layer.weight.dtype == torch.int8
         assert hasattr(real_layer, "weight_scale")
         assert real_layer.weight_scale.shape == (128,)
+        assert real_layer.weight_scale_fp32.dtype == torch.float32
+        torch.testing.assert_close(real_layer.weight_scale_fp32, real_layer.weight_scale.float())
 
     def test_real_npu_int8_apply_forward(self, quant_config):
         """Smoke test: forward pass with real npu_quant_matmul."""
@@ -598,8 +818,9 @@ class TestNPUInt8Smoke:
         layer = torch.nn.Module()
         weight_fp16 = torch.randn(128, 64, dtype=torch.float16, device="npu")
         qweight, scale = torch_npu.npu_dynamic_quant(weight_fp16)
-        layer.weight = torch.nn.Parameter(qweight.t().contiguous(), requires_grad=False)
-        layer.weight_scale = torch.nn.Parameter(scale.squeeze(), requires_grad=False)
+        layer.weight = torch.nn.Parameter(qweight, requires_grad=False)
+        layer.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
+        method.process_weights_after_loading(layer)
 
         # Forward pass on NPU
         x = torch.randn(2, 16, 64, dtype=torch.float16, device="npu")
@@ -609,13 +830,13 @@ class TestNPUInt8Smoke:
         assert output.dtype == torch.float16
 
 
-@cuda_available
-class TestCudaInt8Smoke:
-    """Smoke tests using real CUDA kernels, only on CUDA"""
+@gpu_available
+class TestGPUInt8Smoke:
+    """Smoke tests using the upstream CUDA or ROCm INT8 kernels."""
 
     @pytest.fixture
     def real_layer(self):
-        """Create a real linear layer with fp16 weights on CUDA"""
+        """Create a real linear layer with fp16 weights on the active GPU."""
         layer = torch.nn.Module()
         layer.weight = torch.nn.Parameter(
             torch.randn(128, 64, dtype=torch.float16, device="cuda"),
@@ -627,7 +848,7 @@ class TestCudaInt8Smoke:
         layer.orig_dtype = torch.float16
         return layer
 
-    def test_real_cuda_scaled_int8_quant_shape_contract(self, quant_config):
+    def test_real_gpu_scaled_int8_quant_shape_contract(self, quant_config):
         """Smoke test: verify scaled_int8_quant returns correct shapes."""
         from vllm import _custom_ops as ops
 
@@ -638,8 +859,8 @@ class TestCudaInt8Smoke:
         assert qweight.dtype == torch.int8
         assert scale.shape == (weight.shape[0], 1)
 
-    def test_real_cuda_online_process_weights_after_loading(self, quant_config, real_layer):
-        """Smoke test: full process_weights_after_loading with real CUDA ops."""
+    def test_real_gpu_online_process_weights_after_loading(self, quant_config, real_layer):
+        """Smoke test: full process_weights_after_loading with real GPU ops."""
         from vllm_omni.quantization.int8_config import Int8OnlineLinearMethod
 
         method = Int8OnlineLinearMethod(quant_config)
@@ -650,8 +871,8 @@ class TestCudaInt8Smoke:
         assert real_layer.weight.dtype == torch.int8
         assert hasattr(real_layer, "weight_scale")
 
-    def test_real_cuda_int8_apply_forward(self, quant_config):
-        """Smoke test: forward pass with real CUDA int8 kernel."""
+    def test_real_gpu_int8_apply_forward(self, quant_config):
+        """Smoke test: batched forward pass with the real GPU INT8 kernel."""
         from vllm import _custom_ops as ops
 
         from vllm_omni.quantization.int8_config import Int8LinearMethod
@@ -676,3 +897,7 @@ class TestCudaInt8Smoke:
 
         assert output.shape == (2, 16, 128)
         assert output.dtype == torch.float16
+
+        qx, x_scale, _ = ops.scaled_int8_quant(x.reshape(-1, 64), scale=None)
+        expected = (qx.float() @ qweight.float().t()) * x_scale * scale.t()
+        torch.testing.assert_close(output, expected.reshape(2, 16, 128).to(output.dtype), rtol=1e-2, atol=1e-2)

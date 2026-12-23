@@ -726,9 +726,14 @@ class RingKVCache:
                 assert metadata.scatter_indexes is not None and metadata.positions is not None
                 row_cache = self.cache.index_select(1, slots)
                 write_length = min(T, self.capacity)
-                indexes = metadata.scatter_indexes.view(B, 1, write_length, 1).expand(-1, H, -1, D)
-                row_cache[0].scatter_(2, indexes, k[:, :, -write_length:])
-                row_cache[1].scatter_(2, indexes, v[:, :, -write_length:])
+                if row_cache.device.type == "npu":
+                    _npu_ring_write(
+                        row_cache, metadata.scatter_indexes, k[:, :, -write_length:], v[:, :, -write_length:]
+                    )
+                else:
+                    indexes = metadata.scatter_indexes.view(B, 1, write_length, 1).expand(-1, H, -1, D)
+                    row_cache[0].scatter_(2, indexes, k[:, :, -write_length:])
+                    row_cache[1].scatter_(2, indexes, v[:, :, -write_length:])
                 commit_cache(row_cache, self.cache, slots, valid_rows, metadata.offsets, T)
                 # Offsets advance once after the resolution group's last layer.
                 return KVCacheResult(row_cache[0], row_cache[1], metadata.positions)
@@ -1071,6 +1076,15 @@ class MossAudioTokenizerMultiheadAttention(StreamingModule):
                 if metadata is not None:
                     attn_bias = metadata.attn_bias
                     streaming_attention = getattr(self, "_streaming_attention", None)
+                    if (
+                        attn_bias is not None
+                        and q.device.type == "npu"
+                        and q.dtype in (torch.float16, torch.bfloat16)
+                        and not (streaming_attention is not None and q.dtype == torch.bfloat16 and q.shape[-1] == 64)
+                    ):
+                        # Shared metadata uses True=attend. Convert to True=masked
+                        # once, before caching the bias for the remaining layers.
+                        attn_bias = ~attn_bias
                 elif self.causal:
                     # Reuse cached arange(T) — keyed by (device, T) so that changing
                     # T never frees a previous allocation (CUDA graph safety: a
@@ -1144,6 +1158,14 @@ class MossAudioTokenizerMultiheadAttention(StreamingModule):
                     pre_tockens=pre_tockens,
                     next_tockens=next_tockens,
                     sparse_mode=0,
+                    # op-plugin's legacy FlashAttention forward leaves an event
+                    # tail on a secondary stream whenever sync=False, even with
+                    # keep_prob=1.0, which aborts NPUGraph capture with error
+                    # 107025 ("a stream that was not joined to the original
+                    # stream"). sync=True keeps the op inline and capture-safe;
+                    # the Qwen3-TTS code predictor NPU path has used the same
+                    # setting since it gained graph support (#2695).
+                    sync=True,
                 )[0]
             else:
                 x = F.scaled_dot_product_attention(q, k, v, attn_bias, dropout_p=0.0)
@@ -3228,3 +3250,14 @@ class MossAudioTokenizerModel(MossAudioTokenizerPreTrainedModel):
 
 
 __all__ = ["MossAudioTokenizerModel", "MossAudioTokenizerPreTrainedModel"]
+
+
+def _npu_ring_write(cache: torch.Tensor, positions: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
+    """Update both K/V planes at the same unique ring positions."""
+    import torch_npu
+
+    _, b, h, capacity, dim = cache.shape
+    base = torch.arange(b * h, device=cache.device).reshape(b, h, 1) * capacity
+    indexes = (base + positions[:, None, :]).reshape(-1, 1)
+    torch_npu.npu_scatter_nd_update_(cache[0].view(-1, dim), indexes, k.contiguous().view(-1, dim))
+    torch_npu.npu_scatter_nd_update_(cache[1].view(-1, dim), indexes, v.contiguous().view(-1, dim))

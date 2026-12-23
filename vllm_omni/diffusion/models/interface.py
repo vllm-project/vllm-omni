@@ -99,6 +99,21 @@ class SupportsStepExecution(Protocol):
     serving-scheduler cycle in between (a capability, not a policy: the runner
     that owns the scheduling decision chooses whether to group steps). It is
     optional so it does not become part of the runtime protocol check.
+
+    A streaming pipeline may also hold a request at a chunk boundary through
+    two optional hooks. After a clean, nonterminal chunk the runner calls
+    ``ar_diffusion_step_wait(state)``; a returned ``StepWait`` asks the
+    scheduler to suspend the request until an interaction or its timeout. When
+    the scheduler wakes the request, the runner calls
+    ``ar_diffusion_resume_step(state, reason)`` with ``"interaction"`` or
+    ``"timeout"`` before the next step builds its batch.
+
+    Likewise, a pipeline may set the optional class attribute
+    ``supports_mixfusion = True`` to declare that it can denoise a batch of
+    mixed-resolution requests (ragged/packed latents), which lets the
+    scheduler relax height/width out of the batch key when MixFusion is
+    enabled. It is read via ``getattr`` and is likewise not part of the
+    runtime protocol check.
     """
 
     supports_step_execution: ClassVar[bool] = True
@@ -162,10 +177,42 @@ class SupportsComponentDiscovery(Protocol):
     _resident_modules: ClassVar[list[str]] = []
 
 
-def supports_step_execution(pipeline: object) -> bool:
-    """Return whether `pipeline` implements :class:`SupportsStepExecution`."""
+@runtime_checkable
+class SupportsSamplingStep(Protocol):
+    """Pipelines whose denoise_step also updates latents and step_index.
 
-    return isinstance(pipeline, SupportsStepExecution)
+    denoise_step owns every model evaluation and commits one complete algorithm
+    step per successful request. Return every request ID mapped to None on
+    success or its exception on failure. A failed request must not advance.
+    """
+
+    supports_step_execution: ClassVar[bool] = True
+    denoise_step_updates_state: ClassVar[bool] = True
+
+    def prepare_encode(self, state: StepRequestState, **kwargs: Any) -> StepRequestState: ...
+
+    def denoise_step(
+        self, input_batch: InputBatch, *, states: Sequence[StepRequestState] | None = None
+    ) -> dict[str, Exception | None]: ...
+
+    def post_decode(self, state: StepRequestState, **kwargs: Any) -> DiffusionOutput: ...
+
+
+def supports_step_execution(pipeline: object) -> bool:
+    """Return whether the pipeline implements either supported step protocol."""
+
+    return isinstance(pipeline, SupportsStepExecution) or (
+        isinstance(pipeline, SupportsSamplingStep) and pipeline.denoise_step_updates_state
+    )
+
+
+def supports_chunk_step_grouping(pipeline: object) -> bool:
+    """Whether a step-execution ``pipeline`` declares that one chunk's steps may run without scheduler cycles.
+
+    A runner policy input, consulted only after the pipeline has already been admitted to step
+    execution; pipelines declare it as a class attribute.
+    """
+    return bool(getattr(pipeline, "supports_chunk_step_grouping", False))
 
 
 # --- Generic role-based component loading for diffusion disaggregation ---------
