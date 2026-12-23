@@ -104,6 +104,19 @@ def _empty_finished_payload(request_id: Any, codebooks: int) -> dict[str, Any]:
     }
 
 
+def _empty_async_finished_payload(request_id: object, codebooks: int = 1) -> OmniPayloadStruct:
+    """Async empty terminal: 2-D ``[0, codebooks]`` so it stays on the payload channel."""
+    finished_flag = torch.tensor(True, dtype=torch.bool)
+    return OmniPayloadStruct(
+        codes=CodesStruct(audio=torch.empty((0, codebooks), dtype=torch.long)),
+        meta=MetaStruct(
+            finished=finished_flag,
+            stream_finished=finished_flag,
+            req_id=[str(request_id)],
+        ),
+    )
+
+
 def expand_cfg_prompts(prompt: dict[str, Any] | str, sampling_params: Any) -> list[ExpandedPrompt]:
     """Emit the unconditional CFG companion for a guided Audex TTS request.
 
@@ -210,11 +223,15 @@ def thinker2code2wav_async_chunk(
     state["total_frames"] = int(state.get("total_frames", 0)) + len(new_codes)
 
     if finished and state["total_frames"] == 0:
-        # Fail fast: the transfer adapter logs this and still delivers the
-        # terminal marker, and the serving layer turns the audio-less request
-        # into a request-level error instead of a silent empty stream.
+        # Native send_chunks(propagate_errors=True) would kill EngineCore.
+        # Empty 2-D codes stay on the payload channel; serving no-audio guard
+        # fails the request.
         state["terminal_sent"] = True
-        raise ValueError(f"Audex thinker produced no codec tokens for request {request_id}")
+        logger.error(
+            "Audex thinker produced no codec tokens for request %s; sending empty terminal payload",
+            request_id,
+        )
+        return _empty_async_finished_payload(request_id)
 
     # Hold back at least one frame on non-terminal emissions so the terminal
     # chunk always carries codes: the generation scheduler never runs a final

@@ -309,14 +309,8 @@ def _bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
 
 
 _PROBE_SEED = 0
-# One Gaussian draw is not a bitwise proof. On sm_90 with cuDNN 9.24, implicit
-# spatial padding and an explicit pad are each deterministic, and fp32 matches,
-# but bf16/fp16 still differ by one ulp on a minority of inputs. Seed 0 can
-# match every element (fp16 2x2 with 32 channels, bf16 6x10 with a cached
-# frame) while the next seed does not; that false accept is then reused for
-# every later activation of the shape. Eight fixed seeds caught every such
-# shape exercised by the lossless decoder tests. Trials stay sequential so a
-# probe still holds one input, the reference copy, and two outputs.
+# On SM90 with cuDNN 9.24, implicit and explicit spatial padding can agree on
+# eight Gaussian draws but differ by an ulp on a later BF16 or FP16 frame.
 _PROBE_TRIALS = 8
 
 
@@ -324,6 +318,17 @@ def _random_like(t: torch.Tensor, generator: torch.Generator, std: float = 1.0) 
     """Gaussian tensor with ``t``'s shape, dtype and strides on the generator's device (``t`` may be on ``meta``)."""
     out = torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device=generator.device)
     return out.normal_(0.0, std, generator=generator)
+
+
+def _probe_input(x: torch.Tensor, generator: torch.Generator, cancel: bool) -> torch.Tensor:
+    if not cancel:
+        return _random_like(x, generator)
+    # Scale the cancelling products by a power of two so the convolution bias
+    # does not round away small differences in the accumulator.
+    probe = _random_like(x, generator, std=4096.0)
+    first, second = probe.chunk(2, dim=1)
+    second.copy_(first)
+    return probe
 
 
 # Process-global and written without a lock, like the verdict caches below: a VAE is driven by one thread per
@@ -493,16 +498,29 @@ def _equal_on_random_operands(
         _PROBE_STATS["declined_memory"] += 1
         return None
     fan_in_std = weight[0].numel() ** -0.5
+    # For ungrouped low-precision Conv3d, use the last trial to expose
+    # different accumulation orders. Equal input halves and opposite weight
+    # halves sum to zero in exact arithmetic, even at the padded edges.
+    can_cancel = (
+        x.ndim == 5
+        and x.shape[1] == weight.shape[1]
+        and x.shape[1] % 2 == 0
+        and (x.dtype in (torch.float16, torch.bfloat16) or torch.is_autocast_enabled(weight.device.type))
+    )
     try:
         equal = True
-        for seed in range(_PROBE_SEED, _PROBE_SEED + _PROBE_TRIALS):
+        for trial in range(_PROBE_TRIALS):
             # ``x`` may be a ``meta`` template: the probe operands live on the weight's device.
-            generator = torch.Generator(device=weight.device).manual_seed(seed)
+            generator = torch.Generator(device=weight.device).manual_seed(_PROBE_SEED + trial)
             probe_weight = _random_like(weight, generator, std=fan_in_std)
+            cancel = can_cancel and trial == _PROBE_TRIALS - 1
+            if cancel:
+                first, second = probe_weight.chunk(2, dim=1)
+                second.copy_(first).neg_()
             state = generator.get_state()
-            reference_out = reference(reference_input(_random_like(x, generator)), probe_weight)
+            reference_out = reference(reference_input(_probe_input(x, generator, cancel)), probe_weight)
             generator.set_state(state)
-            if not _bitwise_equal(candidate(_random_like(x, generator), probe_weight), reference_out):
+            if not _bitwise_equal(candidate(_probe_input(x, generator, cancel), probe_weight), reference_out):
                 equal = False  # one mismatch rejects the shape
                 break
     except (torch.OutOfMemoryError, RuntimeError) as exc:

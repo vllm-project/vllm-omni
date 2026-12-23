@@ -665,6 +665,7 @@ def test_model_executor_cpu_shards_keep_fast_personaplex_and_exclude_slow_stress
         "tests/model_executor",
     ]
     assert step["artifact_paths"] == ["artifacts/amd-cpu-suites/**/*"]
+    assert "--basetemp=$${TMPDIR:?}/p" in argv
     assert argv[argv.index("-m") + 1] == MODEL_EXECUTOR_CPU_MARKERS
     assert all(not arg.startswith("--ignore") for arg in argv)
     assert [arg.removeprefix("--deselect=") for arg in argv if arg.startswith("--deselect=")] == (
@@ -840,6 +841,28 @@ def test_pi05_nightly_collection_guard_uses_the_runtime_selector_and_fails_close
     )
 
 
+def test_rocm_fp8_d256_long_selection() -> None:
+    step = _find_step("ROCm FP8 - D256 long context", AMD_NIGHTLY_PIPELINE)
+    assert (step["agent_pool"], step["grade"]) == ("mi300_1", "NonBlocking")
+    assert step["env"]["VLLM_ROCM_USE_AITER"] == "1"
+    dependencies = _load_yaml(AMD_SOURCE_DEPENDENCIES)["source_file_dependencies"]
+    assert "rocm_fp8_d256_long" in step["source_file_dependencies"]
+    assert "tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip_long.py" in dependencies["rocm_fp8_d256_long"]
+    assert step["env"]["ROCM_DIFFUSION_RUN_LEVEL"] == "full_model"
+    assert split(step["commands"][-1]) == [
+        "bash",
+        ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
+        "1",
+        "3",
+        "30m",
+        "rocm-fp8-d256-long",
+        "tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip_long.py",
+        "-m",
+        "full_model and diffusion and rocm and MI325 and cards_1",
+    ]
+    assert step["artifact_paths"] == ["artifacts/rocm-fp8-d256-long/**/*"]
+
+
 def test_ar_paged_attention_gpu_lane_is_blocking_and_pinned() -> None:
     lane_definitions = []
     for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
@@ -993,7 +1016,7 @@ def test_rocm_fp8_dispatch_selection() -> None:
         "bash",
         ".buildkite/amd/scripts/run-rocm-diffusion-nightly.sh",
         "1",
-        "18",
+        "35",
         "30m",
         "rocm-fp8-dispatch",
         "tests/diffusion/rocm_fp8/test_flash_attn_fp8_hip.py",
