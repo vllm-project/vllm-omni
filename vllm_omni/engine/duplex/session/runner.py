@@ -604,9 +604,13 @@ class DuplexSessionRunner:
             self._note_resident_stage0_end(request_id, context, forwarded=True)
             if (
                 perf is not None
-                and self.session.capabilities.supports_speak_open_stats
                 and context.model_turn_id is not None
                 and context.output_chunk is not None
+                and self.plugin.output_carries_speech(
+                    segment_token_ids=context.segment_token_ids,
+                    segment_output_metadata=dict(context.segment_output_metadata),
+                    output=output,
+                )
             ):
                 perf.record_speak_open(
                     epoch=context.identity.fence.epoch, turn_id=context.model_turn_id, chunk=context.output_chunk

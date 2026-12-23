@@ -57,7 +57,6 @@ def minicpmo45_native_capabilities(*, max_sessions: int = 1) -> DuplexCapabiliti
         # The stage-0 sampler emits per-step capture payloads with
         # pre-truncation log-probabilities on demand.
         supports_action_capture=True,
-        supports_speak_open_stats=True,
     )
 
 

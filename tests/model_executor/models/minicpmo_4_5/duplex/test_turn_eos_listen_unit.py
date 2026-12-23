@@ -68,6 +68,29 @@ def test_listen_unit_carries_speech(token_ids: list[int], carries_speech: bool) 
     assert MiniCPMO45DuplexPolicy.listen_unit_carries_speech(token_ids, SPECIAL_TOKEN_IDS) is carries_speech
 
 
+@pytest.mark.parametrize(
+    ("token_ids", "unit_size", "carries_speech"),
+    [
+        ([SPEAK, TEXT, CHUNK_EOS], 3, True),
+        ([SPEAK, TEXT], 2, True),
+        ([LISTEN, SPEAK, TEXT, CHUNK_TTS_EOS], 3, True),
+        ([SPEAK, TEXT, TURN_EOS, LISTEN], 4, True),
+        ([CHUNK_EOS], 1, False),
+        ([SPEAK, CHUNK_EOS], 2, False),
+        ([SPEAK, TEXT, CHUNK_EOS, CHUNK_EOS], 1, False),
+        # The unit before was length-capped, so no terminator separates it from this one.
+        ([SPEAK, TEXT, TEXT, CHUNK_EOS], 1, False),
+    ],
+)
+def test_output_carries_speech(token_ids: list[int], unit_size: int, carries_speech: bool) -> None:
+    carried = MiniCPMO45DuplexPlugin(lambda *args: None).output_carries_speech(
+        segment_token_ids=tuple(token_ids[-1:]),
+        segment_output_metadata={"segment_output_token_count": unit_size},
+        output=_stage0_output(token_ids),
+    )
+    assert carried is carries_speech
+
+
 def _stage0_output(
     token_ids: list[int], *, finished: bool = True, text_input: bool = False, speech_yield: bool = False
 ) -> SimpleNamespace:

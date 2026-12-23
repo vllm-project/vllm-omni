@@ -901,6 +901,22 @@ class DuplexModelPlugin(ABC):
         streaming_context: object | None = None,
     ) -> DuplexOutputDecision | None: ...
 
+    def output_carries_speech(
+        self,
+        *,
+        segment_token_ids: tuple[int, ...],
+        segment_output_metadata: dict[str, object],
+        output: object,
+    ) -> bool:
+        """Whether a Stage-0 output forwarded to the next stage has speech for it.
+
+        ``session.stats`` reports the first such chunk of each model turn as its
+        ``speak_open_ns``. Default models report none; a plugin that implements
+        this must also advance ``model_turn_id`` itself.
+        """
+        del segment_token_ids, segment_output_metadata, output
+        return False
+
     def project_intermediate_output(
         self,
         *,

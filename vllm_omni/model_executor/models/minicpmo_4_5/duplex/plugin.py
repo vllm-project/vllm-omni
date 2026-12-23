@@ -503,6 +503,28 @@ def _completion_token_ids(completion: object | None) -> list[int]:
     return []
 
 
+def _unit_token_ids(
+    stage_id: int,
+    completion: object | None,
+    segment_token_ids: Sequence[int],
+    segment_output_metadata: Mapping[str, object],
+) -> list[int]:
+    """The longest token snapshot of an output, bounded on Stage 0 by the raw unit size.
+
+    A length-capped unit can leave TURN_EOS immediately before a later standalone LISTEN.
+    """
+    token_ids = max(
+        (
+            _completion_token_ids(completion) or list(segment_token_ids),
+            _coerce_int_list(getattr(completion, "cumulative_token_ids", None)),
+            list(segment_token_ids),
+        ),
+        key=len,
+    )
+    count = segment_output_metadata.get("segment_output_token_count")
+    return token_ids[-count:] if stage_id == 0 and isinstance(count, int) and count > 0 else token_ids
+
+
 def _stage_config_value(runtime_config: dict[str, object], key: str, stage_id: int) -> object | None:
     raw = runtime_config.get(key)
     if isinstance(raw, dict):
@@ -1008,15 +1030,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
 
         stop_reason = getattr(completion, "stop_reason", None) if completion is not None else None
         token_ids = _completion_token_ids(completion) or list(segment_token_ids)
-        unit_ids = max(
-            (token_ids, _coerce_int_list(getattr(completion, "cumulative_token_ids", None)), list(segment_token_ids)),
-            key=len,
-        )
-        # A length-capped unit can leave TURN_EOS immediately before a later
-        # standalone LISTEN. Bound the processed snapshot by the raw unit size.
-        count = segment_output_metadata.get("segment_output_token_count")
-        if stage_id == 0 and isinstance(count, int) and count > 0:
-            unit_ids = unit_ids[-count:]
+        unit_ids = _unit_token_ids(stage_id, completion, segment_token_ids, segment_output_metadata)
         # Text can end its first generation unit before producing content.
         # There is nothing for the Talker; notify the session so an opened
         # response can advance through the normal continuation clock.
@@ -1070,6 +1084,19 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             action=DuplexOutputAction.DIRECT_RESPONSE,
             metadata=metadata,
         )
+
+    def output_carries_speech(
+        self,
+        *,
+        segment_token_ids: tuple[int, ...],
+        segment_output_metadata: dict[str, object],
+        output: object,
+    ) -> bool:
+        completion = _first_completion(output)
+        special_token_ids = _special_token_ids(segment_output_metadata)
+        special_token_ids.update(_special_token_ids(_multimodal_output(output, completion)))
+        unit_ids = _unit_token_ids(0, completion, segment_token_ids, segment_output_metadata)
+        return MiniCPMO45DuplexPolicy.unit_carries_speech(unit_ids, special_token_ids)
 
     def project_intermediate_output(self, *, stage_id: int, output: object, context: object) -> bool:
         # Observe the text unit's actual model turn without consuming the

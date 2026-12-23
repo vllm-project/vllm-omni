@@ -1671,11 +1671,12 @@ for queue updates and the final validity check before delivery.
   duration. `DuplexEngineSession.perf`
   (`SessionPerfLedger`) groups chunks by turn with their acceptance times and
   spans (a chunk is done at its last span end), and records each turn's emitted audio through the
-  response it belongs to. For a plugin that declares
-  `supports_speak_open_stats` (stage 0 forwards only spoken units, and the
-  plugin advances `model_turn_id` per model turn), the runner also records the
-  chunk whose stage-0 output it first forwards in each model turn
-  (`DuplexOutputContext.output_chunk`), reported as the turn's `speak_open_ns`; turns close on
+  response it belongs to. A plugin that advances `model_turn_id` per model turn
+  can implement `output_carries_speech`; the runner then records, for each model
+  turn, the chunk (`DuplexOutputContext.output_chunk`) of the first forwarded
+  stage-0 output that carries speech, reported as the turn's `speak_open_ns`.
+  MiniCPM-o 4.5 answers from the unit's tokens, so an empty hand-off does not
+  open a turn. Turns close on
   model-turn completion, barge-in or
   close. The runner answers `session.stats.get` from the ledger on
   the ordered mailbox; clients derive busy RTF, stall ratio and the speak-open TTFP

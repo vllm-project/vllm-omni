@@ -820,12 +820,11 @@ When the first audio comes more than one input period after the append that made
 arrive in between move that start forward, so all of these read short by whole periods (a 2.3 s reply on 1 s units
 reads 0.3 s). That happens when the server falls behind, and also at low load when the speaking step yields too few
 codec frames for audio and the next unit's step emits the first piece.
-`duplex_stats_ttfp_ms` starts at the append that made the model speak (RFC #8283, origin 2): the one whose stage-0
-output first went to the next stage in the response's model turn. `session.stats` records it per turn as
-`speak_open_ns`, so the key needs `collect_stats` but not a final turn. Only models whose plugin declares
-`supports_speak_open_stats` record it (MiniCPM-o 4.5 today: its stage 0 forwards only spoken units and it advances its
-own model turn); other pipelines get no key. Unlike the server key it also counts the plugin's prompt
-preparation for that append. OmniInteract, Omni-DuplexEval and the
+`duplex_stats_ttfp_ms` starts at the append that made the model speak (RFC #8283, origin 2): the first one in the
+response's model turn whose stage-0 output carried speech to the next stage. `session.stats` records it per turn as
+`speak_open_ns`, so the key needs `collect_stats` but not a final turn. Only models whose plugin implements
+`output_carries_speech` record it (MiniCPM-o 4.5 and the plugins derived from it); other pipelines get no key. Unlike the server key it also
+counts the plugin's prompt preparation for that append. OmniInteract, Omni-DuplexEval and the
 long-video runner report it; the Seed-TTS per-turn stats do not.
 
 For MiniCPM-o 4.5 duplex with a separate encoder, Stage 0 includes the host-side

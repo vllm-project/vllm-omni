@@ -240,20 +240,36 @@ class MiniCPMO45DuplexPolicy:
         return unit is not None and len(unit) > 1
 
     @staticmethod
+    def unit_carries_speech(token_ids: Sequence[int], special_token_ids: Mapping[str, int]) -> bool:
+        """Whether the last unit has tokens for the Talker after its opening decision.
+
+        A chunk terminator alone, or ``<|speak|>`` straight into one, is forwarded as an empty hand-off.
+        """
+        return len(MiniCPMO45DuplexPolicy._last_unit(token_ids, special_token_ids)) > 1
+
+    @staticmethod
     def _current_unit(token_ids: Sequence[int], special_token_ids: Mapping[str, int]) -> Sequence[int] | None:
         """The tokens after the previous unit terminator, for a unit that ends in LISTEN; else ``None``."""
         listen_id = special_token_ids.get("listen_token_id")
         if listen_id is None or not token_ids or token_ids[-1] != listen_id:
             return None
+        return MiniCPMO45DuplexPolicy._last_unit(token_ids, special_token_ids)
+
+    @staticmethod
+    def _last_unit(token_ids: Sequence[int], special_token_ids: Mapping[str, int]) -> Sequence[int]:
+        """The tokens after the previous unit terminator, without the unit's own terminator."""
         unit_terminators = {
-            listen_id,
+            special_token_ids.get("listen_token_id"),
             special_token_ids.get("chunk_eos_token_id"),
             special_token_ids.get("chunk_tts_eos_token_id"),
         }
-        start = len(token_ids) - 1
+        end = len(token_ids)
+        if end and token_ids[end - 1] in unit_terminators:
+            end -= 1
+        start = end
         while start > 0 and token_ids[start - 1] not in unit_terminators:
             start -= 1
-        return token_ids[start:-1]
+        return token_ids[start:end]
 
     @classmethod
     def audio_token_count(cls, sample_count: int) -> int:

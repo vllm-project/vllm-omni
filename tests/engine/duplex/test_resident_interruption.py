@@ -842,6 +842,29 @@ async def test_session_stats_time_the_followup_from_the_first_append_of_its_mode
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3, "collect_stats": True}], indirect=True)
+@pytest.mark.parametrize("empty", [[CHUNK_EOS], [SPEAK, CHUNK_EOS]], ids=["terminator_only", "speak_then_terminator"])
+async def test_session_stats_skip_a_forwarded_unit_that_carries_no_speech(h, empty):
+    """Chunk 1's unit goes to the Talker as an empty hand-off, chunk 2 listens and chunk 3 speaks, all in turn 0."""
+    for _ in range(3):
+        await h.run(append_audio())
+    request_id = h.stage0_request_id()
+
+    def deliver(tokens, text, seq):
+        output = _stage0(request_id, tokens, text, stop=True)
+        return h.deliver(output, stage_id=0, segment_finished=True, model_turn_id=0, output_chunk=(0, seq))
+
+    assert not deliver(empty, "", 1)
+    assert deliver([*empty, LISTEN], "", 2)
+    assert not deliver([*empty, LISTEN, SPEAK, A, CHUNK_EOS], "嗯，", 3)
+    await h.deliver_and_settle(tts_output(request_id), stage_id=2, output_chunk=(0, 3))
+    turns = h.session.perf.snapshot()["turns"]
+    submitted = {chunk["seq"]: chunk["submitted_ns"] for turn in turns for chunk in turn["chunks"]}
+    (spoken,) = [turn for turn in turns if turn["response_ids"]]
+    assert spoken["speak_open_ns"] == submitted[3]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "h",
     [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 1}}],
