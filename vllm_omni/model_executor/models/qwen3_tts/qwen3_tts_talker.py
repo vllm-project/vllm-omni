@@ -43,6 +43,7 @@ from .configuration_qwen3_tts import Qwen3TTSConfig, Qwen3TTSTalkerConfig
 from .first_audio import talker_first_audio_enabled
 from .input_stream import Qwen3TTSTextInput, TextEndGate
 from .prompt_embeds_builder import (
+    PinnedStagingRing,
     Qwen3TTSPromptEmbedsBuilder,
     has_tts_text_conditioning,
     resolve_x_vector_only,
@@ -362,6 +363,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         self._mrv2_silence_ban_mask: torch.Tensor | None = None
         # MRV2's per-row sampled-frame counts while mrv2_sampling_context is open.
         self._mrv2_num_output_tokens: torch.Tensor | None = None
+        self._mimi_pinned_ring: PinnedStagingRing | None = None
 
         # Keys that should stay on GPU in model_intermediate_buffer to avoid
         # CPU-to-GPU round-trips on every decode step.
@@ -1468,14 +1470,27 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             resampler = AudioResampler(target_sr=target_sr)
             wavs = [resampler.resample(w.astype(np.float32), orig_sr=int(sr)) for w in wavs]
 
-        inputs = fe(
-            raw_audio=wavs,
-            sampling_rate=target_sr,
-            return_tensors="pt",
-        )
-        input_values = inputs["input_values"].squeeze(1).to(device=device, dtype=torch.bfloat16)
         downsample = self._encoder_downsample_rate
         valid_code_lengths = [(int(wav.size) + downsample - 1) // downsample for wav in wavs]
+        if device.type == "cuda" and not getattr(fe, "normalize", False):
+            max_samples = max(int(wav.size) for wav in wavs)
+            bsz = len(wavs)
+            if self._mimi_pinned_ring is None:
+                self._mimi_pinned_ring = PinnedStagingRing(
+                    dtype=torch.float32, initial_elems=max(bsz * max_samples, 8 * 24000 * 15)
+                )
+            idx, staged = self._mimi_pinned_ring.acquire((bsz, max_samples))
+            staged.zero_()
+            for row, wav in enumerate(wavs):
+                staged[row, : int(wav.size)].copy_(torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32)))
+            input_values = self._mimi_pinned_ring.copy_to_device(idx, staged, device).to(dtype=torch.bfloat16)
+        else:
+            inputs = fe(
+                raw_audio=wavs,
+                sampling_rate=target_sr,
+                return_tensors="pt",
+            )
+            input_values = inputs["input_values"].squeeze(1).to(device=device, dtype=torch.bfloat16)
 
         with torch.inference_mode():
             inp_3d = input_values.unsqueeze(1)
@@ -1610,6 +1625,13 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
 
         if device.type != "cuda" or not current_platform.is_cuda():
             return
+
+        if self._mimi_pinned_ring is None:
+            self._mimi_pinned_ring = PinnedStagingRing(dtype=torch.float32, initial_elems=8 * 24000 * 15)
+        if self._prompt_builder._spk_pinned_ring is None:
+            self._prompt_builder._spk_pinned_ring = PinnedStagingRing(dtype=torch.float32, initial_elems=8 * 24000 * 15)
+        if self._prompt_builder._text_ids_pinned_ring is None:
+            self._prompt_builder._text_ids_pinned_ring = PinnedStagingRing(dtype=torch.long, initial_elems=4096)
 
         try:
             from .mimi_encoder_graph import CUDAMimiEncoderGraphRunner

@@ -329,6 +329,70 @@ def _cached_hann_window(win_size: int) -> torch.Tensor:
     return torch.hann_window(win_size, dtype=torch.float32)
 
 
+class PinnedStagingRing:
+    """Event-guarded ring of contiguous 1D pinned CPU staging buffers for async H2D."""
+
+    def __init__(self, *, dtype: torch.dtype, initial_elems: int, slots: int = 4) -> None:
+        self._dtype = dtype
+        self._slots = max(1, slots)
+        self._buffers: list[torch.Tensor] = [
+            torch.empty(initial_elems, dtype=dtype, device="cpu", pin_memory=True) for _ in range(self._slots)
+        ]
+        self._events: list[torch.cuda.Event | None] = [None] * self._slots
+        self._cursor = 0
+
+    def acquire(self, shape: tuple[int, ...]) -> tuple[int, torch.Tensor]:
+        idx = self._cursor
+        self._cursor = (idx + 1) % self._slots
+        ev = self._events[idx]
+        if ev is not None:
+            ev.synchronize()
+        numel = 1
+        for dim in shape:
+            numel *= dim
+        buf = self._buffers[idx]
+        if buf.numel() < numel:
+            buf = torch.empty(max(numel, buf.numel()), dtype=self._dtype, device="cpu", pin_memory=True)
+            self._buffers[idx] = buf
+        return idx, buf.narrow(0, 0, numel).view(shape)
+
+    def copy_to_device(self, idx: int, staged: torch.Tensor, device: torch.device) -> torch.Tensor:
+        out = staged.to(device=device, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record()
+        self._events[idx] = ev
+        return out
+
+
+@lru_cache(maxsize=16)
+def _cached_mel_filter_bank_on_device(
+    device_str: str, sampling_rate: int, n_fft: int, n_mels: int, fmin: int, fmax: int | None
+) -> torch.Tensor:
+    return _cached_mel_filter_bank(sampling_rate, n_fft, n_mels, fmin, fmax).to(device=torch.device(device_str))
+
+
+@lru_cache(maxsize=16)
+def _cached_hann_window_on_device(device_str: str, win_size: int) -> torch.Tensor:
+    return _cached_hann_window(win_size).to(device=torch.device(device_str))
+
+
+@lru_cache(maxsize=16)
+def _cached_dft_matrix_on_device(device_str: str, n_fft: int, win_size: int) -> torch.Tensor:
+    """Cached real+imag windowed DFT projection ``[2 * (n_fft // 2 + 1), n_fft]``.
+
+    Avoids ``torch.stft`` -> ``cufftPlanMany`` stream syncs on every unique
+    reference waveform length on CUDA.
+    """
+    dev = torch.device(device_str)
+    win = _cached_hann_window_on_device(device_str, win_size).to(dtype=torch.float32)
+    k = torch.arange(n_fft // 2 + 1, device=dev, dtype=torch.float32)[:, None]
+    n = torch.arange(n_fft, device=dev, dtype=torch.float32)[None, :]
+    ang = (-2.0 * torch.pi / float(n_fft)) * (k * n)
+    dft_re = torch.cos(ang) * win[None, :]
+    dft_im = torch.sin(ang) * win[None, :]
+    return torch.cat((dft_re, dft_im), dim=0).contiguous()
+
+
 def mel_spectrogram(
     y: torch.Tensor,
     n_fft: int,
@@ -345,28 +409,35 @@ def mel_spectrogram(
     """Mel spectrogram via torch STFT and a (cached) mel filterbank."""
     device = y.device
     if mel_basis is None:
-        mel_basis = _cached_mel_filter_bank(sampling_rate, n_fft, num_mels, fmin, fmax).to(device)
+        mel_basis = _cached_mel_filter_bank_on_device(str(device), sampling_rate, n_fft, num_mels, fmin, fmax)
     elif mel_basis.device != device:
         mel_basis = mel_basis.to(device)
-    if hann_window is None:
-        hann_window = _cached_hann_window(win_size).to(device)
-    elif hann_window.device != device:
-        hann_window = hann_window.to(device)
     padding = (n_fft - hop_size) // 2
     y = torch.nn.functional.pad(y.unsqueeze(1), (padding, padding), mode="reflect").squeeze(1)
-    spec = torch.stft(
-        y,
-        n_fft,
-        hop_length=hop_size,
-        win_length=win_size,
-        window=hann_window,
-        center=center,
-        pad_mode="reflect",
-        normalized=False,
-        onesided=True,
-        return_complex=True,
-    )
-    spec = torch.sqrt(torch.view_as_real(spec).pow(2).sum(-1) + 1e-9)
+    if device.type == "cuda" and not center and win_size == n_fft and hann_window is None:
+        dft_w = _cached_dft_matrix_on_device(str(device), n_fft, win_size)
+        n_bins = n_fft // 2 + 1
+        dft_out = torch.nn.functional.linear(y.unfold(-1, n_fft, hop_size), dft_w)
+        re, im = dft_out[..., :n_bins], dft_out[..., n_bins:]
+        spec = torch.sqrt(re * re + im * im + 1e-9).transpose(1, 2)
+    else:
+        if hann_window is None:
+            hann_window = _cached_hann_window_on_device(str(device), win_size)
+        elif hann_window.device != device:
+            hann_window = hann_window.to(device)
+        spec = torch.stft(
+            y,
+            n_fft,
+            hop_length=hop_size,
+            win_length=win_size,
+            window=hann_window,
+            center=center,
+            pad_mode="reflect",
+            normalized=False,
+            onesided=True,
+            return_complex=True,
+        )
+        spec = torch.sqrt(torch.view_as_real(spec).pow(2).sum(-1) + 1e-9)
     mel_spec = torch.matmul(mel_basis, spec)
     return _dynamic_range_compression(mel_spec)
 
@@ -531,10 +602,18 @@ class Qwen3TTSPromptEmbedsBuilder:
         # Bounded LRU; caller-supplied orig_sr can otherwise grow this without limit.
         self._resampler_cache: OrderedDict[tuple[int, int], AudioResampler] = OrderedDict()
         self._resampler_cache_max = 16
+        self.speaker_graph_runner: Any | None = None
+        self._spk_pinned_ring: PinnedStagingRing | None = None
+        self._text_ids_pinned_ring: PinnedStagingRing | None = None
+        self._stacked_residual_embed_weight: torch.Tensor | None = None
+        self._stacked_residual_offsets: torch.Tensor | None = None
+        self._stacked_residual_vocab: int = 0
 
     def clear_weight_caches(self) -> None:
         self.speaker_generation = object()
         self._projected_text_table = None
+        self._stacked_residual_embed_weight = None
+        self._stacked_residual_offsets = None
         self._projected_token_cache.clear()
         self._ref_audio_artifact_cache.clear()
         self._custom_voice_prompt_cache.clear()
@@ -1034,7 +1113,15 @@ class Qwen3TTSPromptEmbedsBuilder:
         # instead of materializing a CPU mel tensor and copying it per request.
         # Devices without torch.stft set _mel_spectrogram_on_cpu instead.
         mel_device = torch.device("cpu") if self._mel_spectrogram_on_cpu else dev
-        wav_tensor = torch.from_numpy(wav).to(device=mel_device, dtype=torch.float32).unsqueeze(0)
+        if mel_device.type == "cuda":
+            wav_len = int(wav.size)
+            if self._spk_pinned_ring is None:
+                self._spk_pinned_ring = PinnedStagingRing(dtype=torch.float32, initial_elems=max(wav_len, 24000 * 15))
+            idx, staged = self._spk_pinned_ring.acquire((1, wav_len))
+            staged[0].copy_(torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32)))
+            wav_tensor = self._spk_pinned_ring.copy_to_device(idx, staged, mel_device)
+        else:
+            wav_tensor = torch.from_numpy(wav).to(device=mel_device, dtype=torch.float32).unsqueeze(0)
         mels = mel_spectrogram(
             wav_tensor,
             n_fft=1024,
@@ -1050,6 +1137,57 @@ class Qwen3TTSPromptEmbedsBuilder:
         spk_out = runner.maybe_encode(mels_dev) if runner is not None else None
         spk = spk_out[0] if spk_out is not None else self._speaker_encoder(mels_dev)[0]
         return spk.to(dtype=dtype)
+
+    def _extract_speaker_embeddings_batch(self, wavs: list[np.ndarray], sr: int) -> list[torch.Tensor]:
+        """Extract speaker embeddings for a batch of waveforms with one padded H2D + GPU mel pass."""
+        dev = self._device()
+        dtype = self._embedding_dtype
+        spk_param = next(self._speaker_encoder.parameters(), None)
+        if spk_param is not None and (spk_param.device != dev or spk_param.dtype != dtype):
+            self._speaker_encoder.to(device=dev, dtype=dtype)
+        target_sr = int(self._config.speaker_encoder_config.sample_rate)
+        if sr != target_sr:
+            resampler = self._get_resampler(int(sr), target_sr)
+            wavs = [resampler.resample(w.astype(np.float32), orig_sr=int(sr)) for w in wavs]
+        lengths = [int(w.size) for w in wavs]
+        max_len = max(lengths)
+        bsz = len(wavs)
+        if dev.type == "cuda":
+            if self._spk_pinned_ring is None:
+                self._spk_pinned_ring = PinnedStagingRing(
+                    dtype=torch.float32, initial_elems=max(bsz * max_len, 8 * 24000 * 15)
+                )
+            idx, staged = self._spk_pinned_ring.acquire((bsz, max_len))
+            staged.zero_()
+            for i, w in enumerate(wavs):
+                staged[i, : lengths[i]].copy_(torch.from_numpy(np.ascontiguousarray(w, dtype=np.float32)))
+            wav_dev = self._spk_pinned_ring.copy_to_device(idx, staged, dev)
+        else:
+            staged = torch.zeros((bsz, max_len), dtype=torch.float32, device="cpu")
+            for i, w in enumerate(wavs):
+                staged[i, : lengths[i]].copy_(torch.from_numpy(np.ascontiguousarray(w, dtype=np.float32)))
+            wav_dev = staged.to(device=dev)
+        runner = self.speaker_graph_runner
+        results: list[torch.Tensor] = []
+        for i, wav_len in enumerate(lengths):
+            mel_i = (
+                mel_spectrogram(
+                    wav_dev[i : i + 1, :wav_len],
+                    n_fft=1024,
+                    num_mels=128,
+                    sampling_rate=24000,
+                    hop_size=256,
+                    win_size=1024,
+                    fmin=0,
+                    fmax=12000,
+                )
+                .transpose(1, 2)
+                .to(dtype=dtype)
+            )
+            spk_out = runner.maybe_encode(mel_i) if runner is not None else None
+            spk = spk_out[0] if spk_out is not None else self._speaker_encoder(mel_i)[0]
+            results.append(spk.to(dtype=dtype))
+        return results
 
     def encode_ref_audio_batch(
         self,
@@ -1196,8 +1334,11 @@ class Qwen3TTSPromptEmbedsBuilder:
                 # Keep the original per-request path responsible for surfacing
                 # invalid ref_audio errors with its existing messages.
                 continue
-            info_dict[NORMALIZED_REF_AUDIO_KEY] = (wav, sr)
-            cache_key = self.make_ref_audio_cache_key(wav, sr)
+            cache_key = (
+                cache_key_from_serving
+                if isinstance(cache_key_from_serving, str) and cache_key_from_serving
+                else self.make_ref_audio_cache_key(wav, sr)
+            )
             info_dict[REF_AUDIO_CACHE_KEY] = cache_key
             cached = self.get_ref_audio_artifacts(cache_key)
             if cached is not None:
@@ -1205,6 +1346,12 @@ class Qwen3TTSPromptEmbedsBuilder:
                 if isinstance(cached_ref_code, torch.Tensor):
                     info_dict.setdefault("codes", {})[PRECOMPUTED_REF_CODE_KEY] = cached_ref_code
                     continue
+            if self._speaker_encoder is not None:
+                target_sr = int(self._config.speaker_encoder_config.sample_rate)
+                if int(sr) != target_sr:
+                    wav = self._get_resampler(int(sr), target_sr).resample(wav.astype(np.float32), orig_sr=int(sr))
+                    sr = target_sr
+            info_dict[NORMALIZED_REF_AUDIO_KEY] = (wav, sr)
             groups.setdefault(int(sr), []).append((info_dict, wav, int(sr)))
 
         if pending_text or pending_ref_text:
@@ -1237,8 +1384,15 @@ class Qwen3TTSPromptEmbedsBuilder:
                 if not valid_items:
                     continue
                 use_async_h2d = device.type == "cuda"
-                packed_ids_cpu = torch.tensor(flat_ids, dtype=torch.long, pin_memory=use_async_h2d)
-                packed_ids = packed_ids_cpu.to(device=device, non_blocking=use_async_h2d)
+                if use_async_h2d:
+                    n_ids = len(flat_ids)
+                    if self._text_ids_pinned_ring is None:
+                        self._text_ids_pinned_ring = PinnedStagingRing(dtype=torch.long, initial_elems=max(n_ids, 4096))
+                    idx, staged_ids = self._text_ids_pinned_ring.acquire((n_ids,))
+                    staged_ids.copy_(torch.tensor(flat_ids, dtype=torch.long))
+                    packed_ids = self._text_ids_pinned_ring.copy_to_device(idx, staged_ids, device)
+                else:
+                    packed_ids = torch.tensor(flat_ids, dtype=torch.long, device=device)
                 offset = 0
                 for info_dict, num_ids in valid_items:
                     info_dict[key] = packed_ids.narrow(0, offset, num_ids)
@@ -1261,6 +1415,15 @@ class Qwen3TTSPromptEmbedsBuilder:
                 cache_key = info_dict.get(REF_AUDIO_CACHE_KEY)
                 if isinstance(cache_key, str) and cache_key:
                     self.put_ref_audio_artifacts(cache_key, ref_code=ref_code_t)
+            if self._speaker_encoder is not None and not self._mel_spectrogram_on_cpu:
+                try:
+                    spk_embeds = self._extract_speaker_embeddings_batch(wavs, int(sr))
+                    for (info_dict, _wav, _item_sr), spk_embed in zip(items, spk_embeds, strict=True):
+                        cache_key = info_dict.get(REF_AUDIO_CACHE_KEY)
+                        if isinstance(cache_key, str) and cache_key:
+                            self.put_ref_audio_artifacts(cache_key, ref_spk_embedding=spk_embed)
+                except Exception as exc:
+                    logger.debug("Qwen3-TTS batched speaker encode failed; falling back to serial path: %s", exc)
 
         self._batched_text_embeds = self._project_texts_batch(req_infos)
 
@@ -1327,14 +1490,35 @@ class Qwen3TTSPromptEmbedsBuilder:
         text_embed = torch.cat([text_embed, tts_eos_embed], dim=1)
 
         # codec embed (codec bos + codec) 1 T2 D
-        residual_embeds = self._residual_code_embeddings()
-        codec_embed: list[torch.Tensor] = []
-        for i in range(int(self._talker_config.num_code_groups)):
-            if i == 0:
-                codec_embed.append(self._codec_embed(ref_code[:, :1]))
-            else:
-                codec_embed.append(residual_embeds[i - 1](ref_code[:, i : i + 1]))
-        codec_embed_sum = torch.cat(codec_embed, dim=1).sum(1).unsqueeze(0)  # [1,T,H]
+        num_groups = int(self._talker_config.num_code_groups)
+        stacked = self._stacked_residual_embed_weight
+        if stacked is None or stacked.device != ref_code.device:
+            residual_embeds = self._residual_code_embeddings()
+            weights = [getattr(m, "weight", None) for m in residual_embeds[: num_groups - 1]]
+            if len(weights) == num_groups - 1 and all(isinstance(w, torch.Tensor) and w.ndim == 2 for w in weights):
+                vocab_sizes = {int(w.shape[0]) for w in weights}
+                if len(vocab_sizes) == 1:
+                    self._stacked_residual_vocab = int(weights[0].shape[0])
+                    self._stacked_residual_embed_weight = torch.cat(weights, dim=0).contiguous()
+                    self._stacked_residual_offsets = (
+                        torch.arange(num_groups - 1, device=ref_code.device, dtype=torch.long)
+                        * self._stacked_residual_vocab
+                    ).unsqueeze(0)
+                    stacked = self._stacked_residual_embed_weight
+        if stacked is not None and stacked.device == ref_code.device:
+            cb0 = self._codec_embed(ref_code[:, 0])
+            res_ids = ref_code[:, 1:num_groups] + self._stacked_residual_offsets
+            res_sum = torch.nn.functional.embedding(res_ids, stacked).sum(dim=1)
+            codec_embed_sum = (cb0 + res_sum).unsqueeze(0)
+        else:
+            residual_embeds = self._residual_code_embeddings()
+            codec_embed: list[torch.Tensor] = []
+            for i in range(num_groups):
+                if i == 0:
+                    codec_embed.append(self._codec_embed(ref_code[:, :1]))
+                else:
+                    codec_embed.append(residual_embeds[i - 1](ref_code[:, i : i + 1]))
+            codec_embed_sum = torch.cat(codec_embed, dim=1).sum(1).unsqueeze(0)  # [1,T,H]
         codec_embed_sum = torch.cat(
             [
                 self._codec_embed(self._long_tensor([self._talker_config.codec_bos_id], codec_embed_sum.device)),
@@ -1349,8 +1533,9 @@ class Qwen3TTSPromptEmbedsBuilder:
             # Official non-streaming mode: append the full text conditioning in
             # prefill, and use PAD in decode steps.
             icl_input_embed = text_embed + self._codec_embed(
-                torch.tensor(
-                    [[self._talker_config.codec_pad_id] * text_lens],
+                torch.full(
+                    (1, text_lens),
+                    int(self._talker_config.codec_pad_id),
                     device=codec_embed_sum.device,
                     dtype=torch.long,
                 )
