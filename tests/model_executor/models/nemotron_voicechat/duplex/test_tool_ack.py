@@ -806,7 +806,7 @@ def test_prepare_runtime_config_tokenizes_ack_messages() -> None:
 
 
 def test_long_result_returns_to_fast_path_after_speech() -> None:
-    session = {"forced_function_tokens": list(range(200)), "nvc_result_pacing_budget": 24}
+    session: dict[str, Any] = {"forced_function_tokens": list(range(200)), "nvc_result_pacing_budget": 24}
     for i in range(200):
         NemotronVoiceChatThinkerForConditionalGeneration._sync_forced_function_response(session, {})
         assert bool(session.get("nvc_paced_result")) == (i < 24)
