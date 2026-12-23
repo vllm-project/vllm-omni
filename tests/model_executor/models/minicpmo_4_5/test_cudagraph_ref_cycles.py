@@ -11,6 +11,7 @@ import sys
 import types
 import weakref
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -46,7 +47,16 @@ class _StandinGraph:
 
 
 class _WeakModel:
-    pass
+    _mrv2_duplex_sampler: Any
+    _mrv2_sampling_infos: dict[str, Any]
+    _mrv2_sampler: Any
+    _minicpmo45_duplex_data_plane_helper: Any
+    thinker: Any
+    model: Any
+    processor: Any
+    tokenizer: Any
+    config: Any
+    runtime: Any
 
 
 def _assert_freed_without_gc(factory):
@@ -70,9 +80,12 @@ def test_token2wav_flow_encoder_graph_releases_without_gc():
     def build():
         owner = BatchedToken2Wav.__new__(BatchedToken2Wav)
         calls: list[bool] = []
-        owner._encode_chunk_eager = lambda tokens, *, last_chunk, cnn_cache, att_cache: (
-            calls.append(last_chunk) or (tokens, cnn_cache, att_cache)
-        )
+
+        def _encode_chunk_eager(tokens, *, last_chunk, cnn_cache, att_cache):
+            calls.append(last_chunk)
+            return (tokens, cnn_cache, att_cache)
+
+        owner._encode_chunk_eager = _encode_chunk_eager
         owner._encoder_position_tables = lambda: (torch.zeros(1),)
         owner_ref = weakref.ref(owner)
         graphs = FlowEncoderGraphs(
@@ -162,8 +175,8 @@ def test_reference_audio_graphs_release_without_gc(monkeypatch):
         return obj, (weakref.ref(obj.graph), weakref.ref(standin))
 
     def build_s3():
-        fake_s3 = types.ModuleType("s3tokenizer")
-        fake_v2 = types.ModuleType("s3tokenizer.model_v2")
+        fake_s3: Any = types.ModuleType("s3tokenizer")
+        fake_v2: Any = types.ModuleType("s3tokenizer.model_v2")
 
         class _AudioEncoderV2:
             def parameters(self):
