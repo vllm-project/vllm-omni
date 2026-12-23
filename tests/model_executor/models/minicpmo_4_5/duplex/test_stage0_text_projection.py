@@ -146,6 +146,28 @@ def test_full_pipeline_stage0_without_tokenizer_does_not_observe_first_text() ->
     assert not session.has_observed_first_text(REQUEST_ID)
 
 
+def test_text_only_stage0_turn_end_still_closes_the_response() -> None:
+    session, _ = _session(thinker_only=False, tokenizer=None)
+    output = SimpleNamespace(
+        request_id=REQUEST_ID,
+        finished=True,
+        stage_id=0,
+        outputs=[SimpleNamespace(text="", token_ids=[11, 12], stop_reason=None, multimodal_output={})],
+        multimodal_output={"turn_end": True},
+    )
+    results = _project(
+        session,
+        output,
+        modalities=("text",),
+        auto_responds=False,
+        active_response_id="resp",
+        turn_id=0,
+        active_response_turn_id=0,
+    )
+    assert any(result.get("end_of_turn") is True for result in results)
+    assert not any(result.get("observes_first_text") for result in results)
+
+
 def test_full_pipeline_stage0_observes_first_text_without_encoding_latent() -> None:
     session, encoded = _session(thinker_only=False)
     output = _snapshot([SPEAK, A], "一")
@@ -358,6 +380,40 @@ def test_listen_only_units_are_listen_decisions_without_text() -> None:
         assert results[0]["end_of_turn"] is False
         assert results[0]["model_turn_id"] == 0
         assert not results[0].get("text")
+
+
+@pytest.mark.parametrize(
+    ("text_input", "duplex_turn_id", "expected_turn_id"),
+    [
+        (False, None, None),
+        (False, 0, 0),
+        (True, None, 1),
+    ],
+    ids=["mailbox_ignored", "metadata_turn", "text_input_mailbox"],
+)
+def test_native_listen_turn_id_ignores_mailbox_unless_text_input(
+    text_input: bool, duplex_turn_id: int | None, expected_turn_id: int | None
+) -> None:
+    session, _ = _session(thinker_only=False)
+    output = _snapshot([LISTEN], "", stop=True)
+    output.stage_id = 0
+    output.finished = True
+    if text_input:
+        output.multimodal_output["duplex_text_input"] = 1
+    if duplex_turn_id is not None:
+        output.multimodal_output["duplex_turn_id"] = duplex_turn_id
+    results = _project(
+        session,
+        output,
+        modalities=("text", "audio"),
+        turn_id=0,
+        active_response_turn_id=0,
+        model_turn_id=1,
+    )
+    assert len(results) == 1
+    assert results[0]["is_listen"] is True
+    assert results[0].get("continue_with_partial_input") is text_input
+    assert results[0].get("model_turn_id") == expected_turn_id
 
 
 def test_speech_yield_closes_only_a_trailing_listen() -> None:

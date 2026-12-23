@@ -271,7 +271,8 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                         mm_output = inner_mm_output
         mm_output = dict(mm_output) if isinstance(mm_output, Mapping) else {}
 
-        producer_turn_id = output_turn_id_from_metadata(mm_output)
+        metadata_turn_id = output_turn_id_from_metadata(mm_output)
+        producer_turn_id = metadata_turn_id
         if producer_turn_id is None:
             producer_turn_id = context.model_turn_id
         text_input = coerce_int(mm_output.get("duplex_text_input")) == 1
@@ -394,12 +395,13 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                 continue_with_partial_input=text_input and not end_of_turn,
                 interruption_completed=interruption,
             )
-            if output_turn_id is not None:
-                listen_result["model_turn_id"] = output_turn_id
+            listen_turn_id = output_turn_id if (text_input or interruption) else metadata_turn_id
+            if listen_turn_id is not None:
+                listen_result["model_turn_id"] = listen_turn_id
             yield listen_result
             return
 
-        if not self.thinker_only and stage_id == 0:
+        if not self.thinker_only and stage_id == 0 and "audio" in context.modalities:
             yield from self._observe_stage0_first_text(
                 request_id=request_id,
                 request_state=request_state,
