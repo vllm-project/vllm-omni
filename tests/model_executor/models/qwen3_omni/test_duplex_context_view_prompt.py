@@ -17,7 +17,7 @@ from tests.engine.duplex.test_session_runner import (
     open_harness,
     tts_output,
 )
-from tests.helpers.tokenizer import PromptFormatter
+from tests.helpers.chat_template import PromptFormatter
 from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex.commands import Commit, CreateItem, CreateResponse

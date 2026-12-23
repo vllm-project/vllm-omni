@@ -183,7 +183,16 @@ A next-stage input function whose stage can't run on that entry declares
 Thinker's hidden states. For a request in that set, the orchestrator doesn't call
 such a function. It submits no next-stage request and ends the request with an
 empty output marked with `SPEECH_SKIPPED_KEY`. Non-streaming chat returns that
-reply with a null `audio`; there, empty audio without the mark is an error.
+reply with a null `audio`; there, an empty audio output without the mark is an error.
+
+The mark belongs to an audio output. If the request's final stage has another
+output type, such as the `timestamps` stage that `--forced-aligner` appends, the
+source reply still completes and the next stage is still skipped, but the empty
+output has that type, without audio and without the mark. Chat doesn't render a
+`timestamps` output, so the client gets the text alone if the request asked for text.
+With `["audio", "timestamps"]` nothing is left to render: a non-streaming reply has an
+empty `choices` list, and a stream has no choice and no `finish_reason`, only `[DONE]`
+after the usage chunk, if one was requested.
 
 The skipped stage isn't needed for the reply. The orchestrator doesn't dispatch, so
 it doesn't check whether that stage can take work: the reply completes even while
@@ -198,8 +207,8 @@ is ignored because the request has already ended. An error in the same batch
 still fails the request.
 
 The source engine can also finish by itself before the abort reaches it. The
-worker then tries to send a complete payload, which covers every token the
-engine generated: the stop string and any text after it. The orchestrator skips
+worker then tries to send the normal finished payload, including any conditioning
+rows beyond the frontend's stop boundary. The orchestrator skips
 the next stage here too, so the result doesn't depend on which came first. The
 cost is that a request loses its speech even when the next stage would have spoken
 just the reply from that payload. What counts is what that stage would speak, not
@@ -225,15 +234,26 @@ Nothing reads an entry that the worker published for a skipped stage: the termin
 entry, or the full payload if the engine finished first. The same is true on the
 connector path when a text-only request never starts its Talker.
 `SharedMemoryConnector` unlinks such entries on a best-effort basis when the
-request is released. Other connectors don't get that release. NIXL keeps an unread
-entry registered until its lease expires, 3600 seconds by default
-(`lease_seconds` in the connector config, or `VLLM_OMNI_NIXL_LEASE_S`). In a `/v1/run`
-call the stage returns its payload with its output instead of sending it through
-the connector.
+request is released. Other connectors don't get that release, so an unread entry can
+affect later requests. Examples:
+
+- `NixlConnector` keeps the entry's tensors and registrations until its lease
+  expires, 3600 seconds by default (`lease_seconds` in the connector config, or
+  `VLLM_OMNI_NIXL_LEASE_S`).
+- `MooncakeTransferEngineConnector`, `MoriTransferEngineConnector` and
+  `YuanrongTransferEngineConnector` keep the entry in a fixed-size buffer pool, and a
+  put that needs a pool buffer fails while the pool is full. After 300 seconds the entry
+  becomes eligible for a periodic cleanup. On Mooncake that age is `buffer_ttl_seconds`,
+  and a value of 0 or less turns the cleanup off.
+
+When the engine finished first, a next stage that ran would have read the full
+payload and let the connector free it. Skipping that stage leaves the payload to the
+cleanup above, if there is one. In a `/v1/run` call the stage returns its payload with its output instead
+of sending it through the connector.
 
 Functions without the declaration run as usual. For example, Covo-Audio
 rebuilds its speech codes from the token history. See
-[`test_stop_string_skips_qwen_talker`, `test_stop_string_reply_completes_while_talker_is_down`, `test_text_reply_is_complete_at_the_stop_string` and `test_source_with_a_payload_reaches_next_stage`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py),
+[`test_stop_string_skips_qwen_talker`, `test_stop_string_reply_completes_with_a_forced_aligner_tail`, `test_stop_string_reply_completes_while_talker_is_down`, `test_detached_talker_fails_a_stop_string_chat_but_not_a_run_call`, `test_text_reply_is_complete_at_the_stop_string` and `test_source_with_a_payload_reaches_next_stage`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py),
 and [`test_qwen_stop_string_turns_complete_on_one_session`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_duplex_orchestrator.py).
 
 ## Stage-0 multimodal preprocessing caches

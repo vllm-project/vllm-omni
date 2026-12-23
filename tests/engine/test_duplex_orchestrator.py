@@ -30,8 +30,9 @@ from tests.engine.test_orchestrator import (
     _build_request_output,
     _build_stage_pools,
 )
+from tests.helpers.chat_template import PromptFormatter
 from tests.helpers.stage_metadata import stage_metadata_for_client
-from tests.helpers.tokenizer import PromptFormatter, make_stop_string_tokenizer
+from tests.helpers.tokenizer import make_stop_string_tokenizer
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.distributed.omni_coordinator import ReplicaStatus, RoundRobinBalancer
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs

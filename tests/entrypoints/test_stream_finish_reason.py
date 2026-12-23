@@ -34,8 +34,10 @@ from tests.helpers.serving_chat import (
     make_text_omni_output,
     parse_sse_chunks,
 )
+from vllm_omni.engine.orchestrator import _build_terminal_empty_output
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionResponse
+from vllm_omni.model_executor.stage_input_processors.forced_aligner import TIMESTAMPS_MODALITY
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 
@@ -352,6 +354,49 @@ async def test_streaming_empty_audio_finishes_without_a_first_packet(skipped, mo
     assert [choice["finish_reason"] for choice in choices if choice["finish_reason"]] == ["length"]
     first_packet.assert_not_called()
     assert req_state.first_audio_ts is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("modalities", "text", "finish_reasons"),
+    [(["text", "audio", "timestamps"], "Hello", ["length"]), (["audio", "timestamps"], "", [])],
+    ids=["text-requested", "audio-and-timestamps"],
+)
+async def test_streaming_reply_that_ends_at_an_aligner_without_speech(modalities, text, finish_reasons, mocker):
+    timestamps = OmniRequestOutput.from_stage_output(
+        _build_terminal_empty_output("test-req", final_output_type=TIMESTAMPS_MODALITY),
+        request_id="test-req",
+        stage_id=3,
+        final_output_type=TIMESTAMPS_MODALITY,
+        finished=True,
+    )
+
+    async def result_generator():
+        yield make_text_omni_output(text="Hello", finish_reason="length")
+        yield timestamps
+
+    raw_lines = await collect_stream(
+        build_serving_chat().chat_completion_stream_generator(
+            request=make_request(modalities=modalities),
+            result_generator=result_generator(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=mocker.MagicMock(),
+            request_metadata=mocker.MagicMock(),
+        )
+    )
+
+    assert raw_lines[-1] == "data: [DONE]\n\n"
+    assert raw_lines.count("data: [DONE]\n\n") == 1
+    chunks = parse_sse_chunks(raw_lines)
+    assert len(chunks) == len(raw_lines) - 1
+    assert all(chunk.get("modality") in ("text", None) for chunk in chunks)
+    choices = [choice for chunk in chunks for choice in chunk["choices"]]
+    assert "".join(choice["delta"].get("content") or "" for choice in choices) == text
+    assert [choice["finish_reason"] for choice in choices if choice["finish_reason"]] == finish_reasons
+    if not text:
+        assert chunks == []
 
 
 # ---------------------------------------------------------------------------

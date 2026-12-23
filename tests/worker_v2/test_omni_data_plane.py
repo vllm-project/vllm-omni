@@ -223,9 +223,7 @@ def test_aborted_full_payload_keeps_only_what_token_history_rebuilds(raw_plane, 
     [((21, 22, 23), False), ((21, 22, 23, 2150), True), ((21, 22, 2150), True)],
     ids=["abort-first", "finish-after-more-text", "finish-right-after-stop-string"],
 )
-def test_full_payload_published_before_an_abort_covers_every_generated_token(
-    raw_plane, mocker, sampled, finished_first
-):
+def test_finish_before_an_abort_publishes_the_normal_payload(raw_plane, mocker, sampled, finished_first):
     sent = _record_full_payloads(raw_plane, mocker, qwen2_5_omni.thinker2talker_full_payload)
     for inputs, token in zip([[10, 11], *([token] for token in sampled)], sampled):
         rows = torch.tensor(inputs, dtype=torch.float32).reshape(-1, 1)

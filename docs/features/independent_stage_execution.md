@@ -91,7 +91,7 @@ In the preliminary implementation, there is no preprocessing or postprocessing d
 
 After the first inference call, we can pipe the output directly back into `/v1/run` to run the second stage. Currently, the output is encoded since it is the raw yielded payload, so we provide a helper to unpack the raw message. Sampling params currently must be set on the stage 0 call and are rejected on direct calls to downstream stages. You can see the full flow below.
 
-A call can also end the request early and return `output` instead of `stage_id` and `stage_input`. For example, when a `stop` string ends a Qwen2.5-Omni reply while the Thinker is still generating, `output` has the reply text and zero audio frames. An `output` only says that the request ended, not that it has no speech: a deployment whose first stage is also its last returns its audio there. An `output` without audio can have zero frames or no `multimodal_output` at all, so check before you save it.
+A call can also end the request early and return `output` instead of `stage_id` and `stage_input`. For example, when a `stop` string ends a Qwen2.5-Omni reply before the Thinker reports that it has finished, `output` has the reply text and zero audio frames. An `output` only says that the request ended, not that it has no speech: a deployment whose first stage is also its last returns its audio there. An `output` without audio can have zero frames or no `multimodal_output` at all, so check before you save it.
 
 The example is for Qwen3-TTS, whose audio comes with its sample rate in `sr`. Not every model sends one: the Qwen2.5-Omni audio is 24 kHz and has no `sr`. For another model, pass the rate from its documentation as `default_sample_rate`.
 
@@ -128,9 +128,7 @@ def build_stage0_input(model: str, text: str, speaker: str) -> dict:
 
 
 def save_output(output: str, path: str, default_sample_rate: int = 24000) -> None:
-    # For now, since we don't have postprocessing, we call a helper to unpack the message for us
     completion = decode_output(output).outputs[0]
-    # Then extract the speech and save it
     audio_output = getattr(completion, "multimodal_output", None) or {}
     audio = audio_output.get("audio")
     if audio is None or audio.numel() == 0:
@@ -166,12 +164,10 @@ def main() -> None:
         timeout=600,
     )
     stage1_request.raise_for_status()
-    if "output" in stage1_request.json():
-        save_output(stage1_request.json()["output"], args.out)
-        return
-
-    # Stage 1 (code2wav) returns the final output.
     stage1_body = stage1_request.json()
+    if "output" in stage1_body:
+        save_output(stage1_body["output"], args.out)
+        return
 
     # Example for picking a code2wav replica by ID the same way.
     # stage1_body["replica_id"] = 0

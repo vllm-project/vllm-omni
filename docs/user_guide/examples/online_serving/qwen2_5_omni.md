@@ -80,12 +80,14 @@ You can control output modalities to specify which types of output the model sho
 | `["text", "audio"]` | Text + Audio |
 | Not specified | Text + Audio (default) |
 
-If a `stop` string ends the reply while the Thinker is still generating, the Talker has no input, so the request skips speech:
+If a `stop` string ends the reply before the Thinker reports that it has finished, the frontend requests an abort of the Thinker and the request skips speech:
 
-- Non-streaming: `message.content` has the text up to the stop string and `message.audio` is `null`, in every audio format. With `["audio"]`, `message.content` is `null` too. Request `["text", "audio"]` to get the text.
+- Non-streaming: `message.content` has the text up to the stop string and `message.audio` is `null`, in every supported chat audio format. With `["audio"]`, `message.content` is `null` too. Request `["text", "audio"]` to get the text.
 - Streaming: the text up to the stop string, then an audio chunk with empty `content`, and `[DONE]`. With `["audio"]`, only the empty chunk and `[DONE]`.
 
-This doesn't depend on `include_stop_str_in_output`. A `stop` string that completes on the last token allowed by `max_tokens` doesn't interrupt the Thinker, and neither does a `stop_token_ids` match, so those replies don't skip speech for this reason.
+This is the response when the request ends at the audio stage. With `--forced-aligner`, a request without `modalities` ends at the timestamps stage instead: its stream has the text, a chunk without content that has the `finish_reason`, and `[DONE]`, and no audio chunk.
+
+This doesn't depend on `include_stop_str_in_output`. A `stop` string that completes on the last token allowed by `max_tokens` needs no abort, and neither does a `stop_token_ids` match, so those replies don't skip speech for this reason.
 
 ### Using curl
 
@@ -150,12 +152,13 @@ response = client.chat.completions.create(
     messages=[{"role": "user", "content": "Describe vLLM in brief."}],
     modalities=["text", "audio"]
 )
-# Text and audio are merged into a single choice
 message = response.choices[0].message
-print(message.content)  # Text response
+print(message.content)
 if message.audio is not None:
-    print(message.audio.id)  # The WAV data is in message.audio.data, base64-encoded
+    print(message.audio.id)
 ```
+
+Text and audio are merged into a single choice. The WAV data is in `message.audio.data`, base64-encoded.
 
 ## Streaming Output
 

@@ -3743,7 +3743,8 @@ class OrchestratorBase:
             )
             if speech_skipped:
                 completion = terminal_output.outputs[0]
-                completion.multimodal_output[SPEECH_SKIPPED_KEY] = True
+                if final_output_type == "audio":
+                    completion.multimodal_output[SPEECH_SKIPPED_KEY] = True
                 if req_state.yield_stage_output is output:
                     completion.text = output.outputs[0].text
             submit_ts = stamp_stage_submit(req_state, final_stage_id, refresh=True)
