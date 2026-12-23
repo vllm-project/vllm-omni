@@ -79,7 +79,23 @@ def test_pad_indices_32b_prevents_tail_overread(seq_len: int) -> None:
 def test_ub_residency_budget_fits_192kb_and_aligns_512b() -> None:
     budget = bench.ub_residency_bytes(hidden_dim=5376, mod_rows=3)
     assert budget["row_512b_aligned"] is True
-    assert budget["resident_plus_io_bytes"] < 192 * 1024
+    assert budget["total_ub_bytes"] == 184384
+    assert budget["total_ub_bytes"] < 192 * 1024
+    cpp = (KERNEL_DIR / "h3_mod.cpp").read_text(encoding="utf-8")
+    constants = {key: int(value) for key, value in re.findall(r"constexpr int32_t (\w+) = (\d+);", cpp)}
+    buffers = re.findall(r"pipe_\.InitBuffer\((\w+), (.*)\);", cpp)
+    assert [name for name, _ in buffers] == ["qx_", "qy_", "bTab_", "bW_", "bA_", "bB_", "bRed_", "bIdx_"]
+    # The expressions are fixed allocation declarations. Substitute only known
+    # names and size types; reject unknown expressions rather than guessing.
+    total = 0
+    for _, expr in buffers:
+        expr = expr.replace(", ", " * ")
+        for key, value in constants.items():
+            expr = re.sub(r"\b" + key + r"\b", str(value), expr)
+        expr = expr.replace("sizeof(bfloat16_t)", "2").replace("sizeof(float)", "4").replace("sizeof(int32_t)", "4")
+        assert re.fullmatch(r"[0-9+*() ]+", expr)
+        total += eval(expr, {"__builtins__": {}}, {})
+    assert total == budget["total_ub_bytes"]
 
 
 def test_fp64_reference_and_accuracy_comparison() -> None:
@@ -92,6 +108,11 @@ def test_fp64_reference_and_accuracy_comparison() -> None:
     idx = torch.randint(0, m, (t,), dtype=torch.int64)
 
     ref = bench.fp64_reference_norm_affine(x, w, sh, sc, idx)
+    rounded = bench.fp64_reference_norm_affine(x, w, sh, sc, idx, round_norm_bf16=True)
+    assert not torch.equal(ref, rounded)
+    expected_norm = (x.double() * torch.rsqrt(x.double().pow(2).mean(-1, keepdim=True) + bench.DEFAULT_EPS)) * w.double()
+    expected = expected_norm.to(torch.bfloat16).double() * (1 + sc[idx].double()) + sh[idx].double()
+    torch.testing.assert_close(rounded, expected)
     exact_bf16 = ref.to(torch.bfloat16)
     noisy_bf16 = (ref + 0.05).to(torch.bfloat16)
 
@@ -110,7 +131,7 @@ def test_cli_parse_args_and_source_hygiene() -> None:
 
     cpp_src = (KERNEL_DIR / "h3_mod.cpp").read_text(encoding="utf-8")
     assert "SPDX-License-Identifier: Apache-2.0" in cpp_src
-    assert "rms_norm_indexed_launch" in cpp_src
+    assert "rms_norm_indexed_checked_launch" in cpp_src
     assert "AscendC::Sqrt" in cpp_src
 
     build_sh = (KERNEL_DIR / "build.sh").read_text(encoding="utf-8")

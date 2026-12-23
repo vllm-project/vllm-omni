@@ -1,93 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 420" width="920" height="420" role="img" aria-label="Ascend C UB-Resident Modulation Kernel Architecture and Benchmark">
-  <defs>
-    <style>
-      .bg { fill: #ffffff; }
-      .panel { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1; }
-      .box { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; }
-      .title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
-      .sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #475569; }
-      .sec { font: 700 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1e293b; }
-      .lbl { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1e293b; }
-      .val { font: 700 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0f172a; }
-      .badge { font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #ffffff; }
-      .note { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #64748b; }
-      .grid { stroke: #e2e8f0; stroke-width: 1; stroke-dasharray: 3 3; }
-    </style>
-  </defs>
-  <rect class="bg" width="920" height="420"/>
-  <text class="title" x="24" y="32">Ascend C UB-Resident Modulation Kernel (h3_mod.cpp): 2.38× Faster &amp; Lower FP64 Error</text>
-  <text class="sub" x="24" y="52">MiniMax-H3-Image DiT rms_norm_indexed_scale_shift · Ascend910_9362 (40 Vector Cores, CANN 9.2.1) · T=16528, H=5376, M=3, BF16</text>
-
-  <!-- Top panel: Architecture Before vs After -->
-  <rect class="panel" x="24" y="68" width="872" height="126" rx="10"/>
-  <text class="sec" x="40" y="92">Why 2.38× Faster? Eliminate Per-Row GM Table Re-Reads via 192 KiB On-Chip UB Residency</text>
-
-  <!-- Left architecture: Upstream Triton -->
-  <rect class="box" x="40" y="104" width="404" height="76" rx="8"/>
-  <text class="lbl" x="54" y="124" fill="#b45309">Upstream Triton Default (0.313 TB/s, 1.1368 ms)</text>
-  <text class="note" x="54" y="143">For every token row t (16,528 rows):</text>
-  <text class="note" x="54" y="160">  GM -> read x[t], w, shift[idx[t]], scale[idx[t]] -> approx Rsqrt -> write y[t]</text>
-  <text class="note" x="54" y="174" fill="#b45309">  Repeated indexed GM fetches starve vector pipes (~26% peak BW).</text>
-
-  <!-- Arrow -->
-  <text class="title" x="451" y="148" fill="#16a34a">&#x2192;</text>
-
-  <!-- Right architecture: Ascend C UB-resident -->
-  <rect x="476" y="104" width="404" height="76" rx="8" fill="#f0fdf4" stroke="#86efac" stroke-width="1.2"/>
-  <text class="lbl" x="490" y="124" fill="#15803d">Ascend C h3_mod.cpp (dav-c220-vec, 0.4774 ms, 2.38×)</text>
-  <text class="note" x="490" y="143">Init once per core: preload 63 KiB shift/scale + 21 KiB fp32 weight into 192 KiB UB</text>
-  <text class="note" x="490" y="160">Stream rows across 40 AIV cores: 512B-aligned 10,752B rows, TQue depth=2</text>
-  <text class="note" x="490" y="174" fill="#15803d">Exact AscendC::Sqrt + Div replaces approx Rsqrt -> hits BF16 rounding floor.</text>
-
-  <!-- Bottom-left panel: Latency -->
-  <rect class="panel" x="24" y="208" width="428" height="192" rx="10"/>
-  <text class="sec" x="40" y="232">Single-Kernel Latency at T=16528 (Lower is Better)</text>
-
-  <!-- Grid: x=178..398 -> 0..1.2 ms (183.33 px/ms) -->
-  <line class="grid" x1="178" y1="246" x2="178" y2="366"/>
-  <line class="grid" x1="251.3" y1="246" x2="251.3" y2="366"/>
-  <line class="grid" x1="324.7" y1="246" x2="324.7" y2="366"/>
-  <line class="grid" x1="398" y1="246" x2="398" y2="366"/>
-  <text class="note" x="170" y="382">0.0</text>
-  <text class="note" x="242" y="382">0.4</text>
-  <text class="note" x="315" y="382">0.8</text>
-  <text class="note" x="385" y="382">1.2 ms</text>
-
-  <!-- Triton default 1.1368 ms -> 208.4px -->
-  <text class="lbl" x="40" y="272">Triton Default</text>
-  <rect x="178" y="255" width="208.4" height="24" rx="4" fill="#94a3b8"/>
-  <text class="val" x="392" y="272">1.1368</text>
-
-  <!-- Triton mode 4 0.4972 ms -> 91.2px -->
-  <text class="lbl" x="40" y="312">Triton Mode 4</text>
-  <rect x="178" y="295" width="91.2" height="24" rx="4" fill="#60a5fa"/>
-  <text class="val" x="276" y="312">0.4972 ms</text>
-
-  <!-- Ascend C 0.4774 ms -> 87.5px -->
-  <text class="lbl" x="40" y="352">Ascend C (h3_mod)</text>
-  <rect x="178" y="335" width="87.5" height="24" rx="4" fill="#16a34a"/>
-  <text class="val" x="272" y="352">0.4774 ms</text>
-  <rect x="352" y="337" width="58" height="20" rx="10" fill="#15803d"/>
-  <text class="badge" x="364" y="351">2.38×</text>
-
-  <!-- Bottom-right panel: FP64 Accuracy -->
-  <rect class="panel" x="468" y="208" width="428" height="192" rx="10"/>
-  <text class="sec" x="484" y="232">Numerical Accuracy vs Exact FP64 Reference</text>
-
-  <!-- Rel RMS bars: x=612..812 -> 0..0.0025 (80000 px per 1.0) -->
-  <text class="lbl" x="484" y="268">Triton Default</text>
-  <rect x="612" y="253" width="170.8" height="22" rx="4" fill="#f97316"/>
-  <text class="val" x="789" y="269">0.002135</text>
-
-  <text class="lbl" x="484" y="302">Ascend C (h3_mod)</text>
-  <rect x="612" y="287" width="132.5" height="22" rx="4" fill="#16a34a"/>
-  <text class="val" x="751" y="303">0.001657</text>
-
-  <!-- Element-wise bar -->
-  <rect class="box" x="484" y="322" width="396" height="64" rx="8"/>
-  <text class="lbl" x="498" y="341">Closer to FP64 on 17,191,328 Differing Elements</text>
-  <rect x="498" y="350" width="356" height="18" rx="4" fill="#16a34a"/>
-  <rect x="854" y="350" width="12" height="18" rx="2" fill="#cbd5e1"/>
-  <text class="badge" x="508" y="363">Ascend C closer: 16,645,632 (96.83%)</text>
-  <text class="note" x="498" y="381">Ties: 545,330 (3.17%) · Triton closer: 366 (0.002%) · Shapes verified: T = 1, 41, 16431, 16528</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="220" viewBox="0 0 900 220">
+  <rect width="900" height="220" fill="white"/>
+  <g font-family="sans-serif" fill="#1f2937">
+    <text font-size="22" x="20" y="32">Historical Ascend C modulation benchmark (overlay baseline)</text>
+    <text font-size="16" x="20" y="65">T=16528, seed 8395, device-event medians: MODE0 1.126696 ms; MODE4 0.490618 ms;</text>
+    <text font-size="16" x="20" y="90">Ascend C 0.474952 ms (2.37x vs MODE0, 1.03x vs MODE4).</text>
+    <text font-size="16" x="20" y="125">BF16-rounded FP64 relative RMS: 0.002144 (MODE0) vs 0.001659 (Ascend C).</text>
+    <text font-size="16" x="20" y="150">Continuous FP64 relative RMS: 0.001659 (MODE0) vs 0.002144 (Ascend C).</text>
+    <text font-size="14" x="20" y="190">Different arithmetic contracts; no unconditional accuracy or upstream speedup claim.</text>
+  </g>
 </svg>

@@ -1,68 +1,58 @@
-# MiniMax-H3-Image Ascend C UB-Resident Modulation Kernel Benchmark
+# MiniMax-H3-Image Ascend C UB-Resident Modulation Benchmark
 
-Standalone Ascend C benchmark kernel for `rms_norm_indexed_scale_shift` (`H=5376, M=3, bf16`) on Ascend Atlas A3 (`Ascend910_9362`, CANN 9.2.1), leaving default `vllm-omni` runtime paths unchanged.
+Standalone A3 kernel for H=5376, M=3. No model runtime integration or end-to-end speedup is claimed.
 
-![Ascend C UB-Resident Modulation Kernel Architecture and Benchmark](./h3_mod_ub_benchmark.svg)
+## Historical measurements and their scope
 
-## Motivation
+The following results are from the author's historical **overlay** implementation, not a pristine upstream vLLM-Omni tree. The pinned source and evidence are archived together at [cf6968a4](https://github.com/cassieliang6709/minimax-h3-ascend-a3/tree/cf6968a4):
 
-In MiniMax-H3-Image 4096×4096 DiT inference (`T=16528`, `H=5376`, `M=3`), the upstream default Triton `rms_norm_indexed_scale_shift` kernel re-reads `shift[idx[t]]` and `scale[idx[t]]` from global memory on every token row, reaching only `0.313 TB/s` (`1.1368 ms`).
+- [Raw AB/BA JSON](https://github.com/cassieliang6709/minimax-h3-ascend-a3/blob/cf6968a4/evidence/p0_1_ascend910_9362/h3_mod_abba_results.json)
+- [Measurement script](https://github.com/cassieliang6709/minimax-h3-ascend-a3/blob/cf6968a4/benchmarks/collect_evidence/p0_1_h3_mod_abba.py) and [runner](https://github.com/cassieliang6709/minimax-h3-ascend-a3/blob/cf6968a4/benchmarks/collect_evidence/run_p0_1.sh)
+- [Overlay baseline code](https://github.com/cassieliang6709/minimax-h3-ascend-a3/blob/cf6968a4/overlay/vllm_omni_overlay/diffusion/layers/indexed_modulation.py)
+- [Profiler CSVs](https://github.com/cassieliang6709/minimax-h3-ascend-a3/tree/cf6968a4/evidence/p0_1_ascend910_9362)
 
-Because the BF16 `shift` and `scale` tables occupy only `3 × 2 × 5376 × 2 = 63 KiB` (plus `21 KiB` for an FP32 copy of `weight`), `h3_mod.cpp` loads them once into the `192 KiB` on-chip UB per vector core, streams `x` and `y` in 512-byte-aligned (`10752 B = 21 × 512 B`) double-buffered whole rows across 40 vector cores, and uses exact `AscendC::Sqrt` + scalar division instead of approximate hardware `Rsqrt` (`~1.9e-3` relative error).
+Historical device: Ascend910_9362, CANN 9.2.1, PyTorch 2.10.0, torch_npu 2.10.0.post7, 40 vector cores; 2 warmup + 10 alternating rounds × 5 calls, two seeds, 11 shapes. T=16528, seed 8395:
 
-## Measured Results (`Ascend910_9362`, CANN 9.2.1, 40 Vector Cores)
+| Measurement | Overlay MODE=0 | Overlay MODE=4 | Ascend C | Speedup vs MODE=0 | vs MODE=4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NPU event median (ms) | 1.126696 | 0.490618 | 0.474952 | 2.3722× | 1.0330× |
+| Host wall median (ms) | 1.671918 | 1.042658 | 0.955097 | 1.7505× | 1.0917× |
 
-### Controlled AB/BA Sweep (2 seeds × 11 shapes, 2 warmup + 10 alternating rounds × 5 iters, `torch.npu.Event`)
+NPU event medians are stream elapsed times, not end-to-end serving latency. Ascend C reuses preallocated output; host wall includes synchronization and Python dispatch. The historical overlay MODE switch is not part of the upstream baseline. The installed upstream NPU dispatcher may use MindIE-SD when available.
 
-Measured on single-die `Ascend910_9362` (`40` vector cores @ `1650 MHz`, `torch 2.10.0`, `torch_npu 2.10.0.post7`, CANN `9.2.1`, `H=5376, M=3, bf16`, `-DH3_SCALAR_MEAN`). Values show `median [min, max]` across 10 alternating AB/BA rounds for `seed=8395` (`seed=11391` matches within `<0.2%`):
+Historical msprof op CSV records 469.100006 us, block dim 40; msprof app CSV records 7 launches, mean 474.409 us, min 473.1 us, max 479.2 us. These are standalone kernel measurements from the pinned experiment. This revision's launcher has not yet been rebuilt or retested on Ascend hardware.
 
-| Rows `T` | Triton MODE=0 (default) | Triton MODE=4 (tiled) | **Ascend C `h3_mod.cpp`** | Speedup vs MODE=0 | Speedup vs MODE=4 |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| `1` | `0.0079 ms` `[0.0077, 0.1897]` | `0.0079 ms` `[0.0079, 0.0080]` | `0.0079 ms` `[0.0077, 0.0082]` | `0.99×` | `1.00×` |
-| `41` | `0.0082 ms` `[0.0078, 0.0112]` | `0.0079 ms` `[0.0078, 0.0081]` | `0.0081 ms` `[0.0080, 0.0085]` | `1.00×` | `0.98×` |
-| `144` | `0.0153 ms` `[0.0148, 0.0154]` | `0.0100 ms` `[0.0098, 0.0101]` | `0.0114 ms` `[0.0111, 0.0115]` | `1.34×` | `0.88×` |
-| `4096` | `0.2671 ms` `[0.2666, 0.2933]` | `0.2456 ms` `[0.1201, 0.2572]` | **`0.1215 ms`** `[0.1212, 0.1217]` | **`2.20×`** | **`2.02×`** |
-| `16431` | `1.1203 ms` `[1.1193, 1.1221]` | `0.4877 ms` `[0.4865, 0.4889]` | **`0.4718 ms`** `[0.4716, 0.4722]` | **`2.37×`** | **`1.03×`** |
-| `16528` (4K prod) | `1.1267 ms` `[1.1254, 1.1280]` | `0.4906 ms` `[0.4896, 0.4917]` | **`0.4750 ms`** `[0.4747, 0.4755]` | **`2.37×`** | **`1.03×`** |
-| `16640` | `1.1340 ms` `[1.1318, 1.1357]` | `0.4926 ms` `[0.4917, 0.4935]` | **`0.4775 ms`** `[0.4772, 0.4779]` | **`2.37×`** | **`1.03×`** |
+### Numerical reference contracts
 
-- All 7 4K production shapes (`T ∈ {16431, 16480, 16512, 16528, 16544, 16576, 16640}`, both seeds `8395` & `11391`) achieve **`2.37×`** vs Triton MODE=0 and **`1.03×`** vs Triton MODE=4 with sub-microsecond jitter (`<0.9 µs` spread).
-- At `T=4096`, Triton MODE=4 exhibits bimodal latency (`0.120–0.257 ms`) whereas `h3_mod.cpp` holds steady at `0.1215 ms` (`1.93–2.02×` faster than MODE=4).
-- **Small-shape disclosure**: At tiny row counts (`T=1, 41`), all kernels are launch-latency bound (`~8 µs`); at `T=144`, `h3_mod.cpp` (`11.4 µs`) beats MODE=0 (`1.34×`) but trails MODE=4 (`10.0 µs`, `0.88×`, `+1.4 µs`).
+This kernel intentionally rounds the normalized activation to BF16 before applying FP32 affine modulation and rounds the final output to BF16. The upstream fused Triton path preserves the intermediate in FP32: it is a different arithmetic contract. The two FP64 references must not be conflated.
 
-### `msprof op` Hardware Counter Proof (`T=16528, H=5376, M=3`, 40 AIV Cores @ `1650 MHz`)
+| Reference (T=16528, seed 8395) | Overlay MODE=0 relative RMS | Ascend C relative RMS |
+| --- | ---: | ---: |
+| FP64 with BF16 norm-intermediate rounding | 0.0021440899 | 0.0016588529 |
+| Continuous FP64 (no intermediate rounding) | 0.0016586327 | 0.0021442717 |
 
-| Metric (`msprof op` / `msprof app`) | Measured Value (Mean [Min, Max] across 40 AIV cores) | Interpretation |
-| --- | --- | --- |
-| `OpBasicInfo` `Task Duration` | **`469.10 µs`** (`Block Dim = 40`) | Pure on-device kernel time (matches `torch.npu.Event` `475 µs`) |
-| `msprof app` `op_statistic` (7 calls) | **`474.41 µs`** (`[473.1, 479.2 µs]`) | Stable across repeated launches |
-| `aiv_vec_ratio` (`aiv_vec_time`) | **`92.03%`** `[91.63%, 92.33%]` (`429.4 µs / 466.6 µs`) | Vector pipe saturated — kernel is compute/vector-bound, not HBM-stalled |
-| `aiv_mte2_ratio` / `aiv_mte3_ratio` | `35.01%` / `14.86%` | Double-buffered DMA fully overlapped behind vector pipe |
-| `aiv_ub_read_bw_vector` / `write_bw` | **`284.05 GB/s`** / **`213.31 GB/s`** per core | UB-resident table & row-streaming bandwidth |
-| `aiv_gm_to_ub_bw` / `ub_to_gm_bw` | `9.03 GB/s` / `8.87 GB/s` per core (`~716 GB/s` agg.) | Matches `355 MB / 0.475 ms` theoretical minimum traffic |
-| `aiv_icache_miss_rate` | **`0.0000`** across all 40 cores | Zero instruction-cache stalls |
+No unconditional accuracy improvement or upstream numerical equivalence is claimed. Historical small shapes T=1,41 are launch-bound; the experimental vector mean path has numerical drift and remains disabled. A matching FP32-intermediate kernel would require a separate implementation and new validation.
 
-### Dual FP64 Accuracy Reference (`T=16528, seed=8395`)
+### Resident memory and launcher contract
 
-- **vs PyTorch BF16 spec** (`bf16(rmsnorm_fp64(x, w)) * (1 + scale) + shift`, matching unfused BF16 RMSNorm + modulation): `h3_mod.cpp` `rel_rms = 0.001659` vs Triton `0.002144` (closer on **`16,791,380 / 17,308,639`** differing elements = `97.0%`, vs `348` for Triton).
-- **vs continuous FP64** (no intermediate BF16 cast): Triton `rel_rms = 0.001659` vs `h3_mod.cpp` `0.002144` because Triton retains FP32 between norm and affine modulation whereas `h3_mod.cpp` intentionally matches the PyTorch BF16 intermediate rounding spec.
-- **Build constraints on CANN 9.2.1**:
-  1. Pass `-std=c++17` (required by CANN 9.2.1 kernel headers).
-  2. Keep the `__global__` kernel and `<<<>>>` launcher in the same translation unit.
-  3. Compile one kernel TU per `.so` to avoid duplicate `g_tilingKey` symbols from `kernel_operator.h`.
-  4. Target `--cce-aicore-arch=dav-c220-vec` for pure-vector kernels (`dav-c220` changes `GetBlockIdx` semantics and faults across multi-core launches).
-  5. Keep `-DH3_SCALAR_MEAN` enabled; the experimental vector-pipe mean path (`0.4573 ms`) showed numerical drift and is disabled by default.
+The kernel reserves 184384 bytes (192 KiB budget = 196608 bytes), including both double queues, modulation tables, FP32 weights, two FP32 work rows, reduction and index scratch. Remaining headroom before implementation-specific overhead is 12224 bytes. The standalone launcher is limited to H=5376, M=3, 40 or 48 cores, positive rows; caller must supply valid aligned buffers, index values in [0,3), and the actual allocated length of the int64 index tensor padded to a multiple of four. The checked symbol has a new ABI; rebuild the library rather than reusing the old one.
 
-## Build and Run
+## Current script: installed-dispatcher comparison
 
 ```bash
 d=benchmarks/kernels/minimax_h3_ascend_mod
 bash "$d/build.sh"
-python3 "$d/bench.py" --lib "$d/libh3mod.so" --cores 40 --output h3_mod_results.json
+for seed in 8395 11391; do
+  python3 "$d/bench.py" --lib "$d/libh3mod.so" --cores 40 --seed "$seed" --output "h3_mod_$seed.json"
+done
 ```
 
-## CPU Unit Tests
+The script produces explicitly labeled continuous and BF16-rounded FP64 accuracy results and per-round NPU event and host-wall times. Ascend C output/index buffers are prepared outside the timed loop; the public vLLM-Omni dispatcher may allocate its own output. Consequently this is a prepared custom-launch vs installed-dispatcher comparison, not a strict pure-kernel isolation, and it does not reproduce the historical overlay columns. Use the archived runner above for reproducing the historical experiment.
+
+CPU unit tests:
 
 ```bash
 pytest -q tests/benchmarks/test_minimax_h3_ascend_mod.py
 ```
+
+The original CPU checks and historical NPU results predate the checked launcher. Current NPU compile/runtime verification is pending.

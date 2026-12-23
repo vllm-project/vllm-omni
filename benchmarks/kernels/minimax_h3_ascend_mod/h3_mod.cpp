@@ -3,12 +3,12 @@
 //
 // RMSNorm + indexed AdaLN modulation kernel for MiniMax-H3-Image DiT on Ascend A3.
 //
-// The upstream Triton kernel re-reads shift[idx[t]] and scale[idx[t]] from global
+// The historical overlay Triton kernel re-reads shift[idx[t]] and scale[idx[t]] from global
 // memory once per token row. At M=3, H=5376 (bf16), those tables are only 32 KB each
 // (63 KB total), so this kernel loads them into 192 KB UB once per vector core and
 // streams x/y in double-buffered whole rows (10752 B = 21 x 512 B, naturally aligned).
 //
-// Arithmetic follows _rms_norm_indexed_scale_shift_impl, including the two mandated
+// Arithmetic follows _rms_norm_indexed_scale_shift_impl, including two
 // intermediate roundings back to bf16, while using exact Sqrt + Div instead of
 // approximate hardware Rsqrt (~1.9e-3 relative error):
 //   n = bf16( fp32(w) * (fp32(x) / sqrt(mean(fp32(x)^2) + eps)) )
@@ -25,7 +25,7 @@ public:
 
     __aicore__ inline void Init(GM_ADDR out, GM_ADDR x, GM_ADDR weight, GM_ADDR shift,
                                 GM_ADDR scale, GM_ADDR indices, uint32_t rowBegin,
-                                uint32_t rowCount, uint32_t h, uint32_t m, float eps, float invH)
+                                uint32_t rowCount, uint32_t h, uint32_t m, uint64_t indicesNumel, float eps, float invH)
     {
         h_ = h;
         m_ = m;
@@ -39,7 +39,7 @@ public:
         gsc_.SetGlobalBuffer((__gm__ bfloat16_t *)scale, (uint64_t)m * h);
         // int64 indices read as int32 pairs; values are small (< MAX_M) so the low word suffices.
         // Start from tensor base because DataCopy requires a 32-byte aligned source address.
-        gidx_.SetGlobalBuffer((__gm__ int32_t *)indices, (uint64_t)(rowBegin + rowCount) * 2);
+        gidx_.SetGlobalBuffer((__gm__ int32_t *)indices, indicesNumel * 2);
         rowBegin_ = rowBegin;
 
         pipe_.InitBuffer(qx_, 2, MAX_H * sizeof(bfloat16_t));
@@ -136,7 +136,7 @@ private:
 #endif
 
         AscendC::LocalTensor<bfloat16_t> yl = qy_.AllocTensor<bfloat16_t>();
-        AscendC::Cast(yl, fa_, AscendC::RoundMode::CAST_RINT, h_);   // first mandated bf16 rounding
+        AscendC::Cast(yl, fa_, AscendC::RoundMode::CAST_RINT, h_);   // BF16 norm-intermediate rounding
         qx_.FreeTensor(xl);
         AscendC::Cast(fa_, yl, AscendC::RoundMode::CAST_NONE, h_);
 
@@ -145,7 +145,7 @@ private:
         AscendC::Mul(fa_, fa_, fb_, h_);
         AscendC::Cast(fb_, tab_[sel * h_], AscendC::RoundMode::CAST_NONE, h_);
         AscendC::Add(fa_, fa_, fb_, h_);
-        AscendC::Cast(yl, fa_, AscendC::RoundMode::CAST_RINT, h_);   // second mandated bf16 rounding
+        AscendC::Cast(yl, fa_, AscendC::RoundMode::CAST_RINT, h_);   // BF16 output rounding
 
         qy_.EnQue<bfloat16_t>(yl);
         yl = qy_.DeQue<bfloat16_t>();
@@ -171,8 +171,11 @@ private:
 
 extern "C" __global__ __aicore__ void rms_norm_indexed(GM_ADDR out, GM_ADDR x, GM_ADDR weight,
                                                        GM_ADDR shift, GM_ADDR scale, GM_ADDR indices,
-                                                       uint32_t rows, uint32_t h, uint32_t m, float eps, float invH)
+                                                       uint32_t rows, uint32_t h, uint32_t m, uint64_t indicesNumel, float eps, float invH)
 {
+    if (h != MAX_H || m != MAX_M || indicesNumel < ((uint64_t)rows + 3) / 4 * 4) {
+        return;
+    }
     uint32_t cores = AscendC::GetBlockNum();
     uint32_t id = AscendC::GetBlockIdx();
     uint32_t base = rows / cores;
@@ -183,15 +186,23 @@ extern "C" __global__ __aicore__ void rms_norm_indexed(GM_ADDR out, GM_ADDR x, G
         return;
     }
     KernelRmsNormIndexed op;
-    op.Init(out, x, weight, shift, scale, indices, begin, count, h, m, eps, invH);
+    op.Init(out, x, weight, shift, scale, indices, begin, count, h, m, indicesNumel, eps, invH);
     op.Process();
 }
 
-extern "C" void rms_norm_indexed_launch(uint32_t blockDim, void *stream, void *out, void *x,
+// Contract: fixed H/M, non-null aligned buffers; each index must be in [0, M).
+// indicesNumel describes the allocated int64 elements, padded to a multiple of 4.
+extern "C" int32_t rms_norm_indexed_checked_launch(uint32_t blockDim, void *stream, void *out, void *x,
                                         void *weight, void *shift, void *scale, void *indices,
-                                        uint32_t rows, uint32_t h, uint32_t m, float eps, float invH)
+                                        uint32_t rows, uint32_t h, uint32_t m, uint64_t indicesNumel, float eps, float invH)
 {
+    if (h != MAX_H || m != MAX_M || (blockDim != 40 && blockDim != 48) || rows == 0 ||
+        indicesNumel < ((uint64_t)rows + 3) / 4 * 4 || indicesNumel % 4 != 0 ||
+        !out || !x || !weight || !shift || !scale || !indices) {
+        return -1;
+    }
     rms_norm_indexed<<<blockDim, nullptr, stream>>>((GM_ADDR)out, (GM_ADDR)x, (GM_ADDR)weight,
                                                     (GM_ADDR)shift, (GM_ADDR)scale, (GM_ADDR)indices,
-                                                    rows, h, m, eps, invH);
+                                                    rows, h, m, indicesNumel, eps, invH);
+    return 0;
 }
