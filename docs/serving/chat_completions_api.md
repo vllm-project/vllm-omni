@@ -42,6 +42,34 @@ For bilingual spoken dialogue disambiguation and multi-turn audio comprehension 
     Each server hosts one model. Query `GET /v1/models` for its served model
     name when your client requires the `model` field.
 
+## Streaming Audio
+
+For models that support audio output, request `"stream": true`, include
+`"audio"` in `modalities`, and set `"audio": {"format": "wav"}` to receive
+streaming WAV audio. Audio events have `modality: "audio"`; each choice's
+`delta.content` contains base64-encoded audio bytes.
+
+For each `choice.index`, the first nonempty audio chunk contains a WAV header
+followed by PCM16 samples. Later chunks for that choice contain only PCM16
+samples. Empty chunks do not consume the header, and each new request starts
+a new audio stream.
+
+Audio preserves the model's mono or stereo channel layout. Each choice's
+`audio_metadata` reports `channels`, `sample_rate_hz`, and `frame_count` (samples
+per channel). The WAV header matches this metadata; stereo PCM16 samples are
+interleaved in frame order.
+
+Base64-decode each audio chunk and append its bytes, in arrival order, to one
+WAV file per choice in the request. The streaming header uses `0xFFFFFFFF` for
+both unknown lengths. Before closing the file, replace the RIFF size with the
+file size minus 8 bytes and the `data` size with the PCM byte count so readers
+report the correct frame count. The
+[multimodal Chat client](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/openai_chat_completion_client_for_multimodal_generation.py)
+demonstrates this pattern.
+
+With `audio.format` set to `"pcm"` or `"pcm16"`, all chunks contain raw PCM16
+without a WAV header. A non-streaming WAV response contains a complete WAV file.
+
 ## vLLM Extension Parameters
 
 Send standard and vLLM-specific Chat parameters as top-level fields in a
@@ -84,9 +112,14 @@ top-level JSON sent to the server.
     A literal nested `"extra_body"` JSON object is accepted for compatibility,
     but it is not recommended for new direct HTTP clients. Do not provide the
     same parameter in multiple locations; the server returns a `400` error for
-    duplicate diffusion parameters. Prefer the dedicated [Image Generation
-    API](image_generation_api.md) or [Image Edit API](image_edit_api.md) when
-    either endpoint matches the task.
+    duplicate diffusion parameters. Out-of-range values also return a `400`
+    error: `num_outputs_per_prompt` must be 1-10, `num_inference_steps`
+    1-200, `guidance_scale`, `guidance_scale_2` and `true_cfg_scale` 0-20,
+    `height`, `width` and `num_frames` at least 1, and `seed` a signed 64-bit
+    integer. The same ranges apply to these fields in a diffusion stage's
+    `sampling_params_list` dictionary and its `extra_args`. Prefer the
+    dedicated [Image Generation API](image_generation_api.md) or [Image Edit
+    API](image_edit_api.md) when either endpoint matches the task.
 
 ## Per-Stage Sampling Parameters
 
