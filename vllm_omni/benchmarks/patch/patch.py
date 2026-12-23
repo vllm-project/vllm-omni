@@ -3588,6 +3588,7 @@ async def _async_request_duplex_eval(
                         prepared=prepared,
                         admission=admission,
                         defer_artifacts=True,
+                        request_deadline=time.monotonic() + deadline,
                         turn_detection=sample.turn_detection,
                         instructions=sample.instructions,
                         additional_headers=headers or None,

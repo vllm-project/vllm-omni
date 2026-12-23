@@ -91,6 +91,9 @@ _FINAL_CLOSE_TIMEOUT_S = 20.0
 _ADMISSION_RETRY_WINDOW_S = 120.0
 # Optional session.stats fetch: the deadline covers the send as well as the reply.
 _SESSION_STATS_TIMEOUT_S = 5.0
+# After the first snapshot confirms queued audio, allow accepted input to finish
+# behind playback. A silent stats endpoint gets only the ordinary first read.
+_QUEUED_AUDIO_STATS_TIMEOUT_S = 45.0
 # How long a cancelled close may take to unwind before the transport goes down.
 _FORCE_CLOSE_GRACE_S = 5.0
 # Bound the commit write: it rides the session socket like the close, so a
@@ -839,13 +842,36 @@ def _drain_timeout_s(prepared_duration: float) -> float:
     return max(20.0, prepared_duration + _DRAIN_SLACK_S)
 
 
-async def _collect_turn_stats(client, request_ids: set[str], *, wait_for_work: bool) -> dict | None:
+def _has_pending_audio(stats: dict) -> bool:
+    turns = stats.get("turns")
+    if not isinstance(turns, list):
+        return False
+    for turn in turns:
+        if not isinstance(turn, dict) or turn.get("status") != "done" or turn.get("final") is not False:
+            continue
+        ids = turn.get("response_ids")
+        if not isinstance(ids, list) or not any(isinstance(i, str) and i for i in ids):
+            continue
+        chunks = turn.get("chunks", [])
+        if not isinstance(chunks, list) or (chunks and not any(isinstance(chunk, dict) for chunk in chunks)):
+            continue
+        if not any(isinstance(chunk, dict) and chunk.get("truncated") for chunk in chunks):
+            return True
+    return False
+
+
+async def _collect_turn_stats(
+    client, request_ids: set[str], *, wait_for_work: bool, request_deadline: float | None = None
+) -> dict | None:
     """Fetch final measurements without extending the response deadline.
 
     A response may finish while input accepted during speech is still in
     flight. Keep the last snapshot on timeout; never infer missing work.
     """
-    deadline = time.monotonic() + (45.0 if wait_for_work else _SESSION_STATS_TIMEOUT_S)
+    deadline = time.monotonic() + (_QUEUED_AUDIO_STATS_TIMEOUT_S if wait_for_work else _SESSION_STATS_TIMEOUT_S)
+    if request_deadline is not None:
+        # Reserve the close handshake, cancellation join and forced transport close.
+        deadline = min(deadline, request_deadline - _FINAL_CLOSE_TIMEOUT_S - 3 * _FORCE_CLOSE_GRACE_S)
     snapshot = None
     delay = 0.25
     while (remaining := deadline - time.monotonic()) > 0:
@@ -853,21 +879,17 @@ async def _collect_turn_stats(client, request_ids: set[str], *, wait_for_work: b
         request_ids.add(event_id)
         try:
             result = await client.get_session_stats(
-                timeout_s=remaining, send_timeout_s=_SESSION_STATS_TIMEOUT_S, event_id=event_id
+                timeout_s=min(remaining, _SESSION_STATS_TIMEOUT_S) if snapshot is None else remaining,
+                send_timeout_s=min(remaining, _SESSION_STATS_TIMEOUT_S),
+                event_id=event_id,
             )
         except (TimeoutError, ConnectionError) as exc:
             logger.warning("Omni-DuplexEval session stats unavailable: %s", exc)
             break
-        if not result:
+        if not isinstance(result, dict) or not result:
             break
         snapshot = result
-        if not wait_for_work or not any(
-            turn.get("response_ids")
-            and turn.get("status") == "done"
-            and turn.get("final") is False
-            and not any(chunk.get("truncated") for chunk in turn.get("chunks", ()))
-            for turn in result.get("turns", ())
-        ):
+        if not wait_for_work or not _has_pending_audio(result):
             break
         await asyncio.sleep(min(delay, max(0, deadline - time.monotonic())))
         delay = min(2.0, 2 * delay)
@@ -1079,6 +1101,7 @@ async def generate_sample(
     admission: AdmissionMetrics | None = None,
     backend: str = BACKEND_REALTIME,
     voice: str | None = None,
+    request_deadline: float | None = None,
 ) -> GenerateSampleResult:
     """Generate one sample's timed sentences and collect duplex session metrics.
 
@@ -1400,7 +1423,10 @@ async def generate_sample(
             logger.warning("DuplexEval: playback ack not delivered for sample %s: %s", sample.id, exc)
         if _session_capabilities(client).get("supports_session_stats") is True:
             session_stats = await _collect_turn_stats(
-                client, stats_event_ids, wait_for_work=response_done and not drain_timeout
+                client,
+                stats_event_ids,
+                wait_for_work=response_done and not drain_timeout,
+                request_deadline=request_deadline,
             )
         try:
             await _close_duplex_session(client, timeout_s=_FINAL_CLOSE_TIMEOUT_S)

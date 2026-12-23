@@ -524,7 +524,10 @@ async def test_adapter_preserves_metrics_and_forwards_request(tmp_path, prepared
     request = _request(sample)
     request.extra_headers = {"X-Custom": "test"}
     request.extra_body = {"temperature": 0.2}
+    timeout = patch._omni_request_timeout_s()
+    start = time.monotonic()
     output = await patch.async_request_openai_realtime_duplex(request, session=None)
+    assert start + timeout <= calls[0][1]["request_deadline"] <= time.monotonic() + timeout
     assert output.success and output.generated_text == "Done."
     assert output.ttft == 0.1 and output.audio_ttfp == 0.2 and output.audio_rtf == 0.5
     assert output.audio_duration == 1 and output.output_tokens == 3
@@ -1442,6 +1445,7 @@ async def test_lazy_preparation_keeps_loop_responsive_and_excludes_decode_latenc
 
     async def generate(*args, **kwargs):
         nonlocal clock
+        assert kwargs["request_deadline"] == 100.0 + patch._omni_request_timeout_s()
         clock += 2.0
         return _result(sample)
 
@@ -1449,6 +1453,8 @@ async def test_lazy_preparation_keeps_loop_responsive_and_excludes_decode_latenc
         @staticmethod
         def perf_counter():
             return clock
+
+        monotonic = perf_counter
 
     monkeypatch.setattr(adapter, "prepare_sample", prepare)
     monkeypatch.setattr(runner, "generate_sample", generate)

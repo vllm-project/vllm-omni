@@ -387,10 +387,12 @@ def test_voxcpm2_streaming_output_owns_channels_and_finalizes_once(monkeypatch, 
 
 @pytest.mark.parametrize("needs_history", [False, True])
 @pytest.mark.parametrize("include_hidden", [None, False, True])
-@pytest.mark.parametrize("engine_output_type", ["text", "latent"])
+@pytest.mark.parametrize(
+    "engine_output_type,draft_phase", [("text", None), ("latent", None), ("latent", "prefill"), ("latent", "decode")]
+)
 @pytest.mark.cpu
 def test_last_pp_rank_orchestration_and_kv_resolver(
-    monkeypatch, needs_history, include_hidden, engine_output_type
+    monkeypatch, needs_history, include_hidden, engine_output_type, draft_phase
 ) -> None:
     # Native prompt-logprob preparation otherwise pins memory using CUDA.
     monkeypatch.setattr("vllm.utils.torch_utils.PIN_MEMORY", False)
@@ -475,8 +477,26 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     mock_out = SimpleNamespace(copy_event=None)
     monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", MagicMock(return_value=mock_out))
 
+    events = []
+    if draft_phase:
+        runner.model.early_duplex_sample = True
+        runner.num_speculative_steps = 4
+        runner.vllm_config.parallel_config = SimpleNamespace(data_parallel_size=1)
+        input_batch.is_prefilling_np = np.array([draft_phase == "prefill"])
+        state.attn_metadata = state.slot_mappings_by_layer = state.aux_hidden_states = state.dp_sync_state = None
+        state.num_spec_tokens_to_schedule = 4
+        runner._propose_draft_tokens = lambda *args: events.append("draft")
+        monkeypatch.setattr(
+            omni_ar_model_runner.OmniGPUModelRunner, "take_draft_token_ids", lambda self: events.append("read")
+        )
+
     runner._pending_duplex_draft = tuple(object() for _ in range(5))
     assert runner.sample_tokens(None) is mock_out
+    if draft_phase:
+        events.append("return")
+        assert events == (["return"] if draft_phase == "prefill" else ["draft", "return"])
+        runner.take_draft_token_ids()
+        assert events == (["return", "draft", "read"] if draft_phase == "prefill" else ["draft", "return", "read"])
     assert runner._pending_duplex_draft is None
     assert logprobs_mock.call_args.args[0] is compute_prompt_logits
     if requires_multimodal_postprocess:

@@ -301,7 +301,41 @@ async def test_no_extra_stats_query_for_unrecoverable_or_unrequested_work():
         client.get_session_stats.assert_awaited_once()
 
 
-async def test_completed_turn_can_wait_for_stats_behind_queued_audio():
-    client = SimpleNamespace(get_session_stats=AsyncMock(return_value={"turns": []}))
-    await runner._collect_turn_stats(client, set(), wait_for_work=True)
-    assert runner._SESSION_STATS_TIMEOUT_S < client.get_session_stats.await_args.kwargs["timeout_s"] <= 45.0
+@pytest.mark.parametrize(
+    "turns",
+    [
+        None,
+        [None],
+        [{"response_ids": ["r"], "status": "done", "final": False, "chunks": None}],
+        [{"response_ids": ["r"], "status": "done", "final": False, "chunks": [None]}],
+    ],
+)
+async def test_malformed_stats_keep_completed_sample(monkeypatch, tmp_path, turns):
+    _install_deadlines(monkeypatch)
+    fetch = AsyncMock(return_value={"turns": turns})
+    monkeypatch.setattr(_CompletedSessionClient, "get_session_stats", fetch, raising=False)
+    result, client, _ = await _generate(monkeypatch, tmp_path, _CompletedSessionClient)
+    assert result.error == "" and result.output.exists()
+    assert client.close_calls == 1
+    fetch.assert_awaited_once()
+
+
+async def test_stats_wait_only_extends_for_valid_pending_audio():
+    pending = {"response_ids": ["r"], "status": "done", "final": False, "chunks": [None, {"truncated": False}]}
+    final = {"turns": [dict(pending, final=True)]}
+    fetch = AsyncMock(side_effect=[{"turns": [None, pending]}, final])
+    client = SimpleNamespace(get_session_stats=fetch)
+    reserve = runner._FINAL_CLOSE_TIMEOUT_S + 3 * runner._FORCE_CLOSE_GRACE_S
+    deadline = time.monotonic() + reserve + 10
+    assert await runner._collect_turn_stats(client, set(), wait_for_work=True, request_deadline=deadline) == final
+    first, second = fetch.await_args_list
+    assert first.kwargs["timeout_s"] <= runner._SESSION_STATS_TIMEOUT_S
+    assert runner._SESSION_STATS_TIMEOUT_S < second.kwargs["timeout_s"] <= 10
+
+
+async def test_stats_skip_when_only_close_budget_remains():
+    fetch = AsyncMock()
+    client = SimpleNamespace(get_session_stats=fetch)
+    deadline = time.monotonic() + runner._FINAL_CLOSE_TIMEOUT_S
+    assert await runner._collect_turn_stats(client, set(), wait_for_work=True, request_deadline=deadline) is None
+    fetch.assert_not_awaited()
