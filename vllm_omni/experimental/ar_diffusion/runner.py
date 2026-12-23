@@ -843,7 +843,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 # it must sit inside the same fail-closed scope as the step
                 # itself rather than leave cleanup to the scheduler's next cycle.
                 if isinstance(self._ar_diffusion_capability, SupportsARDiffusionOverlap):
-                    self._ar_diffusion_capability.synchronize_ar_diffusion_chunk()
+                    self._ar_diffusion_capability.synchronize_ar_diffusion_chunk(error=getattr(result, "error", None))
                 else:
                     current_omni_platform.synchronize()
                 if not errored:

@@ -292,8 +292,8 @@ class SupportsARDiffusionOverlap(Protocol):
         """Wait until no work of ``session_id`` touches KV or model state."""
         ...
 
-    def synchronize_ar_diffusion_chunk(self) -> None:
-        """Surface errors for the emitted chunk. Check prefetched work before use."""
+    def synchronize_ar_diffusion_chunk(self, *, error: str | None) -> None:
+        """Include per-request output errors in chunk agreement before committing KV."""
         ...
 
 

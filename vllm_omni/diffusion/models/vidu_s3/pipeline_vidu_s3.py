@@ -109,7 +109,7 @@ from .conditioning import (
     probe_editing_source,
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
-from .overlap import REFINER_SIDE, VOTE_TIMEOUT, BackboneLane, LaunchTurns
+from .overlap import REFINER_SIDE, VOTE_TIMEOUT, BackboneLane, LaunchTurns, VotePhase
 from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3AvatarRefinerRequest,
@@ -430,6 +430,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
         self._backbone_lane: BackboneLane | None = None
         self._next_window: Future | None = None
+        self._chunk_in_flight = False
 
         # Component holders; populated by ensure_loaded().
         self.backbone: nn.Module | None = None
@@ -616,7 +617,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         backend = torch.distributed.get_backend(world.device_group)
         communicator = torch.distributed.new_group(world.ranks, backend=backend)
         vote_group = torch.distributed.new_group(world.ranks, backend="gloo", timeout=VOTE_TIMEOUT)
-        self._backbone_lane = BackboneLane(self.device, communicator=communicator, vote_group=vote_group)
+        self._backbone_lane = BackboneLane(self.device, vote_group=vote_group)
         return communicator
 
     def load_backbone(self) -> nn.Module:
@@ -817,17 +818,30 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             window, self._next_window = self._next_window, None
             self._backbone_lane.drain(window)
 
-    def synchronize_ar_diffusion_chunk(self) -> None:
-        """Finish the current chunk without waiting for the next backbone window."""
-        if self._next_window is None or self.device.type != "cuda":
+    def synchronize_ar_diffusion_chunk(self, *, error: str | None) -> None:
+        """Agree on output preparation and synchronization before publishing a chunk."""
+        # Preparation failures have already been agreed by the base runner.
+        # A rejected input must not retire healthy workers.
+        if self._backbone_lane is None or not self._chunk_in_flight:
             current_omni_platform.synchronize()
             return
-        torch.cuda.current_stream(self.device).synchronize()
+
+        def finish_output() -> None:
+            if error is not None:
+                raise RuntimeError(error)
+            if self._next_window is None or self.device.type != "cuda":
+                current_omni_platform.synchronize()
+            else:
+                torch.cuda.current_stream(self.device).synchronize()
+
+        self._backbone_lane.settle(finish_output, VotePhase.OUTPUT)
+        self._chunk_in_flight = False
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         if self._active_session != session_id:
             return
         self._active_session = None
+        self._chunk_in_flight = False
         if self.backbone is not None:
             self.backbone.reset()
         if self.refiner is not None:
@@ -1343,7 +1357,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             with turn:
                 return self._refine_window(rollout, lr, index, last=finished)
 
-        frames = self._backbone_lane.settle(refine, pending=self._next_window)
+        frames = self._backbone_lane.settle(refine, VotePhase.REFINE)
         if backbone_ready and not side_by_side:
             # Only a window that replays: a capture would race with
             # frames_to_host_rgb on the main thread.
@@ -1363,6 +1377,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 self._next_window = self._launch_window(state, state.chunk_index)
             rollout.pending_window = self._backbone_lane.take(self._next_window)
             self._next_window = None
+            self._chunk_in_flight = True
         else:
             if self.stage_residency == "cpu_offload":
                 self.refiner.to("cpu")

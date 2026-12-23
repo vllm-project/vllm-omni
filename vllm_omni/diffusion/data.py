@@ -2572,6 +2572,10 @@ class AsyncDiffusionOutput:
     chunk_index: int | None = None
 
 
+class FatalDiffusionWorkerError(SystemExit):
+    """Worker state is unsafe even for teardown. Bypass recoverable RPC and request handlers."""
+
+
 class DiffusionRequestAbortedError(RuntimeError):
     """Raised when a diffusion request ends via user-visible abort."""
 

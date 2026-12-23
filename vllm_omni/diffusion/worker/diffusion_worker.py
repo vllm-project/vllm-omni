@@ -44,6 +44,7 @@ from vllm_omni.diffusion.data import (
     AsyncDiffusionOutput,
     AsyncOutputKind,
     DiffusionOutput,
+    FatalDiffusionWorkerError,
     OmniACK,
     OmniDiffusionConfig,
     OmniSleepTask,
@@ -2600,6 +2601,12 @@ class WorkerProc:
                 }
             )
             worker_proc._worker_busy_loop()
+        except FatalDiffusionWorkerError:
+            # A peer may be stuck in an unmatched collective. Neither process
+            # group teardown nor Python's thread-pool exit hooks are safe.
+            # The executor monitors this sentinel and stops the other ranks.
+            logger.exception("Worker %d cannot safely drain distributed work", rank)
+            os._exit(1)
         except SystemExit:
             logger.info("Worker %d: Shutdown signal received, starting cleanup.", rank)
             raise

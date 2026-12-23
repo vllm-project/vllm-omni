@@ -5,7 +5,7 @@ import time
 from concurrent.futures import Future
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 import torch
@@ -13,7 +13,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 import vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 as vidu
-from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.data import FatalDiffusionWorkerError, OmniDiffusionConfig
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
     is_forward_context_available,
@@ -26,8 +26,8 @@ from vllm_omni.diffusion.models.vidu_s3.overlap import (
     REFINER_SIDE,
     VOTE_TIMEOUT,
     BackboneLane,
-    ChunkOverlapAbortedError,
     LaunchTurns,
+    VotePhase,
     captures_allowed,
     yield_launch_turn,
 )
@@ -109,37 +109,47 @@ def test_a_failing_side_releases_the_other(failing):
 
     window = lane.submit(lambda: work("backbone"), turns=turns)
     if failing == "refiner":
-        with pytest.raises(ChunkOverlapAbortedError) as aborted:
-            lane.settle(refine, pending=window)
-        assert window.done() and window.result()[0] == 1
+        with pytest.raises(FatalDiffusionWorkerError) as aborted:
+            lane.settle(refine, VotePhase.REFINE)
+        assert window.result(timeout=5)[0] == 1
     else:
-        assert lane.settle(refine, pending=window) == 1
-        with pytest.raises(ChunkOverlapAbortedError) as aborted:
+        assert lane.settle(refine, VotePhase.REFINE) == 1
+        with pytest.raises(FatalDiffusionWorkerError) as aborted:
             lane.take(window)
     assert str(aborted.value.__cause__) == failing
     assert lane.aborted
-    with pytest.raises(ChunkOverlapAbortedError):
+    with pytest.raises(FatalDiffusionWorkerError):
         lane.submit(lambda: torch.ones(1))
-    lane.drain(window)
 
 
-def test_abort_waits_for_pending_launches_before_aborting_the_communicator(monkeypatch):
-    lane = BackboneLane(torch.device("cpu"), communicator=Mock())
-    communicator = lane.communicator
+def test_abort_never_waits_for_device_or_reenters_vote(monkeypatch):
+    lane = BackboneLane(torch.device("cpu"), vote_group=Mock())
     lane.stream = Mock()
-    pending: Future = Future()
-    events = []
-    abort = Mock(side_effect=lambda group: events.append(("abort", pending.done())))
-    monkeypatch.setattr(dist.distributed_c10d, "_abort_process_group", abort)
-    threading.Timer(0.05, pending.set_result, ((torch.ones(1), None),)).start()
+    vote = Mock()
+    monkeypatch.setattr(dist, "all_reduce", vote)
+    with pytest.raises(FatalDiffusionWorkerError, match="REFINE"):
+        lane.settle(Mock(side_effect=RuntimeError("refiner")), VotePhase.REFINE)
+    with pytest.raises(FatalDiffusionWorkerError, match="already failed"):
+        lane.drain(Future())
+    vote.assert_called_once()
+    lane.stream.synchronize.assert_not_called()
 
-    with pytest.raises(ChunkOverlapAbortedError):
-        lane.settle(Mock(side_effect=RuntimeError("refiner")), pending=pending)
 
-    abort.assert_called_once_with(communicator)
-    assert events == [("abort", True)]
-    lane.stream.synchronize.assert_called_once_with()
-    assert lane.communicator is None
+@pytest.mark.parametrize("action", ["take", "drain"])
+def test_stalled_launch_retires_worker(monkeypatch, action):
+    lane = BackboneLane(torch.device("cpu"))
+    monkeypatch.setattr(overlap, "VOTE_TIMEOUT", VOTE_TIMEOUT * 0)
+    with pytest.raises(FatalDiffusionWorkerError) as aborted:
+        getattr(lane, action)(Future())
+    assert isinstance(aborted.value.__cause__, TimeoutError)
+
+
+def test_missing_peer_is_fatal(monkeypatch):
+    lane = BackboneLane(torch.device("cpu"), vote_group=Mock())
+    monkeypatch.setattr(dist, "all_reduce", Mock(side_effect=TimeoutError("missing peer")))
+    with pytest.raises(FatalDiffusionWorkerError) as aborted:
+        lane.settle(lambda: None, VotePhase.OUTPUT)
+    assert isinstance(aborted.value.__cause__, TimeoutError)
 
 
 def _rank_local_failure(rank, world_size, init_file, failing, results):
@@ -164,18 +174,30 @@ def _rank_local_failure(rank, world_size, init_file, failing, results):
     outcome = []
     try:
         window = lane.submit(lambda: work("backbone", 4), turns=turns)
-        lane.settle(refine, pending=window)
+        lane.settle(refine, VotePhase.REFINE)
         outcome.append("refined")
-        lane.take(window)
+        if failing == "output":
+            pipe = SimpleNamespace(
+                device=torch.device("cpu"), _next_window=window, _backbone_lane=lane, _chunk_in_flight=True
+            )
+            with patch.object(vidu.current_omni_platform, "synchronize"):
+                vidu.ViduS3Pipeline.synchronize_ar_diffusion_chunk(pipe, error="D2H failed" if rank == 0 else None)
+        if failing == "phase" and rank == 1:
+            lane.drain(window)
+        else:
+            lane.take(window)
         outcome.append("took")
-    except ChunkOverlapAbortedError:
+    except FatalDiffusionWorkerError:
         outcome.append("aborted")
-    lane.drain(window)
+    # Test processes survive the fatal exception to report the outcome.
+    # Let any healthy launches finish before destroying their test group.
+    if failing != "backbone":
+        window.result(timeout=10)
     results[rank] = (outcome, lane.aborted)
     dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("failing", ["backbone", "refiner"])
+@pytest.mark.parametrize("failing", ["backbone", "refiner", "phase", "output"])
 def test_a_rank_local_failure_aborts_every_rank(tmp_path, failing):
     world_size = 2
     results = mp.Manager().dict()
@@ -185,7 +207,7 @@ def test_a_rank_local_failure_aborts_every_rank(tmp_path, failing):
         nprocs=world_size,
         start_method="spawn",
     )
-    if failing == "backbone":
+    if failing != "refiner":
         expected = (["refined", "aborted"], True)
     else:
         expected = (["aborted"], True)
@@ -198,19 +220,38 @@ def test_chunk_barrier_does_not_wait_for_prefetch(monkeypatch, launched):
     window.done.return_value = launched
     event = Mock()
     window.result.return_value = (Mock(), event)
-    pipe = SimpleNamespace(device=torch.device("cuda"), _next_window=window)
+    pipe = SimpleNamespace(
+        device=torch.device("cuda"),
+        _next_window=window,
+        _backbone_lane=BackboneLane(torch.device("cpu")),
+        _chunk_in_flight=True,
+    )
     stream = Mock()
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     device_sync = Mock()
     monkeypatch.setattr(vidu.current_omni_platform, "synchronize", device_sync)
 
-    vidu.ViduS3Pipeline.synchronize_ar_diffusion_chunk(pipe)
+    vidu.ViduS3Pipeline.synchronize_ar_diffusion_chunk(pipe, error=None)
 
     stream.synchronize.assert_called_once_with()
     device_sync.assert_not_called()
     event.synchronize.assert_not_called()
     window.result.assert_not_called()
     assert pipe._next_window is window
+
+
+def test_output_sync_failure_retires_worker(monkeypatch):
+    lane = BackboneLane(torch.device("cpu"))
+    pipe = SimpleNamespace(
+        device=torch.device("cuda"), _next_window=Future(), _backbone_lane=lane, _chunk_in_flight=True
+    )
+    stream = Mock()
+    stream.synchronize.side_effect = RuntimeError("D2H failed")
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    with pytest.raises(FatalDiffusionWorkerError, match="OUTPUT") as aborted:
+        vidu.ViduS3Pipeline.synchronize_ar_diffusion_chunk(pipe, error=None)
+    assert str(aborted.value.__cause__) == "D2H failed"
+    assert lane.aborted
 
 
 def test_take_waits_for_only_the_consumed_event(monkeypatch):
@@ -332,7 +373,7 @@ def test_mini_backbone_gets_its_own_communicator_only_for_overlap(tmp_path, monk
         assert build.call_args.kwargs["cp_group"] == "backbone"
         lane = pipe._backbone_lane
         assert isinstance(lane, BackboneLane)
-        assert (lane.communicator, lane.vote_group) == ("backbone", "vote")
+        assert lane.vote_group == "vote"
     else:
         new_group.assert_not_called()
         assert build.call_args.kwargs["cp_group"] == "ulysses"

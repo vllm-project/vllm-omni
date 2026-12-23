@@ -11,10 +11,11 @@ from PIL import Image
 
 from tests.diffusion.ar_diffusion.test_capability_runner import make_runner, scheduler_output
 from tests.diffusion.models.vidu_s3.test_pipeline import _batch, _config_for
+from vllm_omni.diffusion.data import DiffusionOutput, FatalDiffusionWorkerError
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3 as vidu
 from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, BODY_FRAMES, HEAD_AUDIO, ViduS3PagedHistory
-from vllm_omni.diffusion.models.vidu_s3.overlap import BackboneLane, ChunkOverlapAbortedError
+from vllm_omni.diffusion.models.vidu_s3.overlap import BackboneLane
 from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -62,7 +63,7 @@ class _Codec:
         for overlap in (False, True)
         for task, abort in (("avatar", False), ("avatar", True), ("editing", False))
     ]
-    + [("avatar", False, True, failure) for failure in (0, 1, "device")],
+    + [("avatar", False, True, failure) for failure in (0, 1, "device", "output", "rejected")],
 )
 def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch, task, abort, overlap, fail_window):
     monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
@@ -145,17 +146,31 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         pipe.prepare_encode(state)
 
     def execute(self, _scheduled):
+        if fail_window == "rejected":
+            result = DiffusionOutput.from_exception(ValueError("invalid request"))
+            return BatchRunnerOutput.from_list(
+                [RunnerOutput(request_id=state.request_id, finished=True, result=result)]
+            )
         if not state.chunk_index:
             pipe.prepare_encode(state)
             self.state_cache[state.request_id] = state
         pipe.prepare_next_chunk(state)
         pipe.denoise_step(InputBatch.make_batch([state]), states=[state])
         result = pipe.post_decode(state)
+        if fail_window == "output":
+            # The base runner converts post-decode/transport exceptions into a request result.
+            result = DiffusionOutput.from_exception(RuntimeError("output failed"))
         return BatchRunnerOutput.from_list(
             [RunnerOutput(request_id=state.request_id, finished=result.finished, result=result)]
         )
 
     monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
+    if fail_window == "rejected":
+        output = runner.execute_stepwise(scheduler_output())
+        assert output.get_request_output(state.request_id).result.error == "invalid request"
+        assert not pipe._backbone_lane.aborted
+        assert not runner._sessions
+        return
     if fail_window is not None:
         lane = pipe._backbone_lane
         denoise = pipe._denoise_window
@@ -167,15 +182,9 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
             return result
 
         monkeypatch.setattr(pipe, "_denoise_window", fail_after_append)
-        drain = lane.drain
-        pages_at_drain: list[int] = []
-
-        def observe_drain(window):
-            drain(window)
-            pages_at_drain.append(runner.kv_cache.manager.block_pool.get_num_free_blocks())
-
-        monkeypatch.setattr(lane, "drain", observe_drain)
-        error = "backbone failed after KV append"
+        drain = Mock()
+        monkeypatch.setattr(lane, "drain", drain)
+        error = "output failed" if fail_window == "output" else "backbone failed after KV append"
         if fail_window in (1, "device"):
             runner.execute_stepwise(scheduler_output())
         if fail_window == "device":
@@ -183,19 +192,16 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
             completion_event = Mock()
             completion_event.synchronize.side_effect = RuntimeError(error)
             window, _ = pipe._next_window.result()
-            monkeypatch.setattr(pipe._next_window, "result", lambda: (window, completion_event))
-        with pytest.raises(ChunkOverlapAbortedError) as aborted:
+            monkeypatch.setattr(pipe._next_window, "result", lambda *, timeout: (window, completion_event))
+        with pytest.raises(FatalDiffusionWorkerError) as aborted:
             runner.execute_stepwise(scheduler_output())
         assert str(aborted.value.__cause__) == error
         assert lane.aborted
-        assert state.request_id not in runner.state_cache
-        assert state.request_id not in runner._sessions
-        assert state.request_id not in runner._stepwise_chunk_started
-        assert len(runner._perf_e2e_times) == int(fail_window != 0)
-        assert len(pages_at_drain) == 1 and pages_at_drain[0] < free_pages
-        assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
-        assert pipe._next_window is None
-        assert pipe._active_session is None
+        # Fatal workers must not release or reuse pages still owned by device work.
+        drain.assert_not_called()
+        assert state.request_id in runner._sessions
+        assert runner.kv_cache.manager.block_pool.get_num_free_blocks() < free_pages
+        assert len(runner._perf_e2e_times) == int(fail_window in (1, "device"))
         return
 
     first = runner.execute_stepwise(scheduler_output()).get_request_output(state.request_id).result
@@ -217,7 +223,25 @@ def test_vidu_realtime_runner_owns_pages_and_causal_state(tmp_path, monkeypatch,
         with pytest.raises(ValueError, match="Editing does not support"):
             handler.enqueue(state, **event)
     if abort:
+        if overlap:
+            lane = pipe._backbone_lane
+            drain = lane.drain
+            pages_at_drain = []
+
+            def observe_drain(window):
+                drain(window)
+                pages_at_drain.append(runner.kv_cache.manager.block_pool.get_num_free_blocks())
+
+            monkeypatch.setattr(lane, "drain", observe_drain)
         runner.release_step_requests([state.request_id])
+        if overlap:
+            assert len(pages_at_drain) == 1 and pages_at_drain[0] < free_pages
+            assert runner.kv_cache.manager.block_pool.get_num_free_blocks() == free_pages
+            # A normal disconnect leaves the same worker usable for a fresh session.
+            state = StepRequestState("req-2", state.sampling, state.prompt)
+            next_request = scheduler_output((state.request_id,))
+            assert not runner.execute_stepwise(next_request).get_request_output(state.request_id).finished
+            assert runner.execute_stepwise(next_request).get_request_output(state.request_id).finished
     else:
         last = runner.execute_stepwise(scheduler_output()).get_request_output(state.request_id).result
         assert last.finished
