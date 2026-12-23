@@ -18,8 +18,16 @@ from vllm.v1.utils import ConstantList
 
 from vllm_omni.core.sched.duplex_stage_work import parse_perf_chunk, request_perf_chunk, set_request_perf_chunk
 from vllm_omni.data_entry_keys import JOYAI_FINISH_ON_NEXT_STOP_KEY, MetaStruct, OmniPayloadStruct, unflatten_payload
+from vllm_omni.metrics.duplex_frame_timing import (
+    frame_timing_clock,
+    log_connector_get_event,
+    log_connector_put_event,
+    put_stamp_of,
+    stamp_chunk_put,
+)
 
 from ..adapter import construct_next_stage_streaming_input_prompt
+from ..connectors.base import OmniConnectorBase
 from ..connectors.shm_connector import SharedMemoryConnector
 from ..factory import OmniConnectorFactory
 from ..utils.config import ConnectorSpec, stage_receives_chunks
@@ -333,7 +341,7 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
             request.prefill_stats = PrefillStats()
 
     @classmethod
-    def create_connector(cls, model_config: Any):
+    def create_connector(cls, model_config: Any) -> OmniConnectorBase:
         connector_config = getattr(model_config, "stage_connector_config", None)
         if connector_config is None:
             connector_config = {}
@@ -415,8 +423,8 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
 
     def save_async(
         self,
-        multimodal_output: dict[str, Any] | None = None,
-        request: Request | None = None,
+        multimodal_output: dict[str, Any] | None,
+        request: Request,
         is_segment_finished: bool = False,
         new_token_ids: Iterable[int] | None = None,
         confirmed_num_computed_tokens: int | None = None,
@@ -602,6 +610,7 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
         connector_get_key = f"{external_req_id}_{target_stage_id}_{chunk_id}"
 
         # Use timeout=0 for non-blocking poll
+        get_t0 = frame_timing_clock()
         try:
             result = self.connector.get(
                 str(target_stage_id),
@@ -621,6 +630,17 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
                 if self._registered_load_entries.get(req_id) is not entry:
                     return True
             return False
+
+        # The producer's meta.put_t_ns stamp rides the chunk itself, so the
+        # handoff age is measurable even when the two stages are different
+        # processes; absent when the producer ran with the flag off.
+        log_connector_get_event(
+            connector_get_key,
+            stage_id,
+            int(result[1]) if isinstance(result, tuple) else 0,
+            get_t0,
+            put_stamp_of(result),
+        )
 
         with self._receiver_state_lock:
             # cleanup_receiver() can run while connector.get() is in flight.
@@ -1037,12 +1057,15 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
             # Include the in-flight key even if cancellation wins before put
             # returns or the connector raises after creating the segment.
             sender_token.num_puts = self.put_req_chunk[external_req_id] + 1
+        put_t0 = frame_timing_clock()
+        stamp_chunk_put(payload_data.meta)
         success, size, metadata = self.connector.put(
             from_stage=str(stage_id),
             to_stage=str(next_stage_id),
             put_key=connector_put_key,
             data=payload_data,
         )
+        log_connector_put_event(connector_put_key, stage_id, success, size, put_t0)
 
         with self._sender_state_lock:
             if sender_token is not None:
@@ -1833,6 +1856,8 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
         elif request_ids is not None:
             request_ids = set(request_ids)
         else:
+            # No explicit ids: the caller must have passed the request map
+            # this branch iterates.
             assert requests is not None
             request_ids = requests.keys()
 
