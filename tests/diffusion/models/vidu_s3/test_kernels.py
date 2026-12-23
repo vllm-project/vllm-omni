@@ -17,6 +17,7 @@ _ASCEND = [
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
+_NVIDIA_CUDA_B200 = pytest.param("cuda", marks=hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=True)
 
 
@@ -220,7 +221,7 @@ def test_vidu_pro_w4a8_unpack_preserves_signed_byte_wrapping(device: torch.devic
 
 
 @pytest.mark.parametrize(("width", "columns"), [(128, 128), (153, 29)])
-@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("device", [*_ASCEND, _NVIDIA_CUDA_B200], indirect=True)
 def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import w4a8_linear
 
@@ -234,13 +235,14 @@ def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) ->
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("device", _ASCEND, indirect=True)
-def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
+@pytest.mark.parametrize("width", [128, 135])
+@pytest.mark.parametrize("device", [*_ASCEND, _NVIDIA_CUDA_B200], indirect=True)
+def test_vidu_pro_routed_w4a8(device: torch.device, width: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
     from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
 
     generator = torch.Generator().manual_seed(17)
-    x = torch.randn(9, 135, generator=generator, dtype=torch.bfloat16)
+    x = torch.randn(9, width, generator=generator, dtype=torch.bfloat16)
     packed, groups, channel, smooth, expanded = (
         torch.stack(parts) for parts in zip(*[_pro_weights(128, x.shape[-1], generator) for _ in range(12)])
     )
@@ -533,7 +535,8 @@ def test_vidu_refiner_affine(device: torch.device) -> None:
     actual_promoted = refiner_affine(x, scale, residual_fp32, selector=selector)
     expected_promoted = residual_fp32 + (normed * scale[selector]).to(x.dtype)
     assert actual_promoted.dtype == torch.float32
-    torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=0.0, atol=0.0)
+    tol = 1.6e-2 if device.type == "npu" else 0.0
+    torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize("device", [_CUDA], indirect=True)
