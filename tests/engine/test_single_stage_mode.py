@@ -2039,8 +2039,8 @@ def test_init_gpu_uuids_uses_host_local_workers(mocker, local_dp, workers):
     assert resolve.call_count == 4
 
 
-@pytest.mark.parametrize("failure", ["cancel", "disconnect", "no-ready"])
-def test_queued_replica_failure_releases_gpu(mocker, failure):
+@pytest.mark.parametrize("failure", ["cancel", "disconnect", "bad-hello", "no-ready", "bad-ready"])
+def test_gpu_admission_after_remote_failure(mocker, failure):
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -2076,25 +2076,33 @@ def test_queued_replica_failure_releases_gpu(mocker, failure):
         return wait(*args, **kwargs)
 
     mocker.patch.object(runtime._init_condition, "wait", side_effect=signal_wait)
-    gpu = ("GPU-A",)
+    gpu = ("GPU-A", "GPU-B")
     master.start()
     pool = ThreadPoolExecutor(1)
     peer = None
     ctx = zmq.Context()
-    sock = ctx.socket(zmq.DEALER)
-    try:
+    sockets = []
+
+    def register(devices, status="HELLO"):
         reg = register_stage_with_omni_master(
             omni_master_address=master.address,
             omni_master_port=master.port,
             omni_stage_id=1,
             omni_stage_config={"stage_id": 1},
-            gpu_uuids=gpu,
+            replica_id=None,
+            gpu_uuids=devices,
         )
+        sock = ctx.socket(zmq.DEALER)
+        sockets.append(sock)
         sock.setsockopt(zmq.IDENTITY, bytes(2))
         sock.connect(reg.handshake_address)
-        sock.send(msgspec.msgpack.encode(dict(status="HELLO", local=False, headless=True)))
+        sock.send(msgspec.msgpack.encode(dict(status=status, local=False, headless=True)))
+        return sock, replace(plan, replica_id=reg.replica_id)
+
+    try:
+        sock, first = register(gpu, "READY" if failure == "bad-hello" else "HELLO")
         with runtime._reserve_init_gpus(gpu):
-            peer = pool.submit(runtime._initialize_remote_replica, plan, 1)
+            peer = pool.submit(runtime._initialize_remote_replica, first, 1)
             assert queued.wait(3)
             if failure == "cancel":
                 runtime.cancel_initialization()
@@ -2104,22 +2112,47 @@ def test_queued_replica_failure_releases_gpu(mocker, failure):
                 return
             if failure == "disconnect":
                 sock.close(linger=0)
-        if failure == "no-ready":
+        sent_init = failure in ("no-ready", "bad-ready")
+        if sent_init:
             assert sock.poll(2000)
             assert sock.recv()
-        with pytest.raises(TimeoutError, match="stage-1"):
-            peer.result(timeout=3)
-        with runtime._reserve_init_gpus(gpu):
-            assert runtime._initializing_gpus == set(gpu)
+            if failure == "bad-ready":
+                sock.send(msgspec.msgpack.encode(dict(status="HELLO", local=False, headless=True)))
+        if failure in ("bad-hello", "bad-ready"):
+            with pytest.raises(RuntimeError, match="Unexpected"):
+                peer.result(timeout=3)
+        else:
+            with pytest.raises(TimeoutError, match="stage-1"):
+                peer.result(timeout=3)
+
+        # Keep the first peer connected. Only an outstanding INIT makes reuse unsafe.
+        if sent_init:
+            successor, overlapping = register(("GPU-B", "GPU-C"))
+            with pytest.raises(RuntimeError, match="GPU-B"):
+                runtime._initialize_remote_replica(overlapping, 1)
+            assert not successor.poll(50)
+            assert not master._port_reservations
+        mocker.patch.object(StageEngineCoreClientBase, "make_async_mp_client")
+        other, allowed = register(("GPU-C",) if sent_init else gpu)
+        attached = pool.submit(runtime._initialize_remote_replica, allowed, 1)
+        assert other.poll(2000)
+        assert other.recv()
+        other.send(msgspec.msgpack.encode(dict(status="READY", local=False, headless=True)))
+        attached.result(timeout=3)
+        assert not runtime._initializing_gpus
+        with runtime._reserve_init_gpus(("GPU-C",) if sent_init else gpu):
+            pass
     finally:
         if peer is not None and not peer.done():
             if sock.closed:
                 sock = ctx.socket(zmq.DEALER)
+                sockets.append(sock)
                 sock.setsockopt(zmq.IDENTITY, bytes(2))
-                sock.connect(reg.handshake_address)
+                sock.connect(master.get_allocation(1, first.replica_id).handshake_connect_address)
                 sock.send(msgspec.msgpack.encode(dict(status="HELLO", local=False, headless=True)))
             sock.send(msgspec.msgpack.encode(dict(status="READY", local=False, headless=True)))
-        sock.close(linger=500)
+        for socket_ in sockets:
+            socket_.close(linger=500)
         ctx.term()
         pool.shutdown(wait=False)
         master.stop()

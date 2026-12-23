@@ -1718,6 +1718,13 @@ class DistStageRuntime(StageRuntime):
         self._stage_remote_factory_contexts: dict[int, StageRemoteFactoryContext] = {}
         self._init_condition = threading.Condition()
         self._initializing_gpus: set[str] = set()
+        self._unconfirmed_gpus: set[str] = set()
+
+    def _record_unconfirmed_init(self, devices: tuple[str, ...]) -> None:
+        # Called before the reservation wakes waiters. Once the handshake
+        # closes, this head can no longer observe READY or the worker's exit.
+        with self._init_condition:
+            self._unconfirmed_gpus.update(devices)
 
     def cancel_initialization(self) -> None:
         with self._init_condition:
@@ -1735,6 +1742,11 @@ class DistStageRuntime(StageRuntime):
                 raise TimeoutError(f"Timed out waiting for EngineCore initialization on {devices}")
             if self._init_cancelled.is_set():
                 raise RuntimeError("Stage initialization was cancelled while waiting for GPUs")
+            if blocked := self._unconfirmed_gpus.intersection(devices):
+                raise RuntimeError(
+                    f"Remote EngineCore initialization unconfirmed on {sorted(blocked)}. "
+                    "Stop the affected workers and restart the Stage CLI head before reusing these GPUs."
+                )
             self._initializing_gpus.update(devices)
         try:
             yield
@@ -2013,7 +2025,8 @@ class DistStageRuntime(StageRuntime):
 
         Used by both initial remote slots and dynamic headless registrations.
         """
-        if self._omni_master_server is None:
+        master = self._omni_master_server
+        if master is None:
             raise RuntimeError("OmniMasterServer is not running; cannot create remote replica")
         stage_id = ctx.stage_id
         metadata = copy.deepcopy(ctx.base_metadata)
@@ -2030,7 +2043,7 @@ class DistStageRuntime(StageRuntime):
                     replica_id,
                 )
                 with connect_remote_diffusion_proc(
-                    omni_master_server=self._omni_master_server,
+                    omni_master_server=master,
                     stage_id=stage_id,
                     replica_id=replica_id,
                 ) as remote_resources:
@@ -2064,19 +2077,20 @@ class DistStageRuntime(StageRuntime):
             raise RuntimeError(f"Remote LLM stage {stage_id} is missing executor_class")
         vllm_config = copy.deepcopy(ctx.vllm_config)
         vllm_config.parallel_config.data_parallel_size_local = 0
+        alloc = master.get_allocation(stage_id, replica_id)
         resources = None
         try:
             logger.info("[DistStageRuntime] Remote LLM handshake started stage=%d replica=%d", stage_id, replica_id)
-            alloc = self._omni_master_server.get_allocation(stage_id, replica_id)
             hello_deadline = time.monotonic() + self._stage_init_timeout
             with (
                 self._reserve_init_gpus(alloc.init_gpu_uuids),
                 connect_remote_engine_cores(
                     vllm_config=vllm_config,
-                    omni_master_server=self._omni_master_server,
+                    omni_master_server=master,
                     stage_id=stage_id,
                     replica_id=replica_id,
                     hello_deadline=hello_deadline,
+                    on_unconfirmed_init=self._record_unconfirmed_init,
                     stage_init_timeout=self._stage_init_timeout,
                 ) as remote_resources,
             ):
@@ -2086,7 +2100,7 @@ class DistStageRuntime(StageRuntime):
             if resources.addresses is None:
                 raise RuntimeError(f"Remote LLM stage {stage_id} returned no addresses")
             client_addresses = self._client_addresses_from_zmq(resources.addresses)
-            replica_host = self._omni_master_server.get_replica_host(stage_id, replica_id)
+            replica_host = master.get_replica_host(stage_id, replica_id)
             if replica_host:
                 client_addresses["replica_host"] = replica_host
             client = StageEngineCoreClientBase.make_async_mp_client(
@@ -2101,6 +2115,9 @@ class DistStageRuntime(StageRuntime):
             logger.info("[DistStageRuntime] Remote LLM replica attached stage=%d replica=%d", stage_id, replica_id)
             return client
         except Exception:
+            if resources is None:
+                # Admission may fail before the handshake takes ownership of the ports.
+                master.release_route_port_reservations(stage_id, replica_id)
             self._cleanup_launched_resources(
                 stage_id=stage_id,
                 resources=resources,

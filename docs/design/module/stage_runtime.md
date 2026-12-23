@@ -100,7 +100,12 @@ For a remote EngineCore, waiting for GPUs and the first `HELLO` share one
 more stage timeout for all EngineCores in the replica to reach `READY`.
 This gives a queued stage time to load its model after the previous stage
 finishes. The overall `--init-timeout` still applies. Cancelling startup
-wakes queued replicas. A failed handshake releases the GPU reservation.
+wakes queued replicas. If the handshake fails before any `INIT`, the GPUs
+can be reused immediately. If any rank received `INIT` but has not reported
+`READY`, the remote worker may still be allocating memory. The head rejects
+further initialization on the replica's GPUs but continues to admit disjoint
+replicas. After the handshake closes, the head cannot confirm worker exit.
+Stop the affected workers and restart the head before reusing those GPUs.
 
 For local multi-API serving, the parent runtime owns and launches each stage
 engine once. It supplies a distinct input/output channel for every API

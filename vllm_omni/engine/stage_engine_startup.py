@@ -31,6 +31,7 @@ from vllm.v1.engine.utils import (
     CoreEngine,
     CoreEngineLaunch,
     CoreEngineProcManager,
+    CoreEngineState,
     EngineZmqAddresses,
     get_engine_zmq_bind_addresses,
     wait_for_engine_startup,
@@ -920,6 +921,7 @@ def connect_remote_engine_cores(
     *,
     hello_deadline: float | None = None,
     stage_init_timeout: float = _DEFAULT_STARTUP_TIMEOUT_S,
+    on_unconfirmed_init: Callable[[tuple[str, ...]], None] | None = None,
 ) -> Iterator[StageReplicaResources]:
     """Wait for remote engine cores to connect through the omni handshake."""
     addresses = omni_master_server.get_zmq_addresses(stage_id, replica_id=replica_id)
@@ -945,7 +947,7 @@ def connect_remote_engine_cores(
         replica_id,
     )
 
-    handshake_bind_address = omni_master_server.get_allocation(stage_id, replica_id=replica_id).handshake_bind_address
+    alloc = omni_master_server.get_allocation(stage_id, replica_id=replica_id)
 
     omni_master_server.release_route_port_reservations(
         stage_id,
@@ -955,7 +957,7 @@ def connect_remote_engine_cores(
     )
     try:
         with _remote_handshake_socket(
-            handshake_bind_address, f"stage-{stage_id} replica-{replica_id}", hello_deadline, stage_init_timeout
+            alloc.handshake_bind_address, f"stage-{stage_id} replica-{replica_id}", hello_deadline, stage_init_timeout
         ) as handshake_socket:
             yield StageReplicaResources(
                 coordinator=coordinator,
@@ -975,6 +977,10 @@ def connect_remote_engine_cores(
                 ),
             )
     finally:
+        # vLLM marks each rank CONNECTED after sending INIT and READY after
+        # initialization. Closing the socket cannot stop a remote worker.
+        if on_unconfirmed_init is not None and any(e.state == CoreEngineState.CONNECTED for e in engines_to_handshake):
+            on_unconfirmed_init(alloc.init_gpu_uuids)
         omni_master_server.release_route_port_reservations(
             stage_id,
             replica_id,
