@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Literal, cast
 import torch
 import torch.nn as nn
 
+from vllm_omni.diffusion.compile import DiffusionCompileConfig, parse_diffusion_compile_config
 from vllm_omni.platforms import current_omni_platform
 
 from .attention import VarlenHandler
@@ -78,6 +79,27 @@ def _lookup_config_value(od_config: object | None, key: str, env_key: str) -> tu
     return None, False
 
 
+def _nested_config(od_config: object | None) -> DiffusionCompileConfig:
+    """Parse the canonical nested config after deploy and CLI layers merge."""
+
+    additional_config = None if od_config is None else getattr(od_config, "additional_config", None)
+    return parse_diffusion_compile_config(additional_config)
+
+
+def _nested_or_legacy(
+    nested_value: object | None,
+    od_config: object | None,
+    key: str,
+    env_key: str,
+) -> tuple[object, bool, bool]:
+    """Resolve a nested value before flat and environment fallbacks."""
+
+    if nested_value is not None:
+        return nested_value, True, True
+    value, explicit = _lookup_config_value(od_config, key, env_key)
+    return value, explicit, False
+
+
 def _parse_bool(value: object, *, default: bool, name: str) -> bool:
     if value is None:
         return default
@@ -103,22 +125,50 @@ def _parse_choice(value: object, *, default: str, valid: frozenset[str], upper: 
 def resolve_magi2_compiler_settings(od_config: object | None = None) -> Magi2CompilerSettings:
     """Resolve MAGI-2 compiler backend and MagiCompiler knobs from config or environment."""
 
-    raw_backend, backend_explicit = _lookup_config_value(od_config, "magi2_compiler_backend", "MAGI2_COMPILER_BACKEND")
+    nested = _nested_config(od_config)
+    compilation = nested.compilation
+    offload = nested.offload
+    raw_backend, backend_explicit, backend_from_nested = _nested_or_legacy(
+        None if compilation is None else compilation.backend,
+        od_config,
+        "magi2_compiler_backend",
+        "MAGI2_COMPILER_BACKEND",
+    )
     backend_str = _parse_choice(
         raw_backend, default="torch", valid=_VALID_BACKENDS, upper=False, name="MAGI2_COMPILER_BACKEND"
     )
-    raw_cg, _ = _lookup_config_value(od_config, "magi2_magi_cudagraph", "MAGI2_MAGI_CUDAGRAPH")
+    raw_cg, _, _ = _nested_or_legacy(
+        None if compilation is None else compilation.cudagraph_mode,
+        od_config,
+        "magi2_magi_cudagraph",
+        "MAGI2_MAGI_CUDAGRAPH",
+    )
     if raw_cg is None:
         raw_cg = os.environ.get("MAGI2_MAGI_CUDAGRAPH_MODE")
     cudagraph_str = _parse_choice(
         raw_cg, default="NONE", valid=_VALID_CUDAGRAPH_MODES, upper=True, name="MAGI2_MAGI_CUDAGRAPH"
     )
-    raw_aot, _ = _lookup_config_value(od_config, "magi2_magi_aot", "MAGI2_MAGI_AOT")
+    raw_aot, _, _ = _nested_or_legacy(
+        None if compilation is None else compilation.aot,
+        od_config,
+        "magi2_magi_aot",
+        "MAGI2_MAGI_AOT",
+    )
     aot = _parse_bool(raw_aot, default=False, name="MAGI2_MAGI_AOT")
-    raw_offload, _ = _lookup_config_value(od_config, "magi2_magi_cpu_offload", "MAGI2_MAGI_CPU_OFFLOAD")
+    raw_offload, _, offload_from_nested = _nested_or_legacy(
+        None if offload is None else offload.enabled,
+        od_config,
+        "magi2_magi_cpu_offload",
+        "MAGI2_MAGI_CPU_OFFLOAD",
+    )
     cpu_offload = _parse_bool(raw_offload, default=False, name="MAGI2_MAGI_CPU_OFFLOAD")
 
-    raw_ratio, _ = _lookup_config_value(od_config, "magi2_magi_resident_ratio", "MAGI2_MAGI_RESIDENT_RATIO")
+    raw_ratio, _, _ = _nested_or_legacy(
+        None if offload is None else offload.resident_ratio,
+        od_config,
+        "magi2_magi_resident_ratio",
+        "MAGI2_MAGI_RESIDENT_RATIO",
+    )
     try:
         resident_ratio = 0.3 if raw_ratio is None else float(str(raw_ratio))
     except (TypeError, ValueError) as exc:
@@ -126,7 +176,12 @@ def resolve_magi2_compiler_settings(od_config: object | None = None) -> Magi2Com
     if not math.isfinite(resident_ratio) or not (0.0 <= resident_ratio <= 1.0):
         raise ValueError(f"MAGI2_MAGI_RESIDENT_RATIO must be in [0.0, 1.0], got {resident_ratio!r}")
 
-    raw_policy, _ = _lookup_config_value(od_config, "magi2_magi_offload_policy", "MAGI2_MAGI_OFFLOAD_POLICY")
+    raw_policy, _, _ = _nested_or_legacy(
+        None if offload is None else offload.policy,
+        od_config,
+        "magi2_magi_offload_policy",
+        "MAGI2_MAGI_OFFLOAD_POLICY",
+    )
     policy_str = _parse_choice(
         raw_policy,
         default="COST_EFFECTIVE",
@@ -135,7 +190,12 @@ def resolve_magi2_compiler_settings(od_config: object | None = None) -> Magi2Com
         name="MAGI2_MAGI_OFFLOAD_POLICY",
     )
 
-    raw_keep_mib, _ = _lookup_config_value(od_config, "magi2_magi_keep_on_device_mib", "MAGI2_MAGI_KEEP_ON_DEVICE_MIB")
+    raw_keep_mib, _, _ = _nested_or_legacy(
+        None if offload is None else offload.keep_on_device_mib,
+        od_config,
+        "magi2_magi_keep_on_device_mib",
+        "MAGI2_MAGI_KEEP_ON_DEVICE_MIB",
+    )
     try:
         keep_on_device_mib = 0 if raw_keep_mib is None else int(str(raw_keep_mib))
     except (TypeError, ValueError) as exc:
@@ -143,10 +203,20 @@ def resolve_magi2_compiler_settings(od_config: object | None = None) -> Magi2Com
     if keep_on_device_mib < 0:
         raise ValueError(f"MAGI2_MAGI_KEEP_ON_DEVICE_MIB must be non-negative, got {keep_on_device_mib!r}")
 
-    raw_cache_dir, _ = _lookup_config_value(od_config, "magi2_magi_cache_dir", "MAGI_COMPILE_CACHE_ROOT_DIR")
+    raw_cache_dir, _, _ = _nested_or_legacy(
+        None if compilation is None else compilation.cache_root_dir,
+        od_config,
+        "magi2_magi_cache_dir",
+        "MAGI_COMPILE_CACHE_ROOT_DIR",
+    )
     cache_root_dir = None if raw_cache_dir is None else str(raw_cache_dir)
 
-    raw_ind_backend, _ = _lookup_config_value(od_config, "magi2_magi_inductor_backend", "MAGI_COMPILE_BACKEND")
+    raw_ind_backend, _, _ = _nested_or_legacy(
+        None if compilation is None else compilation.inductor_backend,
+        od_config,
+        "magi2_magi_inductor_backend",
+        "MAGI_COMPILE_BACKEND",
+    )
     inductor_backend: InductorBackendName | None = None
     if raw_ind_backend is not None:
         inductor_backend = cast(
@@ -164,9 +234,15 @@ def resolve_magi2_compiler_settings(od_config: object | None = None) -> Magi2Com
         if not backend_explicit:
             backend_str = "magi"
         elif backend_str != "magi":
+            if offload_from_nested or backend_from_nested:
+                raise ValueError(
+                    "additional_config.diffusion.offload.enabled=True requires "
+                    f"additional_config.diffusion.compilation.backend='magi', got {backend_str!r}."
+                )
             raise ValueError(f"MAGI2_MAGI_CPU_OFFLOAD=1 requires MAGI2_COMPILER_BACKEND='magi', got {backend_str!r}.")
         if od_config is not None and bool(getattr(od_config, "enforce_eager", False)):
             raise ValueError("MAGI2_MAGI_CPU_OFFLOAD=1 cannot be combined with enforce_eager=True.")
+
 
     return Magi2CompilerSettings(
         backend=cast(CompilerBackendName, backend_str),
@@ -202,6 +278,9 @@ def is_magi2_whole_block_enabled(
 
     if settings.backend != "magi" or settings.cpu_offload:
         return False
+    nested = _nested_config(od_config)
+    if nested.compilation is not None and nested.compilation.whole_block is not None:
+        return nested.compilation.whole_block
     whole_block_raw, _ = _lookup_config_value(od_config, "magi2_magi_whole_block", "MAGI2_MAGI_WHOLE_BLOCK")
     return _parse_bool(
         whole_block_raw,

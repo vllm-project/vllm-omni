@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-from collections.abc import Callable
-from typing import Any, Protocol, TypeVar
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from math import isfinite
+from typing import Any, Literal, Protocol, TypeVar
 
 import torch
 import torch.nn as nn
@@ -10,6 +12,194 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 _CompiledCallable = TypeVar("_CompiledCallable")
+
+CompilerBackendName = Literal["torch", "magi", "none"]
+CudaGraphModeName = Literal["NONE", "PIECEWISE", "FULL"]
+OffloadPolicyName = Literal["BASE", "COST_EFFECTIVE", "HEURISTIC"]
+InductorBackendName = Literal["inductor", "eager"]
+
+_COMPILATION_CONFIG_KEYS = frozenset(
+    {"backend", "cudagraph_mode", "aot", "whole_block", "cache_root_dir", "inductor_backend"}
+)
+_OFFLOAD_CONFIG_KEYS = frozenset({"enabled", "resident_ratio", "policy", "keep_on_device_mib"})
+_VALID_COMPILER_BACKENDS = frozenset({"torch", "magi", "none"})
+_VALID_CUDAGRAPH_MODES = frozenset({"NONE", "PIECEWISE", "FULL"})
+_VALID_OFFLOAD_POLICIES = frozenset({"BASE", "COST_EFFECTIVE", "HEURISTIC"})
+_VALID_INDUCTOR_BACKENDS = frozenset({"inductor", "eager"})
+
+
+@dataclass(frozen=True)
+class DiffusionCompilationConfig:
+    """Typed values from ``additional_config.diffusion.compilation``."""
+
+    backend: CompilerBackendName | None = None
+    cudagraph_mode: CudaGraphModeName | None = None
+    aot: bool | None = None
+    whole_block: bool | None = None
+    cache_root_dir: str | None = None
+    inductor_backend: InductorBackendName | None = None
+
+
+@dataclass(frozen=True)
+class DiffusionOffloadConfig:
+    """Typed values from ``additional_config.diffusion.offload``."""
+
+    enabled: bool | None = None
+    resident_ratio: float | None = None
+    policy: OffloadPolicyName | None = None
+    keep_on_device_mib: int | None = None
+
+
+@dataclass(frozen=True)
+class DiffusionCompileConfig:
+    """Typed compiler and weight-offload configuration for a diffusion stage."""
+
+    compilation: DiffusionCompilationConfig | None = None
+    offload: DiffusionOffloadConfig | None = None
+
+
+def _require_mapping(value: object, path: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TypeError(f"{path} must be a mapping, got {type(value).__name__}")
+    return value
+
+
+def _validate_keys(values: Mapping[str, Any], allowed: frozenset[str], path: str) -> None:
+    unknown = sorted(set(values) - allowed)
+    if unknown:
+        names = ", ".join(f"{path}.{name}" for name in unknown)
+        raise ValueError(f"Unknown diffusion compiler config key(s): {names}")
+
+
+def _optional_bool(value: object, path: str) -> bool | None:
+    if value is None:
+        return None
+    if not isinstance(value, bool):
+        raise TypeError(f"{path} must be a boolean, got {type(value).__name__}")
+    return value
+
+
+def _optional_choice(value: object, path: str, valid: frozenset[str], *, upper: bool) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{path} must be a string, got {type(value).__name__}")
+    resolved = value.upper() if upper else value.lower()
+    if resolved not in valid:
+        raise ValueError(f"{path} must be one of {sorted(valid)}, got {value!r}")
+    return resolved
+
+
+def _optional_string(value: object, path: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{path} must be a string, got {type(value).__name__}")
+    if not value.strip():
+        raise ValueError(f"{path} must be a non-empty string")
+    return value
+
+
+def _optional_ratio(value: object, path: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{path} must be a number in [0.0, 1.0], got {type(value).__name__}")
+    resolved = float(value)
+    if not isfinite(resolved) or not 0.0 <= resolved <= 1.0:
+        raise ValueError(f"{path} must be a finite number in [0.0, 1.0], got {value!r}")
+    return resolved
+
+
+def _optional_nonnegative_int(value: object, path: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{path} must be a non-negative integer, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{path} must be non-negative, got {value}")
+    return value
+
+
+def parse_diffusion_compile_config(
+    additional_config: Mapping[str, Any] | None,
+    *,
+    path: str = "additional_config",
+) -> DiffusionCompileConfig:
+    """Parse nested compiler config after all deploy layers are merged."""
+
+    if additional_config is None:
+        return DiffusionCompileConfig()
+    root = _require_mapping(additional_config, path)
+    diffusion = root.get("diffusion")
+    if diffusion is None:
+        return DiffusionCompileConfig()
+    diffusion_values = _require_mapping(diffusion, f"{path}.diffusion")
+    _validate_keys(diffusion_values, frozenset({"compilation", "offload"}), f"{path}.diffusion")
+
+    compilation_values = diffusion_values.get("compilation")
+    compilation = None
+    if compilation_values is not None:
+        values = _require_mapping(compilation_values, f"{path}.diffusion.compilation")
+        _validate_keys(values, _COMPILATION_CONFIG_KEYS, f"{path}.diffusion.compilation")
+        compilation = DiffusionCompilationConfig(
+            backend=_optional_choice(
+                values.get("backend"), f"{path}.diffusion.compilation.backend", _VALID_COMPILER_BACKENDS, upper=False
+            ),
+            cudagraph_mode=_optional_choice(
+                values.get("cudagraph_mode"),
+                f"{path}.diffusion.compilation.cudagraph_mode",
+                _VALID_CUDAGRAPH_MODES,
+                upper=True,
+            ),
+            aot=_optional_bool(values.get("aot"), f"{path}.diffusion.compilation.aot"),
+            whole_block=_optional_bool(values.get("whole_block"), f"{path}.diffusion.compilation.whole_block"),
+            cache_root_dir=_optional_string(
+                values.get("cache_root_dir"), f"{path}.diffusion.compilation.cache_root_dir"
+            ),
+            inductor_backend=_optional_choice(
+                values.get("inductor_backend"),
+                f"{path}.diffusion.compilation.inductor_backend",
+                _VALID_INDUCTOR_BACKENDS,
+                upper=False,
+            ),
+        )
+
+    offload_values = diffusion_values.get("offload")
+    offload = None
+    if offload_values is not None:
+        values = _require_mapping(offload_values, f"{path}.diffusion.offload")
+        _validate_keys(values, _OFFLOAD_CONFIG_KEYS, f"{path}.diffusion.offload")
+        offload = DiffusionOffloadConfig(
+            enabled=_optional_bool(values.get("enabled"), f"{path}.diffusion.offload.enabled"),
+            resident_ratio=_optional_ratio(values.get("resident_ratio"), f"{path}.diffusion.offload.resident_ratio"),
+            policy=_optional_choice(
+                values.get("policy"), f"{path}.diffusion.offload.policy", _VALID_OFFLOAD_POLICIES, upper=True
+            ),
+            keep_on_device_mib=_optional_nonnegative_int(
+                values.get("keep_on_device_mib"), f"{path}.diffusion.offload.keep_on_device_mib"
+            ),
+        )
+
+    config = DiffusionCompileConfig(compilation=compilation, offload=offload)
+    if compilation is not None and compilation.whole_block is True:
+        if compilation.backend is not None and compilation.backend != "magi":
+            raise ValueError(
+                f"{path}.diffusion.compilation.whole_block=True requires "
+                f"{path}.diffusion.compilation.backend='magi', got {compilation.backend!r}"
+            )
+        if offload is not None and offload.enabled is True:
+            raise ValueError(
+                f"{path}.diffusion.compilation.whole_block=True cannot be combined with "
+                f"{path}.diffusion.offload.enabled=True"
+            )
+    if offload is not None and offload.enabled is True:
+        if compilation is not None and compilation.backend is not None and compilation.backend != "magi":
+            raise ValueError(
+                f"{path}.diffusion.offload.enabled=True requires "
+                f"{path}.diffusion.compilation.backend='magi', got {compilation.backend!r}"
+            )
+    return config
 
 
 class DiffusionCompilerBackend(Protocol):

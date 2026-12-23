@@ -32,6 +32,7 @@ from vllm_omni.diffusion.models.magi2.magi_compile_integration import (
     _make_config_patch,
     install_magi2_preload_cpu_guard,
     is_magi2_cpu_offload_enabled,
+    is_magi2_whole_block_enabled,
     maybe_compile_magi2_transformer,
     resolve_magi2_compiler_settings,
 )
@@ -202,6 +203,67 @@ def test_compiler_settings_defaults_env_and_config_precedence(monkeypatch: pytes
     cfg_resolved = resolve_magi2_compiler_settings(stub)
     assert cfg_resolved.backend == "magi"
     assert cfg_resolved.cudagraph_mode == "FULL"
+
+
+@pytest.mark.cpu
+def test_nested_deploy_config_overrides_legacy_flat_and_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MAGI2_COMPILER_BACKEND", "none")
+    monkeypatch.setenv("MAGI2_MAGI_CUDAGRAPH", "NONE")
+    stub = _TopologyStub(
+        custom_pipeline_args={"magi2_compiler_backend": "torch"},
+        additional_config={
+            "magi2_compiler_backend": "torch",
+            "diffusion": {
+                "compilation": {"backend": "magi", "cudagraph_mode": "PIECEWISE", "whole_block": True},
+                "offload": {
+                    "enabled": False,
+                    "resident_ratio": 0.45,
+                    "policy": "HEURISTIC",
+                    "keep_on_device_mib": 512,
+                },
+            },
+        },
+    )
+
+    resolved = resolve_magi2_compiler_settings(stub)
+
+    assert resolved.backend == "magi"
+    assert resolved.cudagraph_mode == "PIECEWISE"
+    assert resolved.cpu_offload is False
+    assert resolved.resident_ratio == pytest.approx(0.45)
+    assert resolved.offload_policy == "HEURISTIC"
+    assert resolved.keep_on_device_mib == 512
+    assert is_magi2_whole_block_enabled(resolved, stub) is True
+
+
+@pytest.mark.cpu
+def test_nested_offload_rejects_non_magi_backend() -> None:
+    stub = _TopologyStub(
+        additional_config={
+            "diffusion": {
+                "compilation": {"backend": "torch"},
+                "offload": {"enabled": True},
+            }
+        }
+    )
+
+    with pytest.raises(ValueError, match="additional_config.diffusion.offload.enabled=True"):
+        resolve_magi2_compiler_settings(stub)
+
+
+@pytest.mark.cpu
+def test_nested_whole_block_and_offload_are_incompatible() -> None:
+    stub = _TopologyStub(
+        additional_config={
+            "diffusion": {
+                "compilation": {"backend": "magi", "whole_block": True},
+                "offload": {"enabled": True},
+            }
+        }
+    )
+
+    with pytest.raises(ValueError, match="whole_block=True cannot be combined"):
+        resolve_magi2_compiler_settings(stub)
 
 
 @pytest.mark.cpu
