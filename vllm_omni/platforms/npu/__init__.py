@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -10,7 +12,54 @@ import torch
 if TYPE_CHECKING:
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
 
-__all__ = ["NPUOmniPlatform", "log_ascend_runtime_build"]
+__all__ = ["NPUOmniPlatform", "isolate_npu_triton_cache_dir", "log_ascend_runtime_build"]
+
+
+def _parse_non_negative_int(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def isolate_npu_triton_cache_dir(
+    rank: int | None = None,
+    world_size: int | None = None,
+) -> str | None:
+    """Isolate ``TRITON_CACHE_DIR`` per rank on multi-NPU workers.
+
+    Concurrent Triton-Ascend compilations across ranks sharing one cache
+    directory can race on cache writes during cold startup. Single-rank runs
+    keep ``TRITON_CACHE_DIR`` untouched; multi-rank workers append
+    ``rank_<rank>`` once (idempotently).
+    """
+    resolved_world_size = _parse_non_negative_int(
+        world_size if world_size is not None else os.environ.get("WORLD_SIZE")
+    )
+    if resolved_world_size is None or resolved_world_size <= 1:
+        return None
+
+    resolved_rank = _parse_non_negative_int(rank if rank is not None else os.environ.get("RANK"))
+    if resolved_rank is None:
+        return None
+
+    rank_dir = f"rank_{resolved_rank}"
+    base_dir = os.environ.get("TRITON_CACHE_DIR", "").strip() or os.path.join(
+        os.path.expanduser("~"), ".triton", "cache"
+    )
+    if Path(base_dir).name == rank_dir:
+        return base_dir
+
+    isolated_dir = os.path.join(base_dir, rank_dir)
+    os.environ["TRITON_CACHE_DIR"] = isolated_dir
+    return isolated_dir
 
 
 def log_ascend_runtime_build() -> None:
