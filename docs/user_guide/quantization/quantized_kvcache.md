@@ -75,7 +75,7 @@ backend must still support the precision and input layout.
 | -------- | ------------ | ------------------- | ---------------- |
 | Ascend NPU | ✅ | ✅ | ✅ |
 | NVIDIA GPU (SM90 Hopper) | ✅ | ❌ | ❌ |
-| AMD ROCm (gfx942 and gfx950) | D128 experimental. D256 initially tested on gfx950 only | ❌ | ❌ |
+| AMD ROCm (gfx942 and gfx950) | D128 and D256 experimental. D96 initially tested on gfx950 only | ❌ | ❌ |
 | Intel XPU | ❌ | ❌ | ❌ |
 
 Legend: `✅` supported, `❌` unsupported.

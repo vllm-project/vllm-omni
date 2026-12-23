@@ -144,7 +144,7 @@ def test_rocm_fp8_cannot_fall_back_to_sdpa_for_dense_mask(impl, monkeypatch):
     attention.sdpa_fallback.forward.assert_not_called()
 
 
-@pytest.mark.parametrize("dim", [256])
+@pytest.mark.parametrize("dim", [96, 256])
 def test_hip_fp8_head_geometry(impl, monkeypatch, dim):
     """Check the quantizer boundary with an independent Sylvester matrix."""
     torch.manual_seed(23)

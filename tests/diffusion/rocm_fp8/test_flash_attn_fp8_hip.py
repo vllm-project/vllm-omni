@@ -66,7 +66,7 @@ def _fp8_attention(q_heads, kv_heads, head_dim, dtype, causal):
 
 
 @hardware_test(res={"rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("head_dim", [96, 128, 256])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("q_heads,kv_heads", [(4, 4), (4, 2), (8, 2), (4, 1)])
