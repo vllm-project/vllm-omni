@@ -3,6 +3,7 @@
 
 import asyncio
 import importlib.util
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,12 +53,19 @@ class _FakeFishTokenizer:
         return self._vocab.get(token, self.unk_token_id)
 
 
-def _load_offline_fish_speech_module():
+def _load_offline_fish_speech_module(monkeypatch: pytest.MonkeyPatch):
     path = Path(__file__).resolve().parents[4] / "examples/offline_inference/text_to_speech/fish_speech/end2end.py"
     spec = importlib.util.spec_from_file_location("_test_fish_speech_offline_end2end", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with monkeypatch.context() as scoped_monkeypatch:
+        original_method = os.environ.get("VLLM_WORKER_MULTIPROC_METHOD")
+        # Register the key with monkeypatch before exec_module writes it so
+        # exiting the context restores both pre-set and previously-unset states.
+        scoped_monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", original_method or "")
+        if original_method is None:
+            scoped_monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
+        spec.loader.exec_module(module)
     return module
 
 
@@ -243,8 +251,27 @@ def test_build_fish_clone_inputs_fallback_vs_error_propagation(tokenizer, wav, s
     assert info["fish_structured_voice_clone"] is True
 
 
-def test_serving_and_offline_text_only_parity(mocker):
-    offline = _load_offline_fish_speech_module()
+@pytest.mark.parametrize("initial_value", [None, "fork", ""])
+def test_load_offline_fish_speech_module_restores_multiproc_env(
+    monkeypatch: pytest.MonkeyPatch,
+    initial_value: str | None,
+):
+    if initial_value is None:
+        monkeypatch.delenv("VLLM_WORKER_MULTIPROC_METHOD", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", initial_value)
+
+    offline = _load_offline_fish_speech_module(monkeypatch)
+
+    assert callable(offline.build_prompt)
+    if initial_value is None:
+        assert "VLLM_WORKER_MULTIPROC_METHOD" not in os.environ
+    else:
+        assert os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") == initial_value
+
+
+def test_serving_and_offline_text_only_parity(mocker, monkeypatch: pytest.MonkeyPatch):
+    offline = _load_offline_fish_speech_module(monkeypatch)
     tokenizer = _FakeFishTokenizer()
     mocker.patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer)
     adapter, _ = _make_fish_adapter(mocker, tokenizer)
@@ -261,8 +288,8 @@ def test_serving_and_offline_text_only_parity(mocker):
     assert serving_prompt["additional_information"] == offline_prompt["additional_information"]
 
 
-def test_serving_and_offline_mono_clone_parity(tmp_path: Path, mocker):
-    offline = _load_offline_fish_speech_module()
+def test_serving_and_offline_mono_clone_parity(tmp_path: Path, mocker, monkeypatch: pytest.MonkeyPatch):
+    offline = _load_offline_fish_speech_module(monkeypatch)
     tokenizer = _FakeFishTokenizer()
     mocker.patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer)
     adapter, _ = _make_fish_adapter(mocker, tokenizer)
@@ -297,8 +324,8 @@ def test_serving_and_offline_mono_clone_parity(tmp_path: Path, mocker):
     assert torch.equal(serving_info["ref_audio_wav"], offline_info["ref_audio_wav"])
 
 
-def test_serving_fallback_vs_offline_error_propagation(tmp_path: Path, mocker, caplog):
-    offline = _load_offline_fish_speech_module()
+def test_serving_fallback_vs_offline_error_propagation(tmp_path: Path, mocker, monkeypatch: pytest.MonkeyPatch, caplog):
+    offline = _load_offline_fish_speech_module(monkeypatch)
     broken_tokenizer = _FakeFishTokenizer(missing_tokens={"<|audio_start|>"})
     mocker.patch("transformers.AutoTokenizer.from_pretrained", return_value=broken_tokenizer)
     adapter, _ = _make_fish_adapter(mocker, broken_tokenizer)
@@ -326,8 +353,10 @@ def test_serving_fallback_vs_offline_error_propagation(tmp_path: Path, mocker, c
     assert "using fallback 2048" in caplog.text
 
 
-def test_offline_preserves_stereo_waveform_while_serving_downmixes_to_mono(tmp_path: Path, mocker):
-    offline = _load_offline_fish_speech_module()
+def test_offline_preserves_stereo_waveform_while_serving_downmixes_to_mono(
+    tmp_path: Path, mocker, monkeypatch: pytest.MonkeyPatch
+):
+    offline = _load_offline_fish_speech_module(monkeypatch)
     tokenizer = _FakeFishTokenizer()
     mocker.patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer)
     adapter, _ = _make_fish_adapter(mocker, tokenizer)
