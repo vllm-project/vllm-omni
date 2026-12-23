@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -386,6 +389,203 @@ def test_the_request_denoises_on_the_release_ladder(tmp_path):
     )
     # Without a fused adapter the same request keeps the undistilled ladder.
     assert _pipeline_stub()._resolve_sigma_positions("t2va", _sampling()) == (None, FASTH3_DENOISE_STEPS)
+
+
+def _ascend_tile64_contract(tmp_path, monkeypatch, spec, *, scheduled=False, device_type="npu"):
+    """Drive the adapter's serving contract on an Ascend worker at tile 64.
+
+    The fused gates run at tile 64, so ``fasth3.py`` is the only call site that
+    reaches the tile64 half of the admission predicate.  Every other npu-flavoured
+    admission test in this suite goes through ``FastH3OmniCheckpointSpec``, which
+    pins tile 128, so without this helper the tile the route actually serves is
+    covered by inference rather than by a test.
+    """
+    from vllm_omni.diffusion.attention.ops.block_sparse import resolve_block_sparse_provider
+    from vllm_omni.diffusion.models.minimax_h3 import fasth3_checkpoint
+
+    # ``resolve_block_sparse_provider`` is lru_cached on its arguments, device
+    # included, and it calls ``require_npu_tile64_sparse`` INSIDE the cached
+    # body.  A cache hit therefore skips the guard entirely: calling it once
+    # with the operator present and again on the same device with the operator
+    # gone returns the warm answer and never re-checks.  A fresh Mock per call
+    # happens to miss, since Mocks hash by identity, but relying on that would
+    # leave the operator and SoC cases below passing because the positive
+    # control warmed the entry rather than because the guard ran.
+    resolve_block_sparse_provider.cache_clear()
+    # torch.device("npu") is not constructible on a CPU build, so mirror the
+    # stand-in test_fasth3_omni.py uses for an Ascend worker.
+    device = Mock(spec=torch.device, type=device_type, index=0)
+    monkeypatch.setattr(fasth3_checkpoint, "get_local_device", lambda: device)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    # Both variables, not just the mode.  Clearing the mode alone leaves a
+    # developer's valid `bsa` + sparsity shell configuration as a sparsity
+    # override with no mode, which resolve_fasth3_ascend_attention refuses
+    # before any provider check, so every case below would fail on an
+    # unrelated configuration error rather than on what it asserts.
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    # The VSA admission block is behind ``requires_vsa``, so the adapter has to
+    # carry a compression gate.  A dense one skips the whole block and every
+    # assertion below it would pass for the wrong reason.
+    gate = {"transformer_blocks.0.attn.to_gate_compress.set_weight": torch.ones((2, 2))}
+    pipeline = _pipeline_stub(_fusion(tmp_path, tensors=gate))
+    pipeline.partition = "t2va"
+    base = spec if not scheduled else AttentionSpec(backend="FASTVIDEO_VSA")
+    kwargs = {"diffusion_attention_config": AttentionConfig(default=base)}
+    if scheduled:
+        kwargs["diffusion_attention_schedule"] = AttentionScheduleConfig(
+            profiles={"sparse": AttentionConfig(default=spec)},
+            default=[{"start": 0, "end": 1, "profile": "sparse"}],
+        )
+    pipeline.od_config = OmniDiffusionConfig(**kwargs)
+    return lambda: pipeline._fasth3.check_serving_contract(
+        partition=pipeline.partition,
+        od_config=pipeline.od_config,
+        video_shift=pipeline.default_video_shift,
+        audio_shift=pipeline.default_audio_shift,
+    )
+
+
+def _stub_tile64_operator(monkeypatch, *, present=True, soc="A3"):
+    """The torch_npu operator and SoC classifier that ``require_npu_tile64_sparse`` reads."""
+    if present is None:
+        # sys.modules[name] = None makes ``import torch_npu`` raise ImportError,
+        # which is the absent-package branch rather than the absent-symbol one.
+        monkeypatch.setitem(sys.modules, "torch_npu", None)
+    else:
+        module = types.ModuleType("torch_npu")
+        if present:
+            setattr(module, "npu_block_sparse_attention", lambda *a, **k: None)
+        monkeypatch.setitem(sys.modules, "torch_npu", module)
+    device_type = type("AscendDeviceType", (), {"A2": "A2", "A3": "A3", "A5": "A5"})
+    utils = types.ModuleType("vllm_ascend.utils")
+    setattr(utils, "AscendDeviceType", device_type)
+    if soc is not None:
+        setattr(utils, "get_ascend_device_type", lambda: soc)
+    parent = types.ModuleType("vllm_ascend")
+    setattr(parent, "utils", utils)
+    monkeypatch.setitem(sys.modules, "vllm_ascend", parent)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.utils", utils)
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("provider", ["triton", "flashinfer", "cudnn", "fastvideo"])
+def test_tile64_admission_refuses_a_cuda_only_provider_on_ascend(tmp_path, monkeypatch, provider, scheduled):
+    """The CUDA-only refusal has to fire at tile 64, not only at FastH3 Omni's tile 128.
+
+    @amy-why-3459 found this hole at tile 128, where the early return let every
+    named provider past the resolver.  The predicate it lives in is guarded by
+    ``tile_size in (64, 128)``, so tile is a live variable in the thing that was
+    wrong, and tile 64 is the half this route exists to serve.
+    """
+    run = _ascend_tile64_contract(
+        tmp_path,
+        monkeypatch,
+        AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider=provider),
+        scheduled=scheduled,
+    )
+    with pytest.raises(ValueError, match="CUDA-only"):
+        run()
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_tile64_admission_refuses_the_xpu_provider_on_ascend(tmp_path, monkeypatch, scheduled):
+    """``xpu`` is refused too, but by a different guard and with a different message.
+
+    The ``provider == "xpu"`` branch sits ABOVE the CUDA-only refusal in
+    ``resolve_block_sparse_provider``, so xpu never reaches it and is stopped by
+    ``require_ark_sparse`` instead, whose first statement rejects a non-XPU
+    device.  Calling xpu CUDA-only would be false, so this case cannot simply
+    join the parametrization above.  The ordering is what produces the true
+    message, and this test is what pins it: move the xpu branch below the
+    refusal and the message silently becomes the wrong one.
+    """
+    run = _ascend_tile64_contract(
+        tmp_path, monkeypatch, AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider="xpu"), scheduled=scheduled
+    )
+    with pytest.raises(ValueError, match="requires XPU tensors"):
+        run()
+
+
+def test_tile64_admission_admits_the_npu_provider_on_an_a3(tmp_path, monkeypatch):
+    """The positive control: every other npu admission assertion here is a refusal."""
+    _stub_tile64_operator(monkeypatch)
+    run = _ascend_tile64_contract(
+        tmp_path, monkeypatch, AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider="npu")
+    )
+    run()
+
+
+@pytest.mark.parametrize("device_type", ["cpu", "cuda", "xpu"])
+@pytest.mark.parametrize("soc", ["A3", None])
+def test_tile64_admission_refuses_a_non_ascend_device_with_the_operator_present(
+    tmp_path, monkeypatch, device_type, soc
+):
+    """Having the operator is not having the device.
+
+    ``require_npu_tile64_sparse`` reads the environment, the operator symbol and
+    the SoC version, and takes no device argument, so with a callable operator and
+    either a classified A3 or a classifier it cannot read, every check in the
+    explicit ``npu`` branch used to pass for a CPU, CUDA or XPU device and the
+    branch returned ``npu``.  That call clears checkpoint admission and reaches the
+    NPU dispatch with tensors the operator cannot take.  Both SoC outcomes are
+    parametrized because the unreadable one is the permissive branch, which is
+    where an admit-by-default would survive a guard placed after it.
+    """
+    _stub_tile64_operator(monkeypatch, soc=soc)
+    run = _ascend_tile64_contract(
+        tmp_path,
+        monkeypatch,
+        AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider="npu"),
+        device_type=device_type,
+    )
+    with pytest.raises(ValueError, match=f"runs on Ascend only, and this is a {device_type} device"):
+        run()
+
+
+def test_tile64_admission_admits_a_device_whose_soc_version_cannot_be_read(tmp_path, monkeypatch):
+    """An older ``vllm_ascend`` must not be what stops an A3 from starting.
+
+    ``require_npu_tile64_sparse`` has four outcomes, not two: it refuses a
+    missing package and a missing symbol, refuses an SoC it positively
+    identifies as something other than A3, and ADMITS a device it cannot
+    classify, logging a warning.  That last one is a deliberate policy with a
+    docstring defending it, and nothing pinned it at admission, so a future
+    tightening that turned the warning into a refusal would break exactly the
+    deployment the docstring protects while this suite stayed green.
+    """
+    _stub_tile64_operator(monkeypatch, soc=None)
+    run = _ascend_tile64_contract(
+        tmp_path, monkeypatch, AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider="npu")
+    )
+    run()
+
+
+@pytest.mark.parametrize(
+    "kwargs,message",
+    [
+        # Anchored: the unanchored form is a prefix of the absent-symbol
+        # message below, so pytest.raises(match=...), which is re.search,
+        # would accept either and the two cases could not be told apart.
+        ({"present": None}, r"requires torch_npu$"),
+        ({"present": False}, "requires torch_npu.npu_block_sparse_attention"),
+        ({"soc": "A5"}, "Atlas A3 only"),
+    ],
+)
+def test_tile64_admission_enforces_the_operator_and_soc_checks(tmp_path, monkeypatch, kwargs, message):
+    """``require_npu_tile64_sparse``'s three refusals, driven through the path that reaches them.
+
+    Both are already tested by calling the function and through the resolver's
+    parametrization.  Neither of those is the path a deployment takes, and this
+    is the only call site in the tree that reaches them at tile 64.  That is the
+    same component-tested-but-path-unreached shape as the defect amy found, so
+    it is pinned here rather than left to inference.
+    """
+    _stub_tile64_operator(monkeypatch, **kwargs)
+    run = _ascend_tile64_contract(
+        tmp_path, monkeypatch, AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider="npu")
+    )
+    with pytest.raises((ValueError, ImportError), match=message):
+        run()
 
 
 def test_the_contract_leaves_the_checkpoint_shifts_alone(tmp_path):

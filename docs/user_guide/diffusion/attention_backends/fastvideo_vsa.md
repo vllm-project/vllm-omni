@@ -173,9 +173,15 @@ selecting VSA does not turn a native checkpoint into a distilled model.
 
 ## Verify routing and fallback
 
-VSA is a CUDA-only, explicitly selected backend. The FastVideo provider requires
-the `fastvideo-kernel` package and currently supports non-causal self-attention
-with equal query and key/value sequence lengths. Unsupported shapes, masks,
+VSA is an explicitly selected backend. A request may name
+`fastvideo_vsa_provider: auto`, `fastvideo`, `flashinfer`, `cudnn`, `triton`,
+`xpu` or `npu`; `xpu` runs ARK on Intel GPUs, `npu` runs
+`torch_npu.npu_block_sparse_attention` on Ascend, and the rest are CUDA
+kernels. On Ascend, name `npu` to reach the 64-token MiniMax-H3 route described
+in [Ascend NPU](#ascend-npu); `auto` there leaves routing to the MindIE SD path
+or dense SDPA. The FastVideo provider requires the
+`fastvideo-kernel` package and currently supports non-causal self-attention with
+equal query and key/value sequence lengths. Unsupported shapes, masks,
 dtypes, sequence-parallel execution, or kernel failures fall back to
 `TORCH_SDPA` and emit a warning with the reason. On the Wan route, an active
 sequence-parallel context is one of those fallbacks; the H3 route supports pure
@@ -199,9 +205,11 @@ For H3, check `FastH3 adapter active` at startup and
 The Wan route requires CUDA tensors in FP16 or BF16, 256-token blocks,
 standard `head_size**-0.5` scaling, equal Q/K/V head counts, no attention mask,
 and no active sequence-parallel context. The MiniMax-H3 route uses 64-token
-`(4, 4, 4)` blocks and supports pure Ulysses. NPU paths do not execute the
-FastVideo VSA CUDA kernel. FastH3 Omni uses `(4, 4, 8)` logical blocks instead;
-see its recipe for the separate tile128 provider requirements.
+`(4, 4, 4)` blocks and supports pure Ulysses. Neither the XPU nor the Ascend NPU
+route executes the FastVideo VSA CUDA kernel: each runs its own platform
+operator, described below and in [Ascend NPU](#ascend-npu). FastH3 Omni uses
+`(4, 4, 8)` logical blocks instead; see its recipe for the separate tile128
+provider requirements.
 
 On XPU, FastH3 uses the `xpu` provider automatically (`auto` resolves to it).
 The provider executes through ARK's `block_sparse_sdpa` kernel:
@@ -226,6 +234,58 @@ edge blocks are normal; ARK's per-K-block valid lengths
 softmax. Startup fails with an actionable error when the installed ARK build
 cannot mask those tails, because the padded keys would otherwise change the
 attention weights.
+
+### Ascend NPU
+
+On Ascend the 64-token MiniMax-H3 route runs on
+`torch_npu.npu_block_sparse_attention` with `fastvideo_vsa_provider: npu`.
+Naming it is what reaches it, the same way `xpu` reaches the ARK route:
+`auto` on an Ascend part resolves as it did before this route existed, so a
+deployment that does not ask for this operator keeps the MindIE SD route or
+dense SDPA and is never refused for lacking it. A deployment that does name
+`npu` has its tile size and dtype resolved while the pipeline is built, so a
+tile this operator cannot run is refused before the server accepts a request.
+When the experiment is unset, every CUDA provider a request can name is
+refused on Ascend. With it set, admission returns before any provider check,
+so the MindIE SD route takes the request whatever provider was named. The operator takes query blocks of any size but
+key blocks only in multiples of 128, so queries keep their 64-token tiles and
+keys are paired: a query tile attends every tile it selected plus the neighbour
+each one shares a 128-token key block with. The selection is therefore a
+superset of the CUDA route's, never a subset, and the attention budget per
+query is up to twice the configured one. Padded key rows are filled with a
+valid key from their own 128-token block and padded value rows are zero; the
+padded rows' contribution to the softmax denominator is then removed using the
+log-sum-exp the operator returns.
+
+**Scope: Atlas A3.** The operator is called with `inner_precise=0`, and which
+precision modes a device accepts depends on its SoC version -- the 950 series
+documents 4 as its only one -- so the operator being installed does not mean
+the call will run. This route is measured on A3 and admits A3: another SoC
+version is refused at startup, before any kernel launch, rather than left to
+fail inside the operator. A device whose SoC version cannot be read is allowed
+through with a warning.
+
+Layers without a VSA gate (the token refiner) keep the dense path on this
+platform, as they do on CUDA.
+
+A 128-token layout is the in-tree operator's limit, not the platform's, so
+which configurations work depends on what the deployment asks for:
+
+- `fastvideo_vsa_provider: npu` runs the in-tree operator, which takes
+  64-token tiles only. FastH3 Omni pins tile128, so naming this provider for
+  it is rejected while the pipeline is built, before the server accepts a
+  request, rather than served densely. The checkpoint pins `FASTVIDEO_VSA` and
+  tile128, and its serving contract resolves the provider on the worker's
+  device.
+- `fastvideo_vsa_provider: auto` leaves the routing alone. A 128-token layout
+  is admitted and runs on dense SDPA.
+- The experiment takes precedence over the named provider. MindIE SD supports
+  tile128 in the selected mode. Use `vsa` for checkpoint sparsity, `bsa` with
+  `VLLM_OMNI_FASTH3_ASCEND_SPARSITY` for an explicit sparsity, or `dense` for
+  dense attention.
+
+So FastH3 Omni is supported on Ascend through the MindIE SD route; what the
+in-tree 64-token operator cannot do is run its tile128 layout.
 
 ## Automatic provider selection
 

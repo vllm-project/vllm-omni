@@ -63,10 +63,20 @@ def _resolve_vsa_provider(spec: AttentionSpec, dtype: torch.dtype, tile_size: in
     """Resolve the sparse provider and precision ``spec`` runs with on this worker's device and tile."""
     device = get_local_device()
     if device.type == "npu" and tile_size in (64, 128):
+        # Mirror the three-way order MiniMaxH3VSAImpl.forward_npu dispatches on,
+        # so startup validates the route the first forward will actually take.
+        # The experiment wins there, so it wins here. Only `auto` returns: that
+        # is the lane that genuinely takes MindIE SD or dense SDPA, and this
+        # resolution has nothing to say about it. Every NAMED provider falls
+        # through, so `npu` has its tile checked and a CUDA-only provider is
+        # refused here rather than admitted and then served on dense fallback
+        # attention, which is what a pinned-sparsity student must never get.
         mode, _ = resolve_fasth3_ascend_attention()
         if mode is not None:
             require_mindie_vsa_attention(validate_signature=True)
-        return
+            return
+        if spec.fastvideo_vsa_provider == "auto":
+            return
     provider = resolve_block_sparse_provider(
         spec.fastvideo_vsa_provider,
         spec.fastvideo_vsa_precision,
