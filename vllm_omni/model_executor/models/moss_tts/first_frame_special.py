@@ -164,7 +164,7 @@ class StatelessFirstGraphs:
                     decode(codes, lengths)
                 stream.synchronize()
                 graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream, pool=pool):
+                with current_omni_platform.guarded_graph_capture(graph, stream=stream, pool=pool):
                     pcm = decode(codes, lengths)
                 self.entries[batch] = graph, codes, pcm
         torch.cuda.current_stream(device).wait_stream(stream)

@@ -24,6 +24,8 @@ from dataclasses import dataclass
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.platforms import current_omni_platform
+
 logger = init_logger(__name__)
 
 DEFAULT_BATCH_SIZES = (1, 2, 4, 8, 16, 32)
@@ -346,7 +348,7 @@ class MossReferenceEncoderGraphs:
                         core(audio, lengths)
                     torch.cuda.current_stream(self._device).wait_stream(stream)
                     graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, pool=self._pool, stream=stream):
+                    with current_omni_platform.guarded_graph_capture(graph, pool=self._pool, stream=stream):
                         codes, code_lengths = core(audio, lengths)
                 except Exception:
                     logger.warning(

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """CUDA Graph acceleration for the MOSS Audio Tokenizer codec decoder.
 
 Captures MossAudioTokenizerModel._decode for a set of fixed frame-count
@@ -19,6 +22,7 @@ from vllm_omni.model_executor.models.moss_tts.audio_tokenizer import (
     MossAudioTokenizerDecoderOutput,
     MossAudioTokenizerModel,
 )
+from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
 
@@ -136,9 +140,11 @@ class MossTTSCUDAGraphCodecWrapper:
         torch.accelerator.synchronize(device)
 
         graph = CUDAGraph()
-        with torch.no_grad():
-            with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool()):
-                static_out = self.model._decode(static_codes, static_lengths)
+        with (
+            torch.no_grad(),
+            current_omni_platform.guarded_graph_capture(graph, pool=current_platform.get_global_graph_pool()),
+        ):
+            static_out = self.model._decode(static_codes, static_lengths)
 
         self.graphs[size] = graph
         self.static_codes[size] = static_codes
