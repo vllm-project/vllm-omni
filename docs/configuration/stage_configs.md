@@ -764,7 +764,7 @@ Select one of these deployment profiles:
 
 | Profile | Runner | Code2Wav graph batches | Intended use |
 | --- | --- | --- | --- |
-| `qwen3_tts.yaml` | V2 | B1 | Shipped default; experimental |
+| `qwen3_tts.yaml` | V2 | B1–B8 (CUDA), B1 (others) | Shipped default (CUDA uses streaming Code2Wav, MPS, `TRITON_ATTN` `FULL` graphs, `max_num_batched_tokens: 1024`) |
 | `qwen3_tts_high_concurrency_b2.yaml` | V2 | B1, B2 | Opt-in throughput tuning |
 | `qwen3_tts_high_concurrency_b4.yaml` | V2 | B1, B2, B3, B4 | Experimental throughput / buffered playback |
 | `qwen3_tts_high_concurrency_single_gpu.yaml` | V2 | B1–B8 | Experimental two-stage deployment on one GPU, with MPS |
@@ -780,7 +780,7 @@ vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base --omni \
   --deploy-config vllm_omni/deploy/qwen3_tts.yaml
 ```
 
-The V2 profiles bound Talker prefill to 512 tokens per step and select the
+The V2 profiles bound Talker prefill to 512 tokens per step by default (1024 on CUDA in `qwen3_tts.yaml` with `TRITON_ATTN` `FULL` CUDA graphs, `cuda_mps: true`, `decode_streaming: true`, `ref_code_context_frames: 16`, and `codec_chunk_ramp: [1, 1, 2, 4, 8, 16, 25]`) and select the
 Talker AR runner and the Code2Wav generation
 runner together. Native inter-stage delivery carries codec payloads directly;
 request-owned snapshots preserve buffers through asynchronous completion and

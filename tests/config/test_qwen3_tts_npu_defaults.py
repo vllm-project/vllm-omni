@@ -41,14 +41,20 @@ def test_resolved_optimization_defaults_are_npu_only(monkeypatch, platform):
         additional_config=deploy.stages[0].engine_extras.get("additional_config", {}),
     )
     options = Predictor._stage_connector_extra_config(config)
-    assert all(
-        options.get(key, False) is (enabled and platform == "npu") for key, enabled in PREDICTOR_DEFAULTS.items()
-    )
+    if platform == "cuda":
+        assert options["code_predictor_kv_cache"] is True
+        assert options["code_predictor_fused_sampling"] is True
+        assert options["code_predictor_fused"] is True
+    else:
+        assert all(
+            options.get(key, False) is (enabled and platform == "npu") for key, enabled in PREDICTOR_DEFAULTS.items()
+        )
     codec = next(stage for stage in deploy.stages if stage.stage_id == 1)
-    assert codec.async_scheduling is (platform != "npu")
+    assert codec.async_scheduling is (platform not in ("npu", "cuda"))
 
     connector_extra = connector.get("extra", {})
-    assert set(PREDICTOR_OPTIONS).isdisjoint(connector_extra)
+    if platform != "cuda":
+        assert set(PREDICTOR_OPTIONS).isdisjoint(connector_extra)
     assert "npu_incremental_codec" not in connector_extra
     for stage in deploy.stages:
         additional = stage.engine_extras.get("additional_config", {})
@@ -105,3 +111,22 @@ def test_custom_npu_overlay_overrides_full_graphs(tmp_path):
     assert talker.enforce_eager is False
     assert talker.compilation_config is not None
     assert talker.compilation_config["cudagraph_mode"] == "PIECEWISE"
+
+
+def test_qwen3_tts_cuda_two_stage_defaults():
+    deploy = _apply_platform_overrides(load_deploy_config(get_deploy_config_path("qwen3_tts.yaml")), platform="cuda")
+    assert deploy.cuda_mps is True
+    connector_extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert connector_extra["decode_streaming"] is True
+    assert connector_extra["ref_code_context_frames"] == 16
+    assert connector_extra["codec_chunk_frames"] == 25
+    assert connector_extra["codec_chunk_ramp"] == [1, 1, 2, 4, 8, 16, 25]
+    assert connector_extra["decode_batch_max_size"] == 8
+    assert connector_extra["decode_cudagraph_batch_sizes"] == [1, 2, 3, 4, 5, 6, 7, 8]
+    talker = next(stage for stage in deploy.stages if stage.stage_id == 0)
+    codec = next(stage for stage in deploy.stages if stage.stage_id == 1)
+    assert talker.max_num_batched_tokens == 1024
+    assert talker.engine_extras["attention_config"]["backend"] == "TRITON_ATTN"
+    assert talker.compilation_config["cudagraph_mode"] == "FULL"
+    assert talker.compilation_config["max_cudagraph_capture_size"] == 1024
+    assert codec.async_scheduling is False

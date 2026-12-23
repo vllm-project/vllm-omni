@@ -147,6 +147,34 @@ stages:
       repetition_penalty: 1.0
 
 platforms:
+  cuda:
+    cuda_mps: true
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          decode_streaming: true
+          connector_get_sleep_s: 0.0002
+          ref_code_context_frames: 16
+          codec_chunk_frames: 25
+          codec_chunk_ramp: [1, 1, 2, 4, 8, 16, 25]
+          code_predictor_kv_cache: true
+          code_predictor_fused_sampling: true
+          code_predictor_fused: true
+          decode_batch_max_size: 8
+          decode_cudagraph_batch_sizes: [1, 2, 3, 4, 5, 6, 7, 8]
+    stages:
+      - stage_id: 0
+        max_num_batched_tokens: 1024
+        attention_config:
+          backend: TRITON_ATTN
+        compilation_config:
+          cudagraph_mode: FULL
+          cudagraph_capture_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224, 240, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400, 416, 432, 448, 464, 480, 496, 512, 576, 640, 768, 896, 1024]
+          max_cudagraph_capture_size: 1024
+          pass_config:
+            enable_qk_norm_rope_fusion: true
+      - stage_id: 1
+        async_scheduling: false
   rocm:
     # Keep Code2Wav eager on ROCm.
     stages:
