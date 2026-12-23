@@ -7,6 +7,7 @@ E2E Online tests for Qwen3-Omni model.
 import os
 
 import pytest
+from vllm.platforms import current_platform
 
 from tests.helpers.backend_logs import assert_mm_encoder_backend
 from tests.helpers.mark import hardware_test
@@ -61,11 +62,10 @@ def get_batch_token_config(default_path):
     )
 
 
-# CI deploy YAML (single file; xpu deltas applied via ``platforms:`` section).
-# The overlay explicitly sets ``async_chunk: False``, so ``default`` tests the
-# sync path and ``async_chunk`` tests the streaming path with a longer thinker
-# output — two distinct scenarios, kept as separate parametrizations.
-default_path = get_deploy_config_path("qwen3_omni_moe.yaml")
+base_path = get_deploy_config_path("qwen3_omni_moe.yaml")
+default_path = base_path
+if current_platform.is_cuda() and current_platform.device_count() >= 2 and "H100" in current_platform.get_device_name():
+    default_path = modify_stage_config(base_path, updates={"stages": {0: {"max_model_len": 32768}}})
 
 test_params = [
     pytest.param(
@@ -94,7 +94,7 @@ reduced_token_params = [
     pytest.param(
         OmniServerParams(
             model=model,
-            stage_config_path=get_batch_token_config(default_path),
+            stage_config_path=get_batch_token_config(base_path),
             use_stage_cli=True,
             server_args=["--async-chunk"],
         ),
