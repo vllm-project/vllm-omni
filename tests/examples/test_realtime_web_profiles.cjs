@@ -146,7 +146,9 @@ test('VAD uses nested format and interruptible endpoint detection', () => {
   assert.equal(vad.mapEvent({ type: 'error', error: { code: 'input_backpressure' } }).kind, 'backpressure');
   assert.equal(vad.mapEvent({ type: 'input_audio_buffer.cleared' }).kind, 'backpressure');
   assert.match(vad.mapEvent({ type: 'error', code: 'unsupported', error: 'Unavailable' }).message, /session_mode: duplex/);
-  assert.match(vad.mapEvent({ type: 'error', code: 'server_vad_initialization_failed' }).message, /Silero/);
+  const error = vad.mapEvent({ type: 'error', error: { code: 'server_vad_unavailable', message: 'Missing model' } });
+  assert.equal(error.fatal, true);
+  assert.match(error.message, /Silero/);
 });
 
 test('Qwen semantic VAD is explicit and reports its extra dependency and latency', () => {
@@ -933,6 +935,7 @@ test('AURA PTT profile sets duplex, is_speech append, commit on release, and she
   const url = new URL(aura.url({ ...config, model: 'aurateam/AURA' }, 'http://localhost/'));
   assert.equal(url.searchParams.get('duplex'), '1');
   assert.equal(url.searchParams.get('model'), 'aurateam/AURA');
+  assert.equal(url.searchParams.has('autostart'), false);
   assert.equal(aura.pushToTalk, true);
   assert.equal(aura.clientCommit, false);
   assert.equal(aura.camera, true);
@@ -965,6 +968,7 @@ for (const [turnMode, type] of [['vad', 'server_vad'], ['semantic_vad', 'semanti
     assert.equal(url.searchParams.get('duplex'), '1');
     assert.equal(url.searchParams.get('autostart'), '0');
     const [{ session }] = aura.initialMessages(options);
+    assert.equal(session.model, options.model);
     assert.equal(session.extra_body.auto_response, false);
     assert.equal(session.audio.input.turn_detection.type, type);
     assert.equal(session.overlap_policy, 'barge_in_on_speech');

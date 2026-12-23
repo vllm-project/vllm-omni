@@ -100,6 +100,7 @@
         extra_body: { auto_response: !vad },
       };
       if (vad) {
+        if (config.model) session.model = config.model;
         session.audio = {
           input: {
             format: { type: 'audio/pcm', rate: 16000 },

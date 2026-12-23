@@ -105,7 +105,7 @@
         const action = profiles.event(event);
         if (action.kind === 'error') {
           if (action.code === 'input_backpressure') return { ...action, kind: 'backpressure', message: 'Input buffer is full; please repeat dropped speech after the response.' };
-          if (action.code === 'server_vad_initialization_failed') action.message = 'Server VAD could not load Silero. Configure the server artifact and restart the UI.';
+          if (action.code === 'server_vad_unavailable') action.message = 'Server VAD could not load Silero. Set duplex_session.server_vad_model_path and restart vllm serve.';
           else if (action.code === 'semantic_vad_unavailable') return { ...action, fatal: true,
             message: 'Semantic VAD could not load Smart Turn. Pre-download the model or configure semantic_vad_model_path and restart the backend; alternatively restart this UI with --vad for Silero-only turns. ' + action.message };
           else if (vad && action.code === 'unsupported') action.message += ` ${hint}`;

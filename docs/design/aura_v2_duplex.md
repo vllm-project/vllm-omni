@@ -41,7 +41,7 @@ handoff.
   client, and answered with a spoken follow-up.
 - Multi-turn context kept per session on Stage1.
 
-With VAD enabled, the [AURA browser client](../../examples/online_serving/aura_omni/README.md#browser-ui)
+With VAD enabled, the [AURA browser client](../user_guide/examples/online_serving/aura_omni.md#aura_v2)
 sets `extra_body.auto_response=false` and streams microphone audio with the
 latest camera frame. It leaves `is_speech` unset so the server detects speech
 and commits the turn. Between utterances the client can still commit a
