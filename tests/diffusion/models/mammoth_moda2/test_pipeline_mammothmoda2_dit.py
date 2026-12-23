@@ -1328,7 +1328,10 @@ def test_step_protocol_keeps_request_schedulers_and_progress_independent() -> No
 class _InputDependentTransformer(_FakeTransformer):
     """Expose dropped masks, timesteps, conditioning and latent rows in outputs."""
 
-    def forward(self, *, hidden_states, timestep, text_hidden_states, text_attention_mask, **kwargs):
+    def forward(self, *, hidden_states, **kwargs):
+        timestep = kwargs["timestep"]
+        text_hidden_states = kwargs["text_hidden_states"]
+        text_attention_mask = kwargs["text_attention_mask"]
         self.calls += 1
         conditioning = (text_hidden_states * text_attention_mask.unsqueeze(-1)).sum(dim=(1, 2)) / 100
         return hidden_states * 0.125 + timestep[:, None, None, None] + conditioning[:, None, None, None]
@@ -1400,10 +1403,16 @@ def test_step_protocol_handles_arrival_reordering_and_retirement() -> None:
         if tick == 1:
             short = pipeline.prepare_encode(_step_state(_step_test_request("short", seed=22, steps=2, text_tokens=5)))
             assert short.scheduler is not long.scheduler
-        active = [short, long] if tick in (1, 2) else [long]
-        references = [solo_short, solo_long] if tick in (1, 2) else [solo_long]
+        if tick in (1, 2):
+            assert short is not None
+            active = [short, long]
+            references = [solo_short, solo_long]
+        else:
+            active = [long]
+            references = [solo_long]
         cached_batch = InputBatch.make_batch(active, cached_batch=cached_batch)
         if tick == 1:
+            assert short is not None
             assert long.current_timestep != short.current_timestep
             assert cached_batch.prompt_embeds_mask.sum(dim=1).tolist() == [7, 4]
         predictions = pipeline.denoise_step(cached_batch, states=active)
@@ -1418,11 +1427,14 @@ def test_step_protocol_handles_arrival_reordering_and_retirement() -> None:
                 completed[state.request_id] = pipeline.post_decode(state).output
                 torch.testing.assert_close(completed[state.request_id], pipeline.post_decode(reference).output)
         if tick == 2:
+            assert short is not None
             assert short.denoise_completed and not long.denoise_completed
             assert list(completed) == ["short"]
             retired_latents = short.latents.clone()
 
     assert list(completed) == ["short", "long"]
+    assert short is not None
+    assert retired_latents is not None
     assert (short.step_index, long.step_index) == (2, 4)
     torch.testing.assert_close(short.latents, retired_latents, rtol=0, atol=0)
     assert not torch.allclose(completed["short"], completed["long"])
