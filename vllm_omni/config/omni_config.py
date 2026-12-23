@@ -230,6 +230,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     use_v2_model_runner: bool
     supports_native_mrv2_data_plane: bool
     supports_duplex_mrv2: bool
+    supports_resumable_speech: bool
     supports_live_sessions: bool
     enable_sleep_mode: bool
     subtalker_sampling_params: dict[str, Any]
@@ -687,6 +688,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     enable_sleep_mode: bool = False
     default_sampling_params: dict[str, Any] | None = None
@@ -1108,6 +1110,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     lora_scale: float = 1.0
     lora_backend: str = "peft"
     lora_application: Literal["runtime", "merged", "startup-merge"] = "runtime"
+    enable_moe_lora: bool = False
     max_cpu_loras: int | None = None
     output_type: str = "pil"
     diffusion_offload_config: dict[str, Any] | None = None
@@ -1143,6 +1146,8 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_tile_auto_batch: bool = False
+    vae_tile_graph: bool = False
     vae_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_encode_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_spatial_temporal_chunk_size: int | None = Field(default=None, ge=1, strict=True)
@@ -2707,7 +2712,9 @@ class VllmOmniConfig:
             if cli_overrides.get(name) is not None:
                 setattr(deploy, name, _copy_value(cli_overrides[name]))
 
-        deploy = _apply_platform_overrides(deploy)
+        deploy = _apply_platform_overrides(
+            deploy, cli_overrides=cli_overrides, allow_auto_lingbot_profile=not strategy_specs
+        )
 
         cli_async_chunk = cli_overrides.get("async_chunk")
         if cli_async_chunk is not None:

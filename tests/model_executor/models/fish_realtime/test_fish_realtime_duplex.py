@@ -2198,17 +2198,18 @@ async def test_round4_regressions_multiturn_cursor_late_draft_barge_in_dedup_and
 
 
 @pytest.mark.asyncio
-async def test_round5_cancel_dual_ckpt_partial_reset_defer_and_atd_timeout():
+async def test_round5_cancel_dual_ckpt_partial_reset_defer_and_atd_timeout(mocker):
     """Regression suite for all Round 5 findings (#1-#8)."""
     import asyncio
 
+    from tests.engine.duplex.test_session_runner import append_audio, close_harness, open_harness
     from vllm_omni.core.sched.hybrid_checkpoint import (
         CHECKPOINT_RESTORE_TAG_KEY,
         CHECKPOINT_SAVE_TAG_KEY,
         ORDERED_CONTROL_BARRIER_KEY,
     )
+    from vllm_omni.engine.duplex.commands import CancelResponse
     from vllm_omni.engine.duplex.contracts import DuplexFence
-    from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
     from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import (
         FishRealtimeDuplexAction,
         FishRealtimeDuplexPlugin,
@@ -2221,82 +2222,55 @@ async def test_round5_cancel_dual_ckpt_partial_reset_defer_and_atd_timeout():
 
     # #1: Explicit response.cancel via DuplexSessionRunner._interrupt_resident_response()
     #     aborts downstream draining stages AND suppresses late Stage 3 DAC audio.
-    aborted_calls: list[tuple[str, int]] = []
-    started_payloads: list[dict[str, object]] = []
-
-    async def _fake_abort_downstream(req_id: str, *, from_stage_id: int) -> None:
-        aborted_calls.append((req_id, from_stage_id))
-
-    async def _fake_cancel_active(*args: Any, **kwargs: Any) -> bool:
-        del args, kwargs
-        return True
-
-    async def _fake_start_append(payload: dict[str, object], *, final: bool = False) -> asyncio.Task[bool]:
-        del final
-        started_payloads.append(dict(payload))
-        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        fut.set_result(True)
-        return asyncio.ensure_future(fut)
-
-    runner = DuplexSessionRunner.__new__(DuplexSessionRunner)
-    runner.plugin = plugin
-    runner.out = SimpleNamespace(auto_responds=lambda: True)
-    runner.session = SimpleNamespace(
-        capabilities=SimpleNamespace(supports_core_resumable_request=True),
-        active_request_id="duplex-s-r5-e0-t1",
-        epoch=0,
-        last_response_id="resp-1",
+    harness = await open_harness(
+        plugin=plugin, model="fishaudio/realtime1-mini-thinker", modalities=("text", "audio"), stage_count=4
     )
-    runner.run = SimpleNamespace(stream_request_id="duplex-s-r5-e0-t1", pending_interruptions=0)
-    runner.model_state = SimpleNamespace(clear_continuation=lambda: None)
-    runner._deferred_silence = None
-    runner.memory = SimpleNamespace(cancel_interaction=lambda: None)
-    runner.tasks = SimpleNamespace(active_response_task=None)
-    runner.stage_port = SimpleNamespace(stage_count=4, abort_downstream_stages=_fake_abort_downstream)
-    runner._mailbox = SimpleNamespace(put_nowait=lambda _x: None)
-    runner._cancel_active_response = _fake_cancel_active  # type: ignore[method-assign]
-    runner._start_append = _fake_start_append  # type: ignore[method-assign]
-    assert await DuplexSessionRunner._interrupt_resident_response(runner, reason="response_cancel") is True
-    assert aborted_calls == [("duplex-s-r5-e0-t1", 2)]
-    assert started_payloads and started_payloads[0].get("resident_interruption") is True
+    try:
+        abort_downstream = mocker.patch.object(
+            harness.port, "abort_downstream_stages", new_callable=mocker.AsyncMock, create=True
+        )
+        rid_cancel = harness.stage0_request_id()
+        plugin._fish_data_plane.bind_session_state(harness.session.session_id, harness.runner.model_state)
+        prefill_task = await harness.runner._start_append(append_audio().payload(), final=False)
+        assert await prefill_task
+        assert not harness.runner.run.submitted_unit_ledger
+        harness.session.begin_response()
 
-    # Planning resident_interruption suppresses any late Stage 3 DAC audio from creating a phantom response.
-    rid_cancel = "duplex-s-r5-e0-t1"
-    state_cancel = FishRealtimeSessionState(tts_mode="sentence")
-    plugin._fish_data_plane.bind_session_state("s-r5", state_cancel)
-    plugin._fish_data_plane.begin_request(rid_cancel)
-    inter_plan = plugin.plan_append(
-        request_id=rid_cancel,
-        fence=DuplexFence(session_id="s-r5", epoch=0, turn_id=1),
-        session_config={},
-        runtime_config={},
-        seq=3,
-        turn_seq=1,
-        payload=started_payloads[0],
-        final=False,
-        sampling_params=None,
-    )
-    assert inter_plan.prompt["additional_information"][ORDERED_CONTROL_BARRIER_KEY] is True
-    assert inter_plan.prompt["model_intermediate_buffer"][ORDERED_CONTROL_BARRIER_KEY] is True
-    late_dac = OmniRequestOutput.from_stage_output(
-        SimpleNamespace(
+        await harness.run(CancelResponse())
+
+        assert harness.session.active_response_id is None
+        abort_downstream.assert_awaited_once_with(rid_cancel, from_stage_id=2)
+        prefill, control = harness.port.submissions
+        assert prefill.prompt["additional_information"]["fish_prefill_only"] is True
+        assert prefill.context.request_id == rid_cancel
+        assert control.context.stage_id == 0
+        assert control.context.request_id == rid_cancel
+        assert control.prompt["additional_information"][ORDERED_CONTROL_BARRIER_KEY] is True
+        assert control.prompt["model_intermediate_buffer"][ORDERED_CONTROL_BARRIER_KEY] is True
+        assert not harness.runner.run.submitted_unit_ledger
+        late_dac = OmniRequestOutput.from_stage_output(
+            SimpleNamespace(
+                request_id=rid_cancel,
+                stage_id=3,
+                finished=True,
+                outputs=[],
+                multimodal_output={"audio": np.ones(4410, dtype=np.float32) * 0.2, "sr": 44100},
+            ),
             request_id=rid_cancel,
             stage_id=3,
-            finished=True,
-            outputs=[],
-            multimodal_output={"audio": np.ones(4410, dtype=np.float32) * 0.2, "sr": 44100},
-        ),
-        request_id=rid_cancel,
-        stage_id=3,
-        final_output_type="audio",
-    )
-    late_events = list(
-        plugin._fish_data_plane.project(
-            {"data_plane_outputs": [late_dac]},
-            context=SimpleNamespace(response_format="pcm", speed=None, modalities=("text", "audio"), model_turn_id=2),
+            final_output_type="audio",
         )
-    )
-    assert late_events == []
+        late_events = list(
+            plugin._fish_data_plane.project(
+                {"data_plane_outputs": [late_dac]},
+                context=SimpleNamespace(
+                    response_format="pcm", speed=None, modalities=("text", "audio"), model_turn_id=2
+                ),
+            )
+        )
+        assert late_events == []
+    finally:
+        await close_harness(harness)
 
     # #2 + #4: Same-chunk prefill_audio_block (SAVE floor) + start_eager_draft (SAVE turn)
     #          splits cleanly into 3 ordered units: SAVE floor -> SAVE turn (<|im_end|>\n) -> generate (<|im_start|>assistant\n<think>\n).

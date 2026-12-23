@@ -218,6 +218,9 @@ platforms:
           prompt_lookup_min: 1
           prompt_lookup_max: 4
         kernel_config: {}
+        # On one CUDA GPU the duplex plugin defaults to early CPU preprocessing,
+        # local P/D rotation and a managed encoder after resolving stage placement.
+        # Override these independently in Stage 0 additional_config (see full_duplex_api.md).
         # Wait for four only when the resolved scheduler capacity and topology support it.
         additional_config_defaults:
           ar_default_generation_min_batch_size: 4
@@ -331,6 +334,8 @@ platforms:
           prompt_lookup_min: 1
           prompt_lookup_max: 1
         async_scheduling: false
+        additional_config:
+          fused_batch_decode: false
         default_sampling_params:
           # The Talker's stop head emits this id to finish a request.
           stop_token_ids: [1]

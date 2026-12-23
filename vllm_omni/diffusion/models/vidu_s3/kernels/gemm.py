@@ -6,6 +6,7 @@
 
 import torch
 from torch import Tensor
+from torch.nn import functional as F
 from vllm.triton_utils import tl, triton
 from vllm.triton_utils import tldevice as libdevice
 
@@ -108,6 +109,7 @@ def _grouped_matmul(
     GROUP_M: tl.constexpr = 8,
     UNROLL: tl.constexpr = 1,
     FP16_DOT: tl.constexpr = False,
+    UNMASKED: tl.constexpr = False,
 ):
     if GROUP_M > 0:
         pid = tl.program_id(0)
@@ -123,8 +125,11 @@ def _grouped_matmul(
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
 
-    rows = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    columns = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    if not UNMASKED:
+        pid_m = pid_m.to(tl.int64)
+        pid_n = pid_n.to(tl.int64)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     even_k: tl.constexpr = GROUP_SIZE == BLOCK_K
     lanes = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
 
@@ -139,20 +144,32 @@ def _grouped_matmul(
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
 
     for group in tl.range(GROUPS, loop_unroll_factor=UNROLL):
-        act_scale = tl.load(sa_base + group * STRIDE_SA, mask_m, other=0.0)
-        weight_scale = tl.load(sb_base + group, mask_n, other=0.0)
+        if UNMASKED:
+            act_scale = tl.load(sa_base + group * STRIDE_SA)
+            weight_scale = tl.load(sb_base + group)
+        else:
+            act_scale = tl.load(sa_base + group * STRIDE_SA, mask_m, other=0.0)
+            weight_scale = tl.load(sb_base + group, mask_n, other=0.0)
         if FP16_DOT:
             scale = act_scale[:, None] * weight_scale[None, :]
             group_dot = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
             for sub in tl.static_range(0, GROUP_SIZE, BLOCK_K):
                 k = group * GROUP_SIZE + sub + lanes
-                in_group = (sub + lanes) < GROUP_SIZE
-                a = tl.load(a_base + k[None, :], mask_m[:, None] & in_group[None, :], other=0).to(tl.float16)
-                b = tl.load(b_base + k[:, None], mask_n[None, :] & in_group[:, None], other=0).to(tl.float16)
+                if UNMASKED:
+                    a = tl.load(a_base + k[None, :]).to(tl.float16)
+                    b = tl.load(b_base + k[:, None]).to(tl.float16)
+                else:
+                    in_group = (sub + lanes) < GROUP_SIZE
+                    a = tl.load(a_base + k[None, :], mask_m[:, None] & in_group[None, :], other=0).to(tl.float16)
+                    b = tl.load(b_base + k[:, None], mask_n[None, :] & in_group[:, None], other=0).to(tl.float16)
                 group_dot = tl.dot(a, b, group_dot)
             accumulator = tl.fma(group_dot, scale, accumulator)
         else:
-            if even_k:
+            if UNMASKED:
+                tl.static_assert(GROUP_SIZE == BLOCK_K)
+                a = tl.load(a_ptrs + group * GROUP_SIZE)
+                b = tl.load(b_ptrs + group * GROUP_SIZE)
+            elif even_k:
                 a = tl.load(a_ptrs + group * GROUP_SIZE, mask_m[:, None], other=0)
                 b = tl.load(b_ptrs + group * GROUP_SIZE, mask_n[None, :], other=0)
             else:
@@ -223,13 +240,15 @@ def bench_tile(kernel_call, quantiles):
     return triton.testing.do_bench(kernel_call, warmup=5, rep=20, quantiles=quantiles)
 
 
-_grouped_matmul_tuned = triton.autotune(
-    configs=[*INT8_TILES, _SM120_INT8_BASELINE],
-    key=["M", "N", "K", "GROUPS"],
-    prune_configs_by={"early_config_prune": _prune_int8_tiles},
-    do_bench=bench_tile,
-    cache_results=True,
-)(_grouped_matmul)
+# MUSA uses fixed tiles and its Triton 3.2 lacks the cache_results argument.
+if not current_omni_platform.is_musa():
+    _grouped_matmul_tuned = triton.autotune(
+        configs=[*INT8_TILES, _SM120_INT8_BASELINE],
+        key=["M", "N", "K", "GROUPS"],
+        prune_configs_by={"early_config_prune": _prune_int8_tiles},
+        do_bench=bench_tile,
+        cache_results=True,
+    )(_grouped_matmul)
 
 
 def _prepare_quant_buffers(
@@ -320,7 +339,10 @@ def _int8_tile(
     """
     if device.type == "musa":
         if m >= 512 and n >= 256 and group_size % 32 == 0:
-            return (128, 256, 32, 16, 1) if m >= 4096 else (64, 256, 32, 8, 1)
+            # Wide video projections favor the larger row tile even for shorter sequences on S5000.
+            if m >= 4096 or n >= 4096:
+                return 128, 256, 32, 16, 1
+            return 64, 256, 32, 8, 1
         return 16, 128 if n >= 128 else 64, 64, 4, 1
     block_k = max(32, triton.next_power_of_2(group_size))
     capability = cuda_capability(device)
@@ -420,6 +442,12 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
     grid_m = triton.cdiv(m, block_m)
     grid_n = triton.cdiv(n, block_n)
     grid = (grid_m * grid_n,) if group_m > 0 else (grid_m, grid_n)
+    unmasked = False
+    if is_musa:
+        # Unmasked loads also use 32-bit offsets, including the padded activation scale stride.
+        full_tiles = m % block_m == 0 and n % block_n == 0 and group_size % block_k == 0
+        small_offsets = max(m * k, n * k, m * n, groups * scales.stride(0)) < 2**31
+        unmasked = full_tiles and small_offsets
     _grouped_matmul[grid](
         quantized,
         scales,
@@ -437,7 +465,8 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
         block_k,
         group_m,
         unroll,
-        is_musa,
+        FP16_DOT=is_musa,
+        UNMASKED=unmasked,
         num_warps=warps,
         num_stages=stages,
         enable_fp_fusion=False,
@@ -637,11 +666,15 @@ def _w4a8_quantize_rows_kernel(
     K: tl.constexpr,
     PADDED_K: tl.constexpr,
     BLOCK: tl.constexpr,
+    APPLY_GELU: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     columns = tl.arange(0, BLOCK)
     values = tl.load(X + row.to(tl.int64) * K + columns, columns < K, other=0).to(tl.float32)
-    inverse = tl.load(INV_SMOOTH + columns, columns < K, other=0)
+    if APPLY_GELU:
+        gelu_f32 = 0.5 * values * (1.0 + libdevice.erf(values * 0.7071067811865476))
+        values = gelu_f32.to(X.dtype.element_ty).to(tl.float32)
+    inverse = tl.load(INV_SMOOTH + columns, columns < K, other=0.0)
     values = values * inverse
     scale = tl.maximum(tl.max(tl.abs(values), axis=0), 1.0e-8) * (1.0 / 127.0)
     quantized = libdevice.nearbyint(tl.div_rn(values, scale))
@@ -830,16 +863,17 @@ W4A8_TILES = [
 # The INT32 dot is exact and the FP32 epilogue is per element, so every
 # candidate returns the same bits: the tile only changes speed. The choices are
 # kept in Triton's disk cache, so a restarted server does not tune again.
-_packed_matmul_tuned = triton.autotune(
-    configs=W4A8_TILES,
-    key=["ROW_BUCKET", "N", "PADDED_K"],
-    prune_configs_by={"early_config_prune": _prune_w4a8_tiles},
-    do_bench=bench_tile,
-    cache_results=True,
-)(_packed_matmul)
+if not current_omni_platform.is_musa():
+    _packed_matmul_tuned = triton.autotune(
+        configs=W4A8_TILES,
+        key=["ROW_BUCKET", "N", "PADDED_K"],
+        prune_configs_by={"early_config_prune": _prune_w4a8_tiles},
+        do_bench=bench_tile,
+        cache_results=True,
+    )(_packed_matmul)
 
 
-def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
+def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor, *, apply_gelu: bool = False) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
     padded_k = inv_smooth.shape[0]
     quantized = torch.empty((m, padded_k), device=flat.device, dtype=torch.int8)
@@ -854,6 +888,7 @@ def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tenso
             k,
             padded_k,
             block,
+            apply_gelu,
             num_warps=8 if block >= 8192 else 4,
             enable_fp_fusion=False,
         )
@@ -993,8 +1028,10 @@ def w4a8_linear(
     group_scale: Tensor,
     channel_scale: Tensor,
     inv_smooth: Tensor,
+    *,
+    apply_gelu: bool = False,
 ) -> Tensor:
-    """Apply the inverse-smoothed W4A8 projection with rowwise A8 quantization."""
+    """Optionally apply GELU before inverse smoothing and rowwise A8 quantization."""
     if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
         torch.float16,
         torch.bfloat16,
@@ -1027,10 +1064,12 @@ def w4a8_linear(
     if x.device.type == "npu" and m:
         from vllm_omni.platforms.npu.models.vidu_s3 import w4a8_linear as npu_w4a8_linear
 
+        if apply_gelu:
+            flat = F.gelu(flat)
         return npu_w4a8_linear(flat, weight, group_scale, channel_scale, inv_smooth).reshape(*x.shape[:-1], n)
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):
-            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
+            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth, apply_gelu=apply_gelu)
             _packed_matmul_into(quantized, row_scale, weight, group_scale, channel_scale, output)
     return output.reshape(*x.shape[:-1], n)

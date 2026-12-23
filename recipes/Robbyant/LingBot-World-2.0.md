@@ -59,6 +59,77 @@ generator. The request owns a temporary FP32 buffer proportional to its
 latent frame count (about 18.8 MiB per rank for the 201-frame, 464×832
 Example 03 workload). The buffer is released after use or request cleanup.
 
+## Experimental SM90 serving
+
+The [stepwise deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise.yaml)
+selects a profile from the visible devices. A single visible GPU uses eager BF16
+without SageAttention. On CUDA the optimized profiles require every selected
+device to be SM90 and the SageAttention and Gluon dependencies to be available.
+Automatic A2 selection requires every visible NPU to report an Ascend 910B model.
+
+Explicit topology takes precedence over automatic selection. Device assignments,
+parallel settings and parallel strategies set in the deploy YAML, including a
+`base_config` overlay, or on the command line are preserved as written. On CUDA,
+automatic selection falls back to `single` (eager BF16) if the NVML capability
+lookup fails or FlashAttention resolves to FA2.
+It also keeps `single` when stage 0 sets a LoRA adapter, weight transfer, CPU offload,
+a size other than 480x832 or KV reuse, which the SM90 profiles would override or reject.
+
+| Visible devices | Automatic profile | Execution |
+| --- | --- | --- |
+| 2 or 4 compatible SM90 GPUs | `sm90_sp2` or `sm90_sp4` | Compiled, selective FP8, SageAttention |
+| 2 ROCm GPUs | `bf16_sp2` | Compiled BF16 |
+| 4 Ascend A2 devices | `a2_sp4` | Eager BF16, text encoder offload |
+| 8 Ascend A2 devices | `a2_sp8` | Eager BF16, resident weights |
+| Other counts, unsupported devices, missing dependencies, failed NVML lookup or FA2 | `single` | One device, eager BF16 |
+
+Each three-latent block uses four denoising probes and a full clean KV
+writeback. The SM90 profiles reject last-step KV reuse.
+
+The tested stack used vLLM 0.35.0, torch 2.14.0+cu132, Triton 3.8.0
+with Gluon, and [SageAttention](https://github.com/thu-ml/SageAttention/tree/eed55afe8c3213a2e32a7d6aec150fd79d6e49f5)
+built for SM90. Install the matching `_fused` and `_qattn_sm90`
+extensions in each worker's Python environment. Check them before starting
+the server.
+
+```bash
+python -c 'import torch; from sageattention import _fused, _qattn_sm90; from triton.experimental import gluon'
+vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
+  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml
+```
+
+To pin a profile regardless of how many cards are visible, append this option.
+For a one-GPU launch on a larger host use `single`. The historical two-GPU BF16
+control uses `bf16_sp2` on CUDA as well as ROCm.
+
+```bash
+--stage-overrides '{"0":{"lingbot_profile":"sm90_sp4"}}'
+```
+
+The optimized path requires local multiprocessing,
+resident immutable weights, width-sharded VAE decoding and 160-token pages.
+An SM90 profile requires FA3 or FA4 and effective 160-token KV pages at
+startup. It fails with an explicit error if either is incompatible, instead of
+reducing the page size or changing profile.
+Automatic selection keeps `single` on CUDA when a LoRA adapter or weight transfer is configured.
+Startup rejects a configured LoRA adapter, and requests with LoRA fail before
+generation. The deployment uses online FP8 projections with BF16 camera injectors and C2WS layers.
+Persistent KV stays BF16. Steady attention packs fresh temporary INT8 Q/K
+and FP8 V on each forward. Expect numerical differences from BF16.
+The four-entry camera history adds about 5.45 GiB per session per rank.
+Use regional block compilation or eager execution. Full-transformer compilation
+is unsupported. Validate quality and memory on the intended trajectories and
+session lengths before deployment.
+
+## Ascend A2 stepwise serving
+
+Use the same `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`
+on four A2 devices. The `platforms.npu` section selects BF16 Ulysses SP4
+and eager execution. It offloads the text encoder before denoising and
+reserves a smaller KV budget to leave space for VAE activations. Each block
+retains three latent frames and a full clean KV writeback. The standard
+width-sharded decoder runs without the CUDA optimizations.
+
 ## Experimental KV writeback reuse
 
 To reuse KV from the final denoising step instead of running the additional
@@ -173,8 +244,8 @@ steps followed by one streamed chunk. Identity metadata uses
 Camera motion can be request-scoped (`camera_action_script` / `action_path`) or
 updated mid-session via `session.interaction`.
 
-Serve it with the AR-Diffusion deploy config, which selects the AR-Diffusion
-engine and enables streamed step execution:
+With one visible GPU the command below runs in eager BF16 without SageAttention.
+The same command [selects a profile](#experimental-sm90-serving) on multi-device hosts.
 
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
@@ -319,8 +390,122 @@ Official `generate.py` accuracy and performance numbers, together with
 generation artifacts, are recorded in the PR validation section for the exact
 tested commit.
 
+### Multi-card realtime perf-test deployments
+
+The H100 scaling comparison uses two cases from
+`tests/dfx/perf/tests/test_lingbot_world_realtime.json`. Both use
+`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`. The two cases pin `sm90_sp2` and
+`sm90_sp4` respectively. Only the devices and parallel degrees differ.
+
+| Case | Devices | Ulysses degree | Attention |
+| --- | --- | --- | --- |
+| `test_lingbot_world_realtime_cuda_usp2_fast_clean_kv` | `0,1` | 2 | SageAttention |
+| `test_lingbot_world_realtime_cuda_usp4_fast_clean_kv` | `0,1,2,3` | 4 | SageAttention |
+| `test_lingbot_world_realtime_npu_a2_usp8` | `0,...,7` | 8 | Ascend |
+
+Both H100 cases use the SM90 fast path with selective FP8, SageAttention,
+grouped width-sharded VAE decoding and 160-token pages. Each three-latent
+block runs four probes and a full clean KV update with last-step reuse off.
+The two-card case uses all seven metrics from
+[build 22405](https://buildkite.com/vllm/vllm-omni/builds/22405). The four-card
+case keeps five metrics from [build 22406](https://buildkite.com/vllm/vllm-omni/builds/22406).
+To account for variability across three four-card runs at `3461b2463`, it uses
+the highest steady P95 (692.404436 ms) from [build 22881](https://buildkite.com/vllm/vllm-omni/builds/22881)
+and the lowest FPS (18.794632) from [build 22913, attempt 2](https://buildkite.com/vllm/vllm-omni/builds/22913/list?jid=01a28453-0e0a-4abd-9b6b-0adbc2345b52).
+Both nightly jobs run with `--assert-baseline`, so the runner applies the 10%
+tolerance once against the baseline for the runtime hardware. A missing or
+unmatched hardware baseline logs a warning and skips the comparison instead of
+failing the job; pass `--require-baseline` instead to make that case fail.
+
+The existing 2x H100 control `test_lingbot_world_realtime_cuda` keeps its
+compiled BF16 settings through the shared `bf16_sp2` profile
+and speed gate. The 8x Ascend 910B3 baseline comes from Buildkite NPU build
+13872 at `90551671b`. Throughput and FPS use a factor of 0.90, and latency,
+interval and RTF use 1.10 except for mean TTFC and P95 interval. Those use
+1.25, with the worse of the two attempts supplying the P95 interval. These A2
+values are limits that already include their margin, so the case sets
+`baseline_tolerance` to 0 and the runner compares against them directly instead
+of adding its default 10%. The comparison is inclusive, so a value equal to the
+limit passes and anything beyond it fails. The eight-card nightly job currently runs without
+`--assert-baseline` and only records measurements, pending an 8x910B3 run on
+the landed eight-card runtime. Launch, session and missing-measurement failures
+still fail that job.
+
+`devices` is the rank-to-card map inside the reserved set, so it stays
+`0,...,N-1` whichever physical cards are visible. The LingBot pipeline requires
+pure Ulysses parallelism (`sequence_parallel_size == ulysses_degree`, ring 1),
+and `vae_patch_parallel_size` is not set because the pipeline rejects values
+above 1; the VAE decode is sharded across the SP ranks instead. Both pin
+checkpoint revision `59cccf49f2d2dd27418ae7a04b82b10868d455c2` and use the
+existing workload: 832x480, concurrency 1,
+three prompts of 40 measured chunks after an 8-chunk session warmup, seed 42.
+
+Both H100 cases use compiled execution with CUDA graph warmup, a KV memory
+fraction of 0.6, 160-token KV superpages and fused VAE decode. Online FP8
+linear layers keep the 80 camera injectors and both C2WS projections in BF16.
+The separate warmup session absorbs compilation and graph capture. These
+performance cases have no quality gate.
+
+The 8x910B case uses the following settings.
+
+- The stepwise deploy already runs eager (`enforce_eager: true`), which the NPU
+  needs: the NPU platform has no torch-inductor support.
+- `enable_multithread_weight_load: false` makes each rank read one safetensors
+  shard at a time from the shared checkpoint filesystem instead of eight ranks
+  each loading eight whole shards concurrently.
+- The KV pool uses the same per-rank sizing as the 4-card A2 config
+  (`gpu_memory_fraction: 0.1`, no CUDA graph warmup): the KV manager raises the
+  budget to admit one session and leaves headroom for activations.
+- All weights stay resident (no `diffusion_offload_config`). Weights are still
+  replicated per rank; SP-8 halves each rank's activation and KV share compared
+  with the 4-card config. If the resident deployment runs out of memory on the
+  ~61 GiB A2 runner, release the text encoder before denoising, as the 4-card
+  config does, by adding this to the stage-0 overrides:
+  `"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"], "pin_memory": false}`.
+- The experimental NPU options `lingbot_npu_pixel_output_mode` and
+  `lingbot_npu_leased_post_attention` keep their pipeline defaults.
+- No quantization, last-step KV reuse, fused VAE decode or KV superpages
+  (see above).
+
+To serve a topology outside the perf runner, pass the same overrides, for
+example for 8x910B:
+
+```bash
+vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
+  --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml --port 8000 \
+  --revision 59cccf49f2d2dd27418ae7a04b82b10868d455c2 \
+  --stage-overrides '{"0":{"lingbot_profile":"a2_sp8"}}'
+```
+
+Run the paired H100 cases on the corresponding two- and four-card hosts.
+For the four-card run, substitute `usp4_fast_clean_kv` and `cards_4` in the command.
+For the historical two-card control, use `-k "not clean_kv"`. All three H100 jobs
+use `--assert-baseline`; swap in `--require-baseline` to also fail when the
+runtime hardware has no matching baseline.
+
+```bash
+bash .buildkite/cuda/scripts/install_lingbot_sage.sh
+pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline -k usp2_fast_clean_kv \
+  --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json \
+  -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
+```
+
+Each result record reports `dataset_name: test_lingbot_world_realtime.json`
+(the benchmark backend stays `realtime-video`, kept as `dataset_backend`) with
+the card count, platform, parallel sizes, dtype, step count, and VAE sharding
+flag as typed fields. These fields describe the launched topology: the record
+applies the case's `stage_overrides` to the deploy file before reading them,
+and stores the overrides (including each H100 scaling case's `quantization_config`
+and option flags) next to `deploy_config`. The record also carries
+`enforce_eager`. The existing 2x H100 and 4x A2 cases in the same file also set
+`result_record`, so their records get the same `dataset_name` label,
+`dataset_backend: realtime-video`, and typed fields.
+
 ## Current limitations
 
+- The paired H100 and 8x Ascend 910B benchmark cases exercise Ulysses SP2,
+  SP4 and SP8 for speed measurements only. They provide no functional support
+  guarantee or quality gate for either topology.
 - Only the 14B causal-fast checkpoint is supported.
 - The public transport is the stepwise `WS /v1/realtime/video` path with structural SE3 mid-session camera interaction.
 - Stepwise serving requires an explicit
@@ -330,9 +515,11 @@ tested commit.
   routing across replicas is not implemented.
 - Stepwise mode generates many AR blocks in one request; `max_num_seqs` must
   be one.
-- SP/USP, pipeline/CFG parallelism, HSDP, VAE parallelism, quantization methods other than online FP8,
+- The multi-device profiles use width-sharded streaming VAE decode with
+  Ulysses SP2 or SP4 on CUDA, SP2 on ROCm and SP4 or SP8 on Ascend A2.
+  Other parallel layouts, pipeline/CFG parallelism, HSDP, quantization methods other than online FP8,
   Cache-DiT, TeaCache, causal-pretrain, and the 1.3B checkpoint are not claimed.
-- No AMD GPU, Ascend NPU, or Intel GPU support is claimed.
+- The Ascend A2 configuration is experimental. The ROCm profile targets MI325. No Intel GPU support is claimed.
 
 ## References
 

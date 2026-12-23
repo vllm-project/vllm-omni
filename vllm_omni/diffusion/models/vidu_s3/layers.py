@@ -347,6 +347,16 @@ class W4A8Linear(nn.Module):
             out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth)
         return out if self.bias is None else out + self.bias
 
+    def forward_gelu(self, x: Tensor) -> Tensor:
+        """Apply GELU then W4A8 linear, fusing activation+quantization on GPU."""
+        if x.shape[-1] != self.in_features:
+            raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
+        # A 16K-wide reduction with GELU was slower than separate kernels on A100.
+        if self.weight.dtype != torch.uint8 or not x.is_cuda or self.in_features > 8192:
+            return self.forward(F.gelu(x))
+        out = w4a8_linear(x, self.weight, self.group_scale, self.channel_scale, self.inv_smooth, apply_gelu=True)
+        return out if self.bias is None else out + self.bias
+
 
 class GroupedW4A8Linear(nn.Module):
     """Complete expert matrices with a leading expert axis in the final state dict."""

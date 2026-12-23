@@ -50,10 +50,6 @@ from vllm_omni.diffusion.io_support import (
 )
 from vllm_omni.diffusion.mixfusion.setup import validate_mixfusion_config
 from vllm_omni.diffusion.models.interface import supports_step_execution
-from vllm_omni.diffusion.offloader.config import (
-    OffloadStrategy,
-    resolve_offload_strategy,
-)
 from vllm_omni.diffusion.output_formatter import (
     format_diffusion_outputs,
     format_empty_diffusion_outputs,
@@ -76,6 +72,7 @@ from vllm_omni.diffusion.sched.interface import (
     DiffusionSchedulerOutput,
     SchedulerRequestState,
 )
+from vllm_omni.diffusion.utils.future_utils import try_set_exception, try_set_result
 from vllm_omni.diffusion.utils.pipeline_utils import (
     pipeline_supports,
     resolve_custom_pipeline_cls,
@@ -308,6 +305,10 @@ class DiffusionEngine:
                 from the resolved execution mode.
         """
         self.od_config = od_config
+        graph_profiles = (getattr(od_config, "additional_config", None) or {}).get("diffusion_graph_warmup_profiles")
+        if graph_profiles is not None:
+            # Reject an unusable profile before the workers load weights.
+            self._validate_denoise_graph_profiles(od_config, graph_profiles)
         # Whether admitted requests may carry OmniCustomPrompt.prompt_ids. Read
         # once from the pipeline class so admission does not touch the registry.
         self._supports_pre_tokenized_prompt_ids: bool | None = supports_pre_tokenized_prompt_ids(od_config)
@@ -700,10 +701,12 @@ class DiffusionEngine:
                 custom_output=custom_output,
             )
 
+        from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
+
         if output.media is not None:
             if output.output is not None:
                 raise ValueError("DiffusionOutput cannot contain both media and legacy output")
-            model_level = resolve_offload_strategy(self.od_config) is OffloadStrategy.MODEL_LEVEL
+            model_level = execution_offload_facts(self.od_config).whole_component_offload
             media = output.media.to_cpu() if model_level else output.media
             output_data = media.video.tensor
             outputs = finalize_diffusion_media(media, sampling_params=request.sampling_params)
@@ -716,7 +719,7 @@ class DiffusionEngine:
             # post-processing to avoid device OOM — model weights may still
             # reside on the device and leave no headroom for intermediates.
             output_data = output.output
-            if resolve_offload_strategy(self.od_config) is OffloadStrategy.MODEL_LEVEL:
+            if execution_offload_facts(self.od_config).whole_component_offload:
                 output_data = _move_tensor_tree_to_cpu(output_data)
 
             if self.post_process_func is not None:
@@ -796,6 +799,7 @@ class DiffusionEngine:
                     continue
 
                 try:
+                    self._drain_abort_queue()
                     sched_output = self.scheduler.schedule()
                     for request_id in sched_output.scheduled_request_ids:
                         playback = (self._streaming_playback or {}).get(request_id)
@@ -1214,8 +1218,7 @@ class DiffusionEngine:
         if task.deadline is not None:
             remaining = task.deadline - time.monotonic()
             if remaining <= 0:
-                if not fut.done():
-                    fut.set_exception(TimeoutError(f"RPC call to {task.method} timed out before execution."))
+                try_set_exception(fut, TimeoutError(f"RPC call to {task.method} timed out before execution."))
                 return
 
         result: object = None
@@ -1226,8 +1229,7 @@ class DiffusionEngine:
             ):
                 # Accepted controls expire with their request, even if the ID
                 # has since been reused. No worker state remains to update.
-                if not fut.done():
-                    fut.set_result(None)
+                try_set_result(fut, None)
                 return
             if task.method == "pause_scheduler":
                 self._run_pause_barrier(remaining)
@@ -1242,20 +1244,14 @@ class DiffusionEngine:
                     unique_reply_rank=task.unique_reply_rank,
                 )
         except BaseException as exc:  # noqa: BLE001 - propagate to caller
-            # The future may have been cancelled (e.g. by a sync timeout
-            # or asyncio cancellation) while the executor call was
-            # running. Setting state on a cancelled/done future raises
-            # InvalidStateError, which would kill the busy loop.
-            if not fut.done():
-                fut.set_exception(exc)
+            try_set_exception(fut, exc)
         else:
             if task.method == "submit_interaction":
                 request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
                 with self._cv:
                     self.scheduler.notify_interaction(request_id)
                     self._cv.notify_all()
-            if not fut.done():
-                fut.set_result(result)
+            try_set_result(fut, result)
 
     def _fail_pending_rpcs(self, exc: BaseException) -> None:
         while True:
@@ -1448,8 +1444,8 @@ class DiffusionEngine:
             # Detach output state before finalization permits request-id reuse.
             # Waiting on final packing must never pop a newly admitted stream.
             chunk_state = self._request_chunk_states.pop(request_id, None)
-        out = self._finalize_finished_request(request_id, runner_output, missing_result_error)
-        out = self._finish_request_stream(chunk_state, out)
+        finished = self._finalize_finished_request(request_id, runner_output, missing_result_error)
+        out = self._finish_request_stream(chunk_state, finished)
         if out is None:
             return
         self._put_stream_output(stream, out)
@@ -1978,25 +1974,80 @@ class DiffusionEngine:
 
     def run_startup_warmup(self) -> None:
         try:
-            self._dummy_run()
-        except Exception as e:
-            logger.error(f"Dummy run failed: {e}")
+            ran_warmup = self._dummy_run()
+            additional_config = getattr(self.od_config, "additional_config", None) or {}
+            graph_profiles = additional_config.get("diffusion_graph_warmup_profiles")
+            if graph_profiles is not None:
+                self._warmup_denoise_graph_profiles(graph_profiles)
+                ran_warmup = True
+
+            profiles = additional_config.get("helios_vae_warmup_profiles")
+            if profiles is not None and not (
+                isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
+            ):
+                self.collective_rpc(method="run_helios_vae_warmup")
+                ran_warmup = True
+
+            if ran_warmup:
+                self.collective_rpc(method="synchronize_device")
+        except Exception:
+            logger.exception("Diffusion startup warmup failed")
             self.close()
             raise
 
-        additional_config = getattr(self.od_config, "additional_config", None) or {}
-        profiles = additional_config.get("helios_vae_warmup_profiles")
-        if profiles is None or (
-            isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
-        ):
-            return
+    @staticmethod
+    def _validate_denoise_graph_profiles(
+        od_config: OmniDiffusionConfig, profiles: object
+    ) -> list[tuple[int, int, str]]:
+        """Return ``(height, width, prompt)`` per startup graph profile, or raise ``ValueError``."""
+        if not od_config.diffusion_use_graph or od_config.enforce_eager:
+            raise ValueError("diffusion_graph_warmup_profiles requires diffusion_use_graph and non-eager execution")
+        if od_config.diffusion_graph_release_after_denoise:
+            raise ValueError("diffusion_graph_warmup_profiles cannot retain graphs when release_after_denoise is set")
+        if not pipeline_supports(od_config, "supports_graph_warmup_profiles"):
+            raise ValueError("The selected pipeline does not support diffusion graph warmup profiles")
+        if not isinstance(profiles, list) or not 1 <= len(profiles) <= 2:
+            raise ValueError("diffusion_graph_warmup_profiles must contain one or two profiles")
+        validated = []
+        for profile in profiles:
+            if not isinstance(profile, dict) or set(profile) - {"height", "width", "prompt"}:
+                raise ValueError("Each graph warmup profile accepts only height, width, and prompt")
+            height, width = profile.get("height"), profile.get("width")
+            prompt = profile.get("prompt", "a photo")
+            if (
+                not isinstance(height, int)
+                or isinstance(height, bool)
+                or height <= 0
+                or not isinstance(width, int)
+                or isinstance(width, bool)
+                or width <= 0
+                or not isinstance(prompt, str)
+            ):
+                raise ValueError("Graph warmup requires positive integer height/width and a string prompt")
+            validated.append((height, width, prompt))
+        return validated
 
-        try:
-            self.collective_rpc(method="run_helios_vae_warmup")
-        except Exception as e:
-            logger.error(f"Helios VAE warmup failed: {e}")
-            self.close()
-            raise
+    def _warmup_denoise_graph_profiles(self, profiles: object) -> None:
+        """Run representative text-only requests before serving to capture graphs."""
+        validated = self._validate_denoise_graph_profiles(self.od_config, profiles)
+        for index, (height, width, prompt) in enumerate(validated):
+            request = OmniDiffusionRequest(
+                prompt=OmniTextPrompt(prompt=prompt),
+                request_id=f"{DUMMY_DIFFUSION_REQUEST_ID}/graph-warmup-{index}",
+                sampling_params=OmniDiffusionSamplingParams(
+                    height=height,
+                    width=width,
+                    num_inference_steps=2,
+                    seed=0,
+                ),
+            )
+            logger.info("Warming denoise graph profile %d: %dx%d", index, height, width)
+            output = self.add_req_and_wait_for_response(request)
+            if output.error:
+                raise RuntimeError(f"Denoise graph warmup failed: {output.error}")
+            statuses = self.collective_rpc(method="get_denoise_graph_warmup_status")
+            if not statuses or not all(statuses):
+                raise RuntimeError(f"Denoise graph warmup did not leave a graph on every rank: {statuses}")
 
     def _make_dummy_request(
         self,
@@ -2131,8 +2182,8 @@ class DiffusionEngine:
         logger.info("Attention strategy warmup evidence: %s", status)
         return status
 
-    def _dummy_run(self):
-        """A dummy run to warm up the model."""
+    def _dummy_run(self) -> bool:
+        """Run the generic warmup and report whether a request was submitted."""
         req = self._make_dummy_request(
             height=512,
             width=512,
@@ -2145,7 +2196,7 @@ class DiffusionEngine:
         )
         if req is None:
             logger.info("Skipping dummy warmup run (num_frames=0)")
-            return
+            return False
         logger.info("dummy run to warm up the model")
         if getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None:
             self.warmup_attention_strategy([req])
@@ -2153,6 +2204,7 @@ class DiffusionEngine:
             output = self.add_req_and_wait_for_response(req)
             if output.error:
                 raise RuntimeError(f"Dummy run failed: {output.error}")
+        return True
 
     def _submit_rpc(
         self,
@@ -2310,6 +2362,11 @@ class DiffusionEngine:
                 self.executor.drop_output(async_output_id)
             return
         self._put_queue_output(queue, output)
+
+    @property
+    def shutdown_complete(self) -> bool:
+        """Return whether executor and scheduler cleanup has finished."""
+        return self._shutdown_complete
 
     def close(self) -> None:
         pending_streams: list[asyncio.Queue[DiffusionOutput]] = []

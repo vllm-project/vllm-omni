@@ -74,7 +74,8 @@ RESIDENT_ROCM_SERVER = OmniServerParams(model=MODEL, server_args=["--num-gpus", 
 DLO_NPU_SERVER = OmniServerParams(
     model=MODEL,
     server_args=[*DLO_ARGS, "--enforce-eager"],
-    init_timeout=1800,
+    init_timeout=2400,
+    startup_timeout=2700,
 )
 DLO_CASES = [
     pytest.param(

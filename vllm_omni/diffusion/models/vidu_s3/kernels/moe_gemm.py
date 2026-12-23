@@ -322,13 +322,14 @@ GROUPED_TILES = [
     )
 ]
 
-_grouped_matmul_tuned = triton.autotune(
-    configs=GROUPED_TILES,
-    key=["ROW_BUCKET", "EXPERTS", "N", "PADDED_K", "BLOCK_M"],
-    prune_configs_by={"early_config_prune": _prune_grouped_tiles},
-    do_bench=bench_tile,
-    cache_results=True,
-)(_grouped_matmul)
+if not current_omni_platform.is_musa():
+    _grouped_matmul_tuned = triton.autotune(
+        configs=GROUPED_TILES,
+        key=["ROW_BUCKET", "EXPERTS", "N", "PADDED_K", "BLOCK_M"],
+        prune_configs_by={"early_config_prune": _prune_grouped_tiles},
+        do_bench=bench_tile,
+        cache_results=True,
+    )(_grouped_matmul)
 
 
 def _quantize_grouped_rows(
