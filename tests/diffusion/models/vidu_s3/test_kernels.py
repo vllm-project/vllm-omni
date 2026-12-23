@@ -358,8 +358,21 @@ def test_vidu_fp8_linear_matches_reference(device: torch.device, swiglu: bool) -
     assert rel_err < 0.05
 
 
+@pytest.fixture(params=["ignored_layers", "prefix"])
+def online_config(request):
+    from vllm_omni.quantization import build_quant_config
+
+    def build(excluded):
+        if request.param == "prefix":
+            component = excluded.partition(".")[0]
+            return build_quant_config({component: {"method": "mxfp8"}, excluded: None})
+        return build_quant_config({"method": "mxfp8", "ignored_layers": [excluded]})
+
+    return build
+
+
 @pytest.mark.parametrize("device", [_A5], indirect=True)
-def test_online_backbone_linear(device, monkeypatch, tmp_path):
+def test_online_backbone_linear(device, monkeypatch, tmp_path, online_config):
     from types import SimpleNamespace
 
     import vllm.distributed.parallel_state as parallel_state
@@ -369,11 +382,10 @@ def test_online_backbone_linear(device, monkeypatch, tmp_path):
     from vllm_omni.diffusion.models.vidu_s3.dense_backbone import DenseBlock
     from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
     from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
-    from vllm_omni.quantization import build_quant_config
 
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
     prefix = "transformer.vidu_blocks.0"
-    config = build_quant_config({"method": "mxfp8", "ignored_layers": [f"{prefix}.self_attention.c_qkv"]})
+    config = online_config(f"{prefix}.self_attention.c_qkv")
     with set_current_vllm_config(VllmConfig()), torch.device("meta"):
         block = DenseBlock(
             128,
@@ -405,7 +417,7 @@ def test_online_backbone_linear(device, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("device", [_A5], indirect=True)
-def test_online_refiner_converts_groupwise_weights(device, monkeypatch):
+def test_online_refiner_converts_groupwise_weights(device, monkeypatch, online_config):
     from types import SimpleNamespace
 
     import vllm.distributed.parallel_state as parallel_state
@@ -413,7 +425,6 @@ def test_online_refiner_converts_groupwise_weights(device, monkeypatch):
 
     from vllm_omni.diffusion.models.vidu_s3.dense_refiner import ViduS3DenseRefiner
     from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP, ViduProjections
-    from vllm_omni.quantization import build_quant_config
 
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
     refiner = ViduS3DenseRefiner.__new__(ViduS3DenseRefiner)
@@ -421,7 +432,7 @@ def test_online_refiner_converts_groupwise_weights(device, monkeypatch):
     refiner.mlp = GatedMLP(256, 256, quantized=True)
     refiner.embed = torch.nn.Linear(16, 32)
     embed = refiner.embed
-    config = build_quant_config({"method": "mxfp8", "ignored_layers": ["refiner.mlp.linear_fc2"]})
+    config = online_config("refiner.mlp.linear_fc2")
     generator = torch.Generator().manual_seed(42)
     expected = []
     for layer, size in [(refiner.mlp.linear_fc1, 128), (refiner.mlp.linear_fc2, 64)]:
@@ -444,7 +455,7 @@ def test_online_refiner_converts_groupwise_weights(device, monkeypatch):
 
 
 @pytest.mark.parametrize("device", [_A5], indirect=True)
-def test_online_pro_mxfp8_experts(device, tmp_path):
+def test_online_pro_mxfp8_experts(device, tmp_path, online_config):
     from types import SimpleNamespace
 
     from safetensors.torch import save_file
@@ -452,10 +463,9 @@ def test_online_pro_mxfp8_experts(device, tmp_path):
     from vllm_omni.diffusion.models.vidu_s3.layers import GroupedBF16Linear, ViduProjections
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedMLP
     from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
-    from vllm_omni.quantization import build_quant_config
 
     prefix = "transformer.vidu_blocks.0.x_mlp.experts"
-    config = build_quant_config({"method": "mxfp8", "ignored_layers": [f"{prefix}.linear_fc2"]})
+    config = online_config(f"{prefix}.linear_fc2")
     with torch.device("meta"):
         experts = GroupedMLP(3, 480, 128, quantized=False, projections=ViduProjections(config, device, prefix))
     experts.linear_fc1.tp_partition, experts.linear_fc2.tp_partition = "column", "row"

@@ -183,6 +183,50 @@ def test_online_refiner_is_independent(tmp_path, monkeypatch, variant, backbone)
     assert kwargs["quant_config"].get_name() == "mxfp8"
 
 
+@pytest.mark.parametrize(
+    ("component", "attr"), [("transformer", "backbone_quant_config"), ("refiner", "refiner_quant_config")]
+)
+def test_online_projection_overrides(od_config, monkeypatch, component, attr):
+    from vllm_omni.diffusion.models.vidu_s3 import layers
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    monkeypatch.setattr(layers, "ViduOnlineLinear", lambda *args, **kwargs: SimpleNamespace(**kwargs))
+    prefix = f"{component}.vidu_blocks.0.self_attention"
+    od_config.quantization_config = build_quant_config({component: {"method": "mxfp8"}, f"{prefix}.x_qkv": None})
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    projections = layers.ViduProjections(getattr(pipeline, attr), prefix=prefix)
+    excluded = projections.linear("x_qkv", torch.nn.Linear, 128, 384, dtype=torch.bfloat16)
+    enabled = projections.linear("x_proj", torch.nn.Linear, 128, 128, dtype=torch.bfloat16)
+    assert excluded.quant_config is None
+    assert enabled.quant_config.get_name() == "mxfp8"
+
+
+def test_online_refiner_child_does_not_inherit_global_default(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config, resolve_component_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    prefix = "refiner.vidu_blocks.0.x_mlp"
+    od_config.quantization_config = build_quant_config(
+        {"default": {"method": "mxfp8"}, f"{prefix}.linear_fc1": "mxfp8"}
+    )
+    refiner = ViduS3Pipeline(od_config=od_config).refiner_quant_config
+    assert resolve_component_quant_config(refiner, f"{prefix}.linear_fc1").get_name() == "mxfp8"
+    assert resolve_component_quant_config(refiner, f"{prefix}.linear_fc2") is None
+
+
+def test_online_rejects_serialized_child(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    child = "transformer.vidu_blocks.0.self_attention.x_qkv"
+    od_config.quantization_config = build_quant_config(
+        {"transformer": "mxfp8", child: {"method": "mxfp8", "is_checkpoint_mxfp8_serialized": True}}
+    )
+    with pytest.raises(ValueError, match="x_qkv"):
+        ViduS3Pipeline(od_config=od_config)
+
+
 def test_online_refiner_requires_explicit_config(od_config, monkeypatch):
     from vllm_omni.quantization import build_quant_config
 

@@ -69,6 +69,33 @@ MXFP8 setting or a `transformer` entry alone leaves the refiner unchanged.
 A serialized MXFP8 refiner and a BF16 source refiner are unsupported for
 this conversion.
 
+### Override individual projections
+
+The longest matching prefix wins. For example, this configuration keeps
+the first video QKV projection in each component at BF16 and quantizes
+its sibling output projection to MXFP8.
+
+```yaml
+engine_extras:
+  diffusion_quantization_config:
+    transformer:
+      method: mxfp8
+    transformer.vidu_blocks.0.self_attention.x_qkv: null
+    refiner:
+      method: mxfp8
+    refiner.vidu_blocks.0.self_attention.x_qkv: null
+```
+
+Global defaults apply only to the backbone. An explicit MXFP8 entry for
+a refiner projection opts that projection into MXFP8. Once any refiner
+projection opts in, the loader restores the W8A8 weights for the other
+attention and MLP projections to BF16, including projections set to
+`null`. Omit all refiner entries to keep the native INT8 path.
+
+Offline Pro reloads and converts stage weights on each request by
+default. Set `model_config.keep_models_resident` to `true` to reuse
+the converted stages between requests if they fit in device memory.
+
 ## Start the server
 
 Run one of the following commands from the repository root. Replace

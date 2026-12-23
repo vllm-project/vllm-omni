@@ -64,6 +64,7 @@ from PIL import Image, ImageOps
 from torch import nn
 from transformers import AutoConfig, AutoTokenizer
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
@@ -93,7 +94,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSe
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.platforms import current_omni_platform
-from vllm_omni.quantization import ComponentQuantizationConfig, resolve_component_quant_config
+from vllm_omni.quantization import ComponentQuantizationConfig
 
 from .conditioning import (
     DacAudioVAE,
@@ -192,6 +193,30 @@ def vidu_s3_post_process(output: tuple[bytes, int | None] | dict, output_type: s
     if sample_rate is not None:
         result.update(audio=[None], audio_sample_rate=sample_rate)
     return result
+
+
+def _projection_quant_config(
+    config: QuantizationConfig | None, component: str, device: torch.device
+) -> QuantizationConfig | None:
+    """Scope layer overrides to a stage. Only the backbone inherits global defaults."""
+    children = {}
+    if isinstance(config, ComponentQuantizationConfig):
+        root = config.resolve(component) if component == "transformer" else config.component_configs.get(component)
+        children = {k: v for k, v in config.component_configs.items() if k.startswith(f"{component}.")}
+    else:
+        root = config if component == "transformer" else None
+    if root is None and all(value is None for value in children.values()):
+        return None
+
+    from vllm_omni.platforms.npu import is_a5
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    if not is_a5(device):
+        raise ValueError("Vidu S3 online quantization requires an Ascend A5 device")
+    for prefix, value in {component: root, **children}.items():
+        if value is not None and (not isinstance(value, DiffusionMXFP8Config) or value.is_checkpoint_mxfp8_serialized):
+            raise ValueError(f"Vidu S3 {prefix} expects online MXFP8")
+    return ComponentQuantizationConfig(children, default_config=root) if children else root
 
 
 def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
@@ -308,27 +333,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or self.device)
         self.revision = od_config.revision
         quant_config = od_config.quantization_config
-        self.backbone_quant_config = resolve_component_quant_config(quant_config, "transformer")
-        self.refiner_quant_config = (
-            quant_config.component_configs.get("refiner")
-            if isinstance(quant_config, ComponentQuantizationConfig)
-            else None
-        )
+        self.backbone_quant_config = _projection_quant_config(quant_config, "transformer", self.device)
+        self.refiner_quant_config = _projection_quant_config(quant_config, "refiner", self.device)
         backbone_precision = cfg.get("backbone_precision")
-        if self.backbone_quant_config is not None or self.refiner_quant_config is not None:
-            from vllm_omni.platforms.npu import is_a5
-            from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
-
-            if not is_a5(self.device):
-                raise ValueError("Vidu S3 online quantization requires an Ascend A5 device")
-            for component, config in (
-                ("transformer", self.backbone_quant_config),
-                ("refiner", self.refiner_quant_config),
-            ):
-                if config is not None and (
-                    not isinstance(config, DiffusionMXFP8Config) or config.is_checkpoint_mxfp8_serialized
-                ):
-                    raise ValueError(f"Vidu S3 {component} expects online MXFP8")
         if self.refiner_quant_config is not None and cfg.get("refiner_precision", "int8") != "int8":
             raise ValueError("Vidu S3 online MXFP8 refiner requires refiner_precision='int8'")
         if self.backbone_quant_config is not None:

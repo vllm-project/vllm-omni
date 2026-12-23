@@ -28,6 +28,30 @@ def test_refiner_dequantize_preserves_int8_groups(group_size):
     torch.testing.assert_close(layer.weight_scale, scales)
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_refiner_tp_slices_preserve_group_scales(tmp_path, monkeypatch, rank):
+    from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group: rank)
+    full = GatedMLP(128, 320, quantized=True)
+    local = GatedMLP(128, 320, quantized=True, tp_group=object())
+    rng = torch.Generator().manual_seed(42)
+    for layer in (full.linear_fc1, full.linear_fc2):
+        layer.weight.random_(-127, 128, generator=rng)
+        layer.weight_scale.uniform_(0.001, 0.02, generator=rng)
+    path = tmp_path / "model.safetensors"
+    save_file(full.state_dict(), path)
+    load_weights(local, path, tp_rank=rank, tp_size=2)
+    part = slice(0, 192) if rank == 0 else slice(192, 320)
+    fc1 = full.linear_fc1.dequantize_weight(torch.device("cpu")).view(2, 320, 128)
+    fc2 = full.linear_fc2.dequantize_weight(torch.device("cpu"))
+    torch.testing.assert_close(
+        local.linear_fc1.dequantize_weight(torch.device("cpu")), fc1[:, part].flatten(0, 1), rtol=0, atol=0
+    )
+    torch.testing.assert_close(local.linear_fc2.dequantize_weight(torch.device("cpu")), fc2[:, part], rtol=0, atol=0)
+
+
 def test_weight_loader_receives_complete_local_matrix(tmp_path):
     with torch.device("meta"):
         model = nn.Module()

@@ -16,6 +16,8 @@ from torch.nn import functional as F
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
+from vllm_omni.quantization import resolve_component_quant_config
+
 from .kernels.gemm import expand_w4a8_weight, int8_weight_linear, w4a8_linear
 from .utils import ascend_fast_mode, is_gpu_tensor
 
@@ -65,29 +67,32 @@ class ViduProjections:
     ) -> nn.Module:
         if self.config is None:
             return native(inputs, outputs, bias=False, dtype=dtype)
+        prefix = f"{self.prefix}.{name}"
         with torch.device(self.device):
             return ViduOnlineLinear(
                 inputs,
                 outputs,
                 bias=False,
                 params_dtype=dtype,
-                quant_config=self.config,
-                prefix=f"{self.prefix}.{name}",
+                quant_config=resolve_component_quant_config(self.config, prefix),
+                prefix=prefix,
                 disable_tp=True,
                 return_bias=False,
             )
 
     def grouped(self, name: str, native: type[nn.Module], experts: int, inputs: int, outputs: int) -> nn.Module:
-        if self.config is not None:
+        prefix = f"{self.prefix}.{name}"
+        config = resolve_component_quant_config(self.config, prefix)
+        if config is not None:
             from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
 
             from vllm_omni.platforms.npu.models.vidu_s3 import ViduGroupedMXFP8Linear
 
             if not is_layer_skipped(
-                prefix=f"{self.prefix}.{name}",
-                ignored_layers=self.config.ignored_layers,
-                fused_mapping=self.config.packed_modules_mapping,
-                match_mode=self.config.ignored_layers_match_mode,
+                prefix=prefix,
+                ignored_layers=config.ignored_layers,
+                fused_mapping=config.packed_modules_mapping,
+                match_mode=config.ignored_layers_match_mode,
             ):
                 return ViduGroupedMXFP8Linear(experts, inputs, outputs, self.device)
         return native(experts, inputs, outputs)
