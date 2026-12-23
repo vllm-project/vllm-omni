@@ -452,7 +452,9 @@ class _OmniConnectorRuntimeMixin:
         self._chunk_ready_req_ids.discard(req_id)
         self._chunk_finished_req_ids.discard(req_id)
         self._chunk_stream_completed.discard(req_id)
-        getattr(self, "_pending_generation_recv_hold", set()).discard(req_id)
+        pending_hold = getattr(self, "_pending_generation_recv_hold", None)
+        if pending_hold is not None:
+            pending_hold.discard(req_id)
         self._stage_recv_req_ids.discard(req_id)
         self._full_payload_pending_broadcast_req_ids.discard(req_id)
         self._async_chunk_updated_req_ids.discard(req_id)

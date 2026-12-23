@@ -1888,7 +1888,13 @@ def test_resumable_terminal_clears_resumable_flag_for_personaplex_flush(raw_plan
     raw_plane.request_payload = {}
     raw_plane._return_stage_payload = lambda *args: False
     emitted: list[Any] = []
-    raw_plane._enqueue_chunk_payload = lambda snapshot, payload, **kw: emitted.append(payload) or (True, None)
+
+    def enqueue(snapshot, payload, **kw):
+        del snapshot, kw
+        emitted.append(payload)
+        return True, None
+
+    raw_plane._enqueue_chunk_payload = enqueue
 
     req = _new_request()
     req.resumable = True
@@ -1973,7 +1979,13 @@ def test_audex_async_chunk_zero_codes_client_error_and_abort_clean_finish(raw_pl
     failures: list[OmniConnectorOutput] = []
     raw_plane._omni_connector_output_sink = failures.append
     emitted: list[Any] = []
-    raw_plane._enqueue_chunk_payload = lambda snapshot, payload, **kw: emitted.append(payload) or (True, None)
+
+    def enqueue(snapshot, payload, **kw):
+        del snapshot, kw
+        emitted.append(payload)
+        return True, None
+
+    raw_plane._enqueue_chunk_payload = enqueue
 
     # Normal finish with zero codec tokens raises OmniClientError (subclass of ValueError)
     # and is recorded as a per-request permanent send failure instead of crashing the worker.
@@ -2027,7 +2039,13 @@ def test_send_chunks_batch_func_isolates_omni_client_error_per_request(raw_plane
     failures: list[OmniConnectorOutput] = []
     raw_plane._omni_connector_output_sink = failures.append
     published: list[str] = []
-    raw_plane._enqueue_chunk_payload = lambda snapshot, payload, **kw: published.append(snapshot.req_id) or (True, None)
+
+    def enqueue(snapshot, payload, **kw):
+        del payload, kw
+        published.append(snapshot.req_id)
+        return True, None
+
+    raw_plane._enqueue_chunk_payload = enqueue
 
     bad_req = _new_request("bad", "ext-bad")
     bad_req.resumable = False

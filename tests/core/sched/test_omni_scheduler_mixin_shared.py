@@ -49,6 +49,7 @@ class _FreshRequest:
     additional_information: object | None = None
     model_intermediate_buffer: object | None = None
     trace_headers: object | None = None
+    status: Any = None
 
     def take_events(self) -> list[object]:
         return []
