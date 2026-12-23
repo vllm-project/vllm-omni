@@ -760,18 +760,29 @@ def test_encoder_task_validation_and_transformer_routing():
         "source_partitions",
         "expected_tasks",
         "merged_transformer",
+        "quantization_request",
+        "int8_scope",
     ),
     [
-        (None, "combined", 2, "FL2VA", ["FL2VA", "Ref2VA"], {"t2va", "fl2va", "ref2va"}, False),
-        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}, False),
-        ("ref2va", "ref2va", 1, "Ref2VA", ["Ref2VA"], {"ref2va"}, False),
-        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va"}, True),
+        (*case, request_config, None)
+        for case in [
+            (None, "combined", 2, "FL2VA", ["FL2VA", "Ref2VA"], {"t2va", "fl2va", "ref2va"}, False),
+            ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}, False),
+            ("ref2va", "ref2va", 1, "Ref2VA", ["Ref2VA"], {"ref2va"}, False),
+            ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va"}, True),
+        ]
+        for request_config in (None, {"transformer": None, "default": None}, {"default": None})
+    ]
+    + [
+        ("t2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}, False, None, "dit"),
+        ("ref2va", "ref2va", 1, "Ref2VA", ["Ref2VA"], {"ref2va"}, False, None, "dit"),
+        ("combined", "combined", 2, "FL2VA", ["FL2VA", "Ref2VA"], {"t2va", "fl2va", "ref2va"}, False, None, "dit"),
+        ("fl2va", "fl2va", 1, "FL2VA", ["FL2VA"], {"t2va", "fl2va"}, False, None, "global"),
     ],
 )
 @pytest.mark.parametrize("load_text_encoder", [None, True, False])
 @pytest.mark.parametrize("trust_remote_code", [False, True])
 @pytest.mark.parametrize("custom_transformer", [False, True])
-@pytest.mark.parametrize("quantization_request", [None, {"transformer": None, "default": None}, {"default": None}])
 def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     monkeypatch,
     tmp_path,
@@ -786,6 +797,7 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     trust_remote_code,
     custom_transformer,
     quantization_request,
+    int8_scope,
 ):
     from vllm_omni.diffusion.data import (
         DiffusionParallelConfig,
@@ -794,6 +806,7 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     from vllm_omni.diffusion.models.minimax_h3 import (
         pipeline_minimax_h3 as pipeline_module,
     )
+    from vllm_omni.quantization import build_quant_config
 
     _write_partition_index(
         tmp_path / "FL2VA",
@@ -858,7 +871,7 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     monkeypatch.setattr(
         pipeline_module,
         "get_local_device",
-        lambda: torch.device("cpu"),
+        lambda: Mock(type="npu") if int8_scope else torch.device("cpu"),
     )
     download_calls = []
 
@@ -894,12 +907,16 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
             )
         )
 
+    quant = quantization_request
+    if int8_scope:
+        quant = build_quant_config("int8" if int8_scope == "global" else {"transformer": {"method": "int8"}})
     od_config = OmniDiffusionConfig(
         model="MiniMaxAI/MiniMax-H3",
         trust_remote_code=trust_remote_code,
         revision=None,
         task_type=task_type,
-        quantization_config=quantization_request,
+        quantization_config=quant,
+        diffusion_offload_config={"mode": "layer", "components": ["text_encoder"]} if int8_scope else None,
         additional_config={"transformer_checkpoint": str(merged_path)} if merged_transformer else {},
         parallel_config=DiffusionParallelConfig(
             cfg_parallel_size=1,
@@ -910,7 +927,7 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         od_config.model_loaded["text_encoder"] = load_text_encoder
         od_config.model_loaded["vae_encoder"] = load_text_encoder
     pipeline_cls = CustomPipeline if custom_transformer else pipeline_module.MiniMaxH3Pipeline
-    if expected_dits == 2 and load_text_encoder is False:
+    if expected_dits == 2 and load_text_encoder is False and not int8_scope:
         serialized_partition = "FL2VA" if trust_remote_code else "Ref2VA"
         metadata = {"quantization_config": {"quant_method": "mxfp4", "is_checkpoint_mxfp4_serialized": True}}
         (tmp_path / serialized_partition / "transformer" / "config.json").write_text(json.dumps(metadata))
@@ -934,6 +951,12 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         assert pipeline._base_schedule_by_partition["fl2va"].base_schedule == (1, 0.7, 0.4, 0.15, 0)
         assert pipeline.default_video_shift == 10 and pipeline.default_audio_shift == 2
     assert len(created["dit"]) == expected_dits
+    if int8_scope and expect_encoder:
+        assert quant is not None
+        encoder_options = component_options["text_encoder"]
+        assert encoder_options["quant_config"] is (quant if int8_scope == "global" else None)
+        assert encoder_options["init_language_tower_on_cpu"] is (int8_scope == "dit")
+        assert encoder_options["load_model"] is True
     assert all(kwargs["diffusers_weights"] is False for _, kwargs in created["dit"])
     for partition_name, (_, kwargs) in zip(source_partitions, created["dit"], strict=True):
         quant_config = kwargs["quant_config"]
@@ -943,6 +966,8 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
         assert dit._quantization_lora_error == h3_quantization_lora_error(quant_config)
         if partition_name == serialized_partition:
             assert quant_config.is_checkpoint_mxfp4_serialized
+        elif int8_scope:
+            assert quant_config is (quant if int8_scope == "global" else quant.resolve("transformer"))
         else:
             assert quant_config is None
     component_path = tmp_path / component_partition
@@ -2405,7 +2430,8 @@ def test_reference_video_shape_caps_large_inputs_without_enlarging_small_inputs(
     assert _reference_video_shape(*size) == expected
 
 
-def test_text_encoder_stub_constructs_without_group_or_weights():
+@pytest.mark.parametrize("stage_on_cpu", [False, True])
+def test_text_encoder_stub_constructs_without_group_or_weights(stage_on_cpu):
     from vllm_omni.diffusion.models.minimax_h3.encoder import (
         MiniMaxH3Qwen3VLEncoder,
     )
@@ -2421,6 +2447,7 @@ def test_text_encoder_stub_constructs_without_group_or_weights():
         device=torch.device("cpu"),
         load_model=False,
         encoder_group=None,
+        init_language_tower_on_cpu=stage_on_cpu,
     )
     assert not encoder.is_loaded
     assert encoder.tp_size == 1

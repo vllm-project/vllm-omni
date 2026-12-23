@@ -675,6 +675,80 @@ def test_h3_model_cpu_offload_shares_embedded_and_standalone_audio_scope(monkeyp
     assert events.count(("offload", pipeline.audio_vae)) == 1
 
 
+_TEXT_LAYER = {"mode": "layer", "components": ["text_encoder"]}
+_BOTH_LAYER = {
+    "mode": "layer",
+    "components": ["dit", "text_encoder"],
+    "layer_options": {"dit": {"weight_transfer": "allgather"}},
+}
+
+
+@pytest.mark.parametrize("partition", ["fl2va", "ref2va", "combined"])
+@pytest.mark.parametrize(
+    "offload",
+    [
+        {"diffusion_offload_config": _BOTH_LAYER},
+        {"diffusion_offload_config": _TEXT_LAYER},
+        {"enable_layerwise_offload": True},
+        {"enable_distributed_layerwise_offload": True},
+    ],
+)
+def test_language_tower_cpu_staging_policy(partition, offload):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3.npu.memory_npu import should_stage_language_tower_on_cpu
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+    assert should_stage_language_tower_on_cpu(
+        OmniDiffusionConfig(**offload),
+        device_type="npu",
+        modular=False,
+        partition=partition,
+        transformer_quant=DiffusionInt8Config(),
+        text_encoder_quant=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"device_type": "cpu"},
+        {"device_type": "cuda"},
+        {"modular": True},
+        {"partition": "unknown"},
+        {"use_hsdp": True},
+        {"dit": None},
+        {"dit": "fp8"},
+        {"dit": "serialized"},
+        {"quantize_text": True},
+        {"offload": {}},
+        {"offload": {"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}},
+        {"offload": {"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]}}},
+        {"offload": {"enable_cpu_offload": True}},
+        {"offload": {"enable_submodule_offload": True}},
+    ],
+    ids=lambda change: str(change),
+)
+def test_language_tower_cpu_staging_exclusions(change):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3.npu.memory_npu import should_stage_language_tower_on_cpu
+    from vllm_omni.quantization import build_quant_config
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+    config = OmniDiffusionConfig(**change.get("offload", {"diffusion_offload_config": _BOTH_LAYER}))
+    config.parallel_config.use_hsdp = change.get("use_hsdp", False)
+    dit = change.get("dit", "int8")
+    assert not should_stage_language_tower_on_cpu(
+        config,
+        device_type=change.get("device_type", "npu"),
+        modular=change.get("modular", False),
+        partition=change.get("partition", "fl2va"),
+        transformer_quant=DiffusionInt8Config(is_checkpoint_int8_serialized=True)
+        if dit == "serialized"
+        else build_quant_config(dit),
+        text_encoder_quant=DiffusionInt8Config() if change.get("quantize_text") else None,
+    )
+
+
 @pytest.mark.parametrize("distributed", [False, True])
 def test_manual_component_offload_wins_over_requested_model_offload(distributed):
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline

@@ -346,3 +346,26 @@ def test_pipeline_resolves_transformer_component_quant_config():
     assert transformer_config.ignored_layers == ignored_layers
     assert _resolve_component_quant_config(component_config, "transformer") is transformer_config
     assert _resolve_component_quant_config(transformer_config, "transformer") is transformer_config
+
+
+@pytest.mark.parametrize("scope", ["transformer", "global", "both"])
+def test_video_online_int8_text_encoder_quantization(scope):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
+        _resolve_minimax_h3_text_encoder_quant_config,
+    )
+    from vllm_omni.quantization import build_quant_config, resolve_component_quant_config
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+    components = {"transformer": {"method": "int8"}}
+    if scope == "both":
+        components["text_encoder"] = {"method": "int8"}
+    config = build_quant_config("int8" if scope == "global" else components)
+
+    dit = resolve_component_quant_config(config, "transformer")
+    assert isinstance(dit, DiffusionInt8Config) and not dit.is_checkpoint_int8_serialized
+    text = _resolve_minimax_h3_text_encoder_quant_config(config)
+    if scope == "transformer":
+        assert text is None
+    else:
+        assert isinstance(text, DiffusionInt8Config)
+        assert text is resolve_component_quant_config(config, "text_encoder")
