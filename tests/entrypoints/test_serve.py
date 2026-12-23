@@ -1545,6 +1545,7 @@ def test_run_headless_llm_launches_one_manager_per_omni_dp_size_local(
         return_value=vllm_config,
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.Executor.get_class", return_value=object)
+    mocker.patch("vllm_omni.engine.cuda_mps.physical_gpu_uuid", side_effect=lambda device: f"GPU-{device}")
     mocker.patch(
         "vllm_omni.engine.stage_engine_startup.register_stage_with_omni_master",
         side_effect=[
