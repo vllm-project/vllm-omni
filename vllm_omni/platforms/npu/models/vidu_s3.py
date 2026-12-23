@@ -64,9 +64,10 @@ def apply_vidu_s3_patches(model: nn.Module, od_config: Any = None) -> None:
     """Wrap Vidu S3 entrypoints with scoped TorchNPU runtime settings.
 
     NPUOmniPlatform.set_device() enables allow_internal_format for quantized
-    LLM weights, which pushes Vidu S3 Conv1d/Conv3d modules onto slow or
-    unsupported ACLOP paths. Scoping the override to Vidu S3 calls restores
-    the process-wide settings on exit and exception.
+    LLM weights, which causes Vidu S3's DAC audio encoder, LightVAE, and
+    LatentUpscaler to hit slow or failing ACLOP paths on Ascend 910B.
+    Scoping the override to Vidu S3 calls restores the process-wide settings
+    on exit and exception.
     """
     del od_config
     from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline
