@@ -9,7 +9,7 @@
 The *wire* half of each command --- which client event it decodes from and what
 fields survive decoding --- now lives in ``vllm_omni.protocol.duplex.commands``,
 which carries the whole vocabulary: the eight Tier 1 classes re-exported from
-``vllm_omni.protocol.realtime.commands``, the two Tier 2 ones and the eight
+``vllm_omni.protocol.realtime.commands``, the two Tier 2 ones and the nine
 Tier 3 ones. The engine imports that module and never the Tier 1 one directly,
 so a command that later grows a duplex extension changes one file
 (RFC #6592 P0a).
@@ -28,7 +28,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 from vllm_omni.protocol.duplex import RealtimeProtocolError
 from vllm_omni.protocol.duplex import commands as _duplex_wire
@@ -93,7 +93,7 @@ class UpdateSession(DuplexCommand, _duplex_wire.UpdateSession):
     def payload(self) -> dict[str, object]:
         data = DuplexCommand.payload(self)
         data["event"] = "session.update"
-        data["payload"] = dict(data.pop("patch", {}) or {})
+        data["payload"] = dict(cast("dict[str, object]", data.pop("patch", {}) or {}))
         return data
 
 
@@ -171,7 +171,7 @@ class CreateItem(DuplexCommand, _duplex_wire.CreateItem):
     def payload(self) -> dict[str, object]:
         data = DuplexCommand.payload(self)
         data["event"] = "conversation.item.create"
-        payload: dict[str, object] = {"item": dict(data.pop("item"))}
+        payload: dict[str, object] = {"item": dict(cast("dict[str, object]", data.pop("item")))}
         previous = data.pop("previous_item_id", None)
         if previous is not None:
             payload["previous_item_id"] = previous
@@ -216,6 +216,11 @@ class AppendText(DuplexCommand, _duplex_wire.AppendText):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CancelInput(DuplexCommand, _duplex_wire.CancelInput):
     type: ClassVar[str] = "input.cancel"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CancelFunctionCall(DuplexCommand, _duplex_wire.CancelFunctionCall):
+    type: ClassVar[str] = "function_call.cancel"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -274,6 +279,7 @@ REALTIME_COMMAND_TYPES: frozenset[str] = frozenset(
         "turn.signal",
         "input.text.append",
         "input.cancel",
+        "function_call.cancel",
         "barge_in",
     }
 )
@@ -305,6 +311,7 @@ __all__ = [
     "BargeIn",
     "CancelInput",
     "CancelResponse",
+    "CancelFunctionCall",
     "ClearInput",
     "ClearOutputAudio",
     "CloseSession",

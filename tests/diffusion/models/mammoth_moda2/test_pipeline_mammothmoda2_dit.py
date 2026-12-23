@@ -371,9 +371,10 @@ class _CfgSignalTransformer(_FakeTransformer):
     def __init__(self) -> None:
         super().__init__()
         self.branch_token_lengths: list[int] = []
+        self.branch_hints: list[str | None] = []
 
     def forward(self, *, hidden_states, text_hidden_states=None, **kwargs):
-        del kwargs
+        self.branch_hints.append(kwargs.get("teacache_branch"))
         assert text_hidden_states is not None
         self.calls += 1
         token_length = int(text_hidden_states.shape[1])
@@ -1259,7 +1260,7 @@ def test_step_cfg_parallel_matches_sequential_with_mixed_scales(monkeypatch) -> 
         ).requests[0],
     ]
 
-    def run_step() -> tuple[torch.Tensor, list[int], list[tuple[float, bool]]]:
+    def run_step() -> tuple[torch.Tensor, list[int], list[str | None], list[tuple[float, bool]]]:
         pipeline = _pipeline_shell()
         transformer = _CfgSignalTransformer()
         pipeline.gen_transformer = transformer
@@ -1275,13 +1276,14 @@ def test_step_cfg_parallel_matches_sequential_with_mixed_scales(monkeypatch) -> 
         for state in states:
             state.step_index = 1
         predictions = pipeline.denoise_step(InputBatch.make_batch(states), states=states)
-        return predictions, transformer.branch_token_lengths, validity_calls
+        return predictions, transformer.branch_token_lengths, transformer.branch_hints, validity_calls
 
     from vllm_omni.diffusion.distributed import parallel_state
 
     monkeypatch.setattr(parallel_state, "_CFG", None)
-    sequential, sequential_branches, validity_calls = run_step()
+    sequential, sequential_branches, sequential_hints, validity_calls = run_step()
     assert sequential_branches == [4, 0]
+    assert sequential_hints == ["positive", "negative"]
     assert validity_calls == [(7.0, True)]
     torch.testing.assert_close(sequential[0], torch.full_like(sequential[0], 55.0))
     torch.testing.assert_close(sequential[1], torch.full_like(sequential[1], 100.0))
@@ -1289,9 +1291,10 @@ def test_step_cfg_parallel_matches_sequential_with_mixed_scales(monkeypatch) -> 
     for rank, expected_branch_length in ((0, 4), (1, 0)):
         fake_group = _TwoBranchCfgGroup(rank)
         _patch_cfg_parallel_state(monkeypatch, rank=rank, fake_group=fake_group)
-        parallel, rank_branches, validity_calls = run_step()
+        parallel, rank_branches, rank_hints, validity_calls = run_step()
 
         assert rank_branches == [expected_branch_length]
+        assert rank_hints == [("positive", "negative")[rank]]
         assert fake_group.gather_calls == 1
         assert validity_calls == [(7.0, True)]
         torch.testing.assert_close(parallel, sequential, rtol=0, atol=0)
@@ -1328,6 +1331,7 @@ def test_pre_process_normalizes_steps_before_scheduler_admission(
     assert parsed.num_inference_steps == expected_steps
     if step_execution:
         scheduler = StepScheduler()
+        scheduler.od_config = SimpleNamespace(diffusion_attention_schedule=None)
         assert scheduler.add_request(request) == request.request_id
         assert scheduler._request_progress[request.request_id].total_steps == expected_steps
     else:
@@ -1388,6 +1392,7 @@ def test_step_batch_handles_cfg_and_non_cfg_requests(
     config.step_execution = True
     pre_process = get_mammoth_moda2_pre_process_func(config)
     scheduler = StepScheduler()
+    scheduler.od_config = SimpleNamespace(diffusion_attention_schedule=None)
     requests = [
         pre_process(
             _batch(

@@ -6,7 +6,8 @@ End-to-end test for MammothModa2 text-to-image generation.
 
 Verifies that the AR->DiT pipeline produces a valid PIL image. When an
 optional golden fixture is present, the test also compares fixed pixel samples;
-the portable golden/stability oracle remains tracked in #7090.
+the portable golden/stability oracle remains tracked in #7090. Without a
+fixture this is a generation smoke test, not a pixel-parity gate.
 
 Model Hub repo id: ``bytedance-research/MammothModa2-Preview``.
 Deploy config: ``get_deploy_config_path("mammoth_moda2.yaml")`` -> ``vllm_omni/deploy/mammoth_moda2.yaml``
@@ -56,7 +57,7 @@ _E2E_PARAMS = [
         (MODEL_PATH, T2I_DEPLOY_CONFIG, {"cfg_parallel_size": 1}),
         1.0,
         "cfg1-no-cfg",
-        marks=hardware_marks(res={"cuda": "H100"}, num_cards=1),
+        marks=hardware_marks(res={"cuda": "H100", "rocm": "MI300"}, num_cards=1),
         id="cfg1-no-cfg",
     ),
     pytest.param(
@@ -247,5 +248,8 @@ def test_mammothmoda2_t2i_e2e(
         print(f"\nGolden file written to {golden_path}")
     elif golden_path.exists():
         golden = json.loads(golden_path.read_text())["pixels"]
+        assert len(sampled) == len(golden), "Golden sample count does not match"
         for i, (got, exp) in enumerate(zip(sampled, golden)):
             assert abs(got - exp) < 1e-4, f"Pixel {i} mismatch: got {got}, expected {exp}"
+    else:
+        print(f"\nNo golden fixture at {golden_path}; generation smoke only.")

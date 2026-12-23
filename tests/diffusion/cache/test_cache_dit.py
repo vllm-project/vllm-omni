@@ -73,6 +73,7 @@ def test_custom_cache_dit_enablers_are_registered_explicitly():
         "Kandinsky6TI2VAPipeline": cd_model_specific.enable_cache_for_kandinsky6,
         "Magi2Pipeline": cd_model_specific.enable_cache_for_magi2,
         "MammothModa2DiTPipeline": cd_model_specific.enable_cache_for_mammothmoda2,
+        "SenseNovaU1Pipeline": cd_model_specific.enable_cache_for_sensenova_u1,
     }
 
     with patch.dict(cd_backend.CUSTOM_DIT_ENABLERS, {}, clear=True):
@@ -102,6 +103,44 @@ def test_wan22_vace_uses_wan22_custom_cache_dit_enabler():
 )
 def test_cosmos3_aliases_use_cosmos3_custom_cache_dit_enabler(pipeline_name: str):
     assert cd_backend.CUSTOM_DIT_ENABLERS[pipeline_name] is cd_model_specific.enable_cache_for_cosmos3
+
+
+def test_sensenova_cache_dit_targets_nested_decoder_model(mocker):
+    adapter_config = CacheDiTAdapterConfig(
+        block_forward_patterns={"layers": ForwardPattern.Pattern_3},
+        has_separate_cfg=True,
+        cached_adapter_cls=cd_model_specific.SensenovaCachedAdapter,
+    )
+    decoder_model = mocker.Mock()
+    decoder_model.layers = object()
+    decoder_model._cache_dit_adapter_config = adapter_config
+    pipeline = mocker.Mock()
+    pipeline.language_model = mocker.Mock()
+    pipeline.transformer = decoder_model
+    block_adapter = mocker.Mock()
+    block_adapter.pipe = object()
+    build_block_adapter = mocker.patch(
+        "vllm_omni.diffusion.cache.cachedit.backend.BlockAdapter",
+        return_value=block_adapter,
+    )
+    refresh = mocker.Mock()
+    enable_cache = mocker.patch(
+        "vllm_omni.diffusion.cache.cachedit.model_specific.enable_cache_for_dit",
+        return_value=refresh,
+    )
+
+    result = cd_model_specific.enable_cache_for_sensenova_u1(pipeline, SAMPLE_CACHE_CONFIG)
+
+    build_block_adapter.assert_called_once()
+    adapter_kwargs = build_block_adapter.call_args.kwargs
+    assert adapter_kwargs["transformer"] is decoder_model
+    assert adapter_kwargs["blocks"] == [decoder_model.layers]
+    assert adapter_kwargs["has_separate_cfg"] is True
+    enable_kwargs = enable_cache.call_args.kwargs
+    assert enable_kwargs["block_adapter"] is block_adapter
+    assert enable_kwargs["adapter_cls"] is cd_model_specific.SensenovaCachedAdapter
+    assert result.refresh is refresh
+    assert result.targets == (block_adapter,)
 
 
 @patch("vllm_omni.diffusion.cache.cachedit.model_specific.enable_cache_for_dit")
@@ -177,10 +216,14 @@ def test_cachedit_public_api_is_explicit():
         "CacheDiTEnableResult",
         "CacheDiTConfig",
         "CacheDiTRequestSpec",
+        "ForwardPattern",
+        "QwenImage21CachedAdapter",
         "RequestScopedCacheDiTRuntime",
         "SensenovaCachedAdapter",
         "cache_summary",
+        "cached_step_count",
         "enable_cache_for_dit",
+        "is_cached",
         "set_separate_cfg",
     }
     assert not hasattr(cd_backend, "enable_cache_for_wan22")
@@ -242,7 +285,7 @@ def test_separate_wan22_custom_enabler_has_separate_cfg(mock_cache_dit, mock_blo
 
 
 @contextmanager
-def _cfg_parallel(world_size: int | None):
+def _cfg_parallel(world_size: int | None, sp_world_size: int = 1, tp_world_size: int = 1):
     """Pretend the CFG-parallel group has ``world_size`` ranks (``None``: parallel state not initialized)."""
     with (
         patch(
@@ -252,6 +295,14 @@ def _cfg_parallel(world_size: int | None):
         patch(
             "vllm_omni.diffusion.distributed.parallel_state.get_classifier_free_guidance_world_size",
             return_value=world_size or 1,
+        ),
+        patch(
+            "vllm_omni.diffusion.distributed.parallel_state.get_sequence_parallel_world_size",
+            return_value=sp_world_size,
+        ),
+        patch(
+            "vllm.distributed.get_tensor_model_parallel_world_size",
+            return_value=tp_world_size,
         ),
     ):
         yield
@@ -342,6 +393,47 @@ def test_backend_marks_pipeline_one_call_per_cfg_rank(mock_cache_dit, cfg_world_
 
     backend.disable(pipeline)
     assert pipeline._cache_dit_one_call_per_cfg_rank is False
+
+
+@pytest.mark.parametrize(
+    ("sp_world_size", "tp_world_size"),
+    [(2, 1), (1, 2), (2, 2)],
+)
+def test_backend_rejects_cfg_parallel_with_model_parallel(sp_world_size, tp_world_size):
+    """CFG shards cannot synchronize Cache-DiT decisions, so reject hybrid CFG+SP/TP."""
+    pipeline_cls = type("FakeCfgParallelPipeline", (), {})
+    pipeline = pipeline_cls()
+    pipeline.transformer = Mock()
+    enabler = Mock()
+    backend = CacheDiTBackend(DiffusionCacheConfig())
+    with (
+        patch.dict(cd_backend.backend.CUSTOM_DIT_ENABLERS, {pipeline_cls.__name__: enabler}),
+        _cfg_parallel(2, sp_world_size=sp_world_size, tp_world_size=tp_world_size),
+    ):
+        with pytest.raises(
+            ValueError,
+            match="does not support CFG parallelism combined with sequence or tensor parallelism",
+        ):
+            backend.enable(pipeline)
+    enabler.assert_not_called()
+    assert backend.enabled is False
+    assert not hasattr(pipeline, "_cache_dit_one_call_per_cfg_rank")
+    assert not hasattr(pipeline, "_cache_dit_targets")
+
+
+@patch("vllm_omni.diffusion.cache.cachedit.backend.cache_dit")
+def test_enable_cache_for_dit_rejects_cfg_parallel_with_model_parallel(mock_cache_dit):
+    """The direct helper must reject before installing Cache-DiT hooks."""
+    with (
+        _cfg_parallel(2, sp_world_size=2),
+        pytest.raises(
+            ValueError,
+            match="does not support CFG parallelism combined with sequence or tensor parallelism",
+        ),
+    ):
+        cd_backend.enable_cache_for_dit(Mock(), SAMPLE_CACHE_CONFIG, get_pipeline_transformer=lambda pipeline: Mock())
+
+    mock_cache_dit.enable_cache.assert_not_called()
 
 
 @pytest.mark.parametrize("has_transformer_2", [False, True])
@@ -747,6 +839,28 @@ def _cache_context(model: torch.nn.Module):
     return model._context_manager.get_context(model._context_names[0])
 
 
+def test_cfg_parallel_keeps_cache_decisions_within_each_branch(request: pytest.FixtureRequest):
+    """CFG ranks own different branches, so residual similarity must stay local."""
+    model = _TinyPattern3Transformer().eval()
+    pipeline = type("TinyCfgParallelPipeline", (), {})()
+    pipeline.transformer = model
+    backend = CacheDiTBackend(DiffusionCacheConfig())
+    with _cfg_parallel(2):
+        backend.enable(pipeline)
+    request.addfinalizer(lambda: backend.disable(pipeline))
+
+    assert getattr(model._context_manager, "_cfg_parallel_only", False) is True
+
+    all_reduce = Mock()
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.all_reduce", all_reduce),
+    ):
+        _run_forwards(model, 6)
+    all_reduce.assert_not_called()
+
+
 def test_set_separate_cfg_matches_step_accounting_to_forwards_per_step(request: pytest.FixtureRequest):
     """Regression test for https://github.com/vllm-project/vllm-omni/issues/8734.
 
@@ -788,6 +902,7 @@ def test_set_separate_cfg_counts_one_forward_per_step_under_cfg_parallel(request
     backend.refresh(pipeline, num_inference_steps, verbose=False)
     with _cfg_parallel(2):
         set_separate_cfg(model, True)
+        assert getattr(model._context_manager, "_cfg_parallel_only", False) is True
     _run_forwards(model, num_inference_steps)
 
     context = _cache_context(model)

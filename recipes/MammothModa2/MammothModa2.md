@@ -72,6 +72,9 @@ devices to the DiT stage (for example, `devices: "0,1"`) and pass
 `--cfg-parallel-size 2` to the shared text-to-image example. Do not configure
 `cache_backend: cache_dit` or `--cache-backend tea_cache` in this mode.
 
+For the Ascend 910B3 profile, see the separate
+[MammothModa2 NPU recipe](./MammothModa2-NPU.md).
+
 ## GPU
 
 ### Optional FP8 AR KV cache
@@ -150,8 +153,8 @@ runs a single expert.
 
 If CUDA-graph capture runs through MoE (`cudagraph_mode: FULL`, or
 `PIECEWISE` when MoE sits in a captured piece), the graph-safe path must
-record **both** experts and select per token with `torch.where` (see #9764 /
-#9851) unless a specialized FULL graph is replayed. `_is_graph_capturing()`
+record **both** experts and select per token with `torch.where` (see #9764 / #9851)
+unless a specialized FULL graph is replayed. `_is_graph_capturing()`
 is mode-agnostic: PIECEWISE does **not** avoid that dual-expert cost.
 Measured FULL overhead is ~+25% AR decode on H200 t2i **when every decode
 replays the blend graph**. That number has not been remeasured after replay

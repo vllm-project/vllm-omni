@@ -29,7 +29,10 @@ from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     DenoiseProgressMixin,
     begin_scheduled_denoise,
+    check_scheduler_sigmas,
     clear_scheduled_denoise_step_on_exit,
+    get_forward_context,
+    is_forward_context_available,
 )
 from vllm_omni.diffusion.graph import build_denoise_graph_runner, release_denoise_graphs_after_denoise
 from vllm_omni.diffusion.lora.loader import WanLoraLoaderMixin
@@ -70,7 +73,9 @@ from vllm_omni.diffusion.postprocess import interpolate_video_tensor
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.chunked_video import decode_to_mp4
+from vllm_omni.diffusion.utils.flow_matching import normalize_shift
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 from vllm_omni.platforms import current_omni_platform
 
@@ -152,7 +157,7 @@ def resolve_wan_sample_solver(req: OmniDiffusionRequest, default: str = "unipc")
     raw = extra_args.get("sample_solver", default)
     sample_solver = str(raw).strip().lower()
     if sample_solver not in WAN_SAMPLE_SOLVER_CHOICES:
-        raise ValueError(f"Invalid sample_solver={raw!r}. Expected one of: {sorted(WAN_SAMPLE_SOLVER_CHOICES)}")
+        raise OmniClientError(f"Invalid sample_solver={raw!r}. Expected one of: {sorted(WAN_SAMPLE_SOLVER_CHOICES)}")
     return sample_solver
 
 
@@ -163,9 +168,9 @@ def resolve_wan_flow_shift(req: OmniDiffusionRequest, od_config: OmniDiffusionCo
         raw_flow_shift = od_config.flow_shift if od_config.flow_shift is not None else 5.0
 
     try:
-        return float(raw_flow_shift)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid flow_shift={raw_flow_shift!r}. flow_shift must be a float.") from exc
+        return normalize_shift(raw_flow_shift, name="flow_shift")
+    except ValueError as exc:
+        raise OmniClientError(str(exc)) from exc
 
 
 def resolve_wan_boundary_ratio(
@@ -727,10 +732,22 @@ class Wan22Pipeline(
         # Checks a bound attention schedule against the actual sequence (3 steps for DMD) and returns its
         # length; None without a schedule, so unscheduled runs publish no total.
         total_steps = begin_scheduled_denoise(len(timesteps))
+        sigma_scheduled = is_forward_context_available() and bool(get_forward_context().attention_sigma_schedule)
         with self.progress_bar(total=len(timesteps)) as pbar, clear_scheduled_denoise_step_on_exit(total_steps):
             for step_idx, t in enumerate(timesteps):
                 self._current_timestep = t
-                self.record_denoise_step(step_idx, t, total_steps=total_steps)
+                self.record_denoise_step(
+                    step_idx,
+                    t,
+                    total_steps=total_steps,
+                    # DMD bypasses set_timesteps and steps its fixed timesteps with the grid
+                    # sigma nearest to each one, so publish that sigma.
+                    sigma=(
+                        self.scheduler.sigma_for_timestep(t, device="cpu").item()
+                        if self.is_dmd and sigma_scheduled
+                        else None
+                    ),
+                )
 
                 # Select model based on timestep and boundary_ratio
                 # High noise stage (t >= boundary_timestep): use transformer
@@ -985,6 +1002,7 @@ class Wan22Pipeline(
         batch: DiffusionRequestBatch,
         latents: torch.Tensor,
         num_outputs_per_prompt: int,
+        execution_facts: dict[str, Any] | None = None,
     ) -> list[DiffusionOutput]:
         if latents.ndim != 5:
             raise ValueError(f"Wan denoise expects 5-D BCTHW latents, got shape {tuple(latents.shape)}.")
@@ -999,6 +1017,7 @@ class Wan22Pipeline(
                 output=None,
                 custom_output={"latents": latents[idx * num_outputs_per_prompt : (idx + 1) * num_outputs_per_prompt]},
                 to_cpu=True,
+                execution_facts=execution_facts,
             )
             for idx in range(batch.num_reqs)
         ]
@@ -1380,6 +1399,7 @@ class Wan22Pipeline(
             current_omni_platform.synchronize()
             _t_text_enc_ms = (time.perf_counter() - _t_text_enc_start) * 1000
 
+        flow_shift = self._flow_shift
         if self.is_dmd:
             timesteps = torch.tensor(FASTWAN_DMD_TIMESTEPS, device=device, dtype=torch.float32)
         else:
@@ -1395,7 +1415,10 @@ class Wan22Pipeline(
                 self.scheduler.set_timesteps(num_steps, device=device, shift=flow_shift)
             else:
                 self.scheduler.set_timesteps(num_steps, device=device)
+                flow_shift = self._flow_shift
             timesteps = self.scheduler.timesteps
+            # Bound sigma windows read these sigmas at every step; reject unusable ones before the first forward.
+            check_scheduler_sigmas(self.scheduler.sigmas)
         self._num_timesteps = len(timesteps)
         boundary_timestep = None
         if boundary_ratio is not None:
@@ -1512,8 +1535,9 @@ class Wan22Pipeline(
         if self.expand_timesteps and latent_condition is not None:
             latents = (1 - first_frame_mask) * latent_condition + first_frame_mask * latents
 
+        execution_facts = {"flow_shift": flow_shift}
         if self.stage_role == DiffusionStageRole.DENOISE:
-            return self._denoise_outputs(req, latents, num_outputs_per_prompt)
+            return self._denoise_outputs(req, latents, num_outputs_per_prompt, execution_facts=execution_facts)
 
         if DEBUG_PERF:
             _t_decode_start = time.perf_counter()
@@ -1546,8 +1570,9 @@ class Wan22Pipeline(
                 # ranks get an empty placeholder. Emit typed media only from the
                 # owning rank and keep the placeholder on the legacy output field, so
                 # the media batch-dimension check in split_diffusion_output_by_request
-                # does not trip on every non-owner rank.
-                if decoded.dim() == 5:
+                # does not trip on every non-owner rank. Under pipeline parallelism a
+                # non-decoding stage receives None from the PP decode wrapper.
+                if decoded is not None and decoded.dim() == 5:
                     output = None
                     media = DiffusionMediaOutput(
                         video=VideoMediaOutput(
@@ -1589,6 +1614,7 @@ class Wan22Pipeline(
                 output=output,
                 media=media,
                 stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+                execution_facts=execution_facts,
             ),
             req,
             num_outputs_per_prompt=num_outputs_per_prompt,
