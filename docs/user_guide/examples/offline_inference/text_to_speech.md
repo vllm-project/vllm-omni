@@ -17,8 +17,7 @@ list of supported architectures across all modalities, see
 | --- | --- | --- | --- | --- | --- | --- |
 | VoxCPM2 | `openbmb/VoxCPM2` | single (native AR) | ✓ | — | continuation (`--ref-audio` + `--ref-text`) | 48 kHz |
 | CosyVoice3 | `FunAudioLLM/Fun-CosyVoice3-0.5B-2512` | 2 (talker + code2wav) | ✓ | ✓ (`async_chunk: true` default) | — | 22.05 kHz |
-| Chatterbox Turbo / Original | `ResembleAI/chatterbox-turbo`, `ResembleAI/chatterbox` | 2 (AR + S3Gen/HiFT) | ✓ (no transcript) | ✓ (async chunk) | English; Original CFG / exaggeration | 24 kHz |
-| Fish Audio Drama 3 | `fishaudio/drama-3` | 2 (AR + DAC codec) | ✓ | ✓ (online) | speaker and event tags; no example script | 44.1 kHz |
+| Chatterbox Original | `ResembleAI/chatterbox` | 2 (AR + S3Gen/HiFT) | ✓ (no transcript) | ✓ (async chunk) | English; CFG / exaggeration | 24 kHz |
 | Fish Speech S2 Pro | `fishaudio/s2-pro` | dual-AR | ✓ | ✓ (`--streaming`) | — | 44.1 kHz |
 | GLM-TTS | `zai-org/GLM-TTS` | 2 (AR + DiT) | ✓ (required) | ✓ | — | 24 kHz |
 | OmniVoice | `k2-fsa/OmniVoice` | 2 (gen + dec) | ✓ | — | voice design (`--instruct`), language (`--lang`) | 24 kHz |
@@ -26,7 +25,9 @@ list of supported architectures across all modalities, see
 | Voxtral TTS | `mistralai/Voxtral-4B-TTS-2603` | varies | ✓ | ✓ | voice presets (`--voice`) | 24 kHz |
 | higgs-audio v2 | `bosonai/higgs-audio-v2-generation-3B-base` (+ `k2-fsa/OmniVoice/audio_tokenizer/` codec) | 2 (talker + code2wav, DualFFN) | ✓ (`--ref-audio` + `--ref-text`) | — | — | 24 kHz |
 
-## Chatterbox Turbo and Original
+For the earlier Fish Audio deployment, see [Drama 3](#fish-audio-drama-3).
+
+## Chatterbox Original
 
 Two-stage English speech synthesis at 24 kHz, with a built-in voice or a single
 reference recording. No reference transcript is needed. Install the conditioning
@@ -166,6 +167,10 @@ python examples/offline_inference/text_to_speech/cosyvoice3/end2end.py \
 ---
 
 ## Fish Audio Drama 3
+
+On vLLM 0.34, the default profile resolves both the AR and DAC stages to Model
+Runner V2. End-to-end speech generation with this profile is unvalidated.
+The following example documents the earlier deployment.
 
 35B-total / 3B-active MoE TTS at 44.1 kHz with the same DAC codec stage as
 Fish Speech S2 Pro. There is no separate example script: build the request

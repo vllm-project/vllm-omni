@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Chatterbox speech serving through the shared TTS test client."""
+"""Chatterbox speech serving through the shared TTS test client.
+
+Ready keeps ``test_text_to_audio_001`` on ``core_model``. The real-weight
+cases are ``slow`` and run from CUDA weekly E2E.
+"""
 
 import json
 
@@ -21,17 +25,14 @@ SERVERS = [
         ),
         id=variant,
     )
-    for variant, model, deploy in (
-        ("turbo", "ResembleAI/chatterbox-turbo", "chatterbox_turbo.yaml"),
-        ("original", "ResembleAI/chatterbox", "chatterbox.yaml"),
-    )
+    for variant, model, deploy in (("original", "ResembleAI/chatterbox", "chatterbox.yaml"),)
 ]
 
 
 @pytest.mark.core_model
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVERS, indirect=True)
 def test_text_to_audio_001(omni_server, online_client):
     """The built-in voice works without reference encoders or a transcript."""
@@ -40,9 +41,9 @@ def test_text_to_audio_001(omni_server, online_client):
     )
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVERS, indirect=True)
 @pytest.mark.parametrize("response_format", ["wav", "pcm"])
 def test_streaming_concurrent_audio(omni_server, online_client, response_format):
@@ -58,7 +59,7 @@ def test_streaming_concurrent_audio(omni_server, online_client, response_format)
             # to 2.32 dB (30 seeds, mean 1.66) and upstream Original -1.20 to
             # -0.25 dB (seeds 0/42/123); all four streams must clear the floor,
             # so it sits below each range. PCM content is checked separately.
-            "min_hnr_db": -3.0 if omni_server.model == "ResembleAI/chatterbox" else -1.0,
+            "min_hnr_db": -3.0,
             "transcript_pcm_sample_rate": 24000,
             # whisper-small heard "perfect" as "Herfit" in one of these streams
             # (similarity 0.888) where large-v3 transcribes the same clip
@@ -70,9 +71,9 @@ def test_streaming_concurrent_audio(omni_server, online_client, response_format)
     )
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVERS, indirect=True)
 def test_reference_voice_without_transcript(omni_server, online_client):
     online_client.send_audio_speech_request(
@@ -87,9 +88,9 @@ def test_reference_voice_without_transcript(omni_server, online_client):
     )
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVERS, indirect=True)
 def test_sentence_streaming_websocket(omni_server):
     """The shared WebSocket frontend splits the text into sentences and streams PCM for each."""

@@ -177,6 +177,12 @@ class OmniEngineCoreOutput(EngineCoreOutput):
     is_coalesced: bool = False
     # A request's serialized stage payload; this is only used for run requests
     stage_payload: bytes | None = None
+    # Serialized per-step capture payload; ``stage_payload`` is owned by the
+    # run-request return path, so capture gets its own carrier.
+    action_capture_payload: bytes | None = None
+    # True when this delivery's step sampled a unit. False means the producer
+    # sampled nothing, so a missing payload is not a transit loss.
+    action_capture_expected: bool = False
     # Duplex session stats (RFC #8325): [epoch, seq, start_ns, duration_ns] step
     # spans of measured duplex chunks, the producing step's chunk last.
     stage_work: list[list[int]] | None = None
@@ -184,6 +190,8 @@ class OmniEngineCoreOutput(EngineCoreOutput):
     # onto processed outputs so sentence-TTS park can tell leftover 2150 from
     # the next utterance. Not the chunk-transfer adapter watermark.
     segment_generation: int | None = None
+    # An upstream stage explicitly completed this request without a model step.
+    skip_generation: bool = False
 
 
 class OmniEngineCoreOutputs(EngineCoreOutputs):

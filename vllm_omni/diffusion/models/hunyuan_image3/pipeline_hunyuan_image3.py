@@ -47,6 +47,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniTextPrompt
 from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import Siglip2VisionTransformer
+from vllm_omni.platforms import current_omni_platform
 
 from . import request_layout as request_layout_utils
 from .hunyuan_image3_tokenizer import TokenizerEncodeOutput, TokenizerWrapper
@@ -396,6 +397,7 @@ class HunyuanImage3Pipeline(
     _dit_modules: ClassVar[list[str]] = ["model"]
     _encoder_modules: ClassVar[list[str]] = ["vision_model"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+    vae_autocast_dtype: ClassVar[torch.dtype] = torch.float16
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -418,6 +420,9 @@ class HunyuanImage3Pipeline(
     ]
 
     def __init__(self, od_config: OmniDiffusionConfig, backbone_meta: bool = False) -> None:
+        vae_cudnn_benchmark = od_config.additional_config.get("vae_cudnn_benchmark", False)
+        if not isinstance(vae_cudnn_benchmark, bool):
+            raise ValueError("vae_cudnn_benchmark must be a boolean")
         self.hf_config = get_config(od_config.model, trust_remote_code=True, revision=od_config.revision)
         self.hf_config.cfg_distilled = _config_flag(self.hf_config, "cfg_distilled")
         self.hf_config.use_meanflow = _config_flag(self.hf_config, "use_meanflow")
@@ -470,6 +475,12 @@ class HunyuanImage3Pipeline(
 
         self.vae = DistributedAutoencoderKLHunyuan.from_config(self.hf_config.vae)
         self.vae.use_spatial_tiling = self.od_config.vae_use_tiling
+        if current_omni_platform.is_cuda():
+            from .layers.nvidia.autoencoder_blocks import ResnetBlock
+
+            for block in self.vae.modules():
+                if isinstance(block, ResnetBlock):
+                    block.cudnn_benchmark = vae_cudnn_benchmark
         self._pipeline = None
         self._tkwrapper = TokenizerWrapper(od_config.model, revision=od_config.revision)
         self.image_processor = HunyuanImage3ImageProcessor(self.hf_config)
@@ -1178,7 +1189,7 @@ class HunyuanImage3Pipeline(
         if image.ndim != 5:
             raise ValueError(f"Expected image tensor with 3/4/5 dims, got shape {tuple(image.shape)}.")
 
-        with torch.autocast(device_type=self.model.device.type, dtype=torch.float16, enabled=True):
+        with torch.autocast(device_type=self.model.device.type, dtype=self.vae_autocast_dtype, enabled=True):
             vae_encode_result = self.vae.encode(image)
             if isinstance(vae_encode_result, torch.Tensor):
                 latents = vae_encode_result
@@ -2515,7 +2526,13 @@ class HunyuanImage3Pipeline(
         sigma = None
         if get_forward_context().attention_sigma_schedule:
             sigma = denoise_sigma(state.step_index, scheduler.sigmas)
-        return request_denoise_progress(state.step_index, state.total_steps, timestep, sigma=sigma)
+        return request_denoise_progress(
+            state.step_index,
+            state.total_steps,
+            timestep,
+            sigma=sigma,
+            attention_schedule_trace=state.attention_schedule_trace,
+        )
 
     def step_scheduler(
         self,
@@ -2559,7 +2576,7 @@ class HunyuanImage3Pipeline(
         if hasattr(self.vae, "ffactor_temporal"):
             latents = latents.unsqueeze(2)
 
-        with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=True):
+        with torch.autocast(device_type=self.device.type, dtype=self.vae_autocast_dtype, enabled=True):
             image = self.vae.decode(latents, return_dict=False, generator=generator)[0]
         if hasattr(self.vae, "ffactor_temporal"):
             assert image.shape[2] == 1, "image should have shape [B, C, T, H, W] and T should be 1"

@@ -19,8 +19,9 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from vllm_omni.entrypoints.openai import serving_speech_stream as streaming_speech_module
+from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest, StreamingSpeechSessionConfig
-from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech, _create_wav_header
+from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
 from vllm_omni.entrypoints.openai.tts_adapters.base import TTSModelAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
@@ -1400,7 +1401,7 @@ class TestStreamingSpeechWebSocket:
                 assert start["sample_rate"] == 48000
                 assert start["channels"] == 2
 
-                header = _create_wav_header(sample_rate=48000, num_channels=2, bits_per_sample=16)
+                header = create_wav_header(sample_rate=48000, num_channels=2, bits_per_sample=16)
                 binary_stream = bytearray()
                 while True:
                     message = ws.receive()
@@ -2242,6 +2243,29 @@ class TestSessionConfigRestParameters:
             "stream_audio",
         }
 
+    def test_session_seeded_isolation_forwards_to_speech_request(self):
+        config = StreamingSpeechSessionConfig(seed=42, seeded_isolation=True)
+        request = OmniStreamingSpeechHandler._speech_request(config, "Hello.")
+        assert request.seed == 42
+        assert request.seeded_isolation is True
+
+    def test_session_seeded_isolation_forwards_to_incremental_request(self):
+        config = StreamingSpeechSessionConfig(
+            seed=7,
+            seeded_isolation=True,
+            text_input_mode="commitment",
+            model_input_mode="incremental",
+            stream_audio=True,
+            response_format="pcm",
+        )
+        request = OmniStreamingSpeechHandler._incremental_request(config, "Hello.")
+        assert request.seed == 7
+        assert request.seeded_isolation is True
+
+    def test_session_seeded_isolation_requires_a_seed(self):
+        with pytest.raises(ValidationError, match="seeded_isolation requires a seed"):
+            StreamingSpeechSessionConfig.model_validate({"seeded_isolation": True})
+
     def test_every_shared_field_is_forwarded(self):
         config = StreamingSpeechSessionConfig()
         request = OmniStreamingSpeechHandler._speech_request(config, "Hello.")
@@ -2310,7 +2334,7 @@ class TestSessionConfigRestParameters:
         assert target_rates == [8000]
         assert start["sample_rate"] == 8000
         if response_format == "wav":
-            assert audio.startswith(_create_wav_header(sample_rate=8000, num_channels=1, bits_per_sample=16))
+            assert audio.startswith(create_wav_header(sample_rate=8000, num_channels=1, bits_per_sample=16))
         assert speech_service._prepare_speech_generation.await_args.args[0].sample_rate == 8000
 
     def test_word_timestamps_stream_uses_requested_sample_rate(self, mocker: MockerFixture):

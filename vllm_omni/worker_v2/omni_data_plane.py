@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_qwen3_omni_resumable
+from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.core.sched.output import OmniChunkCommit
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, unflatten_payload
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
@@ -153,9 +153,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             if self._async_chunk
             else should_accumulate_full_payload_output(model_config, self._custom_process_func)
         )
-        self._native_resumable = uses_native_qwen3_omni_resumable(model_config)
+        self._native_resumable = uses_native_resumable_speech(model_config)
         spec_config = getattr(vllm_config, "speculative_config", None)
-        self.uses_dflash = spec_config is not None and spec_config.use_dflash()
+        self.uses_dflash = spec_config is not None and spec_config.method == "dflash"
         self._pending_streaming_prefills: dict[str, Any] = {}
         self._paused_chunk_receivers: set[str] = set()
         self._chunk_receiver_handles: dict[str, Any] = {}
@@ -403,6 +403,25 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 segment_generation=segment_generation,
             )
 
+    def reset_request_checkpoint(self, req_id: str, target_tokens: int) -> None:
+        """Align native resumable tracking after a hybrid checkpoint rollback.
+
+        Drops any uncommitted draft payloads for ``req_id`` and rewinds
+        ``num_computed_tokens`` to ``target_tokens`` so subsequent prefills
+        continue cleanly from the restored boundary.
+        """
+        with self._native_output_lock:
+            pending = self._uncommitted_payloads.get(req_id)
+            if pending is not None:
+                while pending:
+                    pending.popleft()
+                    self._release_output_reservation(req_id)
+            self._native_terminal_pending.discard(req_id)
+            state = self._native_requests.get(req_id)
+            if state is not None:
+                state.num_computed_tokens = int(target_tokens)
+                state.output_token_ids.clear()
+
     def commit_resumable_outputs(self, commits: list[OmniChunkCommit]) -> None:
         """Deliver pending spans in scheduler order, before registering the next prompt."""
         self._raise_output_error()
@@ -480,6 +499,26 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         """Emit terminal markers only after all deferred outputs are enqueued."""
         self._raise_output_error()
         with self._native_output_lock:
+            skipped = []
+            for req_id in req_ids - self._native_requests.keys():
+                payload = self.get_local_stage_payload(req_id)
+                if payload is None or not self._payload_finished(payload):
+                    continue
+                if payload["meta"].get("skip_generation") is True:
+                    skipped.append(req_id)
+            relayed = 0
+            if skipped:
+                if self._can_send and self._omni_connector is not None and self.is_data_transfer_rank():
+                    entries = [
+                        (
+                            SimpleNamespace(req_id=rid, additional_information=None),
+                            {"meta": {"finished": torch.tensor(True), "skip_generation": True}},
+                        )
+                        for rid in skipped
+                    ]
+                    with self._native_send_lock:
+                        relayed = self._publish_chunk_cohort(entries, wait_for_delivery=True)
+                self._cleanup_finished_entries(skipped)
             if getattr(self, "_native_resumable", False) and self._can_send:
                 for req_id in req_ids - self._native_requests.keys():
                     handle = self._chunk_receiver_handles.get(req_id)
@@ -492,7 +531,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                             prompt_token_ids=[],
                         )
             self._native_terminal_pending.update(req_id for req_id in req_ids if req_id in self._native_requests)
-            return self._emit_ready_terminals()
+            return relayed + self._emit_ready_terminals()
 
     def abort_requests(self, req_ids: set[str]) -> int:
         """Cancel deferred outputs and terminate each live request once."""
@@ -675,6 +714,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 embed = accumulated.get("embed")
                 if isinstance(embed, dict):
                     embed.pop("decode", None)
+                    embed.pop("decode_projection_keys", None)
                     embed.pop("decode_token_start", None)
                     embed.pop("decode_token_end", None)
                 hidden_states = accumulated.get("hidden_states")
@@ -730,6 +770,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         }
         entries: list[tuple[Any, Any | None]] = []
         finished_req_ids: list[str] = []
+        builder = getattr(self, "_custom_process_func", None)
+        token_only_producer = bool(getattr(builder, "_requires_full_token_history", False))
+        defer = getattr(builder, "_defer_frame", None)
         for req_id in dict.fromkeys([*req_ids, *sorted(terminal_req_ids)]):
             state = self._native_requests.get(req_id)
             if state is None:
@@ -771,10 +814,16 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 self._drop_full_payload_token_end(req_id)
                 payload = self._materialize_full_payload_entry(accumulated)[0] if accumulated is not None else None
             if self._async_chunk and isinstance(payload, dict):
+                if (
+                    defer is not None
+                    and not state.finished
+                    and not state.resumable
+                    and not perf_chunks
+                    and not self._native_send_lock.locked()
+                    and defer(self, state.external_req_id, payload)
+                ):
+                    continue
                 payload = unflatten_payload(payload)
-            token_only_producer = bool(
-                getattr(getattr(self, "_custom_process_func", None), "_requires_full_token_history", False)
-            )
             if payload is None and not state.finished and not token_only_producer:
                 continue
             include_token_history = bool(
