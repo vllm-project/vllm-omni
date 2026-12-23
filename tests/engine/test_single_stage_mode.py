@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import os
 import socket
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
+import msgspec
 import pytest
+import zmq
 from pytest_mock import MockerFixture
 from vllm.v1.engine.utils import EngineZmqAddresses
 
@@ -25,6 +29,7 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.engine import stage_engine_startup as startup
 from vllm_omni.engine.arg_utils import FRONTEND_ONLY_ID_FILTER
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
@@ -1896,8 +1901,6 @@ class TestLaunchOmniCoreEngines:
 
 
 def test_init_gpu_uuids_preserves_mig_instance(mocker):
-    from vllm_omni.engine import stage_engine_startup as startup
-
     mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
     instance = "MIG-9a02e946-cc58-5170-8f81-054dc1432a52"
     pc = SimpleNamespace(data_parallel_size_local=1, data_parallel_size=2, local_world_size=1)
@@ -1906,8 +1909,6 @@ def test_init_gpu_uuids_preserves_mig_instance(mocker):
 
 @pytest.mark.parametrize("devices", [None, "1"])
 def test_ray_admission_does_not_infer_worker_gpus_from_driver(mocker, devices):
-    from vllm_omni.engine import stage_engine_startup as startup
-
     mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
     resolve = mocker.patch("vllm_omni.engine.cuda_mps.physical_gpu_uuid", side_effect=AssertionError("driver lookup"))
     pc = SimpleNamespace(use_ray=True, data_parallel_size_local=1, local_world_size=16)
@@ -1923,113 +1924,7 @@ def test_ray_admission_does_not_infer_worker_gpus_from_driver(mocker, devices):
         pytest.fail("admitted after an unconfirmed Ray launch")
 
 
-@pytest.mark.parametrize(
-    ("devices", "env_device"),
-    [("1", None), (None, "4"), ("1", "7")],
-    ids=["devices", "env-only", "devices-override-env"],
-)
-def test_shared_gpu_waits_for_ready_while_disjoint_gpu_starts(mocker, monkeypatch, devices, env_device):
-    """Exercise the registration payload and the upstream HELLO/INIT/READY protocol."""
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
-    import msgspec
-    import zmq
-    from vllm.utils.network_utils import get_open_port
-
-    from vllm_omni.engine import stage_engine_startup as startup
-
-    master = OmniMasterServer("127.0.0.1", get_open_port(), [1, 2])
-    runtime = DistStageRuntime(
-        stage_configs=[],
-        model="test",
-        config_path=None,
-        stage_init_timeout=5,
-        async_chunk=False,
-        single_stage_id_filter=0,
-        omni_master_address=master.address,
-        omni_master_port=master.port,
-    )
-    runtime._omni_master_server = master
-    pc = SimpleNamespace(
-        local_world_size=1,
-        data_parallel_size=1,
-        data_parallel_size_local=1,
-        data_parallel_rank=0,
-        data_parallel_hybrid_lb=False,
-        data_parallel_external_lb=False,
-    )
-    config = SimpleNamespace(parallel_config=pc, cache_config=None)
-    mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
-    mocker.patch(
-        "vllm_omni.engine.cuda_mps.physical_gpu_uuid", side_effect=lambda d: {"4": "GPU-A", "7": "GPU-B"}.get(d, d)
-    )
-    manager = mocker.patch("vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager")
-    mocker.patch.object(StageEngineCoreClientBase, "make_async_mp_client")
-    entered = threading.Event()
-    release = threading.Event()
-
-    def local_init(*args, **kwargs):
-        entered.set()
-        assert release.wait(8)
-
-    mocker.patch.object(StageRuntime, "_initialize_local_llm_replica", side_effect=local_init)
-    runtime._init_visible_devices_baseline = "7,4"
-    local = _make_llm_plan(0, stage_id=0, launch_mode="local", vllm_config=config).replicas[0]
-    env = {startup.current_omni_platform.device_control_env_var: env_device} if env_device is not None else {}
-    local.metadata.runtime_cfg = SimpleNamespace(devices=devices, env=env)
-    master.start()
-    sockets = {}
-    ctx = zmq.Context()
-    pool = ThreadPoolExecutor(3)
-    peers = {}
-    try:
-        first = pool.submit(runtime._initialize_local_llm_replica, local, 5)
-        assert entered.wait(3)
-        for sid, device in ((2, "GPU-A"), (1, "7")):
-            monkeypatch.setenv(startup.current_omni_platform.device_control_env_var, device)
-            startup.launch_headless_llm_replica(
-                vllm_config=config,
-                executor_class=object,
-                log_stats=False,
-                omni_master_address=master.address,
-                omni_master_port=master.port,
-                stage_id=sid,
-                stage_config={"stage_id": sid},
-                stage_init_timeout=600,
-            )
-            assert manager.call_args.kwargs["omni_handshake_timeout_s"] == 600
-            sock = sockets[sid] = ctx.socket(zmq.DEALER)
-            sock.setsockopt(zmq.IDENTITY, b"\0\0")
-            sock.connect(manager.call_args.kwargs["handshake_address"])
-            sock.send(msgspec.msgpack.encode(dict(status="HELLO", local=False, headless=True)))
-            plan = _make_llm_plan(sid, stage_id=sid, launch_mode="remote", vllm_config=config).replicas[0]
-            peers[sid] = pool.submit(runtime._initialize_remote_replica, plan, 5)
-        assert sockets[1].poll(3000)
-        assert sockets[1].recv()
-        ready = msgspec.msgpack.encode(dict(status="READY", local=False, headless=True))
-        sockets[1].send(ready)
-        peers[1].result(timeout=3)
-        assert not sockets[2].poll(200)
-        release.set()
-        first.result(timeout=3)
-        assert sockets[2].poll(3000)
-        assert sockets[2].recv()
-        sockets[2].send(ready)
-        peers[2].result(timeout=3)
-        assert not runtime._initializing_gpus
-    finally:
-        release.set()
-        for sid, sock in sockets.items():
-            if sid in peers and not peers[sid].done():
-                sock.send(msgspec.msgpack.encode(dict(status="READY", local=False, headless=True)))
-            sock.close(linger=500)
-        pool.shutdown(wait=False)
-        ctx.term()
-        master.stop()
-
-
-def _gpu_runtime(timeout=0):
+def _gpu_runtime(timeout=0, port=26000):
     return DistStageRuntime(
         stage_configs=[],
         model="test",
@@ -2038,159 +1933,212 @@ def _gpu_runtime(timeout=0):
         async_chunk=False,
         single_stage_id_filter=0,
         omni_master_address="127.0.0.1",
-        omni_master_port=26000,
+        omni_master_port=port,
     )
 
 
-@pytest.mark.parametrize("outcome", ["ready", "missing-ready", "follower-expired", "stale-leader"])
-def test_multi_node_waits_for_follower_gpu_before_init(mocker, monkeypatch, outcome):
-    """The follower shares GPU-B with another stage. Only the leader gets a route."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    import msgspec
-    import zmq
-    from vllm.utils.network_utils import get_open_port
-
-    from vllm_omni.engine import stage_engine_startup as startup
-
-    runtime = _gpu_runtime(timeout=2)
-    master = OmniMasterServer("127.0.0.1", get_open_port(), [1], on_mp_join=runtime._join_mp_group)
-    runtime._omni_master_server = master
+def _gpu_config(**parallel):
     pc = SimpleNamespace(
+        local_world_size=1,
         data_parallel_size=1,
         data_parallel_size_local=1,
         data_parallel_rank=0,
-        local_world_size=1,
         data_parallel_hybrid_lb=False,
         data_parallel_external_lb=False,
-        nnodes_within_dp=2,
-        master_addr="leader",
-        master_port=29501,
-        node_rank_within_dp=0,
+        **parallel,
     )
-    config = SimpleNamespace(parallel_config=pc, cache_config=None)
-    plan = _make_llm_plan(1, stage_id=1, launch_mode="remote", vllm_config=config).replicas[0]
-    mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
-    mocker.patch("vllm_omni.engine.cuda_mps.physical_gpu_uuid", side_effect=lambda d: d)
-    manager = mocker.patch("vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager")
+    return SimpleNamespace(parallel_config=pc, cache_config=None)
+
+
+def _handshake(status):
+    return msgspec.msgpack.encode(dict(status=status, local=False, headless=True))
+
+
+@contextmanager
+def _gpu_head(mocker, monkeypatch, timeout, stages=(1,)):
+    """Run the real registration server and connect simulated EngineCores."""
+    from vllm.utils.network_utils import get_open_port
+
+    port = get_open_port()
+    runtime = _gpu_runtime(timeout, port)
+    master = OmniMasterServer("127.0.0.1", port, list(stages), on_mp_join=runtime._join_mp_group)
+    runtime._omni_master_server = master
     mocker.patch.object(StageEngineCoreClientBase, "make_async_mp_client")
     monkeypatch.setattr(startup, "_POLL_PERIOD_MS", 50)
-    key = startup.current_omni_platform.device_control_env_var
-    monkeypatch.setenv(key, "GPU-A")
+    ctx = zmq.Context()
+
+    def connect(address, status="HELLO"):
+        sock = ctx.socket(zmq.DEALER)
+        sock.setsockopt(zmq.IDENTITY, bytes(2))
+        sock.connect(address)
+        sock.send(_handshake(status))
+        return sock
+
     master.start()
     try:
+        with ThreadPoolExecutor(3) as pool:
+            yield runtime, master, pool, connect
+    finally:
+        ctx.destroy(linger=0)
+        master.stop()
 
-        def launch(deployment_id):
-            startup.launch_headless_llm_replica(
-                vllm_config=config,
-                executor_class=object,
-                log_stats=False,
-                omni_master_address=master.address,
-                omni_master_port=master.port,
-                stage_id=1,
-                stage_config={"stage_id": 1},
-                expected_deployment_id=deployment_id,
-            )
 
-        if outcome == "stale-leader":
+@pytest.fixture
+def headless_manager(mocker):
+    mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
+    mocker.patch(
+        "vllm_omni.engine.cuda_mps.physical_gpu_uuid", side_effect=lambda d: {"4": "GPU-A", "7": "GPU-B"}.get(d, d)
+    )
+    return mocker.patch("vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager")
+
+
+def _launch_headless(master, manager, config, stage_id, deployment_id=None):
+    startup.launch_headless_llm_replica(
+        vllm_config=config,
+        executor_class=object,
+        log_stats=False,
+        omni_master_address=master.address,
+        omni_master_port=master.port,
+        stage_id=stage_id,
+        stage_config={"stage_id": stage_id},
+        stage_init_timeout=600,
+        expected_deployment_id=deployment_id,
+    )
+    assert manager.call_args.kwargs["omni_handshake_timeout_s"] == 600
+    assert manager.call_args.kwargs["omni_replica_base_id"] == 0
+    return manager.call_args.kwargs["handshake_address"]
+
+
+@pytest.mark.parametrize(
+    ("devices", "env_device"),
+    [("1", None), (None, "4"), ("1", "7")],
+    ids=["devices", "env-only", "devices-override-env"],
+)
+def test_shared_gpu_waits_for_ready_while_disjoint_gpu_starts(
+    mocker, monkeypatch, headless_manager, devices, env_device
+):
+    config = _gpu_config()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def local_init(*args, **kwargs):
+        entered.set()
+        assert release.wait(8)
+
+    mocker.patch.object(StageRuntime, "_initialize_local_llm_replica", side_effect=local_init)
+    key = startup.current_omni_platform.device_control_env_var
+    local = _make_llm_plan(0, stage_id=0, launch_mode="local", vllm_config=config).replicas[0]
+    local.metadata.runtime_cfg = SimpleNamespace(devices=devices, env={key: env_device} if env_device else {})
+
+    with _gpu_head(mocker, monkeypatch, timeout=5, stages=(1, 2)) as (runtime, master, pool, connect):
+        runtime._init_visible_devices_baseline = "7,4"
+
+        def remote(sid, device):
+            monkeypatch.setenv(key, device)
+            sock = connect(_launch_headless(master, headless_manager, config, sid))
+            plan = _make_llm_plan(sid, stage_id=sid, launch_mode="remote", vllm_config=config).replicas[0]
+            return sock, pool.submit(runtime._initialize_remote_replica, plan, 5)
+
+        first = pool.submit(runtime._initialize_local_llm_replica, local, 5)
+        try:
+            assert entered.wait(3)
+            shared, queued = remote(2, "GPU-A")
+            other, parallel = remote(1, "7")
+            assert other.poll(3000) and other.recv()
+            other.send(_handshake("READY"))
+            parallel.result(timeout=3)
+            assert not shared.poll(200)
+        finally:
+            release.set()
+        first.result(timeout=3)
+        assert shared.poll(3000) and shared.recv()
+        shared.send(_handshake("READY"))
+        queued.result(timeout=3)
+        assert not runtime._initializing_gpus
+
+
+@pytest.mark.parametrize("outcome", ["ready", "missing-ready", "follower-expired"])
+def test_multi_node_waits_for_follower_gpu_before_init(mocker, monkeypatch, headless_manager, outcome):
+    """The follower shares GPU-B with another stage. Only the leader gets a route."""
+    config = _gpu_config(nnodes_within_dp=2, master_addr="leader", master_port=29501, node_rank_within_dp=0)
+    plan = _make_llm_plan(1, stage_id=1, launch_mode="remote", vllm_config=config).replicas[0]
+    key = startup.current_omni_platform.device_control_env_var
+    monkeypatch.setenv(key, "GPU-A")
+    with _gpu_head(mocker, monkeypatch, timeout=2) as (runtime, master, pool, connect):
+        if outcome == "ready":
             with pytest.raises(RuntimeError, match="deployment id changed"):
-                launch("previous-deployment")
-            manager.assert_not_called()
+                _launch_headless(master, headless_manager, config, 1, "previous-deployment")
+            headless_manager.assert_not_called()
             assert not master._stage_config_events[1, 0].is_set()
             assert master.get_allocation(1, 0).mp_group is None
-        launch(master.deployment_id)
-        assert manager.call_args.kwargs["omni_replica_base_id"] == 0
-        with zmq.Context() as ctx, ctx.socket(zmq.DEALER) as sock, ThreadPoolExecutor(2) as pool:
-            sock.setsockopt(zmq.IDENTITY, bytes(2))
-            sock.setsockopt(zmq.LINGER, 0)
-            sock.connect(manager.call_args.kwargs["handshake_address"])
-            sock.send(msgspec.msgpack.encode(dict(status="HELLO", local=False, headless=True)))
-            with runtime._reserve_init_gpus(("GPU-B",)):
-                leader = pool.submit(runtime._initialize_remote_replica, plan, 2)
-                assert not sock.poll(300), "leader must wait for all node reports"
-                monkeypatch.setenv(key, "GPU-B")
-                follower = pool.submit(
-                    startup.wait_for_mp_admission,
-                    master.address,
-                    master.port,
-                    master.deployment_id,
-                    1,
-                    SimpleNamespace(**(vars(pc) | {"node_rank_within_dp": 1})),
-                    0.5 if outcome == "follower-expired" else 2,
-                )
-                if outcome == "follower-expired":
-                    with pytest.raises(TimeoutError, match="MP admission"):
-                        follower.result(timeout=1)
-                    assert next(iter(runtime._mp_groups.values())).followers
-                else:
-                    assert not sock.poll(300)
-                    assert not follower.done()
+        sock = connect(_launch_headless(master, headless_manager, config, 1, master.deployment_id))
+        with runtime._reserve_init_gpus(("GPU-B",)):
+            leader = pool.submit(runtime._initialize_remote_replica, plan, 2)
+            assert not sock.poll(300), "leader must wait for all node reports"
+            monkeypatch.setenv(key, "GPU-B")
+            follower = pool.submit(
+                startup.wait_for_mp_admission,
+                master.address,
+                master.port,
+                master.deployment_id,
+                1,
+                SimpleNamespace(**(vars(config.parallel_config) | {"node_rank_within_dp": 1})),
+                0.5 if outcome == "follower-expired" else 2,
+            )
             if outcome == "follower-expired":
-                with pytest.raises(TimeoutError):
-                    leader.result(timeout=3)
-                assert not sock.poll(100), "an expired follower cannot participate in startup"
-                assert not runtime._mp_groups
-                assert not runtime._unconfirmed_gpus
-                with runtime._reserve_init_gpus(("GPU-A", "GPU-B")):
-                    assert runtime._initializing_gpus == {"GPU-A", "GPU-B"}
-                return
-            assert sock.poll(1500)
-            assert sock.recv()
+                with pytest.raises(TimeoutError, match="MP admission"):
+                    follower.result(timeout=1)
+                assert next(iter(runtime._mp_groups.values())).followers
+            else:
+                assert not sock.poll(300)
+                assert not follower.done()
+        if outcome == "follower-expired":
+            with pytest.raises(TimeoutError, match="followers to collect admission"):
+                leader.result(timeout=3)
+            assert not sock.poll(100)
+            with runtime._reserve_init_gpus(("GPU-A", "GPU-B")):
+                assert runtime._initializing_gpus == {"GPU-A", "GPU-B"}
+        else:
+            assert sock.poll(1500) and sock.recv()
             follower.result(timeout=2)
             assert runtime._initializing_gpus == {"GPU-A", "GPU-B"}
             assert set(master._stage_routes) == {(1, 0)}
             if outcome == "missing-ready":
                 with pytest.raises(TimeoutError, match="READY"):
                     leader.result(timeout=3)
-                assert runtime._unconfirmed_gpus == {"GPU-A", "GPU-B"}
             else:
-                sock.send(msgspec.msgpack.encode(dict(status="READY", local=False, headless=True)))
+                sock.send(_handshake("READY"))
                 leader.result(timeout=2)
-                assert not runtime._unconfirmed_gpus
-            assert not runtime._initializing_gpus
-            assert not runtime._mp_groups
-    finally:
-        master.stop()
+        assert runtime._unconfirmed_gpus == ({"GPU-A", "GPU-B"} if outcome == "missing-ready" else set())
+        assert not runtime._initializing_gpus
+        assert not runtime._mp_groups
 
 
 def test_mp_missing_follower_releases_group_for_retry():
-    from vllm_omni.engine.stage_engine_startup import MPGroup, MPJoin
-
-    group = MPGroup(0, "leader", 29501, 2)
+    group = startup.MPGroup(0, "leader", 29501, 2)
     runtime = _gpu_runtime()
     with pytest.raises(TimeoutError, match="followers"), runtime._reserve_init_gpus(("GPU-A",), group):
         pytest.fail("admitted without follower")
     assert not runtime._mp_groups
     assert not runtime._unconfirmed_gpus
-    assert runtime._join_mp_group(MPJoin(group, 1, ("GPU-B",), joined=True), b"old") == "rejected"
+    assert runtime._join_mp_group(startup.MPJoin(group, 1, ("GPU-B",), joined=True), b"old") == "rejected"
     with runtime._reserve_init_gpus(("GPU-A",)):
         assert runtime._initializing_gpus == {"GPU-A"}
 
 
-@pytest.mark.parametrize("outcome", ["leader-failed", "cancel", "partial-grant"])
+@pytest.mark.parametrize("outcome", ["leader-failed", "cancel", "partial-cancel", "partial-timeout"])
 def test_local_mp_leader_waits_for_follower_and_cleans_up(mocker, outcome):
-    from concurrent.futures import ThreadPoolExecutor
-
-    from vllm_omni.engine import stage_engine_startup as startup
-
-    runtime = _gpu_runtime(timeout=5)
-    nodes = 3 if outcome == "partial-grant" else 2
-    pc = SimpleNamespace(
-        local_world_size=1,
-        data_parallel_size_local=1,
-        nnodes_within_dp=nodes,
-        master_addr="leader",
-        master_port=29501,
-    )
-    plan = _make_llm_plan(0, stage_id=0, launch_mode="local", vllm_config=SimpleNamespace(parallel_config=pc)).replicas[
-        0
-    ]
+    nodes = 3 if outcome.startswith("partial-") else 2
+    runtime = _gpu_runtime(timeout=1 if outcome == "partial-timeout" else 5)
+    config = _gpu_config(nnodes_within_dp=nodes, master_addr="leader", master_port=29501)
+    plan = _make_llm_plan(0, stage_id=0, launch_mode="local", vllm_config=config).replicas[0]
     mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
     mocker.patch("vllm_omni.engine.cuda_mps.physical_gpu_uuid", return_value="GPU-A")
     group = startup.MPGroup(0, "leader", 29501, nodes)
     join = startup.MPJoin(group, 1, ("GPU-B",))
 
     def launch(*args, **kwargs):
+        assert outcome == "leader-failed", "leader started without all follower grants"
         assert runtime._initializing_gpus == {"GPU-A", "GPU-B"}
         assert runtime._join_mp_group(join, b"other") == "rejected"
         raise RuntimeError("leader failed before HELLO")
@@ -2200,28 +2148,26 @@ def test_local_mp_leader_waits_for_follower_and_cleans_up(mocker, outcome):
         with runtime._init_condition:
             future = pool.submit(runtime._initialize_local_llm_replica, plan, 5)
             assert runtime._init_condition.wait_for(lambda: group in runtime._mp_groups, timeout=1)
-            if outcome == "cancel":
-                runtime.cancel_initialization()
-            else:
+            if outcome != "cancel":
                 assert runtime._join_mp_group(join, b"worker") == "joined"
                 if nodes == 3:
                     second = startup.MPJoin(group, 2, ("GPU-C",))
                     assert runtime._join_mp_group(second, b"other") == "joined"
                 assert runtime._init_condition.wait_for(lambda: runtime._mp_groups[group].admitted, timeout=1)
                 assert runtime._join_mp_group(join, b"worker") == "admitted"
-                if nodes == 3:
-                    runtime.cancel_initialization()
-        with pytest.raises(RuntimeError, match="leader failed" if outcome == "leader-failed" else "cancelled"):
-            future.result(timeout=2)
+                if outcome == "partial-timeout":
+                    assert runtime._join_mp_group(join, b"worker") == "admitted"
+            if outcome in ("cancel", "partial-cancel"):
+                runtime.cancel_initialization()
+        if outcome == "partial-timeout":
+            with pytest.raises(TimeoutError, match="followers to collect admission"):
+                future.result(timeout=3)
+        else:
+            with pytest.raises(RuntimeError, match="leader failed" if outcome == "leader-failed" else "cancelled"):
+                future.result(timeout=2)
     assert local.call_count == int(outcome == "leader-failed")
-    assert (
-        runtime._unconfirmed_gpus
-        == {
-            "leader-failed": {"GPU-A", "GPU-B"},
-            "cancel": set(),
-            "partial-grant": {"GPU-A", "GPU-B", "GPU-C"},
-        }[outcome]
-    )
+    devices = {"GPU-A", "GPU-B", "GPU-C"} if nodes == 3 else {"GPU-A", "GPU-B"}
+    assert runtime._unconfirmed_gpus == (set() if outcome == "cancel" else devices)
     assert not runtime._mp_groups
     assert not runtime._initializing_gpus
 
@@ -2239,8 +2185,6 @@ def test_gpu_reservation_releases_full_set_after_failure():
 
 @pytest.mark.parametrize(("local_dp", "workers"), [(1, 4), (2, 2)])
 def test_init_gpu_uuids_uses_host_local_workers(mocker, local_dp, workers):
-    from vllm_omni.engine import stage_engine_startup as startup
-
     mocker.patch.object(startup.current_omni_platform, "is_cuda", return_value=True)
     resolve = mocker.patch("vllm_omni.engine.cuda_mps.physical_gpu_uuid", side_effect=lambda d: f"GPU-{d}")
     pc = SimpleNamespace(data_parallel_size_local=local_dp, tensor_parallel_size=2 * workers, local_world_size=workers)
@@ -2249,66 +2193,30 @@ def test_init_gpu_uuids_uses_host_local_workers(mocker, local_dp, workers):
 
 
 @pytest.mark.parametrize("failure", ["cancel", "disconnect", "bad-hello", "no-ready", "bad-ready"])
-def test_gpu_admission_after_remote_failure(mocker, failure):
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
-
-    import msgspec
-    import zmq
-    from vllm.utils.network_utils import get_open_port
-
-    from vllm_omni.engine.stage_engine_startup import register_stage_with_omni_master
-
-    master = OmniMasterServer("127.0.0.1", get_open_port(), [1])
-    runtime = DistStageRuntime(
-        stage_configs=[],
-        model="test",
-        config_path=None,
-        stage_init_timeout=1,
-        async_chunk=False,
-        single_stage_id_filter=0,
-        omni_master_address=master.address,
-        omni_master_port=master.port,
-    )
-    runtime._omni_master_server = master
-    pc = SimpleNamespace(
-        data_parallel_size=1, data_parallel_rank=0, data_parallel_hybrid_lb=False, data_parallel_external_lb=False
-    )
-    plan = _make_llm_plan(
-        1, stage_id=1, launch_mode="remote", vllm_config=SimpleNamespace(parallel_config=pc, cache_config=None)
-    ).replicas[0]
-    queued = threading.Event()
-    wait = runtime._init_condition.wait
-
-    def signal_wait(*args, **kwargs):
-        queued.set()
-        return wait(*args, **kwargs)
-
-    mocker.patch.object(runtime._init_condition, "wait", side_effect=signal_wait)
+def test_gpu_admission_after_remote_failure(mocker, monkeypatch, failure):
+    plan = _make_llm_plan(1, stage_id=1, launch_mode="remote", vllm_config=_gpu_config()).replicas[0]
     gpu = ("GPU-A", "GPU-B")
-    master.start()
-    pool = ThreadPoolExecutor(1)
-    peer = None
-    ctx = zmq.Context()
-    sockets = []
+    with _gpu_head(mocker, monkeypatch, timeout=1) as (runtime, master, pool, connect):
+        queued = threading.Event()
+        wait = runtime._init_condition.wait
 
-    def register(devices, status="HELLO"):
-        reg = register_stage_with_omni_master(
-            omni_master_address=master.address,
-            omni_master_port=master.port,
-            omni_stage_id=1,
-            omni_stage_config={"stage_id": 1},
-            replica_id=None,
-            gpu_uuids=devices,
-        )
-        sock = ctx.socket(zmq.DEALER)
-        sockets.append(sock)
-        sock.setsockopt(zmq.IDENTITY, bytes(2))
-        sock.connect(reg.handshake_address)
-        sock.send(msgspec.msgpack.encode(dict(status=status, local=False, headless=True)))
-        return sock, replace(plan, replica_id=reg.replica_id)
+        def signal_wait(*args, **kwargs):
+            queued.set()
+            return wait(*args, **kwargs)
 
-    try:
+        mocker.patch.object(runtime._init_condition, "wait", side_effect=signal_wait)
+
+        def register(devices, status="HELLO"):
+            reg = startup.register_stage_with_omni_master(
+                omni_master_address=master.address,
+                omni_master_port=master.port,
+                omni_stage_id=1,
+                omni_stage_config={"stage_id": 1},
+                replica_id=None,
+                gpu_uuids=devices,
+            )
+            return connect(reg.handshake_address, status), replace(plan, replica_id=reg.replica_id)
+
         sock, first = register(gpu, "READY" if failure == "bad-hello" else "HELLO")
         with runtime._reserve_init_gpus(gpu):
             peer = pool.submit(runtime._initialize_remote_replica, first, 1)
@@ -2321,12 +2229,12 @@ def test_gpu_admission_after_remote_failure(mocker, failure):
                 return
             if failure == "disconnect":
                 sock.close(linger=0)
+
         sent_init = failure in ("no-ready", "bad-ready")
         if sent_init:
-            assert sock.poll(2000)
-            assert sock.recv()
+            assert sock.poll(2000) and sock.recv()
             if failure == "bad-ready":
-                sock.send(msgspec.msgpack.encode(dict(status="HELLO", local=False, headless=True)))
+                sock.send(_handshake("HELLO"))
         if failure in ("bad-hello", "bad-ready"):
             with pytest.raises(RuntimeError, match="Unexpected"):
                 peer.result(timeout=3)
@@ -2340,36 +2248,19 @@ def test_gpu_admission_after_remote_failure(mocker, failure):
                 runtime._initialize_remote_replica(overlapping, 1)
             assert not successor.poll(50)
             assert not master._port_reservations
-        mocker.patch.object(StageEngineCoreClientBase, "make_async_mp_client")
-        other, allowed = register(("GPU-C",) if sent_init else gpu)
+        retry_devices = ("GPU-C",) if sent_init else gpu
+        other, allowed = register(retry_devices)
         attached = pool.submit(runtime._initialize_remote_replica, allowed, 1)
-        assert other.poll(2000)
-        assert other.recv()
-        other.send(msgspec.msgpack.encode(dict(status="READY", local=False, headless=True)))
+        assert other.poll(2000) and other.recv()
+        other.send(_handshake("READY"))
         attached.result(timeout=3)
         assert not runtime._initializing_gpus
-        with runtime._reserve_init_gpus(("GPU-C",) if sent_init else gpu):
+        with runtime._reserve_init_gpus(retry_devices):
             pass
-    finally:
-        if peer is not None and not peer.done():
-            if sock.closed:
-                sock = ctx.socket(zmq.DEALER)
-                sockets.append(sock)
-                sock.setsockopt(zmq.IDENTITY, bytes(2))
-                sock.connect(master.get_allocation(1, first.replica_id).handshake_connect_address)
-                sock.send(msgspec.msgpack.encode(dict(status="HELLO", local=False, headless=True)))
-            sock.send(msgspec.msgpack.encode(dict(status="READY", local=False, headless=True)))
-        for socket_ in sockets:
-            socket_.close(linger=500)
-        ctx.term()
-        pool.shutdown(wait=False)
-        master.stop()
 
 
 def test_remote_handshake_charges_queue_time_only_to_hello(mocker):
     from contextlib import nullcontext
-
-    from vllm_omni.engine import stage_engine_startup as startup
 
     sock = mocker.Mock()
     mocker.patch.object(startup, "zmq_socket_ctx", return_value=nullcontext(sock))
