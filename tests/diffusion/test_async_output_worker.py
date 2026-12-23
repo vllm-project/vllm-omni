@@ -203,22 +203,44 @@ class TestReturnResultSyncPath:
         mock_pack.assert_called_once_with(output)
         proc.result_mq.enqueue.assert_called_once_with(output)
 
-    def test_step_video_chunk_survives_worker_shutdown(self, monkeypatch):
+    @pytest.mark.parametrize("end", ["shutdown", "terminal", "empty", "failure", "cancel"])
+    def test_step_releases_prefetch_without_invalidating_video(self, monkeypatch, end):
         proc = _make_worker_proc(step_execution=True)
-        proc._video_shm = diffusion_ipc.StreamingVideoSHM()
         proc.worker = MagicMock()
         proc.mq = None
         monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
+        monkeypatch.setattr(diffusion_ipc.os, "posix_fallocate", lambda *_: None, raising=False)
         rgb = np.full((3, 384, 384, 3), 42, dtype=np.uint8)
+        proc._video_shm = diffusion_ipc.StreamingVideoSHM()
         try:
             proc._return_result(DiffusionOutput(output={"video": rgb}, finished=False))
             packed = proc.result_mq.enqueue.call_args.args[0]
-            handle = packed.output["video"]
+            assert packed.output["video"]["borrow_on_unpack"]
             diffusion_ipc.unpack_diffusion_output_shm(packed)
-            assert handle["borrow_on_unpack"]
+            prepared = proc._video_shm._pending.result(timeout=5)
+            rpc = {"method": "execute_stepwise", "output_rank": 0}
+            proc.worker.execute_method.return_value = BatchRunnerOutput([RunnerOutput(request_id="req")])
+            proc._execute_rpc(rpc)
+            assert proc._video_shm._pending.result() is prepared
+
+            if end == "cancel":
+                proc.worker.execute_method.return_value = None
+                proc._execute_rpc({"method": "release_step_requests", "args": (["req"],), "output_rank": 0})
+            elif end == "failure":
+                proc.worker.execute_method.side_effect = RuntimeError("failed step")
+                with pytest.raises(RuntimeError, match="failed step"):
+                    proc._execute_rpc(rpc)
+            elif end in ("terminal", "empty"):
+                steps = [RunnerOutput(request_id="req", finished=True)] if end == "terminal" else []
+                proc.worker.execute_method.return_value = BatchRunnerOutput(steps)
+                proc._execute_rpc(rpc)
+            if end != "shutdown":
+                assert proc._video_shm._pending is None
         finally:
             proc.shutdown()
-        assert proc._video_shm._pending is None
+        assert proc._video_shm._pending is None and prepared.buf is None
+        with pytest.raises(FileNotFoundError):
+            diffusion_ipc.shared_memory.SharedMemory(name=prepared.name)
         np.testing.assert_array_equal(packed.output["video"], rgb)
 
     def test_media_contract_error_is_not_sent_as_an_unpacked_result(self, mocker):
@@ -690,66 +712,43 @@ class TestSynchronizeDeviceBarrier:
             barrier_thread.join(timeout=2.0)
 
 
-def test_async_video_chunks_keep_order_and_own_their_mappings(monkeypatch):
-    proc = _make_worker_proc()
-    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
-    monkeypatch.setattr(
-        "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.record_device_event", lambda: None
-    )
-    emit = proc._make_emit_chunk("video")
-    for index in range(3):
-        rgb = np.full((3, 384, 384, 3), index, dtype=np.uint8)
-        emit(DiffusionOutput(output={"video": rgb}, finished=False, chunk_index=index))
-    proc._async_output_queue.put(None)
-    proc._async_output_loop()
-    assert proc.drain_async_outputs(timeout=1)
-    messages = [call.args[0] for call in proc.result_mq.enqueue.call_args_list]
-    assert [msg.chunk_index for msg in messages] == [0, 1, 2]
-    for index, message in enumerate(messages):
-        assert message.kind == AsyncOutputKind.CHUNK_READY and message.request_id == "video"
-        assert message.error is None
-        handle = message.output.output["video"]
-        diffusion_ipc.unpack_diffusion_output_shm(message.output)
-        assert handle["borrow_on_unpack"]
-        assert np.all(message.output.output["video"] == index)
-
-
 def test_worker_emit_chunk_does_not_send_compute_done(mocker) -> None:
     proc = _make_worker_proc(step_execution=False)
     mocker.patch(
         "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.record_device_event",
         return_value=None,
     )
-    mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.pack_diffusion_output_shm")
-    mock_torch = mocker.MagicMock()
-    mock_torch.accelerator.current_accelerator.return_value.type = "cpu"
-    mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.torch", mock_torch)
+    mocker.patch.object(diffusion_ipc.shutil, "disk_usage", return_value=SimpleNamespace(free=2**30))
 
     emit = proc._make_emit_chunk("req")
-    chunk = DiffusionOutput(finished=False, chunk_index=1, total_chunks=4, output=torch.zeros(2))
-    emit(chunk)
+    for index in range(3):
+        rgb = np.full((3, 384, 384, 3), index, dtype=np.uint8)
+        emit(DiffusionOutput(output={"video": rgb, "audio": torch.zeros(2)}, finished=False, chunk_index=index))
     with pytest.raises(ValueError, match="finished=False"):
-        emit(DiffusionOutput(finished=True, chunk_index=2))
+        emit(DiffusionOutput(finished=True, chunk_index=3))
 
     proc.result_mq.enqueue.assert_not_called()
-    assert proc._async_output_pending == 1
-    assert proc._chunk_output_pending == 1
+    assert proc._async_output_pending == proc._chunk_output_pending == 3
 
     thread = threading.Thread(target=proc._async_output_loop, daemon=True)
     thread.start()
-    assert proc.drain_async_outputs(timeout=2.0) is True
-    proc._async_output_queue.put(None)
-    thread.join(timeout=2.0)
+    try:
+        with proc._request_chunk_transport("execute_model", True):
+            assert proc.drain_async_outputs(timeout=5)
+        assert proc._chunk_video_shm._pending is None
+    finally:
+        proc._async_output_queue.put(None)
+        thread.join(timeout=5)
 
     messages = [call.args[0] for call in proc.result_mq.enqueue.call_args_list]
-    assert len(messages) == 1
-    message = messages[0]
-    assert message.kind is AsyncOutputKind.CHUNK_READY
-    assert message.request_id == "req"
-    assert message.chunk_index == 1
-    assert message.rpc_id is None
-    assert message.kind != AsyncOutputKind.COMPUTE_DONE
+    assert [msg.chunk_index for msg in messages] == [0, 1, 2]
     assert proc._chunk_output_pending == 0
+    for index, message in enumerate(messages):
+        assert message.kind is AsyncOutputKind.CHUNK_READY and message.request_id == "req"
+        assert message.rpc_id is None and message.error is None
+        assert message.output.output["video"]["borrow_on_unpack"]
+        diffusion_ipc.unpack_diffusion_output_shm(message.output)
+        assert np.all(message.output.output["video"] == index)
 
 
 def test_chunk_reaches_result_mq_while_request_chunk_transport_open(mocker) -> None:
@@ -806,49 +805,6 @@ def test_chunk_reaches_result_mq_while_request_chunk_transport_open(mocker) -> N
         proc._async_output_queue.put(None)
         packer.join(timeout=2)
     assert not thread.is_alive() and not packer.is_alive()
-
-
-def test_step_discards_prefetch_on_empty_terminal_result_and_failure():
-    proc = _make_worker_proc(step_execution=True)
-    proc.worker = MagicMock()
-    proc._video_shm = MagicMock()
-    rpc = {"method": "execute_stepwise", "output_rank": 0}
-    step = RunnerOutput(request_id="req", finished=False)
-    proc.worker.execute_method.return_value = BatchRunnerOutput([step])
-    proc._execute_rpc(rpc)
-    proc._video_shm.discard.assert_not_called()
-    step.finished = True
-    proc._execute_rpc(rpc)
-    proc._video_shm.discard.assert_called_once_with()
-    proc.worker.execute_method.side_effect = RuntimeError("failed step")
-    with pytest.raises(RuntimeError, match="failed step"):
-        proc._execute_rpc(rpc)
-    assert proc._video_shm.discard.call_count == 2
-
-
-def test_cleanup_only_step_releases_unpublished_segment(monkeypatch):
-    proc = _make_worker_proc(step_execution=True)
-    proc.worker = MagicMock()
-    proc.worker.execute_method.return_value = BatchRunnerOutput.from_list([])
-    monkeypatch.setattr(diffusion_ipc.shutil, "disk_usage", lambda _: SimpleNamespace(free=2**30))
-    monkeypatch.setattr(diffusion_ipc.os, "posix_fallocate", lambda *_: None, raising=False)
-    rgb = np.ones((3, 384, 384, 3), dtype=np.uint8)
-    with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as stage:
-        proc._video_shm = stage
-        diffusion_ipc._array_from_shm(stage.pack(rgb, finished=False))
-        prepared = stage._pending.result(timeout=5)
-        proc._execute_rpc({"method": "execute_stepwise", "output_rank": 0})
-        assert stage._pending is None
-        with pytest.raises(FileNotFoundError):
-            diffusion_ipc.shared_memory.SharedMemory(name=prepared.name)
-
-
-def test_step_release_discards_pending_video_shm():
-    proc = _make_worker_proc(step_execution=True)
-    proc.worker = MagicMock()
-    proc._video_shm = MagicMock()
-    proc._execute_rpc({"method": "release_step_requests", "args": (["req"],), "output_rank": 0})
-    proc._video_shm.discard.assert_called_once_with()
 
 
 @pytest.mark.parametrize("failed", [False, True])
