@@ -70,6 +70,7 @@ def _host(replace_keys: frozenset[str] = frozenset()) -> OmniRunnerDataPlane:
         host._chunk_ready_req_ids = set()
         host._chunk_finished_req_ids = set()
         host._chunk_stream_completed = set()
+        host._recv_input_req_ids = set()
         host._stage_recv_req_ids = set()
         host._full_payload_pending_broadcast_req_ids = set()
         host._async_chunk_updated_req_ids = set()

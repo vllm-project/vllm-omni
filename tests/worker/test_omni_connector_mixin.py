@@ -2452,3 +2452,63 @@ def test_full_payload_poll_uses_recv_deadline_for_every_pending_request(monkeypa
         assert not host.get_omni_connector_output().permanent_recv_failures
     finally:
         host.shutdown_omni_connectors()
+
+
+_FINISH = {"meta": {"finished": torch.tensor(True)}}
+_INPUT = {"embed": {"prefill": torch.zeros(2, 4)}, "meta": {}}
+
+
+@pytest.mark.parametrize("native_resumable", [False, True], ids=["not-native-resumable", "native-resumable"])
+@pytest.mark.parametrize(
+    ("worker_type", "chunks", "expected"),
+    [
+        ("ar", [_FINISH], True),
+        ("ar", [{"meta": {"next_stage_prompt_len": 8}}, _FINISH], True),
+        ("ar", [_INPUT, _FINISH], False),
+        ("ar", [{**_INPUT, **_FINISH}], False),
+        ("generation", [_FINISH], False),
+    ],
+    ids=["finish-only", "metadata-then-finish", "input-then-finish", "input-and-finish", "generation"],
+)
+def test_receiver_reports_terminal_without_input(native_resumable, worker_type, chunks, expected):
+    """The AR receiver flags a stream that finished before any consumable input, in every session mode."""
+    host = MixinHost()
+    host.init_omni_connectors(model_config=_make_model_config(stage_id=1, async_chunk=True, worker_type=worker_type))
+    host._omni_connector = MockConnector(stage_id=1)
+    host._stage_id = 1
+    host._native_resumable = native_resumable
+    req = _make_request("req-1", "ext-req-1")
+    for chunk_id, chunk in enumerate(chunks):
+        host._omni_connector.put("0", "1", f"ext-req-1_0_{chunk_id}", chunk)
+    try:
+        for _ in chunks:
+            host.register_chunk_recv(req)
+            host._poll_single_request("req-1")
+        update = host.get_local_request_metadata("req-1")
+        assert update is not None and update.input_terminal
+        assert update.terminal_without_input is expected
+    finally:
+        host.shutdown_omni_connectors()
+
+
+def test_generation_receiver_retires_explicit_empty_codes_without_a_decode():
+    host = MixinHost()
+    host.init_omni_connectors(model_config=_make_model_config(stage_id=2, async_chunk=True, worker_type="generation"))
+    host._omni_connector = MockConnector(stage_id=2)
+    host._stage_id = 2
+    req = _make_request("req-1", "ext-req-1")
+    payload = {
+        "codes": {"audio": torch.empty(0, dtype=torch.long)},
+        "meta": {"left_context_size": 0, "finished": torch.tensor(True)},
+    }
+    assert not host._payload_is_consumable(payload)
+    host._omni_connector.put("1", "2", "ext-req-1_1_0", payload)
+    host.register_chunk_recv(req)
+    try:
+        assert host._poll_single_request("req-1")
+        update = host.get_local_request_metadata("req-1")
+        assert update is not None and update.input_terminal
+        assert update.prompt_token_ids == ()
+        assert not update.terminal_without_input
+    finally:
+        host.shutdown_omni_connectors()
