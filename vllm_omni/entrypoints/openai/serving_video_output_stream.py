@@ -1307,6 +1307,7 @@ class OmniStreamingVideoOutputHandler:
                     detail="preencode_mp4 is not supported for streaming video sessions.",
                 )
             gen_params.extra_args.update(request.extra_params)
+            gen_params.extra_args.pop("latent_cache_key", None)
 
         self._apply_lora(request.lora, gen_params)
         return prompt, gen_params, vp

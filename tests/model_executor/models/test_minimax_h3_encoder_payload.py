@@ -473,6 +473,87 @@ def test_encode_media_keeps_audio_budgets_and_component_residency_separate(
     assert scopes == ([video_vae, audio_vae] if valid else [])
 
 
+class _OrderVideoVAE:
+    def encode_image(self, image):
+        return torch.full(((image.height // 32) * (image.width // 32), 96), float(image.getpixel((0, 0))[0]))
+
+    def encode_video(self, frames):
+        return torch.full((2, 96), float(frames[0, 0, 0, 0])), (2, 2, 2)
+
+    def predict_video_latent_shape(self, _frames):
+        return (2, 2, 2)
+
+
+class _OrderAudioVAE:
+    def encode_waveform(self, waveform, _sample_rate):
+        length = waveform.shape[-1] // 800
+        return torch.full((2 * length, 32), float(waveform[0])), length
+
+
+@pytest.mark.parametrize(
+    ("audio_mode", "order", "kinds", "audio_t", "visual", "audio", "lengths"),
+    [
+        (
+            "native",
+            (),
+            ["image", "image", "video_audio", "video", "audio"],
+            [0, 0, 400, 0, 200],
+            [11.0, 12.0, 21.0, 22.0],
+            [0.25, 0.5],
+            (400, 200),
+        ),
+        (
+            "native",
+            ("audio", "video", "image", "video", "image"),
+            ["audio", "video_audio", "image", "video", "image"],
+            [200, 400, 0, 0, 0],
+            [21.0, 11.0, 22.0, 12.0],
+            [0.5, 0.25],
+            (200, 400),
+        ),
+        (
+            "lock_source",
+            ("video", "image", "video", "image"),
+            ["video_audio", "image", "video", "image"],
+            [400, 0, 0, 0],
+            [21.0, 11.0, 22.0, 12.0],
+            [0.25, 0.5],
+            (400, 200),
+        ),
+    ],
+)
+def test_encode_media_packs_references_in_request_order(
+    audio_mode, order, kinds, audio_t, visual, audio, lengths
+) -> None:
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.model_executor.models.minimax_h3.encoder_processing import encode_media
+
+    media = MiniMaxH3EncoderMediaInput(
+        task="ref2va",
+        height=32,
+        width=32,
+        num_frames=360,
+        latent_t=90,
+        audio_t=600,
+        images=(torch.full((32, 64, 3), 11, dtype=torch.uint8), torch.full((64, 32, 3), 12, dtype=torch.uint8)),
+        videos=(torch.full((1, 32, 32, 3), 21, dtype=torch.uint8), torch.full((1, 32, 32, 3), 22, dtype=torch.uint8)),
+        video_audios=((torch.full((400 * 800,), 0.25), 32_000), None),
+        audios=((torch.full((200 * 800,), 0.5), 32_000),),
+        audio_mode=audio_mode,
+        reference_order=order,
+    )
+    conditioning = encode_media(media, video_vae=_OrderVideoVAE(), audio_vae=_OrderAudioVAE(), emit_conditioning=True)
+
+    assert [block["kind"] for block in conditioning.ref_blocks] == kinds
+    assert [block.get("ref_audio_t", 0) for block in conditioning.ref_blocks] == audio_t
+    assert conditioning.visual_condition[:, 0].unique_consecutive().tolist() == visual
+    assert conditioning.audio_condition_lengths == lengths
+    assert conditioning.audio_condition[:, 0].unique_consecutive().tolist() == audio
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    pipeline.video_vae = _OrderVideoVAE()
+    assert pipeline._predict_visual_condition_shapes(media) == conditioning.visual_condition_shapes
+
+
 def test_encoder_output_reuses_encoder_handoff_and_round_trips(monkeypatch) -> None:
     expected = MiniMaxH3EncoderConditioning(
         hidden_states=torch.randn(3, 5120, dtype=torch.bfloat16),
