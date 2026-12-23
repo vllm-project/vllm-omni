@@ -42,6 +42,10 @@ _DTYPES = [torch.float32, torch.bfloat16]
 _requires_cuda = pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="needs CUDA")
 # The MoE cases run vLLM's Triton fused_experts, which XPU launches as well.
 _requires_cuda_or_xpu = pytest.mark.skipif(not NVIDIA_CUDA_OR_XPU, reason="needs NVIDIA CUDA or XPU")
+# Configuration rejection precedes the CUDA/XPU fused-expert path.
+_requires_parallelism_validation_device = pytest.mark.skipif(
+    not (NVIDIA_CUDA_OR_XPU or current_omni_platform.is_rocm()), reason="needs CUDA, ROCm or XPU"
+)
 _DEVICES = [
     pytest.param("cpu", marks=pytest.mark.cpu),
     pytest.param("cuda", marks=[*hardware_marks(res={"cuda": "L4"}, num_cards=1), _requires_cuda]),
@@ -356,17 +360,15 @@ def test_moe_all_reduces_the_rank_output_under_tensor_parallelism(_dist, tmp_pat
     torch.testing.assert_close(out, rank_output + 1, rtol=0, atol=0)
 
 
-@pytest.mark.nvidia_only
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
-@_requires_cuda_or_xpu
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
+@_requires_parallelism_validation_device
 def test_expert_parallelism_is_rejected(_dist, tmp_path):
     with pytest.raises(ValueError, match="needs no expert, data or prefill context parallelism"):
         _build_layer(tmp_path, enforce_eager=True, enable_expert_parallel=True)
 
 
-@pytest.mark.nvidia_only
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
-@_requires_cuda_or_xpu
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
+@_requires_parallelism_validation_device
 def test_data_parallelism_is_rejected(_dist, tmp_path, monkeypatch):
     # The MoE slices its weights over the data parallel ranks too.
     monkeypatch.setattr(get_dp_group(), "world_size", 2)
