@@ -880,6 +880,11 @@ class TestDiffusionCompileConfig:
 class TestRequestBatchAdmission:
     pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
+    @pytest.mark.parametrize("bad_lookahead", [-1, 1.5, True])
+    def test_config_rejects_invalid_request_batch_lookahead(self, bad_lookahead) -> None:
+        with pytest.raises(ValueError, match="request_batch_lookahead"):
+            OmniDiffusionConfig(model="test", request_batch_lookahead=bad_lookahead)
+
     def test_config_rejects_negative_request_batch_max_wait_ms(self) -> None:
         with pytest.raises(ValueError, match="request_batch_max_wait_ms"):
             OmniDiffusionConfig(model="test", request_batch_max_wait_ms=-1.0)

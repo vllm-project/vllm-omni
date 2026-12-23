@@ -110,6 +110,7 @@ def _scheduler_config(**fields) -> SimpleNamespace:
         model_stage=None,
         model_class_name=None,
         max_num_seqs=1,
+        request_batch_lookahead=0,
         omni_kv_config={},
         diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
     )
@@ -1642,7 +1643,7 @@ class TestRequestScheduler:
                 request_id="b",
             )
         )
-        scheduler.add_request(_make_request("c"))
+        req_id_c = scheduler.add_request(_make_request("c"))
 
         first = scheduler.schedule()
 
@@ -1656,6 +1657,74 @@ class TestRequestScheduler:
         assert _new_ids(second) == [req_id_b]
         assert second.num_running_reqs == 1
         assert second.num_waiting_reqs == 1
+
+        scheduler.update_from_output(second, _make_request_output(req_id_b))
+        assert _new_ids(scheduler.schedule()) == [req_id_c]
+
+    @pytest.mark.parametrize(
+        ("lookahead", "widths", "expected"),
+        [
+            (1, [512, 768, 512, 512], ["a", "c"]),
+            (2, [512, 768, 512, 512], ["a", "c", "d"]),
+            (3, [512, 768, 1024, 512], ["a"]),
+            (3, [512, 768, 512, 1024, 512], ["a", "c"]),
+            (3, [512, 512, 768, 512, 512], ["a", "b", "d"]),
+            (3, [512, 512, 512, 512], ["a", "b", "c"]),
+        ],
+    )
+    def test_request_batch_lookahead_is_bounded(self, lookahead, widths, expected) -> None:
+        scheduler = RequestScheduler()
+        scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_lookahead=lookahead))
+        for index, width in enumerate(widths):
+            request = _make_request(chr(ord("a") + index))
+            request.sampling_params.width = width
+            scheduler.add_request(request)
+
+        assert _new_ids(scheduler.schedule()) == expected
+        assert scheduler.num_waiting_requests() == len(widths) - len(expected)
+
+    @pytest.mark.parametrize(
+        ("scheduler_cls", "config_overrides"),
+        [
+            (StepScheduler, {}),
+            (RequestScheduler, {"parallel_config": SimpleNamespace(data_parallel_size=2)}),
+            (RequestScheduler, {"omni_kv_config": {"need_recv_cache": True}}),
+        ],
+        ids=["step", "data-parallel", "kv-transfer"],
+    )
+    def test_request_batch_lookahead_is_inactive_for_other_modes(self, scheduler_cls, config_overrides) -> None:
+        scheduler = scheduler_cls()
+        scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_lookahead=3, **config_overrides))
+        for request_id, width in [("a", 512), ("b", 768), ("c", 512)]:
+            request = _make_request(request_id)
+            request.sampling_params.width = width
+            scheduler.add_request(request)
+
+        assert _new_ids(scheduler.schedule()) == ["a"]
+
+    @pytest.mark.parametrize("cancel_skipped", [False, True])
+    def test_request_batch_lookahead_keeps_skipped_request_first(self, cancel_skipped) -> None:
+        scheduler = RequestScheduler()
+        scheduler.initialize(_scheduler_config(max_num_seqs=3, request_batch_lookahead=3))
+        for request_id, width in [("a", 512), ("b", 768), ("c", 512)]:
+            request = _make_request(request_id)
+            request.sampling_params.width = width
+            scheduler.add_request(request)
+
+        first = scheduler.schedule()
+        assert _new_ids(first) == ["a", "c"]
+        newcomer = _make_request("d")
+        newcomer.sampling_params.width = 512
+        scheduler.add_request(newcomer)
+        assert _new_ids(scheduler.schedule()) == []
+        if cancel_skipped:
+            scheduler.finish_requests("b", DiffusionRequestStatus.FINISHED_ABORTED)
+
+        scheduler.update_from_output(first, BatchRunnerOutput([_make_request_output(i) for i in ("a", "c")]))
+        next_batch = scheduler.schedule()
+        assert _new_ids(next_batch) == (["d"] if cancel_skipped else ["b"])
+        if cancel_skipped:
+            assert "b" in next_batch.finished_req_ids
 
     def test_abort_request_for_waiting_and_running(self) -> None:
         req_id_a = self.scheduler.add_request(_make_request("a"))

@@ -1446,6 +1446,7 @@ class OmniDiffusionConfig:
     # 0 disables admission. None resolves to
     # HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS with hsdp_data_parallel, else 0.
     request_batch_max_wait_ms: float | None = None
+    request_batch_lookahead: int | None = None
 
     # Supplementary model specific parameters
     extras: dict[str, Any] = field(default_factory=dict)
@@ -1647,6 +1648,11 @@ class OmniDiffusionConfig:
                 raise ValueError("Native KV transfer does not support sleep mode: registered pages must remain mapped")
 
         self.master_port = self._resolve_master_port()
+        if self.request_batch_lookahead is None:
+            self.request_batch_lookahead = 0
+        elif type(self.request_batch_lookahead) is not int or self.request_batch_lookahead < 0:
+            raise ValueError("request_batch_lookahead must be a non-negative integer.")
+
         if self.request_batch_max_wait_ms is not None:
             self.request_batch_max_wait_ms = float(self.request_batch_max_wait_ms)
             if not math.isfinite(self.request_batch_max_wait_ms) or self.request_batch_max_wait_ms < 0:

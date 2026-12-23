@@ -1091,6 +1091,13 @@ class OmniServeCommand(CLISubcommand):
             "requests to accumulate before scheduling a fused forward wave. "
             "0 disables admission. Defaults to 500 with --hsdp-data-parallel, else 0.",
         )
+        omni_config_group.add_argument(
+            "--request-batch-lookahead",
+            type=int,
+            default=None,
+            help="Maximum queue entries to inspect after the first incompatible request "
+            "when filling a new whole-request diffusion batch. Defaults to 0 (FIFO).",
+        )
         # Server-level MixFusion defaults. Unset flags leave the deploy YAML's
         # per-stage ``enable_mixfusion`` / ``mixfusion_min_chunk_tokens`` /
         # ``mixfusion_max_chunks`` values in force; per-request extra_args still

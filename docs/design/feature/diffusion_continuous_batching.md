@@ -128,9 +128,18 @@ sigma windows per batch. Sigma windows have no source bit: nothing checks
 explicit windows differently from inherited ones, so an inherited default and
 the same windows sent explicitly share a key, while different windows never do.
 
-Admission is FIFO and conservative. An incompatible request at the front of the
-waiting queue can prevent later compatible requests from joining the current
-wave.
+Admission is FIFO by default. Set `request_batch_lookahead` in the diffusion
+stage configuration or use `--request-batch-lookahead` to inspect entries
+behind the first incompatible request. Use 0 for FIFO or `max_num_seqs` to
+try a scan of one batch's worth of entries. The scan ends when the batch is
+full, the limit is reached, or another incompatible request is encountered.
+The skipped request stays at the head and starts the next batch if it is
+still waiting. Its queue wait can still increase if the larger batch takes
+longer to run.
+
+Lookahead applies when starting a whole-request batch on one replica with
+ordinary KV handling. The admission wait window is controlled separately by
+`request_batch_max_wait_ms`.
 
 `request_batch_max_wait_ms` optionally delays the first schedule operation of a
 new wave so bursty arrivals can accumulate. It applies only when:

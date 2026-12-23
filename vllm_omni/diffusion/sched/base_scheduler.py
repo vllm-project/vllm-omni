@@ -224,15 +224,21 @@ class BaseScheduler(ABC):
         # Second, schedule WAITING requests while capacity remains.
         deferred: list[str] = []
         waiting_budget = len(self._waiting)
-        while self._waiting and waiting_budget and len(self._running) < self.max_num_running_reqs:
+        starts_new_batch = not self._running
+        waiting_index = 0
+        while len(self._waiting) > waiting_index and waiting_budget and len(self._running) < self.max_num_running_reqs:
             waiting_budget -= 1
-            request_id = self._waiting[0]
+            request_id = self._waiting[waiting_index]
             state = self._request_states.get(request_id)
             if state is None:
-                self._waiting.popleft()
+                del self._waiting[waiting_index]
                 continue
             if not self._can_schedule_waiting(state):
-                break
+                if waiting_index or not starts_new_batch:
+                    break
+                waiting_budget = min(waiting_budget, self._get_waiting_lookahead())
+                waiting_index = 1
+                continue
 
             diffusion_kv_metadata: DiffusionKVMetadata | None = None
             if self._diffusion_kv_manager is not None:
@@ -293,7 +299,7 @@ class BaseScheduler(ABC):
                         for sequence, request in zip(allocation.sequences, state.diffusion_kv_requests, strict=True):
                             sequence.num_computed_tokens = request.num_computed_tokens
 
-            self._waiting.popleft()
+            del self._waiting[waiting_index]
             if request_id == self._native_prefetch_request_id:
                 self._native_prefetch_request_id = None
             was_new_request = state.status == DiffusionRequestStatus.WAITING
@@ -785,6 +791,9 @@ class BaseScheduler(ABC):
                 "paged_scheduler Diffusion KV does not accept legacy dense KV payloads; "
                 f"clear these fields before admission: {fields_text}"
             )
+
+    def _get_waiting_lookahead(self) -> int:
+        return 0
 
     def _can_schedule_waiting(self, state: SchedulerRequestState) -> bool:
         if not self._running:
