@@ -15,6 +15,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
+from vllm_omni.diffusion.layers import mhc as shared_mhc
 from vllm_omni.diffusion.models.magi2 import attention, layers, modeling_magi2, sampler_magi2, sinkhorn_check
 from vllm_omni.diffusion.models.magi2.common_layers import SINKHORN_OP_MAX_EPSILON, sinkhorn_epsilon_supported
 from vllm_omni.diffusion.models.magi2.configuration_magi2 import Magi2NpuOptions, Magi2PreviewConfig
@@ -148,6 +149,57 @@ def test_pre_failure_and_oom(pre_backend, pre_layer, monkeypatch):
         assert layer._branch_logits(streams, "mlp", None) is native.return_value
     assert vendor.call_count == 2
     assert not layer.mhc_handler._pre_projections
+
+
+@pytest.fixture
+def post_case(pre_backend, monkeypatch):
+    class MockStreams(torch.Tensor):
+        @property
+        def device(self):
+            return SimpleNamespace(type="npu", index=0)
+
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda *_: False)
+    monkeypatch.setattr(pre_backend, "is_contiguous_nd", lambda t: t.is_contiguous())
+    monkeypatch.setattr(shared_mhc, "_FAILED_MHC_KERNELS", pre_backend._FAILED_MHC_KERNELS)
+    monkeypatch.setattr(shared_mhc, "_WARNED_MHC_KERNELS", set())
+    handler = pre_backend.MHCHandler(4, 16)
+    handler.options = Magi2NpuOptions(mhc_post=True)
+    streams = torch.ones(2, 4, 16, dtype=torch.bfloat16).as_subclass(MockStreams)
+    branch = torch.ones(2, 16, dtype=torch.bfloat16)
+    post = torch.arange(8, dtype=torch.bfloat16).view(2, 4)
+    residual = torch.arange(32, dtype=torch.bfloat16).view(2, 4, 4)
+    return handler, (streams, branch, post, residual), pre_backend.torch_npu.npu_mhc_post
+
+
+def test_post_operands_and_eligibility(post_case, pre_backend):
+    handler, args, vendor = post_case
+    streams, branch, post, residual = args
+    assert handler.hyper_connect(*args) is vendor.return_value
+    vendor.assert_called_once()
+    x, matrix, output, coefficients = vendor.call_args.args
+    assert x is streams and output is branch and matrix.is_contiguous()
+    torch.testing.assert_close(matrix, residual.float().transpose(-2, -1))
+    torch.testing.assert_close(coefficients, post.float())
+    with patch.object(pre_backend.NativeMHCHandler, "hyper_connect") as native:
+        for invalid in (post.float(), post[:, :3], post.t().contiguous().t()):
+            assert handler.hyper_connect(streams, branch, invalid, residual) is native.return_value
+        handler.options = Magi2NpuOptions()
+        assert handler.hyper_connect(*args) is native.return_value
+    vendor.assert_called_once()
+
+
+def test_post_failure_cache_and_oom(post_case, pre_backend):
+    handler, args, vendor = post_case
+    vendor.side_effect = [torch.OutOfMemoryError("oom"), RuntimeError("unsupported")]
+    with pytest.raises(torch.OutOfMemoryError):
+        handler.hyper_connect(*args)
+    assert not pre_backend._FAILED_MHC_KERNELS
+    with patch.object(pre_backend.NativeMHCHandler, "hyper_connect") as native:
+        for _ in range(2):
+            assert handler.hyper_connect(*args) is native.return_value
+        assert native.call_count == 2
+    assert vendor.call_count == 2
+    assert pre_backend._FAILED_MHC_KERNELS == {("npu", 0, "magi2_npu_op_mhc_post")}
 
 
 def _check_ccu_failure(rank, rendezvous):
@@ -495,22 +547,65 @@ def test_preview_option_combinations_and_precedence(monkeypatch):
     assert not options.mhc_pre and options.mhc_post
 
 
-def test_allgather_dlo_rejects_only_effective_pre(monkeypatch):
+@pytest.mark.parametrize("key,env", [("mhc_pre", "MAGI2_NPU_MHC_PRE"), ("sinkhorn", "MAGI2_NPU_MHC_SINKHORN")])
+def test_allgather_dlo_rejects_incompatible_options(monkeypatch, key, env):
     group = Magi2ParallelGroup(None, 1, 0)
-    monkeypatch.setenv("MAGI2_NPU_MHC_PRE", "1")
+    monkeypatch.delenv("MAGI2_NPU_MHC_PRE", raising=False)
+    monkeypatch.delenv("MAGI2_NPU_MHC_SINKHORN", raising=False)
+    monkeypatch.setenv(env, "1")
     config = _settings(mhc_post=True)
-    assert _npu_options(config, group, "cpu").mhc_pre
-    with pytest.raises(ValueError, match="AllGather DLO.*MAGI2_NPU_MHC_PRE=0"):
+    assert getattr(_npu_options(config, group, "cpu"), key)
+    with pytest.raises(ValueError, match=f"AllGather DLO.*{env}=0"):
         _npu_options(config, group, "cpu", mmap_dlo=True)
-    config.additional_config = {"mhc_pre": "off"}
+    config.additional_config = {key: "off"}
     options = _npu_options(config, group, "cpu", mmap_dlo=True)
-    assert not options.mhc_pre and options.mhc_post
-    config.custom_pipeline_args["mhc_pre"] = True
+    assert not getattr(options, key) and options.mhc_post
+    config.custom_pipeline_args[key] = True
     with pytest.raises(ValueError, match="AllGather DLO"):
         _npu_options(config, group, "cpu", mmap_dlo=True)
-    config.custom_pipeline_args["mhc_pre"] = "invalid"
-    with pytest.raises(ValueError, match="Invalid MAGI-2 boolean setting: mhc_pre"):
+    config.custom_pipeline_args[key] = "invalid"
+    with pytest.raises(ValueError, match=f"Invalid MAGI-2 boolean setting: {key}"):
         _npu_options(config, group, "cpu", mmap_dlo=True)
+
+
+@pytest.mark.parametrize("dp,sp", [(4, 1), (2, 2)])
+def test_dlo_sinkhorn_rejected_before_model_construction(monkeypatch, dp, sp):
+    from vllm_omni.diffusion.models.magi2 import pipeline_magi2 as pipeline
+
+    config = _settings(ulysses_degree=sp, sinkhorn=True, mhc_pre=False)
+    config.model, config.dtype, config.revision = "preview", torch.bfloat16, None
+    config.parallel_config.data_parallel_size = dp
+    config.parallel_config.vae_patch_parallel_size = 1
+    world = Magi2ParallelGroup(object(), 4, 0)
+    replica = Magi2ParallelGroup(object(), sp, 0)
+    offload = Mock(strategy=pipeline.OffloadStrategy.DISTRIBUTED_LAYER_WISE)
+    offload.uses_allgather.return_value = True
+    monkeypatch.setenv("MAGI2_DETERMINISTIC", "0")
+    monkeypatch.setattr(pipeline, "current_omni_platform", Mock(device_type="npu", is_npu=lambda: True))
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(torch, "use_deterministic_algorithms", Mock())
+    monkeypatch.setattr(pipeline, "_validate_native_topology", Mock())
+    monkeypatch.setattr(pipeline, "_resolve_checkpoint_root", Mock())
+    monkeypatch.setattr(pipeline, "offload_streams_blocks", Mock(return_value=True))
+    monkeypatch.setattr(pipeline, "resolve_offload", Mock(return_value=offload))
+    monkeypatch.setattr(pipeline, "get_magi2_replica_group", lambda size: world if size == 1 else replica)
+    transformer = Mock()
+    monkeypatch.setattr(modeling_magi2, "Magi2PreviewTransformer", transformer)
+
+    def check_on_cpu(config, group, device, *, mmap_dlo):
+        assert group is world and mmap_dlo
+        return _npu_options(config, group, "cpu", mmap_dlo=mmap_dlo)
+
+    def gather(outputs, local, group):
+        assert group is world.group and len(outputs) == 4
+        for output in outputs:
+            output.copy_(local)
+
+    monkeypatch.setattr(pipeline, "_npu_options", check_on_cpu)
+    monkeypatch.setattr(dist, "all_gather", gather)
+    with pytest.raises(ValueError, match="MAGI2_NPU_MHC_SINKHORN=0"):
+        pipeline.Magi2Pipeline(config)
+    transformer.assert_not_called()
 
 
 def test_npu_settings_are_fixed_at_startup(monkeypatch):
@@ -574,7 +669,12 @@ def _partial_worker(rank, rendezvous, cached, submitted, second_sent):
         _npu_options(_settings(mhc_pre=bool(rank)), group, "cpu", mmap_dlo=True)
     with pytest.raises(ValueError, match="AllGather DLO"):
         _npu_options(_settings(mhc_pre=True), group, "cpu", mmap_dlo=True)
-    assert not _npu_options(_settings(mhc_pre=False), group, "cpu", mmap_dlo=True).mhc_pre
+    with pytest.raises(ValueError, match="agree"):
+        _npu_options(_settings(mhc_pre=False, sinkhorn=bool(rank)), group, "cpu", mmap_dlo=True)
+    with pytest.raises(ValueError, match="MAGI2_NPU_MHC_SINKHORN=0"):
+        _npu_options(_settings(mhc_pre=False, sinkhorn=True), group, "cpu", mmap_dlo=True)
+    opts = _npu_options(_settings(mhc_pre=False, sinkhorn=False), group, "cpu", mmap_dlo=True)
+    assert not opts.mhc_pre and not opts.sinkhorn
     opts = _npu_options(_settings(ulysses_overlap=True, sinkhorn=False), group, "cpu")
     q = torch.ones(1, 4, 2)
     cat = torch.cat

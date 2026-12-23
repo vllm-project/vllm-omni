@@ -182,6 +182,8 @@ def _npu_options(
     flags = {f.name: flag(f.name, f.metadata["env"]) for f in fields(Magi2NpuOptions)}
     if mmap_dlo and flags["mhc_pre"] == 1:
         flags["mhc_pre"] = -2
+    if mmap_dlo and flags["sinkhorn"] == 1:
+        flags["sinkhorn"] = -2
     if flags["ulysses_overlap"] == 1 and config.parallel_config.ulysses_degree < 2:
         flags["ulysses_overlap"] = -2
     if group.world_size > 1:
@@ -194,6 +196,11 @@ def _npu_options(
         raise ValueError(
             "MAGI-2 AllGather DLO cannot evict the mHC PRE projection cache. "
             "Disable mhc_pre (MAGI2_NPU_MHC_PRE=0) or use resident weights."
+        )
+    if flags["sinkhorn"] == -2:
+        raise ValueError(
+            "MAGI-2 AllGather DLO requires all replicas to enter the same weight collectives. "
+            "Disable sinkhorn (MAGI2_NPU_MHC_SINKHORN=0) or use resident weights."
         )
     if flags["ulysses_overlap"] == -2:
         raise ValueError("MAGI-2 overlap requires ulysses_degree > 1")
@@ -634,9 +641,9 @@ class Magi2Pipeline(
             resolved_offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
             and resolved_offload.uses_allgather(DIT_COMPONENT)
         )
-        replica = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
+        startup_group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
         options = (
-            _npu_options(od_config, replica, self.device_str, mmap_dlo=mmap_dlo)
+            _npu_options(od_config, startup_group, self.device_str, mmap_dlo=mmap_dlo)
             if current_omni_platform.is_npu()
             else Magi2NpuOptions()
         )
@@ -659,7 +666,7 @@ class Magi2Pipeline(
             self.data_proxy,
             device=self.device_str,
             dtype=self.dtype,
-            sinkhorn_group=replica,
+            sinkhorn_group=self._parallel_group,
             sinkhorn_enabled=options.sinkhorn,
         )
 

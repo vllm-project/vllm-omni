@@ -124,6 +124,12 @@ and can remain on device after layer eviction. Set `mhc_pre` to false in the
 pipeline configuration or unset `MAGI2_NPU_MHC_PRE` if using environment
 variables. Use resident weights to enable PRE.
 
+AllGather DLO also requires fused Sinkhorn to be off. A world-wide vote would
+reject unrelated requests, while a replica exiting alone could strand peers
+at the next weight AllGather. Set `sinkhorn` to false or unset
+`MAGI2_NPU_MHC_SINKHORN` when using environment variables. The resident
+path still checks fused outputs once per transformer forward.
+
 ## References
 
 - [Official model card](https://huggingface.co/sand-ai/MAGI-2-preview)
