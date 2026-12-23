@@ -11,22 +11,22 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import io
 import json
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pybase64 as base64
 from vllm.logger import init_logger
-from vllm.multimodal.image import open_image
 from vllm.sampling_params import RequestOutputKind
 
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexContextViewPolicy, DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
+    DuplexToolCall,
+    DuplexToolExchange,
     ToolCallAbandonReason,
     duplex_resource_request_belongs_to_session,
 )
@@ -37,24 +37,38 @@ from vllm_omni.engine.duplex.plugin import (
     DuplexDataPlane,
     DuplexInputCapacityError,
     DuplexModelPlugin,
+    DuplexResponseCommit,
     DuplexRuntimeConfigError,
 )
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     DEFAULT_HISTORY_POLICY,
     RECENT_MESSAGE_WINDOW,
     RECENT_PROMPT_IMAGES,
+)
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
+    format_qwen_history,
+    ordered_tool_turns,
+    splice_tool_turns,
+    tool_turns,
+)
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import (
+    HISTORY_PROMPT,
+    QwenHistoryRuntime,
+)
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     Message,
+    is_camera_observation,
     live_audio_bindings,
     select_committed_audio_sources,
 )
-from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import HISTORY_PROMPT, QwenHistoryRuntime
+from vllm_omni.model_executor.models.qwen3_omni.duplex.input import decode_image
 from vllm_omni.model_executor.models.qwen3_omni.duplex.session import QwenDuplexSessionState
 from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import (
     ThinkerToolCursor,
     chat_template_tools,
 )
 from vllm_omni.utils.speakers import (
-    get_supported_speakers_from_hf_config,
+    get_supported_speakers,
     validate_requested_speaker,
 )
 
@@ -74,24 +88,17 @@ MAX_PROMPT_IMAGES = RECENT_PROMPT_IMAGES
 _TOOL_ANCHOR_WINDOW = RECENT_MESSAGE_WINDOW
 
 
-def _tool_turn(history_len: int, call_id: str, name: str, arguments: str, output: str) -> dict[str, object]:
-    """One call and its tool message, spliced after ``history_len`` messages."""
-    return {
-        "history_len": history_len,
-        "messages": [
-            {
-                "role": "assistant",
-                "tool_calls": [
-                    {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": arguments},
-                    }
-                ],
-            },
-            {"role": "tool", "tool_call_id": call_id, "content": output},
-        ],
-    }
+def _tool_turn(
+    history_len: int,
+    call_id: str,
+    name: str,
+    arguments: str,
+    output: str,
+    source_id: int | None = None,
+) -> dict[str, object]:
+    """Keep the exchange independent of its mutable position and response owner."""
+    exchange = DuplexToolExchange(DuplexToolCall(call_id, name, arguments), output, source_id)
+    return {"history_len": history_len, "exchange": exchange}
 
 
 def _anchored_history_len(
@@ -132,10 +139,6 @@ def _split_call_anchors(
     return kept, expired
 
 
-def _prune_call_anchors(anchors: Mapping[str, object], *, history_len: int) -> dict[str, int]:
-    return _split_call_anchors(anchors, history_len=history_len)[0]
-
-
 _EXPIRED_CALL_LIMIT = 64
 
 
@@ -152,48 +155,6 @@ def _remember_expired(updated: dict[str, object], expired_ids: list[str]) -> Non
     updated["qwen_expired_call_ids"] = kept
 
 
-def _tool_turns(runtime_config: Mapping[str, object], key: str) -> list[dict[str, object]]:
-    raw = runtime_config.get(key)
-    if not isinstance(raw, list):
-        return []
-    return [turn for turn in raw if isinstance(turn, dict)]
-
-
-def _call_ids_of(turns: object) -> list[str]:
-    if not isinstance(turns, list):
-        return []
-    found: list[str] = []
-    for turn in turns:
-        if not isinstance(turn, dict):
-            continue
-        call_id = _tool_call_id(turn)
-        if call_id and call_id not in found:
-            found.append(call_id)
-    return found
-
-
-def _tool_call_id(turn: Mapping[str, object]) -> str | None:
-    messages = turn.get("messages")
-    if not isinstance(messages, list):
-        return None
-    for message in messages:
-        if not isinstance(message, dict):
-            continue
-        call_id = message.get("tool_call_id")
-        if isinstance(call_id, str) and call_id:
-            return call_id
-        calls = message.get("tool_calls")
-        if not isinstance(calls, list):
-            continue
-        for call in calls:
-            if not isinstance(call, dict):
-                continue
-            nested = call.get("id")
-            if isinstance(nested, str) and nested:
-                return nested
-    return None
-
-
 def _with_response_owner(turn: dict[str, object], owner: object) -> dict[str, object]:
     if isinstance(owner, str) and owner:
         if turn.get("response_id") == owner:
@@ -202,27 +163,6 @@ def _with_response_owner(turn: dict[str, object], owner: object) -> dict[str, ob
     if "response_id" not in turn:
         return turn
     return {key: value for key, value in turn.items() if key != "response_id"}
-
-
-def _current_turns_by_call_id(runtime_config: Mapping[str, object]) -> dict[str, dict[str, object]]:
-    found: dict[str, dict[str, object]] = {}
-    # Waiting overwrites inflight. A failure puts the pair back there with no owner.
-    for key in ("qwen_tool_turns_inflight", "qwen_tool_turns"):
-        for turn in _tool_turns(runtime_config, key):
-            call_id = _tool_call_id(turn)
-            if call_id:
-                found[call_id] = turn
-    return found
-
-
-def _live_tool_response_ids(runtime_config: Mapping[str, object]) -> set[str]:
-    live: set[str] = set()
-    for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
-        for turn in _tool_turns(runtime_config, key):
-            owner = turn.get("response_id")
-            if isinstance(owner, str) and owner:
-                live.add(owner)
-    return live
 
 
 class QwenDataPlane(DuplexDataPlane):
@@ -305,7 +245,10 @@ class QwenDataPlane(DuplexDataPlane):
                     speakable += piece
             finished = bool(output.finished)
             if finished:
-                speakable += cursor.finish()
+                tail, call = cursor.finish()
+                speakable += tail
+                if call is not None:
+                    calls.append(call)
             # Tool markup is not speech on the Thinker. Codec stages keep their
             # packets: talker audio is not aligned to the tag token.
             suppress_audio = stage_id == 0 and (bool(calls) or cursor.holding_open_call() or cursor.tool_turn)
@@ -353,16 +296,17 @@ class QwenDataPlane(DuplexDataPlane):
                     payload["qwen_function_call"] = function_call
                 return payload
 
+            if suppress_audio and speakable:
+                yield _event(event_text=speakable, event_audio="", end_of_turn=False, audio_complete=False)
+            # The audio goes first so that it opens or joins the response the
+            # recovered call is published in.
             if not suppress_audio:
                 yield _event(
                     event_text=speakable if stage_id == 0 else (text or ""),
                     event_audio=encoded or "",
-                    end_of_turn=finished,
-                    audio_complete=finished and stage_id == 2,
+                    end_of_turn=finished and not calls,
+                    audio_complete=finished and stage_id == 2 and not calls,
                 )
-                continue
-            if speakable:
-                yield _event(event_text=speakable, event_audio="", end_of_turn=False, audio_complete=False)
             for call in calls:
                 yield _event(
                     event_text="",
@@ -371,7 +315,7 @@ class QwenDataPlane(DuplexDataPlane):
                     audio_complete=False,
                     function_call=call,
                 )
-            if finished:
+            if finished and (suppress_audio or calls):
                 yield _event(
                     event_text="",
                     event_audio="",
@@ -392,6 +336,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
     )
     plugin_id = "qwen3-omni"
     projects_intermediate_outputs = True
+    refresh_auxiliary_policy_while_running = False
 
     def __init__(self, encode_audio):
         self.data_plane = QwenDataPlane(encode_audio)
@@ -410,13 +355,24 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         custom_options = dict(runtime_config.model_custom_options)
         policy_name = custom_options.pop("history_policy", DEFAULT_HISTORY_POLICY)
         history_limits = custom_options.pop("history_limits", {})
-        if custom_options or not isinstance(policy_name, str) or not isinstance(history_limits, dict):
+        summary_during_audio = custom_options.pop("history_summary_during_audio", False)
+        camera_timestamps = custom_options.pop("history_camera_timestamps", False)
+        if (
+            custom_options
+            or not isinstance(policy_name, str)
+            or not isinstance(history_limits, dict)
+            or not isinstance(summary_during_audio, bool)
+            or not isinstance(camera_timestamps, bool)
+        ):
             raise DuplexRuntimeConfigError("Invalid Qwen server model_custom_options")
-        if self._history_configuration == (policy_name, history_limits):
+        configuration = (policy_name, dict(history_limits), summary_during_audio, camera_timestamps)
+        if self._history_configuration == configuration:
             return
-        self._history_runtime = QwenHistoryRuntime(policy_name, history_limits)
-        self._history_configuration = (policy_name, dict(history_limits))
-        self.supports_auxiliary_requests = self._history_runtime.uses_history_context
+        self._history_runtime = QwenHistoryRuntime(
+            policy_name, history_limits, summary_during_audio=summary_during_audio, camera_timestamps=camera_timestamps
+        )
+        self._history_configuration = configuration
+        self.supports_auxiliary_requests = self._history_runtime.uses_budgeted_renderer
 
     @property
     def _tool_anchor_window(self) -> int | None:
@@ -425,7 +381,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     @property
     def uses_history_context(self) -> bool:
-        return self._history_runtime.uses_history_context
+        return self._history_runtime.uses_budgeted_renderer or self._history_runtime.camera_timestamps
 
     def bind_history_context(
         self, *, state: QwenDuplexSessionState, snapshot: DuplexHistorySnapshot, ledger: DuplexContextLedger
@@ -436,9 +392,29 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         self, *, state: QwenDuplexSessionState, history_revision: int, history: Sequence[Message]
     ) -> DuplexAuxiliaryPolicy | None:
         """Reconcile changed Session sources; unchanged stream events reuse planning."""
-        if not self._history_runtime.uses_history_context:
+        if not self._history_runtime.uses_budgeted_renderer:
             return None
         return self._history_runtime.policy_for(state.history_policy_state, history, history_revision)
+
+    def auxiliary_preempted_by_input(
+        self,
+        *,
+        payload: Mapping[str, object],
+        state: QwenDuplexSessionState,
+        has_new_user_input: bool,
+    ) -> bool:
+        """Let camera observations coexist with memory work until a real turn.
+
+        A camera creates ordinary user image items, but does not itself request
+        an answer. Treating each item as an unconsumed question parks all later
+        summaries. A response.create or audio submission still takes priority;
+        mixed image/question items retain the ordinary interactive behavior.
+        """
+        if payload.get("event") != "conversation.item.create":
+            return True
+        body = payload.get("payload")
+        item = body.get("item") if isinstance(body, Mapping) else None
+        return not isinstance(item, Mapping) or not is_camera_observation(item)
 
     async def prepare_auxiliary_request(
         self,
@@ -448,7 +424,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         state: QwenDuplexSessionState,
     ) -> DuplexAuxiliaryRequest | None:
         """Build one bounded summary from effective history and still-readable audio."""
-        if not self._history_runtime.uses_history_context:
+        if not self._history_runtime.uses_budgeted_renderer:
             return None
         return await self._history_runtime.prepare(state.history_policy_state, lambda: state.audio_history)
 
@@ -547,8 +523,6 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
     def validate_client_extra_body(self, extra_body):
         if not isinstance(extra_body, Mapping):
             return
-        if self._history_runtime.uses_history_context and extra_body.get("realtime_tools"):
-            raise DuplexRuntimeConfigError("Experimental Qwen history policies do not support tools")
         if extra_body.get("auto_response"):
             raise DuplexRuntimeConfigError(
                 "Qwen requires server VAD or explicit commits; native auto_response is unsupported"
@@ -565,7 +539,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         try:
             # The stage-0 config carries the full Omni hf_config; the speaker
             # names live in ``talker_config.speaker_id``.
-            self._supported_speakers = get_supported_speakers_from_hf_config(model_config.hf_config)
+            self._supported_speakers = get_supported_speakers(model_config)
         except Exception:
             logger.warning("Qwen duplex could not read the checkpoint's speaker list", exc_info=True)
             self._supported_speakers = set()
@@ -604,6 +578,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             "initial_user_text": config.initial_user_text,
             "voice": voice,
             "temperature": config.temperature,
+            "top_p": config.top_p,
+            "top_k": config.top_k,
             "max_tokens": config.max_tokens,
         }
         tools = config.extra_body.get("realtime_tools")
@@ -621,6 +597,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         anchors = current.get("qwen_call_anchors")
         if isinstance(anchors, Mapping):
             updated["qwen_call_anchors"] = dict(anchors)
+        if "qwen_call_sources" in current:
+            updated["qwen_call_sources"] = current["qwen_call_sources"]
         expired = current.get("qwen_expired_call_ids")
         if isinstance(expired, list) and expired:
             updated["qwen_expired_call_ids"] = [item for item in expired if isinstance(item, str)]
@@ -632,20 +610,36 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         *,
         call_id: str,
         history_len: int,
+        source_id: int | None = None,
     ) -> dict[str, object]:
-        """Remember the history length at ``function_call.done`` for this call."""
+        """Remember the originating history position and stable source for this call."""
         updated = dict(runtime_config)
         anchors = updated.get("qwen_call_anchors")
         copied = dict(anchors) if isinstance(anchors, Mapping) else {}
+        if source_id is not None and self._history_runtime.uses_budgeted_renderer:
+            sources = updated.get("qwen_call_sources")
+            updated["qwen_call_sources"] = {**(sources if isinstance(sources, Mapping) else {}), call_id: source_id}
         copied[call_id] = history_len
         kept, expired = _split_call_anchors(copied, history_len=history_len, window=self._tool_anchor_window)
         updated["qwen_call_anchors"] = kept
         _remember_expired(updated, expired)
         return updated
 
+    def prune_tool_followups(
+        self, runtime_config: Mapping[str, object], *, history_source_ids: Callable[[], set[int]]
+    ) -> Mapping[str, object] | None:
+        waiting = tool_turns(runtime_config, "qwen_tool_turns")
+        if not any(turn["exchange"].source_id is not None for turn in waiting):
+            return None
+        live = history_source_ids()
+        kept = [turn for turn in waiting if (source := turn["exchange"].source_id) is None or source in live]
+        if len(kept) == len(waiting):
+            return None
+        return {**runtime_config, "qwen_tool_turns": kept}
+
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
         # A notice waits for the next user turn; it is not an answer to speak.
-        return any(not turn.get("notice") for turn in _tool_turns(runtime_config, "qwen_tool_turns"))
+        return any(not turn.get("notice") for turn in tool_turns(runtime_config, "qwen_tool_turns"))
 
     def extra_prompt_config(self, runtime_config: Mapping[str, object]) -> Mapping[str, object]:
         extra: dict[str, object] = {}
@@ -689,8 +683,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         This does not decide whether a result may be accepted. ``None`` means
         the patch already matches the live runtime.
         """
-        current_by_call = _current_turns_by_call_id(current)
-        live_response_ids = _live_tool_response_ids(current)
+        # Waiting overwrites inflight. A failure puts the pair back there with no owner.
+        current_by_call = {turn["exchange"].call.call_id: turn for turn in tool_turns(current)}
         result = dict(updated)
         changed = False
         dropped_raw = result.pop("_qwen_dropped_tool_call_ids", None)
@@ -701,32 +695,19 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         )
         seen_call_ids: set[str] = set()
         for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
-            raw = result.get(key)
-            if not isinstance(raw, list):
-                continue
-            kept: list[object] = []
+            kept = []
             key_changed = False
-            for turn in raw:
-                if not isinstance(turn, dict):
-                    kept.append(turn)
-                    continue
-                call_id = _tool_call_id(turn)
-                owner = turn.get("response_id")
-                if call_id:
-                    seen_call_ids.add(call_id)
-                    current_turn = current_by_call.get(call_id)
-                    if current_turn is None and isinstance(owner, str) and owner:
-                        key_changed = True
-                        continue
-                    if current_turn is not None:
-                        adopted = _with_response_owner(turn, current_turn.get("response_id"))
-                        if adopted is not turn:
-                            key_changed = True
-                        kept.append(adopted)
-                        continue
-                elif isinstance(owner, str) and owner and owner not in live_response_ids:
+            for turn in tool_turns(result, key):
+                call_id = turn["exchange"].call.call_id
+                seen_call_ids.add(call_id)
+                current_turn = current_by_call.get(call_id)
+                if current_turn is None and turn.get("response_id"):
                     key_changed = True
                     continue
+                if current_turn is not None:
+                    adopted = _with_response_owner(turn, current_turn.get("response_id"))
+                    key_changed |= adopted is not turn
+                    turn = adopted
                 kept.append(turn)
             if not key_changed:
                 continue
@@ -736,9 +717,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             else:
                 result.pop(key, None)
         carried: list[dict[str, object]] = []
-        for turn in _tool_turns(current, "qwen_tool_turns"):
-            call_id = _tool_call_id(turn)
-            if call_id and call_id not in seen_call_ids and call_id not in dropped_ids:
+        for turn in tool_turns(current, "qwen_tool_turns"):
+            call_id = turn["exchange"].call.call_id
+            if call_id not in seen_call_ids and call_id not in dropped_ids:
                 carried.append(turn)
         if carried:
             changed = True
@@ -795,7 +776,11 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                     result.pop("qwen_expired_call_ids", None)
         if changed:
             owner = result.get("qwen_tool_response_id")
-            if isinstance(owner, str) and owner and owner not in _live_tool_response_ids(result):
+            if (
+                isinstance(owner, str)
+                and owner
+                and not any(turn.get("response_id") == owner for turn in tool_turns(result))
+            ):
                 result.pop("qwen_tool_response_id", None)
         return result if changed else None
 
@@ -836,8 +821,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         awaiting_playback: bool = False,
         response_id: str | None = None,
         release_owner: bool = False,
-    ) -> dict[str, object] | None:
-        """Drop a submitted tool pair only when that response stored its text.
+    ) -> dict[str, object] | DuplexResponseCommit | None:
+        """Settle a submitted tool pair only when that response stored its text.
 
         The pair stays inflight while playback can still store the answer.
         ``committed`` is false for cancel, failure, or
@@ -845,17 +830,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         back. A settlement for a different response leaves this pair alone.
         The pair is not in ``session.history``.
         """
-        inflight_raw = runtime_config.get("qwen_tool_turns_inflight")
-        inflight = inflight_raw if isinstance(inflight_raw, list) else []
-        waiting_raw = runtime_config.get("qwen_tool_turns")
-        waiting = [turn for turn in waiting_raw if isinstance(turn, dict)] if isinstance(waiting_raw, list) else []
+        inflight = tool_turns(runtime_config, "qwen_tool_turns_inflight")
+        waiting = tool_turns(runtime_config, "qwen_tool_turns")
         if awaiting_playback and not committed:
             return None
         owner = runtime_config.get("qwen_tool_response_id")
 
-        def _owns(turn: object) -> bool:
-            if not isinstance(turn, dict):
-                return False
+        def _owns(turn: dict) -> bool:
             turn_owner = turn.get("response_id")
             if isinstance(response_id, str) and isinstance(turn_owner, str):
                 return turn_owner == response_id
@@ -864,7 +845,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             return True
 
         owned = [turn for turn in inflight if _owns(turn)]
-        rest = [turn for turn in inflight if isinstance(turn, dict) and not _owns(turn)]
+        rest = [turn for turn in inflight if not _owns(turn)]
         # Only a pair that already names this response. A new result has no id yet.
         tagged_waiting = [
             turn for turn in waiting if isinstance(response_id, str) and turn.get("response_id") == response_id
@@ -879,11 +860,14 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             updated.pop("qwen_tool_response_id", None)
         if committed:
             updated["qwen_tool_turns"] = [turn for turn in waiting if turn not in tagged_waiting]
-        elif owned:
+            if self._history_runtime.uses_budgeted_renderer:
+                ordered = ordered_tool_turns([*owned, *tagged_waiting])
+                exchanges = tuple(turn["exchange"] for turn in ordered if not turn.get("notice"))
+                if exchanges:
+                    return DuplexResponseCommit(updated, exchanges)
+        elif not committed and owned:
             restored = []
             for turn in owned:
-                if not isinstance(turn, dict):
-                    continue
                 if release_owner:
                     restored.append({key: value for key, value in turn.items() if key != "response_id"})
                 else:
@@ -923,7 +907,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         """Accept a tool result for the next Qwen prompt.
 
         Each accepted result is one ``qwen_tool_turns`` entry. Its
-        ``history_len`` is the length stored when the call was published.
+        ``history_len`` is the history position recorded for the originating request.
         ``history_len`` here is only the fallback for a result whose call was
         not published through this plugin. The next prompt splices that pair
         after the messages that existed then. A bare ``response.create`` opens
@@ -958,8 +942,14 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         receipt_len = history_len if isinstance(history_len, int) else None
         history_len = _anchored_history_len(current, item, history_len)
         updated = dict(current)
-        turns = [turn for turn in updated.get("qwen_tool_turns", []) if isinstance(turn, dict)]
-        turns.append(_tool_turn(history_len, call_id, name, arguments, output))
+        turns = tool_turns(updated, "qwen_tool_turns")
+        source_id = None
+        sources = updated.get("qwen_call_sources")
+        if isinstance(sources, Mapping) and call_id in sources:
+            remaining = dict(sources)
+            source_id = remaining.pop(call_id)
+            updated["qwen_call_sources"] = remaining
+        turns.append(_tool_turn(history_len, call_id, name, arguments, output, source_id))
         updated["qwen_tool_turns"] = turns
         anchors = updated.get("qwen_call_anchors")
         if isinstance(anchors, Mapping):
@@ -997,8 +987,8 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             return None
         call_id = abandonment.origin.call_id
         updated["qwen_tool_turns"] = [
-            {**turn, "notice": True} if _tool_call_id(turn) == call_id else turn
-            for turn in _tool_turns(updated, "qwen_tool_turns")
+            {**turn, "notice": True} if turn["exchange"].call.call_id == call_id else turn
+            for turn in tool_turns(updated, "qwen_tool_turns")
         ]
         return updated
 
@@ -1010,6 +1000,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         if params and params[0] is not None:
             if runtime_config.get("temperature") is not None:
                 params[0].temperature = float(runtime_config["temperature"])
+            if runtime_config.get("top_p") is not None:
+                params[0].top_p = float(runtime_config["top_p"])
+            if runtime_config.get("top_k") is not None:
+                params[0].top_k = int(runtime_config["top_k"])
             if isinstance(runtime_config.get("max_tokens"), int):
                 params[0].max_tokens = runtime_config["max_tokens"]
         return params
@@ -1018,7 +1012,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         self, config: dict[str, object], *, state: QwenDuplexSessionState, payload: dict[str, object]
     ) -> dict[str, object]:
         """Capture effective input on the session loop before offloading rendering."""
-        if not self._history_runtime.uses_history_context:
+        if not self._history_runtime.uses_budgeted_renderer:
             return self._prepare_original_prompt_config(config, state=state, payload=payload)
         self._history_runtime.validate_history(config.get("conversation", ()))
         previous_audio = list(state.audio_history)
@@ -1029,7 +1023,12 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # The cache holds the source-filtered submission, including partial
         # deletion. Only genuinely unbound input needs an anonymous fallback.
         current = {} if current_is_in_history else payload
-        prompt = self._history_runtime.foreground(memory, current, state.audio_history)
+        followup = any(
+            not turn.get("notice") and turn["exchange"].source_id in memory.snapshot.source_ids
+            for turn in tool_turns(config, "qwen_tool_turns")
+            if memory.snapshot is not None
+        )
+        prompt = self._history_runtime.foreground(memory, current, state.audio_history, tool_followup=followup)
         logger.debug("Qwen history memory counts=%s retained_audio_bytes=%d", dict(memory.counts), memory.audio_bytes)
         return {**config, HISTORY_PROMPT: prompt}
 
@@ -1099,15 +1098,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         else:
             # Legacy submissions concatenate commits since the last tool or
             # assistant boundary when they carry no explicit source metadata.
-            lengths = []
-            for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
-                turns = config.get(key)
-                if isinstance(turns, list):
-                    lengths.extend(
-                        turn["history_len"]
-                        for turn in turns
-                        if isinstance(turn, dict) and isinstance(turn.get("history_len"), int)
-                    )
+            lengths = [turn["history_len"] for turn in tool_turns(config)]
             start = unanswered_turn_start(history, lower_bound=max(lengths, default=0))
             pending = [
                 message["content"]
@@ -1149,18 +1140,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         if self._history_runtime.behavior.audio_retention == "original":
             return current_is_in_history
         has_audio = bool(payload.get("audio"))
-        # Reserve one of the four audio slots for the actual submitted input,
+        # Reserve one cache slot for the actual submitted input,
         # including when deferred input has no trailing user history entry.
-        history_limit = self._history_runtime.behavior.audio_cache_items
-        assert history_limit is not None
+        history_limit = self._history_runtime.behavior.audio_cache_items or self._history_runtime.limits.max_audio_items
         history_limit -= int(has_audio and not current_is_in_history)
         retained = state.audio_history[-history_limit:] if history_limit else []
-        byte_limit = self._history_runtime.behavior.audio_cache_bytes
-        while (
-            byte_limit is not None
-            and len(retained) > 1
-            and sum(len(value.get("audio", "")) for _, value in retained) > byte_limit
-        ):
+        byte_limit = self._history_runtime.behavior.audio_cache_bytes or self._history_runtime.limits.max_audio_bytes
+        while len(retained) > 1 and sum(len(value.get("audio", "")) for _, value in retained) > byte_limit:
             retained.pop(0)
         state.audio_history = retained
         return current_is_in_history
@@ -1168,11 +1154,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
     def _prepare_original_prompt_config(self, config, *, state, payload):
         """Prepare raw source items; only explicit recent enables legacy clipping."""
         current_is_in_history = self._bind_audio_history(config, state=state, payload=payload)
-        history = config.get("conversation", [])
+        history = state.history_policy_state.timed_history(config.get("conversation", []))
         # Formatting may read the L1 view; audio binding stays on ``history``.
         view = config.get("conversation_view")
         if not self._history_runtime.behavior.use_media_view or not isinstance(view, list) or len(view) != len(history):
             view = None
+        elif self._history_runtime.camera_timestamps:
+            view = state.history_policy_state.timed_history(view)
         current_turn_start = unanswered_turn_start(history)
         has_audio = bool(payload.get("audio"))
         retained = state.audio_history
@@ -1256,30 +1244,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             parts = [{"type": "text", "text": transcript}]
         return parts
 
-    @staticmethod
-    def format_history(messages):
-        """Merge user items as Qwen's official web_demo.format_history does.
-
-        This is a model-input view, not a mutation of addressable session items.
-        Empty assistant messages remain boundaries for interrupted/unheard turns.
-        """
-        formatted = []
-        pending = []
-        for message in messages:
-            if message.get("role") == "user":
-                content = message.get("content")
-                pending.extend([{"type": "text", "text": content}] if isinstance(content, str) else content or [])
-                continue
-            if pending:
-                formatted.append({"role": "user", "content": pending})
-                pending = []
-            formatted.append(message)
-        if pending:
-            # The official demo puts media before the final turn's instruction.
-            media = [part for part in pending if part.get("type") != "text"]
-            text = [part for part in pending if part.get("type") == "text"]
-            formatted.append({"role": "user", "content": media + text})
-        return formatted
+    format_history = staticmethod(format_qwen_history)
 
     @staticmethod
     def _trim_prompt_images(messages, images, *, max_images=MAX_PROMPT_IMAGES):
@@ -1326,60 +1291,15 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         return [{"type": "audio"}], audio
 
     @staticmethod
-    def _collect_tool_turns(raw: object) -> list[dict[str, object]]:
-        turns: list[dict[str, object]] = []
-        if not isinstance(raw, list):
-            return turns
-        for turn in raw:
-            if not isinstance(turn, dict):
-                continue
-            history_len = turn.get("history_len")
-            pair = turn.get("messages")
-            if not isinstance(history_len, int) or not isinstance(pair, list):
-                continue
-            item: dict[str, object] = {"history_len": history_len, "messages": pair}
-            if turn.get("notice"):
-                item["notice"] = True
-            response_id = turn.get("response_id")
-            if isinstance(response_id, str) and response_id:
-                item["response_id"] = response_id
-            turns.append(item)
-        return turns
-
-    @staticmethod
-    def _splice_tool_turns(messages, turns):
-        """Insert each tool pair after the history it was accepted against.
-
-        Returns ``(messages, remaining_turns, inflight_turns)``. Turns whose
-        ``history_len`` is at or before the first kept message belonged to a
-        user turn that already left the window and are dropped. Spliced turns
-        leave ``remaining_turns``. A turn that already names a response keeps
-        that id so the playback ACK can still drop it.
-        """
-        waiting = Qwen3OmniDuplexPlugin._collect_tool_turns(turns)
-        if not waiting:
-            cleaned = [{key: value for key, value in message.items() if key != "_src"} for message in messages]
-            return cleaned, None, None
-        sources = [message.get("_src") for message in messages if isinstance(message.get("_src"), int)]
-        earliest = min(sources) if sources else None
-
-        def _kept(turn: dict[str, object]) -> bool:
-            history_len = turn.get("history_len")
-            return earliest is None or not isinstance(history_len, int) or history_len > earliest
-
-        waiting = [turn for turn in waiting if _kept(turn)]
-        pending = sorted(waiting, key=lambda turn: turn["history_len"])
-        spliced = []
-        for message in messages:
-            src = message.get("_src")
-            src_index = src if isinstance(src, int) else 10**9
-            while pending and pending[0]["history_len"] <= src_index:
-                spliced.extend(pending.pop(0)["messages"])
-            cleaned = {key: value for key, value in message.items() if key != "_src"}
-            spliced.append(cleaned)
-        for turn in pending:
-            spliced.extend(turn["messages"])
-        return spliced, [], waiting
+    def _record_tool_turns(prompt, active):
+        """Stage tool ownership updates for a successful prompt submission."""
+        if not active:
+            return
+        prompt["_qwen_tool_turns_remaining"] = []
+        kept = {turn["exchange"].call.call_id for turn in prompt["_qwen_tool_turns_inflight"]}
+        dropped = [turn["exchange"].call.call_id for turn in active if turn["exchange"].call.call_id not in kept]
+        if dropped:
+            prompt["_qwen_dropped_tool_call_ids"] = dropped
 
     async def prepare_append_plan(self, **kwargs):
         # History mutation has already happened on the session loop. The worker
@@ -1394,11 +1314,12 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             raise DuplexRuntimeConfigError("Qwen generation requires a committed audio turn")
         if HISTORY_PROMPT in session_config:
             output_tokens = getattr(sampling_params, "max_tokens", None) or 2048
-            return DuplexAppendPlan(
-                prompt=self._history_runtime.build_foreground(
-                    session_config[HISTORY_PROMPT], runtime_config, output_tokens
-                )
+            active = tool_turns(runtime_config)
+            prompt = self._history_runtime.build_foreground(
+                session_config[HISTORY_PROMPT], runtime_config, output_tokens
             )
+            self._record_tool_turns(prompt, active)
+            return DuplexAppendPlan(prompt=prompt)
         has_audio = bool(payload.get("audio"))
         if not has_audio and payload.get("type") != "conversation":
             raise DuplexRuntimeConfigError("Qwen generation requires a committed audio turn")
@@ -1421,10 +1342,13 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         # history yet. Put it back on the waiting list so this prompt uses the
         # same splice. The response id stays, so that response's ACK can drop it.
         folded = [
-            *self._collect_tool_turns(runtime_config.get("qwen_tool_turns_inflight")),
-            *self._collect_tool_turns(session_config.get("qwen_tool_turns")),
+            *tool_turns(runtime_config, "qwen_tool_turns_inflight"),
+            *tool_turns(session_config, "qwen_tool_turns"),
         ]
-        history, remaining_tool_turns, inflight_tool_turns = self._splice_tool_turns(list(history), folded)
+        history = list(history)
+        earliest = min((m["_src"] for m in history if isinstance(m.get("_src"), int)), default=None)
+        inflight = [turn for turn in folded if earliest is None or cast(int, turn["history_len"]) > earliest]
+        history = splice_tool_turns(history, inflight)
         if has_audio and runtime_config.get("initial_user_text"):
             history = [*history, {"role": "user", "content": runtime_config["initial_user_text"]}]
         audios = []
@@ -1440,10 +1364,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                     parts = []
                     for part in content:
                         if part.get("type") == "image_url":
-                            encoded = part["image_url"]["url"].split(",", 1)[1]
-                            with open_image(io.BytesIO(base64.b64decode(encoded, validate=True))) as image:
-                                image.thumbnail((448, 448))
-                                images.append(image.convert("RGB").copy())
+                            images.append(decode_image(part["image_url"]["url"]))
                             parts.append({"type": "image"})
                         elif part.get("type") == "text":
                             parts.append(part)
@@ -1506,15 +1427,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             except (OSError, ValueError):
                 logger.exception("Failed to capture Qwen visual input request=%s", request_id)
         prompt_payload: dict[str, object] = {"prompt": prompt, "multi_modal_data": mm}
-        if remaining_tool_turns is not None:
-            # Private write-back for the session after a successful submit.
-            prompt_payload["_qwen_tool_turns_remaining"] = remaining_tool_turns
-        if inflight_tool_turns is not None:
-            prompt_payload["_qwen_tool_turns_inflight"] = inflight_tool_turns
-        kept_call_ids = set(_call_ids_of(remaining_tool_turns)) | set(_call_ids_of(inflight_tool_turns))
-        dropped_call_ids = [call_id for call_id in _call_ids_of(folded) if call_id not in kept_call_ids]
-        if dropped_call_ids:
-            prompt_payload["_qwen_dropped_tool_call_ids"] = dropped_call_ids
+        if folded:
+            prompt_payload["_qwen_tool_turns_inflight"] = inflight
+            self._record_tool_turns(prompt_payload, folded)
         conversation = session_config.get("conversation")
         anchors = runtime_config.get("qwen_call_anchors")
         if isinstance(conversation, list) and isinstance(anchors, Mapping):

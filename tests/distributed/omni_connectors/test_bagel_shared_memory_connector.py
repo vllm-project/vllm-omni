@@ -4,7 +4,7 @@
 """
 End-to-end tests for Bagel with shared memory connector: img2img and text2img.
 
-- img2img: validates output vs reference pixels within a ±10 tolerance on
+- img2img: validates output vs reference pixels within a ±12 tolerance on
   CUDA and a ±25 tolerance on ROCm.
 - text2img: validates output vs reference pixels within a ±5 tolerance
   (equivalent to `examples/offline_inference/bagel/end2end.py` with
@@ -69,7 +69,8 @@ TEXT2IMG_REFERENCE_PIXELS = [
 ]
 
 
-PIXEL_TOLERANCE = 10
+# Four H100 (SM90) runs on vLLM 0.35 reproduced a maximum channel delta of 11.
+PIXEL_TOLERANCE = 12
 # Three independent MI300X MERGE runs reproduced a maximum channel delta of
 # 21 at one img2img probe while the other nine probes and text2img remained
 # within their existing bounds. Retain four levels of headroom for ROCm drift.
@@ -100,6 +101,7 @@ def _configure_sampling_params(omni: Omni, num_inference_steps: int = 15) -> lis
     """
     params_list = omni.default_sampling_params_list
     if len(params_list) > 1:
+        params_list[1].seed = 52
         params_list[1].num_inference_steps = num_inference_steps  # type: ignore
         params_list[1].extra_args = {  # type: ignore
             "cfg_text_scale": 4.0,

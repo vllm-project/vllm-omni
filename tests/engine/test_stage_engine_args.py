@@ -9,6 +9,7 @@ import sys
 import types
 from dataclasses import fields, replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -89,13 +90,12 @@ _TOPOLOGY_ONLY_ENGINE_ARGS = frozenset({"inline_diffusion"})
 _OMNI_ONLY_LLM_STAGE_ENGINE_FIELDS = frozenset(
     {
         "final_output",
-        "use_v2_model_runner",
-        "supports_native_mrv2_data_plane",
         "active_stream_window",
         "codec_frame_rate_hz",
         "custom_voice_dir",
         "devices",
         "disable_autocast",
+        "dit_load_aware_config",
         "enable_broadcast_weight_load",
         "enable_multithread_weight_load",
         "env",
@@ -111,8 +111,13 @@ _OMNI_ONLY_LLM_STAGE_ENGINE_FIELDS = frozenset(
         "pooling_output_decoder",
         "silence_ban_frames",
         "subtalker_sampling_params",
+        "supports_duplex_mrv2",
+        "supports_resumable_speech",
+        "supports_live_sessions",
+        "supports_native_mrv2_data_plane",
         "task_type",
         "tokenizer_subdir",
+        "use_v2_model_runner",
     }
 )
 
@@ -181,6 +186,28 @@ def test_qwen3_omni_preserves_explicit_auto_moe_backend():
     stage_init_utils._maybe_set_qwen3_omni_moe_backend(engine_args)
 
     assert engine_args["moe_backend"] == "auto"
+
+
+@pytest.mark.parametrize("scheduler_owned", [False, True])
+def test_resumable_speech_pipeline_projections(tmp_path, scheduler_owned):
+    from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
+    from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
+        QWEN3_OMNI_PIPELINE,
+        QWEN3_OMNI_RESUMABLE_PIPELINE,
+        QWEN3_OMNI_THINKER_ONLY_PIPELINE,
+    )
+
+    pipeline = QWEN3_OMNI_RESUMABLE_PIPELINE if scheduler_owned else QWEN3_OMNI_PIPELINE
+    deploy = load_deploy_config(get_deploy_config_path("qwen3_omni_moe.yaml"))
+    legacy, typed = _legacy_and_typed_stages(pipeline, deploy, str(tmp_path))
+    assert not QWEN3_OMNI_THINKER_ONLY_PIPELINE.stages[0].supports_resumable_speech
+    for stage in pipeline.stages:
+        for args in (
+            build_engine_args_dict(legacy[stage.stage_id], str(tmp_path)),
+            build_engine_args_dict_from_omni_stage_config(typed.stage_by_id(stage.stage_id), str(tmp_path)),
+        ):
+            assert args["supports_resumable_speech"] is True
+            assert uses_native_resumable_speech(SimpleNamespace(**args)) is not scheduler_owned
 
 
 def test_qwen3_omni_nvfp4_ci_config_preserves_auto_moe_backend(tmp_path):
@@ -961,10 +988,12 @@ def test_typed_engine_args_match_current_registry_backend_semantics(model_type, 
     )
     monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.device_name", "cuda")
     model = _fake_model_root(pipeline, tmp_path)
-    if model_type in {"fish_omni", "lfm3_audio", "lfm3_audio_text", "lfm3_omni", "lfm3_omni_text"}:
-        with pytest.raises(ValueError, match="Model Runner V1 is not supported"):
-            _legacy_and_typed_stages(pipeline, deploy, model=model)
-        return
+    for stage in pipeline.stages:
+        if stage.unsupported_runner_reason:
+            with pytest.raises(ValueError) as exc:
+                _legacy_and_typed_stages(pipeline, deploy, model=model)
+            assert stage.unsupported_runner_reason in str(exc.value)
+            return
     legacy_stages, omni_config = _legacy_and_typed_stages(
         pipeline,
         deploy,
@@ -1001,6 +1030,7 @@ def test_typed_engine_args_match_current_registry_backend_semantics(model_type, 
     [
         ("indextts2", "indextts2.yaml"),
         ("indextts2", "indextts2_low_latency.yaml"),
+        ("indextts2_5", "indextts2_5.yaml"),
         ("yue2", "yue2.yaml"),
     ],
 )

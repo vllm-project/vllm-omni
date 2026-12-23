@@ -11,14 +11,42 @@ This implements [RFC #7222](https://github.com/vllm-project/vllm-omni/issues/722
 | `qwen3-turn --vad` | Server detects trailing silence; speech interrupts replies | Sampled frames with each spoken turn | Yes |
 | `qwen3-turn --semantic-vad` | Silero detects pauses; Smart Turn checks completion; speech interrupts replies | Sampled frames with each spoken turn | Yes |
 | `aura-ptt` | Hold **Hold to talk**; release commits. Hold also stops local playback | Sticky frames with speech; vision-follow every 2 frames only while unlocked (locked from PTT release until text-final / listen) | Yes |
+| `aura-ptt --vad` | Server detects trailing silence; speech interrupts replies | Sticky frames with speech; vision-follow is video-only between utterances | Yes |
+| `aura-ptt --semantic-vad` | Silero detects pauses; Smart Turn checks completion; speech interrupts replies | Sticky frames with speech; vision-follow is video-only between utterances | Yes |
 | `joyai-turn` | Latest observation once per second while idle, or **Send observation**; waits for response completion and playback | Camera frames without audio input | Yes |
 | `joyai-turn --speech-input` | Hold to talk; release commits speech, then camera observations resume while idle | Latest frame with speech and camera-only observations | Yes |
 | `joyai-turn --speech-input --vad` | Server detects trailing silence; speech interrupts replies | Latest frame with each utterance; no automatic camera-only commits | Yes |
+| `personaplex-native` | Model-controlled conversation, continuous audio input | No | No |
 
 Qwen3 VAD uses an engine-owned duplex plugin: microphone upload continues
 while replies stream, and speech can interrupt generation and playback. The
 checkpoint still generates committed turns; this is not native streaming-input
 KV decoding.
+
+## PersonaPlex: native duplex with Assistant captions
+
+Start the PersonaPlex backend, then the shared WebUI in a second terminal:
+
+```bash
+vllm serve nvidia/personaplex-7b-v1 --omni --port 8091 \
+    --deploy-config vllm_omni/deploy/personaplex.yaml
+
+python -m examples.online_serving.realtime_web --profile personaplex-native \
+    --ws-backend ws://127.0.0.1:8091 --port 7862
+```
+
+Open `http://localhost:7862`, set the role prompt, and start a session. The
+profile uses the bundled `NATF2.pt` voice. Microphone upload continues while
+the assistant speaks. Muting silences any buffered samples and keeps sending
+80 ms frames of 24 kHz float32 PCM on schedule. Playback uses PCM16.
+
+Assistant captions come from the model's native text tokens. User speech is
+not transcribed, and no separate ASR is added. The WebUI does not save audio.
+PersonaPlex keeps a continuous response ID, so the UI starts another
+**Assistant** row after a caption gap of at least two seconds on the output
+audio timeline. This is a display heuristic: short replies may share a row,
+and long pauses within a reply may split it. It does not cancel generation or
+clear playback, and network delays alone do not create rows.
 
 ## MiniCPM: existing command stays valid
 
@@ -42,9 +70,13 @@ speak. **Unmute** resumes combined microphone/video input. Turning the camera
 off while muted stops input uploads. This requires a backend with MiniCPM
 video-only input support.
 
-## AURA: push-to-talk duplex
+## AURA: duplex Realtime
 
-AURA has no client VAD. Start the duplex serve, then the thin wrapper:
+Turn control is either **push-to-talk** (default) or engine VAD
+(`--vad` / `--semantic-vad`). Start the duplex serve (see
+[`aura_omni`](../aura_omni/README.md)), then the thin wrapper or the shared host
+with `--profile aura-ptt`. Keep **Camera** on so sticky frames travel with audio.
+MiniCPM / Qwen profiles do not set `pushToTalk`, so the PTT control stays hidden.
 
 ```bash
 bash examples/online_serving/aura_omni/run_duplex_smoke_serve.sh
@@ -53,26 +85,59 @@ python -m examples.online_serving.aura_omni.realtime_web \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
 ```
 
-Or select the profile on the shared host:
+Or:
 
 ```bash
 python -m examples.online_serving.realtime_web --profile aura-ptt \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
 ```
 
-Open the UI, start a session, optionally enable **Camera**, then **hold**
-**Hold to talk** to stream `is_speech=true` PCM (with sticky camera frames).
-**Release** to `input_audio_buffer.commit`. Holding the button stops playback
+Add `--vad` or `--semantic-vad` to either UI command. Open the UI, start a
+session, and enable **Camera**. Frames are captured at 2 fps.
+
+### Push-to-talk (default)
+
+**Hold to talk** streams `is_speech=true` PCM (with sticky camera frames).
+**Release** sends `input_audio_buffer.commit`. Holding the button stops playback
 in the browser only; the in-flight response is not cancelled on the server.
-With the camera on, frames are still captured at 2 fps. While the button is
-up they are committed once per two frames (`is_speech=false` + silent PCM).
-Both frames of that commit are sent and packed as one video (`<|video_pad|>`).
-Turns still open from this client commit, not from a server-side auto trigger.
-but only after the prior spoken turn unlocks (text-final or `response.listen`).
-Release itself locks vision immediately so a follow-up frame cannot abort the
-just-committed speech turn on Stage0/1 (`max_num_seqs=1`). Audio still playing
-does not hold the next vision turn once text is done.
-MiniCPM / Qwen profiles do not set `pushToTalk`, so the PTT control stays hidden.
+
+While the button is up, idle frames are committed once per two frames: a
+frame-only `input_audio_buffer.append` (`video_frames`, `is_speech: false`, no
+PCM) followed by an explicit `input_audio_buffer.commit`. Both frames of that
+commit are packed as one video (`<|video_pad|>`). Turns still open from this
+client commit, not from a server-side auto trigger, and only after the prior
+spoken turn unlocks (text-final or `response.listen`). Release itself locks
+vision immediately so a follow-up frame cannot abort the just-committed speech
+turn on Stage0/1 (`max_num_seqs=1`). Audio still playing does not hold the next
+vision turn once text is done.
+
+### Server VAD (`--vad` and `--semantic-vad`)
+
+These flags replace push-to-talk: the mic stays open, the Hold control is
+hidden, and the engine commits after a pause. Speech can interrupt generation
+and playback. Idle camera observations stay on, but they are video-only (no
+silent PCM pad) so they do not look like speech to Silero.
+
+`--vad` uses Silero `server_vad` (~500 ms of trailing silence).
+`--semantic-vad` uses the same mic path plus Smart Turn (`eagerness: auto`:
+about 1.2 s before a complete-turn check, up to 4 s if incomplete). See
+[Semantic VAD](#semantic-vad-silero--smart-turn) for the artifact and eagerness
+details.
+
+The engine loads Silero / Smart Turn from the Hugging Face cache (it does not
+download while serving). Optional `duplex_session.server_vad_model_path` and
+`semantic_vad_model_path` pin local ONNX files; they are not required when the
+pinned artifacts are already cached.
+
+```bash
+python -m examples.online_serving.realtime_web --profile aura-ptt --vad \
+    --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
+```
+
+```bash
+python -m examples.online_serving.realtime_web --profile aura-ptt --semantic-vad \
+    --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
+```
 
 ## JoyAI: camera observations and spoken replies
 
@@ -178,14 +243,18 @@ Each committed utterance starts a normal Thinker → Talker → Code2Wav request
 it does not append input to a live Qwen KV cache. The capability response reports
 `implementation_level: turn_based_duplex` and `supports_core_resumable_request: false`.
 
-The plugin retains up to four audio inputs (including the current turn), pruning
-older audio at an 8 MiB base64 budget; one current utterance is bounded by the
-engine's pending-input limit. The UI reports playback progress both on normal
+The default `full_history` policy retains original input audio and images until
+their source items are deleted. Each request must fit the deployed model's
+context and media limits; overflow returns `input_capacity_exceeded` without
+clipping history. Select `recent` explicitly to use the legacy four-audio window
+and 8 MiB base64 cache. One current utterance is bounded by the engine's
+pending-input limit. The UI reports playback progress both on normal
 drain and on interruption. Qwen does not provide text/audio alignment, so assistant
 text enters history only after the complete audio response has been generated and
 acknowledged as played. A partially played answer contributes no guessed text
 prefix. Image conversation items remain available until deleted. Model context limits still apply.
-The bundled duplex deploy allows four audio inputs and eight images per prompt.
+The bundled MRv2 deployment inherits vLLM's per-request media-count defaults;
+Session image admission and pending-input budgets still apply.
 Use headphones to avoid speaker audio triggering VAD interruption. Reference
 voices and tool calls are not supported by this plugin.
 
@@ -301,13 +370,25 @@ Speak and let VAD commit your audio, or send `response.create` after adding an
 image/text item. A manual `input_audio_buffer.commit` only commits audio; follow
 it with `response.create` to generate. Images persist across audio commits,
 interruptions, and audio-buffer clears. Remove them with `conversation.item.delete`.
-The browser retains eight camera items and deletes the oldest before adding a
+By default, the browser retains eight camera items and deletes the oldest before adding a
 ninth. Camera-off stops capture but leaves those items in the conversation.
 
-This deployment accepts JPEG/PNG Base64 data URLs with a total image-context
-budget of eight images and 4 MiB; external image URLs are not supported. Clients
-must delete old image items when reaching the limit. There is no precise
-video/audio timestamp alignment or native streaming-video KV update.
+Qwen accepts JPEG/PNG Base64 data URLs. External image URLs are unsupported.
+The server defaults to 200 stored images and 32 MiB of encoded URLs for
+`full_history` and `incremental`. The legacy `recent` policy accepts eight
+images and 4 MiB. These limits are independent of browser eviction.
+
+For long camera sessions, enable the [continuous video overlay](../../../docs/design/fullduplex.md#continuous-video-overlay)
+on the backend and start the web server with `--server-camera-history`.
+The browser then leaves frames in the Session. Compression reduces the model
+input while the server retains the original items. At 1 fps, ten minutes
+requires 600 image slots and enough bytes for all encoded URLs.
+
+The overlay sets `duplex_session.model_custom_options.history_camera_timestamps: true`
+so Qwen adds Session-relative arrival times to image-only messages in the
+model prompt. This setting defaults to false and is independent of the
+browser's frame retention. Arrival times include network delays. Client
+timestamps and mixed image/text messages stay unchanged.
 
 ### Protocol compatibility boundary
 
@@ -335,15 +416,21 @@ This Qwen3 UI profile requires the server-VAD deployment above.
 
 - `--backend` / `--ws-backend`: backend WebSocket origin (not the full `/v1/realtime` URL).
 - `--model`: override the wrapper's model name.
-- `--manual` / `--vad` / `--semantic-vad`: Qwen turn control; manual turns are
-  the default. `--vad` uses Silero only; `--semantic-vad` requires `qwen3-turn`
-  and both Silero and Smart Turn artifacts (see [Semantic VAD](#semantic-vad-silero--smart-turn)).
+- `--manual` / `--vad` / `--semantic-vad`: turn control; manual turns are
+  the default. `--vad` uses Silero only; `--semantic-vad` is for `qwen3-turn`
+  or `aura-ptt` and needs both Silero and Smart Turn artifacts (see
+  [Semantic VAD](#semantic-vad-silero--smart-turn)).
 - `--public-realtime-url`: optional browser-visible WebSocket URL; otherwise the
   static host proxies `/v1/realtime` on the same origin.
 - `--host`, `--port`: UI bind address and port (default port 7862).
 - `--ref-audio`: optional MiniCPM assistant voice override; the server uses the
   model-bundled `assets/HT_ref_audio.wav` when it is omitted. Rejected for
   Qwen3 and AURA.
+
+WebFetch stays off unless `VLLM_REALTIME_WEB_TOOL_WEBFETCH=1` and the tool
+profile is `safe`. The private-address check resolves the host once, then the
+HTTP client resolves it again, so a DNS rebinding answer can still reach a
+private address. Treat that check as best effort.
 
 Microphone and camera access require `localhost` or HTTPS. For a remote backend,
 use an SSH tunnel to the UI host or an HTTPS reverse proxy with WebSocket support.

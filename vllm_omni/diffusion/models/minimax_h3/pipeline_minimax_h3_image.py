@@ -28,8 +28,11 @@ from __future__ import annotations
 
 import json
 import os
+import weakref
 from collections.abc import Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+from functools import cached_property
 from itertools import groupby
 from math import sqrt
 from pathlib import Path
@@ -40,20 +43,25 @@ import torch
 import torch.nn as nn
 from PIL import Image, ImageOps
 from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
+from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, validate_diffusion_sleep
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.offloader import OffloadPlan
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
+from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, offload_enabled
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
     IMAGE_PAD,
@@ -66,14 +74,17 @@ from .denoise_loop import (
     MINIMAX_H3_AUDIO_ROW_WIDTH,
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
     MiniMaxH3DenoiseBranch,
+    minimax_h3_publish_denoise_progress,
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .image_resize import resize_lanczos_uint8
 from .image_vae import MiniMaxH3ImageVAE
-from .minimax_h3_transformer import MiniMaxH3DiTModel
+from .minimax_h3_blocks import MiniMaxH3Attention
+from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
-from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_rank_world
+from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_cpu_rank_world, _dit_rank_world
+from .reference_isolation import reference_isolation_enabled
 
 logger = init_logger(__name__)
 
@@ -99,6 +110,11 @@ _TEXT_TAG = 1
 _VISUAL_TAG = 0
 _LATENT_CHANNELS = 24
 _PATCH = (1, 2, 2)
+
+
+def _report_text_failure(future: Future[Any]) -> None:
+    if not future.cancelled() and (error := future.exception()) is not None:
+        logger.error("Text preparation also failed during reference encoding", exc_info=error)
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +183,7 @@ def minimax_h3_resize_image_output(images: torch.Tensor, width: int, height: int
     """
     if images.dtype != torch.uint8 or images.ndim != 4 or images.shape[1] != 3:
         raise ValueError(f"expected uint8 [B, 3, H, W] images, got {images.dtype} {list(images.shape)}")
-    if images.is_cuda:
+    if images.is_cuda or images.device.type == "npu":
         # Same fixed-point arithmetic as Pillow, on the device (image_resize.py).
         return resize_lanczos_uint8(images, width, height)
     resized = []
@@ -290,7 +306,14 @@ def _load_reference(value: Any) -> Image.Image:
 def get_minimax_h3_image_post_process_func(od_config: OmniDiffusionConfig):
     del od_config
 
-    def post_process_func(images: torch.Tensor, output_type: str = "pil"):
+    def post_process_func(
+        images: torch.Tensor,
+        output_type: str = "pil",
+        *,
+        sampling_params: OmniDiffusionSamplingParams | None = None,
+    ):
+        if sampling_params is not None:
+            output_type = sampling_params.output_type or output_type
         if output_type == "latent":
             return images
         if images.dtype == torch.uint8 and images.ndim == 4 and images.shape[-1] == 3:
@@ -326,7 +349,7 @@ class MiniMaxH3ImagePipeline(
     # Layerwise offload streams the DiT blocks and the Qwen3-VL encoder (the
     # same encoder class as MiniMax-H3). The image VAE stays resident: its
     # decode tiles replay CUDA graphs that capture the weight addresses.
-    _offload_plan: ClassVar[OffloadPlan] = OffloadPlan(
+    _offload_plan: OffloadPlan = OffloadPlan(
         offload_submodules={"token_refiner": "blocks"},
         resident_dit_paths=frozenset({"transformer"}),
         encoder_component_types={"text_encoder": TEXT_ENCODER_COMPONENT},
@@ -353,6 +376,13 @@ class MiniMaxH3ImagePipeline(
         if getattr(parallel, "use_hsdp", False):
             raise ValueError("MiniMax-H3-Image does not support HSDP")
 
+        additional = od_config.additional_config or {}
+        retain = additional.get("minimax_h3_retain_resident_cores", False)
+        if type(retain) is not bool:
+            raise ValueError("minimax_h3_retain_resident_cores must be a bool")
+        if od_config.enable_sleep_mode:
+            validate_diffusion_sleep("MiniMaxH3ImagePipeline", additional)
+
         root = self._resolve_model_root(str(od_config.model), od_config.revision)
         self.model_root = root
         model_index = json.loads((root / "model_index.json").read_text(encoding="utf-8"))
@@ -372,7 +402,6 @@ class MiniMaxH3ImagePipeline(
             json.loads((self.pdd_heads_path.parent / "pdd_config.json").read_text(encoding="utf-8"))
         )
         self.num_steps = len(self.pdd_sigmas) - 1
-        additional = od_config.additional_config or {}
         self.min_generation_area: int | None = additional.get(
             "min_generation_area", MINIMAX_H3_IMAGE_DEFAULT_MIN_GENERATION_AREA
         )
@@ -392,26 +421,116 @@ class MiniMaxH3ImagePipeline(
         # pipeline does; the fused PDD heads stay FP32.
         from vllm_omni.quantization import resolve_component_quant_config
 
-        transformer_quant_config = resolve_component_quant_config(od_config.quantization_config, "transformer")
-        self.transformer = MiniMaxH3DiTModel(od_config, quant_config=transformer_quant_config)
+        transformer_quant_config = resolve_component_quant_config(od_config.quantization_config or None, "transformer")
+        self._transformer_quantized = transformer_quant_config is not None
+        npu = self.device.type == "npu"
+        attention_cls = MiniMaxH3Attention
+        if npu:
+            from vllm_omni.platforms.npu._310p import is_310p
+
+            if not is_310p(self.device):
+                from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import MiniMaxH3ImageNPUAttention
+
+                attention_cls = MiniMaxH3ImageNPUAttention
+        self.transformer = MiniMaxH3DiTModel(
+            od_config, quant_config=transformer_quant_config, attention_cls=attention_cls
+        )
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
+        can_reuse_text = (
+            not self._transformer_quantized
+            and not self.transformer._diffusers_weights
+            and od_config.diffusion_kv_cache_dtype in (None, "auto", "float")
+            and parallel.data_parallel_size == 1
+        )
+        self._reuse_refined_text = additional.get(
+            "minimax_h3_reuse_refined_text", npu and can_reuse_text and od_config.dtype == torch.bfloat16
+        )
+        if type(self._reuse_refined_text) is not bool:
+            raise ValueError("minimax_h3_reuse_refined_text must be a bool")
+        if self._reuse_refined_text and not can_reuse_text:
+            raise ValueError("Text reuse requires native unquantized DiT weights, auto or float KV cache and DP1")
+        if self._reuse_refined_text and npu:
+            if od_config.dtype != torch.bfloat16:
+                raise ValueError("Text reuse requires BF16 on NPU")
+            # Skipped KV steps can change the refiner's attention between denoise steps.
+            if od_config.diffusion_kv_cache_skip_step_indices:
+                self._reuse_refined_text = False
+        elif self._reuse_refined_text:
+            from vllm_omni.diffusion.attention.backends.flash_attn import (
+                FlashAttentionBackend,
+            )
+
+            if (
+                not current_omni_platform.is_cuda()
+                or get_tensor_model_parallel_world_size() not in (1, 2, 4)
+                or parallel.sequence_parallel_size != 1
+                or any(
+                    block.attn.attention.attn_backend is not FlashAttentionBackend
+                    for block in self.transformer.token_refiner.blocks
+                )
+            ):
+                raise ValueError("Text reuse requires CUDA Flash TP1, TP2, or TP4 with USP1")
+        self._online_adaln = self.transformer.adaln_cache.online_checkpoint
+        independent = self.transformer.independently_managed_offload_paths()
+        self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
+        if retain:
+            from vllm_omni.diffusion.offloader.config import resolve_offload
+
+            if not independent or resolve_offload(od_config).resident_layers <= 0:
+                raise ValueError("Retained cores need CPU AdaLN and resident DLO")
+        pack_bf16 = additional.get("minimax_h3_dlo_pack_bf16", False)
+        if type(pack_bf16) is not bool:
+            raise ValueError("minimax_h3_dlo_pack_bf16 must be a bool")
+        if pack_bf16 and (
+            not (self._prefill_adaln or self._online_adaln)
+            or get_tensor_model_parallel_world_size() != 1
+            or not current_omni_platform.is_cuda()
+            or transformer_quant_config is not None
+            or od_config.enable_sleep_mode
+        ):
+            raise ValueError(
+                "Packed BF16 weights require unquantized CUDA TP1 rank-local DLO "
+                "with AdaLN host staging or online AdaLN, and sleep mode disabled"
+            )
+        plan_updates: dict[str, Any] = {}
+        if independent:
+            plan_updates["independently_managed_submodules"] = frozenset(f"transformer.{path}" for path in independent)
+            plan_updates["retain_resident_storage"] = retain
+        if pack_bf16:
+            plan_updates["pack_rank_local_bf16"] = True
+        if self._online_adaln and (
+            pack_bf16 or getattr(od_config, "host_weight_runtime_mode", "disabled") == "disabled"
+        ):
+            plan_updates["component_backing"] = {
+                **self._offload_plan.component_backing,
+                "transformer": BackingKind.PINNED,
+            }
+        if plan_updates:
+            self._offload_plan = replace(self._offload_plan, **plan_updates)
 
         self.tokenizer = Qwen2TokenizerFast.from_pretrained(str(root), subfolder="tokenizer", local_files_only=True)
         self.processor = Qwen3VLProcessor.from_pretrained(str(root), subfolder="processor", local_files_only=True)
 
         dit_group, rank, dit_world = _dit_rank_world()
         self._dit_rank = rank
-        # VAE tiles are spread over every DiT rank; each tile keeps its
-        # single-rank kernels, so outputs do not depend on the rank count.
         tile_parallel = (od_config.additional_config or {}).get("vae_tile_parallel", True)
         if type(tile_parallel) is not bool:
             raise ValueError(f"vae_tile_parallel must be a bool, got {tile_parallel!r}")
         self._vae_group = dit_group if dit_world > 1 and tile_parallel else None
-        # decode_latent only captures graphs on a cuda-like platform (CUDA,
-        # ROCm and MUSA); elsewhere (e.g. XPU) the tiles decode eagerly.
+        decode_batch_size = additional.get("minimax_h3_vae_decode_tile_batch_size", 1)
+        if type(decode_batch_size) is not int or decode_batch_size < 1:
+            raise ValueError("minimax_h3_vae_decode_tile_batch_size must be a positive integer")
+        if decode_batch_size > 1 and not current_omni_platform.is_cuda():
+            raise ValueError("MiniMax-H3-Image batched VAE decode requires CUDA")
+        # decode_latent only captures graphs on a cuda-like platform (CUDA and
+        # MUSA); elsewhere the tiles decode eagerly. ROCm decodes eagerly too: a
+        # resident one-GPU server stopped in CUDAGraph.replay of the tile graph
+        # with the GPU idle, after a few 2048x2048 requests (#12022).
         self._vae_cuda_graph = (
-            current_omni_platform.is_cuda_alike()
+            decode_batch_size == 1
+            and current_omni_platform.is_cuda_alike()
+            and not current_omni_platform.is_rocm()
             and bool(getattr(od_config, "enable_cuda_graph_decode", True))
             and not bool(getattr(od_config, "enforce_eager", False))
         )
@@ -456,6 +575,14 @@ class MiniMaxH3ImagePipeline(
         # agreement with the reference (MiniMaxH3Qwen3VLEncoder.cudnn_sdp).
         self.text_encoder.cudnn_sdp = cudnn_sdp
         self.vae = MiniMaxH3ImageVAE.from_pretrained(root / "vae").to(self.device)
+        if npu and HAS_TRITON:
+            from vllm_omni.platforms.npu.models.minimax_h3_image_vae import assemble_image_vae_tiles
+
+            self.vae.assemble_tiles = assemble_image_vae_tiles
+            logger.info("MiniMax-H3-Image: using Triton VAE tile assembly on NPU")
+        self.vae.decode_tile_batch_size = decode_batch_size
+        if self._vae_group is not None and decode_batch_size > 1:
+            self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
@@ -483,6 +610,7 @@ class MiniMaxH3ImagePipeline(
                 None,
                 ["model_index.json", "pdd_*", "tokenizer/*", "processor/*", "vae/*"],
                 revision=revision,
+                require_all=True,
             )
         )
 
@@ -510,6 +638,44 @@ class MiniMaxH3ImagePipeline(
 
     # -- weights --------------------------------------------------------------
 
+    def on_weight_source_resolved(self, prefix: str, weights_dir: str, weight_files: tuple[str, ...] | None) -> None:
+        if prefix == "transformer." and self._online_adaln:
+            self.transformer.adaln_cache.bind_online_checkpoint(
+                weights_dir, num_layers=self.transformer.arch.num_layers, weight_files=weight_files
+            )
+
+    def post_load_weights(self) -> None:
+        self.transformer.post_load_weights()
+        if (
+            self.device.type == "npu"
+            and self.od_config.dtype == torch.bfloat16
+            and not self._transformer_quantized
+            and not self.od_config.lora_path
+            and self.od_config.lora_application == "runtime"
+            and not self.od_config.enable_sleep_mode
+            and not offload_enabled(self.od_config)
+            and not (self.od_config.additional_config or {}).get("npu_disable_internal_format", False)
+        ):
+            from vllm_omni.platforms.npu.models.minimax_h3_image_kernels import prepare_image_dit_weights
+
+            prepare_image_dit_weights(self.transformer.blocks)
+        if self._online_adaln and not self.transformer.adaln_cache._online_tensor_files:
+            self.transformer.adaln_cache.bind_online_checkpoint(
+                self.model_root / "transformer", num_layers=self.transformer.arch.num_layers
+            )
+        if self.transformer.final_layer.fused_pdd_heads is None:
+            steps = self.transformer.final_layer.load_fused_pdd_heads(str(self.pdd_heads_path))
+            if steps != self.num_steps:
+                raise ValueError(
+                    f"{self.pdd_heads_path} holds {steps} heads, but pdd_config.json lists {self.num_steps}"
+                )
+            logger.info("MiniMax-H3-Image: %d fused PDD output heads loaded from %s", steps, self.pdd_heads_path)
+        # Startup is done: serve with vLLM's runtime CPU-thread policy. Each
+        # rank otherwise keeps one OpenMP thread per core, and the per-request
+        # host work (noise, Qwen image preprocessing, VAE input) spends tens of
+        # milliseconds in spin-wait contention across the ranks.
+        set_torch_threads_for_runtime()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def component_of(item: tuple[str, torch.Tensor]) -> str:
             component = item[0].partition(".")[0]
@@ -527,17 +693,8 @@ class MiniMaxH3ImagePipeline(
                 (name[len(component) + 1 :], tensor) for name, tensor in group
             )
             loaded.update(f"{component}.{name}" for name in names)
-        self.transformer.post_load_weights()
-        steps = self.transformer.final_layer.load_fused_pdd_heads(str(self.pdd_heads_path))
-        if steps != self.num_steps:
-            raise ValueError(f"{self.pdd_heads_path} holds {steps} heads, but pdd_config.json lists {self.num_steps}")
-        logger.info("MiniMax-H3-Image: %d fused PDD output heads loaded from %s", steps, self.pdd_heads_path)
+        self.post_load_weights()
         loaded.update(f"vae.{name}" for name, _ in self.vae.named_parameters())
-        # Startup is done: serve with vLLM's runtime CPU-thread policy. Each
-        # rank otherwise keeps one OpenMP thread per core, and the per-request
-        # host work (noise, Qwen image preprocessing, VAE input) spends tens of
-        # milliseconds in spin-wait contention across the ranks.
-        set_torch_threads_for_runtime()
         return loaded
 
     # -- request parsing -------------------------------------------------------
@@ -630,8 +787,15 @@ class MiniMaxH3ImagePipeline(
         )
         return minimax_h3_patchify_video_latent(noise.cpu(), patch_size=list(_PATCH))
 
-    def _encode_text(self, prompt: str, references: list[Image.Image]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Layer-50 Qwen states of the positive presentation, on every DiT rank."""
+    @cached_property
+    def _text_executor(self) -> ThreadPoolExecutor:
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-image-text")
+        weakref.finalize(self, executor.shutdown, wait=False, cancel_futures=True)
+        return executor
+
+    def _prepare_text_inputs(
+        self, prompt: str, references: list[Image.Image]
+    ) -> tuple[torch.Tensor, torch.Tensor, int, dict[str, torch.Tensor]]:
         vision: dict[str, torch.Tensor] = {}
         counts: list[int] = []
         if references:
@@ -641,6 +805,18 @@ class MiniMaxH3ImagePipeline(
             merge = int(self.processor.image_processor.merge_size) ** 2
             counts = [int(row.prod()) // merge for row in vision["image_grid_thw"]]
         ids, tags, text_len = minimax_h3_image_presentation(self.tokenizer, prompt=prompt, image_token_counts=counts)
+        return ids, tags, text_len, vision
+
+    def _encode_text(
+        self,
+        prompt: str,
+        references: list[Image.Image],
+        *,
+        prepared: tuple[torch.Tensor, torch.Tensor, int, dict[str, torch.Tensor]] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Layer-50 Qwen states of the positive presentation, on every DiT rank."""
+        ids, tags, text_len, vision = self._prepare_text_inputs(prompt, references) if prepared is None else prepared
+        keep_on_device = self.device.type == "npu" and not offload_enabled(self.od_config)
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
             if getattr(self, "_model_cpu_offload_modules", None):
@@ -650,10 +826,10 @@ class MiniMaxH3ImagePipeline(
                     hidden = self.text_encoder.encode_ids(ids, **vision)
             else:
                 self.text_encoder.load_to_device()
-                hidden = self.text_encoder.encode_ids(ids, **vision)
+                hidden = self.text_encoder.encode_ids(ids, return_on_device=keep_on_device, **vision)
             hidden = hidden[:text_len]
         hidden = _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device)
-        return hidden.cpu(), tags
+        return (hidden if keep_on_device else hidden.cpu()), tags
 
     def _encode_references(
         self, references: list[Image.Image], grids: list[tuple[int, int]], generator: torch.Generator
@@ -702,25 +878,52 @@ class MiniMaxH3ImagePipeline(
         sigmas = minimax_h3_image_run_sigmas(self.pdd_sigmas)
         sigma_values = torch.tensor(sigmas, dtype=torch.float32, device=self.device)
         deltas = sigma_values[:-1] - sigma_values[1:]
-        with self.progress_bar(total=num_steps) as progress_bar:
-            for step in range(num_steps):
-                check_request_cancellation()
-                t = 1.0 - sigmas[step]
-                kwargs = branch.forward_kwargs(
-                    video_rows=video_rows,
-                    audio_rows=audio_rows,
-                    t_video=t,
-                    t_audio=t,
+        adaln_steps = ()
+        if (self._prefill_adaln or self._online_adaln) and not reference_isolation_enabled(self.od_config):
+            adaln_steps = self.transformer.prefill_adaln_projections(
+                branch.unique_step_timesteps(
+                    t_video=1.0 - sigma,
+                    t_audio=1.0 - sigma,
                     imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
                     audio_ref_cond_timestep=1.0,
-                )
-                # Only the target rows are read back below, and the update
-                # writes only them, so the anchor rows need neither re-copying
-                # nor a zeroed velocity.
-                kwargs["skip_mask_out_condition"] = True
-                velocity, _ = self.transformer(pdd_step=step, **kwargs)
-                _euler_target_step(video_rows, velocity, n_cond, deltas[step])
-                progress_bar.update()
+                )[0]
+                for sigma in sigmas[:num_steps]
+            )
+        refined_text = None
+        if self._reuse_refined_text:
+            if self.training or torch.is_grad_enabled():
+                raise ValueError("Refined text reuse requires eval and no_grad")
+            context = get_forward_context() if is_forward_context_available() else None
+            if context is None or not (context.attention_schedule or context.attention_sigma_schedule):
+                refined_text = MiniMaxH3RefinedText()
+        try:
+            with self.progress_bar(total=num_steps) as progress_bar:
+                for step in range(num_steps):
+                    check_request_cancellation()
+                    minimax_h3_publish_denoise_progress(step, float(sigmas[step]), num_steps)
+                    t = 1.0 - sigmas[step]
+                    kwargs = branch.forward_kwargs(
+                        video_rows=video_rows,
+                        audio_rows=audio_rows,
+                        t_video=t,
+                        t_audio=t,
+                        imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                        audio_ref_cond_timestep=1.0,
+                    )
+                    # Only the target rows are read back below, and the update
+                    # writes only them, so the anchor rows need neither re-copying
+                    # nor a zeroed velocity.
+                    kwargs["skip_mask_out_condition"] = True
+                    velocity, _ = self.transformer(
+                        pdd_step=step,
+                        refined_text=refined_text,
+                        adaln_step=adaln_steps[step] if adaln_steps else None,
+                        **kwargs,
+                    )
+                    _euler_target_step(video_rows, velocity, n_cond, deltas[step])
+                    progress_bar.update()
+        finally:
+            minimax_h3_publish_denoise_progress(None, None, None)
         return video_rows[n_cond:]
 
     # no_grad, not inference_mode: the runner selects no_grad for layerwise
@@ -740,7 +943,19 @@ class MiniMaxH3ImagePipeline(
         vae_refs = [_bound_reference(image, MINIMAX_H3_IMAGE_VAE_SHORT_EDGE) for image in references]
         grids = [minimax_h3_image_reference_grid(*image.size) for image in vae_refs]
         anchor_noise = [self._noise_rows(generator, h, w) for h, w in grids]
-        clean_rows = self._encode_references(vae_refs, grids, generator)
+        prepared_text = None
+        if references and self.device.type == "npu":
+            pending_text = self._text_executor.submit(self._prepare_text_inputs, parsed["prompt"], references)
+            try:
+                clean_rows = self._encode_references(vae_refs, grids, generator)
+            except BaseException:
+                if not pending_text.cancel():
+                    pending_text.add_done_callback(_report_text_failure)
+                raise
+            prepared_text = pending_text.result()
+            del pending_text
+        else:
+            clean_rows = self._encode_references(vae_refs, grids, generator)
         cond_t = torch.tensor(MINIMAX_H3_IMGVID_COND_TIMESTEP, dtype=torch.float32)
         anchors = (
             torch.cat([cond_t * clean + (1.0 - cond_t) * noise for clean, noise in zip(clean_rows, anchor_noise)])
@@ -748,8 +963,13 @@ class MiniMaxH3ImagePipeline(
             else torch.empty((0, _LATENT_CHANNELS * 4), dtype=torch.float32)
         )
 
+        del clean_rows, anchor_noise, vae_refs
         check_request_cancellation()
-        hidden, text_tags = self._encode_text(parsed["prompt"], references)
+        if prepared_text is None:
+            hidden, text_tags = self._encode_text(parsed["prompt"], references)
+        else:
+            hidden, text_tags = self._encode_text(parsed["prompt"], references, prepared=prepared_text)
+            del prepared_text
         # DLO keeps resident DiT layers on the host outside the denoise loop.
         with self._resident_dit_layers_on_device():
             target = self._denoise(
@@ -762,6 +982,7 @@ class MiniMaxH3ImagePipeline(
                 latent_w=latent_w,
                 num_steps=parsed["steps"],
             )
+        del hidden, text_tags, anchors, target_noise
         latent = minimax_h3_unpatchify_video_tokens(
             target.float(), latent_shape=(1, latent_h // 2, latent_w // 2, _LATENT_CHANNELS), patch_size=_PATCH
         )
@@ -774,6 +995,8 @@ class MiniMaxH3ImagePipeline(
         pixels = minimax_h3_quantize_image(pixels)
         if (canvas_w, canvas_h) != (parsed["width"], parsed["height"]):
             pixels = minimax_h3_resize_image_output(pixels, parsed["width"], parsed["height"])
+        if pixels.device.type == "npu":
+            return DiffusionOutput(output=pixels.permute(0, 2, 3, 1).contiguous().cpu())
         # Pack HWC on the host: device-side packing before the transfer can
         # stall repeated native-4K requests on Rubin.
         pixels = pixels.cpu().permute(0, 2, 3, 1).contiguous()

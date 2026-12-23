@@ -78,6 +78,13 @@ uses the ordinary loader and does not request DLO's direct-checkpoint mmap.
 Keep the compatibility DLO flags for a model-specific full-topology rank-local
 lifecycle; do not add resident layers solely to force backend selection.
 
+The disk-backed encoder path is rank-local and single-rank in this release. The
+loader plans it only when the DiT transfer is also rank-local (or the DLO group
+is a single rank): a multi-rank AllGather DiT releases the checkpoint-mmap
+handles after loading, so the encoder stays on the ordinary loader in this
+topology. An encoder whose own transfer is AllGather on more than one rank also
+keeps the ordinary loader, because it has no rank-local mmap source to stage.
+
 ```python
 from vllm_omni import Omni
 
@@ -135,6 +142,101 @@ encoder-TP layout.
 `resident_layers` remains a DiT-only setting and currently requires the DiT
 transfer to be `rank-local`.
 
+## MiniMax-H3-Image exact AdaLN staging
+
+Native, unquantized MiniMax-H3-Image can combine its existing exact AdaLN
+projection cache with rank-local DLO on CUDA at TP1 or TP2, USP1 and DP1. Enable this
+combination explicitly:
+
+```bash
+--cache-config '{"minimax_h3_adaln_cache":true,"minimax_h3_adaln_offload":true}'
+```
+
+Keep the DiT's transfer `rank-local`. A positive `resident_layers` selects DLO
+through the compact configuration; choose its value from measured memory
+headroom. The projection weights remain on CPU under model-owned staging.
+DLO transfers and retains the other block weights. Registered checkpoint
+names and the native BF16 projection on cache misses are preserved.
+
+At TP1, the image pipeline prepares missing AdaLN projections before denoising.
+Each needed projection is staged once for missing timestep groups that fit
+in the cache, using each group's original shape and precision. Text-to-image
+and editing use their actual timestep groups, including reference conditioning.
+Exact warm hits avoid projection weight transfers. A first request, changed
+weights, or an uncovered timestep embedding can execute additional staging and
+synchronization, so measure both first-request and warmed latency. Host RAM
+must accommodate the pinned projection masters. The ordinary image DiT stays
+eager while its VAE can retain CUDA graphs.
+
+This composition uses ordinary CPU weight loading and requires the exact cache
+and HWR disabled. AllGather, HSDP, quantization, ordinary layerwise DiT offload,
+loader-owned mmap plans, and other model/topology combinations remain
+unsupported. Standalone AdaLN
+offload and its SM120 automatic default retain their existing policy.
+
+For the qualified CPU-AdaLN image configuration, retaining core device backing
+can also avoid its H2D load on subsequent requests:
+
+```bash
+--additional-config '{"minimax_h3_retain_resident_cores":true}'
+```
+
+This option defaults to false and requires a positive `resident_layers` count
+and sleep mode disabled. A runtime sleep request targeting a stage with retained
+cores returns HTTP 400 before pausing request admission.
+It keeps those core allocations live during later text encoding and VAE
+decoding, including graph capture. Validate cold and warmed memory headroom
+before enabling it. The parameter bindings remain placeholders outside the
+denoise scope; disabling offload releases the retained backing. Base weights
+must remain immutable while offload is enabled. Disable, update weights and
+re-enable before changing them.
+
+The native image pipeline also offers exact request-local text refinement reuse:
+
+```bash
+--additional-config '{"minimax_h3_reuse_refined_text":true}'
+```
+
+This option defaults to false. It requires unquantized native CUDA Flash
+Attention, TP1, TP2, or TP4, with USP1 and DP1. For text-to-image and image
+editing, the first step computes the refined text activation at the original
+point in the forward pass. Later steps reuse those rows before local slicing.
+Latent projections, timestep embeddings, and every main DiT block still run
+at each step. The activation belongs to one denoise invocation. Requests with
+per-step attention schedules use the ordinary refinement path. Execution
+requires eval and no-grad mode.
+
+For the CUDA image VAE, set `minimax_h3_vae_decode_tile_batch_size` in
+`--additional-config` to batch decoder tiles per rank. The default is 1.
+Larger batches use eager decode and can increase peak activation memory.
+Reference image encoding keeps a batch size of 1 to preserve the reference
+latent. The single-GPU 2048×2048 profile on L20X uses these options together:
+
+```bash
+--additional-config '{"minimax_h3_vae_decode_tile_batch_size":128,"minimax_h3_reuse_refined_text":true}'
+```
+
+The four-GPU resident TP4 profile uses a decode tile batch size of 32 per rank.
+The CUDA Nightly case sets `minimax_h3_adaln_cache` to `false` in
+`--cache-config` for this profile. This runs the resident AdaLN projections
+directly and avoids the TP vote used to check each cache lookup.
+
+On single-GPU CUDA with rank-local DLO, you can also set
+`"minimax_h3_adaln_online": true` in `--additional-config` (with
+`"minimax_h3_adaln_cache": true` in `--cache-config`, without
+`minimax_h3_adaln_offload`) to omit the 24.3 GiB AdaLN projection weights from
+resident host memory and compute missing timestep plans directly from the
+native safetensors files on demand. Set `minimax_h3_dlo_pack_bf16` to `true` in
+`--additional-config` (with either AdaLN host staging or online AdaLN) to reduce
+the bytes transferred for BF16 DiT blocks. The option defaults to false.
+DLO packs suitable DiT weights once after model loading. Text and vision
+encoder blocks use their ordinary BF16 transfer path.
+The copy stream restores the original BF16 bits in the existing GPU slot before
+the block is used. Blocks that do not shrink use the ordinary pinned path.
+The GPU keeps one shared packed buffer sized to the largest encoded block.
+Enable this option for unquantized H3-Image with pinned CPU weights and sleep
+mode disabled.
+
 ## Host-weight loading
 
 When the distributed backend is selected by AllGather, resident DiT layers, or
@@ -151,21 +253,70 @@ DLO may still consume those TP-local tensors, but this is a compatibility path:
 it does not share checkpoint-backed runtime weights across DP replicas and
 provides no shared-mmap host-memory guarantee.
 
-The mmap plan skips only dedicated DiT weight sources. Other component sources,
-such as a text encoder loaded through the shared diffusion loader, continue to
-use their ordinary component loader. A checkpoint source that mixes DiT and
-non-DiT weights falls back completely rather than leaving an unplanned
-component uninitialized.
+Models that fuse adapters while `load_weights()` streams the base checkpoint
+(for example, VDN-H3) also use the ordinary loader. This preserves the fusion
+before DLO wraps the blocks; it only gives up the shared-mmap optimization.
+
+The mmap plan skips only dedicated weight sources owned by a component the model
+declared for disk backing. Other component sources, such as a text encoder with
+no declaration, continue to use their ordinary component loader. A checkpoint
+source that mixes planned and unplanned weights falls back completely rather
+than leaving an unplanned component uninitialized.
 
 With direct checkpoint mmap, the loader:
 
 1. saves non-persistent buffers such as RoPE frequencies;
-2. moves the normally created transformer to the meta device;
+2. moves each planned component created by the ordinary path to the meta device;
 3. loads checkpoint tensors as mmap views backed by the shared OS page cache;
 4. applies any loader-owned bounded layout adapters while packing blocks;
-5. restores saved non-persistent buffers; and
-6. preserves `post_load_weights()` and `validate_loaded_weights()` lifecycle
+5. fuses multi-entry runtime tensors while packing blocks;
+6. restores saved non-persistent buffers; and
+7. preserves `post_load_weights()` and `validate_loaded_weights()` lifecycle
    hooks.
+
+### One-shot disk-backed components
+
+A component that runs one forward per request and reads each block once may
+declare a disk-streaming backing instead of pinning its full weight set:
+
+```python
+_offload_plan = OffloadPlan(
+    ...,
+    one_shot_component_paths=frozenset({TEXT_ENCODER_COMPONENT}),
+    component_backing={TEXT_ENCODER_COMPONENT: BackingKind.CHECKPOINT_MMAP},
+)
+```
+
+`one_shot` records the access pattern; `component_backing` records where the
+component's offloaded blocks live between residency windows. Resolution
+intersects the declaration with the user configuration and the parallel
+constraints. HSDP and a multi-rank AllGather transfer for that component resolve
+back to `PINNED` at plan-resolution time with a logged `fallback_reason`. TP
+greater than one and online quantization are loader-side preflights: the loader
+declines the mmap plan and keeps the ordinary loader, logging the reason. A
+decline leaves the component on the ordinary loader. A declaration the resolver
+can serve — a single-rank, rank-local `CHECKPOINT_MMAP` component such as the
+text encoder below — instead skips ordinary materialization of its weight source
+and streams from the checkpoint. The declaration never changes how a component
+computes; it only selects where its weights are stored.
+
+MiniMax-H3's text encoder is the first declarer: it streams `vision.blocks` and
+`text_model.layers` from the checkpoint files with the same two bounded staging
+slots as the DiT, so peak host RAM follows the staging ring instead of the
+48–62GB BF16 weight set. (The `vision.blocks` stack is mechanically included by
+the component declaration; only the T2VA text stack is validated in this
+change.) Because the encoder runs once per prompt, the disk read is paid once
+and amortized over that single pass.
+
+A component whose loader fuses several checkpoint tensors into one runtime
+tensor (for example `q/k/v` into `qkv_proj`) declares that shape through the
+loader adapter. The plan then records a fused binding, and the bounded staging
+path concatenates those slices while packing a block. Outside a staging slot, a
+fused tensor exists only as a value-less reservation at its full runtime shape:
+the data is assembled from the checkpoint slices on demand, and hooks release
+the storage once the block has been served. Under the default Linux overcommit
+policy an untouched reservation carries no resident pages, so enable-time host
+RSS follows the staging ring rather than the fused runtime set.
 
 For a DiT using `allgather` with a group larger than one, each process copies
 only its persistent shard and then releases the source mapping. For a DiT using
@@ -365,6 +516,11 @@ modes can resolve the same `None` value to different schedules.
   affected component until their runtime layouts are validated.
 - Resident leading layers require DiT `rank-local` transfer and a model
   `OffloadPlan` that declares eligible `resident_dit_paths`.
+- MiniMax-H3 multi-window `continuation_prompts` for T2VA and FL2VA is refused
+  while the text encoder uses DLO: consecutive text-only encode passes reuse the
+  encoder group's first block, which the backend has already served and
+  released, so the next pass would run on released placeholders. Send a single
+  prompt (one window), or keep the text encoder off the offload components.
 - DP concurrency requires an explicit, identical inference-step count.
 
 Sharing quantized or otherwise unvalidated transformed layouts through a
