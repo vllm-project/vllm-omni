@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import pytest
 import torch.nn as nn
@@ -140,3 +140,54 @@ def test_compiled_block_preserves_forward_signature_for_inspection(monkeypatch):
     assert set(sig.parameters.keys()) == {"hidden_states", "encoder_hidden_states"}
     assert "torch.Tensor" in str(sig.return_annotation)
     assert model.blocks[0].forward("x") == "x"
+
+
+class _OneBlockModel(nn.Module):
+    _repeated_blocks = ["_WrappedBlock"]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.blocks = nn.ModuleList([_WrappedBlock()])
+
+
+def _compile_kwargs_seen(monkeypatch, platform_options, **compile_kwargs):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "get_inductor_compile_options", lambda: dict(platform_options))
+    seen = []
+
+    def _compile(fn, *args, **kwargs):
+        seen.append(kwargs)
+        return fn
+
+    monkeypatch.setattr(compile_module.torch, "compile", _compile)
+    regionally_compile(_OneBlockModel(), **compile_kwargs)
+    assert len(seen) == 1
+    return seen[0]
+
+
+def test_regionally_compile_merges_platform_options_under_caller_options(monkeypatch):
+    platform = {"triton.autotune_pointwise": False, "max_autotune": False}
+    kwargs = _compile_kwargs_seen(monkeypatch, platform, dynamic=True, options={"max_autotune": True})
+    assert kwargs == {
+        "dynamic": True,
+        "options": {"triton.autotune_pointwise": False, "max_autotune": True},
+    }
+
+
+def test_regionally_compile_adds_platform_options_without_caller_options(monkeypatch):
+    kwargs = _compile_kwargs_seen(monkeypatch, {"triton.autotune_pointwise": False}, dynamic=False)
+    assert kwargs == {"dynamic": False, "options": {"triton.autotune_pointwise": False}}
+
+
+@pytest.mark.parametrize(
+    "compile_kwargs",
+    [
+        {"dynamic": True},
+        {"dynamic": True, "mode": "max-autotune-no-cudagraphs"},
+        {"dynamic": True, "backend": "eager"},
+    ],
+)
+def test_regionally_compile_leaves_kwargs_without_options_or_with_mode_or_backend(monkeypatch, compile_kwargs):
+    platform = {} if compile_kwargs == {"dynamic": True} else {"triton.autotune_pointwise": False}
+    assert _compile_kwargs_seen(monkeypatch, platform, **compile_kwargs) == compile_kwargs
