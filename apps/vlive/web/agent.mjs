@@ -284,7 +284,6 @@ export class Agent {
     this.#runPlan();
   }
 
-  // The steps of one answer are carried out in order, each after the screen has shown the one before.
   #runPlan() {
     while (this.#plan.length && !(this.screen.moving && this.active && !this.#cut)) this.#apply(this.#plan.shift());
     if (this.#plan.length || !this.#finishing || !this.active) return;
@@ -294,8 +293,7 @@ export class Agent {
 
   #apply(item) {
     if (item.name === 'wait') {
-      // A wait planned after steps that were not applied is not the end of the work.
-      if (this.#cut && !this.#handBack) {
+      if (this.#cut === 'spoken' || (this.#cut && !this.#handBack)) {
         this.note('wait', { outcome: this.#cut });
         this.#answer(item, 'Not applied: the steps before this were not finished.');
         return;
@@ -346,7 +344,6 @@ export class Agent {
     else if (outcome === 'empty' || outcome === 'invalid') this.#cut = 'dropped';
   }
 
-  // The user goes on after a whole plan, or when the screen needs something only the user can say.
   get #handedBack() {
     if (this.#cut) return this.#handBack && this.#cut !== 'spoken';
     return this.#planned > 1 && this.screen.turn !== 'model';

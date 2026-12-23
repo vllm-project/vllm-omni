@@ -103,7 +103,6 @@ function showAction(row) {
     }
     if (row.by === 'model' && changedAt) {
       row.since_change_ms = Math.round(row.at_ms - changedAt.at);
-      // The later steps of a plan follow at once, so there is no delay to show.
       const seconds = (row.since_change_ms / 1000).toFixed(2);
       if (seconds !== '0.00') text += `, ${seconds} s after ${changedAt.what}`;
     }
@@ -135,7 +134,6 @@ function clicked(event) {
   note('click', { by: 'user', outcome: target ? 'hit' : 'empty', [task.target]: target, x, y, layout });
 }
 
-// On a screen that stays in place a scroll or a right click must not count, so only a whole click does.
 canvas.addEventListener('pointerdown', (event) => task.plans || clicked(event));
 canvas.addEventListener('click', (event) => task.plans && clicked(event));
 

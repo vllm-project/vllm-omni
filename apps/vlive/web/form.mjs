@@ -60,7 +60,6 @@ export class Form {
     return this.selected ? 'model' : null;
   }
 
-  // What the user says now may be a correction or a no, so a form that was ready no longer is.
   heard() {
     if (!this.ready) return;
     this.ready = false;
@@ -69,18 +68,16 @@ export class Form {
     this.onMoved();
   }
 
-  // The model can only get the form ready. It is sent when the user presses Send.
   click(x, y, by = 'model') {
     this.already = false;
     if (this.moving || this.sent) return null;
-    this.refusal = '';
     const box = this.boxes.find((at) => x >= at.x && x <= at.x + at.width && y >= at.y && y <= at.y + BOX.height);
     if (!box) return null;
     const { name, question } = box;
     if (name === 'Send') {
       const missing = this.order.filter((key) => !this.values[key]);
       if (missing.length) this.refusal = `Still empty: ${missing.join(', ')}`;
-      else if (this.selected) this.refusal = `Nothing was typed into ${this.selected}`;
+      else this.refusal = this.selected ? `Nothing was typed into ${this.selected}` : '';
       this.selected = null;
       this.sent = by === 'user' && !this.refusal;
       this.already = by === 'model' && this.ready;
@@ -91,6 +88,7 @@ export class Form {
       if (this.already) return null;
       if (QUESTIONS[question]) this.values[question] = name;
       else this.selected = name;
+      this.refusal = '';
       this.ready = false;
     }
     return this.#changed(name);

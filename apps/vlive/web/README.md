@@ -111,8 +111,8 @@ on the form yourself. The page knows your click from the model's, because the mo
 
 - When you start to speak, the form is no longer ready, whatever you say. The model then makes your correction and may
   get the form ready again. The same happens when you change the form yourself.
-- Your own click on **Send** always sends a complete form, also when it isn't marked as ready. If you have just said a
-  correction, wait until you see it in the form.
+- Your own click on **Send** sends a complete form, also when it isn't marked as ready. Only an open text field with
+  nothing typed into it stops the first click. If you have just said a correction, wait until you see it in the form.
 - Saying "yes" doesn't send it. The page doesn't get a transcript of what you say, so it could only rely on the model to
   tell a yes from a no, and the model has clicked Send right after "Stop! Do not send it."
 

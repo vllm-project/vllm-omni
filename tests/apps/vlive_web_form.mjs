@@ -187,6 +187,7 @@ test('Stop cancels the steps that are left and sends nothing more', () => {
   fill('Name', 'Ada');
   click('Small');
   agent.stop();
+  assert.deepEqual(actions(), ['hit', 'after_stop', 'after_stop']);
   sent.length = 0;
   fill('City', 'Paris');
   agent.handle({ type: 'response.done', response: { status: 'completed' } });
@@ -256,6 +257,24 @@ test('text chosen before the user selected another field is not typed there', ()
   assert.deepEqual(actions(), ['hit', 'stale']);
   assert.deepEqual(screen.state.values, { Name: '', City: '', Size: '' });
   assert.equal(outputs().at(-1), 'Not applied: the screen changed before this text.');
+});
+
+test('a stale or unusable step cancels the steps after it', () => {
+  answer(() => {
+    screen.click(...centre('Small'), 'user');
+    mock.timers.tick(SETTLE_MS);
+    click('Large');
+    click('Name');
+    call('wait', {});
+  });
+  assert.deepEqual([requests(), waits()], [1, 0]);
+  answer(() => {
+    call('click', { x: 'left' });
+    click('Large');
+  });
+  assert.deepEqual(actions(), ['stale', 'stale', 'invalid', 'dropped']);
+  assert.equal(screen.values.Size, 'Small');
+  assert.equal(outputs().at(-1), 'Not applied: the plan stopped before this step.');
 });
 
 test('a correction replaces the text and the chosen size', () => {
@@ -334,6 +353,24 @@ test('an answer that starts while the user is already speaking changes nothing',
   speechStops();
   answer(() => fill('Name', 'Ada'));
   assert.equal(screen.values.Name, 'Ada');
+});
+
+test('a refusal stays on the screen until something changes', () => {
+  answer(() => click('Send'));
+  const { layout, message } = screen;
+  assert.match(message, /^Not sent/);
+  answer(() => call('click', { x: 0, y: 0 }));
+  assert.deepEqual([screen.layout, screen.message], [layout, message]);
+  answer(() => click('Small'));
+  assert.equal(screen.message, '');
+});
+
+test('after a refused Send, a miss in the next answer is asked again', () => {
+  answer(() => click('Send'));
+  speechStarts();
+  speechStops();
+  answer(() => call('click', { x: 0, y: 0 }));
+  assert.equal(requests(), 1);
 });
 
 test('a request after a refused Send is asked again when the first try fails', () => {
@@ -452,6 +489,22 @@ test('speech right after Send, while the screen still changes, takes it back too
   agent.handle({ type: 'response.done', response: { status: 'completed' } });
   settle();
   assert.deepEqual([screen.ready, screen.sent, screen.moving], [false, false, false]);
+});
+
+test('a wait that arrives after the user spoke does not block the correction', () => {
+  answer(complete);
+  agent.handle({ type: 'conversation.item.created', item: sent.at(-1).item });
+  agent.handle({ type: 'response.created' });
+  click('Send');
+  settle();
+  speechStarts();
+  speechStops();
+  call('wait', {});
+  agent.handle({ type: 'response.done', response: { status: 'cancelled' } });
+  settle();
+  assert.equal(waits(), 1);
+  answer(() => fill('City', 'Lyon'));
+  assert.equal(screen.values.City, 'Lyon');
 });
 
 test('a change by the user means the form is no longer ready', () => {

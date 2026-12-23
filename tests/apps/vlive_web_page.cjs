@@ -513,7 +513,6 @@ test('the model gets the form ready, the user sends it, and Start then gives an 
   assert.deepEqual(trace.filter((row) => row.by === 'model').map((row) => row.outcome), Array(7).fill('hit'));
   assert.deepEqual(trace.filter((row) => row.kind === 'moved').map((row) => row.sent), [...Array(10).fill(false), true]);
   assert.deepEqual(trace.findLast((row) => row.kind === 'moved').values, { Name: 'Ada', City: 'Paris', Size: 'Large' });
-  assert.equal(trace.findLast((row) => row.kind === 'moved').sent, true);
   assert.equal(trace.find((row) => row.kind === 'session_ready').task, 'form');
   assert.notEqual(await picture(), emptyForm);
   await page.getByRole('button', { name: 'Start' }).click();
