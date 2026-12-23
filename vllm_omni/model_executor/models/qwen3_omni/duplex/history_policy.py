@@ -13,10 +13,11 @@ import json
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Literal
 
 import regex as re
+from vllm.logger import init_logger
 
 from vllm_omni.engine.duplex.contracts import DuplexToolCall
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
@@ -28,6 +29,8 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     has_audio,
     is_camera_observation,
 )
+
+logger = init_logger(__name__)
 
 HISTORY_MIGRATION_GUIDE = "docs/design/fullduplex.md#migrating-qwen-history-settings"
 FULL_HISTORY_POLICY = "full_history"
@@ -107,6 +110,51 @@ class HistoryLimits:
     max_session_images: int = 200
     max_session_image_bytes: int = 32 * 1024 * 1024
 
+    @classmethod
+    def incremental(cls, *, max_model_len: int | None = None, **options: object) -> HistoryLimits:
+        """Apply independent incremental defaults, preserving explicit limits."""
+        trigger: int | None = 15360
+        cap = 4096
+        target = 768
+        # Explicit retention needs a token window. Otherwise a message count
+        # or an unreachable implicit trigger selects the message window.
+        retention = ("keep_recent_dialogue_tokens", "keep_recent_image_tokens")
+        if not any(options.get(key) is not None for key in retention):
+            if "recent_messages" in options or "chunk_messages" in options:
+                trigger = None
+            elif max_model_len is not None and max_model_len <= trigger and "compression_trigger_tokens" not in options:
+                logger.warning(
+                    "Qwen default compression trigger %d cannot fit max_model_len=%d. Using message-based compression.",
+                    trigger,
+                    max_model_len,
+                )
+                trigger = None
+        options.setdefault("compression_trigger_tokens", trigger)
+        if max_model_len is None or max_model_len > cap:
+            options.setdefault("max_dialogue_summary_tokens", cap)
+        options.setdefault("visual_summaries_per_merge", 3)
+
+        # Validate explicit values before computing the remaining budget.
+        limits = cls(**options)
+        if "summary_target_tokens" not in options and limits.max_dialogue_summary_tokens > target:
+            limits = replace(limits, summary_target_tokens=target)
+        if limits.compression_trigger_tokens is None:
+            return limits
+
+        dialogue = limits.keep_recent_dialogue_tokens
+        image = limits.keep_recent_image_tokens
+        if (
+            "keep_recent_dialogue_tokens" not in options
+            and "chunk_messages" not in options
+            and limits.dialogue_input_tokens_per_summary is None
+        ):
+            dialogue = 8192
+        if "keep_recent_image_tokens" not in options:
+            image = 2048
+        if (dialogue or 0) + (image or 0) >= limits.compression_trigger_tokens:
+            return limits
+        return replace(limits, keep_recent_dialogue_tokens=dialogue, keep_recent_image_tokens=image)
+
     @property
     def uses_token_targets(self) -> bool:
         return self.compression_trigger_tokens is not None or self.dialogue_input_tokens_per_summary is not None
@@ -156,26 +204,6 @@ class HistoryLimits:
                 raise ValueError("compression_trigger_tokens must exceed the combined retention targets")
         if self.summary_target_tokens is not None and self.summary_target_tokens >= self.max_dialogue_summary_tokens:
             raise ValueError("history policy summary_target_tokens must be below max_dialogue_summary_tokens")
-
-
-# A window is configured as a unit. In particular, a custom trigger can
-# be smaller than either default retention target.
-INCREMENTAL_WINDOW_KEYS = {
-    "recent_messages",
-    "chunk_messages",
-    "compression_trigger_tokens",
-    "keep_recent_dialogue_tokens",
-    "keep_recent_image_tokens",
-    "dialogue_input_tokens_per_summary",
-}
-INCREMENTAL_DEFAULTS = HistoryLimits(
-    compression_trigger_tokens=15360,
-    keep_recent_dialogue_tokens=8192,
-    keep_recent_image_tokens=2048,
-    max_dialogue_summary_tokens=4096,
-    summary_target_tokens=768,
-    visual_summaries_per_merge=3,
-)
 
 
 @dataclass(frozen=True)

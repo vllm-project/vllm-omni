@@ -505,18 +505,26 @@ and combines repeated observations across frames into one memory.
 
 ### Migrating Qwen history settings
 
-Previously, selecting `incremental` alone kept eight recent messages.
-To preserve that behavior, set `history_limits.recent_messages: 8`.
-Qwen also keeps the previous settings when stage 0's `max_model_len` is
-at most 15360 and the default trigger would be unreachable.
+The built-in `incremental` policy applies overrides field by field. For
+example, setting `compression_trigger_tokens: 20000` changes only the
+trigger. On a 65536-token context, setting it to 15360 gives the same budgets
+as omitting it.
 
-Configuring any window field selects the existing custom configuration rules:
-`recent_messages`, `chunk_messages`, `compression_trigger_tokens`,
-`keep_recent_dialogue_tokens`, `keep_recent_image_tokens` or
-`dialogue_input_tokens_per_summary`. This lets smaller triggers use their own
-retention targets. These configurations keep a 512-token dialogue cap and
-merge five visual summaries unless overridden. Adjusting only media budgets
-or summary settings leaves the default window in place.
+- To keep the previous eight-message window, set `recent_messages: 8`.
+  Either `recent_messages` or `chunk_messages` selects a message window
+  unless you specify a token trigger or retention target. With a token
+  trigger, `chunk_messages` still sets the batch size if you omit both
+  dialogue token targets. To also restore
+  the old summary budgets, set `max_dialogue_summary_tokens: 512` and
+  `visual_summaries_per_merge: 5`.
+- If the combined retention targets would reach or exceed the trigger,
+  Qwen keeps only the targets you supplied. For example, a 6000-token
+  trigger cannot fit the default 8192 dialogue and 2048 image tokens.
+  Explicitly conflicting limits still fail validation.
+- If stage 0's `max_model_len` is at most 15360 and no trigger or retention
+  target was specified, Qwen uses a message window. If the context is at
+  most 4096, the implicit dialogue output cap falls back to 512. Explicit
+  output caps must fit the context.
 
 Update existing `duplex_session.model_custom_options` overlays before starting
 the server. Qwen rejects removed names during server configuration, even
@@ -602,16 +610,17 @@ above enables timestamps for continuous video. The browser demo's
 deletes old frames.
 
 `keep_recent_image_tokens` only sets the desired size of the recent image
-window. With an explicit trigger and no image target, Qwen uses that trigger as
-the image retention target. Visual priority and removal of fully summarized
+window. When no image target fits or you set it to `null`, Qwen uses the
+trigger as the image retention target. Visual priority and removal of fully summarized
 observations also apply with a message window.
-A trigger at or above the Thinker's `max_model_len` produces a startup warning
+An explicit trigger at or above the Thinker's `max_model_len` produces a startup warning
 because a foreground request can lose older turns before compression starts.
 
 ### Dialogue and visual summary limits
 
 For a fixed input target, set `dialogue_input_tokens_per_summary` and omit
-`keep_recent_dialogue_tokens`. The target counts original dialogue, including
+`keep_recent_dialogue_tokens`. This replaces the default dialogue retention
+target. The input target counts original dialogue, including
 audio, selected for one summary. It excludes the previous summary, the
 compression instructions and the generated output. A single audio turn can
 exceed the target if it fits the model context and media limits.
@@ -635,10 +644,9 @@ duplex_session:
 ```
 
 `max_dialogue_summary_tokens` limits dialogue and audio summary output
-(4096 with the default token window). With an explicit dialogue cap or
-a custom window, the compressor asks for 75% of the cap unless a target
-is supplied. Set `summary_target_tokens`
-below `max_dialogue_summary_tokens` to request a specific length. The
+(default 4096). The prompt asks for 768 tokens by default. With a cap of
+768 or less, or with `summary_target_tokens: null`, it asks for 75% of the
+cap. An explicit target must be below `max_dialogue_summary_tokens`. The
 generation and storage limit stays the same. A length-truncated result
 cannot advance source coverage.
 

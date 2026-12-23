@@ -176,6 +176,7 @@ async def test_audio_pressure_and_unanswered_turn_take_priority():
 async def test_recent_visual_retention(max_images, compression_trigger_tokens, retained):
     owner = runtime(
         compression_trigger_tokens=compression_trigger_tokens,
+        keep_recent_image_tokens=None,  # Measure retention using the trigger as the image budget.
         dialogue_input_tokens_per_summary=3328,
         max_images_per_summary=100,
         max_model_len=65536,

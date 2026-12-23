@@ -4,6 +4,7 @@
 
 import asyncio
 import threading
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,6 +24,8 @@ from tests.model_executor.models.qwen3_omni.test_history_policy import (
     sync_history,
 )
 from vllm_omni.config.stage_config import load_deploy_config
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import HistoryLimits
+from vllm_omni.model_executor.models.qwen3_omni.duplex.history_runtime import QwenHistoryRuntime
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import AudioEntry
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
@@ -149,14 +152,77 @@ async def test_incremental_deployment_defaults(tmp_path):
     assert request.sampling_params.max_tokens == 4096
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        dict(compression_trigger_tokens=15360),
+        dict(compression_trigger_tokens=20000),
+        dict(max_dialogue_summary_tokens=4096),
+        dict(keep_recent_image_tokens=1024),
+        dict(keep_recent_dialogue_tokens=4096),
+        dict(keep_recent_image_tokens=None),
+        dict(compression_trigger_tokens=10241),
+        dict(max_session_images=640),
+    ],
+)
+def test_incremental_overrides_only_change_requested_fields(overrides):
+    defaults = runtime(max_model_len=65536, max_visual_summary_tokens=4096).limits
+    actual = runtime(max_model_len=65536, max_visual_summary_tokens=4096, **overrides)
+    assert actual.create_state().limits == replace(defaults, **overrides)
+
+
 def test_incremental_window_selection():
-    media = runtime(max_model_len=65536, max_session_images=640, max_dialogue_summary_tokens=512)
-    assert media.limits.compression_trigger_tokens == 15360
-    assert media.limits.max_session_images == 640
-    assert media.limits.summary_target_tokens is None
-    assert runtime(max_model_len=65536, recent_messages=8).limits.compression_trigger_tokens is None
-    assert runtime(max_model_len=15360).limits.compression_trigger_tokens is None
-    assert runtime(max_model_len=65536, compression_trigger_tokens=6000).limits.keep_recent_dialogue_tokens is None
+    defaults = runtime(max_model_len=65536).limits
+    for options in (dict(recent_messages=8), dict(chunk_messages=4)):
+        limits = runtime(max_model_len=65536, **options).limits
+        assert limits.compression_trigger_tokens is None
+        assert limits.max_dialogue_summary_tokens == 4096
+        assert limits.visual_summaries_per_merge == 3
+
+    small = runtime(max_model_len=65536, compression_trigger_tokens=6000).limits
+    assert small == replace(
+        defaults, compression_trigger_tokens=6000, keep_recent_dialogue_tokens=None, keep_recent_image_tokens=None
+    )
+    batch = runtime(max_model_len=65536, dialogue_input_tokens_per_summary=500).limits
+    assert batch == replace(defaults, dialogue_input_tokens_per_summary=500, keep_recent_dialogue_tokens=None)
+    chunk = runtime(max_model_len=65536, compression_trigger_tokens=20000, chunk_messages=4).limits
+    assert chunk.keep_recent_dialogue_tokens is None and chunk.exceeds_message_batch(5)
+    assert chunk.keep_recent_image_tokens == 2048
+    cap = QwenHistoryRuntime("incremental", {"max_dialogue_summary_tokens": 512}).limits
+    assert cap.summary_target_tokens is None
+    assert cap.compression_trigger_tokens == 15360
+
+
+def test_incremental_rebind_restores_default_window():
+    tiny = runtime(max_model_len=4096)
+    assert tiny.limits.max_dialogue_summary_tokens == 512
+    assert tiny.limits.summary_target_tokens is None
+    owner = runtime(max_model_len=15360)
+    assert owner.limits.compression_trigger_tokens is None
+    assert owner.limits.max_dialogue_summary_tokens == 4096
+    assert owner.limits.visual_summaries_per_merge == 3
+    owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=65536, multimodal_config=None))
+    assert owner.create_state().limits == runtime(max_model_len=65536).limits
+    explicit = runtime(max_model_len=8192, compression_trigger_tokens=15360)
+    assert explicit.limits.compression_trigger_tokens == 15360
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        dict(compression_trigger_tokens=6000, keep_recent_dialogue_tokens=8192),
+        dict(max_dialogue_summary_tokens=512, summary_target_tokens=768),
+        dict(dialogue_input_tokens_per_summary=500, keep_recent_dialogue_tokens=1000),
+    ],
+)
+def test_incremental_rejects_explicit_conflicts(options):
+    with pytest.raises(ValueError):
+        QwenHistoryRuntime("incremental", options)
+
+
+@pytest.mark.parametrize("name", ["full_history", "recent", f"{IdleHistoryPolicy.__module__}:IdleHistoryPolicy"])
+def test_other_policies_keep_history_limits(name):
+    assert QwenHistoryRuntime(name, {}).limits == HistoryLimits()
 
 
 @pytest.mark.asyncio
