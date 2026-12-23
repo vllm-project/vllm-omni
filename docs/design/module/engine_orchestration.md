@@ -166,15 +166,16 @@ flag to a terminal audio output. Chat reads the same flag when a payload with
 `meta.skip_generation` ends the audio stages. Non-streaming chat then returns the text,
 even an empty string, with a null `audio`. A request for `["audio"]` alone has no text to
 return and gets an error. So does an empty audio output without the flag, for example
-when the Talker finishes without a codec token. A stream ends with an empty audio chunk
-in all these cases.
+when the Talker finishes without a codec token. If the request asked for audio, its
+stream gets an empty audio chunk in all these cases.
 
 If the request's final stage has another output type, such as the `timestamps` stage
 that `--forced-aligner` appends, the terminal output has that type and no flag. The
 orchestrator first sends an empty audio output with the flag for each audio stage that
 the request asked for. Chat doesn't render the `timestamps` output, so the client gets
-the same reply as without the aligner. In a stream, the `finish_reason` comes in an
-extra chunk after the empty audio chunk.
+the same reply as without the aligner. If the request asked for audio, the
+`finish_reason` of a stream comes in an extra chunk after the empty audio chunk;
+otherwise the stream has no audio chunk.
 
 Chat needs a next-stage replica to be attached, even one reported `DOWN`:
 `_forward_to_next_stage_unguarded` checks that before it calls the input function and
