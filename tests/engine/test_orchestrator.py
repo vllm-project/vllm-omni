@@ -877,6 +877,7 @@ async def _add_stop_string_request(
     final_stage_id: int,
     run: bool = False,
     include_stop_str: bool = False,
+    output_stage_ids: list[int] | None = None,
 ) -> None:
     thinker_params = SamplingParams(max_tokens=8, stop="assist", include_stop_str_in_output=include_stop_str)
     stage_count = len(orchestrator_fixture.orchestrator.stage_pools)
@@ -891,6 +892,7 @@ async def _add_stop_string_request(
         original_prompt={"prompt": "hello"},
         sampling_params_list=[thinker_params, *(_sampling_params() for _ in range(stage_count - 1))],
         final_stage_id=final_stage_id,
+        final_output_stage_ids=output_stage_ids,
         yield_stage_id=0 if run else None,
     )
 
@@ -909,6 +911,7 @@ async def _finish_at_stop_string(
     talker_status: ReplicaStatus | None = None,
     talker_detached: bool = False,
     forced_aligner_tail: bool = False,
+    output_stage_ids: list[int] | None = None,
 ) -> tuple[OrchestratorFixture, list[_StopStringStageClient]]:
     clients = [
         _StopStringStageClient(
@@ -947,6 +950,7 @@ async def _finish_at_stop_string(
         final_stage_id=final_stage_id,
         run=run,
         include_stop_str=include_stop_str,
+        output_stage_ids=output_stage_ids,
     )
     await _wait_for(lambda: len(clients[0].add_request_calls) == 1)
     clients[0].push_engine_core_outputs(_stop_string_batch((1, *codec_token_ids, 2), finish_reason))
@@ -1055,21 +1059,30 @@ async def test_detached_talker_fails_a_stop_string_chat_but_not_a_run_call(orche
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [qwen2_5_omni, qwen3_omni], ids=["qwen2.5", "qwen3"])
-@pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
-async def test_stop_string_reply_completes_with_a_forced_aligner_tail(orchestrator_factory, run, model) -> None:
+@pytest.mark.parametrize(
+    ("run", "output_stage_ids"),
+    [(False, [0, 2, 3]), (False, [0, 3]), (True, [3])],
+    ids=["chat", "chat-without-audio", "run"],
+)
+async def test_stop_string_reply_completes_with_a_forced_aligner_tail(
+    orchestrator_factory, run, output_stage_ids, model
+) -> None:
     orchestrator_fixture, clients = await _finish_at_stop_string(
         orchestrator_factory,
         model.thinker2talker_token_only,
         final_stage_id=3,
         run=run,
         forced_aligner_tail=True,
+        output_stage_ids=output_stage_ids,
     )
     await _wait_for(lambda: all(client.released == [_CALL1_REQUEST_ID] for client in clients))
     await _wait_for(lambda: _CALL1_REQUEST_ID not in orchestrator_fixture.orchestrator.request_states)
     messages = _drain_messages(orchestrator_fixture)
-    stage_ids = [3] if run else [0, 3]
-    assert [(type(message), message.stage_id) for message in messages] == [(OutputMessage, i) for i in stage_ids]
-    assert [message.finished for message in messages] == [i == 3 for i in stage_ids]
+    assert [(type(message), message.stage_id) for message in messages] == [(OutputMessage, i) for i in output_stage_ids]
+    assert [message.finished for message in messages] == [i == 3 for i in output_stage_ids]
+    for audio in [message.engine_outputs.outputs[0] for message in messages if message.stage_id == 2]:
+        assert audio.multimodal_output["audio"].numel() == 0
+        assert audio.multimodal_output["skip_generation"] is True
     assert messages[0].engine_outputs.outputs[0].text == "hello "
     completion = messages[-1].engine_outputs.outputs[0]
     assert completion.text == ("hello " if run else "")

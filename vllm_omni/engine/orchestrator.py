@@ -3746,6 +3746,28 @@ class OrchestratorBase:
                     completion.multimodal_output["skip_generation"] = True
                 if req_state.yield_stage_output is output:
                     completion.text = output.outputs[0].text
+                for stage_id in sorted(req_state.final_output_stage_ids):
+                    if (
+                        not src_stage_id < stage_id < final_stage_id
+                        or self.stage_metadata[stage_id].final_output_type != "audio"
+                    ):
+                        continue
+                    audio_output = _build_terminal_empty_output(
+                        req_id,
+                        final_output_type="audio",
+                        audio_sample_rate=self.stage_pools[stage_id]._infer_audio_sample_rate(),
+                    )
+                    audio_output.outputs[0].multimodal_output["skip_generation"] = True
+                    await self.output_async_queue.put(
+                        OutputMessage(
+                            request_id=req_id,
+                            stage_id=stage_id,
+                            replica_id=0,
+                            engine_outputs=audio_output,
+                            metrics=None,
+                            finished=False,
+                        )
+                    )
             submit_ts = stamp_stage_submit(req_state, final_stage_id, refresh=True)
             logger.info(
                 "[Orchestrator] req=%s stage-%s produced no terminal inputs for stage-%s; "

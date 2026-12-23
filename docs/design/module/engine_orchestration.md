@@ -190,12 +190,11 @@ the flag.
 
 The flag belongs to an audio output. If the request's final stage has another
 output type, such as the `timestamps` stage that `--forced-aligner` appends, the
-source reply still completes and the next stage is still skipped, but the empty
-output has that type, without audio and without the flag. Chat doesn't render a
-`timestamps` output, so the client gets the text alone if the request asked for text.
-With `["audio", "timestamps"]` nothing is left to render: a non-streaming reply has an
-empty `choices` list, and a stream has no choice and no `finish_reason`, only `[DONE]`
-after the usage chunk, if one was requested.
+terminal output has that type and no flag. The orchestrator first sends an empty
+audio output with the flag for each audio stage that the request asked for. Chat
+doesn't render the `timestamps` output, so the client gets the same reply as without
+the aligner. In a stream, the `finish_reason` comes in an extra chunk after the empty
+audio chunk.
 
 The skipped stage isn't needed for the reply. The orchestrator doesn't dispatch, so
 it doesn't check whether that stage can take work: the reply completes even while

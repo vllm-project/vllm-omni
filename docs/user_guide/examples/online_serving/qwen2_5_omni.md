@@ -85,7 +85,7 @@ If a `stop` string ends the reply before the Thinker reports that it has finishe
 - Non-streaming: `message.content` has the text up to the stop string and `message.audio` is `null`. With `["audio"]` there is no text to return, so the request gets a 400 error, `Audio generation completed but no audio was produced.` Request `["text", "audio"]` to get the text.
 - Streaming: the text up to the stop string, then an audio chunk with empty `content`, and `[DONE]`. With `["audio"]`, only the empty chunk and `[DONE]`.
 
-This is the response when the request ends at the audio stage. With `--forced-aligner`, a request without `modalities` ends at the timestamps stage instead: its stream has the text, a chunk without content that has the `finish_reason`, and `[DONE]`, and no audio chunk.
+With `--forced-aligner`, a request that ends at the timestamps stage, such as one without `modalities`, gets the same response. In its stream, the `finish_reason` comes in an extra chunk without content after the empty audio chunk.
 
 This doesn't depend on `include_stop_str_in_output`. A `stop` string that completes on the last token allowed by `max_tokens` needs no abort, and neither does a `stop_token_ids` match, so those replies don't skip speech for this reason.
 

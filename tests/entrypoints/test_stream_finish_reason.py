@@ -294,24 +294,31 @@ async def test_streaming_audio_metrics_resolve_replica_id(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("modalities", "text", "finish_reasons"),
-    [(["text", "audio", "timestamps"], "Hello", ["length"]), (["audio", "timestamps"], "", [])],
+    [(["text", "audio", "timestamps"], "Hello", ["length"]), (["audio", "timestamps"], "", ["stop"])],
     ids=["text-requested", "audio-and-timestamps"],
 )
 async def test_streaming_reply_that_ends_at_an_aligner_without_speech(modalities, text, finish_reasons, mocker):
-    timestamps = OmniRequestOutput.from_stage_output(
-        _build_terminal_empty_output("test-req", final_output_type=TIMESTAMPS_MODALITY),
-        request_id="test-req",
-        stage_id=3,
-        final_output_type=TIMESTAMPS_MODALITY,
-        finished=True,
+    serving = build_serving_chat()
+    del serving._create_audio_choice
+    audio, timestamps = (
+        OmniRequestOutput.from_stage_output(
+            _build_terminal_empty_output("test-req", final_output_type=output_type),
+            request_id="test-req",
+            stage_id=stage_id,
+            final_output_type=output_type,
+            finished=True,
+        )
+        for stage_id, output_type in ((2, "audio"), (3, TIMESTAMPS_MODALITY))
     )
+    audio.outputs[0].multimodal_output["skip_generation"] = True
 
     async def result_generator():
         yield make_text_omni_output(text="Hello", finish_reason="length")
+        yield audio
         yield timestamps
 
     raw_lines = await collect_stream(
-        build_serving_chat().chat_completion_stream_generator(
+        serving.chat_completion_stream_generator(
             request=make_request(modalities=modalities),
             result_generator=result_generator(),
             request_id="test-req",
@@ -326,12 +333,10 @@ async def test_streaming_reply_that_ends_at_an_aligner_without_speech(modalities
     assert raw_lines.count("data: [DONE]\n\n") == 1
     chunks = parse_sse_chunks(raw_lines)
     assert len(chunks) == len(raw_lines) - 1
-    assert all(chunk.get("modality") in ("text", None) for chunk in chunks)
+    assert [chunk.get("modality") for chunk in chunks if chunk.get("modality") != "text"] == ["audio", None]
     choices = [choice for chunk in chunks for choice in chunk["choices"]]
     assert "".join(choice["delta"].get("content") or "" for choice in choices) == text
     assert [choice["finish_reason"] for choice in choices if choice["finish_reason"]] == finish_reasons
-    if not text:
-        assert chunks == []
 
 
 # ---------------------------------------------------------------------------
