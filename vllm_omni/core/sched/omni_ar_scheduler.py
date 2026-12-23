@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import inspect
+import math
 import sys
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, TypedDict, cast
 
@@ -35,6 +37,8 @@ from vllm_omni.core.sched.omni_scheduler_mixin import (
     _request_finishes_on_next_stop,
 )
 from vllm_omni.core.sched.output import OmniCachedRequestData, OmniChunkCommit, OmniNewRequestData
+from vllm_omni.core.sched.pd_rotation import LocalPDRotator
+from vllm_omni.core.sched.preemption_reserve import PreemptionReserve, install_preemption_reserve
 from vllm_omni.core.sched.seeded_isolation import isolation_plan, request_is_seeded
 from vllm_omni.core.sched.utils import (
     free_kv_blocks_in_physical_order,
@@ -230,8 +234,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     max_num_active_reqs: int
     max_num_running_reqs: int
     max_num_scheduled_tokens: int
+    prefill_capacity_bound: bool
 
     _dtps: DTPSScheduler | None = None
+    _pd_rotator: LocalPDRotator | None = None
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
@@ -265,9 +271,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 "completion or abort them before resetting the prefix cache."
             )
             return False
+        if reset_running_requests and self._preemption_reserve is not None:
+            self._preemption_reserve.on_reset(self.running)
         return super().reset_prefix_cache(reset_running_requests, reset_connector)
 
     _window_policy: SchedulerWindowPolicy | None = None
+    _preemption_reserve: PreemptionReserve | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -287,7 +296,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 np.zeros(2, dtype=np.int32), self._ngram_min, self._ngram_max, self.max_model_len, self.num_spec_tokens
             )
             logger.info("MiniCPM-o Thinker MRv2 uses scheduler-side Ngram.")
-        install_decode_allocate_fast_path(self.kv_cache_manager)
         self._dtps: DTPSScheduler | None = None
         self._init_dtps_scheduler()
         from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointCoordinator
@@ -332,6 +340,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # _emit_kv_wait_output for the engine-core → orchestrator carry.
         self._kv_wait_start_ts: dict[str, float] = {}
         self._init_omni_io_scheduling_state()
+        if self.recompute_preemption_fails:
+            self._preemption_reserve = install_preemption_reserve(self)
+        install_decode_allocate_fast_path(self.kv_cache_manager)
         # Snapshot prompt length for each streaming input update
         self._new_prompt_len_snapshot: dict[str, int] = {}
         # Streaming sessions finished because their next prompt extension
@@ -351,6 +362,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # External finishes release Request before their terminal output is assembled.
         self._held_token_ids: dict[str, list[int]] = {}
         extra = self._get_scheduler_extra_config()
+        self._pd_rotator = LocalPDRotator.from_vllm_config(self.vllm_config)
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
 
@@ -681,6 +693,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             raise ValueError("ar_prefill_admission_min_batch > 1 needs ar_prefill_admission_max_wait_ms > 0")
         if self._prefill_admission_min_running < 0:
             raise ValueError("ar_prefill_admission_min_running must be >= 0")
+        self._prefill_admission_high_load: tuple[int, int, float] | None = None
+        high = extra.get("ar_prefill_admission_high_load")
+        if high is not None:
+            if not isinstance(high, Mapping) or self._prefill_admission_min_batch <= 1:
+                raise ValueError("ar_prefill_admission_high_load requires a mapping and enabled prefill admission")
+            running = int(high.get("min_running", 0))
+            batch = int(high.get("min_batch", 0))
+            wait_s = float(high.get("max_wait_ms", 0)) / 1000
+            if running <= self._prefill_admission_min_running or batch <= 1 or not 0 < wait_s < math.inf:
+                raise ValueError("Invalid ar_prefill_admission_high_load min_running, min_batch or max_wait_ms")
+            self._prefill_admission_high_load = running, batch, wait_s
         if self._prefill_admission_min_batch > 1:
             logger.info(
                 "Prefill admission batching: %d requests or %.0f ms while >= %d run",
@@ -770,11 +793,16 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             or not self.running
             or not self.waiting
             or len(self.running) < self._prefill_admission_min_running
-            or len(self.waiting) >= min_batch
         ):
             return False
+        max_wait_s = self._prefill_admission_max_wait_s
+        high = getattr(self, "_prefill_admission_high_load", None)
+        if high is not None and len(self.running) >= high[0]:
+            _, min_batch, max_wait_s = high
+        if len(self.waiting) >= min_batch:
+            return False
         oldest = min(request.arrival_time for request in self.waiting)
-        return time.time() - oldest < self._prefill_admission_max_wait_s
+        return time.time() - oldest < max_wait_s
 
     def _should_coalesce_talker_refill(self) -> bool:
         """Give a near-full K-step batch one decode step to free more slots."""
@@ -1476,15 +1504,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # that, an unrelated parked session would consume the slot and the
         # seeded request would never be admitted (review P2 on #9937).
         parked_streaming_sessions = int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
+        parked_headroom = self._duplex_stage0_parked_headroom()
+        active_cap = original_max_num_active_reqs + parked_headroom
         limit = (
-            min(original_max_num_active_reqs, solo_group + parked_streaming_sessions)
+            min(active_cap, solo_group + parked_streaming_sessions)
             if seeded_solo and not drain_kv and not seeded_defer
-            else original_max_num_active_reqs
+            else active_cap
         )
         async_chunk_transport = self._async_chunk_transport_enabled()
         reserved_running_slots = self._get_async_chunk_reserved_running_slots() if async_chunk_transport else 0
         if reserved_running_slots:
-            limit = min(limit, max(0, original_max_num_active_reqs - reserved_running_slots))
+            limit = min(limit, max(0, original_max_num_active_reqs - reserved_running_slots) + parked_headroom)
         return _SeededIsolationStep(
             limit=limit,
             deferred=deferred,
@@ -1576,6 +1606,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             paused_ckpt_reqs = [r for r in self.running if r.request_id in paused_ids]
             if paused_ckpt_reqs:
                 self.running = [r for r in self.running if r.request_id not in paused_ids]
+        if self._preemption_reserve is not None:
+            self._preemption_reserve.begin_step()
         try:
             text_input_waits = self._prepare_text_input_waits(blocked_text_requests)
             defer_generation = False
@@ -1590,7 +1622,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     self.max_num_scheduled_tokens = 0
             if coalesce_talker_refill or (coalescing_enabled and not defer_generation):
                 self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
-            scheduler_output = super().schedule(throttle_prefills)
+            phase_guard = (
+                self._pd_rotator.step(self, throttle_prefills)
+                if self._pd_rotator is not None
+                and not defer_generation
+                and not (step.solo or step.drain or step.deferred)
+                else nullcontext()
+            )
+            with phase_guard:
+                scheduler_output = super().schedule(throttle_prefills)
             scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
             if scheduled_tokens is None and isinstance(scheduler_output, dict):
                 scheduled_tokens = scheduler_output.get("num_scheduled_tokens")
@@ -3219,6 +3259,29 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if ends_with_own_row(emitted, terminal.position, terminal.token_id):
             terminal.row_emitted = True
 
+    def _is_duplex_stage0(self) -> bool:
+        """Whether this scheduler is stage 0 of a duplex deployment."""
+        config = getattr(getattr(self, "vllm_config", None), "model_config", None)
+        if getattr(config, "session_mode", "turn") != "duplex":
+            return False
+        return getattr(config, "stage_id", 0) == 0
+
+    def _duplex_stage0_parked_headroom(self) -> int:
+        """Parked duplex stage-0 sessions to leave out of this step's admission count.
+
+        Upstream adds ``num_waiting_for_streaming_input`` to ``len(running)``
+        before comparing with ``max_num_active_reqs``, because a parked request
+        keeps its model-runner row. On duplex stage 0 a park lists the request in
+        ``reset_preempted_req_ids`` instead: the runner frees the row before its
+        next add while the scheduler keeps the KV blocks, and the session's next
+        input re-adds it through ``scheduled_new_reqs``. Applied once to the
+        base active-request cap inside ``_begin_seeded_isolation`` before the
+        seeded-solo ``min(...)`` so parked sessions are never counted twice.
+        """
+        if not self._is_duplex_stage0():
+            return 0
+        return int(getattr(self, "num_waiting_for_streaming_input", 0) or 0)
+
     def _handle_stopped_request(self, request: Request) -> bool:
         """Keep terminal sessions out of admission after context overflow."""
         overflow = getattr(self, "_streaming_context_overflow", None)
@@ -3232,10 +3295,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if overflow and request.request_id in overflow:
             self._finish_overflowed_streaming_session(request)
             return True
-        if not finished and request not in self.waiting:
-            # This path admits resumed sessions because Omni overrides the
-            # upstream update_from_output path that normally does so.
-            self._enqueue_waiting_request(request)
+        if not finished:
+            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ and self._is_duplex_stage0():
+                self.reset_preempted_req_ids.add(request.request_id)
+            if request not in self.waiting:
+                # This path admits resumed sessions because Omni overrides the
+                # upstream update_from_output path that normally does so.
+                self._enqueue_waiting_request(request)
         return finished
 
     def _finish_overflowed_streaming_session(self, request: Request) -> None:
@@ -3292,6 +3358,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             dropped.clear()
         return reply_ids
 
+    def _scheduler_reserved_blocks(self, request: Request) -> int:
+        """Per-request term of vLLM's ``_inflight_prefill_reserved_blocks`` (the async-load ``reserved_blocks``).
+
+        Must match it: a parked async KV load's cached reservation, or the blocks an
+        in-flight prefill still needs, both including speculative-decode slots.
+        """
+        parked = self._parked_reservations.get(request)
+        if parked is not None:
+            return parked
+        return self._request_remaining_blocks(request) if request in self._inflight_prefills else 0
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -3307,6 +3384,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         streams = getattr(self, "_model_input_streams", None)
         if streams is not None:
             streams.pop(request.request_id, None)
+        if self._preemption_reserve is not None:
+            self._preemption_reserve.on_free(request)
+        if getattr(self, "_parked_reservations", None):
+            self._unreserve_parked(request)
+        if getattr(self, "_kv_fetch_stages", None):
+            self._set_kv_fetch_stage(request, None)
 
         # [Upstream compat] Discard request from in-flight prefills set added
         # upstream for routed-experts in-flight reservation tracking.

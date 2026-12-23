@@ -149,10 +149,17 @@ class _RMSNorm(nn.Module):
         super().__init__()
         self.eps = eps
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        dtype = x.dtype
+    def forward(self, x: torch.Tensor, activation: nn.Module | None = None) -> torch.Tensor:
+        if x.device.type == "npu" and not torch.is_grad_enabled() and not torch.compiler.is_compiling():
+            from .layers.npu.turbo_vae_norm import try_rmsnorm_activation
+
+            result = try_rmsnorm_activation(x, self.eps, activation)
+            if result is not None:
+                return result
+
         variance = x.float().pow(2).mean(1, keepdim=True)
-        return (x * torch.rsqrt(variance + self.eps)).to(dtype)
+        y = (x * torch.rsqrt(variance + self.eps)).to(x.dtype)
+        return y if activation is None else activation(y)
 
 
 class _CausalConv3d(nn.Module):
@@ -220,10 +227,9 @@ class _ResNetBlock3d(nn.Module):
         )
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        x = self.norm1(inputs)
-        x = self.replace_nonlinearity(x) if self.is_upsampler_modified else self.nonlinearity(x)
-        x = self.conv1(x)
-        x = self.conv2(self.nonlinearity(self.norm2(x)))
+        activation = self.replace_nonlinearity if self.is_upsampler_modified else self.nonlinearity
+        x = self.conv1(self.norm1(inputs, activation))
+        x = self.conv2(self.norm2(x, self.nonlinearity))
         residual = self.norm3(inputs) if self.norm3 is not None else inputs
         if self.conv_shortcut is not None:
             residual = self.conv_shortcut(residual)
@@ -355,6 +361,7 @@ class _TurboDecoder3d(nn.Module):
                 )
             )
             current = output
+        self.norm_out = _RMSNorm()
         self.conv_act = nn.SiLU()
         self.conv_out = _CausalConv3d(
             current,
@@ -366,9 +373,8 @@ class _TurboDecoder3d(nn.Module):
         x = self.mid_block(self.conv_in(x))
         for block in self.up_blocks:
             x = block(x, is_first_chunk=is_first_chunk)
-        dtype = x.dtype
-        x = (x * torch.rsqrt(x.float().pow(2).mean(1, keepdim=True) + 1e-8)).to(dtype)
-        return turbo_unpatchify(self.conv_out(self.conv_act(x)), self.patch_size)
+        x = self.norm_out(x, self.conv_act)
+        return turbo_unpatchify(self.conv_out(x), self.patch_size)
 
 
 def _load_turbo_config(config_path: Path) -> dict[str, Any]:
