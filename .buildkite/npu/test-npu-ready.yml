@@ -27,7 +27,9 @@ steps:
             tests/platforms/npu/test_qwen3_omni_audio_warmup.py
             tests/platforms/npu/test_minicpmo_long_prefill.py
             tests/platforms/npu/test_npu_generation_forward_context.py
+            tests/platforms/npu/test_npu_moe_comm_context.py
             tests/platforms/npu/test_code2wav_graph_wrapper.py
+            tests/diffusion/test_vllm_config.py
             -m 'core_model and cpu'
             --run-level 'core_model'
           - >-
@@ -42,15 +44,12 @@ steps:
         depends_on: image-build-a2
         mirror_hardwares: a2b3_npu_1
         timeout_in_minutes: 15
-        source_file_dependencies:
-          - "vllm_omni/model_executor/models/moss_tts/"
-          - "tests/model_executor/models/moss_tts/test_codec_cache_commit_npu.py"
-          - "tests/helpers/mark.py"
-          - ".buildkite/npu/test-npu-ready.yml"
+        source_file_dependencies: tts_moss_codec_cache_npu_function
         commands:
           - >-
             pytest -s -v
             tests/model_executor/models/moss_tts/test_codec_cache_commit_npu.py
+            tests/model_executor/models/moss_tts/test_codec_ring_write_npu.py
             -m 'core_model and npu and A2 and cards_1'
             --run-level 'core_model'
 

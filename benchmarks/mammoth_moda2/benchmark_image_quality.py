@@ -106,11 +106,13 @@ def run_scenario(args: argparse.Namespace) -> None:
     def capture_ar2diffusion(source_outputs, prompts=None, requires_multimodal_data=False):
         dit_input = original_ar2diffusion(source_outputs, prompts, requires_multimodal_data)
         ar_output = source_outputs[0]
-        captures.append({
-            "prompt_tokens": int(dit_input["additional_information"]["answer_start_index"]),
-            "cached_tokens": int(ar_output.num_cached_tokens or 0),
-            "cache_creation_tokens": int(ar_output.num_cache_creation_tokens or 0),
-        })
+        captures.append(
+            {
+                "prompt_tokens": int(dit_input["additional_information"]["answer_start_index"]),
+                "cached_tokens": int(ar_output.num_cached_tokens or 0),
+                "cache_creation_tokens": int(ar_output.num_cache_creation_tokens or 0),
+            }
+        )
         return dit_input
 
     # Stage initialization binds the processor callable, so install before Omni().

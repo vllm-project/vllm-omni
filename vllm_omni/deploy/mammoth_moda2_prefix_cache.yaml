@@ -10,3 +10,4 @@ pipeline: mammoth_moda2
 stages:
   - stage_id: 0
     enable_prefix_caching: true
+    block_size: 16

@@ -136,14 +136,44 @@ total GEMM and GPU busy time remained nearly unchanged because autoregressive
 decode was unaffected. D2H transfer volume increased by about 1.94 MiB and
 transfer time increased by about 1.4 ms.
 
+### Historical full-pipeline and memory measurements
+
+The AR-only results above are not image-generation E2E measurements.
+See the [original per-request AR records](https://github.com/lsyyysky/vllm-omni/blob/b93836cae9db592cc12d5dc4a85e70e8b1e50baa/benchmarks/mammoth_moda2/prefix_cache_results.ndjson).
+
+A separate historical AR-to-DiT experiment (vLLM 0.28.0, vLLM-Omni
+`aacf2761`) used the same 5,627-token stress prompt, 256 x 256 image size,
+seed 42, guidance 9.0 and 50 denoising steps. The following are means
+over 10 unprofiled requests per scenario:
+
+| Scenario | E2E (ms) | AR (ms) | DiT (ms) |
+| --- | ---: | ---: | ---: |
+| A, cache disabled | 20,948.66 | 5,965.55 | 14,859.15 |
+| B2, warmed cache | 20,804.66 | 5,754.00 | 14,934.20 |
+
+The full-pipeline mean decreased by 0.69% (144 ms) in this experiment.
+This does not imply the approximately 6% AR-only reduction carries over
+to full image generation. Historical raw results:
+[A](https://github.com/lsyyysky/vllm-omni/releases/download/pr-7119-validation-artifacts/mammoth_full_a.json),
+[B2](https://github.com/lsyyysky/vllm-omni/releases/download/pr-7119-validation-artifacts/mammoth_full_b2.json).
+The separate [CPU memory measurement](https://github.com/lsyyysky/vllm-omni/releases/download/pr-7119-validation-artifacts/mammoth_prefix_memory_b2.json)
+recorded 1,062,813,696 bytes (1,013.58 MiB) of pinned hidden-state storage;
+the approximately 2 MiB peak-device difference above is not the CPU cache
+capacity. See the [original follow-up](https://github.com/vllm-project/vllm-omni/pull/7119#issuecomment-5654775603).
+These are historical measurements, not a rerun on the current revision.
+
 ### Image-quality comparison
 
 `benchmark_image_quality.py` compares cache-disabled A with warm-hit B2 for
-three prompts and three seeds. It requires request-local DiT seed propagation;
-the reported run used the independent `fix/mammothmoda2-dit-seed` branch on
-top of this branch. Metric calculation also requires `numpy`, `scikit-image`,
-and `transformers`. Run each generation scenario in a separate process, then
-compute pixel and CLIP metrics:
+three prompts and three seeds. The benchmark passes a request-local
+`OmniDiffusionSamplingParams.seed` to the DiT stage, which uses it to seed
+latent generation when no generator is supplied. No external seed branch
+is needed to run the current script. The historical figures below were
+measured with the independent `fix/mammothmoda2-dit-seed` branch; see the
+[original nine-pair metric results](https://github.com/lsyyysky/vllm-omni/releases/download/pr-7119-validation-artifacts/mammoth_quality_recheck.json).
+Metric calculation also requires `numpy`, `scikit-image`, and
+`transformers`. Use a fresh output directory, run each generation scenario
+in a separate process, then compute pixel and CLIP metrics:
 
 ```bash
 python benchmarks/mammoth_moda2/benchmark_image_quality.py generate \

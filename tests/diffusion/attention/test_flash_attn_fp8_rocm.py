@@ -56,7 +56,7 @@ def test_hip_fp8_rotation_descales_and_projection_dtype(impl, monkeypatch, dtype
         return torch.ones_like(q, dtype=torch.float32)
 
     monkeypatch.setattr(torch.accelerator, "device_index", nullcontext)
-    monkeypatch.setattr(rocm_fp8, "_load_ops", lambda device: (rotate, quantize, attend))
+    monkeypatch.setattr(rocm_fp8, "_load_ops", lambda device, head_dim: (rotate, quantize, attend))
     output = impl.forward_hip(query, key, value, _fp8())
     assert output.shape == query.shape and output.is_contiguous()
     assert output.dtype == dtype and torch.all(output == 1)
@@ -116,8 +116,10 @@ def test_hip_fp8_rejects_invalid_shapes_and_mixed_dtypes(impl):
     k = torch.ones(1, 5, 3, 128, dtype=q.dtype)
     with pytest.raises(ValueError, match="head ratio"):
         impl.forward_hip(q, k, k, _fp8())
-    with pytest.raises(ValueError, match="head_dim=128"):
+    with pytest.raises(ValueError, match="matching Q/K/V head dimensions"):
         impl.forward_hip(q[..., :96], k, k, _fp8())
+    with pytest.raises(ValueError, match="matching Q/K/V head dimensions"):
+        impl.forward_hip(q[..., :80], k[..., :80], k[..., :80], _fp8())
     with pytest.raises(ValueError, match="identical K/V"):
         impl.forward_hip(q, k, k[:, :4], _fp8())
     with pytest.raises(ValueError, match="matching bfloat16 or float16"):
@@ -140,3 +142,41 @@ def test_rocm_fp8_cannot_fall_back_to_sdpa_for_dense_mask(impl, monkeypatch):
             cast(layer.Attention, attention), q, q, q, _fp8(attn_mask=torch.ones(1, 1, 1, 1))
         )
     attention.sdpa_fallback.forward.assert_not_called()
+
+
+@pytest.mark.parametrize("dim", [256])
+def test_hip_fp8_head_geometry(impl, monkeypatch, dim):
+    """Check the quantizer boundary with an independent Sylvester matrix."""
+    torch.manual_seed(23)
+    impl.head_size = dim
+    q = torch.randn(2, 4, 3, dim).to(torch.float16).transpose(1, 2)
+    k, v = torch.randn(2, 5, 2, 2, dim).to(q.dtype).unbind(dim=2)
+    width = dim & -dim
+    matrix = torch.ones(1, 1)
+    while matrix.shape[0] < width:
+        matrix = torch.kron(matrix, torch.tensor([[1.0, 1.0], [1.0, -1.0]]))
+
+    operands = []
+
+    def quantize(x):
+        assert x.is_contiguous()
+        operands.append(x)
+        return x, torch.ones(1)
+
+    def attend(q8, k8, v8, *, q_descale, k_descale, v_descale, causal, softmax_scale):
+        assert softmax_scale == 0.125
+        assert q8.shape[-1] == k8.shape[-1] == v8.shape[-1] == dim
+        for scale in (q_descale, k_descale, v_descale):
+            assert scale.shape == (k.shape[0], k.shape[2]) and scale.is_contiguous()
+            assert torch.all(scale == scale[0, 0])
+        return torch.ones_like(q8)
+
+    monkeypatch.setattr(torch.accelerator, "device_index", nullcontext)
+    monkeypatch.setattr(rocm_fp8, "_load_ops", lambda device, head_dim: (None, quantize, attend))
+    out = impl.forward_hip(q, k, v, _fp8())
+    assert out.shape == q.shape and out.dtype == q.dtype and out.is_contiguous()
+    assert len(operands) == 3
+    for x, actual in zip((q, k), operands[:2], strict=True):
+        ref = (x.float().reshape(-1, width) @ matrix) * width**-0.5
+        torch.testing.assert_close(actual, ref.reshape_as(x).to(q.dtype))
+    torch.testing.assert_close(operands[2], v)

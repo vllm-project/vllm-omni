@@ -2137,6 +2137,21 @@ stages:
         if deploy.trust_remote_code is not None:
             assert {s.yaml_engine_args.get("trust_remote_code") for s in stages} == {deploy.trust_remote_code}
 
+    def test_mammoth_moda2_prefix_cache_preserves_block_size(self):
+        with patch("vllm_omni.platforms.current_omni_platform") as platform:
+            platform.device_name = "cuda"
+            pipeline = OMNI_PIPELINES["mammoth_moda2"]
+            base = merge_pipeline_deploy(pipeline, load_deploy_config(get_deploy_config_path("mammoth_moda2.yaml")))
+            opt_in = merge_pipeline_deploy(
+                pipeline, load_deploy_config(get_deploy_config_path("mammoth_moda2_prefix_cache.yaml"))
+            )
+
+        assert [stage.stage_id for stage in opt_in] == [0, 1]
+        assert base[0].yaml_engine_args["enable_prefix_caching"] is False
+        assert opt_in[0].yaml_engine_args["enable_prefix_caching"] is True
+        assert opt_in[0].yaml_engine_args["block_size"] == 16
+        assert opt_in[1].yaml_engine_args == base[1].yaml_engine_args
+
     def test_minimax_h3_resolvers_reach_production_engine_args(self, tmp_path: Path, monkeypatch):
         from vllm_omni.engine import stage_init_utils
 
