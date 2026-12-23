@@ -665,9 +665,6 @@ def _load_ltx_vocoder(
         "revision": revision,
         "prefetch_list": prefetch_list,
     }
-    # The BWE vocoder builds its anti-alias filters with torch.kaiser_window
-    # at construction time. Platforms without that kernel build the vocoder
-    # on CPU; _place_aux_components moves it to the pipeline device afterwards.
     build_ctx: AbstractContextManager[Any] = (
         nullcontext() if current_omni_platform.supports_signal_window_ops() else torch.device("cpu")
     )

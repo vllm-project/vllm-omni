@@ -106,8 +106,6 @@ def _restore_ltx_bwe_resampler_filter(vocoder: nn.Module) -> None:
     expected_kernel_size = 2 * width * ratio + 1
     if kernel_size != expected_kernel_size:
         return
-    # Platforms without a torch.sinc kernel build the filter on CPU and move
-    # it to the buffer's device once.
     on_device = current_omni_platform.supports_signal_window_ops()
     build_device = current_filter.device if on_device else torch.device("cpu")
     time_axis = (torch.arange(kernel_size, device=build_device, dtype=torch.float32) / ratio - width) * rolloff
