@@ -521,12 +521,46 @@ def failed_unit_metrics(expected: int) -> dict[str, object]:
     }
 
 
-def collect_unit_metrics(
-    collector: EventCollector, *, expected: int, period_ms: int, success: bool
-) -> dict[str, object]:
-    """Pair one full model unit per append with its completion on the same client clock."""
-    if not success:
-        return failed_unit_metrics(expected)
+def _wall_clock_lags(
+    collector: EventCollector, expected: int, period_ms: int, packet_ms: int, clip_end_us: int
+) -> tuple[list[float], int]:
+    """Map client audio time to the last packet needed to run each model unit."""
+    seen: set[int] = set()
+    lags = []
+    errors = 0
+    for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
+        if event.get("type") != "input_audio_buffer.unit_done" or event.get("decision") not in {"listen", "speak"}:
+            continue
+        end_us = event.get("audio_end_us")
+        if not isinstance(end_us, int) or end_us <= 0:
+            errors += 1
+            continue
+        # Drain silence can land in the same unit as a discarded partial tail.
+        # Bound the receipt before indexing sends, which also include drain packets.
+        if end_us > clip_end_us:
+            continue
+        number = (end_us - 1) // (period_ms * 1000)
+        if number >= expected or number in seen:
+            continue
+        seen.add(number)
+        packet = (end_us - 1) // (packet_ms * 1000)
+        if packet >= len(collector.client_appends):
+            errors += 1
+            continue
+        ready = collector.client_appends[packet]["sent_at_s"]
+        if end_us % (period_ms * 1000):
+            if number != expected - 1 or end_us != clip_end_us or collector.commit_sent_at_s is None:
+                errors += 1
+                continue
+            ready = max(ready, collector.commit_sent_at_s)
+        if arrived < ready:
+            errors += 1
+            continue
+        lags.append(arrived - ready)
+    return lags, errors
+
+
+def _input_clock_lags(collector: EventCollector, expected: int, period_ms: int) -> list[float]:
     lags: dict[int, float] = {}
     for event, arrived in zip(collector.events, collector.event_received_at_s, strict=True):
         if event.get("type") != "input_audio_buffer.processed":
@@ -544,9 +578,32 @@ def collect_unit_metrics(
                 lag = arrived - collector.client_appends[number - 1]["sent_at_s"]
                 if lag >= 0:
                     lags[number] = lag
-    missed = expected - len(lags) + sum(lag > period_ms / 1000 for lag in lags.values())
+    return list(lags.values())
+
+
+def collect_unit_metrics(
+    collector: EventCollector,
+    *,
+    expected: int,
+    period_ms: int,
+    success: bool,
+    packet_ms: int | None = None,
+    clip_end_us: int | None = None,
+) -> dict[str, object]:
+    """Measure from the last required send to unit completion on the same client clock."""
+    if not success:
+        return failed_unit_metrics(expected)
+    timing_errors = 0
+    if packet_ms is None:
+        lags = _input_clock_lags(collector, expected, period_ms)
+    else:
+        if clip_end_us is None:
+            raise ValueError("Wall-clock unit metrics require the transmitted clip end")
+        lags, timing_errors = _wall_clock_lags(collector, expected, period_ms, packet_ms, clip_end_us)
+    missed = expected - len(lags) + sum(lag > period_ms / 1000 for lag in lags)
     return {
-        "unit_lags_s": list(lags.values()),
+        "unit_lags_s": lags,
+        **({"unit_timing_errors": timing_errors} if timing_errors else {}),
         "units_expected": expected,
         "units_completed": len(lags),
         "units_on_time": expected - missed,
@@ -561,7 +618,9 @@ def _unit_summary(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
     values = [lag for row in rows if isinstance(lags := row.get("unit_lags_s"), list) for lag in lags]
     expected = sum(n for row in rows if isinstance(n := row.get("units_expected"), int))
     missed = sum(n for row in rows if isinstance(n := row.get("units_missed"), int))
+    errors = sum(n for row in rows if isinstance(n := row.get("unit_timing_errors"), int))
     return {
+        **({"unit_timing_errors": errors} if errors else {}),
         "unit_lag_s": {
             "count": len(values),
             **{f"p{p}": float(np.percentile(values, p)) if values else None for p in (50, 90, 99)},

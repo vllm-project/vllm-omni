@@ -132,11 +132,11 @@ def _as_bool(value: object) -> bool:
 def validate_weight_backend(config: object) -> str:
     """Validate the selector and temporary unified admission limits (RFC 01-2)."""
     from vllm_omni.diffusion.weight_management.errors import ConfigError
-    from vllm_omni.diffusion.weight_management.startup import WeightStack, parse_weight_stack
+    from vllm_omni.diffusion.weight_management.startup import WeightBackend, parse_weight_backend
 
     values = config if isinstance(config, Mapping) else vars(config)
-    stack = parse_weight_stack(values.get("weight_backend"))
-    if stack is WeightStack.UNIFIED:
+    backend = parse_weight_backend(values.get("weight_backend"))
+    if backend is WeightBackend.UNIFIED:
         unsupported = [name for name in _UNIFIED_UNSUPPORTED_FLAGS if _as_bool(values.get(name, False))]
         additional = values.get("additional_config")
         if isinstance(additional, Mapping) and additional.get("minimax_h3_file_backed_offload"):
@@ -167,7 +167,7 @@ def validate_weight_backend(config: object) -> str:
                 f"unified does not yet support {', '.join(unsupported)}",
                 fix="use --weight-backend legacy",
             )
-    return stack.value
+    return backend.value
 
 
 def normalize_omni_diffusion_kwargs(
@@ -451,9 +451,12 @@ class DiffusionParallelConfig:
       convolutions.
     - "spatial_shard_width": Same as "spatial_shard_height" but sharded along width.
 
-    The "spatial_shard_*" modes are decode-only and currently require
-    ``vae_patch_parallel_size`` to match the DiT group size; otherwise the VAE
-    falls back to tile-parallel decode at runtime.
+    The "spatial_shard_*" modes are decode-only. Wan requires
+    ``vae_patch_parallel_size`` to match the DiT group size; a mismatch uses
+    its tile-parallel fallback for non-streaming decode above the tile threshold.
+    Qwen-Image VAEs (including Ming-Image) require the size to match the VAE
+    executor process-group size and raise ValueError on mismatch, without
+    falling back to tile decode.
     """
 
     use_hsdp: bool = False
@@ -1213,6 +1216,8 @@ class OmniDiffusionConfig:
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_tile_auto_batch: bool = False
+    vae_tile_graph: bool = False
     # Wan VAE decoder fast path. ``"lossless"`` installs the bit-exact fused
     # kernels on every diffusers Wan VAE, ``"channels_last"`` additionally
     # converts decoder convolution weights to channels-last memory format and
@@ -1540,6 +1545,12 @@ class OmniDiffusionConfig:
         self.stage_input_payload_keys = tuple(self.stage_input_payload_keys)
         self.stage_input_optional_payload_keys = tuple(self.stage_input_optional_payload_keys)
         self.stage_output_payload_keys = tuple(self.stage_output_payload_keys)
+        for name in ("vae_tile_auto_batch", "vae_tile_graph"):
+            enabled = getattr(self, name)
+            if not isinstance(enabled, bool):
+                raise TypeError(f"{name} must be a bool, got {type(enabled)!r}")
+            if enabled and not self.vae_use_tiling:
+                raise ValueError(f"{name}=True requires vae_use_tiling=True")
         if self.vae_spatial_temporal_chunk_size is not None and (
             isinstance(self.vae_spatial_temporal_chunk_size, bool)
             or not isinstance(self.vae_spatial_temporal_chunk_size, int)
@@ -2773,6 +2784,7 @@ class BlockSparseSpec:
     sparse_type: str = "rf_v2"
     bsa_backend: str | None = None
     parallel: dict | None = None
+    image_sparsity: float = 0.0
 
     def __post_init__(self) -> None:
         if self.sparse_type not in ("rf_v2", "rf_v3"):
@@ -2780,6 +2792,7 @@ class BlockSparseSpec:
         if self.parallel is not None:
             MindIEParallelConfig(**self.parallel)
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0) or 0.0
+        self.image_sparsity = _in_range(self.image_sparsity, "block_sparse.image_sparsity", 0.0, 1.0) or 0.0
         if self.start_step < 0:
             raise ValueError(f"block_sparse.start_step must be >= 0; got {self.start_step!r}.")
         if self.end_step < 0:
@@ -2939,6 +2952,8 @@ class AttentionSpec:
         if self.block_sparse is not None:
             bs = self.block_sparse
             kw["sparsity"] = bs.sparsity
+            if bs.image_sparsity:
+                kw["image_sparsity"] = bs.image_sparsity
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision

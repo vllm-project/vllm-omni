@@ -737,12 +737,12 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
     tests = json.loads((directory / "test_lingbot_world_realtime.json").read_text())
     if platform == "cuda":
         reference = tests[0]
-        tests = json.loads((directory / "test_lingbot_world_realtime_sp2_fast.json").read_text())
+        tests = [test for test in tests if test["test_name"].endswith("_usp2_fast_clean_kv")]
         (fast,) = tests
         assert fast["test_name"] != reference["test_name"]
         control = reference["benchmark_params"][0]
         candidate = fast["benchmark_params"][0]
-        assert "H100" in control["baseline"] and "baseline" not in candidate
+        assert control["baseline"]["H100"] != candidate["baseline"]["H100"]
         assert control["name"] != candidate["name"]
         assert f"recipe={candidate['name']}" in candidate["metadata"]
         assert reference["server_params"]["serve_args"]["deploy-config"] == STEPWISE_DEPLOY

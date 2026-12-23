@@ -638,6 +638,15 @@ def test_signal_turn_playback_ack_updates_cursor_and_close_marks_session_closing
     assert session.state.value == "closing"
 
 
+def test_fence_is_frozen_value_identity():
+    fence = DuplexFence(session_id="s1")
+    assert (fence.epoch, fence.turn_id) == (0, 0)
+    with pytest.raises(FrozenInstanceError):
+        fence.epoch = 1  # type: ignore[misc]
+    assert DuplexFence("s1", 1, 2) == DuplexFence("s1", 1, 2)
+    assert DuplexFence("s1", 1, 2) != DuplexFence("s1", 2, 2)
+
+
 def test_complete_model_turn_advances_turn_id_and_fence():
     session = _session()
     assert session.fence == DuplexFence(session.session_id, epoch=0, turn_id=0)
