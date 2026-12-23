@@ -55,6 +55,15 @@ from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
 from vllm_omni.diffusion.layers.exact_bf16_rope_musa import musa_qk_rotary, musa_rotary
 from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
 from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
+from vllm_omni.diffusion.models.qwen_image_21.xpu_fused_ops import (
+    fused_block_eligible,
+    gated_residual,
+    gated_residual_ln,
+    ln_modulate,
+    silu_mul_eligible,
+    tanh_bf16,
+)
+from vllm_omni.diffusion.models.qwen_image_21.xpu_fused_ops import silu_mul as xpu_silu_mul
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 
 if TYPE_CHECKING:
@@ -396,9 +405,12 @@ class QwenImage21SwiGLUFeedForward(nn.Module):
                 return self.out(swiglu_inplace(self.gate_layer(hidden_states), self.proj(hidden_states)))
             activated = F.silu(self.gate_layer(hidden_states), inplace=True)
             return self.out(activated.mul_(self.proj(hidden_states)))
-        return self.out(
-            silu_mul(self.gate_layer(hidden_states), self.proj(hidden_states), _validated=_pointwise_validated)
-        )
+        gate = self.gate_layer(hidden_states)
+        up = self.proj(hidden_states)
+        if silu_mul_eligible(gate, up):
+            # Fixed-config Triton kernel on XPU, the arithmetic of Inductor's fusion.
+            return self.out(xpu_silu_mul(gate, up))
+        return self.out(silu_mul(gate, up, _validated=_pointwise_validated))
 
 
 class QwenImage21AdaLayerNormContinuous(nn.Module):
@@ -883,7 +895,15 @@ class QwenImage21TransformerBlock(nn.Module):
         cache_write_len: int | None = None,
         prepared_modulation: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
         _pointwise_validated: bool = False,
-    ) -> torch.Tensor:
+        gate1_tanh: bool = False,
+        img_modulated_in: torch.Tensor | None = None,
+        chain_ln: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+        """`gate1_tanh=True`: the gate1 quarter of `modulation` already holds tanh(gate1) (the parent model applies
+        it once per step, see `QwenImage21Transformer2DModel.forward`).
+
+        `chain_ln=True` (fused XPU path): return `(hidden_states, next_modulated)`, where `next_modulated` is the
+        next block's norm1 + (1 + scale1), and take this block's from `img_modulated_in`."""
         if isinstance(kv_cache, list):
             # The cache-dit block wrapper drives the whole stack with one call and
             # forwards the full per-layer cache list.  Select this block's layer
@@ -892,6 +912,24 @@ class QwenImage21TransformerBlock(nn.Module):
             if layer_index is None:
                 raise RuntimeError("QwenImage21TransformerBlock has no layer index for its KV cache")
             kv_cache = kv_cache[layer_index]
+        attn_kwargs = {
+            "attn_metadata": attn_metadata,
+            "sp_prefix_len": sp_prefix_len,
+            "sp_decode": sp_decode,
+            "sp_prefix_sharded": sp_prefix_sharded,
+            "kv_cache": kv_cache,
+            "cache_branch": cache_branch,
+            "cache_write_len": cache_write_len,
+        }
+        if (
+            prepared_modulation is None
+            and gate1_tanh
+            and self.img_norm1.eps == self.img_norm2.eps
+            and fused_block_eligible(hidden_states, modulation, target_token_mask)
+        ):
+            return self._forward_fused(
+                hidden_states, modulation, freqs, target_token_mask, img_modulated_in, chain_ln, attn_kwargs
+            )
         if prepared_modulation is None:
             mod1, mod2 = modulation.chunk(2, dim=-1)
             # Only the scale is applied before attention. The gate (row select + tanh) is built after attention
@@ -903,17 +941,7 @@ class QwenImage21TransformerBlock(nn.Module):
         else:
             scale1, img_gate1, scale2, img_gate2 = prepared_modulation
             img_modulated = self.img_norm1(hidden_states) * scale1
-        attn_output = self.attn(
-            img_modulated,
-            freqs,
-            attn_metadata=attn_metadata,
-            sp_prefix_len=sp_prefix_len,
-            sp_decode=sp_decode,
-            sp_prefix_sharded=sp_prefix_sharded,
-            kv_cache=kv_cache,
-            cache_branch=cache_branch,
-            cache_write_len=cache_write_len,
-        )
+        attn_output = self.attn(img_modulated, freqs, **attn_kwargs)
         use_inplace_residual = (
             hidden_states.device.type == "npu"
             and hidden_states.dtype == torch.bfloat16
@@ -926,7 +954,9 @@ class QwenImage21TransformerBlock(nn.Module):
             and not torch.compiler.is_compiling()
         )
         if img_gate1 is None:
-            img_gate1 = _select_modulation_rows(raw_gate1, target_token_mask).tanh()
+            img_gate1 = _select_modulation_rows(raw_gate1, target_token_mask)
+            if not gate1_tanh:
+                img_gate1 = img_gate1.tanh()
         if use_inplace_residual:
             # Mutate only the fresh projection output, preserving input ownership
             # and the BF16 rounding between multiplication and addition.
@@ -954,7 +984,40 @@ class QwenImage21TransformerBlock(nn.Module):
         if hidden_states.dtype == torch.float16:
             hidden_states = hidden_states.clip(-65504, 65504)
 
+        if chain_ln:
+            return hidden_states, None
         return hidden_states
+
+    def _forward_fused(
+        self,
+        hidden_states: torch.Tensor,
+        modulation: torch.Tensor,
+        freqs: torch.Tensor,
+        target_token_mask: torch.Tensor | None,
+        img_modulated_in: torch.Tensor | None,
+        chain_ln: bool,
+        attn_kwargs: dict[str, Any],
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """The block with the Triton kernels of `xpu_fused_ops` (BF16 on XPU). `modulation` columns are
+        [scale1 | tanh(gate1) | scale2 | gate2]; gate2's tanh runs in fp32 inside the final residual kernel, as in
+        Inductor's fusion of the reference path."""
+        dim = hidden_states.shape[-1]
+        eps = self.img_norm1.eps
+        img_modulated = (
+            img_modulated_in
+            if img_modulated_in is not None
+            else ln_modulate(hidden_states, None, modulation, target_token_mask, 0, 0, eps)
+        )
+        attn_output = self.attn(img_modulated, freqs, **attn_kwargs).contiguous()
+        # residual + norm2 + (1 + scale2) in one row pass; the residual itself is only stored by the final kernel.
+        img_modulated2 = ln_modulate(hidden_states, attn_output, modulation, target_token_mask, dim, 2 * dim, eps)
+        mlp_output = self.img_mlp(img_modulated2).contiguous()
+        if chain_ln:
+            # Also emit the next block's norm1 + (1 + scale1): every block shares the modulation.
+            return gated_residual_ln(
+                hidden_states, attn_output, mlp_output, modulation, target_token_mask, dim, 3 * dim, 0, True, eps
+            )
+        return gated_residual(hidden_states, attn_output, mlp_output, modulation, target_token_mask, dim, 3 * dim, True)
 
 
 class QwenImage21SequencePrepare(nn.Module):
@@ -1792,15 +1855,40 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 pointwise_validated = pointwise_eligible(
                     joint_hidden_states, prepared_modulation[1], prepared_modulation[3]
                 )
+        # Fused XPU blocks (xpu_fused_ops): the kernels read tanh(gate1) from the shared modulation, applied here once
+        # per step (tanh commutes with the blocks' per-token row select; tanh_bf16 gives the values Inductor's fused
+        # tanh stores). gate2's tanh runs in fp32 inside the final residual kernel. Each block's final residual
+        # kernel also writes the next block's norm1 + (1 + scale1) (chain_ln); block 0 gets its norm1 here, so every
+        # block sees the same argument kinds (one compiled variant). Not chained under cache-dit, whose block
+        # wrapper expects one tensor per block.
+        block_modulation = modulation
+        gate1_tanh = prepared_modulation is None and fused_block_eligible(joint_hidden_states, modulation, local_mask)
+        if gate1_tanh:
+            m_scale1, m_gate1, m_rest = modulation.split(
+                [modulation.shape[-1] // 4, modulation.shape[-1] // 4, modulation.shape[-1] // 2], dim=-1
+            )
+            block_modulation = torch.cat([m_scale1, tanh_bf16(m_gate1), m_rest], dim=-1)
+        cache_dit_wrapped = self._cache_dit_wrapped_blocks()
+        chain_ln = gate1_tanh and len(self.transformer_blocks) > 0 and not cache_dit_wrapped
+        next_modulated = (
+            ln_modulate(
+                joint_hidden_states, None, block_modulation, local_mask, 0, 0, self.transformer_blocks[0].img_norm1.eps
+            )
+            if chain_ln
+            else None
+        )
         # Hand each block its own layer's cache. Only the cache-dit wrapper, which collapses the stack into one
         # cached unit, gets the full per-layer list and lets every real block select its layer. Under regional
         # torch.compile a block that indexes the list reads its int `_layer_index`, so Dynamo specializes one graph
         # per layer and hits its recompile limit (8), leaving the later blocks eager.
-        per_block_cache = kv_cache is not None and not self._cache_dit_wrapped_blocks()
+        per_block_cache = kv_cache is not None and not cache_dit_wrapped
         for index, block in enumerate(self.transformer_blocks):
-            joint_hidden_states = block(
+            block_out = block(
+                img_modulated_in=next_modulated,
+                chain_ln=chain_ln,
                 hidden_states=joint_hidden_states,
-                modulation=modulation,
+                modulation=block_modulation,
+                gate1_tanh=gate1_tanh,
                 freqs=freqs,
                 target_token_mask=local_mask,
                 attn_metadata=attn_metadata,
@@ -1813,6 +1901,10 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 prepared_modulation=prepared_modulation,
                 _pointwise_validated=pointwise_validated,
             )
+            if isinstance(block_out, tuple):
+                joint_hidden_states, next_modulated = block_out
+            else:
+                joint_hidden_states = block_out
 
         if sp_prefix_sharded and kv_cache is not None:
             # Decode reads the replicated prefix cache on every rank; rebuild it from this
