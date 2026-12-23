@@ -538,13 +538,13 @@ def test_constructor_propagates_quantization_to_parallel_linears(prefix: str, qu
 
 
 @pytest.mark.cpu
-def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size() -> None:
+def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size(monkeypatch: pytest.MonkeyPatch) -> None:
     module = attention_tests._load_module()
 
-    class ConfigProbe(module.CausalLingBotWorldTransformer3DModel):
-        def __init__(self, **kwargs) -> None:
-            self.received_kwargs = kwargs
+    def capture_init(self, **kwargs) -> None:
+        self.received_kwargs = kwargs
 
+    monkeypatch.setattr(module.CausalLingBotWorldTransformer3DModel, "__init__", capture_init)
     config = {
         "_class_name": "CausalLingBotWorldTransformer3DModel",
         "_diffusers_version": "0.35.0.dev0",
@@ -570,7 +570,7 @@ def test_from_config_accepts_diffusers_metadata_and_normalizes_patch_size() -> N
         "local_attn_size": -1,
     }
 
-    model = ConfigProbe.from_config(config, prefix="transformer")
+    model = module.CausalLingBotWorldTransformer3DModel.from_config(config, prefix="transformer")
 
     assert model.received_kwargs["patch_size"] == (1, 2, 2)
     assert model.received_kwargs["num_layers"] == 40
