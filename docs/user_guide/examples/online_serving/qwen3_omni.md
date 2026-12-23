@@ -307,7 +307,7 @@ With `--no-async-chunk`, if a `stop` string ends the reply while the Thinker is 
 - Non-streaming: `message.content` has the text up to the stop string and `message.audio` is `null`, in every audio format. With `["audio"]`, `message.content` is `null` too. Request `["text", "audio"]` to get the text.
 - Streaming: the text up to the stop string, then an audio chunk with empty `content`, and `[DONE]`. With `["audio"]`, only the empty chunk and `[DONE]`.
 
-This doesn't depend on `include_stop_str_in_output`. A `stop` string that completes on the last token allowed by `max_tokens` doesn't interrupt the Thinker, and neither does a `stop_token_ids` match, so those replies have speech.
+This doesn't depend on `include_stop_str_in_output`. A `stop` string that completes on the last token allowed by `max_tokens` doesn't interrupt the Thinker, and neither does a `stop_token_ids` match, so those replies don't skip speech for this reason.
 
 ### Using curl
 

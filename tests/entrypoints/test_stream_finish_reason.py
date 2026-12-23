@@ -298,7 +298,8 @@ async def test_streaming_audio_metrics_resolve_replica_id(
         serving_chat.engine_client.engine.stage_pools[2].get_bound_replica_id.assert_called_once_with("internal-req")
     else:
         serving_chat.engine_client.engine.stage_pools[2].get_bound_replica_id.assert_not_called()
-    assert not any("Error in chat completion stream generator" in line for line in raw_lines)
+    assert not any("error" in chunk for chunk in parse_sse_chunks(raw_lines))
+    assert raw_lines.count("data: [DONE]\n\n") == 1
     assert calls_before_audio == []
     assert len(first_packet_calls) == 1
     assert first_packet_calls[0]["stage_id"] == 2
@@ -337,7 +338,8 @@ async def test_streaming_empty_audio_finishes_without_a_first_packet(skipped, mo
         )
     )
 
-    assert not any("Error in chat completion stream generator" in line for line in raw_lines)
+    assert not any("error" in chunk for chunk in parse_sse_chunks(raw_lines))
+    assert raw_lines.count("data: [DONE]\n\n") == 1
     choices = [choice for chunk in parse_sse_chunks(raw_lines) for choice in chunk.get("choices", [])]
     assert choices[-1]["delta"].get("content") == ""
     assert [choice["finish_reason"] for choice in choices if choice["finish_reason"]] == ["length"]
