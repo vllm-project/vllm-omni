@@ -578,7 +578,6 @@ class DuplexModelPlugin(ABC):
     two halves is impossible by construction.
     """
 
-    #: Diffusion stages keep one streaming request open and take each append as an interaction on it.
     uses_diffusion_stream = False
     prepares_conditions = False
     supports_live_instructions = False

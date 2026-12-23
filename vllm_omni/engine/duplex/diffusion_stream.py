@@ -31,7 +31,6 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniInteractionEv
 
 logger = init_logger(__name__)
 
-#: Reports a request whose interaction the stage refused: ``(stage_id, request_id, error)``.
 StreamErrorHandler = Callable[[int, str, Exception], Awaitable[None]]
 
 
@@ -40,7 +39,6 @@ class _Stream:
     """One open streaming request and the appends still on their way to it."""
 
     stage_id: int
-    #: The worker accepts interactions only once the request was scheduled.
     started: bool = False
     num_appends: int = 1
     pending: deque[tuple[bool, OmniInteractionPrompt]] = field(default_factory=deque)
@@ -104,7 +102,6 @@ class DuplexDiffusionStreams:
             self._streams.pop(request_id, None)
             raise
 
-    # Any: stage outputs are heterogeneous, as in ``OrchestratorBase._handle_processed_outputs``.
     def claim_outputs(self, outputs: list[Any], on_condition: Callable[[str, dict], None] | None) -> list[Any]:
         """Route control receipts separately and mark rendered chunks as finished segments."""
         routed: list[Any] = []
@@ -156,7 +153,6 @@ class DuplexDiffusionStreams:
             stream.sender = asyncio.create_task(self._send(request_id, stream), name=f"duplex-diffusion-{request_id}")
 
     async def _send(self, request_id: str, stream: _Stream) -> None:
-        # The stage answers an interaction between two chunks, so this cannot run inside ``submit``.
         pool = self._stage_pools[stream.stage_id]
         try:
             while stream.pending:

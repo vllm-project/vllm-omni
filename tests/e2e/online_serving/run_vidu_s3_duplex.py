@@ -147,8 +147,6 @@ async def avatar(session, assets, prompt, chunks, control=None):
     async def append(pcm):
         await session.send(APPEND, audio=base64.b64encode(pcm.tobytes()).decode("ascii"))
 
-    # A partial append must be acknowledged without rendering. Send ahead
-    # before reading either completed chunk to exercise the duplex queue.
     start = time.monotonic()
     await append(speech[:8000])
     await session.acknowledged()
@@ -170,7 +168,6 @@ async def avatar(session, assets, prompt, chunks, control=None):
         await session.send("session.close")
         return
 
-    # A -> B -> A exercises both cold and cached text conditions.
     for revision, text in enumerate(("The person smiles and raises one hand.", prompt), 2):
         start = time.monotonic()
         await session.send("session.update", session={"instructions": text})
@@ -223,9 +220,7 @@ async def editing(session, assets, chunks):
             await session.send("session.update", session={"instructions": "Snow falls in the background."})
         else:
             await session.reference(assets / "editing_example_background.png")
-        # Send only one frame. Even if it gets buffered before T5 is ready,
-        # the preparation acknowledgement must wake it without another append.
-        await camera(0, 1)  # Identical head pixels isolate prompt and reference changes.
+        await camera(0, 1)
         updates = await session.render(1, start)
         assert len(updates) == 1 and updates[0]["type"] == "editing.switched"
         assert updates[0]["revision"] == revision
@@ -282,8 +277,6 @@ async def verify(args):
     session = await replay(args, output)
     report = dict(model=args.model, task=args.task, inputs=session.sent, chunks=session.records)
     if args.check_effect:
-        # Use a fixed seed and identical inputs. A receipt alone cannot show
-        # that the condition was consumed by the backbone.
         if args.task == "avatar":
             applied = next(row["chunk"] for row in session.records if row["updates"])
             control = output / "control"

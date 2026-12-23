@@ -574,7 +574,6 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         cleanup_ids = list(dict.fromkeys(request_ids))
         detached = self._diffusion_streams.detach(cleanup_ids)
         if detached and not abort:
-            # A stream held at a chunk boundary never finishes, so its KV is freed only by an abort.
             await self._abort_request_ids(detached)
         closing_session_ids: list[str] = []
         if release_owners:

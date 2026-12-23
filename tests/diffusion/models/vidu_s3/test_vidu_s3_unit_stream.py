@@ -171,7 +171,6 @@ class _Stage:
         event: dict[str, object] = {"multi_modal_data": {UNIT_KEY: unit}}
         if prompt is not None:
             event["prompt"] = prompt
-        # The interaction crosses the stage process boundary as msgpack.
         message = OmniMsgpackDecoder().decode(OmniMsgpackEncoder().encode({"event_id": "unit", "event": event}))
         self.runner.submit_interaction(request_id, message)
         self.scheduler.notify_interaction(request_id)
@@ -225,7 +224,6 @@ def test_avatar_request_waits_for_each_unit_and_has_no_planned_end(tmp_path, mon
     assert stage.run() == []
     assert stage.scheduler.get_execution_wait_timeout(0.0) is None
 
-    # Far past the 1441 frames a planned request may have.
     for index in range(1, 130):
         prompt = "a person smiles" if index == 64 else None
         stage.send("s/epoch0", _speech_unit(), prompt=prompt)
@@ -295,7 +293,7 @@ def test_editing_units_take_one_then_four_frames_with_fixed_conditions(tmp_path,
     stage.open("s/epoch0", "a talk", {UNIT_VIDEO_FRAMES_KEY: frames[:1], UNIT_REFERENCES_KEY: [_png(), _png()]})
     with patch.object(unit_stream, "decode_images", wraps=unit_stream.decode_images) as decode:
         (first,) = stage.run()
-    assert decode.call_count == 2  # one reference set and one source unit
+    assert decode.call_count == 2
     assert first["video"].shape == (1, 32, 32, 3) and "audio" not in first
     assert calls[0].mode == "prefill" and len(calls[0].reference_latents) == 2
 
@@ -450,14 +448,13 @@ def test_avatar_kv_reset_restarts_the_history_and_keeps_the_timeline(avatar):
     calls.clear()
 
     stage.send("s", {"prepare": "", "reset_kv": 2})
-    assert stage.run() == []  # a control unit renders nothing
+    assert stage.run() == []
     assert stage.free_pages == stage.pages_after_head
     stage.send("s", _speech_unit())
     (chunk,) = stage.run()
 
     assert stage.metadata["updates"] == [{"type": "kv.reset", "revision": 2, "chunk_seq": 2}]
     assert (stage.metadata["chunk_index"], stage.metadata["frame_start"]) == (2, 25)
-    # A new head, as at the start of the rollout: the portrait over one frame of silence.
     assert chunk["video"].shape[0] == 13 and chunk["audio"].shape == (26000, 2)
     assert not chunk["audio"][:2000].any() and chunk["audio"][2000:].all()
     assert [req.mode for req in calls] == ["prefill", "decode"]
@@ -475,7 +472,7 @@ def test_avatar_kv_reset_does_not_drop_a_prompt_that_is_still_encoding(avatar):
     stage.send("s", {"prepare": "new words", "revision": 2})
     stage.send("s", {"prepare": "", "reset_kv": 3})
     assert stage.run() == []
-    assert calls[-1].prompt.size(-2) == 3  # the head still opens on the active prompt
+    assert calls[-1].prompt.size(-2) == 3
     stage.wait_for_encoding()
     stage.send("s", _speech_unit())
     stage.run()
@@ -490,7 +487,6 @@ def test_avatar_kv_reset_does_not_drop_a_prompt_that_is_still_encoding(avatar):
 def test_avatar_reference_update_switches_the_portrait_and_keeps_the_frame_size(avatar, mocker):
     stage, calls, refined = avatar
     encode = mocker.spy(stage.pipe.vae, "encode")
-    # Black bars above and below a white square: cropping keeps white only, stretching would mix the bars in.
     tall = Image.new("RGB", (32, 128), (0, 0, 0))
     tall.paste((255, 255, 255), (0, 44, 32, 84))
     buffer = io.BytesIO()
@@ -509,7 +505,6 @@ def test_avatar_reference_update_switches_the_portrait_and_keeps_the_frame_size(
     assert chunk["video"].shape == (13, 32, 32, 3) and stage.metadata["frame_start"] == 25
     assert stage.metadata["updates"] == [{"type": "reference.switched", "revision": 2, "chunk_seq": 2}]
 
-    # A later reset opens on the new portrait, not on the first one.
     switched = refined[-1].reference_latent
     stage.send("s", {"prepare": "", "reset_kv": 3})
     stage.send("s", _speech_unit())
@@ -572,7 +567,6 @@ def test_editing_kv_reset_opens_on_one_frame_with_the_same_conditions(editing):
     assert calls[-1].mode == "prefill" and calls[-1].prompt is calls[0].prompt
     assert calls[-1].reference_latents is calls[0].reference_latents
 
-    # A replacement that became ready meanwhile can share the head frame.
     stage.send("s", {"prepare": "make it snow", "revision": 2})
     stage.run()
     stage.wait_for_encoding()
@@ -684,7 +678,6 @@ def test_streaming_audio_encoder_keeps_the_token_grid_and_a_bounded_tail():
     encoder.encode_head(cpu)
     for index in range(5):
         audio_ref, speech_cond, stereo = encoder.encode_chunk(torch.full((1, 1, 24000), index / 10), cpu)
-        # The overlap is cropped: every token comes from this chunk.
         assert audio_ref.shape == (1, 64, BODY_AUDIO) and (audio_ref == torch.tensor(index / 10)).all()
         assert speech_cond.shape == (1, 768, BODY_AUDIO) and stereo.shape == (2, 24000)
     assert [wave.shape[-1] for wave in dac_inputs] == [8000, 24000, 28800, 28800, 28800, 28800]

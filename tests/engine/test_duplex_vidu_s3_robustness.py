@@ -15,6 +15,7 @@ import random
 import struct
 from collections import deque
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -25,27 +26,19 @@ from vllm_omni.engine.duplex import commands
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 TASKS = ("avatar", "editing")
-#: A reset before the rollout opens and a cancel before its first chunk are refused; both depend on the timing.
 TIMING_ERRORS = ("kv_reset_unavailable", "response_not_active")
-#: Set ``VIDU_S3_FUZZ_SEEDS`` for a longer search.
 NUM_SEEDS = int(os.environ.get("VIDU_S3_FUZZ_SEEDS", "12"))
-
-
-# --------------------------------------------------------------------------- #
-# What the client can check                                                   #
-# --------------------------------------------------------------------------- #
 
 
 def rendered_inputs(client: Client, stage: StageClient) -> list[list[int]]:
     """The input numbers behind every rendered unit, in order, without padding."""
     if client.loop.task == "editing":
-        # A flush repeats the last frame.
         return [list(dict.fromkeys(frames)) for _, frames in stage.sources]
     units = []
     for delta in client.deltas:
         wave = client.loop.wave_of(delta)
         if delta["video"]["frame_stop"] - delta["video"]["frame_start"] == 13:
-            assert not wave[:2000].any()  # the head frame is silent
+            assert not wave[:2000].any()
             wave = wave[2000:]
         units.append(wave[wave > 0].tolist())
     return units
@@ -112,11 +105,6 @@ async def assert_still_works(client: Client, stage: StageClient) -> None:
     assert_transcript(client, stage)
 
 
-# --------------------------------------------------------------------------- #
-# Random sessions                                                             #
-# --------------------------------------------------------------------------- #
-
-
 class RandomUser:
     """Send random valid and broken input, and remember what should come of it."""
 
@@ -129,7 +117,6 @@ class RandomUser:
         self.expected_errors: list[str] = []
         self.updates = 0
         self.resets = 0
-        #: Half of the sessions never cancel: every update they send has to be answered.
         self.cancels = rng.random() < 0.5
         self.log: list[str] = []
 
@@ -219,7 +206,6 @@ async def assert_converged(user: RandomUser) -> None:
     if not prompt_failed:
         assert stage.prompt == user.prompt
     if client.loop.task == "avatar" or not prompt_failed:
-        # An Editing update is one replacement: it fails as a whole.
         assert stage.images == [user.image]
 
 
@@ -230,7 +216,6 @@ def assert_every_update_is_answered(user: RandomUser) -> None:
         assert len(resets) == accepted
         assert len(user.client.outcomes) - len(resets) == user.updates
     else:
-        # Resets that wait for the same camera frame are one reset, and so are updates that replace each other.
         assert bool(resets) == bool(accepted)
 
 
@@ -277,7 +262,6 @@ async def test_random_sessions_on_two_replicas_do_not_mix(tmp_path, monkeypatch,
         await drive(loop, users, rng, steps=80, failures=True)
         for user in users:
             await assert_converged(user)
-        # One session going away does not disturb the other.
         await loop.close(first)
         await loop.run()
         assert not first.alive
@@ -292,11 +276,6 @@ async def test_random_sessions_on_two_replicas_do_not_mix(tmp_path, monkeypatch,
         await loop.shutdown()
 
 
-# --------------------------------------------------------------------------- #
-# Ending a rollout at every point of its life                                 #
-# --------------------------------------------------------------------------- #
-
-
 Step = Callable[[ClosedLoop, Client], Awaitable[object]]
 
 
@@ -305,7 +284,6 @@ async def _finish_encoding(loop: ClosedLoop, client: Client) -> None:
     loop.stages[0].encoder.finish()
 
 
-#: One session in small steps: opening, rendering, a prompt and an image on the way, a reset, a backlog.
 SCRIPT: list[Step] = [
     lambda loop, client: client.media(1),
     lambda loop, client: loop.tick(),
@@ -348,11 +326,9 @@ async def test_closing_at_any_point_leaves_nothing(tmp_path, monkeypatch, task, 
     assert client.events[-1]["type"] == "session.closed"
     assert_timeline(client)
     if task == "avatar":
-        # An Avatar session speaks everything it was given before it closes.
         assert_inputs_rendered_once_in_order(client, loop.stages[0])
     loop.assert_nothing_left()
 
-    # The replica is free for the next session.
     successor = await loop.open("successor", first_input=client.position)
     loop.stages[0].sources.clear()
     await assert_still_works(successor, loop.stages[0])
@@ -372,10 +348,8 @@ async def test_cancelling_at_any_point_starts_a_clean_rollout(
     await _play(loop, client, steps, settle=settle)
     await client.cancel(command)
     await assert_still_works(client, loop.stages[0])
-    # The new rollout opens with the latest prompt and image.
     assert loop.stages[0].prompt == (2 if steps >= 5 else 1)
     assert loop.stages[0].images == ([3] if steps >= 8 else [1])
-    # A response exists from its first chunk on; before that only ``input.cancel`` stops the rollout.
     if client.error_codes:
         assert isinstance(command, commands.CancelResponse) and client.error_codes == ["response_not_active"]
     else:
@@ -384,11 +358,6 @@ async def test_cancelling_at_any_point_starts_a_clean_rollout(
     await loop.run()
     loop.assert_nothing_left()
     await loop.shutdown()
-
-
-# --------------------------------------------------------------------------- #
-# Input the session must refuse                                               #
-# --------------------------------------------------------------------------- #
 
 
 def _speech_of(values: list[float], *, rate: int = 48000, audio_format: str = "pcm_f32le") -> commands.AppendAudio:
@@ -444,7 +413,6 @@ async def test_bad_input_is_refused_and_costs_nothing_else(tmp_path, monkeypatch
     client = await loop.open()
     await client.media(2)
     await loop.run()
-    # Half a unit waits in the buffer: the refused input must not mix with it.
     await (client.speech(1000) if task == "avatar" else client.camera(2))
     await client.collect()
 
@@ -459,7 +427,6 @@ async def test_bad_input_is_refused_and_costs_nothing_else(tmp_path, monkeypatch
     await assert_still_works(client, loop.stages[0])
     assert (loop.stages[0].prompt, loop.stages[0].images) == (1, [1])
     assert len(client.error_codes) == 1
-    # Nor does it come back with the next rollout.
     await client.cancel()
     await assert_still_works(client, loop.stages[0])
     assert (loop.stages[0].prompt, loop.stages[0].images) == (1, [1])
@@ -503,7 +470,7 @@ async def test_an_image_the_model_cannot_use_leaves_the_last_good_one(tmp_path, 
 async def test_an_editing_switch_and_a_reset_can_share_a_frame(tmp_path, monkeypatch, reset_first) -> None:
     loop = ClosedLoop(tmp_path, monkeypatch, "editing")
     client = await loop.open()
-    await client.camera(5)  # nothing stays in the buffer: both wait for the next frame
+    await client.camera(5)
     await loop.run()
     if reset_first:
         await client.send(commands.ResetKV())
@@ -516,11 +483,6 @@ async def test_an_editing_switch_and_a_reset_can_share_a_frame(tmp_path, monkeyp
     assert len({outcome["chunk_seq"] for outcome in client.outcomes}) == 1
     assert loop.stages[0].images == [5] and not client.error_codes
     await loop.shutdown()
-
-
-# --------------------------------------------------------------------------- #
-# A stage that fails                                                          #
-# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.asyncio
@@ -542,7 +504,6 @@ async def test_a_stage_failure_ends_only_its_own_session(tmp_path, monkeypatch, 
     await loop.run()
     await victim.collect()
     assert not victim.alive
-    # The client learns why before the session is gone.
     kinds = [event["type"] for event in victim.events]
     assert "error" in kinds or victim.events[-1].get("reason"), kinds[-5:]
     aborted = [request_id for call in broken.abort_calls for request_id in call]
@@ -558,11 +519,6 @@ async def test_a_stage_failure_ends_only_its_own_session(tmp_path, monkeypatch, 
     await loop.run()
     loop.assert_nothing_left()
     await loop.shutdown()
-
-
-# --------------------------------------------------------------------------- #
-# Long sessions                                                               #
-# --------------------------------------------------------------------------- #
 
 
 def container_sizes(root: object, *, skip: tuple[type, ...]) -> dict[str, int]:
@@ -642,7 +598,7 @@ async def test_a_failed_avatar_prompt_can_be_sent_again(tmp_path, monkeypatch, c
         await loop.run()
         assert not stage.encoder.jobs
     await client.prompt(2)
-    await client.prompt(2)  # A retry already in flight must still be deduplicated.
+    await client.prompt(2)
     await loop.run()
     await assert_still_works(client, stage)
     assert stage.prompt == 2
@@ -656,38 +612,57 @@ async def test_a_failed_avatar_prompt_can_be_sent_again(tmp_path, monkeypatch, c
     await loop.shutdown()
 
 
-# --------------------------------------------------------------------------- #
-# Known limits                                                                #
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="nothing bounds the units that wait for a slow stage")
-async def test_a_stalled_stage_bounds_the_backlog(tmp_path, monkeypatch) -> None:
-    loop = ClosedLoop(tmp_path, monkeypatch, "avatar")
+@pytest.mark.parametrize("task", TASKS)
+async def test_a_stalled_stage_bounds_the_backlog(tmp_path, monkeypatch, task) -> None:
+    loop = ClosedLoop(tmp_path, monkeypatch, task)
     client = await loop.open()
+    if task == "avatar":
+        await client.media(1)
+    else:
+        await client.camera(1)
+    await loop.run()
+    manager = loop.orchestrator.session_manager
+    limit = 2 * UNIT_SAMPLES * 4 if task == "avatar" else sum(len(png(i)) for i in range(2, 10))
+    manager.runtime_config = replace(manager.runtime_config, max_pending_input_bytes_per_session=limit)
+    await client.media(2)
+    await loop.settle()
+    await client.media(1)
+    await loop.settle()
+    await client.collect()
+    assert client.error_codes == ["input_backpressure"]
+    await loop.run()
+    await client.collect()
+    assert len(client.deltas) == 3
     await client.media(1)
     await loop.run()
-    for _ in range(100):
-        await client.media(3)
-        await loop.settle()
-    (stream,) = loop.orchestrator._diffusion_streams._streams.values()
-    waiting = len(stream.pending)
+    await client.collect()
+    assert len(client.deltas) == 4
+    assert client.error_codes == ["input_backpressure"]
     await loop.shutdown()
-    assert waiting < 200
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason="a unit's age counts from its append, so a backlog can expire while it drains")
-async def test_closing_with_a_backlog_renders_all_of_it(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_close_drains_after_max_age_until_rendered_or_stalled(tmp_path, monkeypatch, stalled) -> None:
     loop = ClosedLoop(tmp_path, monkeypatch, "avatar")
     client = await loop.open(input_clock_unit_max_s=0.5, input_clock_unit_timeout_s=60.0)
+    now = 0.0
+    monkeypatch.setattr(client.runner._input_clock, "_clock", lambda: now)
     await client.media(6)
     await client.send(commands.CloseSession())
     await loop.settle()
-    for _ in range(12):
-        await asyncio.sleep(0.15)  # a chunk well within its own limit
-        await loop.tick()
+    now += 0.6
+    client.runner._queue_input_clock_expire()
+    await loop.settle()
+    assert client.alive
+    if stalled:
+        now += 60.0
+        client.runner._queue_input_clock_expire()
+        await loop.settle()
+    else:
+        await loop.run()
     await client.collect()
+    assert len(client.deltas) == (0 if stalled else 6)
+    assert not client.alive
     await loop.shutdown()
-    assert len(client.deltas) == 6

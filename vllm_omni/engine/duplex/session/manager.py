@@ -438,7 +438,7 @@ class DuplexSessionManager:
                 runner.input_refused(command, "invalid_input_modality")
                 return
         if isinstance(command, AppendAudio | AppendText | BufferedAudioItem):
-            limit = int(self.runtime_config.max_pending_input_bytes_per_session)
+            limit = runner.pending_input_limit
             try:
                 if isinstance(command, BufferedAudioItem):
                     pending_bytes = command.pending_bytes

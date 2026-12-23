@@ -1,13 +1,8 @@
-# Vidu S3 Pro Avatar over the full-duplex Realtime endpoint (/v1/realtime).
-# Sessions must be input-clocked (extra_body.clock = "input"); see
-# vllm_omni.clients.vidu_s3.create_duplex_session_config.
 pipeline: vidu_s3_avatar_duplex
 session_mode: duplex
 duplex_session:
   max_sessions: 1
   max_pending_output_bytes_per_session: 16777216
-  # The generic startup probe is not an input-clocked session with references,
-  # so it cannot open here; the first chunk of each session encodes its prompt.
   warmup_frames: -1
 
 async_chunk: false

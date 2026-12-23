@@ -57,7 +57,6 @@ from .rollout import (
 )
 from .utils import decode_image, run_on_rank_zero
 
-#: A unit-streamed rollout has no planned length: it never reaches its last chunk or frame.
 UNBOUNDED = 2**62
 UNIT_ROLLOUT_KEY = "vidu_s3_unit_rollout"
 
@@ -133,7 +132,6 @@ class ViduS3UnitRollout:
     audio_ref: torch.Tensor | None = None
     soundtrack: torch.Tensor | None = None
     head: torch.Tensor | None = None
-    #: The refiner's portrait latent. ``ViduS3Rollout.reference`` moves on with every chunk; a new head needs this one.
     portrait_reference: torch.Tensor | None = None
     portrait_revision: int = 0
     prompt_cache: OrderedDict[str, tuple[list[torch.Tensor], list[torch.Tensor]]] = field(default_factory=OrderedDict)
@@ -233,7 +231,6 @@ class ViduS3UnitStreamMixin:
         """Encode a portrait: ``(canvas, backbone condition, refiner reference)``."""
         canvas = canvas_size(side, portrait.width / portrait.height)
         if fixed_canvas is not None and canvas != fixed_canvas:
-            # The frame size cannot change once frames were sent: crop the portrait to it, never stretch the face.
             canvas = fixed_canvas
             portrait = ImageOps.fit(portrait, (2 * canvas[0], 2 * canvas[1]), method=Image.Resampling.BICUBIC)
         self._check_stream_grid([canvas])
@@ -345,8 +342,6 @@ class ViduS3UnitStreamMixin:
         if not isinstance(revision, int) or not isinstance(text, str) or not text.strip():
             raise OmniClientError("A condition update requires a revision and a non-empty prompt")
         if stream.pending_revision is not None:
-            # Consecutive Editing image and text controls form a single
-            # replacement. Only separately superseded Avatar prompts fail.
             if self.task == "avatar":
                 self._record_update(
                     stream, {"type": "prompt.failed", "revision": stream.pending_revision, "reason": "superseded"}
@@ -361,8 +356,6 @@ class ViduS3UnitStreamMixin:
             stream.pending_text = Future()
             stream.pending_text.set_result(stream.prompt_cache[text])
         elif self.text_encoder_sharded:
-            # TP uses the same collectives as denoising. Keep them ordered on
-            # the step thread, still ahead of the next media unit.
             stream.pending_text = Future()
             stream.pending_text.set_result(self._encode_sharded_update(text, group))
         elif group.rank_in_group == 0:
@@ -421,8 +414,6 @@ class ViduS3UnitStreamMixin:
                 return False
             return job.result()
 
-        # Recover only a failed encode. A failed collective must propagate to
-        # the runner so no rank can continue with a different prompt.
         encoded = stream.prepared_text
         if encoded is None:
             encoded = poll() if self.text_encoder_sharded else run_on_rank_zero(group, poll)
@@ -432,8 +423,6 @@ class ViduS3UnitStreamMixin:
         if encoded is None:
             return None
         if self.task == "editing" and not switching:
-            # Distribute the embeddings before acknowledging readiness so
-            # the switch itself needs no T5 work or prompt broadcast.
             stream.prepared_text = encoded
             stream.pending_text = None
             stream.condition_result = {"revision": revision, "ready": True}
@@ -491,8 +480,6 @@ class ViduS3UnitStreamMixin:
             raise OmniClientError("Editing switch requires a prepared revision")
         update = self._poll_update(stream, rollout, group, index, switching=switching)
         if stream.condition_result is not None:
-            # A busy camera can keep the scheduler from ever timing out. Send
-            # the acknowledgement before consuming another old four-frame unit.
             session = state.interaction_sessions[UNIT_KEY]
             session.pending.appendleft(("editing-ready", {"prepare": "", "poll": True}))
         if update is not None:
@@ -576,7 +563,6 @@ class ViduS3UnitStreamMixin:
 
         audio_ref, speech_cond, stereo, head = run_on_rank_zero(group, encode, client_error=OmniClientError)
         if opens_head:
-            # A head chunk opens on the portrait: that frame plays over one frame of silence.
             stereo = F.pad(stereo, (SAMPLES_PER_FRAME, 0))
         stream.soundtrack = stereo
         if head is not None:

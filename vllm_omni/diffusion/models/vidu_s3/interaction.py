@@ -60,7 +60,6 @@ class ViduS3PromptInteractionHandler(PromptInteractionHandler):
 class ViduS3UnitSession(InteractionSession):
     """Units of a unit-streamed rollout, one per chunk in arrival order."""
 
-    #: Unit of the chunk being rendered; ``None`` holds the request at the chunk boundary.
     current: InteractionPayload | None = None
     pending: deque[tuple[str, InteractionPayload]] = field(default_factory=deque)
 

@@ -56,7 +56,6 @@ from vllm_omni.outputs import OmniRequestOutput
 
 SAMPLE_SCALE = 2.0**24
 UNIT_SAMPLES = 24000
-#: Images from this number on decode fine, but the fake VAE refuses them.
 UNUSABLE = 60000
 
 
@@ -90,7 +89,6 @@ class _Encoder:
 
     def __init__(self, **_options) -> None:
         self.jobs: list[tuple[Future, str]] = []
-        #: Prompts whose last encode failed.
         self.failed: set[int] = set()
 
     def submit(self, encode, text: str) -> Future:
@@ -155,14 +153,10 @@ class StageClient(FakeStageClient):
         self.free_pages = self.stage.free_pages
         self.rpcs: list[tuple[str, dict, asyncio.Future]] = []
         self.started: set[str] = set()
-        #: What the model holds: the prompt and images it last rendered with.
         self.prompt: int | None = None
         self.images: list[int] = []
-        #: Camera frame numbers of every unit the model consumed: ``(request_id, frames)``.
         self.sources: list[tuple[str, list[int]]] = []
-        #: Makes the next step fail like a model error.
         self.fail_next_step = False
-        #: Makes the stage refuse interactions.
         self.refuse_interactions = False
 
     @property
@@ -256,7 +250,6 @@ class StageClient(FakeStageClient):
         try:
             output = self.stage.runner.execute_stepwise(scheduled)
         except RuntimeError as exc:
-            # What the engine loop does with a failed step.
             output = BatchRunnerOutput.from_list(
                 [
                     RunnerOutput(request_id=request_id, finished=True, result=DiffusionOutput.from_exception(exc))
@@ -308,7 +301,6 @@ class Client:
         self.frames = first_input
         self.appends = 0
         self.items = 0
-        #: Where a cancel or clear dropped the input that was not rendered yet: ``(position, input kept before it)``.
         self.cuts: list[tuple[int, int]] = []
 
     @property
@@ -355,7 +347,6 @@ class Client:
             await self.camera(units * 4)
 
     async def cancel(self, command: commands.DuplexCommand | None = None) -> None:
-        # Avatar keeps the speech that does not fill a unit yet; Editing starts over.
         self.cuts.append((self.position, UNIT_SAMPLES - 1 if self.loop.task == "avatar" else 0))
         await self.send(command or commands.CancelResponse())
 

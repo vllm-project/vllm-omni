@@ -125,8 +125,6 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
 
     def open_head(self, reason: str, revision: int) -> None:
         """Cut the next unit as the one-frame head of a new history, opened for ``reason``."""
-        # A partially buffered group is still in camera order. Its first frame
-        # opens the new history and the remaining frames feed its next unit.
         self._head[reason] = revision
         self._unit_frames = EDITING_FIRST_UNIT_FRAMES
 
@@ -162,7 +160,6 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
         frames = payload.get("video_frames")
         if not isinstance(frames, list) or not frames or not all(isinstance(frame, str) and frame for frame in frames):
             raise ValueError(f"{self.model} append requires video_frames")
-        # A frame that fails on the stage ends the session; one refused here costs only its append.
         for frame in frames:
             decode_image(base64.b64decode(frame, validate=True))
         self._frames.extend(frames)
@@ -225,7 +222,6 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
         except ValueError:
             reservation._active = False
             return
-        # Later reservations were taken after this one: they go back too, in order.
         rolled_back = self._reservations[index:]
         restored = [frame for item in rolled_back if item.active for frame in item._frames]
         if reservation.payload is not None:

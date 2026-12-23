@@ -15,21 +15,16 @@ VIDEO_FPS = 24
 AUDIO_SAMPLE_RATE = 48_000
 SAMPLES_PER_FRAME = AUDIO_SAMPLE_RATE // VIDEO_FPS
 
-#: Speech of one Avatar unit.
 AVATAR_CHUNK_SAMPLES = AUDIO_SAMPLE_RATE // 2
-#: Camera frames of one Editing unit: the causal VAE takes one head frame, then groups of four.
 EDITING_FIRST_UNIT_FRAMES = 1
 EDITING_UNIT_FRAMES = 4
 EDITING_MAX_REFERENCE_IMAGES = 2
 
-#: ``multi_modal_data`` key (and interaction modality) of one input unit, and the keys
-#: inside it. The caller that streams units writes them, the pipeline reads them.
 UNIT_KEY = "vidu_s3_unit"
-UNIT_AUDIO_KEY = "audio"  # float32 samples at AUDIO_SAMPLE_RATE
-UNIT_VIDEO_FRAMES_KEY = "video_frames"  # encoded JPEG/PNG bytes
-UNIT_REFERENCES_KEY = "reference_images"  # encoded JPEG/PNG bytes
+UNIT_AUDIO_KEY = "audio"
+UNIT_VIDEO_FRAMES_KEY = "video_frames"
+UNIT_REFERENCES_KEY = "reference_images"
 
-#: ``reason`` of a condition update that failed on its reference images, not on its prompt.
 REFERENCE_ENCODING_FAILED = "reference_encoding_failed"
 
 RESOLUTION_PRESETS: dict[str, int] = {

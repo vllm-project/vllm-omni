@@ -273,18 +273,17 @@ async def test_avatar_units_feed_one_request_and_deltas_carry_their_frames() -> 
     await _open(orchestrator, rpc_q, buffer)
     await _send(orchestrator, _image_item((200, 100, 50)))
 
-    assert len(client.add_request_calls) == 1  # the head can run before speech
-    await _send(orchestrator, _speech(48000))  # one append, two 0.5 s units
+    assert len(client.add_request_calls) == 1
+    await _send(orchestrator, _speech(48000))
     ((request_id, opening, params),) = [call[:3] for call in client.add_request_calls]
     assert request_id == _request_id() and opening["prompt"] == "a person talks"
     assert params.emit_request_lifecycle
-    assert not client.interactions  # the worker has no state for the request yet
+    assert not client.interactions
     await _start(orchestrator)
     ((target, first_audio), (_, event)) = client.interactions
     assert UNIT_AUDIO_KEY not in _unit(opening)
     assert target == request_id
     assert _unit(first_audio)[UNIT_AUDIO_KEY].shape == _unit(event)[UNIT_AUDIO_KEY].shape == (24000,)
-    # The prompt and the portrait go with the opening unit only.
     assert len(_unit(opening)[UNIT_REFERENCES_KEY]) == 1
     assert "prompt" not in event and UNIT_REFERENCES_KEY not in _unit(event)
 
@@ -311,7 +310,6 @@ async def test_avatar_units_feed_one_request_and_deltas_carry_their_frames() -> 
     assert second["updates"] == [outcome]
     assert len(second["frames"]) == 12 and second["codec"] == "jpeg"
     assert _field(deltas[0], "delta") == "wav-26000"
-    # Chunks finish as segments: the session request stays open.
     assert request_id in orchestrator.request_states and not client.abort_calls
 
     await orchestrator._dispatch_message(
@@ -370,7 +368,7 @@ async def test_editing_prepares_conditions_and_switches_in_order(open_session) -
     assert len(client.prompts) == 5
     await _acknowledge(orchestrator, 2, True)
     assert len(client.prompts) == 6
-    await _acknowledge(orchestrator, 2, True)  # A duplicate must not schedule another head.
+    await _acknowledge(orchestrator, 2, True)
     await _send(orchestrator, _frames(4))
     assert [len(_unit(p)[UNIT_VIDEO_FRAMES_KEY]) for p in client.prompts[4:]] == [4, 1, 4]
     assert _unit(client.prompts[5])["switch_revision"] == 2
@@ -385,7 +383,7 @@ async def test_editing_prepares_conditions_and_switches_in_order(open_session) -
     await _render(orchestrator, 1, audio=False)
     deltas = _deltas(await _drain_events(buffer, output_q))
     assert len(deltas) == 1
-    assert _field(deltas[0], "delta") == "wav-2000"  # one frame of silence keeps the audio clock
+    assert _field(deltas[0], "delta") == "wav-2000"
     video = _field(deltas[0], "video")
     assert isinstance(video, dict) and video["frame_stop"] == 1
 
@@ -455,7 +453,6 @@ async def test_avatar_updates_and_reset_stay_independent_within_one_request(open
     assert reset == {"prepare": "", "reset_kv": 4}
     assert set(speech) == {UNIT_AUDIO_KEY}
 
-    # None of them is a cancel: one request, and the output timeline goes on.
     await _render(orchestrator, 13, audio=True)
     events = await _drain_events(buffer, output_q)
     assert not _errors(events)
@@ -472,7 +469,6 @@ async def test_a_prompt_update_never_moves_the_portrait(open_session) -> None:
     orchestrator, client, *_ = await open_session(rollout=True)
     await _send(orchestrator, _image_item((0, 0, 250)))
     await _acknowledge(orchestrator, 2, True)
-    # The older portrait is now the latest one left in the history.
     await _send(orchestrator, commands.DeleteItem(item_id="img-250"))
     await _send(orchestrator, commands.UpdateSession(patch={"instructions": "a person smiles"}))
     assert _unit(client.prompts[-1]) == {"prepare": "a person smiles", "revision": 3}
@@ -482,10 +478,10 @@ async def test_a_portrait_the_stage_refused_can_be_sent_again(open_session) -> N
     orchestrator, client, *_ = await open_session(rollout=True)
     count = len(client.prompts)
     await _send(orchestrator, _image_item((50, 50, 250)))
-    await _send(orchestrator, _image_item((50, 50, 250)))  # unanswered: nothing new to send
+    await _send(orchestrator, _image_item((50, 50, 250)))
     assert len(client.prompts) == count + 1
     await _acknowledge(orchestrator, 2, False)
-    await _send(orchestrator, _image_item((200, 100, 50)))  # the portrait still on screen
+    await _send(orchestrator, _image_item((200, 100, 50)))
     assert len(client.prompts) == count + 1
     await _send(orchestrator, _image_item((50, 50, 250)))
     assert len(client.prompts) == count + 2 and _unit(client.prompts[-1])["revision"] == 3
@@ -568,11 +564,10 @@ async def test_an_editing_kv_reset_takes_the_next_camera_frame_as_its_head(open_
 
     await _send(orchestrator, _frames(2))
     assert not client.interactions
-    await _send(orchestrator, commands.ResetKV())  # a buffered frame is enough for the head
+    await _send(orchestrator, commands.ResetKV())
     ((_, event),) = client.interactions
     assert _unit(event)["reset_kv"] == 1 and len(_unit(event)[UNIT_VIDEO_FRAMES_KEY]) == 1
 
-    # Preparing a new prompt leaves a reset that still waits for its frame alone.
     await _send(orchestrator, commands.ClearInput())
     await _send(orchestrator, commands.ResetKV())
     await _send(orchestrator, commands.UpdateSession(patch={"instructions": "make it snow"}))
@@ -633,7 +628,6 @@ async def test_appends_do_not_wait_for_the_chunk_being_rendered(open_session, mo
     await _send(orchestrator, _image_item((200, 100, 50)))
     await _send(orchestrator, _speech())
     await _start(orchestrator)
-    # The stage answers an interaction only at a chunk boundary.
     boundary = asyncio.Event()
     deliver = client.submit_interaction_async
 
@@ -722,7 +716,7 @@ async def test_editing_restarted_by_a_cancel_opens_immediately(open_session) -> 
     await _send(orchestrator, _image_item((0, 200, 0)))
     await _send(orchestrator, _frames(1))
     await _render(orchestrator, 1, audio=False)
-    await _send(orchestrator, _frames(2))  # discard the partial old group on cancel
+    await _send(orchestrator, _frames(2))
     await _send(orchestrator, commands.CancelResponse())
     await _send(orchestrator, commands.UpdateSession(patch={"instructions": "make it snow"}))
     await _send(orchestrator, _image_item((90, 90, 90), (0, 0, 200)))

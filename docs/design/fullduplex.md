@@ -2023,6 +2023,10 @@ stage's appends to `DuplexDiffusionStreams`
   `ar_diffusion_step_wait` and the scheduler holds the request, with its KV,
   until the next interaction wakes it. The request therefore has no planned
   length.
+- Accepted media counts against the session input budget until Stage 0 emits
+  the matching segment end or the unit is discarded. InputClock retains that
+  match even after the acknowledgement times out. Avatar uses the same
+  outstanding submissions to drain on close while the stage makes progress.
 - Each rendered chunk is one finished segment, so the session request stays
   open. A stage error or a refused interaction closes the session.
 - Cleanup and abort of the session request stop its append sender and abort the

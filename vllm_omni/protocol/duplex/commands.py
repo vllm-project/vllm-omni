@@ -165,11 +165,6 @@ class CloseSession(RealtimeCommand):
     reason: str = "client_close"
 
 
-#: The complete command vocabulary a duplex client may send: the eight Tier 1
-#: classes re-exported unchanged, the two Tier 2 classes defined above, and the
-#: ten Tier 3 ones. A duplex consumer imports from here and never reaches
-#: past this module into ``vllm_omni.protocol.realtime``, so a command that
-#: later grows a duplex extension changes only this file.
 __all__ = [
     # Tier 1 --- re-exported from ``vllm_omni.protocol.realtime.commands``.
     "CancelResponse",

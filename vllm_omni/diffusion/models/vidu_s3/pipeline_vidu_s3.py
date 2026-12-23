@@ -872,8 +872,6 @@ class ViduS3Pipeline(
     # ── inference ────────────────────────────────────────────────────────────
 
     def _encode_update(self, text: str):
-        # Only the unsharded encoder runs off the model thread. It returns
-        # CPU tensors and never touches the collective group or shared cache.
         if is_gpu_device(self.text_encoder_device):
             with torch.Stream(device=self.text_encoder_device):
                 return encode_prompts(self.tokenizer, self.text_encoder, [text])
@@ -1164,7 +1162,6 @@ class ViduS3Pipeline(
         Avatar supplies a 0.5 s audio window and a silent head on prefill.
         """
         if self.task == "editing":
-            # The prompt and references are static conditions: sent only on prefill.
             if index == 0:
                 prompt, mask, references = rollout.prompt_embeds[0], rollout.prompt_masks[0], rollout.ref_latents
             else:
@@ -1285,7 +1282,6 @@ class ViduS3Pipeline(
         state.chunk_num_steps = 1
         if unit is not None:
             state.total_chunks = UNBOUNDED
-            # One step per chunk, counted from zero in each: there is no whole-rollout schedule.
             state.timesteps = torch.zeros(1)
         else:
             state.total_chunks = (
@@ -1344,8 +1340,6 @@ class ViduS3Pipeline(
         rollout: ViduS3Rollout = state.extra["vidu_s3"]
         lr = rollout.pending_window
         if lr is None and UNIT_ROLLOUT_KEY in state.extra:
-            # Retire the control step without advancing the media cursor or
-            # the input clock. The runner still applies the next queued unit.
             if "prepare" in self._current_unit(state):
                 return DiffusionOutput(custom_output=self._control_result(state), finished=False)
         if lr is None:

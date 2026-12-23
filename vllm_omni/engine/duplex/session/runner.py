@@ -684,6 +684,13 @@ class DuplexSessionRunner:
         return self._input_clock is not None
 
     @property
+    def pending_input_limit(self) -> int:
+        limit = int(self.manager.runtime_config.max_pending_input_bytes_per_session)
+        if self.plugin.uses_diffusion_stream and self._input_clock is not None:
+            limit -= self._input_clock.pending_stage0_bytes
+        return limit
+
+    @property
     def admitted_inputs(self) -> int | None:
         """Input-clocked sessions: inputs admitted so far (the latest ``input_index``); ``None`` otherwise."""
         return self._input_clock.input_count if self._input_clock is not None else None
@@ -726,7 +733,7 @@ class DuplexSessionRunner:
         if clock is None or self.run.closing or self.session.state == DuplexSessionState.CLOSED:
             return
         clock.expire()
-        if clock.has_open_units():
+        if clock.has_open_units() or (self._drain_close_reason is not None and clock.draining_stage0()):
             self._arm_input_clock_timer()
 
     def _acknowledge_refused_input(self, ack: PendingAck) -> None:
@@ -1123,6 +1130,7 @@ class DuplexSessionRunner:
                     self._drain_close_reason is not None
                     and self._input_clock is not None
                     and not self._input_clock.has_open_units()
+                    and not self._input_clock.draining_stage0()
                 ):
                     reason, self._drain_close_reason = self._drain_close_reason, None
                     self.manager.close_from_runner(self, reason)
@@ -1557,7 +1565,6 @@ class DuplexSessionRunner:
             self.control.on_function_call_cancel(command)
         elif isinstance(command, ResetKV):
             if await self.control.on_kv_reset(event_id=command.event_id):
-                # The new head can need less input than the unit it interrupts.
                 await self._submit_buffered_media()
         elif isinstance(command, SignalTurn):
             if command.event == "conversation.item.retrieve":
@@ -1684,9 +1691,9 @@ class DuplexSessionRunner:
                     await self._start_append(reservation.payload, final=False, pcm_reservation=reservation)
                     if not await self._wait_for_append_tail():
                         break
-            # Let stage outputs and input-clock deadlines keep using the mailbox.
             self.run.draining = True
             self._drain_close_reason = reason
+            self._arm_input_clock_timer()
             return
         if self.session.actions is not None and self.session.config.action_capture:
             self.run.draining = True
@@ -2503,7 +2510,9 @@ class DuplexSessionRunner:
         if raw_audio_bytes and video_frames:
             input_bytes += model_state.audio_buffer.joint_frame_bytes(video_frames)
         pending_before = model_state.audio_buffer.pending_byte_count
-        limit = int(self.manager.runtime_config.max_pending_input_bytes_per_session) + queued_tail_bytes
+        limit = self.pending_input_limit + queued_tail_bytes
+        if self.plugin.uses_diffusion_stream and video_only and isinstance(video_frames, list):
+            input_bytes = sum(len(frame) for frame in video_frames)
         # No await between releasing this segment's charge and reserving retained media.
         if release_queued_input is not None:
             release_queued_input()
@@ -2813,6 +2822,8 @@ class DuplexSessionRunner:
                 # A deferred turn the end of a response submits belongs to no client input.
                 from_input=self._current_input_ack is not None,
             )
+            if self.plugin.uses_diffusion_stream and pcm_reservation is not None:
+                clock_unit.input_bytes = pcm_reservation.byte_count
         return await self._launch_append(attempt, clock_unit=clock_unit, silence_continuation=silence_continuation)
 
     async def _launch_append(
@@ -3686,8 +3697,6 @@ class DuplexSessionRunner:
         if self.run.closing and session.actions is not None and session.actions.has_open_scope:
             session.actions.seal_for_close()
         new_epoch, old_playback, retired = self._advance_epoch()
-        # An orderly audio drain retires the request after rendering the last
-        # unit. Its queued deltas still belong to the client.
         if not (self.plugin.drain_audio_on_close and self.run.draining and self.run.closing):
             self.manager.invalidate_output(session.session_id, old_response_id, through_epoch=old_epoch)
             for response_id, _, _ in draining_cancels:

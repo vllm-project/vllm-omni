@@ -68,7 +68,6 @@ def chunk_audio(multimodal: dict[str, object], num_frames: int) -> np.ndarray:
         return np.zeros(samples, dtype=np.float32)
     wave = np.asarray(audio, dtype=np.float32)
     if wave.ndim == 2:
-        # [samples, channels]: the driving speech is mono, duplicated for the DAC.
         wave = wave[:, 0]
     wave = wave.reshape(-1)
     if wave.shape[0] != samples:

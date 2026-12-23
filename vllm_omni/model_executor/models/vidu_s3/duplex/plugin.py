@@ -92,17 +92,12 @@ class ViduS3SessionState(DefaultDuplexModelSessionState):
     """Per-session model state: the framing buffer and the conditions of the running rollout."""
 
     audio_buffer: PcmAppendBuffer = field(default_factory=ViduS3PcmAppendBuffer)
-    #: Conditions the stage last received, and the ones it renders with.
     sent: SentConditions | None = None
     active: SentConditions | None = None
     revision: int = 0
-    #: Editing: the replacement being prepared. Only the latest one counts.
     preparing_revision: int | None = None
-    #: Avatar: portrait changes and KV resets advance revision independently of the prompt.
     prompt_revision: int | None = None
-    #: Avatar: portraits by revision that the stage has not answered yet.
     portrait_updates: dict[int, str] = field(default_factory=dict)
-    #: Digests of reference sets the stage could not use. They stay in the history but are not sent again.
     refused_references: set[str] = field(default_factory=set)
 
 
@@ -112,9 +107,7 @@ class _PendingConditions:
 
     state: ViduS3SessionState
     sent: SentConditions
-    #: The unit opens a history on ``sent``: they are the active conditions from here on.
     activates: bool = False
-    #: Set on a control unit that updates the prompt or the references of a running rollout.
     revision: int | None = None
 
 
@@ -177,8 +170,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
 
     def configure_server(self, runtime_config: DuplexSessionRuntimeConfig) -> None:
         super().configure_server(runtime_config)
-        # A replica runs one rollout: a second session on it would wait for the first to end.
-        # least_sessions is the only policy that keeps sessions on separate replicas.
         if runtime_config.max_sessions > 1 and runtime_config.replica_policy != "least_sessions":
             raise DuplexRuntimeConfigError(
                 "A Vidu S3 replica serves one duplex session: set max_sessions to 1, or add replicas and set "
@@ -281,7 +272,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
     def _rollout_conditions(self, state: DuplexModelSessionState, fence: DuplexFence) -> SentConditions | None:
         assert isinstance(state, ViduS3SessionState)
         rollout = rollout_id(fence)
-        # The opening unit may still be on its way to the stage.
         for pending in reversed(self._pending_conditions.values()):
             if pending.state is state and pending.sent.rollout == rollout:
                 return pending.sent
@@ -311,7 +301,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         assert isinstance(state, ViduS3SessionState)
         sent = self._rollout_conditions(state, fence)
         if references_updated:
-            # Sending a refused set again asks to try it again.
             newest = next(reference_sets(conversation), [])
             state.refused_references.discard(reference_digest(self._used_references(newest)))
         urls = self._latest_references(state, conversation)
@@ -320,8 +309,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         prompt_now = prompt_text(instructions)
         digest = reference_digest(urls)
         if sent is not None and self.task == "avatar":
-            # A new prompt never moves the portrait, not even when its item was
-            # deleted since, and a new portrait never moves the prompt.
             if references_updated:
                 prompt_now = sent.prompt
             else:
@@ -355,7 +342,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
             )
         state.revision += 1
         if isinstance(state.audio_buffer, ViduS3VideoAppendBuffer):
-            # An Editing history opens on a camera frame, so the next one carries the reset.
             state.audio_buffer.open_head("reset_kv", state.revision)
             return None
         return {"multi_modal_data": {UNIT_KEY: {"prepare": "", "reset_kv": state.revision}}}
@@ -366,8 +352,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
                 f"Vidu S3 Editing takes at most {EDITING_MAX_REFERENCE_IMAGES} reference images",
                 code="invalid_image",
             )
-        # Only the image header was checked so far. One that cannot be decoded must not enter
-        # the history: every later rollout and Editing update would pick it up from there.
         for url in image_urls:
             try:
                 decode_image(base64.b64decode(url.split(",", 1)[1], validate=True))
@@ -419,7 +403,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         if ready:
             state.active = replace(state.active, references=portrait)
         elif not state.portrait_updates:
-            # The rollout kept its portrait, so sending the refused one again is a new update.
             state.sent = replace(state.sent, references=state.active.references)
         return False
 
@@ -454,7 +437,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         del model_config
         self.validate_client_extra_body(config.extra_body)
         if not input_clocked(config.extra_body):
-            # One chunk per acknowledged unit: the client paces a model slower than realtime.
             raise DuplexRuntimeConfigError(
                 'Vidu S3 sessions must be input-clocked (extra_body.clock = "input")', code="input_clock_required"
             )

@@ -18,7 +18,8 @@ def create_duplex_session_config(*, prompt: str, **overrides: Any) -> SessionCon
     Avatar takes 48 kHz mono float32 speech; Editing takes ``video_frames`` only.
     Each output delta is 48 kHz audio (silence for Editing) whose ``video``
     field carries the JPEG frames that play over it. Sessions are input-clocked:
-    each ``input_audio_buffer.processed`` acknowledges one rendered chunk.
+    each ``input_audio_buffer.processed`` acknowledges one append, which may
+    contain zero or more complete units.
 
     Send the Avatar portrait before speech to prefill the silent head. Changes
     to instructions are asynchronous. Inspect ``video.updates`` on deltas for
@@ -31,8 +32,6 @@ def create_duplex_session_config(*, prompt: str, **overrides: Any) -> SessionCon
     while preserving the output clock. Subsequent groups contain four frames.
     An Editing cancel discards partial input and starts a new clock.
     """
-    # The first chunk (prompt and conditioning encode) can take longer than the
-    # default 15 s liveness valve; later chunks take a few seconds.
     extra_body: dict[str, object] = {"clock": "input", "input_clock_unit_timeout_s": 60.0}
     extra_body.update(overrides.pop("extra_body", {}))
     config = SessionConfig(
