@@ -11,6 +11,7 @@ attention only against the selected top-k blocks.
 | `FastVideo/FastWan2.2-TI2V-5B-Diffusers` | None | T2V, I2V through `Wan22Pipeline` | Disabled |
 | `MiniMaxAI/MiniMax-H3` | [FastH3 VSA (recipe)](https://github.com/vllm-project/vllm-omni/blob/main/recipes/FastVideo/FastH3.md#vsa-adapter-variants) | T2VA | Disabled or pure Ulysses |
 | `FastVideo/FastVideo-FastH3-8-Step-V2` | None; full checkpoint with trained tile64 sparsity | T2VA | Disabled or pure Ulysses |
+| `FastVideo/FastVideo-FastH3-Trim-8-Step` | None; full checkpoint with trained tile64 sparsity | T2VA | Disabled or pure Ulysses |
 | `FastVideo/FastVideo-FastH3-Omni-8-Step-V1` | None; full checkpoint with trained tile128 regional sparsity | Ref2VA | Disabled or pure Ulysses |
 | Wan I2V-14B, S2V, VACE | — | Unsupported | — |
 
@@ -32,6 +33,16 @@ inputs on SM120/SM121 use FlashInfer when its tile64 API is available;
 otherwise H3 uses FastVideo. The `vsa` extra installs
 `fastvideo-kernel==0.3.4` for that path. Wan's tile256 route keeps FastVideo.
 The default precision remains BF16; auto selection never enables Sage itself.
+
+On Ascend NPU, FastH3 V2 and Trim select the MindIE-SD block-sparse attention
+kernel through `FASTVIDEO_VSA`. For these checkpoints the provider accepts `auto`
+(which resolves to `mindiesd`) and `mindiesd`; inputs must be BF16/FP16, and
+MindIE-SD must be installed. Other providers are rejected when FastH3 resolves
+its sparse provider. Base VSA implementations without FastH3 routing keep the
+dense SDPA fallback on NPU. This path is validated for tile-64 FastH3 V2 and
+Trim; tile-128 FastH3 Omni on NPU is not yet validated. See the
+[MindIE-SD guide](../parallelism/mindiesd.md) for the Ascend installation and
+distributed-attention setup.
 
 For H3 tile64/128 on Ada, select `fastvideo_vsa_provider: triton`.
 The portable FastVideo Triton kernel accepts BF16 on SM80 and newer;

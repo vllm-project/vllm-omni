@@ -32,7 +32,7 @@ logger = init_logger(__name__)
 if not hasattr(torch.ops.vllm_omni, "fastvideo_vsa_bshd"):
 
     @torch.library.custom_op("vllm_omni::fastvideo_vsa_bshd", mutates_args=())
-    def _fastvideo_vsa_bshd_op(
+    def _fastvideo_vsa_bshd_custom_op(
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
@@ -57,7 +57,7 @@ if not hasattr(torch.ops.vllm_omni, "fastvideo_vsa_bshd"):
             compress_attn_weight=compress_attn_weight if compress_attn_weight.numel() else None,
         )
 
-    @_fastvideo_vsa_bshd_op.register_fake
+    @_fastvideo_vsa_bshd_custom_op.register_fake
     def _(
         query,
         key,
@@ -182,16 +182,23 @@ class FastVideoVSAImpl(AttentionImpl):
 
         self.provider = backend_kwargs.get("provider", "auto")
         self.precision = backend_kwargs.get("precision", "bf16")
-        if self.provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu") or self.precision not in (
-            "bf16",
-            "sage",
-        ):
-            raise ValueError("VSA requires provider auto/fastvideo/flashinfer/cudnn/triton/xpu and precision bf16/sage")
-        if self.provider in ("cudnn", "triton", "xpu") and not self._supports_tile64_provider:
+        if self.provider not in (
+            "auto",
+            "fastvideo",
+            "flashinfer",
+            "cudnn",
+            "triton",
+            "xpu",
+            "mindiesd",
+        ) or self.precision not in ("bf16", "sage"):
+            raise ValueError(
+                "VSA requires provider auto/fastvideo/flashinfer/cudnn/triton/xpu/mindiesd and precision bf16/sage"
+            )
+        if self.provider in ("cudnn", "triton", "xpu", "mindiesd") and not self._supports_tile64_provider:
             raise ValueError(f"{self.provider} VSA requires an implementation with explicit block routing")
         if self.provider == "auto" and not self._supports_tile64_provider:
             self.provider = "fastvideo"
-        if self.precision == "sage" and self.provider in ("fastvideo", "cudnn", "triton", "xpu"):
+        if self.precision == "sage" and self.provider in ("fastvideo", "cudnn", "triton", "xpu", "mindiesd"):
             raise ValueError("Sage VSA requires the FlashInfer provider")
         if self.provider == "flashinfer":
             from vllm_omni.diffusion.attention.ops.flashinfer_block_sparse import require_flashinfer_sparse

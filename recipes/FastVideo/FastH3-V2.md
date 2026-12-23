@@ -66,3 +66,33 @@ versus 46.54 s eager, with the first compiled request taking 73.81 s.
 The current ARK package may fall back to its B70-qualified Q64 path and executes
 partial edge blocks with zero-padded keys until `k_block_valid` support is
 available.
+
+## Ascend NPU (MindIE-SD)
+
+Use the four-card Ulysses path with the MindIE-SD block-sparse attention kernel:
+
+```bash
+VLLM_OMNI_MINIMAX_H3_BASE_PATH=/path/to/MiniMax-H3 \
+ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_OMNI_VIDEO_SYNC_TIMEOUT=7200 \
+vllm serve FastVideo/FastVideo-FastH3-8-Step-V2 --omni \
+  --served-model-name fasth3-v2 \
+  --host 0.0.0.0 --port 4199 --trust-remote-code \
+  --init-timeout 7200 --stage-init-timeout 7200 \
+  --task-type fl2va \
+  --num-gpus 4 --usp 4 --ring 1 --text-encoder-tp-size 4 \
+  --vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 4 \
+  --diffusion-attention-backend FASTVIDEO_VSA \
+  --enable-distributed-layerwise-offload
+```
+
+`VLLM_OMNI_MINIMAX_H3_BASE_PATH` is optional when the Hugging Face base-VAE
+download is reachable. Point it at a local MiniMax-H3 snapshot (the directory
+containing `FL2VA/`, or `FL2VA/` itself) to reuse the native base video and audio
+VAEs offline. The V2 text encoder comes from the checkpoint itself.
+
+On Ascend NPU, `FASTVIDEO_VSA` resolves to the MindIE-SD provider and runs in
+BF16. The checkpoint pins tile-64 VSA with 80% sparsity; do not pass
+`--fastvideo-vsa-topk`. Ring and all-gather sequence parallelism are unsupported;
+use pure Ulysses (`--usp 4 --ring 1`). The MindIE-SD wrapper zero-pads partial
+tiles, so numerics can differ from the CUDA FastVideo kernel.

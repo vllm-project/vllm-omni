@@ -169,7 +169,7 @@ from .denoise_loop import (
 )
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
-from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
+from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec, FastH3TrimCheckpointSpec
 from .latent_cache import (
     LATENT_CACHE_KEY,
     CachedClip,
@@ -355,6 +355,17 @@ def _resolve_minimax_h3_model_root(
             require_all=True,
         )
     )
+
+
+def _fasth3_base_root_override(od_config: Any) -> str | None:
+    """Local MiniMax-H3 snapshot named for FastH3's base components, if any."""
+    additional = getattr(od_config, "additional_config", None) or {}
+    value = additional.get("minimax_h3_base_path")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("additional_config.minimax_h3_base_path must be a nonempty path")
+    return value
 
 
 _MINIMAX_H3_DENOISE_INPUT_KEYS = (
@@ -1467,10 +1478,12 @@ class MiniMaxH3Pipeline(
             self.partition,
             load_text_encoder=self.load_text_encoder,
         )
+        encoder_root_override: Path | None = None
         if modular:
             model_path = model_root
             self._fasth3_checkpoint = FastH3CheckpointSpec.from_metadata(
-                json.loads((model_root / "fastvideo_inference.json").read_text(encoding="utf-8"))
+                json.loads((model_root / "fastvideo_inference.json").read_text(encoding="utf-8")),
+                model_root=model_root,
             )
             if str(od_config.task_type or "auto").lower() == "auto":
                 self.partition = self._fasth3_checkpoint.partition
@@ -1488,12 +1501,17 @@ class MiniMaxH3Pipeline(
                 raise ValueError("H3 control requires dense weights; this FastH3 checkpoint ships an NVFP4 DiT")
             self._fasth3_checkpoint.check_serving_contract(partition=self.partition, od_config=od_config)
             release = self._fasth3_checkpoint.release_metadata()
+            fasth3_base_root = _fasth3_base_root_override(od_config)
             if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec):
                 vae_model_path = self._fasth3_checkpoint.resolve_base_components(
                     load_text_encoder=self.load_text_encoder and not (model_root / "text_encoder/config.json").is_file()
                 )
             else:
-                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root)
+                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root, base_root=fasth3_base_root)
+                if isinstance(self._fasth3_checkpoint, FastH3TrimCheckpointSpec) and self.load_text_encoder:
+                    encoder_root_override = self._fasth3_checkpoint.resolve_text_encoder_root(
+                        model_root, base_root=fasth3_base_root, device=self.device
+                    )
         else:
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
@@ -1553,10 +1571,14 @@ class MiniMaxH3Pipeline(
             self._base_schedule_by_partition["ref2va"] = _read_base_schedule(ref2va_release)
 
         encoder_model_path = (
-            vae_model_path
-            if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec)
-            and not (model_path / "text_encoder/config.json").is_file()
-            else model_path
+            encoder_root_override
+            if encoder_root_override is not None
+            else (
+                vae_model_path
+                if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec)
+                and not (model_path / "text_encoder/config.json").is_file()
+                else model_path
+            )
         )
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
         transformer_path = (
@@ -2111,7 +2133,26 @@ class MiniMaxH3Pipeline(
                     {name for name in parameter_names if name.startswith(prefix)} or {prefix + "weight"}
                 )
             if missing_gates := required_gates - transformer_loaded:
-                raise ValueError(f"FastH3 V2 checkpoint is missing compression gates: {sorted(missing_gates)}")
+                raise ValueError(
+                    f"{self._fasth3_checkpoint.name} checkpoint is missing compression gates: {sorted(missing_gates)}"
+                )
+            if isinstance(self._fasth3_checkpoint, FastH3TrimCheckpointSpec):
+                required_adaln = {
+                    "adaln_basis.weight",
+                    "final_layer.adaln_proj.linear.weight",
+                    "final_layer.adaln_proj.linear.bias",
+                }
+                for i in range(self.transformer.arch.num_layers):
+                    required_adaln.update(
+                        {
+                            f"blocks.{i}.adaln_proj.linear.weight",
+                            f"blocks.{i}.adaln_proj.linear.bias",
+                        }
+                    )
+                if missing_adaln := required_adaln - transformer_loaded:
+                    raise ValueError(
+                        f"FastH3 Trim checkpoint is missing rank-reduced AdaLN tensors: {sorted(missing_adaln)[:8]}"
+                    )
         return loaded_with_prefix
 
     @property
@@ -2354,6 +2395,13 @@ class MiniMaxH3Pipeline(
         """
         if text_encoder_tp_size == 1:
             return _SingleRankEncoderGroup(rank=self._dit_rank)
+        _, _, dit_world = _dit_rank_world()
+        if text_encoder_tp_size == dit_world:
+            logger.info(
+                "Reusing the DiT world group as the text-encoder TP group (tp_size=%d)",
+                text_encoder_tp_size,
+            )
+            return get_world_group()
         ranks = list(range(text_encoder_tp_size))
         if self._dit_rank >= text_encoder_tp_size:
             torch.distributed.new_group(ranks, backend=current_omni_platform.dist_backend)

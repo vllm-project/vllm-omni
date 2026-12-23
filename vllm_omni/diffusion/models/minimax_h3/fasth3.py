@@ -104,6 +104,7 @@ _MODEL_LEVEL_TARGETS = {
     "norm_out.linear": "final_layer.adaln_proj.linear",
     "norm_out.norm": "final_layer.norm",
     "token_refiner.final_norm": "token_refiner.final_norm",
+    "adaln_basis": "adaln_basis",
 }
 
 # Per-block adapter suffix -> (native suffix, how a delta enters the native

@@ -168,6 +168,9 @@ class MiniMaxH3DiTArchConfig:
     # False for an image checkpoint without the audio input/output projections
     # (audio_patch_proj, final_layer.audio_out); it serves no audio rows.
     audio_enabled: bool = True
+    adaln_rank: int | None = None
+    source_num_layers: int | None = None
+    kept_block_indices: tuple[int, ...] | None = None
 
     @classmethod
     def from_mapping(cls, config: Mapping[str, Any]) -> MiniMaxH3DiTArchConfig:
@@ -187,6 +190,12 @@ class MiniMaxH3DiTArchConfig:
         values = {name: config[name] for name in fields if name in config}
         if "patch_size" in values:
             values["patch_size"] = tuple(values["patch_size"])
+        kept = values.get("kept_block_indices")
+        if kept is not None:
+            try:
+                values["kept_block_indices"] = tuple(kept)
+            except TypeError as exc:
+                raise ValueError(f"kept_block_indices must be a sequence of integers, got {kept!r}") from exc
         arch = cls(**values)
         if type(arch.audio_enabled) is not bool:
             raise ValueError(f"audio_enabled must be a bool, got {arch.audio_enabled!r}")
@@ -194,6 +203,28 @@ class MiniMaxH3DiTArchConfig:
             raise ValueError("an audio-free MiniMax H3 DiT cannot use the FastH3 pdd_steps heads")
         if len(arch.patch_size) != 3:
             raise ValueError(f"patch_size must contain three values, got {arch.patch_size!r}")
+        if type(arch.num_layers) is not int or arch.num_layers <= 0:
+            raise ValueError(f"num_layers must be a positive integer, got {arch.num_layers!r}")
+        if arch.adaln_rank is not None and (
+            type(arch.adaln_rank) is not int or arch.adaln_rank <= 0 or arch.adaln_rank > arch.time_embed_dim
+        ):
+            raise ValueError(f"adaln_rank must be in [1, {arch.time_embed_dim}], got {arch.adaln_rank!r}")
+        if arch.source_num_layers is not None and (
+            type(arch.source_num_layers) is not int or arch.source_num_layers <= 0
+        ):
+            raise ValueError(f"source_num_layers must be a positive integer, got {arch.source_num_layers!r}")
+        if arch.kept_block_indices is not None:
+            kept = arch.kept_block_indices
+            if not kept or any(type(index) is not int for index in kept):
+                raise ValueError(f"kept_block_indices must be a nonempty sequence of integers, got {kept!r}")
+            if any(left >= right for left, right in zip(kept, kept[1:])):
+                raise ValueError("kept_block_indices must be strictly increasing")
+            if len(kept) != arch.num_layers:
+                raise ValueError(f"kept_block_indices has {len(kept)} entries but num_layers is {arch.num_layers}")
+            if arch.source_num_layers is not None and kept[-1] >= arch.source_num_layers:
+                raise ValueError(
+                    f"kept_block_indices contains {kept[-1]}, outside source_num_layers={arch.source_num_layers}"
+                )
         return arch
 
 
@@ -748,6 +779,7 @@ class MiniMaxH3AdalnProj(nn.Module):
         modality_num: int,
         prefix: str,
         adaln_cache: MiniMaxH3RuntimeAdalnCache | None = None,
+        cast_output_to_bf16: bool = True,
     ) -> None:
         super().__init__()
         if out_features != expand_ratio * arch.hidden_size * modality_num:
@@ -755,6 +787,7 @@ class MiniMaxH3AdalnProj(nn.Module):
                 f"adaln out_features mismatch: {out_features} != {expand_ratio}*{arch.hidden_size}*{modality_num}"
             )
         self._adaln_cache = adaln_cache
+        self._cast_output_to_bf16 = cast_output_to_bf16
         self._offload_weights = adaln_cache is not None and adaln_cache.offload_weights
         self._online_checkpoint = adaln_cache is not None and adaln_cache.online_checkpoint
         self._weight_stager: PinnedModuleStager | None = None
@@ -765,6 +798,10 @@ class MiniMaxH3AdalnProj(nn.Module):
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
+        self._adaln_rank = arch.adaln_rank
+        self._apply_silu = arch.adaln_rank is None
+        self._linear_dtype = torch.float16 if arch.adaln_rank is not None else _BF16_DTYPE
+        adaln_input_dim = arch.adaln_rank if arch.adaln_rank is not None else arch.time_embed_dim
         if self._online_checkpoint:
             # SGLang-style online AdaLN: do not retain the 24.2 GiB projection weights.
             self.linear = None
@@ -773,11 +810,11 @@ class MiniMaxH3AdalnProj(nn.Module):
             # would still require enough VRAM for the complete resident model.
             with torch.device("cpu") if self._offload_weights else nullcontext():
                 self.linear = ColumnParallelLinear(
-                    arch.time_embed_dim,
+                    adaln_input_dim,
                     out_features,
                     bias=True,
                     gather_output=True,
-                    params_dtype=_BF16_DTYPE,
+                    params_dtype=self._linear_dtype,
                     quant_config=quant_config,
                     prefix=f"{prefix}.linear",
                 )
@@ -826,12 +863,17 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._weight_stager = PinnedModuleStager(self.linear, device, cache_retention=BoundedAllocatorCache(device))
             self._host_signature = self._offload_signature()
 
+    def _prepare_input(self, embedding: torch.Tensor) -> torch.Tensor:
+        if self._apply_silu:
+            embedding = torch.nn.functional.silu(embedding)
+        return embedding.to(self._linear_dtype)
+
     def _project_many(self, embeddings: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         stager = self._weight_stager
         if stager is not None:
             stager.load()
         try:
-            return tuple(self.linear(nn.functional.silu(embedding).to(_BF16_DTYPE))[0] for embedding in embeddings)
+            return tuple(self.linear(self._prepare_input(embedding))[0] for embedding in embeddings)
         finally:
             if stager is not None:
                 stager.offload()
@@ -875,6 +917,8 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._adaln_cache.max_bytes > 0 or self._offload_weights or self._online_checkpoint
         )
         x = self._project_cached(t_emb) if use_cache_boundary else self._project(t_emb)
+        if self._cast_output_to_bf16 and x.dtype != _BF16_DTYPE:
+            x = x.to(_BF16_DTYPE)
         m = x.shape[0]
         x = x.view(m * self.modality_num, self.expand_ratio * self.hidden_size)
         return tuple(x.chunk(self.expand_ratio, dim=-1))
