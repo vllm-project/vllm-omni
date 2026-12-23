@@ -8,6 +8,20 @@ from dataclasses import dataclass
 import torch
 
 
+def apply_canvas_positions(positions: torch.Tensor, buffers: list[dict], seq_token_counts: list[int]) -> None:
+    """Consume this step's Canvas slices in batch order, leaving padding and warmup rows intact."""
+    start = 0
+    for buffer, count in zip(buffers, seq_token_counts, strict=True):
+        end = start + count
+        block = buffer.pop("canvas_positions", None)
+        if block is not None:
+            target = positions[..., start:end]
+            if block.shape != (3, count) or target.shape != block.shape:
+                raise ValueError("Canvas positions must cover exactly the scheduled request slice")
+            target.copy_(block)
+        start = end
+
+
 @dataclass
 class Canvas:
     """One append in absolute KV coordinates. Decode uses the delta after the last image."""

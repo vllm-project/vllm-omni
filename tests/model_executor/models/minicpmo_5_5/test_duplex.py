@@ -12,7 +12,7 @@ from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_dep
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.plugin import DuplexRuntimeConfigError
-from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.canvas import Canvas, apply_canvas_positions
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.config import OPTIONS_KEY, DuplexOptions
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import MiniCPMO55DuplexPlugin, frame_grid, vision_slots
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.sampling import UnitSampler
@@ -42,6 +42,39 @@ def test_canvas_chunked_prefill_and_decode():
     assert Canvas.build(19, canvas.delta, [4], [], 2, 3).positions.tolist() == [[16]] * 3
     with pytest.raises(ValueError, match="grid"):
         Canvas.build(1, 0, [2, 0, 3], [(8, 8)], 2, 3)
+
+
+def test_canvas_positions_follow_batch_order_and_expire_after_forward():
+    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+
+    canvas = Canvas.build(0, 0, [2, 0, 0, 0, 0, 3], [(8, 8)], 2, 3)
+    cache = OmniIntermediateBuffer(max_num_reqs=3)
+    # MRv2 gathers the forward inputs before preprocess updates the request buffers.
+    buffers = cache.gather(SimpleNamespace(idx_mapping_np=[2, 1, 0]))
+    cache.update(0, {"canvas_positions": canvas.slice(2, 4)})
+    cache.update(2, {"canvas_positions": canvas.slice(6, 1)})
+    positions = torch.full((3, 8), -1)
+    apply_canvas_positions(positions, buffers, [1, 2, 4])
+    assert positions[:, 0].tolist() == [3, 3, 3]
+    assert torch.equal(positions[:, 3:7], canvas.positions[:, 2:])
+    assert (positions[:, [1, 2, 7]] == -1).all()
+    assert all("canvas_positions" not in buf for buf in cache.buffers)
+
+    # The next decode reorders the requests and must not reuse the last prefill.
+    buffers = cache.gather(SimpleNamespace(idx_mapping_np=[0, 2]))
+    cache.update(2, {"canvas_positions": canvas.slice(7, 1)})
+    positions.fill_(-1)
+    apply_canvas_positions(positions, buffers, [1, 1])
+    assert (positions[:, 0] == -1).all()
+    assert positions[:, 1].tolist() == [4, 4, 4]
+
+
+@pytest.mark.parametrize("shape", [(3, 2), (1, 1)])
+def test_canvas_positions_reject_mismatched_slice_before_copy(shape):
+    positions = torch.full((3, 2), -1)
+    with pytest.raises(ValueError, match="scheduled request slice"):
+        apply_canvas_positions(positions, [{"canvas_positions": torch.zeros(shape)}], [1])
+    assert (positions == -1).all()
 
 
 @pytest.mark.parametrize("slots", [True, False])
@@ -221,7 +254,13 @@ def test_deployment_modalities(audio):
     pipeline = OMNI_PIPELINES[name]
     deploy = load_deploy_config(get_deploy_config_path(name + ".yaml"))
     stages = merge_pipeline_deploy(pipeline, deploy)
-    assert len(stages) == (3 if audio else 1)
+    expected_devices = ["0,1", "0", "1"] if audio else ["0,1"]
+    assert [stage.yaml_runtime["devices"] for stage in stages] == expected_devices
+    thinker = stages[0].yaml_engine_args
+    assert thinker["tensor_parallel_size"] == 2
+    assert thinker["enforce_eager"] is True
+    for stage in stages[1:]:
+        assert thinker["gpu_memory_utilization"] + stage.yaml_engine_args["gpu_memory_utilization"] < 1
     plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
     plugin.configure_pipeline(pipeline)
     caps = plugin.deployment_capabilities(max_sessions=1)

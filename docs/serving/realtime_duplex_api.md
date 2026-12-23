@@ -561,6 +561,8 @@ This deployment supports realtime duplex only. Send 16 kHz audio in
 one-second units. Each unit can include a video frame. The session accepts
 audio and video inputs. It rejects `input.text.append`.
 The deployment uses unsliced frames with 16x downsampling and Canvas M-RoPE.
+Keep `enforce_eager: true` on stage 0 so the Thinker applies the current
+Canvas positions on every forward pass.
 Keep a session within the configured context length. Sliding-window eviction
 is disabled for the hybrid attention and recurrent state. Omit
 `sliding_window_mode` or set it to `"off"`. The session uses the checkpoint's
@@ -618,8 +620,9 @@ of 45 tokens while listening and 25 while speaking. Set `agent_prefix`
 in `extra_body` to place a voice instruction before the reference audio.
 
 For speech output, select `minicpmo_5_5_audio.yaml` and request both
-`audio` and `text`. This profile places the Talker and vocoder on a third
-GPU. It needs the checkpoint's `assets/token2wav_causal_vocoder` directory
+`audio` and `text`. The Thinker spans both GPUs. The Talker shares GPU 0
+and the vocoder shares GPU 1. This profile needs the checkpoint's
+`assets/token2wav_causal_vocoder` directory
 and the causal StepAudio2 implementation from `minicpmo-utils`. Supply a
 reference WAV in `ref_audio`, for example the checkpoint's `assets/ref_audio_en.wav`.
 

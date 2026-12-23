@@ -21,7 +21,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MultiModalProjector,
 )
 
-from .duplex.canvas import Canvas
+from .duplex.canvas import Canvas, apply_canvas_positions
 from .duplex.sampling import UnitSampler
 from .duplex.stage0 import MiniCPMO55Stage0DuplexRuntime
 from .duplex.tool_sampling import SlotDecoder
@@ -81,6 +81,12 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         nn.Module.__init__(self)
         self.vllm_config = vllm_config
         mc = vllm_config.model_config
+        # Full graph replay skips forward(), including the per-step Canvas update.
+        graph_mode = vllm_config.compilation_config.cudagraph_mode
+        if graph_mode is not None and graph_mode.has_full_cudagraphs():
+            raise ValueError(
+                "MiniCPM-o 5.5 duplex updates Canvas positions in forward(). Set enforce_eager=True on stage 0."
+            )
         self.config = mc.hf_config
         self.multimodal_config = mc.multimodal_config
         self.quant_config = vllm_config.quant_config
@@ -115,7 +121,18 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     def get_mrope_input_positions(self, input_tokens, mm_features):
         return torch.arange(len(input_tokens)).expand(3, -1), 0
 
-    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
+    def forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        model_intermediate_buffer=None,
+        seq_token_counts=None,
+        **kwargs,
+    ):
+        if model_intermediate_buffer is not None:
+            apply_canvas_positions(positions, model_intermediate_buffer, seq_token_counts)
         return self.thinker(
             input_ids=None if inputs_embeds is not None else input_ids,
             positions=positions,
@@ -160,7 +177,7 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
                     helper.image_end_token_id,
                 )
                 state.canvas_identity = identity
-        updates["mrope_positions"] = state.canvas.slice(offset, len(ids))
+        updates["canvas_positions"] = state.canvas.slice(offset, len(ids))
         return ids, embeds, updates
 
     def _sample_minicpmo45_native_duplex_stage0(self, logits, sampling_metadata, *, duplex_rows=None):

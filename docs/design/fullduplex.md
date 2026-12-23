@@ -2377,7 +2377,7 @@ nonzero windows still processed by the checkpoint. The Thinker can pass prompt
 IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots
 and legacy lists.
 
-MiniCPM-o deployments select `TRITON_ATTN` for CUDA stage 0, including the
+MiniCPM-o 4.5 deployments select `TRITON_ATTN` for CUDA stage 0, including the
 standalone 2-GPU, 3-GPU and 8x4090 layouts and inherited replica and turn-mode
 profiles. Talker and NPU attention settings are unchanged. This aligns the
 Thinker backend selection; it does not establish accuracy or performance parity
@@ -2831,35 +2831,29 @@ cancels its tasks and releases its recordings.
 
 ## MiniCPM-o 5.5 duplex
 
-The [deployment profiles](../serving/realtime_duplex_api.md#minicpm-o-55)
-use the MiniCPM-o 4.5 transport and session lifecycle. The 5.5 plugin owns
-the prompt layout and turn policy. It reserves one unsliced grid per frame
-and counts slot boundaries before scheduling the append. Consecutive frames
-share one video slot. Each append opens a spoken slot that the next append
-closes after the pending terminator. A cached append already contains these
-boundaries. Reference audio placeholders must be distinct from unit markers
-when Stage 0 scans the prompt.
+Both [deployment profiles](../serving/realtime_duplex_api.md#minicpm-o-55)
+reuse the MiniCPM-o 4.5 transport and session lifecycle.
+`MiniCPMO55DuplexPlugin.plan_append` reserves tokens for each unsliced
+frame grid and, when `slot_protocol` is enabled, for the slot boundaries
+that Stage 0 inserts. Consecutive frames share one video slot. Without
+tools, the next append closes the previous spoken slot. Forced listening
+counts from the start of the session across turn boundaries.
 
-With tools enabled, the Thinker closes the spoken slot in the current
-unit and continues decoding a non-spoken slot. Only the spoken tokens
-condition the Talker. The session accumulates a tool call across unit
-boundaries, decodes arguments against the declared schema and publishes
-the completed call through the Realtime tool ledger. The next accepted
-audio append carries queued tool events after the user audio slot.
+MiniCPM-o 5.5 advertises `tool_mode: declared`. Tool sessions require
+`slot_protocol`. The Thinker closes the spoken slot within the unit and
+continues decoding a non-spoken slot. Only spoken tokens condition the
+Talker. A call can span units. `ToolStream` decodes its arguments against
+the declared schema before the session publishes the call. The next
+accepted audio append carries queued tool events after the user audio
+slot. `reconcile_submitted_runtime` removes only the events in that append.
 
-The worker packs patches in row-major order and computes NaViT bucket indices
-with integer division. Floating-point bucket boundaries can change the
-position assigned to a patch. Canvas maps the resulting grid into three
-rotary axes and carries the position delta into decode. The worker writes
-only the scheduled slice for that request. The Talker uses its own 1D rotary
-configuration. Sliding-window eviction would require replaying both the
-Canvas and recurrent state.
-
-Forced listening counts from the start of the session. A new turn does
-not reset that count. At a free decision the sampler compares Listen and
-Speak. Within a speaking unit, it applies the turn penalty before checking
-chunk termination and drawing text. The repetition window excludes protocol
-markers and retains reasoning tags.
+The Thinker maps each frame grid to three Canvas M-RoPE axes and carries
+the position delta into decode. During preprocessing it stores the
+scheduled positions in each request's buffer. Its `forward()` consumes
+those slices in batch order using `seq_token_counts`. Both profiles use
+eager execution because full CUDA graph replay skips this update.
+Sliding-window eviction would require replaying the Canvas and recurrent
+state. The Talker uses 1D rotary positions.
 
 Each completed speaking unit supplies a Talker condition. Even a unit with
 no text can start with audio BOS. A turn end closes the text condition and
@@ -2898,7 +2892,7 @@ request/turn-local and accepts spans split across text deltas. A repetition of
 the same completed span within that model turn cannot execute a second call.
 The application
 executes the call; the shared session ledger owns result admission, deadlines,
-repeat suppression and interruption policy. MiniCPM-o continues to advertise
+repeat suppression and interruption policy. MiniCPM-o 4.5 advertises
 `tool_mode: none`.
 
 Accepted Venus results are tokenized as `<backend>result</backend>` into a
@@ -3005,7 +2999,7 @@ original-message selection.
 Venus uses explicit replacement instead of page reanchoring to retain noncontiguous
 evidence. This trades additional prefill for exact replay. The low watermark
 is evaluated before adding newly archived frames. No cross-session storage or
-retrieval of evicted results is provided. MiniCPM-o shares window code but
+retrieval of evicted results is provided. MiniCPM-o 4.5 shares window code but
 does not advertise native tools.
 
 Run `tests/engine/duplex/test_tool_result_after_history_compression.py` to

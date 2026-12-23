@@ -3,8 +3,9 @@
 ## Summary
 
 OpenBMB MiniCPM-o 5.5 uses a streaming Thinker for turn decisions and text.
-Start with the two-device profile to check input processing. Add the Talker
-and causal vocoder for speech. This community recipe targets online serving
+Start with the Thinker-only profile to check input processing. The speech
+profile adds the Talker and causal vocoder on the same two GPUs.
+This community recipe targets online serving
 from a local checkpoint. Maintenance follows the MiniCPM-o model code.
 
 ## Supported model contract
@@ -17,7 +18,7 @@ from a local checkpoint. Maintenance follows the MiniCPM-o model code.
 | Profile | H100 placement | Settings |
 | --- | --- | --- |
 | [Thinker](../../vllm_omni/deploy/minicpmo_5_5.yaml) | GPUs 0 and 1 | BF16, TP2, up to eight sessions |
-| [Speech](../../vllm_omni/deploy/minicpmo_5_5_audio.yaml) | Thinker on GPUs 0 and 1, Talker and vocoder on GPU 2 | BF16 Thinker, TP2, up to eight sessions |
+| [Speech](../../vllm_omni/deploy/minicpmo_5_5_audio.yaml) | Thinker on GPUs 0 and 1, Talker on GPU 0, vocoder on GPU 1 | BF16 Thinker, TP2, up to eight sessions |
 
 ## References
 
@@ -46,10 +47,15 @@ python -c "from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
 
 ## Hardware and qualification
 
-The profiles target two or three NVIDIA H100 GPUs on one host.
-The speech profile produced 24 kHz audio from interleaved audio and video
-on three 80 GB H100s. The two-device profile has configuration test coverage.
-These checks establish neither a minimum memory requirement nor a throughput target.
+Both profiles target two 80 GB NVIDIA H100 GPUs on one host. The speech
+profile sets `gpu_memory_utilization` to 0.67 for each Thinker rank,
+0.15 for the Talker and 0.18 for the vocoder. When running multiple
+instances, assign each instance a separate pair of visible GPUs.
+
+On two 80 GB H100s, the speech profile produced 24 kHz audio from
+interleaved audio and video. A separate run on the same server completed
+eight concurrent voice sessions with function calls and tool results.
+The Thinker-only profile has configuration test coverage.
 
 ## Command
 
