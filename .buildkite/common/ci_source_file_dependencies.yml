@@ -1662,6 +1662,15 @@ source_file_dependencies:
     - tests/e2e/online_serving/test_wan22_t2v.py
     - tests/e2e/online_serving/test_wan22_expansion.py
 
+  diffusion_wan22_fouroversix:
+    - *test_infrastructure
+    - *wan22
+    - tests/e2e/online_serving/test_wan22_t2v.py
+    - vllm_omni/platforms/npu/platform.py
+    - vllm_omni/quantization/factory.py
+    - vllm_omni/quantization/mxfp4_config.py
+    - vllm_omni/quantization/mxfp8_config.py
+
   diffusion_wan22_device_postprocess:
     - *wan22
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh

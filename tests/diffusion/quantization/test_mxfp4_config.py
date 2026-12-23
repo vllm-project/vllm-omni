@@ -27,6 +27,44 @@ def test_mxfp4_config_get_name():
     assert DiffusionMXFP4Config.get_name() == "mxfp4"
 
 
+@pytest.mark.parametrize("key", ["method", "quant_method"])
+@pytest.mark.parametrize("named", [False, True])
+def test_fouroversix_wan_experts(key, named, monkeypatch, mocker):
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import resolve_wan_transformer_quant_config
+    from vllm_omni.quantization import build_quant_config
+    from vllm_omni.quantization.mxfp4_config import NPUMxfp4LinearMethod, NPUMxfp4OnlineLinearMethod
+
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.is_npu", lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda: True)
+    layer = mocker.Mock(spec=LinearBase)
+    active = build_quant_config("mxfp4_fouroversix")
+    self_attn = "blocks.0.attn1.to_out"
+    cross_attn = "blocks.0.attn2.to_out"
+    for component, ignored, quantized in (
+        ("transformer", self_attn, cross_attn),
+        ("transformer_2", cross_attn, self_attn),
+    ):
+        online = resolve_wan_transformer_quant_config({}, active, component)
+        assert online.mxfp4_recipe == "fouroversix"
+        assert isinstance(online.get_quant_method(layer, "blocks.0.attn1.to_qkv"), NPUMxfp4OnlineLinearMethod)
+        metadata = {
+            key: "mxfp4_fouroversix" if named else "mxfp4",
+            "is_checkpoint_mxfp4_serialized": True,
+            "ignored_layers": [ignored],
+        }
+        if not named:
+            metadata["mxfp4_recipe"] = "fouroversix"
+        for runtime in (None, active):
+            offline = resolve_wan_transformer_quant_config({"quantization_config": metadata}, runtime, component)
+            assert offline.mxfp4_recipe == "fouroversix"
+            assert isinstance(offline.get_quant_method(layer, ignored), UnquantizedLinearMethod)
+            assert type(offline.get_quant_method(layer, quantized)) is NPUMxfp4LinearMethod
+    assert not active.is_checkpoint_mxfp4_serialized
+    assert not active.ignored_layers
+
+
 @pytest.mark.parametrize(
     "options",
     [

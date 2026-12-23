@@ -4,8 +4,7 @@
 """
 Online serving smoke for ``Wan-AI/Wan2.2-T2V-A14B-Diffusers`` (text-to-video via ``/v1/videos``).
 
-Uses a single ``default`` ``OmniServerParams`` row via ``_get_diffusion_feature_cases`` (no extra
-``server_args``), with explicit startup budgets for loading both experts from slow storage.
+Includes the default model and the Ascend A5 FourOverSix W4A4 serving path.
 Multi-variant / parallel coverage lives in ``test_wan22_expansion.py`` (L4).
 
 From ``tests/``::
@@ -21,6 +20,7 @@ import pytest
 from tests.helpers.mark import hardware_marks
 from tests.helpers.runtime import OmniServer, OmniServerParams, OnlineOmniClient
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.npu import is_a5
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -75,6 +75,20 @@ def _get_diffusion_feature_cases(model: str):
             ),
             id="default",
             marks=NPU_TP2_FEATURE_MARKS,
+        ),
+        pytest.param(
+            OmniServerParams(
+                model=model,
+                server_args=["--quantization", "mxfp4_fouroversix", "--dtype", "bfloat16", "--enforce-eager"],
+                init_timeout=WAN22_INIT_TIMEOUT_S,
+                stage_init_timeout=WAN22_INIT_TIMEOUT_S,
+                startup_timeout=WAN22_INIT_TIMEOUT_S,
+            ),
+            id="mxfp4_fouroversix",
+            marks=[
+                *hardware_marks(res={"npu": "A5"}, num_cards=1),
+                pytest.mark.skipif(not current_omni_platform.is_npu() or not is_a5(), reason="Requires Ascend A5"),
+            ],
         ),
     ]
 
