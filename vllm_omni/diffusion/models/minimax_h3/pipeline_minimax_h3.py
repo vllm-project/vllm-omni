@@ -1541,13 +1541,13 @@ class MiniMaxH3Pipeline(
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
             release = model_index.get("_minimax_h3") or {}
-            if is_single_file:
-                model_path = model_root / "FL2VA"
             vae_model_path = model_path
         partition = str(release.get("partition", "")).lower()
         expected_partition = "ref2va" if self.partition == "ref2va" else "fl2va"
         if partition != expected_partition:
             raise ValueError(f"invalid MiniMax-H3 {expected_partition} partition at {model_path}")
+        if is_single_file:
+            model_path = vae_model_path = model_root / "FL2VA"
 
         from .qat import (
             h3_quantization_lora_error,
