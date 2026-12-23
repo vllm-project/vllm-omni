@@ -166,6 +166,7 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
     supports_input_clock = True
     uses_diffusion_stream = True
     prepares_conditions = True
+    supports_live_instructions = True
     silence_continuation_samples = AVATAR_CHUNK_SAMPLES
     silence_continuation_sample_rate_hz = AUDIO_SAMPLE_RATE
 
@@ -286,9 +287,6 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
                 return pending.sent
         return state.sent if state.sent is not None and state.sent.rollout == rollout else None
 
-    def validate_instructions_update(self, *, state: DuplexModelSessionState, fence: DuplexFence) -> None:
-        return
-
     def restart_input(self, state: DuplexModelSessionState) -> bool:
         assert isinstance(state, ViduS3SessionState)
         state.active = None
@@ -362,10 +360,7 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
             return None
         return {"multi_modal_data": {UNIT_KEY: {"prepare": "", "reset_kv": state.revision}}}
 
-    def validate_image_item(
-        self, *, state: DuplexModelSessionState, fence: DuplexFence, image_urls: Sequence[str]
-    ) -> None:
-        del state, fence
+    def validate_image_item(self, image_urls: Sequence[str]) -> None:
         if self.task == "editing" and len(image_urls) > EDITING_MAX_REFERENCE_IMAGES:
             raise DuplexRuntimeConfigError(
                 f"Vidu S3 Editing takes at most {EDITING_MAX_REFERENCE_IMAGES} reference images",

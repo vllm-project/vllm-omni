@@ -108,11 +108,7 @@ class ResponseDone(realtime_events.ResponseDone):
 class AudioDelta(realtime_events.AudioDelta):
     """Tier 2: OpenAI's ``AudioDelta`` plus the chunk's own format/rate and the duplex playback metadata.
 
-    ``video`` carries the frames that play over this audio chunk, for models
-    whose output is synchronized audio and video. Its frame and sample bounds
-    (:class:`~vllm_omni.protocol.duplex.av.AVChunkClock`) put both on one
-    integer time base, so playback, its acknowledgement and truncation stay on
-    the audio clock. A client that does not know the field plays the audio.
+    Optional ``video`` frames share the audio playback clock via frame and sample bounds.
     """
 
     optional_wire_fields = frozenset({"sample_rate_hz", "metadata", "video"})

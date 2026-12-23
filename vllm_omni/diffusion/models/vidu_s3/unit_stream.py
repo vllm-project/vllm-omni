@@ -53,6 +53,7 @@ from .rollout import (
     UNIT_REFERENCES_KEY,
     UNIT_VIDEO_FRAMES_KEY,
     ViduS3Rollout,
+    resolution_key,
 )
 from .utils import decode_image, run_on_rank_zero
 
@@ -127,6 +128,7 @@ class ViduS3UnitRollout:
     """What a unit-streamed rollout keeps next to its :class:`ViduS3Rollout`."""
 
     canvas: tuple[int, int]
+    backbone_side: int
     audio_encoder: StreamingAvatarAudioEncoder | None = None
     audio_ref: torch.Tensor | None = None
     soundtrack: torch.Tensor | None = None
@@ -190,13 +192,7 @@ class ViduS3UnitStreamMixin:
         text = unit.get("prepare", state.prompt.get("prompt"))
         if not isinstance(text, str) or not text.strip():
             raise OmniClientError("A Vidu S3 unit-streamed rollout needs a non-empty prompt")
-        extra = state.sampling.extra_args or {}
-        resolution = str(extra.get("backbone_resolution", "512"))
-        if resolution not in RESOLUTION_PRESETS:
-            raise OmniClientError(
-                f"Unknown backbone_resolution {resolution!r}; expected one of {', '.join(RESOLUTION_PRESETS)}"
-            )
-        side = float(RESOLUTION_PRESETS[resolution])
+        side = RESOLUTION_PRESETS[resolution_key(state.sampling.extra_args)]
         images = decode_images(unit.get(UNIT_REFERENCES_KEY))
         if not images:
             raise OmniClientError("The first Vidu S3 unit needs its reference image")
@@ -213,7 +209,7 @@ class ViduS3UnitStreamMixin:
             self._check_stream_grid([canvas])
             references = self._encode_unit_references(images, side)
             cond = self._encode_unit_source(first, canvas)
-        stream = ViduS3UnitRollout(canvas=canvas, portrait_reference=reference)
+        stream = ViduS3UnitRollout(canvas=canvas, backbone_side=side, portrait_reference=reference)
         if self.task == "avatar":
             stream.prompt_cache[text] = (prompt_embeds, prompt_masks)
         state.extra[UNIT_ROLLOUT_KEY] = stream
@@ -311,13 +307,12 @@ class ViduS3UnitStreamMixin:
         revision = unit.get("revision")
         if not isinstance(revision, int):
             raise OmniClientError("An Avatar reference update requires a revision")
-        side = float(RESOLUTION_PRESETS[str((state.sampling.extra_args or {}).get("backbone_resolution", "512"))])
         try:
             images = decode_images(unit[UNIT_REFERENCES_KEY])
             if not images:
                 raise OmniClientError("An Avatar reference update needs a portrait")
             fixed_canvas = stream.canvas if state.chunk_index else None
-            canvas, cond, reference = self._encode_portrait(images[-1], side, fixed_canvas)
+            canvas, cond, reference = self._encode_portrait(images[-1], stream.backbone_side, fixed_canvas)
         except (OmniClientError, ValueError):
             self._record_update(
                 stream,
@@ -344,9 +339,7 @@ class ViduS3UnitStreamMixin:
         )
         stream.condition_result = {"revision": revision, "ready": True}
 
-    def _prepare_update(
-        self, state: StepRequestState, unit: InteractionPayload, stream: ViduS3UnitRollout, group
-    ) -> None:
+    def _prepare_update(self, unit: InteractionPayload, stream: ViduS3UnitRollout, group) -> None:
         revision = unit.get("revision")
         text = unit.get("prepare")
         if not isinstance(revision, int) or not isinstance(text, str) or not text.strip():
@@ -379,9 +372,10 @@ class ViduS3UnitStreamMixin:
         if self.task == "editing":
             stream.prepared_refs = None
         if self.task == "editing" and UNIT_REFERENCES_KEY in unit:
-            side = RESOLUTION_PRESETS[str((state.sampling.extra_args or {}).get("backbone_resolution", "512"))]
             try:
-                stream.prepared_refs = self._encode_unit_references(decode_images(unit[UNIT_REFERENCES_KEY]), side)
+                stream.prepared_refs = self._encode_unit_references(
+                    decode_images(unit[UNIT_REFERENCES_KEY]), stream.backbone_side
+                )
             except (OmniClientError, ValueError):
                 self._fail_update(stream, REFERENCE_ENCODING_FAILED)
 
@@ -487,7 +481,7 @@ class ViduS3UnitStreamMixin:
                     self._prefill_portrait(stream, rollout, group)
                     stream.revision = stream.portrait_revision = revision
             elif not unit.get("poll"):
-                self._prepare_update(state, unit, stream, group)
+                self._prepare_update(unit, stream, group)
             if self.task == "editing":
                 self._poll_update(stream, rollout, group, index)
             return None

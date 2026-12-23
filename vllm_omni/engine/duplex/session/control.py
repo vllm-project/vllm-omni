@@ -372,10 +372,19 @@ class SessionControl:
             # The clock mode and its timeouts are fixed at creation, like the
             # acknowledgements they decide.
             check_input_clock_unchanged(session.config.extra_body, candidate_config.extra_body)
-            if candidate_config.instructions != session.config.instructions:
-                self._ctx.plugin.validate_instructions_update(state=model_state, fence=session.fence)
         except DuplexRuntimeConfigError as exc:
             self._out.emit_error(exc.code, str(exc), event_id=realtime_event_id)
+            return
+        if (
+            candidate_config.instructions != session.config.instructions
+            and model_state.context_locked
+            and not self._ctx.plugin.supports_live_instructions
+        ):
+            self._out.emit_error(
+                "instructions_update_unsupported",
+                "session.update cannot change instructions after the native duplex context is initialized",
+                event_id=realtime_event_id,
+            )
             return
         requests_audio = "audio" in candidate_config.resolved_modalities
         if (
@@ -585,7 +594,7 @@ class SessionControl:
                 )
                 return
             try:
-                self._ctx.plugin.validate_image_item(state=self._ctx.model_state, fence=session.fence, image_urls=urls)
+                self._ctx.plugin.validate_image_item(urls)
             except DuplexRuntimeConfigError as exc:
                 self._out.emit_error(exc.code, str(exc), event_id=event.get("realtime_event_id"))
                 return

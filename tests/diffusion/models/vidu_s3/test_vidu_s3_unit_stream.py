@@ -638,7 +638,7 @@ def test_unit_audio_runs_the_dac_on_the_pipeline_device(tmp_path, monkeypatch):
 
     monkeypatch.setattr(unit_stream, "StreamingAvatarAudioEncoder", Encoder)
     monkeypatch.setattr(unit_stream, "run_on_rank_zero", stop_after_encode)
-    stream = unit_stream.ViduS3UnitRollout(canvas=(16, 16))
+    stream = unit_stream.ViduS3UnitRollout(canvas=(16, 16), backbone_side=16)
     with pytest.raises(OmniClientError, match="done"):
         pipe._encode_unit_audio(_speech_unit(), stream, True, None)
     assert seen == [(gpu, gpu)]

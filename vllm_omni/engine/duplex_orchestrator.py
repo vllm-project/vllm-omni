@@ -30,7 +30,6 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.core.sched.duplex_stage_work import stage_work_rows
 from vllm_omni.core.sched.window_policy import duplex_window_replay_enabled
-from vllm_omni.diffusion.data import STREAM_UNIT_CONDITION_KEY
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreRequest
 from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
@@ -859,14 +858,20 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     async def submit(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult:
         context = submission.context
-        if self.plugin.uses_diffusion_stream and self.stage_pools[context.stage_id].stage_type == "diffusion":
-            return await self._submit_diffusion_append(submission)
-        input_guard = nullcontext() if submission.resumable else self._stage_input_submission(context.stage_id)
+        diffusion = self.plugin.uses_diffusion_stream and self.stage_pools[context.stage_id].stage_type == "diffusion"
+        input_guard = (
+            nullcontext() if submission.resumable or diffusion else self._stage_input_submission(context.stage_id)
+        )
         async with input_guard as mark_submitting:
             request_state = self.request_states.get(context.request_id)
             if not isinstance(request_state, DuplexOrchestratorRequestState):
                 raise RuntimeError(f"duplex request was not preregistered: {context.request_id}")
             pinned_replica_id = self._session_route(context.stage_id, request_state)
+            if diffusion:
+                replica_id = await self._diffusion_streams.submit(
+                    submission, request_state, pinned_replica_id=pinned_replica_id
+                )
+                return self._finish_submission(context, request_state, replica_id)
             pool = self.stage_pools[context.stage_id]
             model_config = getattr(getattr(pool, "stage_vllm_config", None), "model_config", None)
             keeps_window = (
@@ -1021,25 +1026,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 raise RuntimeError(
                     f"async-chunk prewarm failed for duplex request {context.request_id}; the request was aborted"
                 )
-        request_state.stage_fences[context.stage_id] = context.fence
-        now = _time.time()
-        request_state.request_timestamp = now
-        self._register_running_request(request_state)
-        return DuplexStageSubmissionResult(
-            request_id=context.request_id,
-            stage_id=context.stage_id,
-            replica_id=replica_id,
-        )
+        return self._finish_submission(context, request_state, replica_id)
 
-    async def _submit_diffusion_append(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult:
-        """Feed one append to the session's streaming request on a diffusion stage."""
-        context = submission.context
-        request_state = self.request_states.get(context.request_id)
-        if not isinstance(request_state, DuplexOrchestratorRequestState):
-            raise RuntimeError(f"duplex request was not preregistered: {context.request_id}")
-        replica_id = await self._diffusion_streams.submit(
-            submission, request_state, pinned_replica_id=self._session_route(context.stage_id, request_state)
-        )
+    def _finish_submission(
+        self, context: DuplexStageRequestContext, request_state: DuplexOrchestratorRequestState, replica_id: int
+    ) -> DuplexStageSubmissionResult:
         request_state.stage_fences[context.stage_id] = context.fence
         request_state.request_timestamp = _time.time()
         self._register_running_request(request_state)
@@ -1049,21 +1040,18 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             replica_id=replica_id,
         )
 
+    def _post_condition_result(self, request_id: str, result: dict) -> None:
+        runner = self.session_manager.runner_for_request_id(request_id)
+        if runner is not None:
+            runner.post_condition_result(request_id, result)
+
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
-        if not self.plugin.uses_diffusion_stream:
-            await super()._handle_processed_outputs(stage_id, replica_id, outputs)
-            return
-        if self.plugin.prepares_conditions:
-            for output in outputs:
-                custom = getattr(output, "custom_output", None)
-                result = custom.get(STREAM_UNIT_CONDITION_KEY) if isinstance(custom, dict) else None
-                if isinstance(result, dict) and not getattr(output, "error", None):
-                    runner = self.session_manager.runner_for_request_id(output.request_id)
-                    if runner is not None:
-                        runner.post_condition_result(output.request_id, result)
-        routed = self._diffusion_streams.claim_outputs(outputs)
-        if routed:
-            await super()._handle_processed_outputs(stage_id, replica_id, routed)
+        if self.plugin.uses_diffusion_stream:
+            notify = self._post_condition_result if self.plugin.prepares_conditions else None
+            outputs = self._diffusion_streams.claim_outputs(outputs, notify)
+            if not outputs:
+                return
+        await super()._handle_processed_outputs(stage_id, replica_id, outputs)
 
     def discard_pending_input(self, request_id: str) -> int:
         return self._diffusion_streams.discard_pending_input(request_id)

@@ -5,7 +5,7 @@
 Each chunk output carries the chunk's RGB frames and, for Avatar, the 48 kHz
 driving audio that plays under them. The delta's ``audio`` is that audio
 (silence of the same length for Editing, so playback stays on the audio clock)
-and its ``video`` is the JPEG frames plus an :class:`AVChunkClock`.
+and its ``video`` carries JPEG frames with their frame and sample bounds.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ from vllm_omni.model_executor.common.request_outputs import audio_value, multimo
 from vllm_omni.model_executor.models.vidu_s3.duplex.config import (
     OUTPUT_JPEG_QUALITY,
 )
-from vllm_omni.protocol.duplex.av import AVChunkClock
 
 
 @dataclass(slots=True)
@@ -133,15 +132,9 @@ class ViduS3DataPlane(DuplexDataPlane):
         if not isinstance(request_id, str) or not request_id:
             request_id = None
         state = self._requests.setdefault(request_id, _RequestCursor()) if request_id is not None else _RequestCursor()
-        clock = AVChunkClock(
-            chunk_index=state.chunk_index,
-            frame_start=state.frames,
-            frame_stop=state.frames + frames.shape[0],
-            fps=VIDEO_FPS,
-            sample_rate_hz=AUDIO_SAMPLE_RATE,
-        )
+        chunk_index, frame_start = state.chunk_index, state.frames
         state.chunk_index += 1
-        state.frames = clock.frame_stop
+        state.frames += frames.shape[0]
         media = multimodal_output(output, completion)
         audio = chunk_audio(media, frames.shape[0])
         metadata = media.get("metadata", {}) if media else {}
@@ -166,7 +159,13 @@ class ViduS3DataPlane(DuplexDataPlane):
                 "width": int(frames.shape[2]),
                 "height": int(frames.shape[1]),
                 "frames": encode_jpeg_frames(frames),
-                **clock.to_wire(),
+                "chunk_index": chunk_index,
+                "frame_start": frame_start,
+                "frame_stop": state.frames,
+                "audio_start_sample": frame_start * SAMPLES_PER_FRAME,
+                "audio_stop_sample": state.frames * SAMPLES_PER_FRAME,
+                "video_time_base": [1, VIDEO_FPS],
+                "audio_time_base": [1, AUDIO_SAMPLE_RATE],
                 **({"updates": outcomes} if outcomes else {}),
             },
             "end_of_turn": False,

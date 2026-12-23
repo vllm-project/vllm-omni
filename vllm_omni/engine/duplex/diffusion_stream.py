@@ -19,7 +19,11 @@ from typing import Any, cast
 
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.data import STREAM_UNIT_PREPARED_KEY, is_diffusion_request_started_output
+from vllm_omni.diffusion.data import (
+    STREAM_UNIT_CONDITION_KEY,
+    STREAM_UNIT_PREPARED_KEY,
+    is_diffusion_request_started_output,
+)
 from vllm_omni.engine.duplex.contracts import DuplexStageSubmission
 from vllm_omni.engine.orchestrator import OrchestratorRequestState, stamp_stage_submit
 from vllm_omni.engine.stage_pool import StagePool
@@ -72,20 +76,11 @@ class DuplexDiffusionStreams:
             if replica_id is None:
                 raise RuntimeError(f"diffusion stream {request_id} lost its replica")
             stream.num_appends += 1
-            event: dict[str, object] = {}
-            if "prompt" in submission.prompt:
-                event["prompt"] = submission.prompt["prompt"]
-            if "multi_modal_data" in submission.prompt:
-                event["multi_modal_data"] = submission.prompt["multi_modal_data"]
-            stream.pending.append(
-                (
-                    submission.condition_only,
-                    {
-                        "event_id": f"{request_id}-append{stream.num_appends}",
-                        "event": cast(OmniInteractionEvent, event),
-                    },
-                )
+            event = {key: submission.prompt[key] for key in ("prompt", "multi_modal_data") if key in submission.prompt}
+            interaction = OmniInteractionPrompt(
+                event_id=f"{request_id}-append{stream.num_appends}", event=cast(OmniInteractionEvent, event)
             )
+            stream.pending.append((submission.condition_only, interaction))
             stamp_stage_submit(request_state, context.stage_id, refresh=True)
             self._send_pending(request_id, stream)
             return replica_id
@@ -110,23 +105,26 @@ class DuplexDiffusionStreams:
             raise
 
     # Any: stage outputs are heterogeneous, as in ``OrchestratorBase._handle_processed_outputs``.
-    def claim_outputs(self, outputs: list[Any]) -> list[Any]:
-        """Mark each rendered chunk as one finished segment; drop the started notices."""
+    def claim_outputs(self, outputs: list[Any], on_condition: Callable[[str, dict], None] | None) -> list[Any]:
+        """Route control receipts separately and mark rendered chunks as finished segments."""
         routed: list[Any] = []
         for output in outputs:
             request_id = getattr(output, "request_id", None)
-            stream = self._streams.get(request_id) if isinstance(request_id, str) else None
-            if stream is None or not isinstance(request_id, str):
+            if not isinstance(request_id, str) or (stream := self._streams.get(request_id)) is None:
                 routed.append(output)
                 continue
             stream.started = True
             self._send_pending(request_id, stream)
-            custom = getattr(output, "custom_output", None)
-            if is_diffusion_request_started_output(output) or (
-                isinstance(custom, dict) and custom.get(STREAM_UNIT_PREPARED_KEY) and not getattr(output, "error", None)
-            ):
+            if is_diffusion_request_started_output(output):
                 continue
             if getattr(output, "error", None) is None:
+                custom = getattr(output, "custom_output", None)
+                if isinstance(custom, dict):
+                    result = custom.get(STREAM_UNIT_CONDITION_KEY)
+                    if on_condition is not None and isinstance(result, dict):
+                        on_condition(request_id, result)
+                    if custom.get(STREAM_UNIT_PREPARED_KEY):
+                        continue
                 output.is_segment_finished = True
             routed.append(output)
         return routed

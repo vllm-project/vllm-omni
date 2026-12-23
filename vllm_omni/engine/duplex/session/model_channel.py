@@ -44,6 +44,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexOutputContext,
     DuplexOutputDecision,
     DuplexStageSubmission,
+    DuplexStageSubmissionResult,
     ToolCallAbandonReason,
     duplex_data_plane_request_info,
     duplex_is_auxiliary_request,
@@ -372,6 +373,22 @@ class ModelChannel:
         if prompt is not None:
             await self._submit_control(prompt, fence=fence)
 
+    async def _submit_stage(
+        self, submission: DuplexStageSubmission, transcription: CommittedInputContinuation | None = None
+    ) -> DuplexStageSubmissionResult:
+        sync = self._ctx.manager.weight_sync_fence
+        session_id = self._ctx.session.session_id
+        sync.begin_submit(session_id)
+        submitted = False
+        try:
+            if transcription is not None:
+                self._input_transcriptions[submission.context.request_id] = transcription
+            result = await self._ctx.stage_port.submit(submission)
+            submitted = True
+            return result
+        finally:
+            sync.end_submit(session_id, submitted=submitted)
+
     async def _submit_control(self, prompt: dict[str, object], *, fence: DuplexFence) -> None:
         ctx = self._ctx
         session = ctx.session
@@ -386,14 +403,7 @@ class ModelChannel:
                 already_submitted=session.stage_request_submitted(0, request_id),
                 condition_only=True,
             )
-            sync = ctx.manager.weight_sync_fence
-            sync.begin_submit(session.session_id)
-            submitted = False
-            try:
-                await ctx.stage_port.submit(submission)
-                submitted = True
-            finally:
-                sync.end_submit(session.session_id, submitted=submitted)
+            await self._submit_stage(submission)
             session.bind_stage_request(0, request_id, fence=fence)
             ctx.plugin.commit_append_plan(request_id)
             ctx.run.stream_request_id = request_id
@@ -803,16 +813,7 @@ class ModelChannel:
                     resumable=resumable,
                     input_capacity=append_plan.input_capacity,
                 )
-                weight_sync = self._ctx.manager.weight_sync_fence
-                weight_sync.begin_submit(session.session_id)
-                submitted = False
-                try:
-                    if remaining_transcription_input is not None:
-                        self._input_transcriptions[request_id] = remaining_transcription_input
-                    submission_result = await self._ctx.stage_port.submit(submission)
-                    submitted = True
-                finally:
-                    weight_sync.end_submit(session.session_id, submitted=submitted)
+                submission_result = await self._submit_stage(submission, remaining_transcription_input)
             except BaseException:
                 self._discard_submitting_unit(unit)
                 if input_note is not None and session.actions is not None:

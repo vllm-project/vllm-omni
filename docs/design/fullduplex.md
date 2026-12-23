@@ -1180,7 +1180,6 @@ vllm_omni/
 │       ├── commands.py              the whole 20-command vocabulary: 8 Tier-1 re-exports,
 │       │                            2 Tier-2 subclasses (append + hints, commit + final),
 │       │                            10 Tier-3 commands (barge_in, playback.ack, ...)
-│       ├── av.py                    AVChunkClock: frames and samples of a delta's `video` chunk
 │       └── errors.py                our error-code vocabulary (Tier 3) + RealtimeProtocolError
 ├── engine/
 │   ├── omni_engine_base.py          OmniEngineBase (stage processes, orchestrator thread, queues, RPC)

@@ -240,7 +240,7 @@ async def test_a_diffusion_stage_streams_only_for_a_plugin_that_asks(mocker, use
     plugin = ViduS3AvatarDuplexPlugin(_encode_audio)
     plugin.uses_diffusion_stream = uses_stream
     orchestrator, *_ = _build(plugin)
-    stream_submit = mocker.patch.object(orchestrator, "_submit_diffusion_append")
+    stream_submit = mocker.patch.object(orchestrator._diffusion_streams, "submit", return_value=0)
     claim_outputs = mocker.patch.object(orchestrator._diffusion_streams, "claim_outputs", return_value=[])
     turn_submit = mocker.patch.object(orchestrator, "_stage_input_submission", side_effect=RuntimeError("turn path"))
     context = DuplexStageRequestContext(
@@ -255,7 +255,8 @@ async def test_a_diffusion_stage_streams_only_for_a_plugin_that_asks(mocker, use
     submission = DuplexStageSubmission(context=context, prompt={}, already_submitted=False, resumable=False)
 
     if uses_stream:
-        await orchestrator.submit(submission)
+        orchestrator.ensure_request(context)
+        assert (await orchestrator.submit(submission)).replica_id == 0
     else:
         with pytest.raises(RuntimeError, match="turn path"):
             await orchestrator.submit(submission)
@@ -306,6 +307,7 @@ async def test_avatar_units_feed_one_request_and_deltas_carry_their_frames() -> 
     assert isinstance(first, dict) and isinstance(second, dict)
     assert (first["frame_start"], first["frame_stop"], first["audio_stop_sample"]) == (0, 13, 26000)
     assert (second["frame_start"], second["frame_stop"], second["audio_stop_sample"]) == (13, 25, 50000)
+    assert (second["video_time_base"], second["audio_time_base"]) == ([1, 24], [1, 48000])
     assert second["updates"] == [outcome]
     assert len(second["frames"]) == 12 and second["codec"] == "jpeg"
     assert _field(deltas[0], "delta") == "wav-26000"

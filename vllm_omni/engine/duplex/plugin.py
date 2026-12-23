@@ -581,6 +581,7 @@ class DuplexModelPlugin(ABC):
     #: Diffusion stages keep one streaming request open and take each append as an interaction on it.
     uses_diffusion_stream = False
     prepares_conditions = False
+    supports_live_instructions = False
     drain_audio_on_close = False
 
     def on_condition_result(self, state: DuplexModelSessionState, result: dict) -> bool:
@@ -857,23 +858,12 @@ class DuplexModelPlugin(ABC):
         """
         raise DuplexRuntimeConfigError("This model does not support session.kv.reset", code="kv_reset_unsupported")
 
-    def validate_instructions_update(self, *, state: DuplexModelSessionState, fence: DuplexFence) -> None:
-        """Check a change of instructions before adopting the new session config."""
-        if state.context_locked:
-            raise DuplexRuntimeConfigError(
-                "session.update cannot change instructions after the native duplex context is initialized",
-                code="instructions_update_unsupported",
-            )
-
-    def validate_image_item(
-        self, *, state: DuplexModelSessionState, fence: DuplexFence, image_urls: Sequence[str]
-    ) -> None:
+    def validate_image_item(self, image_urls: Sequence[str]) -> None:
         """Refuse an image message the model cannot use, before it enters the history.
 
         Called with every image of one ``conversation.item.create``. Raise
         ``DuplexRuntimeConfigError`` to answer with its code; the session goes on.
         """
-        del state, fence, image_urls
 
     def auxiliary_policy(
         self,

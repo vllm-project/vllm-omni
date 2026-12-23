@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
+
+from vllm_omni.errors import OmniClientError
 
 VIDEO_FPS = 24
 AUDIO_SAMPLE_RATE = 48_000
@@ -39,6 +42,15 @@ RESOLUTION_PRESETS: dict[str, int] = {
     "720p": 960,
     "1080p": 1440,
 }
+
+
+def resolution_key(extra: Mapping[str, object] | None) -> str:
+    resolution = str((extra or {}).get("backbone_resolution", "512"))
+    if resolution not in RESOLUTION_PRESETS:
+        raise OmniClientError(
+            f"Unknown backbone_resolution {resolution!r}; expected one of {', '.join(RESOLUTION_PRESETS)}"
+        )
+    return resolution
 
 
 @dataclass

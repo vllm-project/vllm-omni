@@ -108,7 +108,7 @@ from .conditioning import (
     probe_editing_source,
 )
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO
-from .rollout import AUDIO_SAMPLE_RATE, RESOLUTION_PRESETS, SAMPLES_PER_FRAME, VIDEO_FPS, ViduS3Rollout
+from .rollout import AUDIO_SAMPLE_RATE, RESOLUTION_PRESETS, SAMPLES_PER_FRAME, VIDEO_FPS, ViduS3Rollout, resolution_key
 from .unit_stream import UNBOUNDED, UNIT_ROLLOUT_KEY, ViduS3UnitRollout, ViduS3UnitStreamMixin, opening_unit
 from .utils import (
     ViduS3AvatarBackboneRequest,
@@ -996,11 +996,7 @@ class ViduS3Pipeline(
         if self.realtime:
             if num_frames > MAX_REALTIME_FRAMES:
                 raise OmniClientError(f"Vidu S3 realtime supports at most {MAX_REALTIME_FRAMES} frames")
-            if any((width // 16) * (height // 16) > self.ar_grid_tokens for width, height in [(w, h), *ref_sizes]):
-                raise OmniClientError(
-                    "Vidu S3 canvas exceeds the deployed ar_diffusion_max_grid_tokens; "
-                    "use a smaller backbone_resolution"
-                )
+            self._check_stream_grid([(w, h), *ref_sizes])
 
         try:
             segments = parse_prompt_timeline(payload["text"], duration=max(1.0, duration + 0.5))
@@ -1582,11 +1578,7 @@ def build_payload(
         num_frames = sp.num_frames if sp.num_frames not in (None, 1) else 25
     else:
         num_frames = sp.num_frames or 1
-    resolution = str(extra.get("backbone_resolution", "512"))
-    if resolution not in RESOLUTION_PRESETS:
-        raise OmniClientError(
-            f"Unknown backbone_resolution {resolution!r}; expected one of {', '.join(RESOLUTION_PRESETS)}"
-        )
+    resolution = resolution_key(extra)
 
     if task == "avatar":
         if not 25 <= num_frames <= 1441:
