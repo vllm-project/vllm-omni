@@ -317,17 +317,20 @@ async def test_receipts_probe_after_dropped_overlap_and_partial_tail(monkeypatch
         client.events.events.append({"type": "input_audio_buffer.unit_done", "audio_end_us": end, "decision": "listen"})
     task = asyncio.create_task(runner._pad_silence_until_stopped(client, 20, stop, clip_units=10))
 
-    async def wait_for_probe():
-        while len(client.calls) < 3:
+    async def wait_for_pads(count):
+        while len(client.calls) < count:
             await asyncio.sleep(0.01)
 
     try:
-        await asyncio.wait_for(wait_for_probe(), timeout=2)
-        client.events.events.append(
-            {"type": "input_audio_buffer.unit_done", "audio_end_us": 199_937, "decision": "speak"}
-        )
-        await asyncio.sleep(0.08)
-        assert len(client.calls) == 3
+        await asyncio.wait_for(wait_for_pads(3), timeout=2)
+        monkeypatch.setattr(runner, "_RECEIPT_STALL_S", 10)
+        for count, end in enumerate((199_937, 219_937, 239_937, 259_937), start=4):
+            client.events.events.append(
+                {"type": "input_audio_buffer.unit_done", "audio_end_us": end, "decision": "speak"}
+            )
+            await asyncio.wait_for(wait_for_pads(count), timeout=1)
+        await asyncio.sleep(0.1)
+        assert len(client.calls) == 7
     finally:
         stop.set()
         await asyncio.wait_for(task, timeout=1)

@@ -891,7 +891,7 @@ async def _pad_silence_until_stopped(
     padded = 0
     last_completed_us = 0
     last_progress = time.monotonic()
-    warned = False
+    probe_after_us: int | None = None
     while not stop.is_set():
         try:
             if clip_units is not None:
@@ -911,17 +911,20 @@ async def _pad_silence_until_stopped(
                     last_completed_us = completed_us
                     last_progress = now
                 if padded >= 2 and completed_units < clip_units + padded - 1:
-                    if now - last_progress < _RECEIPT_STALL_S:
+                    probe_advanced = probe_after_us is not None and completed_us > probe_after_us
+                    if not probe_advanced and now - last_progress < _RECEIPT_STALL_S:
                         await asyncio.sleep(0.05)
                         continue
-                    if not warned:
+                    if probe_after_us is None:
                         logger.warning(
                             "Duplex drain stalled at %d us of receipts after %d sent periods; probing with silence",
                             completed_us,
                             clip_units + padded,
                         )
-                        warned = True
+                    probe_after_us = completed_us
                     last_progress = now
+                else:
+                    probe_after_us = None
             await client.append_silence(period_ms)
             padded += 1
         except (ConnectionClosed, OSError):
