@@ -874,3 +874,359 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
     for got, expected in zip(cl_reenc, ref_reenc, strict=True):
         assert torch.isfinite(got).all()
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+
+
+@_shared_devices
+@pytest.mark.parametrize("widths", [(32, 48, 48), (32,)])
+@pytest.mark.parametrize("arith_mode", ["separate_fp32", "fma_fp32"])
+@pytest.mark.parametrize("k_cache_mode", ["none", "raw_k", "normalized_k"])
+def test_vidu_pro_fused_qkv_split_rmsnorm_grouped_rope_fallback(
+    device: torch.device,
+    monkeypatch: pytest.MonkeyPatch,
+    widths: tuple[int, ...],
+    arith_mode: str,
+    k_cache_mode: str,
+) -> None:
+    import sys
+
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", None)
+    _check_pro_qkv_rope(device, 4, widths, arith_mode, k_cache_mode)
+
+
+@pytest.mark.parametrize("device", [_ASCEND[1]], indirect=True)
+@pytest.mark.parametrize(
+    ("heads", "widths", "arith_mode", "k_cache_mode"),
+    [
+        (8, (32, 48, 48), "separate_fp32", "raw_k"),
+        (8, (32,), "separate_fp32", "raw_k"),
+        (8, (32, 48, 48), "fma_fp32", "normalized_k"),
+        (32, (32, 48, 48), "fma_fp32", "none"),
+    ],
+)
+def test_vidu_pro_eagle_v2_matches_reference(
+    device: torch.device,
+    heads: int,
+    widths: tuple[int, ...],
+    arith_mode: str,
+    k_cache_mode: str,
+) -> None:
+    from unittest.mock import patch
+
+    from vllm_omni.diffusion.layers.fused_qk_norm_rope import _get_pro_qkv_rope_v2
+
+    wrapper = _get_pro_qkv_rope_v2(device)
+    if wrapper is None:
+        pytest.skip("Requires Ascend 950 with matching MindIE-SD Eagle V2 wrapper and native plugin")
+    with patch("mindiesd.fused_ops.eagle_split_norm_rope_concat_v2", wraps=wrapper) as eagle_v2:
+        eagle_v2.__wrapped__ = wrapper
+        _check_pro_qkv_rope(device, heads, widths, arith_mode, k_cache_mode)
+        eagle_v2.assert_called_once()
+
+
+def _check_pro_qkv_rope(
+    device: torch.device, heads: int, widths: tuple[int, ...], arith_mode: str, k_cache_mode: str
+) -> None:
+    """Check random inputs and two BF16 rounding boundaries.
+
+    Token 0 normalizes to ones and separates FMA from separate multiply/add.
+    Token 1 puts the original Eagle V2 reciprocal standard deviation exactly
+    at a BF16 midpoint, one FP32 ULP below the Pro result on Ascend 950.
+    """
+    from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_pro_rmsnorm_grouped_rope
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_rotary
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import RMSNorm
+
+    generator = torch.Generator().manual_seed(123)
+    tokens, head_dim = 5, 128
+    qkv = torch.randn(tokens, heads * 3 * head_dim, generator=generator, dtype=torch.bfloat16)
+    qkv[0, : 2 * head_dim] = 1
+    boundary = qkv[1, : 2 * head_dim].view(2, head_dim)
+    boundary[:, :64], boundary[:, 64:] = 111 / 4096, 47 / 4096
+    qkv = qkv.to(device)
+    q_norm = RMSNorm(head_dim).to(device)
+    k_norm = RMSNorm(head_dim).to(device)
+    with torch.no_grad():
+        for norm in (q_norm, k_norm):
+            gain = torch.randn(head_dim, generator=generator, dtype=torch.bfloat16)
+            gain[0], gain[1], gain[16] = 0.08056640625, 1, 0.031494140625
+            norm.weight.copy_(gain.to(device))
+    half_width = sum(widths) // 2
+    angles = torch.randn(tokens, half_width, generator=generator, dtype=torch.float32)
+    cos, sin = angles.cos(), angles.sin()
+    cos[0, 0], sin[0, 0] = 0.5403022766113281, 0.8414709568023682
+    cos[1], sin[1] = 1, 0
+    cos, sin = cos.to(device), sin.to(device)
+
+    q, k, v, k_cache = fused_qkv_split_pro_rmsnorm_grouped_rope(
+        qkv.unflatten(-1, (heads, 3, head_dim)) if heads == 32 else qkv,
+        q_norm.weight,
+        k_norm.weight,
+        cos,
+        sin,
+        num_heads=heads,
+        head_dim=head_dim,
+        widths=widths,
+        arith_mode=arith_mode,
+        k_cache_mode=k_cache_mode,
+    )
+
+    q_ref, raw_k_ref, v_ref = (part.contiguous() for part in qkv.unflatten(-1, (heads, 3, head_dim)).unbind(-2))
+    phases = RotaryPhases(cos, sin, widths)
+    fused = arith_mode == "fma_fp32"
+    expected = 0.01708984375 if fused else 0.0169677734375
+    assert q[0, 0, 0].item() == k[0, 0, 0].item() == expected
+    k_norm_ref = k_norm(raw_k_ref)
+
+    def assert_same_bits(actual: torch.Tensor, reference: torch.Tensor) -> None:
+        assert actual.dtype == reference.dtype == torch.bfloat16
+        assert torch.equal(actual.cpu().contiguous().view(torch.int16), reference.cpu().contiguous().view(torch.int16))
+
+    assert_same_bits(q, apply_rotary(q_norm(q_ref), phases, fused=fused))
+    assert_same_bits(k, apply_rotary(k_norm_ref, phases, fused=fused))
+    assert_same_bits(v, v_ref)
+    if k_cache_mode == "none":
+        assert k_cache is None
+    else:
+        assert k_cache is not None
+        assert_same_bits(k_cache, raw_k_ref if k_cache_mode == "raw_k" else k_norm_ref)
+
+
+@_shared_devices
+def test_vidu_pro_fused_single_stream_rmsnorm_grouped_rope_and_ieee_counterexamples(
+    device: torch.device,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import math
+    import sys
+
+    from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_pro_rmsnorm_grouped_rope
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_rotary
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import RMSNorm
+
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", None)
+    generator = torch.Generator().manual_seed(77)
+    tokens, heads, head_dim = 6, 8, 128
+    packed = torch.randn(tokens, heads, 3, head_dim, generator=generator, dtype=torch.bfloat16).to(device)
+    k_view = packed[:, :, 1, :]
+    norm = RMSNorm(head_dim).to(device)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn(head_dim, generator=generator, dtype=torch.bfloat16).to(device))
+    angles = torch.randn(tokens, 64, generator=generator, dtype=torch.float32).to(device)
+    cos, sin = angles.cos(), angles.sin()
+    widths = (32, 48, 48)
+
+    out_with_norm = fused_pro_rmsnorm_grouped_rope(
+        k_view, norm.weight, cos, sin, widths=widths, arith_mode="separate_fp32"
+    )
+    ref_with_norm = apply_rotary(norm(k_view.contiguous()), RotaryPhases(cos, sin, widths), fused=False)
+    torch.testing.assert_close(out_with_norm.cpu(), ref_with_norm.cpu(), rtol=0, atol=0)
+
+    out_no_norm = fused_pro_rmsnorm_grouped_rope(k_view, None, cos, sin, widths=widths, arith_mode="fma_fp32")
+    ref_no_norm = apply_rotary(k_view.contiguous(), RotaryPhases(cos, sin, widths), fused=True)
+    torch.testing.assert_close(out_no_norm.cpu(), ref_no_norm.cpu(), rtol=0, atol=0)
+
+    probe = torch.zeros(1, 1, 128, dtype=torch.bfloat16, device=device)
+    probe[0, 0, 0] = 0.08056640625
+    probe[0, 0, 16] = 0.031494140625
+    c1 = torch.full((1, 16), math.cos(1.0), dtype=torch.float32, device=device)
+    s1 = torch.full((1, 16), math.sin(1.0), dtype=torch.float32, device=device)
+    sep_out = fused_pro_rmsnorm_grouped_rope(probe, None, c1, s1, widths=(32,), arith_mode="separate_fp32")
+    fma_out = fused_pro_rmsnorm_grouped_rope(probe, None, c1, s1, widths=(32,), arith_mode="fma_fp32")
+    assert sep_out[0, 0, 0].item() == pytest.approx(0.0169677734375, abs=0)
+    assert fma_out[0, 0, 0].item() == pytest.approx(0.01708984375, abs=0)
+
+    seg_probe = torch.zeros(1, 1, 128, dtype=torch.bfloat16, device=device)
+    seg_probe[0, 0, 0] = 1.0
+    seg_probe[0, 0, 64] = 1.0078125
+    seg_c = torch.full((1, 64), math.cos(1.0), dtype=torch.bfloat16, device=device)
+    seg_s = torch.full((1, 64), math.sin(1.0), dtype=torch.bfloat16, device=device)
+    seg_out = apply_rotary(seg_probe, RotaryPhases(seg_c, seg_s, (128,)), low_precision=True)
+    assert seg_out[0, 0, 0].item() == pytest.approx(-0.30859375, abs=0)
+
+
+@pytest.mark.cpu
+def test_vidu_pro_fused_rope_validation_and_empty_guard() -> None:
+    from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
+        fused_pro_rmsnorm_grouped_rope,
+        fused_qkv_split_pro_rmsnorm_grouped_rope,
+    )
+
+    w = torch.ones(128, dtype=torch.bfloat16)
+    cos0 = torch.empty(0, 64, dtype=torch.float32)
+    sin0 = torch.empty(0, 64, dtype=torch.float32)
+    empty_qkv = torch.empty(0, 8, 3, 128, dtype=torch.bfloat16)
+    eq, ek, ev, ekc = fused_qkv_split_pro_rmsnorm_grouped_rope(
+        empty_qkv,
+        w,
+        w,
+        cos0,
+        sin0,
+        num_heads=8,
+        head_dim=128,
+        widths=(32, 48, 48),
+        k_cache_mode="raw_k",
+    )
+    assert ekc is not None
+    assert eq.shape == ek.shape == ev.shape == ekc.shape == (0, 8, 128)
+    assert fused_pro_rmsnorm_grouped_rope(empty_qkv[:, :, 1, :], w, cos0, sin0, widths=(32, 48, 48)).shape == (
+        0,
+        8,
+        128,
+    )
+
+    with pytest.raises(ValueError, match="4D QKV"):
+        fused_qkv_split_pro_rmsnorm_grouped_rope(
+            empty_qkv, w, w, cos0, sin0, num_heads=32, head_dim=128, widths=(32, 48, 48)
+        )
+    with pytest.raises(ValueError, match="widths"):
+        fused_pro_rmsnorm_grouped_rope(empty_qkv[:, :, 1, :], w, cos0[:, :32], sin0[:, :32], widths=(32, 32))
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("heads", "widths", "arith_mode", "cache_mode", "expected_mode"),
+    [
+        (8, (32, 48, 48), "separate_fp32", "none", 0),
+        (8, (32, 48, 48), "separate_fp32", "raw_k", 1),
+        (8, (32,), "separate_fp32", "raw_k", 1),
+        (8, (32, 48, 48), "fma_fp32", "normalized_k", 2),
+        (32, (32, 48, 48), "fma_fp32", "none", 0),
+    ],
+)
+def test_vidu_pro_eagle_v2_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    heads: int,
+    widths: tuple[int, ...],
+    arith_mode: str,
+    cache_mode: str,
+    expected_mode: int,
+) -> None:
+    import sys
+    import types
+    from unittest.mock import Mock
+
+    import vllm_omni.diffusion.layers.fused_qk_norm_rope as mod
+    from vllm_omni.platforms import npu
+
+    packed = torch.randn(3, heads, 3, 128, dtype=torch.bfloat16)
+    qkv = packed.transpose(0, 1).contiguous().transpose(0, 1) if heads == 32 else packed.flatten(1)
+    wq, wk = torch.randn(128, 2, dtype=torch.bfloat16).unbind(-1)
+    cos, sin = torch.randn(3, sum(widths) // 2, 2).unbind(-1)
+    q, k, v = packed.unbind(-2)
+    outputs = (q, k, v, k.clone() if expected_mode else None)
+
+    def current_api(*args, rotary_dim=None, norm_bf16_gain=False, k_cache_mode=None, **kwargs):
+        return outputs
+
+    eagle_v2 = Mock(wraps=current_api)
+    eagle_v2.__wrapped__ = current_api
+    ops = types.SimpleNamespace(eagle_split_norm_rope_concat_v2=eagle_v2)
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", ops)
+    monkeypatch.setattr(torch.ops, "mindiesd", _native_pro_ops())
+    monkeypatch.setattr(npu, "is_a5", lambda device: True)
+    monkeypatch.setattr(mod, "_pro_rope_npu_supported", lambda *args: True)
+
+    result = mod.fused_qkv_split_pro_rmsnorm_grouped_rope(
+        qkv,
+        wq,
+        wk,
+        cos,
+        sin,
+        num_heads=heads,
+        head_dim=128,
+        widths=widths,
+        arith_mode=arith_mode,
+        k_cache_mode=cache_mode,
+    )
+    assert result is outputs
+    eagle_v2.assert_called_once()
+    args, kwargs = eagle_v2.call_args
+    for actual, expected in zip(args, (packed, wq, wk, cos, sin), strict=True):
+        assert actual.is_contiguous()
+        assert torch.equal(actual, expected)
+    assert kwargs == {
+        "split_sizes": None,
+        "norm_type": 3,
+        "rope_mode": 1,
+        "epsilon": 1e-6,
+        "output_bnsd": False,
+        "rotary_dim": list(widths),
+        "rope_fused": arith_mode == "fma_fp32",
+        "norm_bf16_gain": True,
+        "k_cache_mode": expected_mode,
+    }
+
+
+def _native_pro_ops(*, legacy: bool = False):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    names = ["rotary_dim", "norm_bf16_gain", "k_cache_mode"]
+    if legacy:
+        names.append("rope_sections")
+    schema = SimpleNamespace(arguments=[SimpleNamespace(name=name) for name in names])
+    op = SimpleNamespace(default=Mock(_schema=schema))
+    return SimpleNamespace(eagle_split_norm_rope_concat_v2=op)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("reason", ["non_a5", "missing_wrapper", "missing_plugin", "legacy_wrapper", "legacy_plugin"])
+def test_vidu_pro_eagle_v2_unavailable(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    import sys
+    import types
+
+    from vllm_omni.diffusion.layers.fused_qk_norm_rope import _get_pro_qkv_rope_v2
+    from vllm_omni.platforms import npu
+
+    def legacy(*, rotary_dim=None, rope_sections=None, norm_bf16_gain=False, k_cache_mode=None):
+        raise AssertionError("legacy Eagle V2 should not run")
+
+    def current(*, rotary_dim=None, norm_bf16_gain=False, k_cache_mode=None):
+        raise AssertionError("incompatible plugin should not run")
+
+    ops = types.SimpleNamespace(eagle_split_norm_rope_concat_v2=legacy if reason == "legacy_wrapper" else current)
+    monkeypatch.setattr(npu, "is_a5", lambda device: reason != "non_a5")
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", None if reason == "missing_wrapper" else ops)
+    native = (
+        types.SimpleNamespace() if reason == "missing_plugin" else _native_pro_ops(legacy=reason == "legacy_plugin")
+    )
+    monkeypatch.setattr(torch.ops, "mindiesd", native)
+    assert _get_pro_qkv_rope_v2(torch.device("cpu")) is None
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("widths", "with_norm", "packed_view", "mode"),
+    [
+        ((32, 48, 48), True, True, "separate_fp32"),
+        ((32, 48, 48), True, False, "separate_fp32"),
+        ((32,), True, False, "separate_fp32"),
+        ((32, 48, 48), False, False, "fma_fp32"),
+    ],
+)
+def test_vidu_pro_single_stream_npu_dispatch(
+    monkeypatch: pytest.MonkeyPatch, widths: tuple[int, ...], with_norm: bool, packed_view: bool, mode: str
+) -> None:
+    import sys
+    import types
+    from unittest.mock import Mock
+
+    import vllm_omni.diffusion.layers.fused_qk_norm_rope as mod
+
+    qkv = torch.randn(3, 16, 3, 128, dtype=torch.bfloat16)
+    key = qkv[:, :, 1, :]
+    if not packed_view:
+        key = key.contiguous()
+    weight = torch.ones(128, dtype=torch.bfloat16) if with_norm else None
+    cos = torch.ones(3, sum(widths) // 2, dtype=torch.float32)
+    sin = torch.zeros_like(cos)
+    output = torch.empty_like(key, memory_format=torch.contiguous_format)
+    single = Mock(return_value=output)
+    ops = types.SimpleNamespace(single_stream_pro_rmsnorm_grouped_rope=single)
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", ops)
+    monkeypatch.setattr(mod, "_pro_rope_npu_supported", lambda *_args, **_kwargs: True)
+
+    out = mod.fused_pro_rmsnorm_grouped_rope(key, weight, cos, sin, widths=widths, arith_mode=mode)
+    assert out is output
+    single.assert_called_once_with(key, weight, cos, sin, widths=list(widths), arith_mode=mode, epsilon=1e-6)
+    assert single.call_args.args[0] is key

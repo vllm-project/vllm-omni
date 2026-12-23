@@ -162,6 +162,24 @@ cached thought tokens or receiving incomplete image/CFG coverage is rejected
 before injection. Full recomputation can still drop thoughts. Standalone text
 requests and AR outputs without a completed CoT retain their template path.
 
+## Vidu-S3 Pro RoPE on Ascend
+
+On Ascend 950, the Avatar and Editing backbones use MindIE-SD Eagle V2
+for compatible BF16 QKV projections. Both the Python wrapper and the native
+operator must accept section widths through `rotary_dim`. Older builds with
+`rope_sections` fall back to the model implementation because their RMSNorm
+rounding can differ. Run `test_vidu_pro_eagle_v2_matches_reference` on the
+installed build to check Q, K, V and the cached keys.
+
+Avatar caches raw video and audio keys. Editing caches rotated sink keys
+and normalized rolling keys. An independent optional MindIE-SD entry point,
+`single_stream_pro_rmsnorm_grouped_rope`, handles history keys and the last
+Avatar layer's reference keys. Editing skips normalization for rolling keys.
+When the entry point is unavailable or the input layout is unsupported,
+the backbone applies the same operations through the existing rotary path.
+On CUDA and ROCm, Editing continues to normalize the target key in PyTorch
+before applying rotary embeddings, even when the step discards that key.
+
 ## Shared RMSNorm residual precision on NPU
 
 The shared `RMSNorm.forward_npu` uses `torch_npu.npu_add_rms_norm` when `x`

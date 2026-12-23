@@ -41,6 +41,9 @@ reduction (the per-stream fused path) keep the default.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import lru_cache
+
 import torch
 import torch.nn.functional as F
 from torch.library import Library
@@ -1536,6 +1539,252 @@ def fused_qkv_split_norm_rope(
     return q, k, v, q_raw, k_raw
 
 
+_PRO_ROPE_ARITH_MODES = ("separate_fp32", "fma_fp32")
+_PRO_ROPE_K_CACHE_MODES = {"none": 0, "raw_k": 1, "normalized_k": 2}
+_PRO_ROPE_NPU_SUPPORTED_WIDTHS = ((32, 48, 48), (32,))
+
+
+def _pro_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Pro RMSNorm: normalize in FP32, cast to input dtype, then multiply by gain."""
+    fp32 = x.float()
+    normalized = (fp32 * torch.rsqrt(fp32.square().mean(dim=-1, keepdim=True) + eps)).to(x.dtype)
+    return normalized * weight.to(x.dtype)
+
+
+def _validate_pro_rope_common(
+    tokens: int,
+    head_dim: int,
+    device: torch.device,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    widths: tuple[int, ...],
+    arith_mode: str,
+    weights: tuple[torch.Tensor | None, ...],
+) -> None:
+    if arith_mode not in _PRO_ROPE_ARITH_MODES:
+        raise ValueError(f"Unsupported arith_mode={arith_mode!r}; expected one of {_PRO_ROPE_ARITH_MODES}")
+    if len(widths) not in (1, 3) or any(w <= 0 or w % 2 != 0 for w in widths):
+        raise ValueError(f"widths must have 1 or 3 positive even entries, got {widths!r}")
+    rotary_dim = sum(widths)
+    if rotary_dim > head_dim:
+        raise ValueError(f"sum(widths)={rotary_dim} exceeds head_dim={head_dim}")
+    expected_phase = (tokens, rotary_dim // 2)
+    if cos.shape != expected_phase or sin.shape != expected_phase:
+        raise ValueError(f"Expected cos/sin shape {expected_phase}, got {tuple(cos.shape)} and {tuple(sin.shape)}")
+    if cos.dtype != torch.float32 or sin.dtype != torch.float32:
+        raise ValueError(f"Expected FP32 cos/sin, got {cos.dtype} and {sin.dtype}")
+    if cos.device != device or sin.device != device:
+        raise ValueError(f"cos/sin device ({cos.device}/{sin.device}) must match input device ({device})")
+    for w in weights:
+        if w is not None:
+            if w.shape != (head_dim,):
+                raise ValueError(f"Expected weight shape ({head_dim},), got {tuple(w.shape)}")
+            if w.device != device:
+                raise ValueError(f"weight device ({w.device}) must match input device ({device})")
+
+
+def _is_supported_pro_single_stream_layout(x: torch.Tensor) -> bool:
+    if x.is_contiguous():
+        return True
+    _, heads, head_dim = x.shape
+    return x.stride() == (3 * heads * head_dim, 3 * head_dim, 1)
+
+
+def _pro_rope_npu_supported(
+    x: torch.Tensor,
+    head_dim: int,
+    widths: tuple[int, ...],
+    weights: tuple[torch.Tensor | None, ...],
+) -> bool:
+    return (
+        current_omni_platform.is_npu()
+        and x.device.type == "npu"
+        and x.dtype == torch.bfloat16
+        and head_dim == 128
+        and widths in _PRO_ROPE_NPU_SUPPORTED_WIDTHS
+        and all(w is None or w.dtype == torch.bfloat16 for w in weights)
+    )
+
+
+@lru_cache(maxsize=1)
+def _supports_pro_qkv_v2(wrapper: Callable, native: torch._ops.OpOverload) -> bool:
+    """Require the list-valued rotary_dim API on both sides of the binding."""
+    from inspect import signature
+
+    params = signature(wrapper).parameters
+    if "rope_sections" in params or not {"rotary_dim", "norm_bf16_gain", "k_cache_mode"} <= params.keys():
+        return False
+    args = {arg.name for arg in native._schema.arguments}
+    return "rope_sections" not in args and {"rotary_dim", "norm_bf16_gain", "k_cache_mode"} <= args
+
+
+def _get_pro_qkv_rope_v2(
+    device: torch.device,
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]] | None:
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5(device):
+        return None
+    try:
+        from mindiesd.fused_ops import eagle_split_norm_rope_concat_v2
+    except ImportError:
+        return None
+
+    packet = getattr(torch.ops.mindiesd, "eagle_split_norm_rope_concat_v2", None)
+    native = getattr(packet, "default", None)
+    if native is None or not _supports_pro_qkv_v2(eagle_split_norm_rope_concat_v2, native):
+        return None
+    return eagle_split_norm_rope_concat_v2
+
+
+def fused_qkv_split_pro_rmsnorm_grouped_rope(
+    qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    num_heads: int,
+    head_dim: int,
+    widths: tuple[int, ...],
+    arith_mode: str = "separate_fp32",
+    k_cache_mode: str = "none",
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Split packed ``[T, H, 3, D]`` QKV and apply Pro RMSNorm + grouped RoPE.
+
+    Eligible Ascend 950 inputs use MindIE-SD Eagle V2 when available.
+    The operator must match the Pro FP32 rsqrt rounding before BF16 gain.
+    """
+    if k_cache_mode not in _PRO_ROPE_K_CACHE_MODES:
+        raise ValueError(f"Unsupported k_cache_mode={k_cache_mode!r}; expected one of {_PRO_ROPE_K_CACHE_MODES}")
+    if num_heads <= 0 or head_dim <= 0:
+        raise ValueError(f"num_heads and head_dim must be positive, got ({num_heads}, {head_dim})")
+
+    if qkv.ndim == 2:
+        if qkv.shape[-1] != num_heads * 3 * head_dim:
+            raise ValueError(f"Expected 2D QKV last dim {num_heads * 3 * head_dim}, got {qkv.shape[-1]}")
+        packed = qkv.unflatten(-1, (num_heads, 3, head_dim))
+    elif qkv.ndim == 4:
+        if qkv.shape[1:] != (num_heads, 3, head_dim):
+            raise ValueError(f"Expected 4D QKV shape [T, {num_heads}, 3, {head_dim}], got {tuple(qkv.shape)}")
+        packed = qkv
+    else:
+        raise ValueError(f"Expected 2D or 4D QKV tensor, got {tuple(qkv.shape)}")
+
+    _validate_pro_rope_common(
+        packed.shape[0], head_dim, packed.device, cos, sin, widths, arith_mode, (q_weight, k_weight)
+    )
+    if packed.shape[0] == 0:
+        empty = packed.new_empty((0, num_heads, head_dim))
+        return empty, empty.clone(), empty.clone(), (empty.clone() if k_cache_mode != "none" else None)
+
+    if (
+        _pro_rope_npu_supported(packed, head_dim, widths, (q_weight, k_weight))
+        and num_heads <= 128
+        and packed.numel() <= 2**31 - 1
+    ):
+        eagle_v2 = _get_pro_qkv_rope_v2(packed.device)
+        if eagle_v2 is not None:
+            return eagle_v2(
+                packed.contiguous(),
+                q_weight.contiguous(),
+                k_weight.contiguous(),
+                cos.contiguous(),
+                sin.contiguous(),
+                split_sizes=None,
+                norm_type=3,
+                rope_mode=1,
+                epsilon=eps,
+                output_bnsd=False,
+                rotary_dim=list(widths),
+                rope_fused=arith_mode == "fma_fp32",
+                norm_bf16_gain=True,
+                k_cache_mode=_PRO_ROPE_K_CACHE_MODES[k_cache_mode],
+            )
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_rotary
+
+    q, raw_k, v = (part.contiguous() for part in packed.unbind(-2))
+    del packed, qkv
+    phases = RotaryPhases(cos, sin, widths)
+    fused = arith_mode == "fma_fp32"
+
+    def rotate(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        if eps == 1e-6:
+            return apply_rotary(x, phases, norm_weight=weight, apply_norm=True, norm_bf16_gain=True, fused=fused)
+        return apply_rotary(_pro_rms_norm(x, weight, eps), phases, fused=fused)
+
+    q_out = rotate(q, q_weight)
+    del q
+    if k_cache_mode == "normalized_k":
+        k_cache = _pro_rms_norm(raw_k, k_weight, eps)
+        k_out = apply_rotary(k_cache, phases, fused=fused)
+    else:
+        k_cache = raw_k if k_cache_mode == "raw_k" else None
+        k_out = rotate(raw_k, k_weight)
+    return q_out, k_out, v, k_cache
+
+
+def fused_pro_rmsnorm_grouped_rope(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    widths: tuple[int, ...],
+    arith_mode: str = "separate_fp32",
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Apply optional Pro RMSNorm + grouped RoPE to a single ``[T, H, D]`` stream.
+
+    When ``weight`` is ``None``, RMSNorm is skipped completely (used by Editing
+    rolling history K which is already normalized). On Ascend NPU, dispatches to
+    ``mindiesd.fused_ops.single_stream_pro_rmsnorm_grouped_rope`` when available
+    and supported by the v1 contract.
+    """
+    if x.ndim != 3:
+        raise ValueError(f"Expected 3D tensor [T, H, D], got {tuple(x.shape)}")
+    head_dim = x.shape[-1]
+    _validate_pro_rope_common(x.shape[0], head_dim, x.device, cos, sin, widths, arith_mode, (weight,))
+    if x.shape[0] == 0:
+        return x.new_empty(x.shape)
+
+    if _pro_rope_npu_supported(x, head_dim, widths, (weight,)) and _is_supported_pro_single_stream_layout(x):
+        from importlib import import_module
+
+        try:
+            ops = import_module("mindiesd.fused_ops")
+        except ImportError:
+            ops = None
+        single_stream = getattr(ops, "single_stream_pro_rmsnorm_grouped_rope", None)
+        if single_stream is not None:
+            return single_stream(
+                x,
+                None if weight is None else weight.contiguous(),
+                cos.contiguous(),
+                sin.contiguous(),
+                widths=list(widths),
+                arith_mode=arith_mode,
+                epsilon=eps,
+            )
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_rotary
+
+    x_in = x.contiguous()
+    if weight is not None and eps != 1e-6:
+        x_in = _pro_rms_norm(x_in, weight, eps)
+        weight = None
+    return apply_rotary(
+        x_in,
+        RotaryPhases(cos, sin, widths),
+        norm_weight=weight,
+        apply_norm=weight is not None,
+        norm_bf16_gain=weight is not None,
+        fused=arith_mode == "fma_fp32",
+    )
+
+
 # ``joint_attention_kwargs`` key under which a model forward hands the packed
 # table of the current forward to its attention sites.
 QK_NORM_ROPE_TABLE_KEY = "qk_norm_rope_table"
@@ -1543,9 +1792,11 @@ QK_NORM_ROPE_TABLE_KEY = "qk_norm_rope_table"
 __all__ = [
     "QK_NORM_ROPE_TABLE_KEY",
     "fused_joint_qkv_norm_rope",
+    "fused_pro_rmsnorm_grouped_rope",
     "fused_qk_norm_rope",
     "fused_qk_norm_rope_available",
     "fused_qk_norm_rope_min_tokens",
     "fused_qkv_split_norm_rope",
+    "fused_qkv_split_pro_rmsnorm_grouped_rope",
     "pack_qk_norm_rope_table",
 ]
