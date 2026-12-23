@@ -796,8 +796,9 @@ def test_pending_generation_holds_input_until_the_last_execution():
         step = scheduler.schedule()
         assert step.num_scheduled_tokens == {"sentence": 1}
         request.num_computed_tokens = request.num_in_flight_tokens = 1
-        assert not scheduler.schedule().num_scheduled_tokens
-        assert not scheduler.input_coordinator.pending_chunk_registrations
+        in_flight_step = scheduler.schedule()
+        assert not in_flight_step.num_scheduled_tokens
+        assert not in_flight_step.pending_input_registrations
         output = _make_runner_output()
         output.req_ids = ["sentence"]
         output.sampled_token_ids = [[]]
@@ -805,9 +806,11 @@ def test_pending_generation_holds_input_until_the_last_execution():
         scheduler.update_from_output(step, output)
         assert request.num_computed_tokens == (0 if pending else 1)
         assert ("sentence" in _ready_chunk_ids(scheduler)) is pending
-    assert not scheduler.schedule().num_scheduled_tokens
-    [handle] = scheduler.input_coordinator.pending_chunk_registrations
+    idle_step = scheduler.schedule()
+    assert not idle_step.num_scheduled_tokens
+    [handle] = idle_step.pending_input_registrations
     assert handle.request_id == "sentence"
+    assert not scheduler.input_coordinator.pending_chunk_registrations
 
 
 def test_pending_generation_completion_preserves_next_chunk_and_clears_stale_hold():
@@ -865,8 +868,10 @@ def test_pending_generation_completion_preserves_next_chunk_and_clears_stale_hol
     stale_output.sampled_token_ids = [[]]
     scheduler.update_from_output(stale_step, stale_output)
     assert "stale" not in scheduler.input_coordinator.in_flight_pending_generation_req_ids
-    assert not scheduler.schedule().num_scheduled_tokens
-    assert any(h.request_id == "stale" for h in scheduler.input_coordinator.pending_chunk_registrations)
+    next_step = scheduler.schedule()
+    assert not next_step.num_scheduled_tokens
+    assert any(h.request_id == "stale" for h in next_step.pending_input_registrations)
+    assert not scheduler.input_coordinator.pending_chunk_registrations
 
 
 def test_pending_generation_stateless_chunks_keep_running_slot_and_do_not_oversubscribe():
@@ -927,4 +932,5 @@ def test_pending_generation_stateless_chunks_keep_running_slot_and_do_not_oversu
     step3 = scheduler.schedule()
     assert step3.num_scheduled_tokens == {"r1": 1}
     assert [req.req_id for req in step3.scheduled_new_reqs] == ["r1"]
-    assert any(h.request_id == "r0" for h in scheduler.input_coordinator.pending_chunk_registrations)
+    assert any(h.request_id == "r0" for h in step3.pending_input_registrations)
+    assert not scheduler.input_coordinator.pending_chunk_registrations

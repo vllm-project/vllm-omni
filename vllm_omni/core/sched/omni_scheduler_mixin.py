@@ -966,9 +966,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             if input_coordinator is None:
                 pending_input_registrations = []
             elif input_coordinator.streams_chunks:
-                pending_input_registrations = input_coordinator.pending_chunk_registrations
+                pending_input_registrations = list(input_coordinator.pending_chunk_registrations)
+                input_coordinator.pending_chunk_registrations = []
             else:
-                pending_input_registrations = input_coordinator.pending_input_registrations
+                pending_input_registrations = list(input_coordinator.pending_input_registrations)
+                input_coordinator.pending_input_registrations = []
         if data_plane_terminal_req_ids is None:
             pending_terminal: set[str] = getattr(self, "_pending_data_plane_terminal_req_ids", set())
             data_plane_terminal_req_ids = set(pending_terminal)

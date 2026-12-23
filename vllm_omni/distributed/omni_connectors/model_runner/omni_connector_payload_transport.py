@@ -2144,9 +2144,21 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._on_permanent_send_failure(raw_req_id)
                 self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(exc))
                 return 0
-            # Fallback for stateless/pre-validated batch hooks that raise before
-            # mutating sibling state. Stateful batch hooks must return per-item
-            # OmniClientError entries so healthy siblings are never replayed.
+            if not getattr(batch_func, "supports_per_item_error_retry", False):
+                logger.error(
+                    "batch custom_process_stage_input_func %s raised OmniClientError across %d requests "
+                    "without supports_per_item_error_retry=True; return per-item OmniClientError entries "
+                    "to isolate failing requests without replaying stateful siblings: %s",
+                    batch_func,
+                    len(entries),
+                    exc,
+                )
+                if propagate_errors:
+                    raise
+                return 0
+            # Explicit opt-in fallback for stateless/pre-validated batch hooks
+            # that raise before mutating sibling state. Stateful batch hooks
+            # must return per-item OmniClientError entries instead.
             built = []
             for request, pooling_output, req_finished in zip(requests, pooling_outputs, is_finished):
                 raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)

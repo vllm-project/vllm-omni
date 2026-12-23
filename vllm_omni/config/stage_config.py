@@ -1773,7 +1773,11 @@ def validate_stage_runner_overrides(stage_id: int, overrides: Mapping[str, Any])
 
 
 def resolve_stage_runner_args(
-    deploy: DeployConfig, ps: StagePipelineConfig, stage: StageDeployConfig | None = None
+    deploy: DeployConfig,
+    ps: StagePipelineConfig,
+    stage: StageDeployConfig | None = None,
+    *,
+    has_downstream_stages: bool = False,
 ) -> dict[str, bool]:
     """Resolve the stage's runner and transport capabilities for both config projections."""
     if ps.unsupported_runner_reason:
@@ -1781,6 +1785,19 @@ def resolve_stage_runner_args(
     use_mrv2 = ps.execution_type is not StageExecutionType.DIFFUSION
     streaming = use_mrv2 and resolve_stage_async_chunk(deploy, stage)
     validate_native_mrv2_session(deploy, ps, streaming=streaming)
+    if (
+        use_mrv2
+        and not streaming
+        and not ps.supports_native_mrv2_data_plane
+        and (
+            (has_downstream_stages and ps.custom_process_next_stage_input_func)
+            or (bool(ps.input_sources) and ps.requires_full_payload_input)
+        )
+    ):
+        raise ValueError(
+            f"stage {ps.stage_id} ({ps.model_stage}): non-streaming worker connector transport "
+            "requires supports_native_mrv2_data_plane=True (or enable async_chunk: true)"
+        )
     return {
         "use_v2_model_runner": use_mrv2,
         "supports_native_mrv2_data_plane": streaming or ps.supports_native_mrv2_data_plane,
@@ -1927,7 +1944,14 @@ def _build_engine_args(
     # silently veto or force it per stage.
     if ds is not None:
         validate_stage_runner_overrides(ps.stage_id, ds.engine_extras)
-    engine_args.update(resolve_stage_runner_args(deploy, ps, ds))
+    engine_args.update(
+        resolve_stage_runner_args(
+            deploy,
+            ps,
+            ds,
+            has_downstream_stages=bool(engine_args["has_downstream_stages"]),
+        )
+    )
     engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
     engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
     if ps.omni_kv_config:

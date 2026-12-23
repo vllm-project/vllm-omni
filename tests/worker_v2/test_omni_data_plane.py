@@ -48,6 +48,8 @@ def _bare_plane(*, delivery_timeout_s=1.0, shutdown_timeout_s=1.0):
         _native_requests={},
         _native_output_lock=threading.RLock(),
         _native_send_lock=threading.Lock(),
+        _native_state_lock=threading.Lock(),
+        _native_failed_send_req_ids=set(),
         _native_output_error=None,
         _native_output_error_lock=threading.Lock(),
         _native_output_closed=False,
@@ -2080,6 +2082,7 @@ def test_send_chunks_batch_func_isolates_omni_client_error_per_request():
             out.append({"codes": {"audio": torch.tensor([1])}, "meta": {"finished": False}})
         return out
 
+    batch_builder.supports_per_item_error_retry = True  # type: ignore[attr-defined]
     plane._custom_process_batch_func = batch_builder
     plane._omni_connector = SimpleNamespace(config={})
     failures: list[OmniConnectorOutput] = []
@@ -2336,3 +2339,183 @@ def test_register_request_updates_resumable_session_final_non_resumable_segment(
     assert enqueued[0]["meta"]["resumable"] is False
     assert "req-final-seg" not in plane._native_requests
     assert "req-final-seg" not in plane._uncommitted_payloads
+
+
+@pytest.mark.parametrize("action", ["abort", "terminal"])
+def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_terminal(action):
+    from vllm_omni.errors import OmniClientError
+
+    plane = _real_cleanup_plane()
+    plane._omni_connector = SimpleNamespace(config={})
+    plane._custom_process_batch_func = None
+    in_send = threading.Event()
+    caller_holding_output_lock = threading.Event()
+    release_error = threading.Event()
+    failures: list[OmniConnectorOutput] = []
+    plane._omni_connector_output_sink = failures.append
+    published: list[tuple[str, bool]] = []
+
+    def processor(transfer_manager, pooling_output, request, is_finished=False):
+        del transfer_manager, pooling_output
+        if request.request_id == "bad":
+            in_send.set()
+            assert release_error.wait(timeout=3)
+            raise OmniClientError("invalid chunk payload")
+        return {"codes": {"audio": torch.tensor([1])}, "meta": {"finished": bool(is_finished)}}
+
+    def enqueue(snapshot, payload, **kw):
+        del payload, kw
+        published.append((snapshot.request_id, snapshot.is_finished()))
+        return True, None
+
+    plane._custom_process_func = processor
+    plane._enqueue_chunk_payload = enqueue
+
+    orig_send_chunk_entries = plane._send_chunk_entries
+
+    def traced_send_chunk_entries(entries, *, send_lock_held=False):
+        if not send_lock_held and any(req.request_id == "other" for req, _ in entries):
+            # Reached from abort_requests/request_terminal while holding
+            # _native_output_lock right before acquiring _native_send_lock.
+            caller_holding_output_lock.set()
+        return orig_send_chunk_entries(entries, send_lock_held=send_lock_held)
+
+    plane._send_chunk_entries = traced_send_chunk_entries
+
+    bad_req = _new_request("bad", "ext-bad")
+    bad_req.resumable = False
+    bad_req.client_index = 1
+    other_req = _new_request("other", "ext-other")
+    other_req.resumable = False
+    plane.register_request(bad_req)
+    plane.register_request(other_req)
+    plane.reserve_outputs(["bad"])
+
+    errors: list[BaseException] = []
+
+    def run_complete():
+        try:
+            plane.complete_outputs(
+                req_ids=["bad"],
+                inter_stage_outputs=[{"codes.audio": torch.tensor([1])}],
+                sampled_token_ids=[[21]],
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    def run_concurrent_action():
+        try:
+            if action == "abort":
+                plane.abort_requests({"other"})
+            else:
+                plane.request_terminal({"other"})
+        except BaseException as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=run_complete)
+    t2 = threading.Thread(target=run_concurrent_action)
+    t1.start()
+    try:
+        assert in_send.wait(timeout=3)
+        t2.start()
+        assert caller_holding_output_lock.wait(timeout=3)
+        # Allow thread 2 to enter _native_send_lock.acquire() while still holding _native_output_lock.
+        time.sleep(0.02)
+        release_error.set()
+    finally:
+        release_error.set()
+        t1.join(timeout=3)
+        t2.join(timeout=3)
+
+    assert not t1.is_alive(), "complete_outputs deadlocked with concurrent output-lock caller"
+    assert not t2.is_alive(), f"{action} deadlocked with complete_outputs"
+    assert errors == []
+    assert plane._native_requests["bad"].skip_chunk_send is True
+    assert "other" not in plane._native_requests
+    assert published == [("other", True)]
+    assert len(failures) == 1
+    assert failures[0].permanent_send_failures["bad"][0] == 1
+    assert "invalid chunk payload" in failures[0].permanent_send_failures["bad"][1]
+
+
+def test_send_chunks_batch_func_raising_omni_client_error_does_not_replay_without_opt_in():
+    from vllm_omni.errors import OmniClientError
+
+    plane = _real_cleanup_plane()
+    good_calls = 0
+
+    def stateful_raising_batch_builder(*, transfer_manager, pooling_outputs, requests, is_finished):
+        nonlocal good_calls
+        del pooling_outputs, is_finished
+        out = []
+        for req in requests:
+            if req.request_id == "good":
+                good_calls += 1
+                transfer_manager.code_prompt_token_ids[req.external_req_id].append([good_calls])
+                out.append({"codes": {"audio": torch.tensor([good_calls])}, "meta": {"finished": False}})
+            else:
+                raise OmniClientError("raised from stateful batch")
+        return out
+
+    plane._custom_process_batch_func = stateful_raising_batch_builder
+    plane._omni_connector = SimpleNamespace(config={})
+
+    good_req = _new_request("good", "ext-good")
+    good_req.resumable = False
+    bad_req = _new_request("bad", "ext-bad")
+    bad_req.resumable = False
+    plane.register_request(good_req)
+    plane.register_request(bad_req)
+
+    good_snap = plane._native_requests["good"].snapshot(include_token_history=False)
+    bad_snap = plane._native_requests["bad"].snapshot(include_token_history=False)
+
+    with pytest.raises(OmniClientError, match="raised from stateful batch"):
+        plane.send_chunks([(good_snap, None), (bad_snap, None)], propagate_errors=True)
+
+    # Healthy sibling must NOT be replayed once the batch hook raised without explicit opt-in.
+    assert good_calls == 1
+    assert plane.code_prompt_token_ids["ext-good"] == [[1]]
+
+    # Non-propagating callers return 0 without replaying either.
+    assert plane.send_chunks([(good_snap, None), (bad_snap, None)], propagate_errors=False) == 0
+    assert good_calls == 2
+
+
+def test_get_processor_request_state_synchronizes_with_deferred_cleanup():
+    plane = _real_cleanup_plane()
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def register_worker():
+        try:
+            for i in range(200):
+                state = plane.get_processor_request_state(f"_dyn_state_{i}")
+                state["ext-key"] = i
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            stop.set()
+
+    def cleanup_worker():
+        try:
+            while not stop.is_set():
+                with plane._lock:
+                    plane._clear_send_state_key("ext-key")
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_reg = threading.Thread(target=register_worker)
+    t_clean = threading.Thread(target=cleanup_worker)
+    t_clean.start()
+    t_reg.start()
+    t_reg.join(timeout=5)
+    t_clean.join(timeout=5)
+
+    assert not t_reg.is_alive()
+    assert not t_clean.is_alive()
+    assert errors == []
+    with plane._lock:
+        plane._clear_send_state_key("ext-key")
+    for i in range(200):
+        assert "ext-key" not in getattr(plane, f"_dyn_state_{i}")

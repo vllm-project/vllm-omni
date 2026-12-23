@@ -138,6 +138,11 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         self._native_requests: dict[str, _NativeRequestState] = {}
         self._native_output_lock = threading.RLock()
         self._native_send_lock = threading.Lock()
+        # Leaf lock (never nests any other lock) synchronizing _native_requests
+        # membership and permanent-send-failure flags across _native_output_lock
+        # and _native_send_lock without lock-order inversion.
+        self._native_state_lock = threading.Lock()
+        self._native_failed_send_req_ids: set[str] = set()
         self._native_outputs_in_flight: dict[str, int] = defaultdict(int)
         self._native_terminal_pending: set[str] = set()
         # External ids released by the orchestrator while still live here.
@@ -421,22 +426,43 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 and not isinstance(stage_id, bool)
                 and final_stage <= stage_id
             )
-            self._native_requests[req_id] = _NativeRequestState(
-                request_id=req_id,
-                external_req_id=external_req_id,
-                skip_chunk_send=self._async_chunk and ends_here and not returns_stage_payload(info),
-                prompt_token_ids=list(getattr(request_data, "prompt_token_ids", None) or []),
-                additional_information=info,
-                model_intermediate_buffer=getattr(request_data, "model_intermediate_buffer", None),
-                sampling_params=getattr(request_data, "sampling_params", None),
-                num_computed_tokens=int(getattr(request_data, "num_computed_tokens", 0) or 0),
-                resumable=request_resumable,
-                segment_generation=segment_generation,
-                client_index=int(getattr(request_data, "client_index", 0) or 0),
-            )
+            with self._state_lock():
+                skip_chunk_send = (
+                    self._async_chunk and ends_here and not returns_stage_payload(info)
+                ) or req_id in self._failed_send_req_ids()
+                self._native_requests[req_id] = _NativeRequestState(
+                    request_id=req_id,
+                    external_req_id=external_req_id,
+                    skip_chunk_send=skip_chunk_send,
+                    prompt_token_ids=list(getattr(request_data, "prompt_token_ids", None) or []),
+                    additional_information=info,
+                    model_intermediate_buffer=getattr(request_data, "model_intermediate_buffer", None),
+                    sampling_params=getattr(request_data, "sampling_params", None),
+                    num_computed_tokens=int(getattr(request_data, "num_computed_tokens", 0) or 0),
+                    resumable=request_resumable,
+                    segment_generation=segment_generation,
+                    client_index=int(getattr(request_data, "client_index", 0) or 0),
+                )
+
+    def _state_lock(self) -> threading.Lock:
+        lock = getattr(self, "_native_state_lock", None)
+        if lock is None:
+            lock = self._native_state_lock = threading.Lock()
+        return lock
+
+    def _failed_send_req_ids(self) -> set[str]:
+        failed = getattr(self, "_native_failed_send_req_ids", None)
+        if failed is None:
+            failed = self._native_failed_send_req_ids = set()
+        return failed
 
     def _on_permanent_send_failure(self, req_id: str) -> None:
-        with self._native_output_lock:
+        # Never acquire _native_output_lock here: complete_outputs() holds
+        # _native_send_lock without _native_output_lock, while emit_chunks(),
+        # abort_requests(), request_terminal(), and commit_resumable_outputs()
+        # acquire _native_output_lock -> _native_send_lock.
+        with self._state_lock():
+            self._failed_send_req_ids().add(req_id)
             state = self._native_requests.get(req_id)
             if state is not None:
                 state.skip_chunk_send = True
@@ -488,7 +514,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     perf_chunk=perf_chunk,
                 )
                 snapshot.is_segment_finished = commit.segment_finished
-                if not state.skip_chunk_send:
+                with self._state_lock():
+                    skip_send = state.skip_chunk_send
+                if not skip_send:
                     self._send_chunk_entries([(snapshot, unflatten_payload(payload) if payload is not None else None)])
                 if commit.segment_finished:
                     ext_id = state.external_req_id
@@ -553,12 +581,14 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     if handle is not None:
                         # A prewarmed receiver may have received only a
                         # terminal marker, without ever getting a GPU slot.
-                        self._native_requests[req_id] = _NativeRequestState(
-                            request_id=req_id,
-                            external_req_id=handle.external_req_id or req_id,
-                            prompt_token_ids=[],
-                            client_index=int(getattr(handle, "client_index", 0) or 0),
-                        )
+                        with self._state_lock():
+                            self._native_requests[req_id] = _NativeRequestState(
+                                request_id=req_id,
+                                external_req_id=handle.external_req_id or req_id,
+                                prompt_token_ids=[],
+                                skip_chunk_send=req_id in self._failed_send_req_ids(),
+                                client_index=int(getattr(handle, "client_index", 0) or 0),
+                            )
             self._native_terminal_pending.update(req_id for req_id in req_ids if req_id in self._native_requests)
             return self._emit_ready_terminals()
 
@@ -840,7 +870,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
             if state is None:
                 continue
             state.finished = req_id in terminal_req_ids
-            if state.skip_chunk_send:
+            with self._state_lock():
+                skip_send = state.skip_chunk_send
+            if skip_send:
                 if state.finished:
                     finished_req_ids.append(req_id)
                 continue
@@ -928,7 +960,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
 
     def _cleanup_finished_entries(self, finished_req_ids: list[str]) -> None:
         for req_id in finished_req_ids:
-            state = self._native_requests.pop(req_id, None)
+            with self._state_lock():
+                state = self._native_requests.pop(req_id, None)
+                self._failed_send_req_ids().discard(req_id)
             self._uncommitted_payloads.pop(req_id, None)
             getattr(self, "_uncommitted_perf_chunks", {}).pop(req_id, None)
             self._paused_chunk_receivers.discard(req_id)

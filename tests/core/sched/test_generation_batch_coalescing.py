@@ -77,6 +77,23 @@ def test_idle_wait_without_arrivals_is_bounded(monkeypatch):
     assert clock[0] == pytest.approx(10.012)
 
 
+def test_idle_wait_engages_immediately_after_registration_step_drains_handles(monkeypatch):
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    s, clock = scheduler(monkeypatch)
+    s._generation_coalescing_policy = "idle_wait"
+    s.input_coordinator.pending_chunk_registrations = [OmniChunkRecvHandle(request_id="0", external_req_id="0")]
+
+    wrapped = s._wrap_omni_scheduler_output(SchedulerOutput.make_empty())
+    assert [handle.request_id for handle in wrapped.pending_input_registrations] == ["0"]
+    assert s.input_coordinator.pending_chunk_registrations == []
+
+    # Immediately on the next tick, idle_wait must engage rather than spinning an extra empty step.
+    assert s._drain_omni_connector_outputs() == []
+    assert clock[0] == pytest.approx(10.012)
+    assert s._omni_connector_output_inbox.waits == pytest.approx([0.012])
+
+
 def notification(*ids, terminal=()):
     return OmniConnectorOutput(chunk_ready_req_ids=set(ids), chunk_finished_req_ids=set(terminal))
 

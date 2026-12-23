@@ -4192,6 +4192,20 @@ class TestPlatformOverrides:
         config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
         assert all(stage.model_config.supports_native_mrv2_data_plane for stage in config.stage_configs)
 
+    def test_non_streaming_mrv2_connected_stage_without_native_data_plane_is_rejected(self):
+        miso = resolve_pipeline_config("miso_tts")
+        non_streaming = DeployConfig(async_chunk=False)
+        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
+            merge_pipeline_deploy(miso, non_streaming)
+        with pytest.raises(ValueError, match="non-streaming worker connector transport requires"):
+            VllmOmniConfig.from_pipeline_config(miso, user_deploy_config=non_streaming)
+
+        # Single-stage pipelines without downstream consumers remain valid without native data plane.
+        thinker_only = resolve_pipeline_config("qwen2_5_omni_thinker_only")
+        stages = merge_pipeline_deploy(thinker_only, non_streaming)
+        assert len(stages) == 1
+        assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is False
+
     @pytest.mark.parametrize(
         "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
     )

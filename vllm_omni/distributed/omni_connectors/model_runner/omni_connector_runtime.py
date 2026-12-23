@@ -10,6 +10,7 @@ import os
 import threading
 from collections import defaultdict, deque
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -374,14 +375,16 @@ class _OmniConnectorRuntimeMixin:
 
     def get_processor_request_state(self, attr_name: str) -> dict[str, Any]:
         """Return a processor-owned per-request state dict cleaned up on finish."""
-        state = getattr(self, attr_name, None)
-        if state is None:
-            state = {}
-            setattr(self, attr_name, state)
-        registered = getattr(self, "_processor_request_state_attrs", None)
-        if registered is not None:
-            registered.add(attr_name)
-        return state
+        lock = getattr(self, "_lock", None)
+        with lock if lock is not None else nullcontext():
+            state = getattr(self, attr_name, None)
+            if state is None:
+                state = {}
+                setattr(self, attr_name, state)
+            registered = getattr(self, "_processor_request_state_attrs", None)
+            if registered is not None:
+                registered.add(attr_name)
+            return state
 
     def _clear_send_state_key(self, key: str) -> None:
         """Drop per-request send-side buffers and registered processor state for *key*."""
@@ -391,7 +394,7 @@ class _OmniConnectorRuntimeMixin:
         self._cached_ic.pop(key, None)
         self._ramp_chunk_count.pop(key, None)
         self._adaptive_states.pop(key, None)
-        for attr_name in getattr(self, "_processor_request_state_attrs", ()):
+        for attr_name in tuple(getattr(self, "_processor_request_state_attrs", ())):
             state = getattr(self, attr_name, None)
             if isinstance(state, dict):
                 state.pop(key, None)
