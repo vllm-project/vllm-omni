@@ -232,7 +232,7 @@ def test_preencoded_mp4_trims_frames_and_audio(monkeypatch):
             return self
 
         owns_chunk_output = True
-        decode_dtype = torch.float32
+        decode_dtype = torch.float16
         chunk_value_range = (0.0, 1.0)
 
         def is_distributed_enabled(self):
