@@ -38,7 +38,7 @@ from vllm_omni.entrypoints.openai.api_server import (
     omni_run_server,
     run_omni_api_server_worker_proc,
 )
-from vllm_omni.entrypoints.utils import parse_stage_overrides, prepare_stage_config_inputs
+from vllm_omni.entrypoints.utils import mark_serve_cli_args, parse_stage_overrides, prepare_stage_config_inputs
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
 
 if TYPE_CHECKING:
@@ -73,7 +73,7 @@ _WATERMARK_CONFIG_HELP = f"JSON watermark configuration. Example: {WATERMARK_CON
 def _parse_stage_overrides(value: str) -> dict[str, dict[str, Any]]:
     """Adapt shared stage-override validation to argparse's error type."""
     try:
-        parsed = parse_stage_overrides(value)
+        parsed = parse_stage_overrides(value, filter_deploy_fields=False)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
     if parsed is None:
@@ -171,6 +171,7 @@ class OmniServeCommand(CLISubcommand):
 
     @staticmethod
     def cmd(args: TrackingNamespace) -> None:
+        mark_serve_cli_args(args)
         if not os.environ.get("VLLM_DISABLE_LOG_LOGO"):
             os.environ["VLLM_DISABLE_LOG_LOGO"] = "1"
             log_logo()
@@ -178,6 +179,11 @@ class OmniServeCommand(CLISubcommand):
         # If model is specified in CLI (as positional arg), it takes precedence
         if hasattr(args, "model_tag") and args.model_tag is not None:
             args.model = args.model_tag
+
+        # Argument converters can run more than once in the tracking parser.
+        # Filter and warn once before any API workers receive the overrides.
+        if (stage_overrides := getattr(args, "stage_overrides", None)) is not None:
+            args.stage_overrides = parse_stage_overrides(stage_overrides)
 
         if getattr(args, "no_guardrails", False):
             existing = getattr(args, "model_config", None)
@@ -197,6 +203,12 @@ class OmniServeCommand(CLISubcommand):
             uvloop.run(omni_run_server(args))
 
     def validate(self, args: argparse.Namespace) -> None:
+        idle_timeout = getattr(args, "idle_sleep_timeout", None)
+        if idle_timeout is not None:
+            if not math.isfinite(idle_timeout) or idle_timeout <= 0:
+                raise ValueError("--idle-sleep-timeout must be finite and positive")
+            if args.headless or args.stage_id is not None or (getattr(args, "api_server_count", None) or 1) != 1:
+                raise ValueError("--idle-sleep-timeout requires one frontend with the full local pipeline")
         # Only the head owns stage-metric collection; API statistics default on.
         if (
             not bool(getattr(args, "headless", False))
@@ -207,8 +219,16 @@ class OmniServeCommand(CLISubcommand):
                 "--no-collect-stage-metrics requires --disable-log-stats when statistics logging is enabled"
             )
 
-        if args.stage_id is not None and (args.omni_master_address is None or args.omni_master_port is None):
-            raise ValueError("--stage-id requires both --omni-master-address and --omni-master-port to be set")
+        # Without a master, --stage-id N serves only stage N with the frontend,
+        # which should only be used for Run requests. A master must be set for
+        # remote stages and extra local replicas.
+        has_master = args.omni_master_address is not None and args.omni_master_port is not None
+        needs_master = is_frontend_only(args.stage_id) or args.omni_dp_size_local != 1
+        if args.stage_id is not None and needs_master and not has_master:
+            raise ValueError(
+                "--stage-id none or --omni-dp-size-local != 1 require --omni-master-address and "
+                "--omni-master-port to be set"
+            )
         if args.headless and is_frontend_only(args.stage_id):
             raise ValueError("--stage-id none cannot be used with --headless")
 
@@ -356,8 +376,11 @@ class OmniServeCommand(CLISubcommand):
         from vllm_omni.diffusion.utils.hf_utils import is_diffusion_model
 
         model = getattr(args, "model_tag", None) or getattr(args, "model", None)
+        revision = getattr(args, "revision", None)
         native_single_file = resolve_native_single_file(getattr(args, "model_class_name", None))
-        if model and ((native_single_file is not None and os.path.isfile(model)) or is_diffusion_model(model)):
+        if model and (
+            (native_single_file is not None and os.path.isfile(model)) or is_diffusion_model(model, revision=revision)
+        ):
             if api_server_count is not None and api_server_count > 1:
                 raise ValueError("--api-server-count > 1 is not supported for diffusion models")
             logger.info("Detected diffusion model: %s", model)
@@ -388,6 +411,29 @@ class OmniServeCommand(CLISubcommand):
             action="store_true",
             help="Enable vLLM-Omni mode for multi-modal and diffusion models",
         )
+        omni_config_group.add_argument(
+            "--disable-websocket-compression",
+            action="store_true",
+            default=False,
+            help="Disable per-message deflate for all WebSocket routes on this server. "
+            "Useful for already-compressed video streams, including browser clients.",
+        )
+        omni_config_group.add_argument(
+            "--video-output-warmup",
+            type=str,
+            default=None,
+            metavar="REQUEST_JSON",
+            help="Run a streaming video session.start JSON file before HTTP startup. "
+            "Requires explicit num_frames and no playback pacing. Disabled when omitted.",
+        )
+        omni_config_group.add_argument(
+            "--video-output-warmup-timeout",
+            type=float,
+            default=180.0,
+            metavar="SECONDS",
+            help="Generation/encoding deadline for --video-output-warmup (default: 180 seconds). "
+            "A failure or timeout aborts server startup.",
+        )
         serve_parser.maybe_override_argument(
             omni_config_group,
             "--watermark-config",
@@ -396,6 +442,13 @@ class OmniServeCommand(CLISubcommand):
             help=_WATERMARK_CONFIG_HELP,
         )
 
+        omni_config_group.add_argument(
+            "--idle-sleep-timeout",
+            type=float,
+            default=None,
+            metavar="SECONDS",
+            help="Automatically sleep idle stages at level 1; omitted disables the policy.",
+        )
         try:
             omni_config_group.add_argument(
                 "--enable-sleep-mode",
@@ -451,6 +504,11 @@ class OmniServeCommand(CLISubcommand):
             help="Path to a deploy config YAML (new format with stages/engine_args).",
         )
         omni_config_group.add_argument(
+            "--duplex-engine-backend-as-process",
+            action="store_true",
+            help="Run the duplex runtime in a separate process to isolate the frontend GIL; serves sessions only.",
+        )
+        omni_config_group.add_argument(
             "--strategy-config",
             type=str,
             default=None,
@@ -478,7 +536,9 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help=(
                 "Select and launch a single stage by stage_id. Pass 'none' on the "
-                "head to launch no local stage (API server + orchestrator only)."
+                "head to launch no local stage (API server + orchestrator only). "
+                "Without --omni-master-address, the server runs only this stage "
+                "and serves /v1/run calls for it."
             ),
         )
         omni_config_group.add_argument(
@@ -495,13 +555,25 @@ class OmniServeCommand(CLISubcommand):
             "--stage-init-timeout",
             type=int,
             default=300,
-            help="The timeout for initializing a single stage in seconds (default: 300)",
+            help=(
+                "The timeout for initializing a single stage in seconds (default: 300). "
+                "Headless stages also use a positive value to wait for the master's deployment ID."
+            ),
         )
         omni_config_group.add_argument(
             "--init-timeout",
             type=int,
             default=600,
             help="The timeout for initializing the stages.",
+        )
+        omni_config_group.add_argument(
+            "--parallel-stage-init",
+            action="store_true",
+            default=False,
+            help=(
+                "Initialize stages that share a GPU concurrently instead of one after another, "
+                "on GPUs dedicated to this deployment. See docs/configuration/gpu_memory_utilization.md."
+            ),
         )
         omni_config_group.add_argument(
             "--log-stats",
@@ -637,7 +709,8 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help=(
                 "HSDP checkpoint loading strategy: 'full' loads then shards; "
-                "'pre_sharded' shards meta parameters first and reads rank-local HF safetensors slices."
+                "'pre_sharded' reads rank-local checkpoint slices and supports block-local "
+                "postprocessing on opted-in models."
             ),
         )
         omni_config_group.add_argument(
@@ -662,9 +735,9 @@ class OmniServeCommand(CLISubcommand):
         )
         omni_config_group.add_argument(
             "--lora-application",
-            choices=["runtime", "merged"],
+            choices=["runtime", "merged", "startup-merge"],
             default=None,
-            help="Apply diffusion LoRA per request, or merge one global policy into dense weights.",
+            help=("Apply runtime LoRA, a merged policy, or fixed startup fusion before quantization."),
         )
         omni_config_group.add_argument(
             "--lora-scale",
@@ -676,6 +749,18 @@ class OmniServeCommand(CLISubcommand):
                 "value the reference framework uses (e.g. LightX2V's --lora-scale), "
                 "not the pre-multiplied scale * alpha / rank. Distilled LoRAs are "
                 "fused at their checkpoint scale."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--enable-moe-lora",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Opt in to MoE expert LoRA before model load. Required for "
+                "request-time expert adapters when no startup --lora-path is set. "
+                "Use --no-enable-moe-lora to override a stage YAML opt-in back to off. "
+                "On XPU this flag alone does not install LoRAConfig; pass a startup "
+                "--lora-path. Default leaves MoE kernel selection to vLLM."
             ),
         )
         omni_config_group.add_argument(
@@ -706,6 +791,19 @@ class OmniServeCommand(CLISubcommand):
                 "Capture fixed-shape KV-cache decode steps into CUDA graphs on models that implement them "
                 "(currently Qwen-Image-2.1). Independent of compilation_config.cudagraph_mode; "
                 "disable with --no-enable-cuda-graph-decode. --enforce-eager also disables it."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--cuda-graph-persistent-decode",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Retain captured KV-cache decode-graph entries across requests on models that implement "
+                "them (currently Qwen-Image-2.1), so a repeated request key replays without recapture. "
+                "Off by default: retention trades VRAM (one prefix K/V copy per retained entry, bounded "
+                "by the transformer's cuda_graph_max_decode_graphs LRU cap on entries, not bytes) for "
+                "recapture latency. Requires --enable-cuda-graph-decode; disable with "
+                "--no-cuda-graph-persistent-decode."
             ),
         )
         omni_config_group.add_argument(
@@ -781,15 +879,31 @@ class OmniServeCommand(CLISubcommand):
             "'advanced_uaa' enables the experimental UAA path for uneven sequence/head shapes.",
         )
         omni_config_group.add_argument(
-            "--ulysses-a2a-permute",
-            action=argparse.BooleanOptionalAction,
+            "--ulysses-a2a-backend",
+            type=str,
+            default=None,
+            # Kept in sync with vllm_omni.diffusion.data.ULYSSES_A2A_BACKENDS (asserted in tests); importing it here
+            # would pull in vllm when the docs build renders the parser.
+            choices=["auto", "nccl", "copy_engine"],
+            help=(
+                "Transport for the strict Ulysses all-to-all. 'auto' (default) uses the copy engine when the "
+                "Ulysses group is on one node with CUDA peer access between all GPUs, otherwise 'nccl'. "
+                "'copy_engine' uses CUDA copy engines on CUDA and TorchNPU on NPU. Only strict Ulysses layouts are "
+                "eligible. NPU currently requires --enforce-eager, pure Ulysses over all ranks in one HCCS domain, "
+                "TorchNPU NPUSHMEM and Triton-Ascend, with libshmem.so on LD_LIBRARY_PATH."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--ulysses-overlap-chunks",
+            type=int,
             default=None,
             help=(
-                "Enable fused permute-free Ulysses all-to-all using platform-specific symmetric memory "
-                "(NCCL on CUDA, TorchNPU on NPU). Only strict Ulysses layouts are eligible. "
-                "NPU currently requires --enforce-eager, pure Ulysses over all ranks in one HCCS domain, "
-                "TorchNPU NPUSHMEM and Triton-Ascend, "
-                "with libshmem.so on LD_LIBRARY_PATH. Defaults to disabled."
+                "Split each rank's attention heads into this many chunks and overlap their exchange with attention. "
+                "Equal chunks require the count to divide num_heads / ulysses_degree. On Ascend, set "
+                "ulysses_overlap_chunk_sizes in --additional-config to specify a positive head count for each chunk. "
+                "Layers whose local head count differs from the sum of the chunk sizes use the standard exchange. "
+                "NPU uses chunked HCCL over the default transport. CUDA requires the copy-engine transport and "
+                "ignores this option when auto resolves to nccl. Requires strict pure Ulysses. 0 disables (default)."
             ),
         )
         omni_config_group.add_argument(
@@ -828,6 +942,17 @@ class OmniServeCommand(CLISubcommand):
                 "Ignored for BF16, non-ModelOpt FP8, ROCm, and older CUDA GPUs."
             ),
         )
+        omni_config_group.add_argument(
+            "--diffusion-flashinfer-autotune",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Diffusion-only: autotune FlashInfer GEMMs (on SM100+: MXFP8 and per-tensor FP8 linears) so they use "
+                "tuned tactics instead of heuristics. Default: on for CUDA SM100+ with FlashInfer, off elsewhere; "
+                "--no-diffusion-flashinfer-autotune disables it. The first request of each new shape pays the tuning; "
+                "tactics are cached per rank under VLLM_CACHE_ROOT and reused after a restart."
+            ),
+        )
 
         # HSDP (Hybrid Sharded Data Parallel) parameters
         omni_config_group.add_argument(
@@ -842,6 +967,21 @@ class OmniServeCommand(CLISubcommand):
             type=int,
             default=-1,
             help="Number of GPUs to shard weights across. -1 = auto (world_size / replicate_size).",
+        )
+        omni_config_group.add_argument(
+            "--hsdp-shard-layers",
+            type=int,
+            default=-1,
+            help=("Shard only the first N DiT blocks under HSDP and keep the rest resident. -1 = shard every block."),
+        )
+        omni_config_group.add_argument(
+            "--hsdp-data-parallel",
+            action="store_true",
+            help=(
+                "Process one independent compatible request per HSDP rank while "
+                "retaining collective parameter sharding. Requires all other "
+                "parallel sizes to be 1."
+            ),
         )
         omni_config_group.add_argument(
             "--hsdp-replicate-size",
@@ -887,11 +1027,15 @@ class OmniServeCommand(CLISubcommand):
             "--diffusion-attention-schedule",
             type=_json_object,
             default=None,
-            help="Startup attention profiles and default step ranges as JSON or dotted flags. "
-            "Each profile is an independent attention config; ranges use zero-based [start, end) steps, "
-            "with null end meaning the actual sequence end. "
+            help="Startup attention profiles with either default step ranges or sigma noise windows, as JSON "
+            "or dotted flags. Each profile is an independent attention config. Step ranges use zero-based "
+            "[start, end), with null end meaning the actual sequence end. Sigma windows use scheduler "
+            "sigma in [0, 1] as [low, high); a high of 1 includes 1. Non-empty default and sigma lists "
+            "are mutually exclusive. "
             'Example: \'{"profiles": {"dense": {"default": "TORCH_SDPA"}}, '
-            '"default": [{"start": 3, "end": null, "profile": "dense"}]}\'.',
+            '"default": [{"start": 3, "end": null, "profile": "dense"}]}\'. Sigma example: '
+            '\'{"profiles": {"dense": {"default": "TORCH_SDPA"}}, '
+            '"sigma": [{"low": 0.0, "high": 0.3, "profile": "dense"}]}\'.',
         )
 
         # Cache optimization parameters
@@ -930,6 +1074,11 @@ class OmniServeCommand(CLISubcommand):
             help="Enable cache-dit summary logging after diffusion forward passes.",
         )
         omni_config_group.add_argument(
+            "--enable-execution-summary",
+            action="store_true",
+            help="Log one [OmniExecution] JSON line per finished request with what it ran and the runtime.",
+        )
+        omni_config_group.add_argument(
             "--step-execution",
             action="store_true",
             help="Enable per-step diffusion execution so running requests can be aborted between denoise steps.",
@@ -937,10 +1086,43 @@ class OmniServeCommand(CLISubcommand):
         omni_config_group.add_argument(
             "--request-batch-max-wait-ms",
             type=_nonneg_finite_float,
-            default=0.0,
+            default=None,
             help="Request-mode batch admission: max milliseconds to wait for compatible "
             "requests to accumulate before scheduling a fused forward wave. "
-            "0 disables admission (default).",
+            "0 disables admission. Defaults to 500 with --hsdp-data-parallel, else 0.",
+        )
+        # Server-level MixFusion defaults. Unset flags leave the deploy YAML's
+        # per-stage ``enable_mixfusion`` / ``mixfusion_min_chunk_tokens`` /
+        # ``mixfusion_max_chunks`` values in force; per-request extra_args still
+        # take precedence over this server default.
+        omni_config_group.add_argument(
+            "--enable-mixfusion",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Enable mixed-resolution batch packing (MixFusion) in the diffusion scheduler "
+                "as the server-level default (default: disabled). MixFusion requires step "
+                "execution, which is enabled automatically when this flag is set. "
+                "--no-enable-mixfusion overrides a deploy YAML stage enabled with enable_mixfusion."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--mixfusion-min-chunk-tokens",
+            type=int,
+            default=None,
+            help=(
+                "MixFusion packing: minimum token budget per ragged-latent chunk (default: 256). "
+                "Unset leaves the deploy YAML value in force."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--mixfusion-max-chunks",
+            type=int,
+            default=None,
+            help=(
+                "MixFusion packing: maximum number of chunks packed into one fused forward "
+                "(default: 128). Unset leaves the deploy YAML value in force."
+            ),
         )
 
         # VAE memory optimization parameters
@@ -953,6 +1135,34 @@ class OmniServeCommand(CLISubcommand):
             "--vae-use-tiling",
             action="store_true",
             help="Enable VAE tiling for memory optimization (useful for mitigating OOM issues).",
+        )
+        omni_config_group.add_argument(
+            "--vae-tile-auto-batch",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help=(
+                "Automatically batch compatible VAE image tiles within the memory budget. "
+                "Requires --vae-use-tiling. Tiling alone keeps native execution."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--vae-tile-graph",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+            help=(
+                "Request graph replay for VAE tiles. Requires --vae-use-tiling. "
+                "Replay one tile at a time unless --vae-tile-auto-batch is also enabled."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--vae-stack-tiles",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Decode a rank's VAE spatial tiles in batches of up to 7 (default). Currently only the "
+                "MiniMax-H3 video VAE reads this flag; other models ignore it. --no-vae-stack-tiles "
+                "decodes one tile at a time."
+            ),
         )
         omni_config_group.add_argument(
             "--vae-fast-path",
@@ -978,6 +1188,16 @@ class OmniServeCommand(CLISubcommand):
             ),
         )
 
+        omni_config_group.add_argument(
+            "--vae-spatial-temporal-chunk-size",
+            type=int,
+            default=None,
+            help="Latent frames per Wan spatial-shard VAE decode chunk after the first frame. "
+            "Default: min(4, SP GPU count) for channels_last; 1 for off or lossless. "
+            "Larger chunks use more memory and may change rounding; use 1 for the original chunking. "
+            "Does not affect single-GPU or tile decode.",
+        )
+
         # Parallel weight loading (faster diffusion startup)
         omni_config_group.add_argument(
             "--disable-multithread-weight-load",
@@ -1000,6 +1220,14 @@ class OmniServeCommand(CLISubcommand):
             help="Number of threads for parallel weight loading (default: 4).",
         )
 
+        omni_config_group.add_argument(
+            "--weight-backend",
+            "--weight_backend",
+            choices=["legacy"],
+            default=None,
+            help="Diffusion weight implementation (default: legacy).",
+        )
+
         # diffusion model offload parameters
         omni_config_group.add_argument(
             "--diffusion-offload-config",
@@ -1012,11 +1240,21 @@ class OmniServeCommand(CLISubcommand):
             "resident_layers (DiT only).",
         )
         omni_config_group.add_argument(
+            "--kv-isolate",
+            action="store_true",
+            default=None,
+            help="Experimental MiniMax-H3 visual-reference isolation with one-time KV capture, "
+            "Host INT8 and asynchronous layer prefetch. Changes model semantics and takes "
+            "precedence over --kv-offload-config.",
+        )
+        omni_config_group.add_argument(
             "--kv-offload-config",
             type=json.loads,
             default=None,
             help="MiniMax-H3 reference-KV cache as JSON: mode=on, "
             "kv_refresh_interval (default 2), kv_host_quantization=none|fp8|int8. "
+            "kv_packet_io enables A5 Ulysses packet reuse. kv_packet_resident keeps "
+            "unquantized packets on device. Both default to false. "
             "Reference projections are skipped on reuse steps. "
             "Omit to keep the existing attention path.",
         )
@@ -1037,6 +1275,16 @@ class OmniServeCommand(CLISubcommand):
             action="store_true",
             help="Compatibility alias for distributed layerwise CPU offload. "
             "New integrations should use mode=layer and configure weight transfer per component.",
+        )
+        omni_config_group.add_argument(
+            "--enable-submodule-offload",
+            action="store_true",
+            help="Enable sub-module level weight offload for DiT blocks. "
+            "Streams attn/mlp/adaln weights independently within each block, "
+            "overlapping H2D transfer with sub-module compute. "
+            "Uses finer-grained weight staging than block-level DLO. "
+            "Reuses DLO infrastructure (AllGather, mmap, pin_memory, copy/comm streams). "
+            "Token Refiner blocks keep DLO block-level hooks.",
         )
         omni_config_group.add_argument(
             "--dlo-use-allgather",
@@ -1170,8 +1418,11 @@ class OmniServeCommand(CLISubcommand):
             "'tile' (default) uses patch/tile parallel decode; "
             "'batch' distributes complete images for AutoencoderKL/Flux2 with DP/PP/CFG sizes of 1; "
             "'spatial_shard_height'/'spatial_shard_width' use spatially-sharded decode that splits "
-            "decoder feature maps along height/width and exchanges halo regions. The "
-            "'spatial_shard_*' modes require vae_patch_parallel_size to match the DiT group size. "
+            "decoder feature maps along height/width and exchanges halo regions. "
+            "Wan requires vae_patch_parallel_size to match the DiT group size; a mismatch uses "
+            "its tile-parallel fallback for non-streaming decode above the tile threshold. "
+            "Qwen-Image VAEs (including Ming-Image) require the size to match the VAE executor "
+            "process-group size and raise ValueError on mismatch, without tile fallback. "
             "Equivalent to setting DiffusionParallelConfig.vae_parallel_mode.",
         )
 
@@ -1393,7 +1644,7 @@ def _start_api_server_process_manager(**manager_kwargs: object) -> APIServerProc
 
 def run_multi_api_server_omni(args: TrackingNamespace) -> None:
     """Launch API subprocesses that share one set of local stage engines."""
-    from vllm.entrypoints.openai.api_server import setup_server
+    from vllm.entrypoints.launchers.launcher import setup_server
     from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
 
     num_api_servers = int(args.api_server_count)
@@ -1442,14 +1693,16 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
         _wait_for_multi_api_server_completion(api_server_manager, engine_launch)
     finally:
         timeout = float(getattr(args, "shutdown_timeout", 5) or 5)
-        if api_server_manager is not None:
-            api_server_manager.shutdown(timeout=timeout)
-        if engine_launch is not None:
-            engine_launch.shutdown()
-        if stage_runtime is not None:
-            stage_runtime.shutdown()
-        sock.close()
-        remove_api_server_shared_dir(shared_dir)
+        try:
+            if api_server_manager is not None:
+                api_server_manager.shutdown(timeout=timeout)
+            if engine_launch is not None:
+                engine_launch.shutdown()
+            if stage_runtime is not None:
+                stage_runtime.shutdown()
+        finally:
+            sock.close()
+            remove_api_server_shared_dir(shared_dir)
         if shutdown_requested:
             logger.info("Shared API server shutdown completed")
 
@@ -1470,6 +1723,7 @@ def run_headless(args: TrackingNamespace) -> None:
     from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_omni_kv_config_for_stage
     from vllm_omni.engine.stage_engine_startup import (
         get_headless_replica_devices,
+        get_headless_runtime_config,
         launch_headless_diffusion_replicas,
         launch_headless_llm_replicas,
     )
@@ -1481,6 +1735,7 @@ def run_headless(args: TrackingNamespace) -> None:
         inject_omni_kv_connector_config,
         load_omni_transfer_config_for_model,
         prepare_engine_environment,
+        stage_runtime_env,
     )
 
     model = args.model
@@ -1500,8 +1755,15 @@ def run_headless(args: TrackingNamespace) -> None:
     if worker_backend != "multi_process":
         raise ValueError("headless mode requires worker_backend=multi_process")
 
+    if bool(getattr(args, "parallel_stage_init", False)):
+        logger.warning(
+            "parallel_stage_init has no effect in single-stage mode (--stage-id, --headless): "
+            "this process launches one stage, which initializes under the serial device lock."
+        )
+
     # Filter down to a dict of things explicitly requested by the user
     args_dict = args.get_explicit_kwargs_dict()
+    args_dict.pop("parallel_stage_init", None)
 
     # ``--replica-id`` is deprecated and ignored — replica ids are
     # auto-assigned by ``OmniMasterServer`` so headless processes carry
@@ -1561,14 +1823,27 @@ def run_headless(args: TrackingNamespace) -> None:
             per_replica_devices=per_replica_devices,
             config_path=cast(str, config_path),
             replica_bind_address=omni_replica_address,
+            stage_init_timeout=args.stage_init_timeout,
         )
         return
 
-    omni_transfer_config = load_omni_transfer_config_for_model(model, config_path)
+    from vllm_omni.engine.stage_engine_startup import fetch_deployment_id
+
+    expected_deployment_id = fetch_deployment_id(
+        omni_master_address=omni_master_address,
+        omni_master_port=omni_master_port,
+        stage_init_timeout=args.stage_init_timeout,
+    )
+    omni_transfer_config = load_omni_transfer_config_for_model(
+        model,
+        config_path,
+        deployment_scope=expected_deployment_id,
+    )
     omni_kv_connector = resolve_omni_kv_config_for_stage(omni_transfer_config, stage_id)
     stage_connector_spec = get_stage_connector_spec(
         omni_transfer_config=omni_transfer_config,
         stage_id=stage_id,
+        stage_config=stage_cfg,
         async_chunk=bool(
             getattr(getattr(stage_cfg, "connector_config", None), "async_chunk", None)
             if hasattr(stage_cfg, "connector_config")
@@ -1595,6 +1870,7 @@ def run_headless(args: TrackingNamespace) -> None:
         engine_args_dict=engine_args_dict,
         headless=True,
         watermark_config=args.watermark_config,
+        local_replica_count=omni_dp_size_local,
     )
     parallel_config = vllm_config.parallel_config
 
@@ -1619,7 +1895,8 @@ def run_headless(args: TrackingNamespace) -> None:
             head_node_address,
         )
 
-        executor = MultiprocExecutor(vllm_config, monitor_workers=False)
+        with stage_runtime_env(stage_id, get_headless_runtime_config(stage_cfg)):
+            executor = MultiprocExecutor(vllm_config, monitor_workers=False)
         executor.start_worker_monitor(inline=True)
         return
 
@@ -1638,6 +1915,7 @@ def run_headless(args: TrackingNamespace) -> None:
         omni_dp_size_local=omni_dp_size_local,
         per_replica_devices=per_replica_devices,
         replica_bind_address=omni_replica_address,
+        expected_deployment_id=expected_deployment_id,
     )
 
 

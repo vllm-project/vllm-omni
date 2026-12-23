@@ -10,6 +10,7 @@ We use **Qwen-Image** as the reference implementation for decode parallel, and *
 - [Overview](#overview)
 - [Step-by-Step Implementation (Decode)](#step-by-step-implementation-decode)
 - [Encode Parallel Implementation](#encode-parallel-implementation)
+- [Automatic image tile batching](#automatic-image-tile-batching)
 - [Testing](#testing)
 - [Reference Implementations](#reference-implementations)
 - [Summary](#summary)
@@ -440,6 +441,111 @@ def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
 | Patchify | Applied in merge (unpatchify) | Handled by parent `_encode()` before `tiled_encode()` |
 | Temporal chunking | Frame-by-frame | Chunk-based (e.g., 1 + 4n frames) |
 
+## Automatic image tile batching
+
+Tiling alone keeps native execution and skips runner preparation. This also
+applies when tile parallelism enables tiling implicitly. With `--vae-use-tiling`,
+the following options work independently on supported image VAEs.
+
+- `--vae-tile-auto-batch` groups compatible tiles for eager execution.
+- `--vae-tile-graph` alone replays one tile at a time (K=1).
+- Set both flags to request graph replay for automatically sized batches.
+
+If the backend lacks graph support, graph-only requests keep native tiling.
+With both flags enabled, batching continues in eager mode.
+
+With auto batching, the Worker selects a batch size per compatible group within its memory budget.
+Batching can increase peak memory and latency. Measure both on your workload
+before enabling it. VAEs without batching support keep native tiling.
+
+For a VAE using `DistributedVaeMixin`, enable `supports_tile_batch_decode` or
+`supports_tile_batch_encode` only for independent, stateless image tiles with
+resident weights. The default layout is `[B, C, 1, H, W]`. Set
+`tile_input_ndim = 4` for `[B, C, H, W]`. Both keep their layout through replay.
+
+Call `execute_tiled_decode(z, native)` or `execute_tiled_encode(x, native)`
+from the tiled path. Pass the original bound method as `native` for local
+fallback. The mixin reuses `tile_split`, `tile_exec`, `tile_merge` and their
+`encode_tile_*` counterparts. Native dispatch uses the model's single-tile callback. Every prepared batch,
+including a single tile or tail, enters the runner through `exec_many`. Override `decode_tile_batch` or
+`encode_tile_batch` for extra steps such as a post-quantization convolution.
+Override `tile_batch_input` to normalize image views or return `None` to
+preserve native processing for ineligible requests.
+
+The Worker builds calibration inputs lazily. Decode derives the spatial factor
+from `ffactor_spatial` or one downsampling per transition in `block_out_channels`.
+For other compression rules, supply
+`build_tile_example(operation, h, w, *, device, dtype)` returning one tensor
+for the standard split and rank assignment. The profile supplies height and width
+in pixels. Override `tile_input_dtype` for nonstandard input types.
+
+Hunyuan prepares decode before conditioning-image encode under a shared budget.
+Its encoder restores the expanded temporal view after packing.
+Temporal sequences, posterior sampling, blending and collectives stay outside
+the graph. Models with mutable caches must qualify their own adapter.
+
+After loading weights, the Worker drains submissions and asynchronous copies.
+The default budget reserves 1 GiB for the pipeline and includes 1 GiB of peak
+headroom per operation. Preparation uses a 1024 x 1024 image unless both
+`diffusion_kv_profile_height` and `diffusion_kv_profile_width` are supplied.
+Each rank uses the same assignment as serving. Auto screens candidates using
+a singleton measurement before probing full and tail batches. If a full-batch
+probe runs out of memory, the runner releases temporary tensors, synchronizes,
+and clears unused accelerator cache before trying half the size. It then searches
+upward for the largest feasible batch. Tail costs can vary with the remainder,
+so a budget rejection alone does not rule out larger batches. Earlier groups
+keep their limits while later groups have space reserved for K=1.
+This is a conservative capacity estimate for prepared examples, not a latency
+search or a hard bound on larger requests. Capture costs are checked again
+and the larger estimate is charged before preparing another operation.
+
+The local planner groups tensors by shape, strides, dtype and device. It packs
+one batch at a time and preserves real edge shapes and original batch extents.
+All forwards use the caller stream. Only full batches create graphs, including
+groups whose full size is one. A measured tail reuses a matching full-batch
+graph or runs eagerly. The budget reserves room for the largest eager tail
+alongside resident graphs. Each graph owns one static input and output.
+The runner copies outputs before reuse. Before packing, the runner
+checks all local group counts and batch extents against the prepared profile.
+A profile miss routes the entire local request through single-tile eager execution
+without graph replay, profiling or capture.
+Weight changes invalidate prepared resources. Until preparation runs again,
+replay is disabled. Failed preparation can fall back to native tiling only after
+successful cleanup. If cleanup fails, the affected operation rejects tiled
+inference, including native fallback. Distributed ranks report this failure
+before gathering tiles. A weight update cannot start during sleep or wake-up
+and only releases the gate it acquired. Errors during inference propagate to the caller.
+
+If no runner survives preparation, successful cleanup removes the tile runtime
+so native inference skips the submission gate. During sleep, all ranks share
+local results or errors in one collective. Rank zero sums the freed bytes
+only if every rank succeeds. Wake also waits for every rank to report its
+outcome. If one rank fails, rank zero returns an error so the frontend
+keeps the pending tags for retry. During level-two sleep, the allocator
+can discard weights before it raises. If any rank enters the allocator,
+the error acknowledgement flags possible weight loss and the frontend
+blocks ordinary wake-up. If all ranks fail before that point, ordinary
+wake-up remains available. An explicit retained-weights result is sent
+only after the rank gather succeeds. If that gather fails, the
+acknowledgement omits the discard flag and the frontend treats the
+outcome as unknown. Cancelling the caller leaves the level-two
+sleep RPC running. The frontend rejects ordinary wake-up until every
+stage confirms it retained its weights. Missing replies and transport
+errors keep wake-up blocked. Each sleep or pause advances the admission
+epoch. If a newer transition starts while a wake RPC is pending, the old
+wake raises before clearing tags or waking another stage. A wake that
+has already finished its RPCs cannot reopen admission during a later pause.
+
+When a worker wakes in stages, tile preparation waits for both the weights
+and any sleeping paged KV cache. A weight commit between wakes also waits
+for the remaining pool. The worker measures free memory after restoration,
+so the tile budget excludes memory needed to remap KV pages. Level-two
+sleep requires a successful weight commit before preparation can resume.
+
+A broadcast wake can include weight tags from another stage. If the DiT
+worker has no sleeping pools, it drains outstanding work and acknowledges
+the wake without invalidating its prepared encode and decode runners.
+
 ## Testing
 
 Verify numerical consistency between:
@@ -469,24 +575,26 @@ m = Omni(
     )
 ```
 
-When vae_patch_parallel_size is larger than the DiT world size, it will automatically fall back to using the DiT world size instead.
+For tile parallelism, a requested size larger than the DiT world size is capped
+at that world size. Spatial-shard modes have model-specific validation described
+below.
 
 ## Reference Implementations
 
 Complete examples in the codebase:
 
-| Model | Path | Decode Parallel | Encode Parallel |
-| ------- | ------ | ----------------- | ----------------- |
-| **Z-Image** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl.py` | ✅ | ❌ |
-| **Wan2.2** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_wan.py` | ✅ | ✅ |
-| **Qwen-Image** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_qwenimage.py` | ✅ | ❌ |
-| **FLUX.2-dev** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_flux2.py` | ✅ | ✅ |
+| Model | Path | Decode Parallel | Encode Parallel | Spatial-Shard Decode |
+| ------- | ------ | ----------------- | ----------------- | -------------------- |
+| **Z-Image** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl.py` | ✅ | ❌ | ❌ |
+| **Wan2.2** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_wan.py` | ✅ | ✅ | ✅ |
+| **Qwen-Image** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_qwenimage.py` | ✅ | ❌ | ✅ (Ming-Image validated) |
+| **FLUX.2-dev** | `vllm_omni/diffusion/distributed/autoencoders/autoencoder_kl_flux2.py` | ✅ | ✅ | ❌ |
 
 ---
 
-## Spatially-Sharded Decode (Wan)
+## Spatially-Sharded Decode (Wan and Qwen-Image)
 
-The tile-parallel executor above assigns independent spatial **tiles** to ranks. The Wan VAE additionally supports a **spatially-sharded decode** backend, selected through `DiffusionParallelConfig.vae_parallel_mode` (`"spatial_shard_height"` or `"spatial_shard_width"`; default is `"tile"`).
+The tile-parallel executor above assigns independent spatial **tiles** to ranks. The Wan and Qwen-Image VAEs additionally support a **spatially-sharded decode** backend, selected through `DiffusionParallelConfig.vae_parallel_mode` (`"spatial_shard_height"` or `"spatial_shard_width"`; default is `"tile"`).
 
 ### How it differs from tile parallel
 
@@ -494,10 +602,20 @@ The tile-parallel executor above assigns independent spatial **tiles** to ranks.
 | -------- | -------------------------- | ----------------------------------------------- |
 | Unit of work | Independent overlapping tiles | A single global feature map sharded along H or W |
 | Cross-rank communication | Gather tiles to rank 0, stitch + blend | Per-conv **halo exchange** of boundary rows/cols (P2P) |
-| Output assembly | Blend overlapping tiles | All-gather shards on rank 0, trim padding (matches `broadcast_result=False`) |
+| Output assembly | Blend overlapping tiles | All-gather shards and trim padding (Wan keeps rank 0 only, matching `broadcast_result=False`; Qwen-Image keeps the full output on every rank via `dst=None`, matching `broadcast_result=True`) |
 | Scope | Decode + encode | Decode only |
 
 Spatial-shard decode swaps the decoder's spatial convolutions/padding for halo-exchanging variants (`WanDistConv2d`, `WanDistCausalConv3d`, `WanDistZeroPad2d`) so each rank only holds a shard of the activations but still sees the correct receptive field at shard boundaries. Implementation lives in `vllm_omni/diffusion/distributed/autoencoders/wan_spatial_shard.py`.
+
+On Wan, with the fast path installed, eligible BF16 channels-last upsampling assembles
+the padded convolution input directly, then uses the same halo exchange and
+output masking as ordinary spatial Conv2d. Eligible spatial 1x1 shortcuts defer
+bias to residual addition while preserving BF16 rounding and invalid-tail
+masking. These fusions need no additional flag; see the
+[Wan VAE fast-path guide](../../user_guide/diffusion/vae_fast_path.md). Qwen-Image
+multi-rank spatial-shard decode does not currently bind the decoder fast path: the
+fast-path installer defers installation only when `vae_patch_parallel_size > 1`, so
+single-rank spatial decode still runs with the fast path bound to the decoder.
 
 ### Wiring
 
@@ -508,13 +626,30 @@ serve.py (--vae-parallel-mode) / OmniEngineArgs
   -> DiffusionParallelConfig.vae_parallel_mode
   -> registry.py: model.vae.set_parallel_size(vae_pp_size, mode=...)
   -> DistributedVaeExecutor.parallel_mode
-  -> DistributedAutoencoderKLWan.tiled_decode dispatch
+  -> DistributedAutoencoderKLWan / DistributedAutoencoderKLQwenImage decode dispatch
 ```
 
 `DistributedAutoencoderKLWan._spatial_shard_decode_enabled()` gates the path: it requires distributed decode to be enabled, a 5D latent, and `vae_patch_parallel_size == DiT group size`. Otherwise it logs a warning and falls back to tile-parallel decode.
 
+`DistributedAutoencoderKLQwenImage._decode()` dispatches explicit spatial modes
+to `_spatial_decode()` even below the tile threshold. Its adapter in
+`qwen_spatial_shard.py` reuses the halo-exchange primitives from
+`wan_spatial_shard.py` and gathers the full feature map for global attention.
+Unlike Wan, a parallel-size/executor-group mismatch raises `ValueError` rather
+than falling back to tiles. Multiple ranks require distributed initialization
+and an explicit executor group. Without distributed initialization, size one
+runs full, non-tiled decode without installing the spatial wrappers.
+
+The shared Qwen VAE class intentionally exposes this opt-in mode to Ming-Image,
+Qwen-Image, Krea2, and Anima. Real-checkpoint validation currently covers
+Ming-Image; the other pipelines remain unvalidated on this path.
+
 ### Notes
 
+- After a Qwen multi-rank spatial decode, changing direction, process group, parallel size, or returning to tile mode requires a fresh VAE instance.
+- Model initialization rejects Qwen multi-rank spatial decode with rank-local DP concurrency because every spatial shard must belong to the same request.
+- Qwen spatial decode synchronizes caller-side latent preparation across every pipeline that loads `DistributedAutoencoderKLQwenImage` (Ming-Image, Qwen-Image, Krea2, and Anima; Qwen-Image Edit/EditPlus/Layered use non-distributed `AutoencoderKLQwenImage`), installation, and post-quantization preparation errors before entering the decoder. A multi-rank installation failure or failure inside the decoder is fatal: MP and Ray workers exit, and the executor's worker monitor shuts down the group. Restart the engine before submitting more requests; request-level recovery cannot safely reuse a partially patched decoder or a group whose peers may be blocked in halo or attention communication. Preparation errors before or after installation remain recoverable.
+- Qwen checkpoint correctness is covered by `tests/diffusion/distributed/test_qwen_spatial_shard_correctness.py` for both split directions (multi-GPU, `full_model` + `cards_2`).
 - The decoder is patched **in place** the first time spatial-shard decode runs and is bound to a single split dimension for the lifetime of the VAE instance.
 - Numerical correctness vs. single-GPU decode is covered by `tests/diffusion/distributed/test_wan_spatial_shard.py::test_spatial_shard_decode_matches_reference` (multi-GPU, nightly `full_model` + `cards_2`).
 

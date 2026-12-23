@@ -18,7 +18,7 @@
 
 Use this recipe as a starting point for running `Qwen/Qwen-Image-2.1`. A single
 pipeline class, `QwenImage21Pipeline`, handles both pure text-to-image requests
-(no condition image) and image-conditioned requests with up to 4 condition
+(no condition image) and image-conditioned requests with up to 10 condition
 images: prompt and condition images are encoded together by a Qwen3-VL text
 encoder, so editing-style requests go through the same serving path as
 text-to-image.
@@ -38,8 +38,10 @@ text-to-image.
 ## Qwen-Image-2.1-Turbo (8-step distilled)
 
 `Qwen/Qwen-Image-2.1-Turbo` is the 8-step distilled variant of
-Qwen-Image-2.1 and runs through the same `QwenImage21Pipeline`. Keep these
-differences from the base checkpoint in mind:
+Qwen-Image-2.1 and runs through the same `QwenImage21Pipeline`. For offline
+generation on two RTX 3090 GPUs, see the [dual RTX 3090 recipe](./Qwen-Image-2.1-Turbo-RTX3090.md).
+
+Keep these differences from the base checkpoint in mind:
 
 - **Do not pass `num_inference_steps`.** The Turbo checkpoint's
   `model_index.json` ships a fixed `sample_sigmas` grid, which vLLM-Omni
@@ -80,6 +82,61 @@ curl http://localhost:8091/v1/images/generations \
   }'
 ```
 
+### Single-H100 Turbo performance profile
+
+The CUDA Turbo performance case measures 1024x1024 text-to-image and
+single-image editing at client concurrency 1 and 8. Start the corresponding
+single-slot BF16 server on Hopper with:
+
+```bash
+vllm serve Qwen/Qwen-Image-2.1-Turbo --omni \
+  --max-num-seqs 1 --no-enable-cuda-graph-decode \
+  --vae-fast-path channels_last \
+  --diffusion-attention-backend FLASH_ATTN --port 8091
+```
+
+This profile leaves VAE tiling and the diffusion pipeline profiler disabled,
+using their framework defaults. Whole-image VAE encoding and decoding avoid
+overlapping tile computation, but require more peak memory. Tiled and
+whole-image outputs are not pixel-identical: tile boundaries, attention
+context, and overlap blending change the computation. Validate editing quality
+and memory for your workload before adopting the profile on smaller GPUs or
+at higher resolutions. Add `--vae-use-tiling` when memory requires it.
+
+Add `--enable-diffusion-pipeline-profiler` to collect per-stage timings during
+diagnosis; its GPU synchronization adds overhead to the end-to-end measurement.
+The profile retains the default regional compilation with dynamic shapes.
+Disabling decode CUDA Graph capture does not disable `torch.compile`.
+
+For CUDA BF16 RGBA output, PIL conversion rounds the normalized pixels in
+FP32 on the GPU and transfers one byte per channel to the host.
+
+The decoder uses the existing `channels_last` VAE fast path; the encoder
+retains its default `lossless` fast path. Decoder convolution layout and
+fusion can change floating-point rounding, so compare image quality rather
+than requiring pixel equality with the `lossless` decoder. To retain the
+reference decoder rounding, use `--vae-fast-path lossless`.
+
+The CUDA CI image already installs `fa3-fwd==0.0.3` through the `[dev]` extra.
+For a local Hopper installation, install that same optional dependency:
+
+```bash
+uv pip install --no-deps 'fa3-fwd==0.0.3'
+```
+
+With compatible Hopper BF16 inputs, the existing `FLASH_ATTN` implementation
+prefers this package for unmasked dense attention. Masked, packed, and FP16
+paths retain their existing dispatch. Without the optional package, Hopper
+can still use FA3 through vLLM's dispatcher; pinning `FLASH_ATTN` alone does
+not prove which dense implementation ran. Keep the dependency environment
+identical in before/after comparisons. This profile does not introduce a new
+attention implementation or change the framework-wide backend defaults.
+
+The workload and existing H100 regression thresholds are in
+[`test_qwen_image_21_turbo_vllm_omni.json`](../../tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json).
+These settings apply to its single-H100 Turbo case; the base checkpoint and
+Ascend performance cases have separate configurations.
+
 ### Four-GPU BF16 eager inference
 
 Start a four-GPU server with the checkpoint's native eight-step schedule:
@@ -92,23 +149,25 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 vllm serve Qwen/Qwen-Image-2.1-Turbo \
   --diffusion-attention-backend FLASH_ATTN --port 8098
 ```
 
-The default communication backend remains the reference all-to-all. On a
-qualified CUDA installation, opt into symmetric-memory exchange with
-`--ulysses-a2a-permute`. This requires a working CUDA compiler/toolkit and
+Qwen-Image-2.1 and Turbo default to NCCL for CUDA Ulysses at all image sizes.
+On a qualified CUDA installation, opt into symmetric-memory exchange with
+`--ulysses-a2a-backend copy_engine`. This requires a working CUDA compiler/toolkit and
 NCCL 2.28 or later with symmetric-memory device support, including the wheel
 library/header layout required by the current extension builder. Missing
 requirements fail explicitly at initialization when opted in. No rank-local
 fallback is attempted after collectives have started.
 
 Eligible equal BF16 Q/K/V tensors then share one exchange; other layouts
-retain the separate exchanges. Backend selection uses the common parallel
-configuration; it does not depend on a model name or a hardware-name heuristic.
+retain the separate exchanges. Setting `--ulysses-overlap-chunks` above zero
+with `auto` keeps the shared transport selection so CUDA can use copy-engine overlap.
 
 Shared kernels live under `vllm_omni/diffusion/layers/`: pointwise fusion
-preserves BF16 intermediate roundings. Both standalone RoPE and full head128
-Q/K norm/RoPE require SM103 with CUDA/PyTorch 2.13, where the reduction and
-complex FMA order were validated. Other architectures, including SM90, retain
-the reference normalization and complex RoPE arithmetic. The channel-first VAE norm
+preserves BF16 intermediate roundings. The eager Triton kernels for standalone
+RoPE and head128 Q/K norm/RoPE require SM103 with CUDA/PyTorch 2.13, where
+the reduction and complex FMA order were validated. Other CUDA devices retain
+the complex reference in eager mode. During compiled CUDA BF16 inference,
+RoPE uses real FP32 arithmetic so Inductor can fuse it with Q/K normalization.
+Floating-point contraction can vary across compilers and GPUs. The channel-first VAE norm
 helper and epilogue are shared with Wan; Wan's channels-last policy stays in
 its own adapter.
 
@@ -170,7 +229,7 @@ or via the bundled launcher:
 bash examples/offline_inference/image_to_image/run_qwen_image_21.sh
 ```
 
-Up to 4 condition images can be passed via `--image`:
+Up to 10 condition images can be passed via `--image`:
 
 ```bash
 python examples/offline_inference/image_to_image/image_edit.py \
@@ -190,6 +249,13 @@ shared example otherwise loads inputs as RGB. Add `--width` and `--height`
 it from the last condition image's aspect ratio at approximately 1024×1024.
 Use `--num-outputs-per-prompt` to generate multiple images and `--vae-use-tiling`
 to reduce VAE memory usage. The launcher accepts these options as well.
+
+Each condition image is resized to approximately 1024×1024 pixels in area
+before encoding. More reference images increase encoding and prefix KV-cache
+memory; account for the reference count when choosing batch size and CFG settings.
+For large reference sets on an 80GB GPU, start with `--max-num-seqs 1`.
+With step execution, use `--enforce-eager` to leave room for the condition prefix
+instead of CUDA-graph pools.
 
 ## Online Serving
 
@@ -261,6 +327,31 @@ has a single live owner at a time, so concurrent same-shape requests never
 overwrite each other's prefix. Those buffers require additional memory; graph
 entries are bounded by the transformer's cache limit.
 
+Each captured graph owns its private memory pool, so dropping idle entries
+cannot leave later captures reusing a pool whose last graph was destroyed.
+Capture failures restore the caller's CUDA stream before falling back to
+eager decode, preserving output ordering across consecutive requests.
+By default, idle graph entries are dropped once their request finishes (the #8831
+reclaim), so each request recaptures its key. Opt-in retention (#8586
+A2) keeps a finished request's graph and static buffers so the next request
+with a matching key re-adopts them and replays without paying a recapture:
+
+```bash
+vllm serve Qwen/Qwen-Image-2.1 --omni --cuda-graph-persistent-decode
+```
+
+The same control is available as `Omni(..., cuda_graph_persistent_decode=True)`
+and as `cuda_graph_persistent_decode: true` on a stage in the deployment YAML;
+the transformer's `config.json` may also set `cuda_graph_persistent_decode`,
+and an explicit CLI/stage value overrides that checkpoint default. Retention
+trades VRAM for recapture latency: every retained entry holds a full prefix
+K/V copy, bounded by the same LRU cache limit (`cuda_graph_max_decode_graphs`,
+default 8) — a cap on entries, not bytes — so workloads with many distinct
+keys (e.g. image edits with varying condition layouts) can stack gigabytes of
+retained copies. Disable with `--no-cuda-graph-persistent-decode` (the
+default) to restore the drop-idle-entries-each-request reclaim (lower peak
+prefix-copy memory, one recapture per request).
+
 ### Verification
 
 For a direct API smoke test:
@@ -291,7 +382,7 @@ OpenAI-compatible multimodal endpoint (`/v1/chat/completions` with
 | `num_inference_steps` | 50 | Number of denoising steps. |
 | `height` / `width` | 1024×1024 | Must be multiples of 32. For image-conditioned requests, leaving them unset derives the output size from the last condition image's aspect ratio at ~1024×1024. |
 | `negative_prompt` | None | Ignored at the default CFG scale of 1.0; used only when `true_cfg_scale > 1`. |
-| condition images | — | Up to 4 input images per request; more than 4 raises an error. |
+| condition images | — | Up to 10 input images per request; more than 10 raises an error. |
 | `seed` | — | Fix for reproducible outputs. |
 
 The default CFG scale of 1.0 runs only the positive-prompt branch at each
@@ -392,7 +483,7 @@ for the scope rules.
 
 The cached prefix K/V can be stored in FP8 E4M3 (with per-token-per-head fp32
 scales), halving the prefix-cache memory — relevant for long prompts (up to
-8192 text tokens) and up to 4 condition images (~4096 latent tokens each).
+8192 text tokens) and up to 10 condition images (~4096 latent tokens each).
 Prefill quantizes once; decode dequantizes per step, so attention compute is
 unchanged. Enable it through the model-specific `extras` config (e.g. in the
 deploy YAML's stage `extras` or as an `Omni(...)` engine kwarg):
@@ -416,8 +507,8 @@ cache, so `"fp8_v"` buys back about 9.8 dB at 75% (instead of 50%) of the origin
 cache size. The residual error is inherent e4m3 precision accumulated
 coherently over the denoising trajectory; finer scale granularity
 (per-tensor/per-head/per-token were compared) or Hadamard-rotated V did not
-improve it. The saving scales with prefix length. These sizes are calculated at the
-limit (8192 text tokens + 4 condition images, ~24.6k prefix tokens), not
+improve it. The saving scales with prefix length. These sizes are calculated for
+a four-image example (8192 text tokens + 4 condition images, ~24.6k prefix tokens), not
 measured on the 1024 T2I run above: ~12.9 GB per CFG branch in bf16, ~6.6 GB
 in `"fp8"` and ~9.7 GB in `"fp8_v"`. That is where this option matters. Treat it as an opt-in for
 memory-bound long-prompt / multi-image workloads, not a free lunch;
