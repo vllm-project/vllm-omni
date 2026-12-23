@@ -303,23 +303,24 @@ def test_shutdown_after_orchestrator_crash_is_not_clean(mocker: MockerFixture):
 
 @pytest.mark.parametrize("runtime_cls", [StageRuntime, DistStageRuntime])
 @pytest.mark.parametrize(
-    ("client_shutdown", "shutdown_complete", "mps_error", "expected"),
+    ("client_shutdown", "shutdown_deferred", "mps_error", "expected"),
     [
-        pytest.param([None, None], True, None, "clean", id="released"),
-        pytest.param([RuntimeError("boom"), None], True, None, "failed", id="only-orchestrator-attempt-raises"),
-        pytest.param([None, RuntimeError("boom")], True, None, "failed", id="only-runtime-attempt-raises"),
-        pytest.param([None, None], False, None, "failed", id="inline-worker-still-busy"),
-        pytest.param([None, None], True, RuntimeError("boom"), "failed", id="mps-server-not-closed"),
+        pytest.param([None, None], False, None, "clean", id="released"),
+        pytest.param([RuntimeError("boom"), None], False, None, "failed", id="only-orchestrator-attempt-raises"),
+        pytest.param([None, RuntimeError("boom")], False, None, "failed", id="only-runtime-attempt-raises"),
+        pytest.param([None, None], True, None, "failed", id="inline-worker-still-busy"),
+        pytest.param([None, None], False, RuntimeError("boom"), "failed", id="mps-server-not-closed"),
     ],
 )
 def test_shutdown_outcome_covers_stage_resources(
-    mocker: MockerFixture, runtime_cls, client_shutdown, shutdown_complete, mps_error, expected
+    mocker: MockerFixture, runtime_cls, client_shutdown, shutdown_deferred, mps_error, expected
 ):
-    client = mocker.MagicMock(shutdown_complete=shutdown_complete)
+    client = mocker.MagicMock(shutdown_deferred=shutdown_deferred)
     client.shutdown.side_effect = client_shutdown
     pool = StagePool(0, client)
     runtime = object.__new__(runtime_cls)
     runtime._init_cancelled = threading.Event()
+    runtime._init_condition = threading.Condition()
     runtime._stage_init_executor = None
     runtime._mps_servers = {"GPU-0": mocker.MagicMock(close=mocker.MagicMock(side_effect=mps_error))}
     runtime._omni_master_server = None

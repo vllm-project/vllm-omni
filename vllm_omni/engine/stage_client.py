@@ -48,7 +48,7 @@ class StageClient(Protocol):
     is_comprehension: bool
 
     @property
-    def shutdown_complete(self) -> bool: ...
+    def shutdown_deferred(self) -> bool: ...
 
     def check_health(self) -> None: ...
 
@@ -63,9 +63,9 @@ class StageClientBase:
     """
 
     @property
-    def shutdown_complete(self) -> bool:
-        """Whether a ``shutdown()`` that returned normally released everything."""
-        return True
+    def shutdown_deferred(self) -> bool:
+        """Whether ``shutdown()`` returned normally before everything was released."""
+        return False
 
 
 class StagePoolClient(StageClient, Protocol):

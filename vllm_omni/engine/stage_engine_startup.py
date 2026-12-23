@@ -10,6 +10,7 @@ import dataclasses
 import os
 import socket
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -22,7 +23,7 @@ import msgspec
 import torch
 import zmq
 from omegaconf import OmegaConf
-from vllm.config import VllmConfig
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_open_ports_list, zmq_socket_ctx
 from vllm.v1.engine.coordinator import DPCoordinator
@@ -30,6 +31,7 @@ from vllm.v1.engine.utils import (
     CoreEngine,
     CoreEngineLaunch,
     CoreEngineProcManager,
+    CoreEngineState,
     EngineZmqAddresses,
     get_engine_zmq_bind_addresses,
     wait_for_engine_startup,
@@ -53,6 +55,7 @@ from vllm_omni.platforms import current_omni_platform
 logger = init_logger(__name__)
 
 StageRoute = tuple[int, int]
+ALL_CUDA_GPUS = "*"
 
 # Sentinel that signals "auto-assign me a replica_id" on the wire. Negative
 # values are not valid replica ids, so any sub-zero value works equivalently.
@@ -106,6 +109,24 @@ def _serialize_stage_config(stage_config: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+class MPGroup(msgspec.Struct, frozen=True):
+    """Identify a cross-host MP replica by its torch rendezvous endpoint."""
+
+    stage_id: int
+    address: str
+    port: int
+    nodes: int
+
+
+class MPJoin(msgspec.Struct):
+    """One follower's device report, retried until the head admits the group."""
+
+    group: MPGroup
+    rank: int
+    devices: tuple[str, ...]
+    joined: bool = False
+
+
 @dataclass
 class StageAllocation:
     """ZMQ addresses reserved for a single stage."""
@@ -124,6 +145,8 @@ class StageAllocation:
     # the replica host — this field preserves the replica's actual IP so the
     # orchestrator can advertise the correct KV sender endpoint.
     replica_host: str | None = None
+    init_gpu_uuids: tuple[str, ...] = ()
+    mp_group: MPGroup | None = None
 
 
 @dataclass(frozen=True)
@@ -177,6 +200,7 @@ class OmniMasterServer:
         *,
         coordinator_router_address: str | None = None,
         on_register: OnRegisterCallback | None = None,
+        on_mp_join: Callable[[MPJoin, bytes], str] | None = None,
         head_local_replicas: dict[int, list[int]] | None = None,
         deployment_id: str | None = None,
     ) -> None:
@@ -215,6 +239,7 @@ class OmniMasterServer:
         # Fires only for *newly assigned* (auto-assigned) replicas, not for
         # head-side pre-allocated slots that already have head-side clients.
         self._on_register = on_register
+        self._on_mp_join = on_mp_join
         # Per-stage allocation lock + auto-assign cursor, so concurrent
         # registrations from multiple headless processes for the same stage
         # don't race on the routing table.
@@ -571,8 +596,26 @@ class OmniMasterServer:
             logger.warning("[OmniMasterServer] Failed to decode registration message: %s", exc)
             return None
 
-        if msg.get("query") == "deployment_id":
+        if msg.get("query") == "mp_join":
+            status = "rejected"
+            if self._on_mp_join is not None and msg.get("deployment_id") == self.deployment_id:
+                try:
+                    join = msgspec.convert(msg.get("join"), type=MPJoin)
+                    status = self._on_mp_join(join, identity)
+                except msgspec.ValidationError:
+                    logger.warning("Invalid MP follower registration")
+            reg_socket.send_multipart([identity, msgspec.msgpack.encode(status)])
+            return None
+
+        expected = msg.get("deployment_id")
+        if msg.get("query") == "deployment_id" or (expected is not None and expected != self.deployment_id):
             reg_socket.send_multipart([identity, msgspec.msgpack.encode({"deployment_id": self.deployment_id})])
+            return None
+
+        try:
+            mp_group = msgspec.convert(msg.get("mp_group"), type=MPGroup | None)
+        except msgspec.ValidationError:
+            logger.warning("Invalid MP leader registration")
             return None
 
         stage_id_raw = msg.get("stage_id")
@@ -629,6 +672,9 @@ class OmniMasterServer:
                     replica_id,
                     new_bind_address,
                 )
+
+            alloc.init_gpu_uuids = tuple(msg.get("init_gpu_uuids", ()))
+            alloc.mp_group = mp_group
 
             # Mark the slot as filled *inside* the lock. Without this,
             # concurrent auto-assign registrations from a second headless
@@ -729,6 +775,52 @@ def _single_diffusion_parallel_config(*, local_client: bool) -> Any:
     )
 
 
+def init_gpu_uuids(devices: str | None, parallel_config: ParallelConfig) -> tuple[str, ...]:
+    """Return the local CUDA slice, or a wildcard for Ray-managed placement."""
+    if not current_omni_platform.is_cuda():
+        return ()
+    if getattr(parallel_config, "use_ray", False):
+        return (ALL_CUDA_GPUS,)
+    from vllm_omni.engine.cuda_mps import physical_gpu_uuid
+
+    count = _engine_count(parallel_config) * parallel_config.local_world_size
+    visible = [d.strip() for d in devices.split(",")] if devices else [str(i) for i in range(count)]
+    return tuple(d if d.startswith("MIG-") else physical_gpu_uuid(d) for d in visible[:count])
+
+
+def mp_init_group(stage_id: int, pc: ParallelConfig) -> MPGroup | None:
+    """Match MP launchers that participate in one multi-node CUDA replica."""
+    if not current_omni_platform.is_cuda() or getattr(pc, "nnodes_within_dp", 1) <= 1:
+        return None
+    return MPGroup(stage_id, pc.master_addr, pc.master_port, pc.nnodes_within_dp)
+
+
+def wait_for_mp_admission(
+    address: str, port: int, deployment_id: str, stage_id: int, pc: ParallelConfig, timeout: float
+) -> None:
+    """Report this follower's GPUs and wait for permission before spawning workers."""
+    group = mp_init_group(stage_id, pc)
+    if group is None:
+        return
+    devices = init_gpu_uuids(os.environ.get(current_omni_platform.device_control_env_var), pc)
+    join = MPJoin(group, pc.node_rank_within_dp, devices)
+    deadline = time.monotonic() + timeout
+    with zmq_socket_ctx(f"tcp://{address}:{port}", zmq.DEALER, bind=False) as sock:
+        while (remaining := deadline - time.monotonic()) > 0:
+            sock.send(msgspec.msgpack.encode(dict(query="mp_join", deployment_id=deployment_id, join=join)))
+            if not sock.poll(int(remaining * 1000)):
+                break
+            status = msgspec.msgpack.decode(sock.recv())
+            if status == "admitted":
+                return
+            if status == "joined":
+                join.joined = True
+            elif status != "waiting":
+                raise RuntimeError(f"Head rejected MP follower {join.rank} for {group}")
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+    raise TimeoutError(f"Timed out waiting for MP admission for {group}")
+
+
 def register_stage_with_omni_master(
     *,
     omni_master_address: str,
@@ -738,6 +830,9 @@ def register_stage_with_omni_master(
     coordinator: DPCoordinator | None = None,
     replica_id: int | None = 0,
     replica_bind_address: str | None = None,
+    gpu_uuids: tuple[str, ...] = (),
+    mp_group: MPGroup | None = None,
+    expected_deployment_id: str | None = None,
 ) -> StageRegistrationResponse:
     """Register a stage with the omni master server.
 
@@ -759,6 +854,9 @@ def register_stage_with_omni_master(
                 "stage_id": omni_stage_id,
                 "replica_id": wire_replica_id,
                 "stage_config": _serialize_stage_config(omni_stage_config),
+                "init_gpu_uuids": gpu_uuids,
+                "mp_group": mp_group,
+                "deployment_id": expected_deployment_id,
             }
             if coordinator is not None:
                 coordinator_input, coordinator_output = coordinator.get_engine_socket_addresses()
@@ -783,12 +881,14 @@ def register_stage_with_omni_master(
                 )
             response_bytes = reg_sock.recv()
             response_msg = msgspec.msgpack.decode(response_bytes)
+            deployment_id: str = str(response_msg.get("deployment_id") or "")
+            if expected_deployment_id is not None:
+                ensure_matching_deployment_id(expected=expected_deployment_id, actual=deployment_id)
             handshake_address: str = response_msg["handshake_address"]
             input_address: str = response_msg["input_address"]
             output_address: str = response_msg["output_address"]
             assigned_replica_id: int = int(response_msg.get("replica_id", wire_replica_id))
             coord_router_addr: str | None = response_msg.get("coordinator_router_address")
-            deployment_id: str = str(response_msg.get("deployment_id") or "")
             logger.info(
                 "Stage %d replica %d registered; handshake_address=%s",
                 omni_stage_id,
@@ -868,11 +968,42 @@ def ensure_matching_deployment_id(*, expected: str, actual: str) -> None:
 
 
 @contextlib.contextmanager
+def _remote_handshake_socket(
+    address: str, stage_label: str, hello_deadline: float | None, timeout: float
+) -> Iterator[zmq.Socket]:
+    """Bound admission through HELLO, then allow one stage timeout for READY.
+
+    The socket owns a private ZMQ context. Terminating it interrupts upstream's
+    poll even without a local child sentinel. Close the socket before joining
+    the timer because context termination waits for all sockets to close.
+    """
+    with zmq_socket_ctx(address, zmq.ROUTER, bind=True) as sock:
+        remaining = timeout if hello_deadline is None else hello_deadline - time.monotonic()
+        if remaining <= 0 or not sock.poll(int(remaining * 1000)):
+            raise TimeoutError(f"{stage_label} timed out waiting for HELLO after GPU admission")
+        timer = threading.Timer(timeout, sock.context.term)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield sock
+        except zmq.ContextTerminated as exc:
+            raise TimeoutError(f"{stage_label} did not report READY within {timeout}s") from exc
+        finally:
+            timer.cancel()
+            sock.close(linger=0)
+            timer.join()
+
+
+@contextlib.contextmanager
 def connect_remote_engine_cores(
     vllm_config: VllmConfig,
     omni_master_server: OmniMasterServer,
     stage_id: int,
     replica_id: int = 0,
+    *,
+    hello_deadline: float | None = None,
+    stage_init_timeout: float = _DEFAULT_STARTUP_TIMEOUT_S,
+    on_unconfirmed_init: Callable[[], None] | None = None,
 ) -> Iterator[StageReplicaResources]:
     """Wait for remote engine cores to connect through the omni handshake."""
     addresses = omni_master_server.get_zmq_addresses(stage_id, replica_id=replica_id)
@@ -898,7 +1029,7 @@ def connect_remote_engine_cores(
         replica_id,
     )
 
-    handshake_bind_address = omni_master_server.get_allocation(stage_id, replica_id=replica_id).handshake_bind_address
+    alloc = omni_master_server.get_allocation(stage_id, replica_id=replica_id)
 
     omni_master_server.release_route_port_reservations(
         stage_id,
@@ -907,7 +1038,9 @@ def connect_remote_engine_cores(
         data=False,
     )
     try:
-        with zmq_socket_ctx(handshake_bind_address, zmq.ROUTER, bind=True) as handshake_socket:
+        with _remote_handshake_socket(
+            alloc.handshake_bind_address, f"stage-{stage_id} replica-{replica_id}", hello_deadline, stage_init_timeout
+        ) as handshake_socket:
             yield StageReplicaResources(
                 coordinator=coordinator,
                 addresses=addresses,
@@ -926,6 +1059,8 @@ def connect_remote_engine_cores(
                 ),
             )
     finally:
+        if on_unconfirmed_init is not None and any(e.state == CoreEngineState.CONNECTED for e in engines_to_handshake):
+            on_unconfirmed_init()
         omni_master_server.release_route_port_reservations(
             stage_id,
             replica_id,
@@ -1348,6 +1483,7 @@ def launch_headless_llm_replica(
     coordinator: DPCoordinator | None = None,
     replica_bind_address: str | None = None,
     expected_deployment_id: str | None = None,
+    stage_init_timeout: int = _DEFAULT_STARTUP_TIMEOUT_S,
 ) -> CoreEngineProcManager:
     """Register and launch one headless LLM replica.
 
@@ -1372,9 +1508,10 @@ def launch_headless_llm_replica(
         coordinator=coordinator,
         replica_id=None,
         replica_bind_address=replica_bind_address,
+        gpu_uuids=init_gpu_uuids(os.environ.get(current_omni_platform.device_control_env_var), parallel_config),
+        mp_group=mp_init_group(stage_id, parallel_config),
+        expected_deployment_id=expected_deployment_id,
     )
-    if expected_deployment_id is not None:
-        ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
 
     manager = StageEngineCoreProcManager(
         local_engine_count=local_engine_count,
@@ -1388,6 +1525,7 @@ def launch_headless_llm_replica(
         omni_stage_id=stage_id,
         omni_coordinator_address=response.coordinator_router_address,
         omni_replica_base_id=response.replica_id,
+        omni_handshake_timeout_s=stage_init_timeout,
     )
     logger.info(
         "[Headless] Stage %d replica id=%d up (coord=%s)",
@@ -1411,6 +1549,7 @@ def launch_headless_llm_replicas(
     per_replica_devices: list[str | None],
     replica_bind_address: str | None = None,
     expected_deployment_id: str | None = None,
+    stage_init_timeout: int = _DEFAULT_STARTUP_TIMEOUT_S,
 ) -> None:
     """Launch, monitor, and clean up all local headless LLM replicas."""
     parallel_config = vllm_config.parallel_config
@@ -1453,6 +1592,7 @@ def launch_headless_llm_replicas(
                 stage_id=stage_id,
                 stage_config=stage_config,
                 coordinator=coordinator,
+                stage_init_timeout=stage_init_timeout,
                 replica_bind_address=replica_bind_address,
                 expected_deployment_id=expected_deployment_id,
             )

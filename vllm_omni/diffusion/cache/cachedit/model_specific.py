@@ -20,7 +20,7 @@ from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
 from cache_dit.caching.cache_blocks.pattern_0_1_2 import CachedBlocks_Pattern_0_1_2
 from cache_dit.caching.cache_blocks.pattern_3_4_5 import CachedBlocks_Pattern_3_4_5
 from cache_dit.caching.cache_contexts import BasicCacheConfig
-from cache_dit.caching.cache_contexts.cache_manager import CachedContextManager
+from cache_dit.caching.cache_contexts.cache_manager import CachedContextManager, ContextNotExistError
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cache.cachedit.backend import (
@@ -753,6 +753,87 @@ class BagelCachedAdapter(CachedAdapter):
         return total_cached_blocks
 
 
+class QwenImage21CachedBlocks(CachedBlocks_Pattern_3_4_5):
+    """Cache-DiT wrapper that skips cache state on Qwen-Image-2.1 prefill.
+
+    Qwen prefill runs on text/condition-image plus target tokens, while decode
+    runs on target tokens only. Cache-DiT's Fn/Bn buffers assume one sequence
+    layout per request, so updating them from the larger prefill call makes
+    the first decode step fail a shape check (or evict the useful buffers).
+    ``cache_write_len`` is non-None only on prefill, where the transformer
+    writes its own prefix KV cache.
+    """
+
+    @staticmethod
+    def _is_prefill_call(kwargs: dict[str, Any]) -> bool:
+        return kwargs.get("cache_write_len") is not None
+
+    def forward(self, hidden_states: torch.Tensor, *args, **kwargs):
+        if self._is_prefill_call(kwargs):
+            # The prefill is the first scheduled denoising step, so it must advance
+            # Cache-DiT's step counters even though it must not populate the Fn/Bn
+            # buffers (those hold target-token residuals for decode). Without the
+            # mark, ``is_pre_refreshed()`` and an SCM mask stay one step out of phase
+            # with the actual denoise loop.
+            try:
+                self.context_manager.set_context(self.cache_context)
+                self._check_cache_params()
+            except ContextNotExistError as exc:
+                logger.warning("context not exist: %s, skip cache.", exc)
+            else:
+                self.context_manager.mark_step_begin()
+
+            hidden_states, new_encoder_hidden_states = self.call_blocks(
+                hidden_states,
+                *args,
+                **kwargs,
+            )
+            return self._process_forward_outputs(hidden_states, new_encoder_hidden_states)
+
+        return super().forward(hidden_states, *args, **kwargs)
+
+
+class QwenImage21CachedAdapter(CachedAdapter):
+    """Custom CachedAdapter for Qwen-Image-2.1 that uses QwenImage21CachedBlocks."""
+
+    @classmethod
+    def collect_unified_blocks(
+        cls,
+        block_adapter: BlockAdapter,
+        contexts_kwargs: list[dict],
+    ) -> list[dict[str, torch.nn.ModuleList]]:
+        BlockAdapter.assert_normalized(block_adapter)
+
+        total_cached_blocks: list[dict[str, torch.nn.ModuleList]] = []
+        assert hasattr(block_adapter.pipe, "_context_manager")
+
+        for i in range(len(block_adapter.transformer)):
+            unified_blocks_bind_context = {}
+            for j in range(len(block_adapter.blocks[i])):
+                cache_config: BasicCacheConfig = contexts_kwargs[i * len(block_adapter.blocks[i]) + j]["cache_config"]
+                unified_blocks_bind_context[block_adapter.unique_blocks_name[i][j]] = torch.nn.ModuleList(
+                    [
+                        QwenImage21CachedBlocks(
+                            # 0. Transformer blocks configuration
+                            block_adapter.blocks[i][j],
+                            transformer=block_adapter.transformer[i],
+                            forward_pattern=block_adapter.forward_pattern[i][j],
+                            check_forward_pattern=block_adapter.check_forward_pattern,
+                            check_num_outputs=block_adapter.check_num_outputs,
+                            # 1. Cache/Prune context configuration
+                            cache_prefix=block_adapter.blocks_name[i][j],
+                            cache_context=block_adapter.unique_blocks_name[i][j],
+                            context_manager=block_adapter.pipe._context_manager,
+                            cache_type=cache_config.cache_type,
+                        )
+                    ]
+                )
+
+            total_cached_blocks.append(unified_blocks_bind_context)
+
+        return total_cached_blocks
+
+
 class SensenovaCachedBlocks(CachedBlocks_Pattern_3_4_5):
     """
     Custom CachedBlocks for SenseNova-U1 that only caches image-token hidden
@@ -1046,5 +1127,6 @@ def register_custom_dit_enablers() -> None:
 
 __all__ = [
     "BagelCachedAdapter",
+    "QwenImage21CachedAdapter",
     "SensenovaCachedAdapter",
 ]

@@ -17,6 +17,7 @@ from diffusers.schedulers.scheduling_flow_match_euler_discrete import FlowMatchE
 from torch import nn
 
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
+    DEFAULT_NUM_INFERENCE_STEPS,
     QwenImage21Pipeline,
     get_qwen_image_21_pre_process_func,
 )
@@ -138,8 +139,8 @@ def test_default_num_inference_steps_is_sample_sigmas_length():
     assert _toy_pipeline(SAMPLE_SIGMAS).default_num_inference_steps == len(SAMPLE_SIGMAS)
 
 
-def test_default_num_inference_steps_is_none_without_sample_sigmas():
-    assert _toy_pipeline(None).default_num_inference_steps is None
+def test_default_num_inference_steps_falls_back_to_forward_default():
+    assert _toy_pipeline(None).default_num_inference_steps == DEFAULT_NUM_INFERENCE_STEPS
 
 
 # ---------------------------------------------------------------------------

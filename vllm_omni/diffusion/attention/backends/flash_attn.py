@@ -233,6 +233,8 @@ class FA4SparseAdapter(BlockSparseAdapter):
         block_size: tuple[int, int],
     ) -> None:
         self.validate_selection(implementation, head_size)
+        if device.type != "cuda":
+            raise ValueError(f"The FA4 shared-block adapter requires CUDA tensors; got device type {device.type!r}")
         # FA4 tile compatibility is intentionally deferred to execute() with
         # actual Q/K/V; see docs/design/feature/fa4_subblock_poc.md.
         _, _, dependency_version = self._load_api()
@@ -513,7 +515,7 @@ class FlashAttentionBackend(AttentionBackend):
     supports_paged_kv: bool = True
 
     @classmethod
-    def get_block_sparse_adapter(cls) -> type[FA4SparseAdapter]:
+    def get_block_sparse_adapter(cls) -> type[FA4SparseAdapter] | None:
         return FA4SparseAdapter
 
     @classmethod

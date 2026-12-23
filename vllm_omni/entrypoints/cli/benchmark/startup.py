@@ -37,6 +37,7 @@ from vllm_omni.entrypoints.omni_base import OmniBase
 from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 SHUTDOWN_TIMEOUT_S = 180.0
+LEFTOVER_EXIT_TIMEOUT_S = 5.0
 CLEAN_EXIT_CODES = frozenset({0, -signal.SIGTERM, 128 + signal.SIGTERM})
 
 
@@ -192,6 +193,7 @@ def run_startup_in_subprocess(args: TrackingNamespace) -> dict[str, Any]:
         for descendant in descendants:
             with contextlib.suppress(psutil.NoSuchProcess):
                 descendant.kill()
+        psutil.wait_procs(descendants, timeout=LEFTOVER_EXIT_TIMEOUT_S)
     return {**result, "shutdown": shutdown}
 
 

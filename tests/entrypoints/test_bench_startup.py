@@ -139,8 +139,8 @@ class FakeClient:
 
 
 class FakeEngine:
-    def __init__(self, clients, alive):
-        self.stage_pools = [StagePool(0, clients)]
+    def __init__(self, stages, alive):
+        self.stage_pools = [StagePool(stage_id, clients) for stage_id, clients in enumerate(stages)]
         self.alive = alive
         self.shutdown_outcome = None
 
@@ -149,8 +149,8 @@ class FakeEngine:
 
 
 class FakeOmni(OmniBase):
-    def __init__(self, stage=None, engine_outcome="clean", clients=None, engine_alive=True, on_close=None):
-        self.engine = FakeEngine(clients or [FakeClient()], engine_alive)
+    def __init__(self, stage=None, engine_outcome="clean", stages=None, engine_alive=True, on_close=None):
+        self.engine = FakeEngine(stages or [[FakeClient()]], engine_alive)
         self.stage = stage
         self.engine_outcome = engine_outcome
         self.on_close = on_close
@@ -205,8 +205,10 @@ def hang_with_a_stage(args, result_queue):
 
 
 def crash_with_a_stage(args, result_queue):
-    stage = subprocess.Popen(["sleep", "600"])
-    result_queue.put({"total_startup_time": 2.0, "stage_pid": stage.pid})
+    stage = subprocess.Popen(["sh", "-c", "sleep 600 & wait"])
+    while not (workers := psutil.Process(stage.pid).children()):
+        time.sleep(0.05)
+    result_queue.put({"total_startup_time": 2.0, "stage_pid": stage.pid, "worker_pid": workers[0].pid})
     time.sleep(1.0)
     os._exit(3)
 
@@ -264,16 +266,16 @@ class TestShutdownTiming:
             pytest.param(raise_error, {}, "failed", id="stage-raises"),
             pytest.param(signal.SIG_IGN, {}, "killed", id="stage-ignores-sigterm"),
             pytest.param(exit_like_a_stage, {"engine_alive": False}, "failed", id="orchestrator-dead-before-close"),
-            pytest.param(exit_like_a_stage, {"clients": [FakeClient(), None]}, "failed", id="replica-evicted"),
+            pytest.param(exit_like_a_stage, {"stages": [[FakeClient(), None]]}, "failed", id="replica-evicted"),
             pytest.param(
                 exit_like_a_stage,
-                {"clients": [FakeClient(), FakeClient(EngineDeadError())]},
+                {"stages": [[FakeClient()], [FakeClient(), FakeClient(EngineDeadError())]]},
                 "failed",
-                id="replica-dead",
+                id="replica-dead-in-second-stage",
             ),
             pytest.param(
                 exit_like_a_stage,
-                {"clients": [FakeClient(RuntimeError("DiffusionExecutor is closed."))]},
+                {"stages": [[FakeClient(RuntimeError("DiffusionExecutor is closed."))]]},
                 "failed",
                 id="executor-closed",
             ),
@@ -364,6 +366,7 @@ class TestShutdownTiming:
 
         assert result["shutdown"] == {"outcome": "failed", "close_time": None}
         assert wait_until_gone(result["stage_pid"])
+        assert wait_until_gone(result["worker_pid"])
 
     def test_result_flushed_just_before_exit_is_not_lost(self, mocker):
         process = mocker.Mock()

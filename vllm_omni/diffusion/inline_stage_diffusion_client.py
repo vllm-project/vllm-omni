@@ -372,9 +372,9 @@ class InlineStageDiffusionClient(StageClientBase):
             raise
 
     @property
-    def shutdown_complete(self) -> bool:
-        """Whether the engine released its resources; ``shutdown()`` can return before that."""
-        return self._shutdown_complete
+    def shutdown_deferred(self) -> bool:
+        """Whether ``shutdown()`` returned while the engine's worker thread was still busy."""
+        return self._shutting_down and not self._shutdown_complete
 
     def shutdown(self) -> None:
         with self._shutdown_lock:

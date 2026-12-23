@@ -1019,7 +1019,7 @@ class OmniEngineBase:
         ``shutdown_outcome`` then tells how the stage cleanup ended: ``clean``,
         ``deferred`` if the orchestrator outlived its join timeout and a daemon
         thread took over, or ``failed`` if the orchestrator crashed or a stage
-        was not released.
+        was not released. How the stage processes exited is not checked here.
         """
         if getattr(self, "_shutdown_called", False):
             return
