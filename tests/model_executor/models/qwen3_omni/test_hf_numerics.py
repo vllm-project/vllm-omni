@@ -42,7 +42,6 @@ _DTYPES = [torch.float32, torch.bfloat16]
 _requires_cuda = pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="needs CUDA")
 # The MoE cases run vLLM's Triton fused_experts, which XPU launches as well.
 _requires_cuda_or_xpu = pytest.mark.skipif(not NVIDIA_CUDA_OR_XPU, reason="needs NVIDIA CUDA or XPU")
-# Configuration rejection precedes the CUDA/XPU fused-expert path.
 _requires_parallelism_validation_device = pytest.mark.skipif(
     not (NVIDIA_CUDA_OR_XPU or current_omni_platform.is_rocm()), reason="needs CUDA, ROCm or XPU"
 )
@@ -291,10 +290,15 @@ def _build_layer(
     enforce_eager=False,
     enable_expert_parallel=False,
 ):
+    config = _TEXT_CONFIG
+    sections = [3, 3, 2]
+    if current_omni_platform.is_rocm():
+        config = {**config, "hidden_size": 512, "head_dim": 128}
+        sections = [24, 20, 20]
     Qwen3MoeConfig(
-        **_TEXT_CONFIG,
+        **config,
         architectures=["Qwen3MoeForCausalLM"],
-        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [3, 3, 2]},
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "mrope_section": sections},
     ).save_pretrained(tmp_path)
     vllm_config = VllmConfig(
         model_config=ModelConfig(
