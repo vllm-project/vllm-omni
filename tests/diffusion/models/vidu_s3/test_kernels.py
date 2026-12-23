@@ -17,6 +17,7 @@ _ASCEND = [
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
+_ASCEND_A2 = _ASCEND[:1]
 _shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=True)
 
 
@@ -55,6 +56,30 @@ def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, gr
 
     actual = int8_linear(x.to(device), weights.to(device), scales.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
+
+
+@pytest.mark.parametrize("device", _ASCEND_A2, indirect=True)
+@pytest.mark.parametrize(("in_features", "out_features", "group_size"), [(256, 128, 64), (256, 128, 128)])
+def test_vidu_transposed_refiner_int8_matches_native_layout(device, in_features, out_features, group_size):
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+    from vllm_omni.diffusion.models.vidu_s3.utils import ascend_avatar_acceleration
+
+    generator = torch.Generator().manual_seed(11)
+    params = {
+        "weight": torch.randint(-127, 128, (out_features, in_features), generator=generator, dtype=torch.int8),
+        "weight_scale": torch.rand(out_features, in_features // group_size, generator=generator) * 0.01,
+    }
+    native = Int8Linear(in_features, out_features, group_size=group_size)
+    transposed = Int8Linear(in_features, out_features, group_size=group_size)
+    for module in (native, transposed):
+        module.load_state_dict(params)
+        module.to(device)
+    transposed.use_transposed_ascend_int8 = True
+    x = torch.randn((2, 17, in_features), generator=generator, dtype=torch.bfloat16).to(device)
+    with ascend_avatar_acceleration(stage_parallel=True):
+        expected, actual = native(x), transposed(x)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+    assert transposed.weight.is_contiguous()
 
 
 @pytest.mark.cpu
@@ -149,6 +174,25 @@ def test_vidu_rotary_tables(device: torch.device) -> None:
     assert phases.widths == widths
     torch.testing.assert_close(phases.cos.cpu(), angles.cos(), atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(phases.sin.cpu(), angles.sin(), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("device", _ASCEND_A2, indirect=True)
+@pytest.mark.parametrize("token_major", [False, True])
+def test_vidu_ascend_tiled_video_rotary_matches_reference(device, token_major):
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.utils import ascend_avatar_acceleration
+
+    generator = torch.Generator().manual_seed(42)
+    x = torch.randn((1, 2, 42, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    if token_major:
+        x = x[0].transpose(0, 1)
+    else:
+        x = x.float()
+    phases = video_rotary([(2, 3, 7)], 1, 128, device, mode="exp")
+    expected = apply_rotary(x, phases, output_dtype=torch.bfloat16)
+    with ascend_avatar_acceleration(stage_parallel=True):
+        actual = apply_rotary(x, phases, output_dtype=torch.bfloat16)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @_shared_devices
@@ -874,3 +918,51 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
     for got, expected in zip(cl_reenc, ref_reenc, strict=True):
         assert torch.isfinite(got).all()
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("device", _ASCEND_A2, indirect=True)
+@pytest.mark.parametrize("audio", [False, True])
+def test_vidu_ascend_refiner_weighted_qk_rotation(device, audio):
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import temporal_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.utils import ascend_avatar_acceleration
+
+    attention = RefinerAttention(256, 2, avatar=True, quantized=True).to(device)
+    norm = attention.a_q_layernorm if audio else attention.q_layernorm
+    with torch.no_grad():
+        norm.weight.copy_(torch.linspace(0.5, 1.5, 128, device=device))
+    generator = torch.Generator().manual_seed(42)
+    values = torch.randn((1, 2, 42, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    phases = (
+        temporal_rotary(0, 42, 32, device, mode="exp")
+        if audio
+        else video_rotary([(2, 3, 7)], 1, 128, device, mode="exp")
+    )
+    expected = attention.rotate_qk(values, norm, phases)
+    with ascend_avatar_acceleration(stage_parallel=True):
+        actual = attention.rotate_qk(values, norm, phases)
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.001)
+
+
+@pytest.mark.parametrize("device", _ASCEND_A2, indirect=True)
+@pytest.mark.parametrize("mode", ["selected", "channel", "token"])
+@pytest.mark.parametrize("with_residual", [True, False])
+def test_vidu_ascend_refiner_affine_parity(device, mode, with_residual):
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import refiner_affine
+    from vllm_omni.diffusion.models.vidu_s3.utils import ascend_avatar_acceleration, ascend_stage_parallel
+
+    gen = torch.Generator().manual_seed(109)
+    x = torch.randn(17, 128, generator=gen, dtype=torch.bfloat16).to(device)
+    scale = torch.randn(2, 128, generator=gen).to(device)
+    selector = torch.arange(17, device=device) % 2 if mode == "selected" else None
+    residual = x if with_residual else None
+    if mode == "channel":
+        scale = scale[:1]
+    elif mode == "token":
+        scale = torch.randn(17, 128, generator=gen).to(device)
+    expected = refiner_affine(x, scale, residual, selector=selector)
+    with ascend_avatar_acceleration(stage_parallel=True):
+        assert ascend_stage_parallel(device)
+        actual = refiner_affine(x, scale, residual, selector=selector)
+    assert not ascend_stage_parallel(device)
+    torch.testing.assert_close(actual, expected)

@@ -178,6 +178,7 @@ EXCLUDED_MODELS = [
     # kernels, so there is no tiny builder; covered by the CPU contract tests
     # in tests/diffusion/models/vidu_s3.
     "ViduS3Pipeline",
+    "ViduS3AscendAvatarPipeline",
 ]
 
 

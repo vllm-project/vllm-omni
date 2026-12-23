@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import threading
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,13 +25,17 @@ import torch
 from PIL import Image
 
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.models.interface import supports_step_execution
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3
 from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import (
+    ViduS3AscendAvatarPipeline,
     ViduS3Pipeline,
     build_payload,
     resolve_model_root,
     run_on_rank_zero,
     text_encoder_path,
+    validate_configuration,
+    validate_parallelism,
     vidu_s3_post_process,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -391,6 +395,120 @@ def test_pipeline_accepts_supported_parallel_layouts(tmp_path, variant, parallel
     ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
 
 
+def test_ascend_avatar_rejects_world_vae_sharding(tmp_path):
+    config = _config_for(tmp_path, "avatar-mini", DiffusionParallelConfig(ulysses_degree=8, vae_patch_parallel_size=8))
+    validate_parallelism(config, "mini")
+    with pytest.raises(ValueError, match="own the VAE decode group"):
+        validate_parallelism(config, "mini", stage_parallel=True)
+
+
+@pytest.mark.parametrize("rank", [0, 3, 4, 7])
+def test_ascend_avatar_decode_group_is_local_to_refiner(monkeypatch, rank):
+    group = object()
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: SimpleNamespace(rank_in_group=rank))
+    monkeypatch.setattr(ViduS3Pipeline, "load_vae", lambda self: SimpleNamespace(stage_decode_group=None, group=None))
+    pipe = ViduS3AscendAvatarPipeline.__new__(ViduS3AscendAvatarPipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.avatar_refiner_group = group
+    codec = pipe.load_vae()
+    assert codec.group is None
+    assert codec.stage_decode_group is (group if rank < 4 else None)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_ascend_avatar_invalid_portrait_rejected_on_all_ranks(tmp_path, corrupt):
+    portrait = tmp_path / "portrait.png"
+    if corrupt:
+        portrait.write_bytes(b"invalid image")
+    batch = _batch(tmp_path, task="avatar", extra_overrides={"image_path": str(portrait)})
+    shared: dict = {}
+    for rank in (0, 1):
+        with pytest.raises(OmniClientError, match="readable local image"):
+            run_on_rank_zero(
+                _Group(rank, shared),
+                lambda: build_payload(batch, "avatar", stage_parallel=True),
+                client_error=OmniClientError,
+            )
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_avatar_vae_convolutions_preserve_temporal_context(cached):
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
+
+    from vllm_omni.diffusion.models.vidu_s3.vae import install_decoder_implicit_spatial_padding, install_image_conv2d
+
+    vae = torch.nn.Module()
+    vae.encoder = torch.nn.Sequential(WanCausalConv3d(2, 3, 3, padding=1))
+    vae.decoder = torch.nn.Sequential(WanCausalConv3d(2, 3, 3, padding=1))
+    image = torch.randn(1, 2, 1, 6, 7)
+    video = torch.randn(1, 2, 3, 6, 7)
+    cache = torch.randn(1, 2, 2, 6, 7) if cached else None
+    before = [op(x, cache) for op in (vae.encoder[0], vae.decoder[0]) for x in (image, video)]
+    assert install_image_conv2d(vae) == 1
+    assert install_decoder_implicit_spatial_padding(vae) == 1
+    after = [op(x, cache) for op in (vae.encoder[0], vae.decoder[0]) for x in (image, video)]
+    torch.testing.assert_close(after, before)
+
+
+def test_ascend_avatar_uses_request_streaming(tmp_path, monkeypatch):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.engine.stage_init_utils import build_diffusion_config, extract_stage_metadata_from_omni_stage_config
+    from vllm_omni.platforms import current_omni_platform
+
+    model = str(_make_model_index(tmp_path, variants=("avatar-mini",)))
+    if current_omni_platform.device_control_env_var:
+        monkeypatch.delenv(current_omni_platform.device_control_env_var, raising=False)
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 8)
+    resolution = resolve_omni_config(
+        model,
+        trust_remote_code=False,
+        deploy_config_path=str(get_deploy_config_path("vidu_s3_avatar_a2.yaml")),
+        cli_overrides={"model_class_name": "ViduS3AscendAvatarPipeline"},
+        stage_overrides=None,
+        strategy_config_path=None,
+    )
+    [stage] = resolution.stage_configs
+    metadata = extract_stage_metadata_from_omni_stage_config(stage)
+    config = build_diffusion_config(model, stage, metadata)
+    assert config.model_class_name == "ViduS3AscendAvatarPipeline"
+    assert config.parallel_config.world_size == config.parallel_config.ulysses_degree == 8
+    assert config.streaming_output and not config.step_execution
+    validate_configuration(config, stage_parallel=True)
+    validate_parallelism(config, "mini", stage_parallel=True)
+    assert not supports_step_execution(ViduS3AscendAvatarPipeline)
+    assert supports_step_execution(ViduS3Pipeline)
+
+
+@pytest.mark.parametrize("exception_type", [RuntimeError, ValueError])
+def test_ascend_avatar_retires_workers_after_rank_local_stage_failure(exception_type):
+    stage_error = exception_type("NPU stage failed before the next collective")
+    with pytest.raises(SystemExit, match="Vidu S3 stage communication failed") as stopped:
+        with pipeline_vidu_s3.avatar_stage_transport():
+            raise stage_error
+    assert stopped.value.__cause__ is stage_error
+
+
+def test_ascend_avatar_rejects_window_larger_than_stream_budget(tmp_path):
+    request = _batch(tmp_path, task="avatar", size=(256, 256), extra_overrides={"backbone_resolution": "768"})
+    assert build_payload(request, "avatar")["resolution"] == "768"
+    with pytest.raises(OmniClientError, match="first Vidu S3 video window exceeds streaming_max_output_bytes"):
+        build_payload(request, "avatar", stage_parallel=True)
+
+    request.sampling_params.extra_args["backbone_resolution"] = "512"
+    assert build_payload(request, "avatar", stage_parallel=True)["resolution"] == "512"
+
+
+@pytest.mark.parametrize("degree, step_execution, resident", [(4, False, True), (8, True, True), (8, False, False)])
+def test_ascend_avatar_rejects_incompatible_layout(tmp_path, degree, step_execution, resident):
+    config = _config_for(tmp_path, "avatar-mini", DiffusionParallelConfig(ulysses_degree=degree))
+    config.model_config["keep_models_resident"] = resident
+    config.step_execution = step_execution
+    config.streaming_output = True
+    with pytest.raises(ValueError, match="stage-parallel streaming requires avatar-mini"):
+        validate_configuration(config, stage_parallel=True)
+
+
 # ---------------------------------------------------------------------------
 # Rank-zero conditioning
 # ---------------------------------------------------------------------------
@@ -433,6 +551,80 @@ def test_rank_zero_failure_without_a_client_error_is_a_runtime_error():
         run_on_rank_zero(_Group(0, shared), fail)
     with pytest.raises(RuntimeError, match="ValueError: bad prompt"):
         run_on_rank_zero(_Group(1, shared), fail)
+
+
+def test_rank_zero_tensor_payload_uses_tensor_broadcast_and_propagates_failure():
+    class TensorGroup(_Group):
+        def broadcast_object(self, obj, src=0):
+            pytest.fail("Conditioning tensors must not be sent as objects")
+
+        def broadcast_tensor_dict(self, obj, src=0):
+            return super().broadcast_object(obj, src)
+
+    shared: dict = {}
+    leader, peer = TensorGroup(0, shared), TensorGroup(1, shared)
+    expected = {"embedding": torch.arange(4, dtype=torch.bfloat16), "mask": torch.ones(4, dtype=torch.long)}
+    run_on_rank_zero(leader, lambda: expected, tensor_payload=True)
+    received = run_on_rank_zero(peer, lambda: pytest.fail("rank 1 must not encode"), tensor_payload=True)
+    torch.testing.assert_close(received, expected)
+
+    def fail():
+        raise FileNotFoundError("missing.wav")
+
+    with pytest.raises(FileNotFoundError, match="missing.wav"):
+        run_on_rank_zero(leader, fail, tensor_payload=True, client_error=OmniClientError)
+    with pytest.raises(OmniClientError, match="FileNotFoundError: missing.wav"):
+        run_on_rank_zero(peer, fail, tensor_payload=True, client_error=OmniClientError)
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@torch.inference_mode()
+def test_precomputed_avatar_upscaler_matches_two_refiner_windows(tmp_path, monkeypatch, sharded):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import LatentUpscaler, ViduS3DenseRefiner
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3AvatarRefinerRequest
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"video_channels": 2, "upscaler_channels": 32, "upscaler_blocks": 1})
+    )
+    refiner = ViduS3DenseRefiner.__new__(ViduS3DenseRefiner)
+    torch.nn.Module.__init__(refiner)
+    refiner.device = torch.device("cpu")
+    refiner.dtype = torch.bfloat16
+    refiner.task = "avatar"
+    refiner.patch_embed = torch.nn.Sequential(torch.nn.Linear(2, 1))
+    refiner.a_embed = torch.nn.Sequential(torch.nn.Linear(8, 1))
+    refiner.upscaler = LatentUpscaler(2, 32, 1)
+    monkeypatch.setattr(refiner, "prepare_positions", lambda state, audio: None)
+    monkeypatch.setattr(refiner, "forward_with_positions", lambda state, audio, positions: torch.zeros_like(state))
+    tensors = {f"upscaler.{key}": value for key, value in refiner.upscaler.state_dict().items()}
+    unrelated = "final_layer.weight"
+    if sharded:
+        save_file(tensors, tmp_path / "upscaler.safetensors")
+        save_file({unrelated: torch.zeros(1)}, tmp_path / "refiner.safetensors")
+        weight_map = dict.fromkeys(tensors, "upscaler.safetensors") | {unrelated: "refiner.safetensors"}
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    else:
+        save_file(tensors | {unrelated: torch.zeros(1)}, tmp_path / "model.safetensors")
+    upscaler = LatentUpscaler.from_checkpoint(tmp_path, refiner.device)
+    generator = torch.Generator().manual_seed(42)
+    head = torch.randn(1, 2, 4, 2, 2, generator=generator)
+    body = torch.randn(1, 2, 3, 2, 2, generator=generator)
+    ref = torch.randn(1, 2, 1, 4, 4, generator=generator)
+    audio = torch.randn(1, 8, 25, generator=generator)
+    first = ViduS3AvatarRefinerRequest(head, audio, ref)
+    second = ViduS3AvatarRefinerRequest(body, audio, ref, latent_start=4)
+
+    refiner.reset()
+    expected = [refiner.infer(first), refiner.infer(second)]
+    refiner.reset()
+    windows = [
+        replace(first, upscaled_latent=upscaler(head)),
+        replace(second, upscaled_latent=upscaler(torch.cat((head[:, :, -1:], body), dim=2))),
+    ]
+    for request, output in zip(windows, expected, strict=True):
+        torch.testing.assert_close(refiner.infer(request), output, atol=0, rtol=0)
 
 
 # ---------------------------------------------------------------------------
@@ -960,6 +1152,179 @@ def test_a_failure_before_any_stage_keeps_resident_models_unless_memory_ran_out(
         pipeline.forward(SimpleNamespace(is_dummy_run=lambda: False))
     assert pipeline.resident_models == ({"backbone": backbone} if kept else {})
     assert pipeline.keep_models_resident is kept
+
+
+class _StageGroup:
+    """Rank 0 of the eight-rank Ascend stage-parallel world group.
+
+    ``world_size`` is 1 so rank-zero conditioning runs its callback in place.
+    """
+
+    world_size = 1
+    ranks = list(range(8))
+    cpu_group = None
+    rank_in_group = rank = 0
+
+
+@pytest.mark.parametrize(
+    ("prompt", "message"),
+    [("[not json", "not valid timeline JSON"), ("A test prompt.", "Invalid Vidu S3 driving audio")],
+)
+def test_ascend_stream_rejects_a_request_before_staging_and_keeps_resident_models(
+    tmp_path, od_config, monkeypatch, prompt, message
+):
+    pipeline, built = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
+    pipeline.ascend_avatar_stage_parallel = True
+    pipeline.avatar_transfer_group = object()
+    group = _StageGroup()
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: group)
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_prompts", lambda *args: ([torch.zeros(4)], [torch.ones(4)]))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor, op=None, group=None: None)
+
+    resident = {name: pipeline.stage_model(name) for name in ("vae", "backbone", "refiner")}
+    batch = _batch(tmp_path, task="avatar", prompt=prompt, size=(256, 256))
+    payload = build_payload(batch, "avatar", cache=pipeline.conditioning, stage_parallel=True)
+
+    pipeline.stage_reached = False
+    with pytest.raises(OmniClientError, match=message):
+        pipeline.stream_avatar_stages(payload, group)
+    assert not pipeline.stage_reached
+    assert pipeline.backbone is None and pipeline.refiner is None
+
+    with pytest.raises(OmniClientError, match=message):
+        pipeline.forward(batch)
+    assert pipeline.resident_models == resident
+    assert len(built) == 3
+
+    assert all(pipeline.stage_model(name) is model for name, model in resident.items())
+    assert len(built) == 3
+
+
+@pytest.mark.parametrize("stop", [None, "cancel", "disconnect"])
+def test_ascend_stream_two_windows_and_cleanup(tmp_path, od_config, monkeypatch, stop):
+    pipeline, stages = _pipeline_with_stage_doubles(od_config, monkeypatch, resident=True)
+    pipeline.device = torch.device("cpu")
+    pipeline.avatar_transfer_group = object()
+    pipeline.avatar_refiner_group = object()
+    samples = pipeline_vidu_s3.SAMPLES_PER_FRAME
+    track = torch.arange(2 * 25 * samples, dtype=torch.float32).reshape(2, -1)
+    track[:, :samples] = 0
+    pipeline.ascend_avatar_stage_parallel = True
+    batch = _batch(tmp_path, task="avatar", num_frames=25, size=(256, 256))
+    chunks: list[pipeline_vidu_s3.DiffusionOutput] = []
+
+    def refine(state, latent, index, *, last, upscaled_latent):
+        assert latent.shape[2] == (4 if index == 0 else 3)
+        assert upscaled_latent.shape == (1, 2, 4, 4, 4)
+        assert last == (index == 1)
+        count = 12 if index else 13
+        state.emitted_frames += count
+        return torch.zeros(1, 3, count, 4, 4)
+
+    def check_cancel():
+        if stop == "cancel" and chunks:
+            raise pipeline_vidu_s3.DiffusionRequestAbortedError("cancelled")
+
+    def emit(chunk):
+        if stop == "disconnect" and chunks:
+            raise BrokenPipeError("client disconnected")
+        chunks.append(chunk)
+
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", _StageGroup)
+    monkeypatch.setattr(pipeline, "_encode_text", lambda *args: ([torch.zeros(4)], [torch.ones(4)]))
+    monkeypatch.setattr(pipeline_vidu_s3, "load_request_audio", lambda *args: track[None, :, samples:])
+    monkeypatch.setattr(pipeline, "_encode_avatar_audio", lambda *args: torch.zeros(1, 65, 1))
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_portrait", lambda *args: (torch.zeros(1, 2, 1, 2, 2), None))
+    monkeypatch.setattr(pipeline, "_refine_window", refine)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_emit_chunk", lambda: emit)
+    monkeypatch.setattr(pipeline_vidu_s3, "check_request_cancellation", check_cancel)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.distributed, "recv", lambda tensor, **kwargs: tensor.zero_())
+    monkeypatch.setattr(torch.distributed, "broadcast", lambda *args, **kwargs: None)
+    payload = build_payload(batch, "avatar", cache=pipeline.conditioning, stage_parallel=True)
+    if stop == "disconnect":
+        with pytest.raises(RuntimeError, match="client disconnected"):
+            pipeline.stream_avatar_stages(payload, _StageGroup())
+    elif stop == "cancel":
+        with pytest.raises(pipeline_vidu_s3.DiffusionRequestAbortedError, match="cancelled"):
+            pipeline.stream_avatar_stages(payload, _StageGroup())
+    else:
+        terminal = pipeline.stream_avatar_stages(payload, _StageGroup())
+        assert terminal.finished and terminal.chunk_index == 1 and terminal.total_chunks == 2
+
+    counts = [13] if stop else [13, 12]
+    assert [chunk.chunk_index for chunk in chunks] == list(range(len(counts)))
+    assert all(not chunk.finished and chunk.total_chunks == 2 for chunk in chunks)
+    assert [len(chunk.output[0]) for chunk in chunks] == counts
+    assert [len(chunk.output[1]) for chunk in chunks] == [count * samples for count in counts]
+    audio = torch.cat([chunk.output[1] for chunk in chunks])
+    torch.testing.assert_close(audio, track[:, : sum(counts) * samples].T)
+    assert pipeline.backbone is pipeline.refiner is pipeline.vae is None
+    assert len(stages) == 2
+    if stop is None:
+        resident = pipeline.resident_models.copy()
+        rejected = _batch(tmp_path, task="avatar", prompt="[not json", size=(256, 256))
+        with pytest.raises(OmniClientError, match="not valid timeline JSON"):
+            pipeline.forward(rejected)
+        assert not pipeline.stage_reached
+        assert pipeline.forward(batch).finished
+        assert len(stages) == 2 and pipeline.resident_models == resident
+        assert [chunk.chunk_index for chunk in chunks] == [0, 1, 0, 1]
+
+
+def _sync_ranks(monkeypatch, *errors: BaseException | None) -> list[BaseException | None]:
+    """Run one ``sync_stage_errors`` block per simulated rank and return what each rank raised."""
+    from vllm_omni.diffusion.distributed.utils import sync_stage_errors
+
+    barrier = threading.Barrier(len(errors), timeout=10)
+    statuses = [0] * len(errors)
+    rank = threading.local()
+
+    def all_reduce(tensor, op=None, group=None):
+        statuses[rank.index] = int(tensor.item())
+        barrier.wait()
+        tensor.fill_(max(statuses))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    raised: list[BaseException | None] = [None] * len(errors)
+
+    def run(index: int, error: BaseException | None) -> None:
+        rank.index = index
+        try:
+            with sync_stage_errors("Vidu S3 portrait encoding", None, torch.zeros((), dtype=torch.int32)):
+                if error is not None:
+                    raise error
+        except BaseException as exc:
+            raised[index] = exc
+
+    threads = [threading.Thread(target=run, args=(index, error)) for index, error in enumerate(errors)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    return raised
+
+
+@pytest.mark.parametrize(
+    ("peer_error", "expected"),
+    [
+        (None, OmniClientError),
+        (torch.OutOfMemoryError("NPU out of memory"), OmniClientError),
+        (RuntimeError("HCCL timeout"), RuntimeError),
+    ],
+)
+def test_stage_sync_keeps_a_rejected_request_a_client_error_on_every_rank(monkeypatch, peer_error, expected):
+    rejected = OmniClientError("Invalid portrait", status_code=422)
+    leader, peer = _sync_ranks(monkeypatch, rejected, peer_error)
+    assert type(leader) is expected and type(peer) is expected
+    if expected is OmniClientError:
+        assert leader is rejected
+        if peer_error is None:
+            assert str(peer) == "Vidu S3 portrait encoding failed: another rank rejected the request"
+    else:
+        assert str(peer) == "Vidu S3 portrait encoding failed: RuntimeError: HCCL timeout"
 
 
 def _vote(
