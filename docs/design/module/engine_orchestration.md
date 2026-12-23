@@ -151,6 +151,64 @@ generator re-raises cancellation or generator close and cleans up its
 frontend state even if the abort attempt times out. See the
 [`test_generate_waits_for_abort_inside_cancelled_asgi_scope`](https://github.com/vllm-project/vllm-omni/blob/main/tests/entrypoints/test_async_omni.py) and the [`test_run_abort`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py).
 
+### Source reply with no next-stage input
+
+A next-stage input function can return no input for a finished source output.
+The orchestrator then submits no further stage and ends the request with an
+empty terminal output. Qwen2.5-Omni's
+[`thinker2talker_token_only`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/model_executor/stage_input_processors/qwen2_5_omni.py)
+does this for a Thinker reply of at most one token, which has no hidden-state row
+for the Talker. The count covers the tokens the output processor has seen, up to a
+stop string and including an end-of-sequence token.
+
+It also sets `SPEECH_SKIPPED_KEY` on the source output, and the orchestrator copies
+the mark to a terminal audio output. Non-streaming chat then returns the reply with a
+null `audio`. There, an empty audio output without the mark is an error, for example
+when the Talker finishes without a codec token. A stream ends with an empty audio chunk
+in both cases.
+
+If the request's final stage has another output type, such as the `timestamps` stage
+that `--forced-aligner` appends, the reply still completes without a Talker, but the
+empty output has that type, without audio and without the mark. Chat doesn't render a
+`timestamps` output, so the client gets the text alone if the request asked for text.
+With `["audio", "timestamps"]` nothing is left to render: a non-streaming reply has an
+empty `choices` list, and a stream has no choice and no `finish_reason`, only `[DONE]`
+after the usage chunk, if one was requested.
+
+Chat needs a next-stage replica to be attached, even one reported `DOWN`:
+`_forward_to_next_stage_unguarded` checks that before it calls the input function and
+fails the request when there is none. A `/v1/run` call that yields here isn't checked.
+Passing this check doesn't mean that the request can't fail for another reason.
+
+The Thinker's worker doesn't make this decision. It attempts to publish a payload or a
+finish marker for each registered request that finishes or is aborted, because its token
+count can differ from the output processor's: it can lag behind at an abort, and it keeps
+a token that the scheduler drops when it resets a running request. No stage reads what was
+published for a skipped reply. The orchestrator asks each stage to release the request's
+resources, and `SharedMemoryConnector` then unlinks the unread entry. This is best effort:
+the release call can time out. Other connectors don't get that release, so an unread entry can
+affect later requests. Examples:
+
+- `NixlConnector` keeps the entry's tensors and registrations until its lease
+  expires, 3600 seconds by default (`lease_seconds` in the connector config, or
+  `VLLM_OMNI_NIXL_LEASE_S`).
+- `MooncakeTransferEngineConnector`, `MoriTransferEngineConnector` and
+  `YuanrongTransferEngineConnector` keep the entry in a fixed-size buffer pool, and a
+  put that needs a pool buffer fails while the pool is full. After 300 seconds the entry
+  becomes eligible for a periodic cleanup. On Mooncake that age is `buffer_ttl_seconds`,
+  and a value of 0 or less turns the cleanup off.
+
+The source reply is complete at this point, as it is for a text-only request.
+If a stop string ended it at the first token and the engine finishes or fails it in
+a later batch, that output is ignored because the request has already ended. See
+[`test_first_token_stop_string_finishes_without_talker`, `test_one_token_reply_needs_an_attached_talker_only_in_chat` and `test_one_token_reply_completes_with_a_forced_aligner_tail`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py).
+
+The skip has a cost when the stage's sampling params set `include_stop_str_in_output`.
+If the engine finishes at the next token, at the end of the sequence or the length
+limit, before the abort arrives, the worker can publish a payload that matches the reply
+text. That reply still has no speech. See
+[`test_one_token_reply_that_keeps_its_stop_string_has_no_speech`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py).
+
 ### Downstream request failure
 
 If stage 1's EngineCore reports `FinishReason.ERROR` for this request, the

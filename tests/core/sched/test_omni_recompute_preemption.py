@@ -8,6 +8,7 @@ schedule, finish, allocation or terminal-output method is replaced.
 
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 import torch
@@ -23,9 +24,19 @@ from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.helpers.full_payload import (
+    QWEN2_5_THINKER_PAYLOAD_BUILDER,
+    WaitingReceiver,
+    make_shm_data_plane,
+)
 from vllm_omni.core.sched import omni_ar_scheduler
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.core.sched.preemption_reserve import PreemptionReserve
+from vllm_omni.engine import OmniEngineCoreRequest
+from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import thinker2talker_token_only
+from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
+from vllm_omni.request import OmniRequest
+from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -199,6 +210,94 @@ def test_explicit_prefix_cache_reset_preserves_resume(requires_kv_delivery):
     outputs = scheduler.update_from_output(scheduler.schedule(), _output())
     [terminal] = outputs[3].outputs
     assert terminal.finish_reason == FinishReason.ERROR
+
+
+def test_reset_that_drops_a_sampled_stop_token_does_not_strand_the_talker():
+    scheduler = _scheduler(
+        num_blocks=4, async_scheduling=True, model_overrides={"supports_native_mrv2_data_plane": True}
+    )
+    external_id = f"reset-{uuid4().hex}"
+    engine_request = OmniEngineCoreRequest(
+        request_id="thinker",
+        prompt_token_ids=[10, 11],
+        mm_features=None,
+        sampling_params=SamplingParams(stop_token_ids=[9], max_tokens=2, detokenize=False),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        external_req_id=external_id,
+    )
+    processor = MultimodalOutputProcessor(None, log_stats=False)
+    processor.add_request(engine_request, None)
+    request = OmniRequest.from_engine_core_request(engine_request, None)
+    scheduler.add_request(request)
+    thinker = make_shm_data_plane(0, QWEN2_5_THINKER_PAYLOAD_BUILDER)
+    runner = object.__new__(OmniARModelRunner)
+    runner._omni_data_plane = thinker
+    runner.model_config = thinker.model_config
+    talker = None
+
+    def schedule():
+        scheduled = scheduler.schedule()
+        runner._prepare_native_data_plane(scheduled)
+        return scheduled
+
+    def sample(token_id, num_rows):
+        thinker.reserve_outputs(["thinker"])
+        thinker.enqueue_outputs(
+            req_ids=["thinker"],
+            inter_stage_outputs=[{"hidden": torch.ones(num_rows, 4)}],
+            sampled_token_ids=[[token_id]],
+        )
+        output = _output(request)
+        output.sampled_token_ids = [[token_id]]
+        return output
+
+    def update(scheduled, output):
+        outputs = [out for batch in scheduler.update_from_output(scheduled, output).values() for out in batch.outputs]
+        return processor.process_outputs(outputs).request_outputs
+
+    try:
+        in_flight = schedule()
+        dropped = sample(9, 2)
+        assert scheduler.reset_prefix_cache(reset_running_requests=True)
+        assert update(in_flight, dropped) == []
+        assert request.num_output_tokens == 0
+        replies = []
+        for token_id, num_rows in ((5, 2), (6, 1)):
+            scheduled = schedule()
+            assert scheduled.num_scheduled_tokens == {"thinker": num_rows}
+            replies += update(scheduled, sample(token_id, num_rows))
+        assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+        assert [(reply.request_id, reply.finished, reply.outputs[0].finish_reason) for reply in replies] == [
+            (external_id, False, None),
+            (external_id, True, "length"),
+        ]
+        assert replies[-1].outputs[0].cumulative_token_ids == [5, 6]
+        [talker_input] = thinker2talker_token_only([replies[-1]], {})
+        talker = WaitingReceiver(
+            OmniRequest(
+                "talker",
+                talker_input["prompt_token_ids"],
+                SamplingParams(max_tokens=2),
+                None,
+                external_req_id=external_id,
+            )
+        )
+
+        assert schedule().data_plane_terminal_req_ids == {"thinker"}
+        thinker.drain_outputs()
+        payload = talker.receive()
+        assert talker.request.status == RequestStatus.WAITING
+        assert payload is not None
+        assert payload["ids"] == {"prompt": [10, 11], "output": []}
+        assert payload["hidden_states"]["output"].shape == (0, 4)
+    finally:
+        thinker.close()
+        if talker is not None:
+            talker.plane.close()
 
 
 def test_prefix_cache_reset_scope_is_cleared_on_error(monkeypatch):

@@ -13,8 +13,15 @@ generation offset ``k``. Replaying the same positions must rebuild the same rows
 import functools
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.gpu.states import RequestState
+
+from vllm_omni.core.sched.output import OmniNewRequestData
+from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -342,3 +349,56 @@ def test_prompt_length_mismatch_is_rejected():
             _omni_prompt_len=TALKER_PROMPT_LEN + 1,
             _omni_num_computed_tokens=0,
         )
+
+
+@pytest.mark.parametrize("missing_reply", [{}, _thinker_payload(num_output_rows=0)], ids=["no-payload", "no-token"])
+def test_prefill_without_thinker_output_fails_only_that_request(missing_reply):
+    model = _make_prefill_model()
+    model.preprocess = model.talker_preprocess
+    device = torch.device("cpu")
+    state = object.__new__(OmniModelState)
+    state.model = model
+    state.device = device
+    state.has_preprocess = True
+    state.intermediate_buffer = OmniIntermediateBuffer(2)
+    state._static_inputs_embeds = None
+    req_states = object.__new__(RequestState)
+    req_states.prompt_len = np.full(2, TALKER_PROMPT_LEN)
+    req_states.num_computed_tokens_np = np.zeros(2, dtype=np.int32)
+
+    def run(rows):
+        batch = InputBatch.make_dummy(len(rows), len(rows) * TALKER_PROMPT_LEN, InputBuffers(2, 32, device))
+        batch.req_ids = [req_id for req_id, _ in rows]
+        for idx, (req_id, payload) in enumerate(rows):
+            state.intermediate_buffer.add_request(
+                idx,
+                OmniNewRequestData(
+                    req_id=req_id,
+                    prompt_token_ids=[0] * TALKER_PROMPT_LEN,
+                    mm_features=[],
+                    sampling_params=None,
+                    pooling_params=None,
+                    block_ids=([],),
+                    num_computed_tokens=0,
+                    lora_request=None,
+                    prefill_token_ids=[0] * TALKER_PROMPT_LEN,
+                    model_intermediate_buffer=payload,
+                ),
+            )
+        inputs = {"input_ids": batch.input_ids, "inputs_embeds": torch.zeros(batch.num_tokens, HIDDEN)}
+        state.run_preprocess(batch, inputs, req_states)
+        return inputs, state.get_request_errors()
+
+    speech = _thinker_payload()
+    expected_ids, expected_embeds = _full_talker_prompt(model, speech)
+
+    inputs, (failed, reasons) = run([("bad", missing_reply), ("good", speech)])
+    assert failed.tolist() == [True, False]
+    assert reasons == {"bad": "Talker prefill has no Thinker output token"}
+    assert torch.equal(inputs["input_ids"][TALKER_PROMPT_LEN:], expected_ids)
+    assert torch.equal(inputs["inputs_embeds"][TALKER_PROMPT_LEN:], expected_embeds)
+
+    inputs, errors = run([("next", speech)])
+    assert errors is None
+    assert torch.equal(inputs["input_ids"], expected_ids)
+    assert torch.equal(inputs["inputs_embeds"], expected_embeds)

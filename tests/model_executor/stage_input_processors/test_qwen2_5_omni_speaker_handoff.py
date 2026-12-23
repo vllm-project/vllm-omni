@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.outputs import CompletionOutput, RequestOutput
 
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
@@ -31,7 +32,16 @@ def _request(speaker: str | None, **fields) -> SimpleNamespace:
 
 @pytest.mark.parametrize(("prompt", "speaker"), PROMPTS)
 def test_thinker2talker_token_only_copies_prompt_speaker(prompt, speaker) -> None:
-    thinker_output = SimpleNamespace(request_id="req-0", prompt_token_ids=[1, 2, 3])
+    completion = CompletionOutput(index=0, text="", token_ids=[4, 5], cumulative_logprob=None, logprobs=None)
+    completion.cumulative_token_ids = [4, 5]
+    thinker_output = RequestOutput(
+        request_id="req-0",
+        prompt=None,
+        prompt_token_ids=[1, 2, 3],
+        prompt_logprobs=None,
+        outputs=[completion],
+        finished=True,
+    )
 
     [talker_prompt] = thinker2talker_token_only([thinker_output], prompt)
 

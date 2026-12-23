@@ -19,6 +19,7 @@ from vllm_omni.model_executor.stage_input_processors.tts_utils import (
     extract_speaker_from_prompt,
     extract_speaker_from_request,
 )
+from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +184,9 @@ def thinker2talker_token_only(
     }
 
     for i, thinker_output in enumerate(thinker_outputs):
+        if len(thinker_output.outputs[0].cumulative_token_ids) <= 1:
+            setattr(thinker_output, SPEECH_SKIPPED_KEY, True)
+            continue
         prompt_token_ids = thinker_output.prompt_token_ids
         talker_inputs.append(
             OmniTokensPrompt(

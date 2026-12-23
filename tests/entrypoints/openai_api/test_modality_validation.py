@@ -203,6 +203,22 @@ async def test_unsupported_modality_returns_error():
 
 
 @pytest.mark.asyncio
+async def test_unsupported_audio_format_is_rejected_before_the_engine():
+    serving = _make_serving_chat(["text", "audio"])
+    serving.engine_client.generate = MagicMock()
+    request = _make_request(["text", "audio"])
+    request.max_tokens = 1
+    request.audio = {"format": "aac"}
+
+    with patch.object(serving, "_preprocess_chat", new_callable=AsyncMock, return_value=([], [{}])):
+        result = await serving._create_chat_completion(request)
+
+    assert isinstance(result, ErrorResponse)
+    assert "Invalid audio format 'aac'" in result.error.message
+    serving.engine_client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_supported_modality_passes_validation():
     """Requesting a supported modality must not trigger an error."""
     serving = _make_serving_chat(["text", "audio"])

@@ -13,10 +13,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.outputs import CompletionOutput, RequestOutput
 
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
     thinker2talker_full_payload,
+    thinker2talker_token_only,
 )
+from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -133,6 +136,28 @@ def test_cached_request_state_without_status_reconciles_length_cap():
     assert payload is not None
     assert payload["ids"]["output"] == output[:-1]
     assert payload["hidden_states"]["output"].shape[0] == len(output) - 1
+
+
+def _thinker_output(request_id: str, prompt_token_ids: list[int], token_ids: list[int]) -> RequestOutput:
+    completion = CompletionOutput(index=0, text="", token_ids=token_ids, cumulative_logprob=None, logprobs=None)
+    completion.cumulative_token_ids = list(token_ids)
+    return RequestOutput(
+        request_id=request_id,
+        prompt=None,
+        prompt_token_ids=prompt_token_ids,
+        prompt_logprobs=None,
+        outputs=[completion],
+        finished=True,
+    )
+
+
+def test_single_token_reply_has_no_talker_handoff():
+    prompt = [1, 2, 3]
+    thinker_outputs = [_thinker_output("r1", prompt, [10]), _thinker_output("r2", prompt, [10, 11])]
+    talker_inputs = thinker2talker_token_only(thinker_outputs, prompt=[{}, {}])
+
+    assert [len(talker_input["prompt_token_ids"]) for talker_input in talker_inputs] == [len(prompt) + 2]
+    assert [getattr(output, SPEECH_SKIPPED_KEY, False) for output in thinker_outputs] == [True, False]
 
 
 def test_missing_hidden_returns_none():

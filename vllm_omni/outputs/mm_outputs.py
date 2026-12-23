@@ -26,6 +26,8 @@ from vllm_omni.outputs.utils import _is_tensor_list, _to_cpu
 
 logger = init_logger(__name__)
 
+SPEECH_SKIPPED_KEY = "speech_skipped"
+
 # Keys whose values are metadata scalars (e.g. audio sample rate or the
 # latest completion flag) may arrive as 0-d torch.Tensors. from_dict routes
 # all tensors into .tensors, so relocate these keys to .metadata before

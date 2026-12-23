@@ -15,20 +15,31 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
+from uuid import uuid4
 
 import janus
 import msgspec
 import pytest
 import torch
 from pytest_mock import MockerFixture
+from vllm.config import VllmConfig
 from vllm.lora.request import LoRARequest
 from vllm.outputs import CompletionOutput, RequestError, RequestOutput
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, EngineCoreRequest, FinishReason
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.stats import IterationStats
+from vllm.v1.request import RequestStatus
 
+from tests.helpers.full_payload import (
+    QWEN2_5_THINKER_PAYLOAD_BUILDER,
+    WaitingReceiver,
+    make_new_request_data,
+    make_shm_data_plane,
+)
 from tests.helpers.stage_metadata import make_stage_metadata, stage_metadata_for_client
+from tests.helpers.tokenizer import make_stop_string_tokenizer
+from vllm_omni.config.model import OmniModelConfig
 from vllm_omni.data_entry_keys import returns_stage_payload
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_COUNT_KEY
 from vllm_omni.distributed.omni_coordinator import (
@@ -52,6 +63,7 @@ from vllm_omni.engine.messages import (
     NextStageInputMessage,
     OutputMessage,
     ShutdownRequestMessage,
+    StageMetricsMessage,
     StageSubmissionMessage,
 )
 from vllm_omni.engine.orchestrator import (
@@ -65,11 +77,16 @@ from vllm_omni.engine.serialization import deserialize_additional_information, s
 from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
+from vllm_omni.entrypoints.openai.stage_params import merge_llm_sampling_params
+from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams
 from vllm_omni.metrics.stats import StageRequestStats, StageStats
+from vllm_omni.model_executor.stage_input_processors import forced_aligner, qwen2_5_omni
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
+from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
+from vllm_omni.request import OmniRequest
 from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -595,6 +612,13 @@ def _get_messages_until_response(
             return messages
 
 
+def _drain_messages(orchestrator_fixture: OrchestratorFixture) -> list[EngineQueueMessage]:
+    messages = []
+    while not orchestrator_fixture.output_sync_q.empty():
+        messages.append(orchestrator_fixture.output_sync_q.get_nowait())
+    return messages
+
+
 async def _get_error_message(orchestrator_fixture: OrchestratorFixture, *, timeout: float = 2.0) -> ErrorMessage:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -749,6 +773,386 @@ async def test_run_two_stage_llm(orchestrator_factory) -> None:
         assert "req-llm" not in orchestrator_fixture.orchestrator.request_states
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
+
+
+def _full_payload_stage_config(stage_id: int) -> VllmConfig:
+    model_config = object.__new__(OmniModelConfig)
+    model_config.stage_id = stage_id
+    model_config.max_model_len = 64
+    model_config.async_chunk = False
+    model_config.requires_full_payload_input = stage_id > 0
+    model_config.supports_native_mrv2_data_plane = True
+    vllm_config = object.__new__(VllmConfig)
+    vllm_config.model_config = model_config
+    return vllm_config
+
+
+class _SpeechStageClient(FakeStageClient):
+    def __init__(self, *, late_batch: OmniEngineCoreOutputs | None = None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.late_batch = late_batch
+        self.worker_abort: Callable[[set[str]], None] | None = None
+        self.released: list[str] = []
+
+    async def abort_requests_async(self, request_ids: list[str]) -> None:
+        await super().abort_requests_async(request_ids)
+        if self.worker_abort is not None:
+            await asyncio.to_thread(self.worker_abort, set(request_ids))
+        if self.late_batch is not None:
+            self.push_engine_core_outputs(self.late_batch)
+            self.late_batch = None
+
+    async def call_utility_async(self, method: str, request_ids: list[str]) -> None:
+        assert method == "omni_release_request_resources"
+        self.released.extend(request_ids)
+
+
+class _CountingOutputProcessor(MultimodalOutputProcessor):
+    handled_batches = 0
+
+    def process_outputs(self, *args, **kwargs):
+        processed = super().process_outputs(*args, **kwargs)
+        self.handled_batches += 1
+        return processed
+
+
+def _speech_batch(
+    token_ids: tuple[int, ...], finish_reason: FinishReason | None = None, *, request_id: str = _CALL1_REQUEST_ID
+) -> OmniEngineCoreOutputs:
+    output = OmniEngineCoreOutput(
+        request_id=request_id,
+        new_token_ids=list(token_ids),
+        finish_reason=finish_reason,
+        stop_reason="engine failure" if finish_reason == FinishReason.ERROR else None,
+    )
+    return OmniEngineCoreOutputs(outputs=[output], timestamp=1.0)
+
+
+async def _start_qwen2_5_speech(
+    orchestrator_factory: Callable[..., OrchestratorFixture],
+    thinker_params: dict[str, Any],
+    *,
+    run: bool = False,
+    late_batch: OmniEngineCoreOutputs | None = None,
+    request_id: str = _CALL1_REQUEST_ID,
+    talker_state: str = "local",
+    forced_aligner_tail: bool = False,
+) -> tuple[OrchestratorFixture, list[_SpeechStageClient], list[Any]]:
+    tokenizer = make_stop_string_tokenizer()
+    clients = [
+        _SpeechStageClient(final_output=True, late_batch=late_batch),
+        _SpeechStageClient(custom_process_input_func=qwen2_5_omni.thinker2talker_token_only),
+        _SpeechStageClient(
+            final_output=True,
+            final_output_type="audio",
+            custom_process_input_func=qwen2_5_omni.talker2code2wav_token_only,
+        ),
+    ]
+    if forced_aligner_tail:
+        clients.append(
+            _SpeechStageClient(
+                final_output=True,
+                final_output_type=forced_aligner.TIMESTAMPS_MODALITY,
+                custom_process_input_func=forced_aligner.code2wav2aligner,
+            )
+        )
+    processors = [
+        _CountingOutputProcessor(tokenizer, log_stats=False),
+        *(FakeOutputProcessor() for _ in clients[1:]),
+    ]
+    stage_configs = [_full_payload_stage_config(stage_id) for stage_id in range(len(clients))]
+    orchestrator_fixture = orchestrator_factory(clients, output_processors=processors, stage_vllm_configs=stage_configs)
+    talker_pool = orchestrator_fixture.orchestrator.stage_pools[1]
+    if talker_state == "down":
+        talker_pool.add_client("tcp://talker", clients[1], replica_id=0)
+        talker_pool.attach_hub(_RoutingHub([_routing_replica("tcp://talker", ReplicaStatus.DOWN, stage_id=1)]))
+        talker_pool.attach_load_balancer(RoundRobinBalancer())
+    elif talker_state == "detached":
+        talker_pool.evict_replica(0)
+    await _add_speech_request(orchestrator_fixture, thinker_params, run=run, request_id=request_id)
+    await _wait_for(lambda: len(clients[0].add_request_calls) == 1)
+    return orchestrator_fixture, clients, processors
+
+
+async def _add_speech_request(
+    orchestrator_fixture: OrchestratorFixture, thinker_params: dict[str, Any], *, run: bool = False, request_id: str
+) -> None:
+    pools = orchestrator_fixture.orchestrator.stage_pools
+    merged = merge_llm_sampling_params(
+        SamplingParams(detokenize=True), pools[0].stage_vllm_config, thinker_params, None
+    )
+    params = coerce_param_message_types([merged, *(_sampling_params() for _ in pools[1:])], is_streaming=False)
+    await _enqueue_add_request(
+        orchestrator_fixture,
+        request_id=request_id,
+        prompt=msgspec.structs.replace(_processed_request(request_id, params[0]), external_req_id=request_id),
+        original_prompt={"prompt": "hello"},
+        sampling_params_list=params,
+        final_stage_id=len(pools) - 1,
+        yield_stage_id=0 if run else None,
+    )
+
+
+async def _finish_and_collect(
+    orchestrator_fixture: OrchestratorFixture,
+    processor: _CountingOutputProcessor,
+    *,
+    batches: int,
+    request_id: str = _CALL1_REQUEST_ID,
+) -> list[EngineQueueMessage]:
+    await _wait_for(lambda: request_id not in orchestrator_fixture.orchestrator.request_states)
+    await _wait_for(lambda: processor.handled_batches == batches)
+    await _shutdown_orchestrator(orchestrator_fixture)
+    return _drain_messages(orchestrator_fixture)
+
+
+def _assert_reply_without_speech(messages: list[EngineQueueMessage], *, run: bool, text: str) -> None:
+    expected = [(OutputMessage, 2, True)] if run else [(OutputMessage, 0, False), (OutputMessage, 2, True)]
+    assert [(type(message), message.stage_id, message.finished) for message in messages] == expected
+    assert messages[0].engine_outputs.outputs[0].text == text
+    completion = messages[-1].engine_outputs.outputs[0]
+    assert completion.multimodal_output["audio"].numel() == 0
+    assert completion.multimodal_output[SPEECH_SKIPPED_KEY] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
+@pytest.mark.parametrize(
+    "late_finish", [None, FinishReason.LENGTH, FinishReason.ERROR], ids=["running", "late-finish", "late-error"]
+)
+async def test_first_token_stop_string_finishes_without_talker(orchestrator_factory, run, late_finish) -> None:
+    late_batch = _speech_batch((1,), late_finish) if late_finish is not None else None
+    orchestrator_fixture, clients, processors = await _start_qwen2_5_speech(
+        orchestrator_factory, {"max_tokens": 8, "stop": "assist"}, run=run, late_batch=late_batch
+    )
+    clients[0].push_engine_core_outputs(_speech_batch((2,)))
+
+    await _wait_for(lambda: clients[0].released == [_CALL1_REQUEST_ID])
+    messages = await _finish_and_collect(orchestrator_fixture, processors[0], batches=1 if late_batch is None else 2)
+    _assert_reply_without_speech(messages, run=run, text="")
+    assert clients[0].abort_calls == [[_CALL1_REQUEST_ID]]
+    assert clients[1].add_request_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["eos", "length"])
+async def test_one_token_reply_that_keeps_its_stop_string_has_no_speech(orchestrator_factory, ending) -> None:
+    eos_token_id = 7
+    next_token_id, finish_reason = (eos_token_id, FinishReason.STOP) if ending == "eos" else (1, FinishReason.LENGTH)
+    request_id = f"keep-{uuid4().hex}"
+    orchestrator_fixture, clients, processors = await _start_qwen2_5_speech(
+        orchestrator_factory,
+        {"max_tokens": 2, "stop": "assist", "include_stop_str_in_output": True, "stop_token_ids": [eos_token_id]},
+        request_id=request_id,
+        late_batch=_speech_batch((next_token_id,), finish_reason, request_id=request_id),
+    )
+    thinker = make_shm_data_plane(0, QWEN2_5_THINKER_PAYLOAD_BUILDER)
+    reader = WaitingReceiver(OmniRequest("reader", [0], _sampling_params(), None, external_req_id=request_id))
+    rows = torch.arange(16.0).reshape(4, 4)
+    try:
+        thinker.register_request(make_new_request_data(clients[0].add_request_calls[0][0]))
+        for token_id, hidden in ((2, rows[:3]), (next_token_id, rows[3:])):
+            thinker.enqueue_outputs(
+                req_ids=[request_id], inter_stage_outputs=[{"hidden": hidden}], sampled_token_ids=[[token_id]]
+            )
+        await asyncio.to_thread(thinker.drain_outputs)
+        assert await asyncio.to_thread(thinker.request_terminal, {request_id}) == 1
+        assert clients[0].abort_calls == []
+
+        clients[0].push_engine_core_outputs(_speech_batch((2,), request_id=request_id))
+        messages = await _finish_and_collect(orchestrator_fixture, processors[0], batches=2, request_id=request_id)
+        assert clients[0].abort_calls == [[request_id]]
+        await asyncio.to_thread(thinker.abort_requests, {request_id})
+
+        _assert_reply_without_speech(messages, run=False, text="assist")
+        assert clients[1].add_request_calls == []
+        payload = await asyncio.to_thread(reader.receive)
+        assert payload is not None
+        assert list(payload["ids"]["output"]) == [2]
+        assert torch.equal(payload["hidden_states"]["output"], rows[3:])
+    finally:
+        await asyncio.to_thread(thinker.close)
+        await asyncio.to_thread(reader.plane.close)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
+async def test_first_token_stop_string_with_an_error_in_the_same_batch_fails(orchestrator_factory, run) -> None:
+    orchestrator_fixture, clients, processors = await _start_qwen2_5_speech(
+        orchestrator_factory, {"max_tokens": 8, "stop": "assist"}, run=run
+    )
+    clients[0].push_engine_core_outputs(_speech_batch((2,), FinishReason.ERROR))
+
+    [message] = await _finish_and_collect(orchestrator_fixture, processors[0], batches=1)
+    assert isinstance(message, ErrorMessage)
+    assert message.stage_id == 0
+    assert clients[1].add_request_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
+@pytest.mark.parametrize("detokenize", [True, False], ids=["text", "no-detokenize"])
+async def test_one_token_reply_finishes_without_talker(orchestrator_factory, run, detokenize) -> None:
+    orchestrator_fixture, clients, processors = await _start_qwen2_5_speech(
+        orchestrator_factory, {"max_tokens": 1, "detokenize": detokenize}, run=run
+    )
+    clients[0].push_engine_core_outputs(_speech_batch((1,), FinishReason.LENGTH))
+    await _wait_for(lambda: clients[0].released == [_CALL1_REQUEST_ID])
+
+    messages = await _finish_and_collect(orchestrator_fixture, processors[0], batches=1)
+    _assert_reply_without_speech(messages, run=run, text="hello" if detokenize else "")
+    assert clients[1].add_request_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
+@pytest.mark.parametrize("talker_state", ["down", "detached"])
+async def test_one_token_reply_needs_an_attached_talker_only_in_chat(orchestrator_factory, run, talker_state) -> None:
+    orchestrator_fixture, clients, processors = await _start_qwen2_5_speech(
+        orchestrator_factory, {"max_tokens": 1}, run=run, talker_state=talker_state
+    )
+    live = orchestrator_fixture.orchestrator.stage_pools[1].live_replica_ids()
+    assert live == ([0] if talker_state == "down" else [])
+    clients[0].push_engine_core_outputs(_speech_batch((1,), FinishReason.LENGTH))
+
+    messages = await _finish_and_collect(orchestrator_fixture, processors[0], batches=1)
+    if talker_state == "detached" and not run:
+        text, error = messages
+        assert (text.stage_id, text.engine_outputs.outputs[0].text) == (0, "hello")
+        assert isinstance(error, ErrorMessage)
+        assert (error.stage_id, error.fatal, error.error) == (1, True, "Stage-1 has no live replica")
+    else:
+        _assert_reply_without_speech(messages, run=run, text="hello")
+    assert clients[1].add_request_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
+async def test_one_token_reply_completes_with_a_forced_aligner_tail(orchestrator_factory, run) -> None:
+    orchestrator_fixture, clients, _ = await _start_qwen2_5_speech(
+        orchestrator_factory, {"max_tokens": 1}, run=run, forced_aligner_tail=True
+    )
+    clients[0].push_engine_core_outputs(_speech_batch((1,), FinishReason.LENGTH))
+    await _wait_for(lambda: all(client.released == [_CALL1_REQUEST_ID] for client in clients))
+    await _wait_for(lambda: _CALL1_REQUEST_ID not in orchestrator_fixture.orchestrator.request_states)
+    messages = _drain_messages(orchestrator_fixture)
+    stage_ids = [3] if run else [0, 3]
+    assert [(type(message), message.stage_id) for message in messages] == [(OutputMessage, i) for i in stage_ids]
+    assert [message.finished for message in messages] == [i == 3 for i in stage_ids]
+    assert messages[0].engine_outputs.outputs[0].text == "hello"
+    completion = messages[-1].engine_outputs.outputs[0]
+    assert completion.text == ("hello" if run else "")
+    assert not hasattr(completion, "multimodal_output")
+    assert [client.add_request_calls for client in clients[1:]] == [[], [], []]
+
+    await _add_speech_request(orchestrator_fixture, {"max_tokens": 2}, request_id=_CALL2_REQUEST_ID)
+    await _wait_for(lambda: len(clients[0].add_request_calls) == 2)
+    clients[0].push_engine_core_outputs(_speech_batch((1, 2), FinishReason.LENGTH, request_id=_CALL2_REQUEST_ID))
+    await _wait_for(lambda: len(clients[1].add_request_calls) == 1)
+    [text] = _drain_messages(orchestrator_fixture)
+    assert (text.request_id, text.engine_outputs.outputs[0].text) == (_CALL2_REQUEST_ID, "hello assist")
+    assert clients[1].add_request_calls[0][0].request_id == _CALL2_REQUEST_ID
+    await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run", [False, True], ids=["chat", "run"])
+@pytest.mark.parametrize("detokenize", [True, False], ids=["text", "no-detokenize"])
+async def test_two_token_reply_reaches_talker(orchestrator_factory, run, detokenize) -> None:
+    orchestrator_fixture, clients, processors = await _start_qwen2_5_speech(
+        orchestrator_factory, {"max_tokens": 2, "detokenize": detokenize}, run=run
+    )
+    clients[0].push_engine_core_outputs(_speech_batch((1,)))
+    clients[0].push_engine_core_outputs(_speech_batch((2,), FinishReason.LENGTH))
+
+    if run:
+        [message] = await _finish_and_collect(orchestrator_fixture, processors[0], batches=2)
+        assert isinstance(message, NextStageInputMessage)
+        [talker_request] = message.requests
+    else:
+        await _wait_for(lambda: len(clients[1].add_request_calls) == 1)
+        talker_request = clients[1].add_request_calls[0][0]
+    assert len(talker_request.prompt_token_ids) == 5
+
+
+@pytest.mark.asyncio
+async def test_frontend_abort_wakes_the_talker_while_the_worker_holds_the_last_token(
+    orchestrator_factory, monkeypatch
+) -> None:
+    request_id = f"stop-{uuid4().hex}"
+    orchestrator_fixture, clients, _ = await _start_qwen2_5_speech(
+        orchestrator_factory, {"max_tokens": 8, "stop": "assist"}, request_id=request_id
+    )
+    thinker = make_shm_data_plane(0, QWEN2_5_THINKER_PAYLOAD_BUILDER)
+    talker_plane = make_shm_data_plane(1)
+    second_token_held, second_token_released = threading.Event(), threading.Event()
+    complete_outputs = thinker.complete_outputs
+
+    def complete_after_release(**batch):
+        if batch["sampled_token_ids"] == [[2]]:
+            second_token_held.set()
+            assert second_token_released.wait(10)
+        return complete_outputs(**batch)
+
+    monkeypatch.setattr(thinker, "complete_outputs", complete_after_release)
+    clients[0].worker_abort = thinker.abort_requests
+    try:
+        thinker.register_request(make_new_request_data(clients[0].add_request_calls[0][0]))
+        for token_id, num_rows in ((1, 3), (2, 1)):
+            thinker.enqueue_outputs(
+                req_ids=[request_id],
+                inter_stage_outputs=[{"hidden": torch.ones(num_rows, 4)}],
+                sampled_token_ids=[[token_id]],
+            )
+        assert await asyncio.to_thread(second_token_held.wait, 5)
+        assert thinker._native_requests[request_id].output_token_ids == [1]
+        assert clients[0].abort_calls == []
+
+        for token_id in (1, 2):
+            clients[0].push_engine_core_outputs(_speech_batch((token_id,), request_id=request_id))
+        await _wait_for(lambda: len(clients[1].add_request_calls) == 1)
+        assert clients[0].abort_calls == [[request_id]]
+        talker = WaitingReceiver(
+            OmniRequest.from_engine_core_request(clients[1].add_request_calls[0][0], None), talker_plane
+        )
+        second_token_released.set()
+        await asyncio.to_thread(thinker.drain_outputs)
+        payload = await asyncio.to_thread(talker.receive)
+        assert talker.request.status == RequestStatus.WAITING
+        assert payload == {"meta": {"finished": torch.tensor(True)}}
+    finally:
+        second_token_released.set()
+        await asyncio.to_thread(thinker.close)
+        await asyncio.to_thread(talker_plane.close)
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("codec_token_ids", [(5, 6), ()], ids=["speech", "no-codec-token"])
+async def test_talker_output_decides_whether_code2wav_runs(orchestrator_factory, codec_token_ids) -> None:
+    orchestrator_fixture, clients, processors = await _start_qwen2_5_speech(orchestrator_factory, {"max_tokens": 2})
+    clients[0].push_engine_core_outputs(_speech_batch((1, 2), FinishReason.LENGTH))
+    await _wait_for(lambda: len(clients[1].add_request_calls) == 1)
+    talker_token_ids = [*codec_token_ids, qwen2_5_omni.TALKER_CODEC_END_TOKEN_ID]
+    talker_output = _build_request_output(_CALL1_REQUEST_ID, token_ids=talker_token_ids)
+    talker_output.outputs[0].cumulative_token_ids = talker_token_ids
+    processors[1].request_outputs = [talker_output]
+    clients[1].push_engine_core_outputs(_speech_batch(tuple(talker_token_ids), FinishReason.STOP))
+
+    if codec_token_ids:
+        await _wait_for(lambda: len(clients[2].add_request_calls) == 1)
+        assert clients[2].add_request_calls[0][0].prompt_token_ids.tolist() == [0, 0]
+        return
+    messages = await _finish_and_collect(orchestrator_fixture, processors[0], batches=1)
+    assert [(type(message), message.stage_id) for message in messages] == [
+        (OutputMessage, 0),
+        (StageMetricsMessage, 1),
+        (OutputMessage, 2),
+    ]
+    audio = messages[-1].engine_outputs.outputs[0].multimodal_output
+    assert audio["audio"].numel() == 0
+    assert SPEECH_SKIPPED_KEY not in audio
+    assert clients[2].add_request_calls == []
 
 
 def _finished_outputs(*request_ids: str, token_ids: tuple[int, ...] = (1, 2)) -> list[RequestOutput]:
@@ -2385,11 +2789,11 @@ class _RoutingHub:
         )
 
 
-def _routing_replica(input_addr: str, status: ReplicaStatus = ReplicaStatus.UP) -> ReplicaInfo:
+def _routing_replica(input_addr: str, status: ReplicaStatus = ReplicaStatus.UP, *, stage_id: int = 0) -> ReplicaInfo:
     return ReplicaInfo(
         input_addr=input_addr,
         output_addr=f"{input_addr}-output",
-        stage_id=0,
+        stage_id=stage_id,
         status=status,
         queue_length=0,
         last_heartbeat=0.0,
