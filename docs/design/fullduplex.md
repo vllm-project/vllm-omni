@@ -50,7 +50,12 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 
 ### MiniCPM-o encoder placement
 
-The default `minicpmo_4_5.yaml` deployment runs both towers in the Thinker.
+For a local, unsharded three-stage deployment on one CUDA GPU with one
+Thinker replica, the MiniCPM-o 4.5 duplex plugin enables a managed encoder,
+early CPU frame preparation and local P/D rotation after resolving overrides.
+It respects explicit Stage 0 options and skips the managed encoder when
+external endpoints are set. Set `duplex_encoder_config` to `null` to run both
+towers in the Thinker.
 The Thinker always owns the language KV cache for combined prefill and decode.
 Talker and Code2Wav remain downstream stages.
 
@@ -2959,7 +2964,8 @@ that compression ran.
 ## Independent early CPU frame preparation
 
 MiniCPM-o Stage 0 accepts the boolean additional-config option
-`minicpmo_duplex_early_cpu_preprocessing` (default `false`). In native duplex,
+`minicpmo_duplex_early_cpu_preprocessing`. It defaults to `true` for the
+[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. In native duplex,
 the option enables the existing append-admission CPU frame prefetch hook and
 its CPU-budgeted worker pools even when the encoders remain in the Thinker.
 The engine binds the hook only for `UniProcExecutor` (including subclasses)
@@ -2970,21 +2976,22 @@ This does not move GPU encoder work to the CPU or change the unit payload,
 session ownership or language KV placement. Prepared frames remain keyed by
 session, epoch and append sequence. Pending or mismatched futures use the
 existing scheduled fallback, and the pending-work bound remains unchanged.
-Existing platform-specific prefetch activation remains available without the
-option. Enabling the option in turn mode or on non-Thinker stages logs a
+The independent encoder and colocated NPU paths can also activate this
+hook when the option is false. Enabling the option in turn mode or on non-Thinker stages logs a
 warning once and leaves the duplex hook unbound.
 
 ## Local P/D phase rotation
 
 The boolean Stage 0 additional-config option
-`minicpmo_duplex_split_prefill_decode` defaults to `false`. It applies only
+`minicpmo_duplex_split_prefill_decode` defaults to `true` for the
+[single-GPU CUDA deployment](#minicpm-o-encoder-placement) and `false` elsewhere. It applies only
 to the MiniCPM-o 4.5 native-duplex Thinker (enabling it on turn mode, Talker
 or other models logs a warning once and keeps normal scheduling). When
 enabled, ready prefill and decode requests run in separate local scheduler
 steps while all running and queued requests use native duplex. An ordinary
 chat request in either group, or an active seeded-isolation step, suspends
-rotation for the step. Model weights, language KV and the audio/vision
-encoders remain in the same Thinker worker.
+rotation for the step. Both phases share the Thinker's language weights
+and KV cache. Rotation leaves encoder placement unchanged.
 CPU frame preprocessing and local P/D rotation are independent options.
 
 The scheduler alternates runnable prefill and decode work when both exist;

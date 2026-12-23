@@ -59,6 +59,17 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
 @pytest.mark.parametrize(
     "override",
     [
+        None,
+        {"additional_config": {"duplex_encoder_config": None}},
+        {"additional_config": {"minicpmo_duplex_split_prefill_decode": False}},
+        {"additional_config": {"minicpmo_duplex_early_cpu_preprocessing": False}},
+        {
+            "additional_config": {
+                "duplex_encoder_config": None,
+                "minicpmo_duplex_early_cpu_preprocessing": False,
+                "minicpmo_duplex_split_prefill_decode": False,
+            },
+        },
         {"additional_config": {"duplex_encoder_endpoints": ["/tmp/encoder/e.sock"]}},
         {"additional_config": {"duplex_encoder_config": {}}},
         {"additional_config": {"duplex_encoder_config": {"max_num_seqs": 8, "gpu_memory_utilization": 0.15}}},
@@ -69,6 +80,7 @@ def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
     from vllm_omni.config.resolver import resolve_omni_config
 
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
     monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **_: None)
     model = "openbmb/MiniCPM-o-4_5"
@@ -77,9 +89,12 @@ def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
         trust_remote_code=False,
         deploy_config_path=str(get_deploy_config_path(_DEPLOY)),
         cli_overrides=None,
-        stage_overrides={"0": override},
+        stage_overrides={"0": override} if override is not None else None,
         strategy_config_path=None,
     )
+    plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+    plugin.configure_pipeline(config.pipeline_config)
+    plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=True)
     thinker, talker, vocoder = (
         build_engine_args_dict_from_omni_stage_config(config.stage_by_id(i), model) for i in range(3)
     )
@@ -87,10 +102,45 @@ def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
         "vision_cuda_graph": True,
         "duplex_overlap_encoders": True,
     }
-    for key, expected in override["additional_config"].items():
-        assert thinker["additional_config"][key] == expected
+    expected = {
+        "minicpmo_duplex_early_cpu_preprocessing": True,
+        "minicpmo_duplex_split_prefill_decode": True,
+        **(override["additional_config"] if override is not None else {}),
+    }
+    if "duplex_encoder_endpoints" in expected:
+        assert "duplex_encoder_config" not in thinker["additional_config"]
+    else:
+        expected.setdefault(
+            "duplex_encoder_config",
+            {"max_num_seqs": 1, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.15},
+        )
+    for key, value in expected.items():
+        assert thinker["additional_config"][key] == value
         for stage in (talker, vocoder):
             assert key not in (stage.get("additional_config") or {})
+
+
+@pytest.mark.parametrize("case", ["multi_gpu", "tp", "partial", "sage", "npu"])
+def test_single_gpu_cuda_defaults_exclude_other_deployments(monkeypatch, case):
+    pipeline = "sage_interaction" if case == "sage" else "minicpmo_4_5"
+    platform = "npu" if case == "npu" else "cuda"
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: platform == "cuda")
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
+    config = VllmOmniConfig.from_pipeline_config(
+        OMNI_PIPELINES[pipeline], deploy_config_path=str(get_deploy_config_path(f"{pipeline}.yaml"))
+    )
+    if case == "multi_gpu":
+        config.stage_by_id(2).runtime_config.devices = "0,1"
+    if case == "tp":
+        config.stage_by_id(0).parallel_config.tensor_parallel_size = 2
+    plugin = MiniCPMO45DuplexPlugin(lambda *_: None)
+    plugin.configure_pipeline(config.pipeline_config)
+    plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=case != "partial")
+    settings = config.stage_by_id(0).runtime_config.additional_config or {}
+    assert "duplex_encoder_config" not in settings
+    assert "minicpmo_duplex_early_cpu_preprocessing" not in settings
+    assert "minicpmo_duplex_split_prefill_decode" not in settings
 
 
 @pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_duplex_h200.yaml"])
@@ -770,6 +820,7 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     monkeypatch, tmp_path, platform, deploy_name, cli_overrides, deployment, prepared
 ) -> None:
     monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: platform == "cuda")
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: platform == "npu")
     monkeypatch.setattr(AsyncOmniEngine, "_initialize_stages", lambda self, stage_init_timeout: None)
     monkeypatch.setattr(

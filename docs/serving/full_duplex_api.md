@@ -189,23 +189,34 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
   --port 8091
 ```
 
-All modes use the standard `minicpmo_4_5.yaml`. The default runs both
-encoders inside the Thinker.
+All encoder modes use the standard `minicpmo_4_5.yaml`.
 
 ### Run MiniCPM-o E and PD on one GPU
 
-To give the audio and vision encoder its own vLLM scheduler on the Thinker's
-GPU, set `duplex_encoder_config` in Stage 0's `additional_config`. This single
-command starts and stops both engines along with Talker and Code2Wav.
+The default MiniCPM-o 4.5 native duplex deployment starts a managed
+audio/vision encoder (E) alongside the Thinker (PD). It also enables early
+CPU frame preparation and local P/D rotation. These defaults apply when all
+three stages run locally on one CUDA GPU without parallel sharding and the
+Thinker has one replica. Code2Wav replicas can share that GPU.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 vllm serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
-  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091 \
-  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":{"max_num_seqs":1,"max_num_batched_tokens":16384,"gpu_memory_utilization":0.15}}}}'
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml --port 8091
 ```
 
-Use `"duplex_encoder_config": {}` for the encoder defaults. Omit the key
-to return to integrated encoding.
+The duplex plugin applies these defaults after resolving Stage 0 overrides.
+The managed encoder uses `max_num_seqs=1`, `max_num_batched_tokens=16384`
+and `gpu_memory_utilization=0.15`. One encoder request can batch multiple
+sessions. Explicit `duplex_encoder_endpoints` selects external encoders.
+Set `duplex_encoder_config` to `null` to keep both towers inside the Thinker.
+Each setting can be changed independently. To disable all three, append
+
+```bash
+--stage-overrides '{"0":{"additional_config":{"duplex_encoder_config":null,"minicpmo_duplex_early_cpu_preprocessing":false,"minicpmo_duplex_split_prefill_decode":false}}}'
+```
+
+An explicit `"duplex_encoder_config": {}` selects the underlying E engine
+defaults shown below. A partial object also uses these values for omitted keys.
 
 | Encoder option | Default | Effect |
 | --- | --- | --- |
@@ -358,16 +369,20 @@ stages:
       minicpmo_duplex_early_cpu_preprocessing: true
 ```
 
-The option defaults to `false` and accepts a boolean. It also works with the
-encoders inside the Thinker process. It changes CPU preparation timing, not
-encoder placement, model precision or the API protocol; turn mode is unchanged.
+This boolean defaults to `true` in the [single-GPU CUDA deployment](#run-minicpm-o-e-and-pd-on-one-gpu)
+and `false` elsewhere. It also works with the encoders inside the Thinker.
+It changes CPU preparation timing and preserves encoder placement, model
+precision and the API protocol. Turn mode is unchanged.
 Early preparation requires the in-process executor (`uni`, or a subclass of
 `UniProcExecutor`) and a CPU budget of at least four cores. Enabling it on
 turn mode, non-Thinker stages, unsupported executors such as `mp`, or CPU
 budgets below four cores logs a warning once and leaves the hook unbound,
 keeping scheduled preparation.
 Unfinished, failed or mismatched work falls back to scheduled preparation.
-Existing deployment-specific prefetch behavior remains enabled.
+An independent encoder also requests CPU frame prefetch when workers are
+available. Setting this boolean to `false` alone leaves that path active.
+For scheduled-only CPU preparation on CUDA, also use integrated encoding
+(`duplex_encoder_config: null` with no external endpoints).
 Measure first-audio latency, throughput, busyRTF and output quality for the
 target workload before enabling it in production.
 
@@ -384,10 +399,10 @@ stages:
 ```
 
 The second option rotates prefill and decode batches inside the existing
-Thinker/PD worker; it creates no additional P or D service and requires no
-KV transfer. It defaults to `false`; the audio/vision encoders stay inside
-the Thinker. CPU preprocessing can be enabled independently of rotation.
-Encoder staging is not included.
+Thinker/PD worker without additional P or D services or KV transfer. It
+defaults to `true` in the [single-GPU CUDA deployment](#run-minicpm-o-e-and-pd-on-one-gpu)
+and `false` elsewhere. CPU preprocessing and encoder placement are independent
+of rotation.
 
 Rotation applies only while the Thinker has exclusively native duplex work.
 If an ordinary `/v1/chat/completions` request is running or queued, the
