@@ -175,7 +175,7 @@ then aborts that engine request and records its ID in
 `frontend_aborted_request_ids` until the request is released. An ID there means
 that the frontend asked for the abort, not that the engine was still running
 when the abort arrived. If it was, the worker drops the accumulated full payload
-and builds its terminal entry from the retained token history.
+and tries to send a terminal entry built from the retained token history.
 
 A next-stage input function whose stage can't run on that entry declares
 `_skip_when_source_aborted = True`. The Qwen2.5-Omni and Qwen3-Omni
@@ -184,8 +184,13 @@ Thinker's hidden states. For a request in that set, the orchestrator doesn't cal
 such a function. It submits no next-stage request and ends the request with an
 empty output marked with `SPEECH_SKIPPED_KEY`. Non-streaming chat returns that
 reply with a null `audio`; there, empty audio without the mark is an error.
-For a chat request, `_forward_to_next_stage_unguarded` checks for a live next-stage
-replica before this step, so the request still fails when there is none.
+
+The skipped stage isn't needed for the reply. The orchestrator doesn't dispatch, so
+it doesn't check whether that stage can take work: the reply completes even while
+every next-stage replica is reported `DOWN`. Any finished source output with no
+next-stage input ends this way. `_forward_to_next_stage_unguarded` still checks first
+that the pool has a client attached, except for a `/v1/run` call that yields here,
+and fails the request when it has none.
 
 The stop string completes the reply, as it does for a text-only request. If the
 source engine reports a normal finish or an error in a later batch, that output
@@ -193,16 +198,22 @@ is ignored because the request has already ended. An error in the same batch
 still fails the request.
 
 The source engine can also finish by itself before the abort reaches it. The
-worker has then sent a complete payload, but that payload covers every token the
+worker then tries to send a complete payload, which covers every token the
 engine generated: the stop string and any text after it. The orchestrator skips
 the next stage here too, so the result doesn't depend on which came first. The
-cost is that a request gets no speech even when the payload that was sent matches
-the reply text. That can happen when the stage's sampling params set
-`include_stop_str_in_output` and the engine finishes right after the stop string:
-at the end-of-sequence token, or at the length limit if the payload has no row
-for the last token, as on Qwen2.5-Omni. A stop string that completes in the step
-where the engine finishes, and a `stop_token_ids` match, need no abort and keep
-the normal handoff.
+cost is that a request loses its speech even when the next stage would have spoken
+just the reply from that payload. What counts is what that stage would speak, not
+which tokens the payload has:
+
+- The Qwen3-Omni Talker stops at `<tool_call>`. If that marker is the stop string,
+  it would speak at most the text before the tool call.
+- When the stage's sampling params set `include_stop_str_in_output`, the reply keeps
+  the stop string. It matches the payload if the engine finishes right after the stop
+  string: at the end-of-sequence token, or at the length limit if the payload has no
+  row for the last token, as on Qwen2.5-Omni.
+
+A stop string that completes in the step where the engine finishes, and a
+`stop_token_ids` match, need no abort and keep the normal handoff.
 
 Duplex sessions never skip. A session ends its response when the final stage
 finishes, so the orchestrator calls the input function and submits the next stage
@@ -210,17 +221,19 @@ as it does without a stop string. A Talker that can't run on the aborted entry
 still fails there. A Qwen3-Omni duplex turn can only get a stop string from the
 Thinker's deployment sampling defaults; the shipped configs don't set one.
 
-Nothing reads what the worker sent for a skipped stage. The same is true on the
+Nothing reads an entry that the worker published for a skipped stage: the terminal
+entry, or the full payload if the engine finished first. The same is true on the
 connector path when a text-only request never starts its Talker.
 `SharedMemoryConnector` unlinks such entries on a best-effort basis when the
-request is released. What happens to them on other connectors depends on the
-connector; NIXL, for example, holds them until the lease expires. In a `/v1/run`
+request is released. Other connectors don't get that release. NIXL keeps an unread
+entry registered until its lease expires, 3600 seconds by default
+(`lease_seconds` in the connector config, or `VLLM_OMNI_NIXL_LEASE_S`). In a `/v1/run`
 call the stage returns its payload with its output instead of sending it through
 the connector.
 
 Functions without the declaration run as usual. For example, Covo-Audio
 rebuilds its speech codes from the token history. See
-[`test_stop_string_skips_qwen_talker`, `test_text_reply_is_complete_at_the_stop_string` and `test_source_with_a_payload_reaches_next_stage`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py),
+[`test_stop_string_skips_qwen_talker`, `test_stop_string_reply_completes_while_talker_is_down`, `test_text_reply_is_complete_at_the_stop_string` and `test_source_with_a_payload_reaches_next_stage`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py),
 and [`test_qwen_stop_string_turns_complete_on_one_session`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_duplex_orchestrator.py).
 
 ## Stage-0 multimodal preprocessing caches

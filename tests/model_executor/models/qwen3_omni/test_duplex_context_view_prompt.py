@@ -17,6 +17,7 @@ from tests.engine.duplex.test_session_runner import (
     open_harness,
     tts_output,
 )
+from tests.helpers.tokenizer import PromptFormatter
 from tests.model_executor.models.qwen3_omni.test_duplex_plugin import _publish_call
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex.commands import Commit, CreateItem, CreateResponse
@@ -24,11 +25,6 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDu
 from vllm_omni.protocol.realtime.items import normalize_conversation_item
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.asyncio]
-
-
-class _PromptFormatter:
-    def apply_chat_template(self, messages: list[dict[str, object]], **kwargs: object) -> str:
-        return repr(messages)
 
 
 def _image():
@@ -43,7 +39,7 @@ def _image():
 async def _open(keep: int | None) -> Harness:
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     # Avoid checkpoint loading; image/PCM decoding and plan construction stay real.
-    plugin.processor = _PromptFormatter()
+    plugin.processor = PromptFormatter()
     return await open_harness(
         plugin=plugin,
         auto_response=False,

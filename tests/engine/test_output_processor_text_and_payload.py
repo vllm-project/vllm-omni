@@ -7,14 +7,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
-from tokenizers import Tokenizer
-from tokenizers.models import WordLevel
-from transformers import PreTrainedTokenizerFast
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.logprobs import LogprobsProcessor
 
+from tests.helpers.tokenizer import make_stop_string_tokenizer
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
+from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_modality import OutputModality
@@ -209,13 +208,16 @@ def test_generation_stage_mm_delivered_only_with_terminal(streaming):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("distributed", [False, True])
 async def test_stage_pool_records_only_the_request_it_aborts_at_a_stop_string(distributed):
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "hello": 1, "assist": 2}, unk_token="<unk>")),
-        unk_token="<unk>",
-    )
     address = "tcp://replica-0"
-    client = MagicMock(stage_type="llm", client_addresses={"input_address": address}, abort_requests_async=AsyncMock())
-    pool = StagePool(0, [client], output_processor=MultimodalOutputProcessor(tokenizer, log_stats=False))
+    client = MagicMock(
+        spec=StageEngineCoreClientBase,
+        stage_type="llm",
+        client_addresses={"input_address": address},
+        abort_requests_async=AsyncMock(),
+    )
+    pool = StagePool(
+        0, [client], output_processor=MultimodalOutputProcessor(make_stop_string_tokenizer(), log_stats=False)
+    )
     finish_reasons = {"running": None, "at-max-tokens": FinishReason.LENGTH}
     for request_id in finish_reasons:
         if distributed:

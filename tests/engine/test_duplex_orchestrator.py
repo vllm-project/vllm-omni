@@ -17,8 +17,9 @@ import numpy as np
 import pytest
 from vllm.config import ModelConfig
 from vllm.outputs import CompletionOutput
+from vllm.renderers import BaseRenderer
 from vllm.sampling_params import SamplingParams
-from vllm.v1.engine import FinishReason
+from vllm.v1.engine import EngineCoreRequest, FinishReason
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.input_processor import InputProcessor
 
@@ -28,9 +29,9 @@ from tests.engine.test_orchestrator import (
     FakeStageClient,
     _build_request_output,
     _build_stage_pools,
-    _stop_string_tokenizer,
 )
 from tests.helpers.stage_metadata import stage_metadata_for_client
+from tests.helpers.tokenizer import PromptFormatter, make_stop_string_tokenizer
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.distributed.omni_coordinator import ReplicaStatus, RoundRobinBalancer
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
@@ -1220,7 +1221,7 @@ async def test_qwen_terminal_stage_error_allows_a_subsequent_turn(mocker) -> Non
 @pytest.mark.asyncio
 async def test_qwen_stop_string_turns_complete_on_one_session(mocker) -> None:
     plugin = Qwen3OmniDuplexPlugin(_encode_audio)
-    plugin.processor = SimpleNamespace(apply_chat_template=lambda messages, **kwargs: "audio prompt")
+    plugin.processor = PromptFormatter()
     clients = [
         FakeStageClient(final_output=True),
         FakeStageClient(custom_process_input_func=qwen3_omni.thinker2talker_token_only),
@@ -1231,7 +1232,7 @@ async def test_qwen_stop_string_turns_complete_on_one_session(mocker) -> None:
     orchestrator, _, rpc_q, output_q = _build(
         clients=clients,
         output_processors=[
-            MultimodalOutputProcessor(_stop_string_tokenizer(), log_stats=False),
+            MultimodalOutputProcessor(make_stop_string_tokenizer(), log_stats=False),
             talker_processor,
             codec_processor,
         ],
@@ -1239,18 +1240,21 @@ async def test_qwen_stop_string_turns_complete_on_one_session(mocker) -> None:
     )
     mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
 
-    def process_inputs(**kwargs):
+    def process_inputs(
+        *, request_id: str, prompt: object, params: SamplingParams, resumable: bool, **kwargs: object
+    ) -> EngineCoreRequest:
         return build_engine_core_request_from_tokens(
-            request_id=kwargs["request_id"],
+            request_id=request_id,
             prompt={"prompt_token_ids": [151644, 872, 1, 151645]},
-            params=kwargs["params"],
+            params=params,
             model_config=orchestrator.stage_pools[0].stage_vllm_config.model_config,
-            resumable=kwargs["resumable"],
+            resumable=resumable,
         )
 
-    mocker.patch.object(
-        orchestrator, "_get_stage_input_processor", return_value=SimpleNamespace(process_inputs=process_inputs)
-    )
+    renderer = mocker.Mock(spec=BaseRenderer, mm_processor_cache=None)
+    processor = mocker.Mock(spec=InputProcessor, renderer=renderer)
+    processor.process_inputs.side_effect = process_inputs
+    orchestrator._stage_input_processors[0] = processor
 
     async def finish_stage(stage_id, request_id, token_ids, finish_reason):
         raw = OmniEngineCoreOutputs(

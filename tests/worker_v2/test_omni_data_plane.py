@@ -14,8 +14,9 @@ import pytest
 import torch
 from vllm import SamplingParams
 
-from vllm_omni.core.sched.output import OmniChunkRecvHandle
+from vllm_omni.core.sched.output import OmniChunkRecvHandle, OmniNewRequestData
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+from vllm_omni.engine import AdditionalInformationPayload
 from vllm_omni.model_executor.models.covo_audio.config_covo_audio import COVO_AUDIO_TOKEN_INDEX
 from vllm_omni.model_executor.stage_input_processors import covo_audio, qwen2_5_omni, qwen3_omni
 from vllm_omni.outputs import OmniModelRunnerOutput
@@ -33,14 +34,19 @@ def _complete(plane, payloads, token=21, req="internal"):
 
 
 def _new_request(req_id="internal", external_req_id="external"):
-    return SimpleNamespace(
+    return OmniNewRequestData(
         req_id=req_id,
         external_req_id=external_req_id,
         prompt_token_ids=[10, 11],
+        mm_features=[],
+        sampling_params=SamplingParams(stop_token_ids=[2150], max_tokens=None),
+        pooling_params=None,
+        block_ids=([],),
         num_computed_tokens=2,
+        lora_request=None,
+        prefill_token_ids=[10, 11],
         resumable=True,
-        additional_information=SimpleNamespace(entries={}),
-        sampling_params=SimpleNamespace(stop_token_ids=[2150]),
+        additional_information=AdditionalInformationPayload(entries={}),
     )
 
 
@@ -170,6 +176,26 @@ def test_full_payload_abort_discards_partial_and_late_outputs(plane):
     assert not plane._pending_full_payload_send
 
 
+def _record_full_payloads(plane: OmniRunnerDataPlane, mocker, builder) -> list[dict[str, Any]]:
+    plane._async_chunk = False
+    plane._full_payload_replace_keys_cached = frozenset()
+    plane._omni_connector = mocker.Mock(spec=SharedMemoryConnector)
+    plane._request_ids_mapping = {}
+    plane._custom_process_func = builder
+    sent: list[dict[str, Any]] = []
+
+    def enqueue(_request, payload, **_kwargs):
+        sent.append(payload)
+        return True, None
+
+    mocker.patch.object(plane, "is_data_transfer_rank", return_value=True)
+    mocker.patch.object(plane, "_enqueue_chunk_payload", side_effect=enqueue)
+    request = _new_request()
+    request.resumable = False
+    plane.register_request(request)
+    return sent
+
+
 @pytest.mark.parametrize(
     ("builder", "codes"),
     [
@@ -179,62 +205,42 @@ def test_full_payload_abort_discards_partial_and_late_outputs(plane):
     ],
     ids=["covo", "qwen2.5", "qwen3"],
 )
-def test_aborted_full_payload_keeps_only_what_token_history_rebuilds(raw_plane, monkeypatch, builder, codes):
-    raw_plane._async_chunk = False
-    raw_plane._full_payload_replace_keys_cached = frozenset()
-    raw_plane._omni_connector = object()
-    raw_plane._request_ids_mapping = {}
-    raw_plane._custom_process_func = builder
-    sent = []
-
-    def enqueue(_request, payload, **_kwargs):
-        sent.append(payload)
-        return True, None
-
-    monkeypatch.setattr(raw_plane, "is_data_transfer_rank", lambda: True)
-    monkeypatch.setattr(raw_plane, "_enqueue_chunk_payload", enqueue)
-    request = _new_request()
-    request.resumable = False
-    raw_plane.register_request(request)
+def test_aborted_full_payload_keeps_only_what_token_history_rebuilds(raw_plane, mocker, builder, codes):
+    sent = _record_full_payloads(raw_plane, mocker, builder)
     for token in (COVO_AUDIO_TOKEN_INDEX + 1, COVO_AUDIO_TOKEN_INDEX + 2):
         _complete(raw_plane, [{"hidden": torch.ones(1, 4)}], token=token)
     assert raw_plane.abort_requests({"internal"}) == 1
     [payload] = sent
-    assert payload.get("codes", {}).get("audio") == codes
-    assert "embed" not in payload and "hidden_states" not in payload
+    if codes is None:
+        assert payload == {"meta": {"finished": torch.tensor(True)}}
+    else:
+        assert payload["codes"]["audio"] == codes
+        assert "embed" not in payload and "hidden_states" not in payload
 
 
-@pytest.mark.parametrize("finished_first", [False, True], ids=["abort-first", "finish-first"])
-def test_full_payload_sent_before_an_abort_covers_text_after_the_stop_string(raw_plane, monkeypatch, finished_first):
-    raw_plane._async_chunk = False
-    raw_plane._full_payload_replace_keys_cached = frozenset()
-    raw_plane._omni_connector = object()
-    raw_plane._request_ids_mapping = {}
-    raw_plane._custom_process_func = qwen2_5_omni.thinker2talker_full_payload
-    sent = []
-
-    def enqueue(_request, payload, **_kwargs):
-        sent.append(payload)
-        return True, None
-
-    monkeypatch.setattr(raw_plane, "is_data_transfer_rank", lambda: True)
-    monkeypatch.setattr(raw_plane, "_enqueue_chunk_payload", enqueue)
-    request = _new_request()
-    request.resumable = False
-    raw_plane.register_request(request)
-    hello, stop_string, after, eos = 21, 22, 23, 2150
-    steps = [([10, 11], hello), ([hello], stop_string), ([stop_string], after), ([after], eos)]
-    for inputs, sampled in steps if finished_first else steps[:-1]:
+@pytest.mark.parametrize(
+    ("sampled", "finished_first"),
+    [((21, 22, 23), False), ((21, 22, 23, 2150), True), ((21, 22, 2150), True)],
+    ids=["abort-first", "finish-after-more-text", "finish-right-after-stop-string"],
+)
+def test_full_payload_published_before_an_abort_covers_every_generated_token(
+    raw_plane, mocker, sampled, finished_first
+):
+    sent = _record_full_payloads(raw_plane, mocker, qwen2_5_omni.thinker2talker_full_payload)
+    for inputs, token in zip([[10, 11], *([token] for token in sampled)], sampled):
         rows = torch.tensor(inputs, dtype=torch.float32).reshape(-1, 1)
-        _complete(raw_plane, [{"hidden": rows}], token=sampled)
+        _complete(raw_plane, [{"hidden": rows}], token=token)
+    assert sent == []
     if finished_first:
         assert raw_plane.request_terminal({"internal"}) == 1
+        assert len(sent) == 1
     assert raw_plane.abort_requests({"internal"}) == (0 if finished_first else 1)
     [payload] = sent
     if finished_first:
-        assert payload["hidden_states"]["output"].flatten().tolist() == [hello, stop_string, after]
+        assert payload["ids"]["output"] == list(sampled[:-1])
+        assert payload["hidden_states"]["output"].flatten().tolist() == list(sampled[:-1])
     else:
-        assert "hidden_states" not in payload
+        assert payload == {"meta": {"finished": torch.tensor(True)}}
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
