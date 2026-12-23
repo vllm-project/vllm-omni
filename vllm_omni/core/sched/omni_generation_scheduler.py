@@ -190,7 +190,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _coalesces_on_tick(self) -> bool:
         coordinator = self.input_coordinator
-        if coordinator is None or not (coordinator.receives_chunks or coordinator.receives_full_payload):
+        if coordinator is None or not coordinator.receives_chunks:
             return True
         return not self._retains_state_across_chunks
 
@@ -458,9 +458,10 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         """
         if not self._async_chunk_transport_enabled() or self._retains_state_across_chunks:
             return
+        pending_inputs = getattr(self, "_generation_pending_inputs", None) or ()
         in_flight: list[Request] = []
         for request in self.running:
-            if request.num_in_flight_tokens > 0 or request.is_finished():
+            if request.num_in_flight_tokens > 0 or request.is_finished() or request.request_id in pending_inputs:
                 in_flight.append(request)
                 continue
             if request.status == RequestStatus.RUNNING:
@@ -510,9 +511,9 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._reject_oversized_ready_chunks()
         self._resync_streaming_input_counter()
         async_chunk_transport = self._async_chunk_transport_enabled()
-        reserved_running_slots = (
-            self._get_async_chunk_reserved_running_slots() if self._retains_state_across_chunks else 0
-        )
+        supports_pending_generation = bool(getattr(self, "_supports_pending_generation", False))
+        retains_active_slot = self._retains_state_across_chunks or supports_pending_generation
+        reserved_running_slots = self._get_async_chunk_reserved_running_slots() if retains_active_slot else 0
 
         # OMNI: Track requests that are already finished (e.g., marked by connector)
         # These should be removed from running and not scheduled
@@ -613,7 +614,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             and len(num_scheduled_tokens) < execution_batch_size
             and (
                 len(num_scheduled_tokens)
-                if async_chunk_transport and not self._retains_state_across_chunks
+                if async_chunk_transport and not retains_active_slot
                 else len(self.running) + reserved_running_slots
             )
             < self.max_num_active_reqs

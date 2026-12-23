@@ -33,6 +33,7 @@ from vllm_omni.data_entry_keys import (
     OmniPayload,
     OmniPayloadStruct,
 )
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniTokensPrompt
 
 __all__ = ["talker2code2wav", "talker2code2wav_async_chunk"]
@@ -239,10 +240,14 @@ def talker2code2wav_async_chunk(
     # Per-request rolling state. ``code_prompt_token_ids`` is the
     # framework-provided buffer; ``higgs_v3_emitted_frames`` tracks how many
     # de-delayed frames we have already flushed for this request.
-    emitted_frames = getattr(transfer_manager, "higgs_v3_emitted_frames", None)
-    if emitted_frames is None:
-        emitted_frames = {}
-        transfer_manager.higgs_v3_emitted_frames = emitted_frames
+    get_state = getattr(transfer_manager, "get_processor_request_state", None)
+    if callable(get_state):
+        emitted_frames = get_state("higgs_v3_emitted_frames")
+    else:
+        emitted_frames = getattr(transfer_manager, "higgs_v3_emitted_frames", None)
+        if emitted_frames is None:
+            emitted_frames = {}
+            transfer_manager.higgs_v3_emitted_frames = emitted_frames
 
     if not isinstance(pooling_output, dict) and not finished:
         return None
@@ -394,16 +399,20 @@ def talker2code2wav_async_chunk_batch(
     pooling_outputs: list[OmniPayload | None],
     requests: list[Any],
     is_finished: list[bool],
-) -> list[OmniPayloadStruct | tuple[OmniPayloadStruct, ...] | None]:
+) -> list[OmniPayloadStruct | tuple[OmniPayloadStruct, ...] | OmniClientError | None]:
     """Build streaming chunks with one host conversion per request."""
     if not (len(pooling_outputs) == len(requests) == len(is_finished)):
         raise ValueError("batch codec inputs must have identical lengths")
-    emitted_frames = getattr(transfer_manager, "higgs_v3_emitted_frames", None)
-    if emitted_frames is None:
-        emitted_frames = {}
-        transfer_manager.higgs_v3_emitted_frames = emitted_frames
+    get_state = getattr(transfer_manager, "get_processor_request_state", None)
+    if callable(get_state):
+        emitted_frames = get_state("higgs_v3_emitted_frames")
+    else:
+        emitted_frames = getattr(transfer_manager, "higgs_v3_emitted_frames", None)
+        if emitted_frames is None:
+            emitted_frames = {}
+            transfer_manager.higgs_v3_emitted_frames = emitted_frames
     config = None
-    payloads: list[OmniPayloadStruct | tuple[OmniPayloadStruct, ...] | None] = []
+    payloads: list[OmniPayloadStruct | tuple[OmniPayloadStruct, ...] | OmniClientError | None] = []
     for pooling_output, request, finished_flag in zip(pooling_outputs, requests, is_finished, strict=True):
         request_id = request.external_req_id
         finished = bool(finished_flag or request.is_finished())
@@ -412,8 +421,11 @@ def talker2code2wav_async_chunk_batch(
             continue
         if config is None:
             config = _async_chunk_config(transfer_manager)
-        rows = _extract_step_rows(pooling_output) if isinstance(pooling_output, dict) else []
-        payloads.append(_append_step_rows(transfer_manager, request_id, rows, finished, config, emitted_frames))
+        try:
+            rows = _extract_step_rows(pooling_output) if isinstance(pooling_output, dict) else []
+            payloads.append(_append_step_rows(transfer_manager, request_id, rows, finished, config, emitted_frames))
+        except OmniClientError as exc:
+            payloads.append(exc)
     return payloads
 
 

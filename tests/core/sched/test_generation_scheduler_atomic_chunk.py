@@ -867,3 +867,64 @@ def test_pending_generation_completion_preserves_next_chunk_and_clears_stale_hol
     assert "stale" not in scheduler.input_coordinator.in_flight_pending_generation_req_ids
     assert not scheduler.schedule().num_scheduled_tokens
     assert any(h.request_id == "stale" for h in scheduler.input_coordinator.pending_chunk_registrations)
+
+
+def test_pending_generation_stateless_chunks_keep_running_slot_and_do_not_oversubscribe():
+    """supports_pending_generation=True with retains_state_across_chunks=False (e.g. Ming3 Talker)."""
+    scheduler = _make_scheduler()
+    scheduler._supports_pending_generation = True
+    scheduler._generation_pending_inputs = set()
+    scheduler._retains_state_across_chunks = False
+    scheduler.max_num_running_reqs = 1
+    scheduler.max_num_active_reqs = 1
+    scheduler.grammar_compile_error_reqs = {}
+    scheduler.recompute_kv_load_failures = False
+    scheduler._first_chunk_express = False
+    scheduler._pooling_output_decoder = None
+    scheduler.kv_cache_manager.estimate_cached_tokens = lambda request: 0
+
+    first = _make_request("r0", 1)
+    second = _make_request("r1", 1)
+    _stage_waiting_chunk(scheduler, first)
+    _stage_waiting_chunk(scheduler, second)
+
+    # Step 1 admits r0 into the single runner slot.
+    step1 = scheduler.schedule()
+    assert step1.num_scheduled_tokens == {"r0": 1}
+    assert [req.req_id for req in step1.scheduled_new_reqs] == ["r0"]
+    assert scheduler.running == [first]
+
+    # While step 1 is still in flight (async scheduling), r0 may retain its slot via
+    # keep=pending, so r1 must not oversubscribe the single active slot.
+    first.num_computed_tokens = first.num_in_flight_tokens = 1
+    assert not scheduler.schedule().num_scheduled_tokens
+
+    # Step 1 retires with r0 still pending: r0 keeps its running slot across sub-steps
+    # and runs via scheduled_cached_reqs without admitting r1 ahead of it.
+    out1 = _make_runner_output()
+    out1.req_ids = ["r0"]
+    out1.sampled_token_ids = [[]]
+    out1.pending_generation_req_ids = {"r0"}
+    scheduler.update_from_output(step1, out1)
+    assert "r0" in scheduler._generation_pending_inputs
+
+    step2 = scheduler.schedule()
+    assert step2.num_scheduled_tokens == {"r0": 1}
+    assert step2.scheduled_new_reqs == []
+    assert step2.scheduled_cached_reqs.req_ids == ["r0"]
+    assert scheduler.running == [first]
+    assert list(scheduler.waiting) == [second]
+
+    # Once r0 finishes its pending chunk, its slot is released and r1 can enter.
+    first.num_computed_tokens = first.num_in_flight_tokens = 1
+    out2 = _make_runner_output()
+    out2.req_ids = ["r0"]
+    out2.sampled_token_ids = [[]]
+    out2.pending_generation_req_ids = set()
+    scheduler.update_from_output(step2, out2)
+    assert "r0" not in scheduler._generation_pending_inputs
+
+    step3 = scheduler.schedule()
+    assert step3.num_scheduled_tokens == {"r1": 1}
+    assert [req.req_id for req in step3.scheduled_new_reqs] == ["r1"]
+    assert any(h.request_id == "r0" for h in scheduler.input_coordinator.pending_chunk_registrations)

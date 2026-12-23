@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
+from vllm_omni.errors import OmniClientError
 
 SEMANTIC_BEGIN_ID = 248099
 CODEBOOK_SIZE = 4096
@@ -98,7 +99,7 @@ def fish_omni_to_dac_decoder_async_chunk_batch(
     pooling_outputs: list[Any],
     requests: list[Any],
     is_finished: list[bool],
-) -> list[OmniPayloadStruct | None]:
+) -> list[OmniPayloadStruct | OmniClientError | None]:
     """One model step of :func:`fish_omni_to_dac_decoder_async_chunk`, in request order.
 
     The step's frames are validated in one NumPy pass instead of one small
@@ -124,10 +125,13 @@ def fish_omni_to_dac_decoder_async_chunk_batch(
                 mask = keep[offset : offset + count]
                 rows[index] = stacked[offset : offset + count][mask, 1:] if any(mask) else None
             offset += count
-    return [
-        _advance(transfer_manager, _request_id(request), rows[index], bool(is_finished[index]))
-        for index, request in enumerate(requests)
-    ]
+    payloads: list[OmniPayloadStruct | OmniClientError | None] = []
+    for index, request in enumerate(requests):
+        try:
+            payloads.append(_advance(transfer_manager, _request_id(request), rows[index], bool(is_finished[index])))
+        except OmniClientError as exc:
+            payloads.append(exc)
+    return payloads
 
 
 def _advance(

@@ -759,3 +759,31 @@ def test_active_window_keeps_running_stream_after_upstream_finish_until_freed():
     coord.process_pending_chunks(waiting, running, set(), set())
     assert [handle.request_id for handle in coord.pending_chunk_registrations] == ["waiter"]
     assert coord._active_streams == {"waiter"}
+
+
+def test_is_held_by_active_window_requires_full_window(monkeypatch):
+    now = 1.0
+    monkeypatch.setattr(coord_mod.time, "monotonic", lambda: now)
+    coord = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=1, async_chunk=True, active_stream_window=2)
+    first = _make_request("first", status=RequestStatus.WAITING)
+    waiting = MockQueue([first])
+
+    coord.process_pending_chunks(waiting, [], set(), set())
+    coord.restore_queues(waiting)
+    assert coord._active_streams == {"first"}
+    # Window still has capacity (1/2), so an unregistered arrival is not held.
+    assert coord.is_held_by_active_window("second") is False
+
+    second = _make_request("second", status=RequestStatus.WAITING)
+    third = _make_request("third", status=RequestStatus.WAITING)
+    waiting.add_request(second)
+    waiting.add_request(third)
+    coord.process_pending_chunks(waiting, [], set(), set())
+    coord.restore_queues(waiting)
+    assert coord._active_streams == {"first", "second"}
+    assert coord.is_held_by_active_window("third") is True
+
+    # Releasing a slot via timeout immediately unholds waiting requests.
+    now = 10.0
+    assert coord.collect_timed_out_request_ids(5.0) == {"first", "second"}
+    assert coord.is_held_by_active_window("third") is False

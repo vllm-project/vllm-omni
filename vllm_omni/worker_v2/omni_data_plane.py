@@ -385,10 +385,11 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         with self._native_output_lock:
             segment_generation = getattr(request_data, "segment_generation", None)
             previous = self._native_requests.get(req_id)
+            request_resumable = bool(getattr(request_data, "resumable", False))
             # Computed tokens may be nonzero for both an append and preemption.
             # Only a new segment identity replaces the prompt/metadata ledger.
             if previous is not None and (
-                not bool(getattr(request_data, "resumable", False)) or segment_generation == previous.segment_generation
+                not (previous.resumable or request_resumable) or segment_generation == previous.segment_generation
             ):
                 if previous.resumable and int(getattr(request_data, "num_computed_tokens", 0) or 0) == 0:
                     # Same-generation preemption replays the prompt from zero.
@@ -396,10 +397,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     # output reservations and queued scheduler commits intact.
                     self._pending_streaming_prefills.pop(previous.external_req_id, None)
                 return
-            if (
-                self._uses_resumable_commits(bool(getattr(request_data, "resumable", False)))
-                and self.is_data_transfer_rank()
-            ):
+            if self._uses_resumable_commits(request_resumable) and self.is_data_transfer_rank():
                 # Only the connector sender can commit materialized outputs.
                 self._uncommitted_payloads.setdefault(req_id, deque())
                 uncommitted_perf_chunks = getattr(self, "_uncommitted_perf_chunks", None)
@@ -432,7 +430,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 model_intermediate_buffer=getattr(request_data, "model_intermediate_buffer", None),
                 sampling_params=getattr(request_data, "sampling_params", None),
                 num_computed_tokens=int(getattr(request_data, "num_computed_tokens", 0) or 0),
-                resumable=bool(getattr(request_data, "resumable", False)),
+                resumable=request_resumable,
                 segment_generation=segment_generation,
                 client_index=int(getattr(request_data, "client_index", 0) or 0),
             )

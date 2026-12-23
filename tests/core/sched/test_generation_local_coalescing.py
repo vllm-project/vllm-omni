@@ -254,3 +254,35 @@ def test_idle_wait_blocks_when_non_active_requests_are_held_by_active_window(mon
     assert outputs == [delivered]
     assert len(get_timeouts) >= 1
     assert get_timeouts[0] == pytest.approx(0.012)
+
+
+def test_idle_wait_does_not_block_when_active_window_has_free_slot(monkeypatch):
+    import queue
+
+    from vllm.v1.request import RequestStatus
+
+    s, _ = scheduler(monkeypatch)
+    s._retains_state_across_chunks = True
+    s._generation_coalescing_policy = "idle_wait"
+    s.input_coordinator = OmniSchedulingCoordinator(
+        scheduler_max_num_seqs=4, stage_id=1, async_chunk=True, active_stream_window=2
+    )
+    # Only 1 of 2 active-window slots is occupied; request "1" can enter the window
+    # and register its chunk receiver on this cycle and must not be stalled by idle_wait.
+    s.input_coordinator._active_streams.add("0")
+    s.requests["0"].status = RequestStatus.WAITING_FOR_CHUNK
+    s.requests["1"].status = RequestStatus.WAITING
+    for req_id in ("2", "3"):
+        del s.requests[req_id]
+
+    class _ForbiddenBlockingInbox:
+        def get_nowait(self):
+            raise queue.Empty
+
+        def get(self, timeout=None):
+            raise AssertionError(f"idle_wait must not block while active window has a free slot (timeout={timeout})")
+
+    s._omni_connector_output_inbox = _ForbiddenBlockingInbox()
+    s._omni_connector_inbox_lock = None
+
+    assert s._drain_omni_connector_outputs() == []

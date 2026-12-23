@@ -1958,7 +1958,8 @@ def test_cleanup_finished_request_clears_ming3_chunk_state():
     )
     plane.init_omni_connectors(model_config=model_config)
     plane._request_ids_mapping["internal"] = "external"
-    plane._ming3_chunk_state = {"internal": object(), "external": object(), "other": object()}
+    ming3_state = plane.get_processor_request_state("_ming3_chunk_state")
+    ming3_state.update({"internal": object(), "external": object(), "other": object()})
 
     plane.cleanup_finished_request("internal")
 
@@ -2212,3 +2213,126 @@ def test_qwen3_omni_two_segment_resumable_commit_resets_per_segment_state():
     assert "req-qwen3-omni" not in plane._native_requests
     assert "ext-qwen3-omni" not in plane._put_req_chunk
     assert not hasattr(plane, "_qwen3_tts_emitted_frames")
+
+
+def test_send_chunks_batch_func_per_item_omni_client_error_does_not_replay_stateful_sibling():
+    from vllm_omni.errors import OmniClientError
+
+    plane = _real_cleanup_plane()
+    good_calls = 0
+
+    def stateful_batch_builder(*, transfer_manager, pooling_outputs, requests, is_finished):
+        nonlocal good_calls
+        del pooling_outputs, is_finished
+        out = []
+        for req in requests:
+            if req.request_id == "good":
+                good_calls += 1
+                transfer_manager.code_prompt_token_ids[req.external_req_id].append([good_calls])
+                out.append({"codes": {"audio": torch.tensor([good_calls])}, "meta": {"finished": False}})
+            else:
+                transfer_manager.request_payload[req.external_req_id] = {"stale": True}
+                out.append(OmniClientError("bad batch item"))
+        return out
+
+    plane._custom_process_batch_func = stateful_batch_builder
+    plane._omni_connector = SimpleNamespace(config={})
+    failures: list[OmniConnectorOutput] = []
+    plane._omni_connector_output_sink = failures.append
+    published: list[tuple[str, int]] = []
+
+    def enqueue(snapshot, payload, **kw):
+        del kw
+        published.append((snapshot.req_id, int(payload["codes"]["audio"].item())))
+        return True, None
+
+    plane._enqueue_chunk_payload = enqueue
+
+    good_req = _new_request("good", "ext-good")
+    good_req.resumable = False
+    good_req.client_index = 0
+    bad_req = _new_request("bad", "ext-bad")
+    bad_req.resumable = False
+    bad_req.client_index = 3
+    plane.register_request(good_req)
+    plane.register_request(bad_req)
+
+    good_snap = plane._native_requests["good"].snapshot(include_token_history=False)
+    bad_snap = plane._native_requests["bad"].snapshot(include_token_history=False)
+    # Place stateful "good" BEFORE "bad": good must be mutated and emitted exactly once.
+    count = plane.send_chunks([(good_snap, None), (bad_snap, None)], propagate_errors=True)
+
+    assert count == 1
+    assert good_calls == 1
+    assert plane.code_prompt_token_ids["ext-good"] == [[1]]
+    assert published == [("good", 1)]
+    assert plane._native_requests["good"].skip_chunk_send is False
+    assert plane._native_requests["bad"].skip_chunk_send is True
+    assert len(failures) == 1
+    assert failures[0].permanent_send_failures["bad"][0] == 3
+    assert "bad batch item" in failures[0].permanent_send_failures["bad"][1]
+    plane.cleanup_finished_request("bad")
+    assert "ext-bad" not in plane.request_payload
+    assert "bad" not in plane._request_ids_mapping
+
+
+def test_register_request_updates_resumable_session_final_non_resumable_segment():
+    from vllm_omni.core.sched.output import OmniChunkCommit
+
+    plane = _real_cleanup_plane(stage_id=0, async_chunk=True, native_resumable=True)
+    plane._custom_process_func = lambda transfer_manager, pooling_output, request, is_finished=False: {
+        "codes": {"audio": torch.tensor(request.prompt_token_ids, dtype=torch.long)},
+        "meta": {"finished": bool(is_finished), "resumable": bool(request.resumable)},
+    }
+    plane._omni_connector = SimpleNamespace(config={})
+    enqueued: list[dict] = []
+
+    def enqueue(snapshot, payload, **kw):
+        del snapshot, kw
+        enqueued.append(payload)
+        return True, None
+
+    plane._enqueue_chunk_payload = enqueue
+
+    seg0 = _new_request("req-final-seg", "ext-final-seg")
+    seg0.prompt_token_ids = [10, 11]
+    seg0.resumable = True
+    seg0.segment_generation = 0
+    plane.register_request(seg0)
+    assert "req-final-seg" in plane._uncommitted_payloads
+
+    # Final segment bumps segment_generation and turns resumable=False.
+    seg1 = _new_request("req-final-seg", "ext-final-seg")
+    seg1.prompt_token_ids = [20, 21, 22]
+    seg1.additional_information = {"segment": 1}
+    seg1.resumable = False
+    seg1.segment_generation = 1
+    plane.register_request(seg1)
+
+    state = plane._native_requests["req-final-seg"]
+    assert state.prompt_token_ids == [20, 21, 22]
+    assert state.additional_information == {"segment": 1}
+    assert state.resumable is False
+    assert state.segment_generation == 1
+    assert "req-final-seg" in plane._uncommitted_payloads
+
+    # Scheduler's sticky resumable sender still commits the final segment.
+    plane.reserve_outputs(["req-final-seg"])
+    plane.publish_output(
+        OmniModelRunnerOutput(
+            req_ids=["req-final-seg"],
+            sampled_token_ids=[[30]],
+            prompt_logprobs_dict={},
+            inter_stage_outputs=[{"codes.audio": torch.tensor([1])}],
+        )
+    )
+    plane.commit_resumable_outputs(
+        [OmniChunkCommit("req-final-seg", [30], segment_finished=False, request_finished=True)]
+    )
+
+    assert len(enqueued) == 1
+    assert enqueued[0]["codes"]["audio"].tolist() == [20, 21, 22]
+    assert enqueued[0]["meta"]["finished"] is True
+    assert enqueued[0]["meta"]["resumable"] is False
+    assert "req-final-seg" not in plane._native_requests
+    assert "req-final-seg" not in plane._uncommitted_payloads

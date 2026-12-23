@@ -1801,14 +1801,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     self._deferred_send_cleanup.remove(request_id)
                     cleanup_req_id = request_id
             if cleanup_req_id is not None:
-                self._put_req_chunk.pop(cleanup_req_id, None)
-                self._send_side_request_payload.pop(cleanup_req_id, None)
-                self._code_prompt_token_ids.pop(cleanup_req_id, None)
-                getattr(self, "_ming3_chunk_state", {}).pop(cleanup_req_id, None)
-                getattr(self, "_qwen3_tts_emitted_frames", {}).pop(cleanup_req_id, None)
-                self._cached_ic.pop(cleanup_req_id, None)
-                self._ramp_chunk_count.pop(cleanup_req_id, None)
-                self._adaptive_states.pop(cleanup_req_id, None)
+                _OmniConnectorRuntimeMixin._clear_send_state_key(self, cleanup_req_id)
 
     def _accumulate_payload(self, req_id: str, payload_data: OmniPayload) -> OmniPayload:
         """Accumulate chunk payloads (concat tensors, extend lists)."""
@@ -2151,6 +2144,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._on_permanent_send_failure(raw_req_id)
                 self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(exc))
                 return 0
+            # Fallback for stateless/pre-validated batch hooks that raise before
+            # mutating sibling state. Stateful batch hooks must return per-item
+            # OmniClientError entries so healthy siblings are never replayed.
             built = []
             for request, pooling_output, req_finished in zip(requests, pooling_outputs, is_finished):
                 raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
@@ -2188,7 +2184,14 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     if propagate_errors:
                         raise RuntimeError(message)
                     continue
-                built.append((request, single_payloads[0]))
+                item_payload = single_payloads[0]
+                if isinstance(item_payload, OmniClientError):
+                    if raw_req_id is None:
+                        raise item_payload
+                    self._on_permanent_send_failure(raw_req_id)
+                    self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(item_payload))
+                    continue
+                built.append((request, item_payload))
             return self._publish_chunk_cohort(built, wait_for_delivery=wait_for_delivery)
         except Exception:
             logger.exception(
@@ -2215,7 +2218,17 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 raise RuntimeError(message)
             return 0
 
-        return self._publish_chunk_cohort(list(zip(requests, payloads)), wait_for_delivery=wait_for_delivery)
+        built = []
+        for request, payload in zip(requests, payloads):
+            if isinstance(payload, OmniClientError):
+                raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
+                if raw_req_id is None:
+                    raise payload
+                self._on_permanent_send_failure(raw_req_id)
+                self._record_permanent_send_failure(raw_req_id, self._task_client_index(request), str(payload))
+                continue
+            built.append((request, payload))
+        return self._publish_chunk_cohort(built, wait_for_delivery=wait_for_delivery)
 
     def set_omni_connector_output_sink(
         self,

@@ -269,6 +269,7 @@ class _OmniConnectorRuntimeMixin:
         self._code_prompt_token_ids: dict[str, list[list[int]]] = defaultdict(list)
         self._cached_ic: dict[str, int] = {}
         self._request_ids_mapping: dict[str, str] = {}
+        self._processor_request_state_attrs: set[str] = set()
 
         # -- async I/O state (shared by chunk + full_payload_mode) --
         self._pending_load_reqs: dict[str, Any] = {}
@@ -371,6 +372,30 @@ class _OmniConnectorRuntimeMixin:
             except Exception:
                 pass
 
+    def get_processor_request_state(self, attr_name: str) -> dict[str, Any]:
+        """Return a processor-owned per-request state dict cleaned up on finish."""
+        state = getattr(self, attr_name, None)
+        if state is None:
+            state = {}
+            setattr(self, attr_name, state)
+        registered = getattr(self, "_processor_request_state_attrs", None)
+        if registered is not None:
+            registered.add(attr_name)
+        return state
+
+    def _clear_send_state_key(self, key: str) -> None:
+        """Drop per-request send-side buffers and registered processor state for *key*."""
+        self._put_req_chunk.pop(key, None)
+        self._send_side_request_payload.pop(key, None)
+        self._code_prompt_token_ids.pop(key, None)
+        self._cached_ic.pop(key, None)
+        self._ramp_chunk_count.pop(key, None)
+        self._adaptive_states.pop(key, None)
+        for attr_name in getattr(self, "_processor_request_state_attrs", ()):
+            state = getattr(self, attr_name, None)
+            if isinstance(state, dict):
+                state.pop(key, None)
+
     def cleanup_finished_request(self, req_id: str) -> None:
         """Clean up per-request state after a request is fully finished.
 
@@ -416,14 +441,7 @@ class _OmniConnectorRuntimeMixin:
             for k in keys_to_clean:
                 if k in keys_pending:
                     continue
-                self._put_req_chunk.pop(k, None)
-                self._send_side_request_payload.pop(k, None)
-                self._code_prompt_token_ids.pop(k, None)
-                getattr(self, "_qwen3_tts_emitted_frames", {}).pop(k, None)
-                getattr(self, "_ming3_chunk_state", {}).pop(k, None)
-                self._cached_ic.pop(k, None)
-                self._ramp_chunk_count.pop(k, None)
-                self._adaptive_states.pop(k, None)
+                _OmniConnectorRuntimeMixin._clear_send_state_key(self, k)
         self._cleanup_recv_delivery_state(req_id)
 
     def _cleanup_recv_delivery_state(self, req_id: str) -> None:

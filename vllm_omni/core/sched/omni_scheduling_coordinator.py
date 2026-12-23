@@ -132,8 +132,12 @@ class OmniSchedulingCoordinator:
         return self._stage_id > 0 and not self._async_chunk
 
     def is_held_by_active_window(self, request_id: str) -> bool:
-        """Whether ``request_id`` is currently parked outside the active stream window."""
-        return self._active_window > 0 and request_id not in self._active_streams
+        """Whether ``request_id`` is currently parked outside a full active stream window."""
+        return (
+            self._active_window > 0
+            and len(self._active_streams) >= self._active_window
+            and request_id not in self._active_streams
+        )
 
     # ------------------------------------------------------------------ #
     #  Core scheduling methods
