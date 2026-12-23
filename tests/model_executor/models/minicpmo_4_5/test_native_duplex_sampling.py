@@ -853,13 +853,14 @@ def test_early_listen_leaves_the_reference_rng_for_the_next_stochastic_step(seed
     assert all(torch.equal(md.generators[r].get_state(), ref_md.generators[r].get_state()) for r in range(6))
 
 
-@pytest.mark.parametrize("case", ["accept", "reject", "stop", "capture", "decline"])
+@pytest.mark.parametrize("case", ["accept", "reject", "stop", "capture", "decline", "partial_prefill"])
 def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, case):
     import numpy as np
+    from vllm.v1.worker.cpu.input_batch import get_num_sampled_and_rejected
 
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex import sampling
 
-    monkeypatch.setattr(sampling, "get_num_sampled_and_rejected", lambda n, lens, cu, *_: (n, cu.diff() - n))
+    monkeypatch.setattr(sampling, "get_num_sampled_and_rejected", get_num_sampled_and_rejected)
 
     def make_policy():
         model, _, _, _ = _setup(17)
@@ -868,7 +869,9 @@ def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, cas
             envelope["action_capture"] = dict(enabled=True, seed=42, response_index=0)
         params = SimpleNamespace(seed=42, temperature=0.8, top_k=5, top_p=0.9)
         model._mrv2_sampling_infos = {"r": dict(duplex=envelope, sampling_params=params)}
-        states = SimpleNamespace(prompt_len=SimpleNamespace(np=[1]), prefill_len=SimpleNamespace(gpu=None))
+        states = SimpleNamespace(
+            prompt_len=SimpleNamespace(np=[1, 4]), prefill_len=SimpleNamespace(gpu=torch.tensor([1, 4]))
+        )
         return sampling.MiniCPMO45DuplexSampler(SimpleNamespace(req_states=states), model)
 
     def batch(prefix, drafts):
@@ -878,7 +881,7 @@ def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, cas
             num_reqs=1,
             num_draft_tokens=n - 1,
             idx_mapping_np=[0],
-            idx_mapping=None,
+            idx_mapping=torch.tensor([0]),
             num_computed_tokens_np=[prefix],
             cu_num_logits_np=np.array([0, n]),
             cu_num_logits=torch.tensor([0, n]),
@@ -900,10 +903,38 @@ def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, cas
         with pytest.raises(RuntimeError, match="declined"):
             verifier(logits, batch(0, [12, 13]))
         return
-    count = {"accept": 3, "reject": 2, "stop": 2, "capture": 1}[case]
+    count = {"accept": 3, "reject": 2, "stop": 2, "capture": 1, "partial_prefill": 2}[case]
     expected = [int(target(logits[i : i + 1].clone(), batch(i, [])).sampled_token_ids.item()) for i in range(count)]
     target._commit_history()
     drafts = [expected[0], expected[1] if case in ("accept", "stop") else 25]
+    if case == "partial_prefill":
+        infos = policy.model._mrv2_sampling_infos
+        infos["partial"] = dict(infos["r"], duplex=dict(infos["r"]["duplex"], session_id="partial"))
+        mixed = SimpleNamespace(
+            req_ids=["partial", "r"],
+            num_reqs=2,
+            num_draft_tokens=2,
+            idx_mapping_np=[1, 0],
+            idx_mapping=torch.tensor([1, 0]),
+            num_computed_tokens_np=[0, 0],
+            cu_num_logits_np=np.array([0, 1, 4]),
+            cu_num_logits=torch.tensor([0, 1, 4]),
+            num_scheduled_tokens=np.array([2, 3]),
+            is_prefilling_np=[True, False],
+            num_computed_prefill_tokens_np=[0, 0],
+            prefill_len_np=[4, 1],
+            input_ids=torch.tensor([0, 0, 0, *drafts]),
+            logits_indices=torch.tensor([1, 2, 3, 4]),
+            seq_lens=torch.tensor([2, 3]),
+        )
+        output = verifier(torch.cat([logits[:1], logits]), mixed)
+        assert output.sampled_token_ids.tolist() == [[-1, -1, -1], [*expected, -1]]
+        assert output.num_sampled.tolist() == [0, 2]
+        assert output.num_rejected.tolist() == [0, 1]
+        assert policy._histories == target._histories
+        assert set(policy.generators) == {"r"}
+        assert torch.equal(policy.generators["r"].get_state(), target.generators["r"].get_state())
+        return
     output = verifier(logits, batch(0, drafts))
     assert output.sampled_token_ids.tolist() == [expected + [-1] * (3 - count)]
     assert output.num_sampled.item() == count
