@@ -200,7 +200,6 @@ def resolve_avatar_dac_device(
     device: torch.device,
     text_encoder_device: torch.device,
     dac_device: torch.device | None = None,
-    enable_a5_dac: bool = True,
     step_execution: bool = False,
 ) -> torch.device:
     """Resolve the initial target device for Avatar's DAC audio encoder."""
@@ -210,9 +209,7 @@ def resolve_avatar_dac_device(
         from vllm_omni.platforms.npu import is_a5
         from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
 
-        if is_a5(device):
-            return text_encoder_device if enable_a5_dac else torch.device("cpu")
-        if not step_execution and supports_avatar_acceleration(device):
+        if is_a5(device) or (not step_execution and supports_avatar_acceleration(device)):
             return text_encoder_device
     if (
         is_gpu_device(text_encoder_device)
@@ -273,9 +270,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             resident on the text encoder device for split GPUs, A5 and offline
             910B4, otherwise CPU with on-demand staging on GPUs only).
             Setting ``"cpu"`` keeps DAC on CPU without moving T5 or Wav2Vec2.
-        enable_a5_dac (bool):
-            Legacy A5 default, enabled unless set to False. An explicit
-            ``dac_device`` takes precedence.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
             requests. Mini defaults to whether every rank's device has room for
@@ -332,6 +326,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         validate_configuration(od_config)
 
         cfg = getattr(od_config, "model_config", None) or {}
+        if "enable_a5_dac" in cfg:
+            raise ValueError(
+                'model_config.enable_a5_dac was removed. Set dac_device="cpu" to keep DAC on CPU '
+                "or omit dac_device for automatic placement."
+            )
         variant_str = str(cfg.get("model_variant", "avatar-pro"))
         if variant_str not in MODEL_VARIANTS:
             raise ValueError(f"model_variant must be one of {', '.join(MODEL_VARIANTS)}")
@@ -363,9 +362,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
-        self.enable_a5_dac = cfg.get("enable_a5_dac", True)
-        if not isinstance(self.enable_a5_dac, bool):
-            raise ValueError("model_config.enable_a5_dac must be a boolean")
         raw_dac_device = cfg.get("dac_device")
         if raw_dac_device is None:
             self.dac_device: torch.device | None = None
@@ -532,7 +528,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             device=self.device,
             text_encoder_device=self.text_encoder_device,
             dac_device=self.dac_device,
-            enable_a5_dac=self.enable_a5_dac,
             step_execution=self.od_config.step_execution,
         )
         speech_first = target_device.type != "cpu" and same_device(target_device, self.device)

@@ -2820,30 +2820,28 @@ def test_avatar_dac_cpu_oom_propagates(avatar_audio_pipeline, monkeypatch):
 
 
 @pytest.mark.parametrize("variant,tp", [("avatar-mini", 1), ("avatar-pro", 4)])
-@pytest.mark.parametrize("enabled", [None, True, False])
-def test_avatar_a5_dac_config(avatar_audio_pipeline, tmp_path, monkeypatch, variant, tp, enabled):
+@pytest.mark.parametrize("dac_device", [None, "cpu"])
+def test_avatar_a5_dac_config(avatar_audio_pipeline, tmp_path, monkeypatch, variant, tp, dac_device):
     _, recorded = avatar_audio_pipeline
     (tmp_path / "config").mkdir()
     config = _config_for(tmp_path / "config", variant, DiffusionParallelConfig(tensor_parallel_size=tp))
-    if enabled is not None:
-        config.model_config["enable_a5_dac"] = enabled
+    if dac_device is not None:
+        config.model_config["dac_device"] = dac_device
     pipeline = ViduS3Pipeline(od_config=config)
     pipeline.device = pipeline.text_encoder_device = _DeviceDouble("npu", 0)
     monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
     pipeline._load_avatar_audio()
-    assert recorded["dac_device"] == (torch.device("cpu") if enabled is False else pipeline.device)
+    assert recorded["dac_device"] == (pipeline.device if dac_device is None else torch.device("cpu"))
     assert recorded["w2v_device"] == pipeline.device
     monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *a, **kw: wave)
     pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
     assert not pipeline.audio_vae.moves
 
 
-@pytest.mark.parametrize("legacy_enabled", [True, False])
-def test_avatar_explicit_dac_device_overrides_a5_default(avatar_npu_pipeline, monkeypatch, legacy_enabled):
+def test_avatar_explicit_dac_device_overrides_a5_default(avatar_npu_pipeline, monkeypatch):
     pipeline, recorded = avatar_npu_pipeline
     monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
-    pipeline.enable_a5_dac = legacy_enabled
-    pipeline.dac_device = torch.device("cpu") if legacy_enabled else pipeline.device
+    pipeline.dac_device = _DeviceDouble("npu", 1)
     pipeline._load_avatar_audio()
     assert recorded["dac_device"] == pipeline.dac_device
     monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *a, **kw: wave)
@@ -2852,23 +2850,33 @@ def test_avatar_explicit_dac_device_overrides_a5_default(avatar_npu_pipeline, mo
     assert not pipeline.audio_vae.moves
 
 
-def test_avatar_a5_dac_rejects_non_boolean(od_config):
-    od_config.model_config["enable_a5_dac"] = "false"
-    with pytest.raises(ValueError, match="enable_a5_dac"):
+@pytest.mark.parametrize(
+    ("legacy", "dac_device"), [(False, None), (True, None), ("false", None), (None, None), (False, "cpu")]
+)
+def test_avatar_rejects_removed_enable_a5_dac(od_config, legacy, dac_device):
+    od_config.model_config["enable_a5_dac"] = legacy
+    if dac_device is not None:
+        od_config.model_config["dac_device"] = dac_device
+    with pytest.raises(ValueError, match=r'enable_a5_dac.*dac_device="cpu"'):
         ViduS3Pipeline(od_config=od_config)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("split", [False, True])
-def test_avatar_910b4_dac_default(avatar_audio_pipeline, monkeypatch, streaming, split):
+@pytest.mark.parametrize("device_name", ["Ascend910B4", "Ascend910B2"])
+def test_avatar_910b_dac_default(avatar_audio_pipeline, monkeypatch, streaming, split, device_name):
+    import sys
+
     pipeline, recorded = avatar_audio_pipeline
     pipeline.device = _DeviceDouble("npu", 0)
     pipeline.text_encoder_device = _DeviceDouble("npu", int(split))
     pipeline.od_config.step_execution = streaming
     monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: False)
-    monkeypatch.setattr("vllm_omni.platforms.npu.models.vidu_s3.supports_avatar_acceleration", lambda device: True)
+    torch_npu = SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda device: device_name))
+    monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
     pipeline._load_avatar_audio()
-    assert recorded["dac_device"] == (torch.device("cpu") if streaming else pipeline.text_encoder_device)
+    use_npu = device_name == "Ascend910B4" and not streaming
+    assert recorded["dac_device"] == (pipeline.text_encoder_device if use_npu else torch.device("cpu"))
     monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *a, **kw: wave)
     pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
     assert not pipeline.audio_vae.moves
