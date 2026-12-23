@@ -70,6 +70,7 @@ from vllm_omni.model_executor.models.minimax_h3.preprocessing import (
 )
 from vllm_omni.platforms import current_omni_platform
 
+from .attention.image_spatial_bsa import ImageSpatialBSA, parse_spatial_keep, parse_spatial_schedule
 from .denoise_loop import (
     MINIMAX_H3_AUDIO_ROW_WIDTH,
     MINIMAX_H3_IMGVID_COND_TIMESTEP,
@@ -343,6 +344,10 @@ class MiniMaxH3ImagePipeline(
 ):
     """MiniMax-H3-Image t2i / edit (one image per request)."""
 
+    _spatial_keep: float = 1.0
+    _spatial_last_steps: int | None = None
+    _spatial_neighbors: bool = False
+    _spatial_schedule: tuple[tuple[float, ...], ...] | None = None
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -377,6 +382,7 @@ class MiniMaxH3ImagePipeline(
             raise ValueError("MiniMax-H3-Image does not support HSDP")
 
         additional = od_config.additional_config or {}
+        self._spatial_keep = parse_spatial_keep(additional.get("npu_h3_image_spatial_keep", 1.0))
         retain = additional.get("minimax_h3_retain_resident_cores", False)
         if type(retain) is not bool:
             raise ValueError("minimax_h3_retain_resident_cores must be a bool")
@@ -402,6 +408,13 @@ class MiniMaxH3ImagePipeline(
             json.loads((self.pdd_heads_path.parent / "pdd_config.json").read_text(encoding="utf-8"))
         )
         self.num_steps = len(self.pdd_sigmas) - 1
+        last_steps = additional.get("npu_h3_image_spatial_last_steps")
+        if last_steps is not None and (type(last_steps) is not int or not 1 <= last_steps <= self.num_steps):
+            raise ValueError(f"npu_h3_image_spatial_last_steps must be an integer in [1, {self.num_steps}]")
+        self._spatial_last_steps = last_steps
+        self._spatial_neighbors = additional.get("npu_h3_image_spatial_neighbors", False)
+        if type(self._spatial_neighbors) is not bool:
+            raise ValueError("npu_h3_image_spatial_neighbors must be a bool")
         self.min_generation_area: int | None = additional.get(
             "min_generation_area", MINIMAX_H3_IMAGE_DEFAULT_MIN_GENERATION_AREA
         )
@@ -435,6 +448,13 @@ class MiniMaxH3ImagePipeline(
         self.transformer = MiniMaxH3DiTModel(
             od_config, quant_config=transformer_quant_config, attention_cls=attention_cls
         )
+        if "npu_h3_image_spatial_schedule" in additional:
+            if "npu_h3_image_spatial_keep" in additional or "npu_h3_image_spatial_last_steps" in additional:
+                raise ValueError("Choose a spatial schedule or a scalar keep fraction, not both")
+            self._spatial_schedule = parse_spatial_schedule(
+                additional["npu_h3_image_spatial_schedule"], self.num_steps, self.transformer.arch.num_layers
+            )
+            self._spatial_keep = min(map(min, self._spatial_schedule))
         if self.transformer.arch.audio_enabled:
             raise ValueError("MiniMax-H3-Image requires an audio-free DiT (audio_enabled: false)")
         can_reuse_text = (
@@ -872,6 +892,29 @@ class MiniMaxH3ImagePipeline(
         branch.prepare_rope_table(self.transformer)
         n_cond = int(anchors.shape[0])
         _require_reference_prefix(packed["update_mask"], n_cond)
+        plan = None
+        if self._spatial_keep < 1 and not n_cond and not grids:
+            config = self.od_config
+            context = get_forward_context() if is_forward_context_available() else None
+            if (
+                self.device.type == "npu"
+                and config.enforce_eager
+                and config.parallel_config.tensor_parallel_size == 1
+                and config.parallel_config.sequence_parallel_size == 1
+                and config.quantization_config is None
+                and config.cache_backend in (None, "none")
+                and config.kv_offload_config is None
+                and not reference_isolation_enabled(config)
+                and not self.transformer.attention_execution.strategy_enabled
+                and config.diffusion_attention_schedule is None
+                and not (context and (context.attention_schedule or context.attention_sigma_schedule))
+            ):
+                plan = ImageSpatialBSA.prepare(
+                    branch.static_kwargs["video_token_layout"], text_len, self._spatial_keep, self.device
+                )
+                if plan is not None and self._spatial_neighbors:
+                    plan = plan.with_neighbors()
+        first_sparse_step = self.num_steps - self._spatial_last_steps if self._spatial_last_steps else 0
         anchors = anchors.to(self.device)
         video_rows = torch.cat((anchors, target_noise.to(self.device)), dim=0)
         audio_rows = torch.empty((0, MINIMAX_H3_AUDIO_ROW_WIDTH), device=self.device, dtype=torch.float32)
@@ -913,6 +956,10 @@ class MiniMaxH3ImagePipeline(
                     # Only the target rows are read back below, and the update
                     # writes only them, so the anchor rows need neither re-copying
                     # nor a zeroed velocity.
+                    if plan is not None and step >= first_sparse_step:
+                        active_plan = plan.for_step(self._spatial_schedule[step]) if self._spatial_schedule else plan
+                        if active_plan is not None:
+                            kwargs.update(active_plan.forward_kwargs())
                     kwargs["skip_mask_out_condition"] = True
                     velocity, _ = self.transformer(
                         pdd_step=step,
