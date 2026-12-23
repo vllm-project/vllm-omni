@@ -8,7 +8,8 @@ import json
 import logging
 import os
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
@@ -24,15 +25,18 @@ from torch import nn
 from transformers import AutoConfig, AutoModelForImageTextToText, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.diffusion.cache.cachedit import set_separate_cfg
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage21 import (
     DistributedAutoencoderKLQwenImage21,
 )
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
+from vllm_omni.diffusion.distributed.ulysses_transport import AUTO, NCCL
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
     is_forward_context_available,
+    override_forward_context,
     set_forward_context_denoise_step_idx,
 )
 from vllm_omni.diffusion.lora.loader import QwenImageLoraLoaderMixin
@@ -54,7 +58,8 @@ from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import (
     QwenImage21Transformer2DModel,
 )
 from vllm_omni.diffusion.models.utils import create_transformers_model
-from vllm_omni.diffusion.offloader.config import offload_enabled
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, offload_enabled, resolve_offload_strategy
+from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.prompt_utils import (
@@ -66,6 +71,7 @@ from vllm_omni.diffusion.utils.size_utils import (
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
 from vllm_omni.inputs.data import OmniTextPrompt
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import resolve_component_quant_config
 from vllm_omni.quantization.component_config import resolve_encoder_quant_config
 
@@ -84,10 +90,33 @@ logger = logging.getLogger(__name__)
 # Target area (in pixels) used to derive the output size from a condition
 # image's aspect ratio and to resize condition images before encoding.
 OUTPUT_RESOLUTION = 1024
+DEFAULT_NUM_INFERENCE_STEPS = 50
 
 # Re-export the shared metadata value locally so this pipeline keeps a nearby,
 # descriptive constant for validation without becoming the source of truth.
 MAX_QWEN_IMAGE_21_INPUT_IMAGES = QWEN_IMAGE_21_MAX_INPUT_IMAGES
+
+
+@contextmanager
+def _transformer_config(od_config: OmniDiffusionConfig) -> Iterator[OmniDiffusionConfig]:
+    """Default CUDA Ulysses to NCCL while building Qwen attention, preserving the worker's requested backend."""
+    parallel = od_config.parallel_config
+    if (
+        parallel.ulysses_degree > 1
+        and parallel.ulysses_a2a_backend == AUTO
+        and parallel.ulysses_overlap_chunks == 0
+        and current_omni_platform.is_cuda()
+        and is_forward_context_available()
+    ):
+        local = copy.copy(od_config)
+        local.parallel_config = copy.copy(parallel)
+        local.parallel_config.ulysses_a2a_backend = NCCL
+        logger.info("Using NCCL for Qwen-Image-2.1 CUDA Ulysses (auto, overlap disabled)")
+        context = dataclasses.replace(get_forward_context(), omni_diffusion_config=local)
+        with override_forward_context(context):
+            yield local
+    else:
+        yield od_config
 
 
 def _read_vae_scale_factor(od_config: OmniDiffusionConfig) -> int:
@@ -281,6 +310,22 @@ def get_qwen_image_21_post_process_func(
     vae_scale_factor = _read_vae_scale_factor(od_config)
     image_processor = VaeImageProcessor(vae_scale_factor=vae_scale_factor)
 
+    def to_pil(image: torch.Tensor) -> list[PIL.Image.Image]:
+        if (
+            isinstance(image, torch.Tensor)
+            and image.device.type == "cuda"
+            and torch.version.hip is None
+            and image.dtype == torch.bfloat16
+            and not image.requires_grad
+            and image.ndim == 4
+            and image.shape[1] == 4
+        ):
+            # Match VaeImageProcessor: denormalize in the input dtype, then
+            # round to the nearest even integer in FP32 before converting to bytes.
+            pixels = image_processor.postprocess(image, output_type="pt").float().mul_(255).round_().to(torch.uint8)
+            return [PIL.Image.fromarray(array) for array in pixels.permute(0, 2, 3, 1).contiguous().cpu().numpy()]
+        return image_processor.postprocess(image)
+
     def post_process_func(
         images: torch.Tensor | dict[str, Any],
     ):
@@ -289,13 +334,13 @@ def get_qwen_image_21_post_process_func(
             image_payload = payload.get("image")
             if image_payload is None:
                 raise ValueError("Qwen-Image 2.1 postprocess expected payload['image'] in output envelope.")
-            payload["image"] = image_processor.postprocess(image_payload)
+            payload["image"] = to_pil(image_payload)
             metadata = images.get("metadata") or {}
             return {
                 "payload": payload,
                 "metadata": metadata if isinstance(metadata, dict) else {},
             }
-        return image_processor.postprocess(images)
+        return to_pil(images)
 
     return post_process_func
 
@@ -316,9 +361,31 @@ class QwenImage21Pipeline(
 
     supports_request_batch = True
     supports_step_execution: ClassVar[bool] = True
+    # Cache-DiT can skip repeated blocks while the transformer keeps its own
+    # prefix KV cache; other cache backends are still rejected for this pipeline.
+    supports_cache_dit = True
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+
+    @property
+    def _offload_plan(self) -> OffloadPlan | None:
+        """Opt static single-device inference into CPU master reuse."""
+        config = self.od_config
+        if (
+            resolve_offload_strategy(config) is OffloadStrategy.MODEL_LEVEL
+            and (current_omni_platform.is_npu() or (current_omni_platform.is_cuda() and config.enforce_eager))
+            and config.parallel_config.world_size == 1
+            and config.parallel_config.text_encoder_tp_size == 1
+            and config.quantization_config is None
+            and not config.lora_path
+            and config.lora_application == "runtime"
+            and config.weight_transfer_config is None
+            and not config.enable_sleep_mode
+            and config.cache_backend in (None, "none")
+        ):
+            return OffloadPlan(immutable_component_paths=frozenset({"transformer", "text_encoder"}))
+        return None
 
     def release_captured_graphs(self) -> None:
         """Drop decode graphs before sleep level 2 discards their capture storage.
@@ -423,11 +490,12 @@ class QwenImage21Pipeline(
             local_files_only=local_files_only,
         ).to(self.device)
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, QwenImage21Transformer2DModel)
-        self.transformer = QwenImage21Transformer2DModel(
-            od_config=od_config,
-            quant_config=resolve_component_quant_config(od_config.quantization_config, "transformer"),
-            **transformer_kwargs,
-        )
+        with _transformer_config(od_config) as transformer_config:
+            self.transformer = QwenImage21Transformer2DModel(
+                od_config=transformer_config,
+                quant_config=resolve_component_quant_config(od_config.quantization_config, "transformer"),
+                **transformer_kwargs,
+            )
         self.processor = from_pretrained_with_prefetch(
             Qwen3VLProcessor.from_pretrained,
             model,
@@ -669,6 +737,10 @@ class QwenImage21Pipeline(
             "input_ids": model_inputs.input_ids,
             "attention_mask": model_inputs.attention_mask,
             "output_hidden_states": True,
+            # Conditioning needs all pre-norm hidden states, but neither full
+            # vocabulary logits at each image token nor an autoregressive cache.
+            "logits_to_keep": 1,
+            "use_cache": False,
         }
         if has_images and hasattr(model_inputs, "pixel_values"):
             forward_kwargs.update(
@@ -923,15 +995,15 @@ class QwenImage21Pipeline(
 
     @property
     def default_num_inference_steps(self):
-        """Step count implied by the model-level sampling grid, when present.
+        """Step count used when the request carries no explicit schedule.
 
-        The model runner falls back to this when the request carries neither
-        num_inference_steps, timesteps, nor sigmas.
+        A model-level sampling grid wins; otherwise this matches the 50-step
+        default that ``forward()`` resolves and the model runner refreshes for.
         """
         sample_sigmas = getattr(self, "sample_sigmas", None)
         if sample_sigmas is not None:
             return len(sample_sigmas)
-        return None
+        return DEFAULT_NUM_INFERENCE_STEPS
 
     @property
     def num_timesteps(self):
@@ -1161,7 +1233,7 @@ class QwenImage21Pipeline(
         height = common_sampling_params.height or OUTPUT_RESOLUTION
         width = common_sampling_params.width or OUTPUT_RESOLUTION
         height, width = normalize_min_aligned_size(height, width, self.vae_scale_factor * 2)
-        num_inference_steps = common_sampling_params.num_inference_steps or 50
+        num_inference_steps = common_sampling_params.num_inference_steps or DEFAULT_NUM_INFERENCE_STEPS
         sigmas = common_sampling_params.sigmas
         max_sequence_length = common_sampling_params.max_sequence_length or self._max_length
         num_images_per_prompt = (
@@ -1202,6 +1274,15 @@ class QwenImage21Pipeline(
             latents=latents,
             attention_kwargs=attention_kwargs,
         )
+        refresh_cache = getattr(self, "_cache_dit_refresh_for_schedule", None)
+        if refresh_cache is not None:
+            # The runner can only refresh before forward() resolves the request's
+            # effective sigmas. Size the context from the schedule diffuse() uses.
+            refresh_cache(self, ctx["timesteps"], None)
+        # Cache-DiT distinguishes CFG branches by transformer-forward parity.  Unlike
+        # the other diffusion pipelines this one learns the CFG mode per request, so
+        # update the installed cache context before the denoise loop starts.
+        set_separate_cfg(self.transformer, ctx["do_true_cfg"])
 
         latents = self.diffuse(
             ctx["prompt_embeds"],
@@ -1253,7 +1334,7 @@ class QwenImage21Pipeline(
             negative_prompt=negative_prompt,
             height=height,
             width=width,
-            num_inference_steps=sampling.num_inference_steps or 50,
+            num_inference_steps=sampling.num_inference_steps or DEFAULT_NUM_INFERENCE_STEPS,
             sigmas=sampling.sigmas,
             num_images_per_prompt=num_images_per_prompt,
             generator=sampling.generator,
@@ -1295,9 +1376,8 @@ class QwenImage21Pipeline(
         state.extra["width"] = width
         cache_enabled = getattr(self.transformer, "causal_condition", False)
         state.extra["kv_cache"] = (
-            QwenImage21KVCache({} for _ in self.transformer.transformer_blocks) if cache_enabled else None
+            QwenImage21KVCache({} for _ in range(self.transformer.num_transformer_blocks)) if cache_enabled else None
         )
-
         return state
 
     @staticmethod

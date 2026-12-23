@@ -108,6 +108,9 @@ diagnosis; its GPU synchronization adds overhead to the end-to-end measurement.
 The profile retains the default regional compilation with dynamic shapes.
 Disabling decode CUDA Graph capture does not disable `torch.compile`.
 
+For CUDA BF16 RGBA output, PIL conversion rounds the normalized pixels in
+FP32 on the GPU and transfers one byte per channel to the host.
+
 The decoder uses the existing `channels_last` VAE fast path; the encoder
 retains its default `lossless` fast path. Decoder convolution layout and
 fusion can change floating-point rounding, so compare image quality rather
@@ -146,8 +149,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 vllm serve Qwen/Qwen-Image-2.1-Turbo \
   --diffusion-attention-backend FLASH_ATTN --port 8098
 ```
 
-The default communication backend remains the reference all-to-all. On a
-qualified CUDA installation, opt into symmetric-memory exchange with
+Qwen-Image-2.1 and Turbo default to NCCL for CUDA Ulysses at all image sizes.
+On a qualified CUDA installation, opt into symmetric-memory exchange with
 `--ulysses-a2a-backend copy_engine`. This requires a working CUDA compiler/toolkit and
 NCCL 2.28 or later with symmetric-memory device support, including the wheel
 library/header layout required by the current extension builder. Missing
@@ -155,14 +158,16 @@ requirements fail explicitly at initialization when opted in. No rank-local
 fallback is attempted after collectives have started.
 
 Eligible equal BF16 Q/K/V tensors then share one exchange; other layouts
-retain the separate exchanges. Backend selection uses the common parallel
-configuration; it does not depend on a model name or a hardware-name heuristic.
+retain the separate exchanges. Setting `--ulysses-overlap-chunks` above zero
+with `auto` keeps the shared transport selection so CUDA can use copy-engine overlap.
 
 Shared kernels live under `vllm_omni/diffusion/layers/`: pointwise fusion
-preserves BF16 intermediate roundings. Both standalone RoPE and full head128
-Q/K norm/RoPE require SM103 with CUDA/PyTorch 2.13, where the reduction and
-complex FMA order were validated. Other architectures, including SM90, retain
-the reference normalization and complex RoPE arithmetic. The channel-first VAE norm
+preserves BF16 intermediate roundings. The eager Triton kernels for standalone
+RoPE and head128 Q/K norm/RoPE require SM103 with CUDA/PyTorch 2.13, where
+the reduction and complex FMA order were validated. Other CUDA devices retain
+the complex reference in eager mode. During compiled CUDA BF16 inference,
+RoPE uses real FP32 arithmetic so Inductor can fuse it with Q/K normalization.
+Floating-point contraction can vary across compilers and GPUs. The channel-first VAE norm
 helper and epilogue are shared with Wan; Wan's channels-last policy stays in
 its own adapter.
 
@@ -599,8 +604,12 @@ unless noted; 4× NVIDIA H200):
 
 ## Known Limitations
 
-- Cache acceleration backends (`cache_dit`, `tea_cache`) are not supported;
-  `QwenImage21Pipeline` is registered in `_NO_CACHE_ACCELERATION`.
+- Cache-DiT is supported through the pipeline's `supports_cache_dit` opt-in
+  and the full-forward path; it preserves the transformer's built-in prefix KV
+  cache. TeaCache remains unsupported, and step execution cannot be combined
+  with a diffusion cache backend. While Cache-DiT is active, CUDA decode graphs
+  are bypassed and model-level CPU offload does not retain fixed DiT staging
+  for them.
 - Ulysses sequence parallelism is wired; ring attention is not a supported path.
   A short H200 smoke (1024×1024, 8 steps, seed 42, true CFG 1.0, eager) finished:
   Ulysses SP=2 vs SP=1 is **46.5 dB**. That size's target length is divisible by 4,

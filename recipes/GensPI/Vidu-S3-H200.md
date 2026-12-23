@@ -105,10 +105,33 @@ window. A new connection then completed a 37-frame session.
 | `backbone_resolution` | `512` | Sets the input canvas area. The refiner doubles both axes. Presets above `512` (`480p` = 1600, `540p` = 2025, `768` = 2304, `720p` = 3600 grid tokens) require raising `ar_diffusion_max_grid_tokens` accordingly. |
 | `model_config.ar_diffusion_max_grid_tokens` | `1152` | Bounds the canvas at one token per 16 × 16 pixels (covers up to `backbone_resolution: "512"` after 16-pixel rounding). Increasing it reserves more GPU memory before serving. |
 | `model_config.stage_residency` | `auto` | Keeps both stages resident on GPUs with at least 64 GiB. `cpu_offload` moves the backbone and refiner between CPU and GPU and requires room for the active stage and AR KV together. |
+| `model_config.expert_int8_weights` | `true` | On NVIDIA CUDA, expand Pro MoE expert weights to INT8 with resident stages (about 12 GiB extra per GPU). Set to `false` to keep the **experts** in packed W4. The video projections `x_qkv` and `x_proj` still use INT8. |
 | `model_config.avatar_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-mini` backbone conditioning and denoising steps (requires resident stages). |
 | `model_config.refiner_cuda_graph` | `false` | Captures and replays the refiner transformer blocks with `GraphedForward` (requires resident stages; works with realtime serving and resident offline reuse). |
-| `model_config.fp8_linear` | `off` | Opt-in W8A8 FP8 linear conversion on NVIDIA SM89+ GPUs (`off`, `refiner`, or `all` for Mini). Converting `Int8Linear` weights to per-channel FP8 reduces latency at the cost of quantization drift vs INT8. |
+| `model_config.fp8_linear` | `off` | Convert eligible `Int8Linear` weights to per-channel W8A8 FP8 on NVIDIA SM89+ GPUs. This can reduce latency at the cost of quantization drift relative to INT8. |
 | `model_config.sm90_int8_kernel` | `false` | Opt-in SM90 TMA+WGMMA groupwise INT8 GEMM extension compiled or loaded from the user vLLM cache at model load time (falls back to Triton when unavailable). |
+| `ulysses_degree` | `1` | Sequence-parallel degree for Mini (`1`, `2`, `4`, or `8`, dividing Mini's 32 attention heads across all GPUs). Pro uses `tensor_parallel_size: 4` across four devices. |
+| `vae_patch_parallel_size` | `1` | Mini only; Pro always shards the VAE over its four TP ranks and rejects any other value. On multi-GPU Mini, set it equal to `ulysses_degree` (`2`, `4`, or `8`) to shard VAE encode and decode spatially across all ranks. |
+
+Choose `model_config.fp8_linear` according to the checkpoint precision.
+The pipeline rejects incompatible combinations at startup.
+
+- `all` requires a Mini INT8 backbone and an INT8 refiner.
+- `refiner` converts only the INT8 refiner and leaves the backbone unchanged.
+  Use this mode with `backbone_precision="bf16"` for a BF16 backbone and FP8 refiner.
+- `off` keeps the checkpoint precisions and is required for a BF16 refiner.
+
+Realtime resolves `stage_residency=auto` before loading the backbone. With
+`cpu_offload`, experts stay packed. Offline loading leaves `auto` unresolved,
+so expert expansion requires an explicit `stage_residency=resident` even when
+`keep_models_resident=true`.
+
+On NVIDIA CUDA, realtime Pro tunes packed W4A8 products at startup.
+Pro also tunes eligible INT8 refiner products on first use outside Hopper.
+Mini and ROCm skip both searches. Resident INT8 experts use a fixed tile. Keep Triton's disk cache (`~/.triton/cache` or `TRITON_CACHE_DIR`)
+on persistent storage to reuse tuned tiles across launches. Cold starts can
+take several minutes. Allow extra time with `--stage-init-timeout 900` and
+`--init-timeout 1200`. New input shapes can still trigger tuning on first use.
 
 The [Pro realtime configuration](../../vllm_omni/deploy/vidu_s3_pro_realtime.yaml)
 uses TP4 (`tensor_parallel_size: 4`) across four devices and was validated at

@@ -184,6 +184,10 @@ class StageEngineCoreProc(EngineCoreProc):
             worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
             model = getattr(getattr(worker, "model_runner", None), "model", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
+            input_ready = getattr(model, "input_ready", None)
+            if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
+                self.scheduler.input_ready = input_ready
+                self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")
@@ -393,13 +397,16 @@ class StageEngineCoreProc(EngineCoreProc):
             vllm_config = kwargs.get("vllm_config")
             model_config = getattr(vllm_config, "model_config", None)
             connector = getattr(model_config, "stage_connector_config", None) or {}
+            connector_extra = connector.get("extra", {})
             if (
                 int(omni_replica_id) == 0
                 and getattr(model_config, "model_stage", None) == "code2wav"
-                and connector.get("extra", {}).get("minicpmo_code2wav_sync_primary", False)
+                and connector_extra.get(
+                    "code2wav_primary_sync_scheduling", connector_extra.get("minicpmo_code2wav_sync_primary", False)
+                )
             ):
                 vllm_config.scheduler_config.async_scheduling = False
-                logger.info("MiniCPM-o primary Code2Wav uses synchronous EngineCore scheduling")
+                logger.info("Primary Code2Wav uses synchronous EngineCore scheduling")
 
             # Patch the decoder type so process_input_sockets (started
             # during __init__) decodes OmniEngineCoreRequest (which

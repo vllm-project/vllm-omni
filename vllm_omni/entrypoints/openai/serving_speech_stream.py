@@ -83,11 +83,12 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.utils import random_uuid
 
+from vllm_omni.entrypoints.openai.audio_utils_mixin import create_wav_header
 from vllm_omni.entrypoints.openai.protocol.audio import (
     OpenAICreateSpeechRequest,
     StreamingSpeechSessionConfig,
 )
-from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech, _create_wav_header
+from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.speech_text_splitter import SpeechTextSplitter
 from vllm_omni.entrypoints.openai.speech_usage import SpeechOutputTokenCounter
 from vllm_omni.entrypoints.openai.tts_adapters.base import IncrementalInputNotReadyError, IncrementalTTSInput
@@ -1313,7 +1314,7 @@ class OmniStreamingSpeechHandler:
                                         "for WAV streaming"
                                     )
                                 chunk = (
-                                    _create_wav_header(
+                                    create_wav_header(
                                         sample_rate=sample_rate,
                                         num_channels=channels,
                                         bits_per_sample=16,

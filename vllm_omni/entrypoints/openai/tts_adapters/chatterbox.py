@@ -31,18 +31,17 @@ from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 CONTROLS = frozenset({"exaggeration", "cfg_weight"})
 
 
-@register_tts_adapter
 class ChatterboxAdapter(ARTTSAdapter):
     """Build the same conditioned prompts used by offline inference."""
 
-    name = "chatterbox"
-    stage_keys = frozenset({"chatterbox_t3"})
+    name = "chatterbox_original"
+    stage_keys = frozenset({"chatterbox_original_t3"})
     supported_output_sample_rates = frozenset({24000})
-    variant = "turbo"
+    variant = "original"
     # Stage 0 sequences one request holds: Original's guided requests run in pairs.
-    sequences_per_request = 1
+    sequences_per_request = 2
     # The request controls the checkpoint honors.
-    controls: frozenset[str] = frozenset()
+    controls: frozenset[str] = CONTROLS
 
     def __init__(self, ctx: SpeechServingContext) -> None:
         super().__init__(ctx)
@@ -233,9 +232,3 @@ class ChatterboxAdapter(ARTTSAdapter):
 @register_tts_adapter
 class ChatterboxOriginalAdapter(ChatterboxAdapter):
     """English Original with its released tokenizer and per-request CFG controls."""
-
-    name = "chatterbox_original"
-    stage_keys = frozenset({"chatterbox_original_t3"})
-    variant = "original"
-    sequences_per_request = 2
-    controls = CONTROLS
