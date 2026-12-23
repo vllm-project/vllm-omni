@@ -176,6 +176,9 @@ class _Stage:
         self.runner.submit_interaction(request_id, message)
         self.scheduler.notify_interaction(request_id)
 
+    def wait_for_encoding(self) -> None:
+        self.pipe._condition_executor.submit(lambda: None).result(timeout=5)
+
     def run(self) -> list[dict]:
         """Step until every request waits or ended; return the rendered payloads."""
         chunks: list[dict] = []
@@ -338,14 +341,14 @@ def test_avatar_prefill_before_speech_and_nonblocking_update(tmp_path, monkeypat
     assert chunk["video"].shape[0] == 13 and chunk["audio"].shape[0] == 26000
     assert calls[-1].prompt is None
     ready.set()
-    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.wait_for_encoding()
     stage.send("s", _speech_unit())
     stage.run()
     assert stage.metadata["updates"] == [{"type": "prompt.applied", "revision": 2, "chunk_seq": 1}]
     assert calls[-1].prompt is not None and calls[-1].prompt.shape[1] == 2
     stage.send("s", {"prepare": "fail", "revision": 3})
     assert not stage.run()
-    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.wait_for_encoding()
     stage.send("s", _speech_unit())
     stage.run()
     assert stage.metadata["updates"][0]["fallback_revision"] == 2
@@ -366,7 +369,7 @@ def test_new_portrait_and_superseded_prompts_before_first_speech(tmp_path, monke
     stage.send("s", {"prepare": "old", "revision": 3})
     stage.send("s", {"prepare": "new prompt", "revision": 4})
     assert not stage.run() and stage.free_pages == after_head
-    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.wait_for_encoding()
     stage.send("s", _speech_unit())
     (first,) = stage.run()
     assert first["video"].shape[0] == 13
@@ -381,20 +384,27 @@ def test_new_portrait_and_superseded_prompts_before_first_speech(tmp_path, monke
     assert stage.free_pages == free and pipe._condition_executor is None
 
 
-def test_editing_prepares_and_switches_without_an_extra_frame(tmp_path, monkeypatch):
+@pytest.fixture
+def editing(tmp_path, monkeypatch):
     pipe, calls = _pipeline(tmp_path, monkeypatch, "editing")
     monkeypatch.setattr(pipe, "_encode_update", lambda text: pipe._encode_text([text], None))
     stage = _Stage(pipe)
-    unit = {UNIT_VIDEO_FRAMES_KEY: [_png()]}
-    stage.open("s", "a", {**unit, UNIT_REFERENCES_KEY: [_png()]})
+    stage.open("s", "a", {UNIT_VIDEO_FRAMES_KEY: [_png()], UNIT_REFERENCES_KEY: [_png()]})
     stage.run()
+    yield stage, calls
+    stage.abort("s")
+
+
+def test_editing_prepares_and_switches_without_an_extra_frame(editing):
+    stage, calls = editing
+    unit = {UNIT_VIDEO_FRAMES_KEY: [_png()]}
     after_head = stage.free_pages
     stage.send("s", {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4})
     stage.send("s", {"prepare": "a", "revision": 1, UNIT_REFERENCES_KEY: [_png()] * 2})
     stage.send("s", {"prepare": "make snow", "revision": 2, UNIT_REFERENCES_KEY: [_png()] * 2})
     (old,) = stage.run()
     assert old["video"].shape[0] == 4
-    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.wait_for_encoding()
     with patch("vllm_omni.diffusion.sched.step_scheduler.time", monotonic=lambda: time.monotonic() + 1):
         assert stage.run() == []
     assert stage.condition == {"ready": True, "revision": 2}
@@ -408,10 +418,10 @@ def test_editing_prepares_and_switches_without_an_extra_frame(tmp_path, monkeypa
     (next_chunk,) = stage.run()
     assert next_chunk["video"].shape[0] == 4
     assert [req.mode for req in calls] == ["prefill", "decode", "prefill", "decode"]
-    stage.abort("s")
 
 
-def _open_avatar(tmp_path, monkeypatch):
+@pytest.fixture
+def avatar(tmp_path, monkeypatch):
     """An Avatar rollout two chunks in, with every refiner request recorded."""
     pipe, calls = _pipeline(tmp_path, monkeypatch, "avatar")
     monkeypatch.setattr(pipe, "_encode_update", lambda text: pipe._encode_text([text], None))
@@ -429,11 +439,12 @@ def _open_avatar(tmp_path, monkeypatch):
     for _ in range(2):
         stage.send("s", _speech_unit())
         stage.run()
-    return pipe, stage, calls, refined
+    yield stage, calls, refined
+    stage.abort("s")
 
 
-def test_avatar_kv_reset_restarts_the_history_and_keeps_the_timeline(tmp_path, monkeypatch):
-    pipe, stage, calls, refined = _open_avatar(tmp_path, monkeypatch)
+def test_avatar_kv_reset_restarts_the_history_and_keeps_the_timeline(avatar):
+    stage, calls, refined = avatar
     assert stage.metadata["frame_start"] == 13 and stage.free_pages < stage.pages_after_head
     opening_head, portrait = calls[0], refined[0].reference_latent
     calls.clear()
@@ -457,16 +468,15 @@ def test_avatar_kv_reset_restarts_the_history_and_keeps_the_timeline(tmp_path, m
     (chunk,) = stage.run()
     assert chunk["video"].shape[0] == 12 and stage.metadata["frame_start"] == 38
     assert "updates" not in stage.metadata
-    stage.abort("s")
 
 
-def test_avatar_kv_reset_does_not_drop_a_prompt_that_is_still_encoding(tmp_path, monkeypatch):
-    pipe, stage, calls, _ = _open_avatar(tmp_path, monkeypatch)
+def test_avatar_kv_reset_does_not_drop_a_prompt_that_is_still_encoding(avatar):
+    stage, calls, _ = avatar
     stage.send("s", {"prepare": "new words", "revision": 2})
     stage.send("s", {"prepare": "", "reset_kv": 3})
     assert stage.run() == []
     assert calls[-1].prompt.size(-2) == 3  # the head still opens on the active prompt
-    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.wait_for_encoding()
     stage.send("s", _speech_unit())
     stage.run()
     assert [update["type"] for update in stage.metadata["updates"]] == ["kv.reset", "prompt.applied"]
@@ -475,18 +485,11 @@ def test_avatar_kv_reset_does_not_drop_a_prompt_that_is_still_encoding(tmp_path,
     stage.send("s", {"prepare": "", "reset_kv": 4})
     stage.run()
     assert calls[-1].mode == "prefill" and calls[-1].prompt.size(-2) == 2
-    stage.abort("s")
 
 
-def test_avatar_reference_update_switches_the_portrait_and_keeps_the_frame_size(tmp_path, monkeypatch):
-    pipe, stage, calls, refined = _open_avatar(tmp_path, monkeypatch)
-    encoded, encode = [], pipe.vae.encode
-
-    def record(pixels, **kwargs):
-        encoded.append(pixels)
-        return encode(pixels, **kwargs)
-
-    pipe.vae.encode = record
+def test_avatar_reference_update_switches_the_portrait_and_keeps_the_frame_size(avatar, mocker):
+    stage, calls, refined = avatar
+    encode = mocker.spy(stage.pipe.vae, "encode")
     # Black bars above and below a white square: cropping keeps white only, stretching would mix the bars in.
     tall = Image.new("RGB", (32, 128), (0, 0, 0))
     tall.paste((255, 255, 255), (0, 44, 32, 84))
@@ -495,6 +498,7 @@ def test_avatar_reference_update_switches_the_portrait_and_keeps_the_frame_size(
 
     stage.send("s", {"prepare": "a person talks", "revision": 2, UNIT_REFERENCES_KEY: [buffer.getvalue()]})
     assert stage.run() == []
+    encoded = [call.args[0] for call in encode.call_args_list]
     assert [tuple(pixels.shape[-2:]) for pixels in encoded] == [(16, 16), (32, 32)]
     assert all((pixels > 0.99).all() for pixels in encoded)
     assert stage.condition == {"revision": 2, "ready": True}
@@ -511,19 +515,24 @@ def test_avatar_reference_update_switches_the_portrait_and_keeps_the_frame_size(
     stage.send("s", _speech_unit())
     stage.run()
     assert refined[-1].reference_latent is switched
-    stage.abort("s")
 
 
-def test_avatar_reference_update_that_fails_leaves_the_rollout_running(tmp_path, monkeypatch):
-    _, stage, calls, _ = _open_avatar(tmp_path, monkeypatch)
-    before = stage.free_pages, len(calls)
-    stage.send("s", {"prepare": "a person talks", "revision": 2, UNIT_REFERENCES_KEY: [b"not an image"]})
-    assert stage.run() == []
+@pytest.mark.parametrize("oversized", [False, True], ids=["unreadable", "oversized"])
+def test_avatar_reference_update_that_fails_leaves_the_rollout_running(avatar, monkeypatch, oversized):
+    stage, calls, _ = avatar
+    pages, submitted = stage.free_pages, len(calls)
+    portrait = _png() if oversized else b"not an image"
+    with monkeypatch.context() as limit:
+        if oversized:
+            limit.setattr(Image, "MAX_IMAGE_PIXELS", 16)
+        stage.send("s", {"prepare": "a person talks", "revision": 2, UNIT_REFERENCES_KEY: [portrait]})
+        assert stage.run() == []
     assert stage.condition == {"revision": 2, "ready": False, "reason": "reference_encoding_failed"}
-    assert (stage.free_pages, len(calls)) == before
+    assert (stage.free_pages, len(calls)) == (pages, submitted)
     stage.send("s", _speech_unit())
     (chunk,) = stage.run()
-    assert chunk["video"].shape[0] == 12 and calls[-1].mode == "decode"
+    assert chunk["video"].shape[0] == 12
+    assert len(calls) == submitted + 1 and calls[-1].mode == "decode"
     assert stage.metadata["updates"] == [
         {
             "type": "reference.failed",
@@ -532,27 +541,13 @@ def test_avatar_reference_update_that_fails_leaves_the_rollout_running(tmp_path,
             "reason": "reference_encoding_failed",
         }
     ]
-    stage.abort("s")
 
 
-def test_an_oversized_portrait_is_refused_like_an_unreadable_one(tmp_path, monkeypatch):
-    _, stage, calls, _ = _open_avatar(tmp_path, monkeypatch)
-    before = len(calls)
-    with monkeypatch.context() as limit:
-        limit.setattr(Image, "MAX_IMAGE_PIXELS", 16)  # Pillow raises above twice this size
-        stage.send("s", {"prepare": "a person talks", "revision": 2, UNIT_REFERENCES_KEY: [_png()]})
-        assert stage.run() == []
-    assert stage.condition == {"revision": 2, "ready": False, "reason": "reference_encoding_failed"}
-    stage.send("s", _speech_unit())
-    assert len(stage.run()) == 1 and len(calls) == before + 1
-    stage.abort("s")
-
-
-def test_avatar_prompt_and_portrait_fall_back_to_their_own_revision(tmp_path, monkeypatch):
-    pipe, stage, _, _ = _open_avatar(tmp_path, monkeypatch)
+def test_avatar_prompt_and_portrait_fall_back_to_their_own_revision(avatar):
+    stage, _, _ = avatar
     stage.send("s", {"prepare": "new words", "revision": 2})
     stage.run()
-    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.wait_for_encoding()
     stage.send("s", _speech_unit())
     stage.run()
     assert stage.metadata["updates"][0]["type"] == "prompt.applied"
@@ -561,16 +556,11 @@ def test_avatar_prompt_and_portrait_fall_back_to_their_own_revision(tmp_path, mo
     stage.run()
     (update,) = stage.metadata["updates"]
     assert (update["type"], update["fallback_revision"]) == ("reference.failed", 1)
-    stage.abort("s")
 
 
-def test_editing_kv_reset_opens_on_one_frame_with_the_same_conditions(tmp_path, monkeypatch):
-    pipe, calls = _pipeline(tmp_path, monkeypatch, "editing")
-    monkeypatch.setattr(pipe, "_encode_update", lambda text: pipe._encode_text([text], None))
-    stage = _Stage(pipe)
+def test_editing_kv_reset_opens_on_one_frame_with_the_same_conditions(editing):
+    stage, calls = editing
     head, body = {UNIT_VIDEO_FRAMES_KEY: [_png()]}, {UNIT_VIDEO_FRAMES_KEY: [_png()] * 4}
-    stage.open("s", "a talk", {**head, UNIT_REFERENCES_KEY: [_png()]})
-    stage.run()
     after_head = stage.free_pages
     stage.send("s", body)
     stage.run()
@@ -585,14 +575,13 @@ def test_editing_kv_reset_opens_on_one_frame_with_the_same_conditions(tmp_path, 
     # A replacement that became ready meanwhile can share the head frame.
     stage.send("s", {"prepare": "make it snow", "revision": 2})
     stage.run()
-    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.wait_for_encoding()
     with patch("vllm_omni.diffusion.sched.step_scheduler.time", monotonic=lambda: time.monotonic() + 1):
         stage.run()
     stage.send("s", {**head, "reset_kv": 3, "switch_revision": 2})
     stage.run()
     assert {update["type"] for update in stage.metadata["updates"]} == {"editing.switched", "kv.reset"}
     assert calls[-1].prompt.size(-2) == 3
-    stage.abort("s")
 
 
 def test_editing_rejects_a_four_frame_head(tmp_path, monkeypatch):
@@ -717,7 +706,7 @@ def test_avatar_prompt_lru(tmp_path, monkeypatch):
     for revision, text in enumerate("bcdaeb", 2):
         stage.send("s", {"prepare": text, "revision": revision})
         stage.run()
-        pipe._condition_executor.submit(lambda: None).result(timeout=5)
+        stage.wait_for_encoding()
         stage.send("s", _speech_unit())
         stage.run()
         assert stage.metadata["updates"][0]["revision"] == revision
@@ -745,7 +734,7 @@ def test_editing_slow_or_failed_prepare_keeps_decoding(tmp_path, monkeypatch):
     assert len(stage.run()) == 1
     assert not hasattr(stage, "condition")
     ready.set()
-    pipe._condition_executor.submit(lambda: None).result(timeout=5)
+    stage.wait_for_encoding()
     stage.send("s", body)
     assert len(stage.run()) == 1
     assert stage.condition == {"revision": 1, "ready": False, "reason": "prompt_encoding_failed"}
@@ -754,12 +743,8 @@ def test_editing_slow_or_failed_prepare_keeps_decoding(tmp_path, monkeypatch):
     stage.abort("s")
 
 
-def test_editing_invalid_replacement_preserves_active_history(tmp_path, monkeypatch):
-    pipe, calls = _pipeline(tmp_path, monkeypatch, "editing")
-    monkeypatch.setattr(pipe, "_encode_update", lambda text: pipe._encode_text([text], None))
-    stage = _Stage(pipe)
-    stage.open("s", "a", {UNIT_VIDEO_FRAMES_KEY: [_png()], UNIT_REFERENCES_KEY: [_png()]})
-    stage.run()
+def test_editing_invalid_replacement_preserves_active_history(editing):
+    stage, calls = editing
     stage.send("s", {"prepare": "b", "revision": 1, UNIT_REFERENCES_KEY: [b"invalid"]})
     assert stage.run() == []
     assert stage.condition == {"revision": 1, "ready": False, "reason": "reference_encoding_failed"}
@@ -767,7 +752,6 @@ def test_editing_invalid_replacement_preserves_active_history(tmp_path, monkeypa
     assert len(stage.run()) == 1
     assert stage.metadata["updates"][0]["reason"] == "reference_encoding_failed"
     assert [req.mode for req in calls] == ["prefill", "decode"]
-    stage.abort("s")
 
 
 @pytest.mark.parametrize("task", ["avatar", "editing"])
