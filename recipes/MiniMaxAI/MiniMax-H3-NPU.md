@@ -28,6 +28,22 @@ split-domain Atlas 150 host, see
 [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md). This page remains the
 Atlas 800I A2 / A3 route.
 
+## First audio decode on Ascend 910B1 and 910B2
+
+The standard BF16 FL2VA pipeline (including T2VA) uses ordinary FP32
+convolutions for the BigVGAN decoder's dilated residual layers by default.
+Each output sample reads only samples with the same time index modulo the
+dilation. Batching those sequences and interleaving the results lets the
+decoder reuse ordinary convolution kernels on the first request after the
+server is ready. This targets first-request latency, not steady-state throughput.
+
+The optimization applies to native stereo decode on the aligned `17n+5`
+frame grid through 209 frames, with the default VAE construction and local
+encoders. Other lengths, quantized DiTs, servers started with LoRA or
+ControlNet, and other NPU models keep the original convolutions. To compare
+with the original decoder, set
+`--additional-config '{"minimax_h3_audio_vae_fast_ops":false}'`.
+
 ## Resident W8A8 sequence parallelism on A3
 
 On Ascend910_9392, MiniMax-H3 enables pre-QKV INT8 input exchange by default

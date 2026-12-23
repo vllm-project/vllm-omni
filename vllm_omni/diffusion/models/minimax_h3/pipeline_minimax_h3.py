@@ -1722,16 +1722,16 @@ class MiniMaxH3Pipeline(
         tile_expand = additional_config.get("minimax_h3_npu_lora_expand", True)
         if type(tile_expand) is not bool:
             raise ValueError("minimax_h3_npu_lora_expand must be a boolean")
-        if (
-            tile_expand
-            and current_omni_platform.is_npu()
+        native_bf16_fl2va_npu = (
+            current_omni_platform.is_npu()
             and type(self) is MiniMaxH3Pipeline
             and self.partition == "fl2va"
             and od_config.dtype == torch.bfloat16
             and transformer_quant_config is None
             and self._fasth3_checkpoint is None
             and not self.lora_is_fused
-        ):
+        )
+        if tile_expand and native_bf16_fl2va_npu:
             from .npu.lora_expand import configure
 
             configure(self.transformer, self.device, automatic="minimax_h3_npu_lora_expand" not in additional_config)
@@ -1864,6 +1864,17 @@ class MiniMaxH3Pipeline(
             else:
                 self.video_vae = video_vae_factory()
                 self.audio_vae = audio_vae_factory()
+                if (
+                    native_bf16_fl2va_npu
+                    and self.load_text_encoder
+                    and self.load_vae_encoder
+                    and self._transformer_checkpoint is None
+                    and self._base_schedule_by_partition["fl2va"] is None
+                    and not (control_path or od_config.lora_path or vae_build_fp32)
+                ):
+                    from .ops.vae.audio_npu import install_npu_audio_vae_fast_ops
+
+                    install_npu_audio_vae_fast_ops(self.audio_vae, self.device, additional_config)
         # Registry-side VAE patch-parallel discovery uses ``pipeline.vae``.
         self.vae = self.video_vae
 
