@@ -8,7 +8,8 @@ const REPROMPT_MS = 1000;
 const AFTER_SPEECH_MS = 2000;
 const UNANSWERED_MS = 3000;
 const MAX_FRUITLESS = 3;
-const ONE_COLOUR = 0.8;
+const ONE_COLOUR = 0.9;
+const A_FEW = 5;
 const SESSION_FULL = 'The server cannot take more input in this session. Press Start for a new one.';
 const FATAL_ERRORS = {
   input_backpressure: SESSION_FULL,
@@ -194,9 +195,11 @@ export class Agent {
         break;
       case 'input_audio_buffer.speech_stopped':
         this.#speaking = false;
+        this.#responseLayout = null;
         if (!this.#replayed) {
           this.#clicked = [];
           this.#request = null;
+          this.#hits = 0;
         }
         this.#waited = false;
         this.#fruitless = 0;
@@ -284,7 +287,7 @@ export class Agent {
     if (!this.#called) this.#fruitless += 1;
     const goesOn = this.#waited && this.#stillStands();
     if (this.#speaking) this.#refresh();
-    else if (this.#finished() || this.#fruitless >= MAX_FRUITLESS) this.#pause();
+    else if (this.#finished()) this.#pause();
     else if (goesOn || (this.#restart && !this.#waited)) {
       this.#goesOn = goesOn;
       this.#restart = false;
@@ -296,7 +299,7 @@ export class Agent {
       this.#askWhenMoved = false;
       this.#busy = true;
       this.restart();
-    } else if (this.#waited) this.#pause();
+    } else if (this.#waited || this.#fruitless >= MAX_FRUITLESS) this.#pause();
     else if (this.#called) this.#askIn(0);
     else {
       this.#refresh();
@@ -305,13 +308,13 @@ export class Agent {
   }
 
   #finished() {
-    const { kind, times } = this.#request ?? {};
-    return kind === 'stop' || (kind === 'number' && this.#clicked.length >= times);
+    const { kind, times = A_FEW } = this.#request ?? {};
+    return kind === 'stop' || (['number', 'a_few'].includes(kind) && this.#clicked.length >= times);
   }
 
   #stillStands() {
-    const same = count(this.#clicked, this.#clicked.at(-1));
-    return this.#request?.kind === 'no_end' && this.#hits > 1 && same / this.#clicked.length > ONE_COLOUR;
+    const same = Math.max(...this.#clicked.map((colour) => count(this.#clicked, colour)));
+    return this.#request?.kind === 'no_end' && this.#hits > 1 && same / this.#clicked.length >= ONE_COLOUR;
   }
 
   #pause() {

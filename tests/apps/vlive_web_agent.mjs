@@ -466,6 +466,15 @@ test('the page stops at the number of clicks the user asked for', () => {
   assert.ok(paused()); assert.equal(requests(), 2); assert.deepEqual(clicks(), ['hit', 'hit', 'hit']);
   speak(); clickRight(1); assert.equal(clicks().at(-1), 'hit');
 });
+test('the page stops after five clicks when the user asked for a few', () => {
+  speak(); understood('a_few'); clickRight(5);
+  assert.ok(paused()); assert.equal(requests(), 4); assert.equal(clicks().length, 5);
+});
+test('a third miss that repeats the second one starts a new conversation instead of a pause', () => {
+  speak(); understood('no_end'); clickRight(2); miss([10, 10]); miss(); miss();
+  assert.equal(restarts, 1); assert.ok(!paused());
+  heardAgain(); miss([10, 10]); miss(); miss(); assert.equal(restarts, 1); assert.ok(paused());
+});
 test('a number that is known only after it was reached ends the clicking then', () => {
   speak(); clickRight(2); created(); understood('number', 2); call(screen.squares.blue); done();
   assert.deepEqual(clicks(), ['hit', 'hit', 'finished']); assert.ok(paused());
@@ -481,7 +490,8 @@ test('a wait while the user speaks, or after Stop, opens no new conversation', (
   agent.stop(); sent.length = 0; waits(); mock.timers.tick(60_000);
   assert.equal(restarts, 0); assert.deepEqual(sent, []);
 });
-for (const [name, colours, expected] of [['two colours in a row', ['blue', 'red', 'blue', 'red'], 0], ['a single click', ['blue'], 0], ['a last click on another colour', ['blue', 'blue', 'blue', 'blue', 'blue', 'red'], 0], ['one wrong click in five', ['blue', 'blue', 'red', 'blue', 'blue'], 0], ['one wrong click in six', ['blue', 'blue', 'red', 'blue', 'blue', 'blue'], 1]]) {
+const blue = (times) => Array(times).fill('blue');
+for (const [name, colours, expected] of [['two colours in a row', ['blue', 'red', 'blue', 'red'], 0], ['a few clicks on one colour and then another', [...blue(8), 'red'], 0], ['a single click', ['blue'], 0], ['one wrong click in nine', [...blue(4), 'red', ...blue(4)], 0], ['one wrong click in ten', [...blue(4), 'red', ...blue(5)], 1], ['one wrong click at the end of ten', [...blue(9), 'red'], 1]]) {
   test(`a wait after ${name} ${expected ? 'goes on' : 'stays in the same conversation'}`, () => {
     speak(); understood('no_end'); clickAll(colours); waits(); assert.equal(restarts, expected);
   });
@@ -493,6 +503,30 @@ test('a new conversation that waits after one right click stays paused', () => {
 test('a click from before a short stop is not applied after it', () => {
   speak(); understood('no_end'); clickRight(3); waits(); heardAgain(); speak(); created(); speak();
   call(screen.squares.blue); assert.equal(clicks().at(-1), 'stale');
+});
+test('a click from an answer that began during a short stop is not applied after it', () => {
+  speak(); understood('no_end'); clickRight(3); agent.handle({ type: 'input_audio_buffer.speech_started' }); created();
+  agent.handle({ type: 'input_audio_buffer.speech_stopped' }); call(screen.squares.blue); assert.equal(clicks().at(-1), 'stale');
+});
+test('two equal misses right after a stop open no new conversation', () => {
+  speak(); understood('no_end'); clickRight(3); speak(); miss(); miss(); understood('stop'); done();
+  assert.equal(restarts, 0); assert.ok(paused());
+});
+test('a stop that is understood after a repeated miss opens no new conversation', () => {
+  speak(); clickRight(2); miss(); created(); call(CORNER); understood('stop'); done();
+  assert.equal(restarts, 0); assert.ok(paused());
+});
+test('hits of the last request do not count when the next one waits after a single click', () => {
+  speak(); understood('no_end'); clickRight(3); speak(); understood('no_end'); clickRight(1); waits();
+  assert.equal(restarts, 0); assert.ok(paused());
+});
+test('a stop that is understood in time asks the model for nothing', () => {
+  agent.handle({ type: 'input_audio_buffer.speech_started' }); agent.handle({ type: 'input_audio_buffer.speech_stopped' });
+  understood('stop'); assert.ok(paused()); assert.equal(requests(), 0);
+});
+test('a repeated miss and a wait in one answer open no new conversation when the request may end', () => {
+  speak(); understood('unclear'); clickRight(2); miss(); created(); call(CORNER); wait(); done();
+  assert.equal(restarts, 0); assert.ok(paused());
 });
 test('the kind of the last request does not hold for the next one', () => {
   for (const [kind, times] of [['stop'], ['number', 1]]) {

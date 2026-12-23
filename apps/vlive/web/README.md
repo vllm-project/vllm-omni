@@ -42,8 +42,9 @@ square every time it moves." To switch, say "Now keep clicking the red square in
 
 Step 3 is a loop in the page, because Qwen3-Omni only acts when it is asked. The loop pauses until you speak again when
 the model calls its `wait` tool, for example because you told it to stop, unless [you asked for clicks without an
-end](#when-the-clicking-ends). It also pauses after three answers in a row that hit no square. A new screenshot is sent
-only while no response is running, so that it never lands between a click call and its result.
+end](#when-the-clicking-ends). It also pauses after three answers in a row that hit no square, unless the model is
+[stuck on one click](#limits). A new screenshot is sent only while no response is running, so that it never lands
+between a click call and its result.
 
 ## When the clicking ends
 
@@ -60,12 +61,14 @@ Qwen's chat template uses, because the server finds no template for this model w
 | a stop | It applies no more clicks until you speak again. |
 | a number of clicks | It counts, and applies no more clicks once the number is reached. If the model calls `wait` earlier, the clicking ends there. |
 | clicks without an end, or a square and nothing about how many | If the model calls `wait`, the page opens a new conversation, sends your request again as audio, and tells the model what it has clicked so far. |
-| "a few" clicks, something else, or no answer came | The model's `wait` ends the clicking. |
+| "a few" clicks | It applies no more clicks after five. If the model calls `wait` earlier, the clicking ends there. |
+| something else, or no answer came | The model's `wait` ends the clicking. |
 
-The page goes on after a `wait` only if the model has clicked at least two squares in the current conversation, and if
-more than 80% of the squares it clicked since you last spoke have the colour of the last one. A request that keeps
-switching between colours therefore stays in its conversation, because the model often gets the order wrong in a new
-one.
+The page goes on after a `wait` only if the model has clicked at least two squares for this request in the current
+conversation, and if at least 90% of the squares it clicked since you last spoke have the same colour. The rest allows
+for a wrong click, which the model often follows with a `wait`. A request that keeps switching between colours
+therefore mostly stays in its conversation, because the model often gets the order wrong in a new one. If the model
+waits before it has reached the second colour, the page can't tell and opens a new one.
 
 The answer comes from the model too, so it can be wrong. If it takes "a few" for clicks without an end, the page goes on
 too long. Say "stop" or press **Stop** then.
@@ -94,10 +97,10 @@ or after a `miss`.
 - Every screenshot stays in the conversation until the page opens a new one. The server accepts 200 images per session
   by default, and a small `max_model_len` can run out sooner. The page then ends the session and says so.
 - The model can get stuck sending its last click again, sometimes after 10 right clicks and sometimes after 100. When
-  it repeats a click and hits nothing, the page opens a new conversation and sends your last request again, as audio.
-  For this it keeps the last speech it heard in memory until you press **Stop**, and never saves it. If that speech
-  names no square, such as "good, keep going", the new conversation doesn't know your colour, and the model may click
-  squares of any colour. Say the colour again then.
+  it repeats a click and hits nothing, and has hit a square for this request before, the page opens a new
+  conversation and sends your last request again, as audio. For this it keeps the last speech it heard in memory
+  until you press **Stop**, and never saves it. If that speech names no square, such as "good, keep going", the new
+  conversation doesn't know your colour, and the model may click squares of any colour. Say the colour again then.
 - The server closes a session after five minutes without speech or a response. The page then says so.
 - The squares differ only by colour, which is hard to see with some kinds of colour blindness. The list next to the
   canvas names the colour of every square that was clicked.
