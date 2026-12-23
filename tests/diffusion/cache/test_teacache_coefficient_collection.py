@@ -104,3 +104,22 @@ def test_wan_collector_rejects_unstamped_cfg(monkeypatch):
     with pytest.raises(ValueError, match="requires an explicit cfg_branch"):
         hook.new_forward(module, torch.ones(1, 1))
     assert hook.stop_collection() == []
+
+
+def test_wan_adapter_requires_initialized_process_groups(monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    loaded = []
+
+    def load_pipeline(cls, *args):
+        loaded.append(args)
+        return "pipeline"
+
+    monkeypatch.setattr(estimator.DefaultAdapter, "load_pipeline", classmethod(load_pipeline))
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: False)
+    with pytest.raises(RuntimeError, match="initialize_model_parallel"):
+        estimator.WanAdapter.load_pipeline("unused", "cpu", torch.bfloat16)
+    assert not loaded
+
+    monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
+    assert estimator.WanAdapter.load_pipeline("unused", "cpu", torch.bfloat16) == "pipeline"

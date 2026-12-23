@@ -149,6 +149,18 @@ class WanAdapter(DefaultAdapter):
     model_class_name = "WanPipeline"
     uses_tf_config = True
 
+    @classmethod
+    def load_pipeline(cls, model_path: str, device: str, dtype: torch.dtype) -> Any:
+        from vllm_omni.diffusion.distributed.parallel_state import model_parallel_is_initialized
+
+        # WanTransformer3DModel reads the PP group while it is constructed.
+        if not model_parallel_is_initialized():
+            raise RuntimeError(
+                "Wan coefficient estimation needs the diffusion process groups: call "
+                "init_distributed_environment() and initialize_model_parallel() before creating the estimator."
+            )
+        return super().load_pipeline(model_path, device, dtype)
+
 
 _MODEL_ADAPTERS: dict[str, type[DefaultAdapter]] = {
     "Wan": WanAdapter,

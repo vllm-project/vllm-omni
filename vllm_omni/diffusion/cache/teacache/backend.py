@@ -291,6 +291,12 @@ class TeaCacheBackend(CacheBackend):
         if pipeline_type in CUSTOM_TEACACHE_ENABLERS:
             logger.info(f"Using custom TeaCache enabler for model: {pipeline_type}")
             CUSTOM_TEACACHE_ENABLERS[pipeline_type](pipeline, self.config)
+        elif type(getattr(pipeline, "transformer", None)).__name__ == "WanTransformer3DModel":
+            # The Wan extractor is keyed by transformer class, which other Wan
+            # pipelines (DMD, I2V) share; only Wan22Pipeline has validated guards.
+            raise ValueError(
+                f"Wan TeaCache supports only Wan22Pipeline (Wan2.1 T2V 1.3B); {pipeline_type} is not supported"
+            )
         else:
             transformer = pipeline.transformer
             transformer_type = transformer.__class__.__name__

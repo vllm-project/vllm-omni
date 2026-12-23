@@ -36,6 +36,39 @@ def test_wan_rejects_unvalidated_variants(attribute, value):
 
 
 @pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("registry_key", ["WanT2VDMD2Pipeline", "WanImageToVideoPipeline", "WanI2VDMD2Pipeline"])
+def test_wan_rejects_other_pipelines_sharing_the_transformer(registry_key, monkeypatch):
+    from vllm_omni.diffusion.cache.teacache import backend
+    from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
+
+    # The Wan extractor is keyed by transformer class, so the enable-time guard
+    # must not depend on the pipeline being named Wan22Pipeline.
+    pipeline = type(_DIFFUSION_MODELS[registry_key][2], (), {})()
+    pipeline.transformer = type("WanTransformer3DModel", (), {})()
+    applied = []
+    monkeypatch.setattr(backend, "apply_teacache_hook", lambda *args, **kwargs: applied.append(args))
+    cache = backend.TeaCacheBackend(DiffusionCacheConfig(coefficients=[1.0, 0.0, 0.0, 0.0, 0.0]))
+    with pytest.raises(ValueError, match="only Wan22Pipeline"):
+        cache.enable(pipeline)
+    assert not applied and not cache.enabled
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_wan22_pipeline_still_uses_the_guarded_enabler(monkeypatch):
+    from vllm_omni.diffusion.cache.teacache import backend
+    from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
+
+    calls = []
+    monkeypatch.setitem(backend.CUSTOM_TEACACHE_ENABLERS, "Wan22Pipeline", lambda p, c: calls.append(p))
+    pipeline = type(_DIFFUSION_MODELS["WanPipeline"][2], (), {})()
+    pipeline.transformer = type("WanTransformer3DModel", (), {})()
+    backend.TeaCacheBackend(DiffusionCacheConfig(coefficients=[1.0, 0.0, 0.0, 0.0, 0.0])).enable(pipeline)
+    assert calls == [pipeline]
+
+
+@pytest.mark.core_model
 @pytest.mark.diffusion
 @pytest.mark.parametrize(
     "dtype",
