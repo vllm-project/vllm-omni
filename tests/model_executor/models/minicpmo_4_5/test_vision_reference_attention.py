@@ -10,6 +10,7 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import SiglipAttention, SiglipVisionConfig
 
 
+@pytest.mark.nvidia_only
 @pytest.mark.core_model
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
 @pytest.mark.parametrize("tokens", [1, 7, 31, 32, 33, 63, 257, 576, 1024, 1032, 2048])
@@ -24,6 +25,7 @@ def test_scaled_softmax_preserves_bf16_rounding(tokens: int) -> None:
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.nvidia_only
 @pytest.mark.core_model
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
 def test_scaled_softmax_reuses_kernel_across_video_shapes(monkeypatch) -> None:
