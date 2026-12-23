@@ -4,7 +4,7 @@ The vllm bench command launches the vLLM-Omni benchmark to evaluate the performa
 
 ## Notes
 
-vLLM-Omni registers the `openai-chat-omni`, `openai-audio-speech`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` serving benchmark backends. It also adds the `omniinteract` dataset.
+vLLM-Omni registers the `openai-chat-omni`, `openai-audio-speech`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` serving benchmark backends. It also adds the `c3` and `omniinteract` datasets.
 
 `openai-chat-omni` retries explicit `ServiceUnavailableError` responses with
 code 503 up to three times, provided no text, reasoning, tool, audio, or image
@@ -40,6 +40,7 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
 
 - `--dataset-name`
   The name of the dataset used; `random-mm` generates random multimodal inputs (images, videos, audio),
+  `c3` runs bilingual spoken-dialogue disambiguation (`ChengqianMa/C3`),
   `omniinteract` replays official OmniInteract videos, and `videomme` loads Video-MME MCQ videos
   (`lmms-eval/Video-MME`, MiniCPM OmniEvalKit packing).
 
@@ -72,10 +73,16 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
         "Use \"--percentile-metrics\" to select metrics.
 
 - `--percentile-metrics`
-        "Comma-separated list of selected metrics to report percentiles."
-                    "This argument specifies the metrics to report percentiles."
-                    'Allowed metric names are "ttft", "tpot", "itl", "ttfc", "tpoc", "icl", '
-                    '"tpop", "e2el", "audio_ttfp", "audio_rtf", "audio_duration". '
+  Select the metrics to report as a comma-separated list. Options include
+  `ttft`, `tpot`, `itl`, `ttfc`, `tpoc`, `icl`, `tpop`, `e2el`, `audio_ttfp`,
+  `audio_rtf`, `audio_duration`, and `audio_icl`.
+
+  `audio_icl` measures the time between successive audio arrivals within a successful request.
+  For `openai-audio-speech`, each non-empty PCM read counts as one arrival.
+  A read can combine or split server chunks, so compare runs using the same client and transport.
+  For `openai-chat-omni`, each audio event counts separately, even when events share a read.
+  Fewer than two arrivals yield no interval. If `num_audio_icl_samples` is zero, the benchmark
+  omits ICL latency statistics.
 
 - `--goodput`
   Specify request-level service objectives as space-separated `KEY:VALUE` pairs, with values in milliseconds.
@@ -444,6 +451,31 @@ when the track starts later, so the overlay keeps the original timestamps. Use
 or heard in the clip, such as the word-repetition prompts in
 `PR_post_event_reminder` and `RTD_Omni`; a clip without an audio track keeps the
 instruction alone. The standalone `generate` command accepts the same choice as `--mix`.
+
+For MiniCPM-o 4.5, add `--extra-body '{"unit_receipts":true}'` to the Realtime
+command above to measure native unit deadlines on the default clock. This
+experimental option keeps realtime pacing, native turn detection, the final
+commit and silence continuation. Both MiniCPM-o Omni-DuplexEval nightly runs
+request these receipts. Use a fresh output directory.
+
+`unit_lag_s` measures the time from the last required packet's send completion
+to receipt of `input_audio_buffer.unit_done` for each LISTEN or SPEAK unit
+(linear p50, p90, p99). A short final unit also requires the commit. Only
+clip units count. An unmatched send or negative lag counts as a miss and
+is reported in `unit_timing_errors` when present. A SPEAK receipt covers audio available at that boundary, subject to
+[vocoder lookahead](../../serving/realtime_duplex_api.md#input-clocked-sessions).
+`unit_miss_rate` is the fraction of expected units missing or taking longer
+than one unit period. `units_completed` includes late receipts. Only
+`units_on_time` counts units that met the deadline. For example, one on-time
+unit, one late unit and one missing unit give two completions and two misses.
+`sessions_failed` counts failed sessions with a recorded unit budget.
+Even if only the final drain fails, all units of that session count as misses
+and its lags are excluded from percentiles. Check setup failures separately.
+
+The separate `--extra-body '{"clock":"input"}'` mode measures the same fields
+using `input_audio_buffer.processed`. It sends whole, padded units and drives
+model progress explicitly. Keep the clock and packet size fixed across runs.
+
 The MiniCPM-o Omni-DuplexEval nightly (`tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json`)
 runs with `question` on the same 120 `PR_correction` IDs as Qwen3-Omni; the
 Qwen3-Omni `server_vad` nightly also uses `question`. It points `--deploy-config` at
@@ -732,7 +764,6 @@ length because input is paced in real time.
 | Result key suffix | Starts at | Ends at |
 | --- | --- | --- |
 | `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output |
-| `duplex_client_ttft_ms` | client: `response.created` received | first non-empty text delta |
 | `duplex_client_ttfp_ms` | client: last `input_audio_buffer.append` send before this `response.created` (after the previous `response.created` or stream start), when that send was recorded | first audio delta |
 | `duplex_client_rtf` | same append-send start as `duplex_client_ttfp_ms` | last audio delta, divided by emitted audio duration |
 | `duplex_busy_rtf` | server: union of the turn's stage work spans (RFC #8325) | that union divided by the turn's emitted audio |
@@ -740,8 +771,8 @@ length because input is paced in real time.
 
 The server timer starts only after the model plugin prepared the prompt and the engine accepted it, so it leaves out
 prompt preparation; for Qwen3-Omni that is decoding the retained images, the chat template, and multimodal
-preprocessing. `duplex_client_ttft_ms` starts when `response.created` is received, after the server detects the end of
-the turn, so Qwen3-Omni's prompt preparation after that event is included. OmniInteract and Omni-DuplexEval record
+preprocessing. Created-to-first-text stays on `response_created_to_first_text_ms` as a client-envelope diagnostic and is
+not a flattened result key. OmniInteract and Omni-DuplexEval record
 append sends, so `duplex_client_ttfp_ms` starts at the last append in that turn window rather than at `response.created`.
 
 Omni-DuplexEval reports each sample's `admission_retry_count` and
@@ -760,12 +791,23 @@ default), so that last append is typically the chunk in which server VAD closed 
 scales with the adapter's chunk size: native OmniInteract uses 200 ms, native Omni-DuplexEval uses ~1 s units, and
 `server_vad` sends 32 ms detector frames. Proactive or silence-driven turns still use the last append in the window.
 Created-origin audio stays on `response_created_to_first_audio_ms` (and
-`audio_output.response_created_to_first_audio_ms`) and is not copied into `client_ttfp_ms`. Both client timers exclude
-VAD silence detection and any delay before the last recorded append / `response.created` arrives, so they do not
+`audio_output.response_created_to_first_audio_ms`) and is not copied into `client_ttfp_ms`. The client append timer
+excludes VAD silence detection and any delay before the last recorded append arrives, so it does not
 measure the full user-speech-end to first-output latency. Per-response `client_rtf` uses the same append-send start
 through the last audio packet, divided by emitted audio duration, when an append send was recorded. The server start
 point differs between model plugins, so compare server keys only within one model; client append keys are only
 comparable within one adapter / chunk size.
+
+Omni-DuplexEval with `server_vad` also reports `real_time_factor`. For each reply, divide
+the time between receiving its first and last nonempty PCM packets by the audio duration
+**before** the last packet. This measures delivery after playback can start. A value above
+1 means delivery took longer than the preceding audio lasts. Check TTFP separately.
+The report pools replies across successful sessions (linear p50, p90 and p99).
+`real_time_factor_coverage` counts sessions and replies, including silent, single-packet
+and failed-session exclusions. Interrupted and unfinished replies are flagged separately
+and can contribute if their session succeeded and at least two packets arrived.
+With no measurable replies the percentiles are `null`.
+
 `duplex_busy_rtf` and `duplex_stall_ratio` are not substitutes for `duplex_client_rtf`. They come from
 `session.stats` (RFC #8325): OmniInteract and Omni-DuplexEval ask once before close; Seed-TTS asks per turn.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
@@ -855,8 +897,8 @@ the first append of the model turn: with 200 ms chunks every pre-response silenc
 user speech that overlaps the reply shortens both. RTF
 continues to use client receipt of `response.created` through the last audio packet, divided by emitted audio duration.
 When the client recorded `input_audio_buffer.append` sends, `client_ttfp_ms` / `client_rtf` start at the last such send
-before this `response.created` (after the previous `response.created` or stream start). `client_ttft_ms` still starts at
-`response.created`. Created-origin audio is `response_created_to_first_audio_ms` and is not copied into `client_ttfp_ms`.
+before this `response.created` (after the previous `response.created` or stream start). Created-origin audio is
+`response_created_to_first_audio_ms` and is not copied into `client_ttfp_ms`.
 `busy_rtf` / `stall_ratio` are the RFC #8325 server-side ratios above, present when `duplex_session.collect_stats` is on.
 Global TTFT, TTFP, and RTF cover the complete input-stream window. TPOT/ITL use engine stage-0 timing; ITL is emitted only when every
 token interval is present within a continuous generation segment. Model-unit pacing and gaps between generation segments are
@@ -949,7 +991,7 @@ These are local observations, not an H100/B200 timeout guarantee.
 
 The generic summary also displays E2E latency and generated audio duration.
 E2E here spans a complete replayed session, including realtime input; it is not
-per-response generation latency. Client TTFT, append TTFP and append RTF appear
+per-response generation latency. Client append TTFP and append RTF appear
 in the separate duplex per-response summary. Server `busy_rtf` and `stall_ratio`
 are collected with `duplex_session.collect_stats: true`: the client fetches
 `session.stats` before closing each session and maps complete turn statistics to
@@ -1076,6 +1118,97 @@ H100 nightly runs with this configuration, a follow-up can set a separate baseli
 measurements. Results from before the capture-pacing fix could understate VAD latency by up to one 200 ms chunk and must
 not be used as the corrected workload's performance reference.
 
+### Continuous visual-session QA (OVO-Bench / Video-MME)
+
+`ovo-bench` and `videomme-streaming` replay local videos into one persistent
+Realtime session per question. They use a session that accepts video without
+mandatory audio, such as JoyAI. The default sampling target is 1 FPS. Selected
+frames are paced by their normalized source timestamps, including timestamp gaps;
+each observation finishes before the next is submitted. Pacing lag remains visible
+when inference takes longer than the input interval.
+
+Use the official [OVO annotations](https://github.com/JoeLeelyf/OVO-Bench/tree/main/data)
+and source videos, or the official
+[Video-MME parquet and videos](https://huggingface.co/datasets/lmms-lab/Video-MME).
+`--dataset-path` accepts a Hub ID, a local dataset directory, or an annotation
+file with `--long-video-media-root`. Hub sources use the Hugging Face cache;
+Video-MME reuses the existing Video-MME downloader and extraction layout.
+OVO downloads its pinned official annotations and source-video tar parts,
+then extracts them once under a file lock. Set `HF_HOME` to choose the cache
+and `HF_HUB_OFFLINE=1` to reuse a fully populated cache without downloading.
+All media is local during inference. OVO resolves each annotation's `video`
+relative to the media root. Video-MME resolves `<videoID>.mp4` in flat or
+nested video directories. `--long-video-annotation-sha256` pins the annotation file; each
+result also records the source video's SHA256.
+
+```bash
+vllm bench serve --omni \
+  --model jdopensource/JoyAI-VL-Interaction-Preview --trust-remote-code \
+  --backend openai-realtime-duplex --endpoint /v1/realtime \
+  --base-url http://127.0.0.1:8000 \
+  --dataset-name ovo-bench --dataset-path /data/OVO-Bench/ovo_bench_new.json \
+  --long-video-media-root /data/OVO-Bench/src_videos \
+  --long-video-ids 37 316 511 --long-video-fps 1 --long-video-max-edge 336 \
+  --num-prompts 0 --disable-shuffle --max-concurrency 1 \
+  --num-warmups 0 --ready-check-timeout-sec 0 --omni-request-timeout-s 3600 --save-result
+```
+
+For Video-MME, select `--dataset-name videomme-streaming`, point
+`--dataset-path` at its parquet, and choose question IDs such as `322-2`.
+OVO stops at the annotated `realtime` timestamp and supports its nine MCQ
+subtasks. Its forward-responding tasks require their own temporal protocol.
+Video-MME plays the full video. The question is then sent together with the
+last sampled frame. Every question starts a fresh session. This is an adapted,
+visual-only streaming QA protocol, with text answers and no subtitles or
+soundtrack; compare scores only under matching conditions.
+
+The saved benchmark JSON includes `long_video_qa`, shared duplex metrics and
+per-question results, including `input_frame_timestamps_s` for the selected frames.
+Optional session statistics are collected after the final answer completes.
+If the whole-request deadline expires after the final answer, the result retains
+the answer and its client timings and records `post_answer_timeout: true`.
+The optional `session_stats_error` field records failures or interruptions during
+statistics collection. A timeout while closing the session preserves any statistics
+already collected.
+Shared server timing fields remain unmeasured when the
+server supplies no timing snapshots for text-only observations.
+The standard serve-bench TTFT statistics aggregate each session's mean of
+available response timings, including per-frame observation responses.
+Use the saved `long_video_query_ttft_ms` and `long_video_query_completion_ms`
+distributions for final-question latency; their per-question values are
+`query_ttft_ms` and `query_completion_ms`.
+`query_ttft_ms` and `query_completion_ms` start when the
+question is submitted; session elapsed time includes real-time playback.
+`pacing_max_lag_s` reports accumulated observation delay.
+`--omni-request-timeout-s` bounds the entire replay, including preparation;
+`--long-video-timeout-s` covers frame encoding, WebSocket sends and the wait for
+`response.done` within each observation or question. Audio RTF is
+unmeasured in this text-output protocol. Answers must contain one option
+letter; failed requests and invalid answers count as wrong.
+
+The optional local regression runs the same command through DFX:
+
+```bash
+pytest tests/dfx/perf/scripts/run_benchmark.py \
+  --test-config-file tests/dfx/perf/tests/test_joyai_long_video_qa.json -m local_model
+```
+
+The JSON uses Hub IDs; local mirrors can be supplied through `dataset_path`.
+CLI default concurrency is 1, matching OmniInteract and Omni-DuplexEval.
+The local regression sets the client concurrency cap and server session capacity
+to 8. Its fixed subsets contain 3 OVO and 6 Video-MME questions, so their
+actual peak concurrency is bounded by those sample counts.
+Each run gets a fresh `run-*` directory containing `accuracy.json` and
+`<dataset>/<index>-<question-id>/result.json`, `events.json`, and a `.done` or
+`.failed.json` marker. Events retain response and commit diagnostics, including
+partial traces for failed sessions. The visual-only protocol produces text.
+Performance records go to `tests/dfx/perf/results/`; the same run writes the
+standard accuracy envelope, including `Hardware`, to
+`tests/e2e/accuracy/long_video_qa/results/`. The fixed questions report scores
+and check complete replay and valid answers. A held-out accuracy floor will be
+calibrated after expanding the sample set. Lifecycle fault-injection tests
+remain separately runnable from this accuracy comparison.
+
 ### Video-MME Benchmark
 
 Video-MME (`--dataset-name videomme`) scores multiple-choice video QA. Default packing is
@@ -1126,6 +1259,134 @@ failures, duplicate question IDs, and missing gold answers. This checks the samp
 it does not establish that a supplied local mirror contains the entire official dataset.
 Use `--videomme-save-eval-items` (or `VIDEOMME_SAVE_EVAL_ITEMS=1`) for per-request
 `videomme_eval_items` rows.
+
+### C3 Spoken Dialogue Benchmark
+
+C3 (`--dataset-name c3`) evaluates bilingual (English and Mandarin Chinese) spoken-dialogue disambiguation across five linguistic phenomena (`phonological`, `semantic`, `omission`, `coreference`, and `multi-turn`) and 25 subtasks (1,079 instances total; 21 LLM-judged automatic subtasks with 1,045 instances by default). Both single-turn utterances and sequential multi-turn dialogues are driven through `--backend openai-chat-omni` on `/v1/chat/completions`, with visible assistant history (`<think>...</think>` stripped) carried across turns.
+
+If `--dataset-path` is omitted, `vllm bench` automatically resolves or downloads the pinned `ChengqianMa/C3` Hugging Face snapshot (`451b53144ab4276a6a020609c16e324bf91e8410`) and verifies its `SHA256SUMS` inventory and 24 kHz mono audio headers before sending traffic. You can also pre-fetch the snapshot explicitly:
+
+```bash
+vllm bench c3 --omni prepare --output-dir /path/to/C3
+```
+
+Start the target omni server (for example `Qwen/Qwen3-Omni-30B-A3B-Instruct` or `openbmb/MiniCPM-o-4_5`):
+
+```bash
+# Qwen3-Omni
+vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
+
+# MiniCPM-o 4.5 (raise stage-0 audio limit for up-to-16-turn C3 dialogues)
+vllm serve openbmb/MiniCPM-o-4_5 --omni --port 8091 \
+  --trust-remote-code \
+  --stage-overrides '{"0":{"limit_mm_per_prompt":{"audio":16}}}'
+```
+
+Run online serving measurement (plus optional post-timing LLM judging when an OpenAI-compatible judge server such as `Qwen/Qwen3-235B-A22B-Instruct-2507` is running):
+
+```bash
+vllm bench serve --omni \
+  --backend openai-chat-omni \
+  --endpoint /v1/chat/completions \
+  --base-url http://127.0.0.1:8091 \
+  --model Qwen/Qwen3-Omni-30B-A3B-Instruct \
+  --dataset-name c3 \
+  --dataset-path /path/to/C3 \
+  --c3-scope automatic \
+  --c3-language all \
+  --c3-output-dir ./c3-qwen3-omni \
+  --max-concurrency 4 \
+  --num-warmups 0 \
+  --ready-check-timeout-sec 0 \
+  --c3-evaluate \
+  --c3-judge-base-url http://127.0.0.1:30000/v1 \
+  --c3-judge-model Qwen/Qwen3-235B-A22B-Instruct-2507 \
+  --save-result
+```
+
+Key options and behavior:
+
+- **Subset & smoke controls:** Omit `--num-prompts` (or pass `0`) to run all selected C3 instances. For fast smoke checks, pass `--c3-mini`, `--c3-categories /ambiguity/phonological/pause`, `--c3-max-instances-per-subtask 2`, or a positive `--num-prompts N` (which automatically marks the run scope as `partial` so partial runs are never mislabeled as full benchmark tables).
+- **Model profiles & modalities:** `--c3-model-profile auto` detects `qwen3_omni` and `minicpm_o` from `--served-model-name` / `--model` or the model identifier discovered from `/v1/models` (for example setting `chat_template_kwargs.use_tts_template=true` on MiniCPM-o when output `modalities` are specified). Use `--c3-enable-thinking true|false` to toggle model reasoning, `--c3-modalities text,audio` to measure audio generation (`audio_ttfp`, `audio_rtf`) and retain generated audio under `<c3-output-dir>/generated_audio/`, and `--c3-asr-base-url` to transcribe audio-only model replies via `/v1/audio/transcriptions`.
+- **Post-timing & offline scoring:** Judging runs strictly after the timed serving window closes, writing `predictions.json`, `judgments.json`, `RESULTS.md`, and `c3_results.json` under `--c3-output-dir` and projecting `c3_*` accuracy fields into `--save-result` JSON. Multi-turn dialogues aggregate per-turn token counts and latencies into one sample observation, with TTFT taken from turn 0.
+
+To score or re-summarize saved `--c3-output-dir` artifacts offline (for example after swapping judges, supplying a multi-judge `--judge-config`, or adding `--manual-annotations` for the four manual speech-generation subtasks under `--scope full`):
+
+```bash
+vllm bench c3 --omni evaluate \
+  --output-dir ./c3-qwen3-omni \
+  --dataset-path /path/to/C3 \
+  --judge-base-url http://127.0.0.1:30000/v1 \
+  --judge-model Qwen/Qwen3-235B-A22B-Instruct-2507
+
+vllm bench c3 --omni summarize \
+  --output-dir ./c3-qwen3-omni \
+  --dataset-path /path/to/C3
+```
+
+### SOVBench-O Benchmark
+
+SOVBench-O (`--dataset-name sovbench-o`) scores multiple-choice questions over
+audio-video streams that keep advancing as a session progresses. Every turn reveals one
+new clip; the request replays the clips accumulated since the session start (the
+reference replay protocol — advancing a persistent duplex session would be a future
+option), and the dialogue history is built from the model's own previous predictions,
+never the gold answers. The protocol, prompt text, and scorer are ported from the
+reference VLMEvalKit integration in the StreamOV repository: 172 sessions, 969 groups,
+1739 turns (694 Real-time, 97 Recall, 948 Proactive).
+
+One benchmark request covers one whole session: turns are chained in order, and each
+turn is a fresh `/v1/chat/completions` call through `--backend openai-chat-omni`. Media
+follows the reference's session-relative sampling grid: the `--sovbench-fps` grid
+(default 1.0) is computed once over the whole revealed clip prefix and mapped back to
+clip-local frame indices, so the frames the model sees match the reference's
+merged-video sampling. Frames are sent as inline JPEG image parts, so the server needs
+no `--allowed-local-media-path`; pass `--sovbench-use-audio` to also attach each clip's
+16 kHz mono audio. `--sovbench-reference-mode` selects the
+dialogue accumulation: `sample_level_multi_turn` (default, whole session) or
+`group_level_multi_turn` (history resets at each new group while earlier media stays
+available).
+
+Data setup (once):
+
+```bash
+# Annotations (pinned to StreamOV repository commit 3decd08a):
+curl -L -o streamov_bench.jsonl \
+  https://raw.githubusercontent.com/PatrickXM/StreamOV/3decd08ac36e4e9f1e5c918a4dd28d9a2cd63455/streamov_bench/streamov_bench.jsonl
+# Media (~3 GB tar):
+curl -L -o benchvideos.tar \
+  "https://huggingface.co/datasets/PatrickyMing/StreamOV/resolve/main/benchvideos.tar"
+tar xf benchvideos.tar
+```
+
+Run a small, reproducible session subset against a served MiniCPM-o 4.5 (the JSONL
+order is fixed, so `--num-prompts 2` always selects the same two sessions):
+
+```bash
+vllm bench serve --omni \
+  --backend openai-chat-omni \
+  --endpoint /v1/chat/completions \
+  --dataset-name sovbench-o \
+  --sovbench-jsonl /path/to/streamov_bench.jsonl \
+  --sovbench-video-dir /path/to/benchvideos \
+  --model openbmb/MiniCPM-o-4_5 \
+  --num-prompts 2 \
+  --max-concurrency 1 \
+  --save-result \
+  --sovbench-save-eval-items
+```
+
+`--num-prompts N` selects the first N sessions of the JSONL (`0` = all); sessions are
+never oversampled because a duplicate would double-count its turns in the accuracy.
+`--sovbench-max-frames` caps the accumulated image parts per turn when a session's
+replay would not fit the model's image budget, at the cost of replay fidelity.
+
+The result JSON carries `sovbench_o_accuracy` (exact-match over parseable predictions,
+matching the reference scorer; unparsable answers are excluded from the denominator),
+`sovbench_o_total` / `sovbench_o_valid`, and the `sovbench_o_by_turn_type` /
+`sovbench_o_by_group_size` / `sovbench_o_by_session_length` breakdowns. Set
+`SOVBENCH_O_SAVE_EVAL_ITEMS=1` (or pass `--sovbench-save-eval-items`) to also emit the
+per-turn prediction rows under `sovbench_o_eval_items` for independent rescoring.
 
 ### Multi-Modal Benchmark
 

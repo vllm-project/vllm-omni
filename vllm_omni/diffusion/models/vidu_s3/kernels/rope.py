@@ -191,6 +191,133 @@ def _rotate(
     tl.store(OUTPUT + offsets, result, valid)
 
 
+@triton.jit
+def _norm_rotate_2d(
+    X,
+    WEIGHT,
+    COS,
+    SIN,
+    OUTPUT,
+    BIAS,
+    ROWS,
+    TOKENS,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    XS0,
+    XS1,
+    XS2,
+    XSL,
+    CS0,
+    CS1,
+    SS0,
+    SS1,
+    NUM_WIDTHS: tl.constexpr,
+    W0: tl.constexpr,
+    W1: tl.constexpr,
+    W2: tl.constexpr,
+    TOKEN_MAJOR: tl.constexpr,
+    BROADCAST: tl.constexpr,
+    HAS_NORM: tl.constexpr,
+    HAS_WEIGHT: tl.constexpr,
+    INTERMEDIATE_CAST: tl.constexpr,
+    NORM_BF16_GAIN: tl.constexpr,
+    FUSED: tl.constexpr,
+    LOW_PRECISION: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
+    row_valid = rows < ROWS
+    if TOKEN_MAJOR:
+        token, head = rows // HEADS, rows % HEADS
+        base = token * XS0 + head * XS1
+    else:
+        token = rows % TOKENS
+        head = (rows // TOKENS) % HEADS
+        batch = rows // (TOKENS * HEADS)
+        base = batch * XS0 + head * XS1 + token * XS2
+
+    channel = tl.arange(0, BLOCK_D)
+    col_valid = channel < DIM
+    valid = row_valid[:, None] & col_valid[None, :]
+    own = tl.load(X + base[:, None] + channel[None, :] * XSL, valid, other=0).to(tl.float32)
+
+    if HAS_NORM:
+        inv_rms = tl.rsqrt(tl.sum(own * own, axis=1) * (1.0 / DIM) + 1.0e-6)
+        own = own * inv_rms[:, None]
+        if NORM_BF16_GAIN and X.dtype.element_ty != tl.float32:
+            own = own.to(X.dtype.element_ty)
+            if HAS_WEIGHT:
+                w = tl.load(WEIGHT + channel, col_valid, other=1).to(X.dtype.element_ty)
+                own = own * w[None, :]
+            own = own.to(tl.float32)
+        else:
+            if HAS_WEIGHT:
+                w = tl.load(WEIGHT + channel, col_valid, other=1).to(tl.float32)
+                own = own * w[None, :]
+            if INTERMEDIATE_CAST and X.dtype.element_ty != tl.float32:
+                own = own.to(X.dtype.element_ty).to(tl.float32)
+
+    if NUM_WIDTHS == 3:
+        first_axis = channel < W0
+        second_axis = channel < W0 + W1
+        axis_start = tl.where(first_axis, 0, tl.where(second_axis, W0, W0 + W1))
+        width = tl.where(first_axis, W0, tl.where(second_axis, W1, W2))
+    else:
+        axis_start = 0
+        width = W0
+    local = channel - axis_start
+    first_half = local < width // 2
+    rotary_width: tl.constexpr = W0 if NUM_WIDTHS == 1 else (W0 + W1 + W2)
+    rotating = (channel < rotary_width) & col_valid
+    partner = tl.where(first_half, channel + width // 2, channel - width // 2)
+    partner = tl.where(rotating, partner, channel)
+
+    rot_valid = row_valid[:, None] & rotating[None, :]
+    other = tl.load(X + base[:, None] + partner[None, :] * XSL, rot_valid, other=0).to(tl.float32)
+    if HAS_NORM:
+        other = other * inv_rms[:, None]
+        if NORM_BF16_GAIN and X.dtype.element_ty != tl.float32:
+            other = other.to(X.dtype.element_ty)
+            if HAS_WEIGHT:
+                wp = tl.load(WEIGHT + partner, rotating, other=1).to(X.dtype.element_ty)
+                other = other * wp[None, :]
+            other = other.to(tl.float32)
+        else:
+            if HAS_WEIGHT:
+                wp = tl.load(WEIGHT + partner, rotating, other=1).to(tl.float32)
+                other = other * wp[None, :]
+            if INTERMEDIATE_CAST and X.dtype.element_ty != tl.float32:
+                other = other.to(X.dtype.element_ty).to(tl.float32)
+
+    table_row = tl.full((BLOCK_R,), 0, tl.int64) if BROADCAST else token
+    table_col = axis_start // 2 + local % (width // 2)
+    cosine = tl.load(COS + table_row[:, None] * CS0 + table_col[None, :] * CS1, rot_valid, other=1).to(tl.float32)
+    sine = tl.load(SIN + table_row[:, None] * SS0 + table_col[None, :] * SS1, rot_valid, other=0).to(tl.float32)
+    signed_other = tl.where(first_half[None, :], -other, other)
+    low_dtype: tl.constexpr = (
+        X.dtype.element_ty if ((not HAS_NORM) or (INTERMEDIATE_CAST or NORM_BF16_GAIN)) else tl.float32
+    )
+    if LOW_PRECISION:
+        c_term, s_term = own * cosine, signed_other * sine
+        if low_dtype != tl.float32:
+            c_term = c_term.to(low_dtype).to(tl.float32)
+            s_term = s_term.to(low_dtype).to(tl.float32)
+        val = c_term + s_term
+        if low_dtype != tl.float32:
+            val = val.to(low_dtype).to(tl.float32)
+    elif FUSED:
+        val = tl.fma(own, cosine, signed_other * sine)
+    else:
+        val = own * cosine + signed_other * sine
+    result = tl.where(rotating[None, :], val, own).to(OUTPUT.dtype.element_ty)
+    if HAS_BIAS:
+        bias = tl.load(BIAS + channel, col_valid, other=0).to(OUTPUT.dtype.element_ty)
+        result = result + bias[None, :]
+    tl.store(OUTPUT + rows[:, None] * DIM + channel[None, :], result, valid)
+
+
 def video_rotary(
     grids: Sequence[tuple[int, int, int]],
     start: int,
@@ -290,10 +417,32 @@ def temporal_rotary(
     return RotaryPhases(cosine, sine, (dim,))
 
 
+def _apply_rms_norm_torch(
+    x: Tensor,
+    dim: int,
+    norm_weight: Tensor | None,
+    *,
+    intermediate_cast: bool,
+    norm_bf16_gain: bool,
+) -> Tensor:
+    orig_dtype = x.dtype
+    if norm_bf16_gain:
+        fp32 = x.float()
+        normalized = (fp32 * torch.rsqrt(fp32.square().mean(dim=-1, keepdim=True) + 1e-6)).to(orig_dtype)
+        return normalized if norm_weight is None else normalized * norm_weight.to(orig_dtype)
+    weight = norm_weight.float() if norm_weight is not None else None
+    normalized = torch.nn.functional.rms_norm(x.float(), (dim,), weight, eps=1e-6)
+    return normalized.to(orig_dtype) if intermediate_cast else normalized
+
+
 def apply_rotary(
     x: Tensor,
     phases: RotaryPhases,
     *,
+    norm_weight: Tensor | None = None,
+    apply_norm: bool = False,
+    intermediate_cast: bool = True,
+    norm_bf16_gain: bool = False,
     fused: bool = False,
     low_precision: bool = False,
     output_dtype: torch.dtype | None = None,
@@ -310,6 +459,7 @@ def apply_rotary(
     """
     if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.ndim not in (3, 4):
         raise ValueError("RoPE requires an accelerator tensor shaped [T,H,D] or [B,H,T,D]")
+    dim = x.shape[-1]
     tokens = x.shape[0] if x.ndim == 3 else x.shape[2]
     cosine, sine, widths = phases
     if (
@@ -317,14 +467,19 @@ def apply_rotary(
         or cosine.shape != sine.shape
         or cosine.shape[0] not in (1, tokens)
         or cosine.shape[1] != sum(widths) // 2
-        or sum(widths) > x.shape[-1]
+        or sum(widths) > dim
     ):
         raise ValueError("RoPE table shape does not match the token and head dimensions")
     if cosine.device != x.device or sine.device != x.device:
         raise ValueError("RoPE tables and input must share a device")
+    has_norm = apply_norm or norm_weight is not None
+    if norm_weight is not None and (
+        norm_weight.ndim != 1 or norm_weight.shape[0] != dim or norm_weight.device != x.device
+    ):
+        raise ValueError("RMSNorm weight must match the head dimension and device")
     target_dtype = output_dtype or x.dtype
     if add_bias is not None:
-        if add_bias.ndim != 1 or add_bias.shape[0] != x.shape[-1] or add_bias.device != x.device:
+        if add_bias.ndim != 1 or add_bias.shape[0] != dim or add_bias.device != x.device:
             raise ValueError("add_bias must be a 1D tensor matching head_dim on the same device")
         add_bias = add_bias.contiguous()
     if out is not None:
@@ -333,6 +488,14 @@ def apply_rotary(
     if x.device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
+        if has_norm:
+            x = _apply_rms_norm_torch(
+                x,
+                dim,
+                norm_weight,
+                intermediate_cast=intermediate_cast,
+                norm_bf16_gain=norm_bf16_gain,
+            )
         result = vidu_s3.apply_grouped_rotary(
             x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=target_dtype
         )
@@ -343,15 +506,15 @@ def apply_rotary(
             return out
         return result
     block_size = 256
+    use_2d = dim <= 256 and (not has_norm or norm_weight is None or norm_weight.is_contiguous())
     aliases_input = out is not None and out.untyped_storage().data_ptr() == x.untyped_storage().data_ptr()
     safe_inplace = (
         aliases_input
         and out.data_ptr() == x.data_ptr()
         and x.element_size() == out.element_size()
         and x.is_contiguous()
-        and x.shape[-1] > 0
-        and x.shape[-1] <= block_size
-        and block_size % x.shape[-1] == 0
+        and dim > 0
+        and (use_2d or (dim <= block_size and block_size % dim == 0))
     )
     if out is not None and (not aliases_input or safe_inplace):
         output = out
@@ -365,38 +528,90 @@ def apply_rotary(
         w1 = widths[1] if len(widths) == 3 else 0
         w2 = widths[2] if len(widths) == 3 else 0
         bias_ptr = add_bias if add_bias is not None else output
-        with current_omni_platform.device(x.device):
-            _rotate[(triton.cdiv(x.numel(), block_size),)](
-                x,
-                cosine,
-                sine,
-                output,
-                bias_ptr,
-                x.numel(),
-                tokens,
-                x.shape[1],
-                x.shape[-1],
-                xs[0],
-                xs[1],
-                xs[2] if x.ndim == 4 else 0,
-                xs[-1],
-                cs[0],
-                cs[1],
-                ss[0],
-                ss[1],
-                len(widths),
-                w0,
-                w1,
-                w2,
-                x.ndim == 3,
-                cosine.shape[0] == 1,
-                fused,
-                low_precision,
-                add_bias is not None,
-                block_size,
-                num_warps=4,
-                enable_fp_fusion=False,
-            )
+        if use_2d:
+            rows = x.numel() // dim
+            block_d = max(16, triton.next_power_of_2(dim))
+            block_r, warps = (16, 8) if rows >= 65536 and block_d <= 128 else (8, 4)
+            with current_omni_platform.device(x.device):
+                _norm_rotate_2d[(triton.cdiv(rows, block_r),)](
+                    x,
+                    norm_weight if norm_weight is not None else x,
+                    cosine,
+                    sine,
+                    output,
+                    bias_ptr,
+                    rows,
+                    tokens,
+                    x.shape[1],
+                    dim,
+                    xs[0],
+                    xs[1],
+                    xs[2] if x.ndim == 4 else 0,
+                    xs[-1],
+                    cs[0],
+                    cs[1],
+                    ss[0],
+                    ss[1],
+                    len(widths),
+                    w0,
+                    w1,
+                    w2,
+                    x.ndim == 3,
+                    cosine.shape[0] == 1,
+                    has_norm,
+                    norm_weight is not None,
+                    intermediate_cast,
+                    norm_bf16_gain,
+                    fused,
+                    low_precision,
+                    add_bias is not None,
+                    block_r,
+                    block_d,
+                    num_warps=warps,
+                    enable_fp_fusion=False,
+                )
+        else:
+            if has_norm:
+                x = _apply_rms_norm_torch(
+                    x,
+                    dim,
+                    norm_weight,
+                    intermediate_cast=intermediate_cast,
+                    norm_bf16_gain=norm_bf16_gain,
+                )
+                xs = x.stride()
+            with current_omni_platform.device(x.device):
+                _rotate[(triton.cdiv(x.numel(), block_size),)](
+                    x,
+                    cosine,
+                    sine,
+                    output,
+                    bias_ptr,
+                    x.numel(),
+                    tokens,
+                    x.shape[1],
+                    dim,
+                    xs[0],
+                    xs[1],
+                    xs[2] if x.ndim == 4 else 0,
+                    xs[-1],
+                    cs[0],
+                    cs[1],
+                    ss[0],
+                    ss[1],
+                    len(widths),
+                    w0,
+                    w1,
+                    w2,
+                    x.ndim == 3,
+                    cosine.shape[0] == 1,
+                    fused,
+                    low_precision,
+                    add_bias is not None,
+                    block_size,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
     if out is not None and output is not out:
         out.copy_(output)
         return out

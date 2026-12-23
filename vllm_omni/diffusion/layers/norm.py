@@ -86,7 +86,6 @@ class LayerNorm(nn.LayerNorm, CustomOp):
 
 class RMSNorm(CustomOp):
     def __new__(cls, *args, **kwargs) -> CustomOp:
-        # Projection mode requires the built-in arithmetic and TP options.
         if kwargs.get("native_mode") == "projection":
             return nn.Module.__new__(cls)
         return super().__new__(cls, *args, **kwargs)
@@ -110,6 +109,11 @@ class RMSNorm(CustomOp):
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=weight_dtype))
         self.hidden_size = hidden_size
         self.variance_epsilon = eps
+
+    @property
+    def eps(self) -> float:
+        """Expose the same epsilon to callers that normalize sharded projections directly."""
+        return self.variance_epsilon
 
     def dispatch_forward(self) -> Callable:
         forward = super().dispatch_forward()
@@ -208,7 +212,6 @@ class RMSNorm(CustomOp):
             )
             return output, updated_residual
 
-        # Materialize the promoted sum before normalization.
         updated_residual = residual + x
         output = torch_npu.npu_rms_norm(
             updated_residual,

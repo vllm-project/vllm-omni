@@ -62,7 +62,7 @@ def _install_vllm_stubs() -> None:
     distributed = sys.modules["vllm.distributed"]
     distributed.get_tensor_model_parallel_rank = lambda: 0
     distributed.get_tensor_model_parallel_world_size = lambda: 1
-    distributed.get_tp_group = lambda: SimpleNamespace(world_size=1, all_reduce=lambda value: value)
+    setattr(distributed, "get_tp_group", lambda: SimpleNamespace(world_size=1, all_reduce=lambda value: value))
 
     class _SeqAllToAll4D:
         @staticmethod
@@ -221,7 +221,7 @@ def _install_vllm_stubs() -> None:
             super().__init__(dim, eps=eps, elementwise_affine=elementwise_affine)
 
     sys.modules["vllm_omni.diffusion.layers.norm"].LayerNorm = _LayerNorm
-    sys.modules["vllm_omni.diffusion.layers.norm"].RMSNorm = RMSNorm
+    setattr(sys.modules["vllm_omni.diffusion.layers.norm"], "RMSNorm", RMSNorm)
 
     class _Attention(nn.Module):
         def __init__(self, *args, softmax_scale: float, **kwargs) -> None:

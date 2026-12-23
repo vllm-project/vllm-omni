@@ -205,6 +205,18 @@ def test_layernorm_matches_diffusers_fp32layernorm():
 
 
 @pytest.mark.cpu
+def test_rmsnorm_eps_is_read_only_alias():
+    from vllm_omni.diffusion.layers.norm import RMSNorm
+
+    norm = RMSNorm(4, eps=1e-4)
+    assert norm.eps == 1e-4
+    norm.variance_epsilon = 1e-5
+    assert norm.eps == 1e-5
+    with pytest.raises(AttributeError):
+        norm.eps = 0.0
+
+
+@pytest.mark.cpu
 def test_rmsnorm_forward_shape():
     """RMSNorm produces correct output shapes."""
     from vllm_omni.diffusion.layers.norm import RMSNorm
