@@ -36,9 +36,6 @@ stages:
       repetition_penalty: 1.1
       extra_args:
         cfg_alpha: 1.2
-        # Default acoustic-noise seed;
-        # overridden by the request's `seed` if provided.
-        tts_local_seed: 42
     tokenizer_mode: mistral
     config_format: mistral
     load_format: mistral
