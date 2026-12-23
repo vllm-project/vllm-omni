@@ -198,6 +198,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`GLM/GLM-Image-B200.md`](./GLM/GLM-Image-B200.md) | Online text-to-image generation and reference-image editing | 1x NVIDIA B200 (180 GB HBM3e) |
 | [`JD/JoyAI-VL-Interaction.md`](./JD/JoyAI-VL-Interaction.md) | Real-time streaming video-language interaction (proactive speak/silence/delegate) | 1x GPU 80GB+ |
 | [`JD/JoyAI-VL-Interaction-RTX-PRO-6000.md`](./JD/JoyAI-VL-Interaction-RTX-PRO-6000.md) | JoyAI-VL-Interaction visual duplex profile | 1x RTX PRO 6000 Blackwell Max-Q 96GB (measured) |
+| [`Zyphra/Zonos3-Small-H100.md`](./Zyphra/Zonos3-Small-H100.md) | Streaming TTS, voice cloning, sound generation and continuation, ASR, translation, captioning and chat (requires ZONOS3-Small support) | 1x H100 80 GB (INT8 MoE) / 2x H100 80 GB (BF16) |
 
 Keep one accelerator model or platform per recipe file. Add a separately
 suffixed recipe and table row for another GPU, ROCm accelerator, or NPU.
