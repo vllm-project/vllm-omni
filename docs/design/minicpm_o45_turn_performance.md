@@ -327,7 +327,10 @@ gets the codes it has not been sent yet.
 After a block is appended the request buffer holds only the newest condition,
 so a recompute preemption could not rebuild the earlier blocks. The Talker
 stage declares `recompute_preemption="fail"` and a preempted request ends with
-an error.
+an error. A paused Talker keeps its KV between blocks, so on CUDA the profile
+runs at most 16 Talker requests: the 4 GiB Talker KV pool holds 17 full
+4096-token contexts. More requests than that wait for a slot. Raise
+`max_num_seqs` and `kv_cache_memory_bytes` together.
 
 The Talker context only grows within the request, so the bridge bounds it: each
 open block counts its condition, a cap of 20 codes per reply token (0.8 s of
@@ -338,9 +341,11 @@ context then ends with truncated audio, as a whole-reply condition does.
 
 This applies to streaming chat completions with audio output. The Thinker then
 reports DELTA outputs, and the orchestrator forwards each one to a bridge that
-sets `accepts_partial_source_outputs`. Non-streaming requests keep the
-whole-reply handoff. Audio differs from the default profile, since each block
-is conditioned on part of the reply, as in the reference streaming path.
+sets `accepts_partial_source_outputs`. Non-streaming and streaming-input
+requests keep the whole-reply handoff. Audio differs from the default profile,
+since each block is conditioned on part of the reply, as in the reference
+streaming path. The Talker entry of `return_stage_metrics` covers only the last
+block of a chunked reply.
 
 ## Thinker speculative decoding
 

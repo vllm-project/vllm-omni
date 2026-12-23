@@ -1832,10 +1832,14 @@ def llm2tts_chunked(
     the last condition, closed with <text_eos><audio_bos>, as in HF
     ``streaming_generate``. The Talker keeps one resumable request: it stops at
     each block's EOS and continues from its KV cache on the next block. The
-    Talker's ``target_model_config`` sizes the blocks to its context.
+    Talker's ``target_model_config`` sizes the blocks to its context. A
+    streaming-input request, whose every input segment finishes a reply, goes
+    through ``llm2tts``.
     """
     if not source_outputs:
         raise ValueError("source_outputs cannot be empty")
+    if getattr(_streaming_context, "enabled", False):
+        return llm2tts(source_outputs, prompt, requires_multimodal_data, _streaming_context)
     bridge_states = getattr(_streaming_context, "bridge_states", None)
     if not isinstance(bridge_states, dict):
         if all(getattr(llm_output, "finished", False) for llm_output in source_outputs):

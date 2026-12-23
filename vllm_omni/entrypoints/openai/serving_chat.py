@@ -1887,7 +1887,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 final_output_type = omni_res.final_output_type
                 res = omni_res
                 if final_output_type not in first_iteration_dict:
-                    logger.warning(f"final output type: {final_output_type} is not needed by the request")
+                    logger.warning_once("final output type: %s is not needed by the request", final_output_type)
                     continue
 
                 # Track which modalities have actually appeared in the stream.

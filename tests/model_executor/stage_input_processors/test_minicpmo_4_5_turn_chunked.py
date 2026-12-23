@@ -266,6 +266,18 @@ def test_without_request_state_whole_replies_go_through_llm2tts() -> None:
     assert "turn_chunk" not in chunked[0]["model_intermediate_buffer"]["meta"]
 
 
+def test_each_streaming_input_segment_hands_over_its_own_whole_reply() -> None:
+    context = SimpleNamespace(bridge_states={}, enabled=True)
+    for reply in (list(range(100, 123)), list(range(200, 212))):
+        thinker = _Thinker([5, TTS_BOS])
+        for token_id in [*reply, TTS_EOS]:
+            thinker.step([token_id])
+        (tts_input,) = llm2tts_chunked([thinker.snapshot(finished=True, consolidated=True)], None, False, context)
+        ids, _, meta = _handoff(tts_input)
+        assert ids == reply
+        assert "turn_chunk" not in meta
+
+
 def test_native_duplex_output_is_rejected() -> None:
     thinker = _Thinker([TTS_BOS])
     output = thinker.step([100], finished=True)
