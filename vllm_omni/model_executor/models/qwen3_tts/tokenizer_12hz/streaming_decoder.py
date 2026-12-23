@@ -918,7 +918,7 @@ class StreamingDecodeGraphs:
             sd(codes, slots, pos, initial=initial)
             current_omni_platform.synchronize()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=pool):
+            with current_omni_platform.guarded_graph_capture(graph, pool=pool):
                 out = sd(codes, slots, pos, initial=initial)
             self.graphs[bsz] = (graph, codes, slots, pos, out)
         self.sizes = sorted(self.graphs)

@@ -28,6 +28,8 @@ from vllm.logger import init_logger
 from vllm.model_executor.model_loader import DefaultModelLoader
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 
+from vllm_omni.platforms import current_omni_platform
+
 from .tokenizer_12hz.configuration_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Config
 from .tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import Qwen3TTSTokenizerV2Decoder
 
@@ -94,7 +96,7 @@ class Qwen3TTSFirstFrameDecoder(nn.Module):
             torch.accelerator.synchronize(device)
             graph = CUDAGraph()
             # A separate pool prevents overlap with Talker/MTP graph allocations.
-            with torch.cuda.graph(graph, pool=torch.cuda.graph_pool_handle()):
+            with current_omni_platform.guarded_graph_capture(graph, pool=torch.cuda.graph_pool_handle()):
                 static_output = self._decode_single_frame(static_input)
             self._graphs[batch_size] = (graph, static_input, static_output)
         logger.info("Captured Talker first-frame decoder graphs for batch sizes %s", sorted(self._graphs))

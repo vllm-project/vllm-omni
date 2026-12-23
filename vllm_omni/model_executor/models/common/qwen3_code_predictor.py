@@ -1283,7 +1283,7 @@ class CodePredictorWrapper(nn.Module):
                     pos_ids = self._bucket_pos_ids[bsz]
 
                     g = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(g, pool=pool):
+                    with current_omni_platform.guarded_graph_capture(g, pool=pool):
                         static_output = self._compiled_model_fwd(static_input, pos_ids)
 
                     self._device_graphs[bsz] = (g, static_output)
@@ -1294,7 +1294,7 @@ class CodePredictorWrapper(nn.Module):
                         pos_ids = self._bucket_pos_ids[(bsz, seq_len)]
 
                         g = torch.cuda.CUDAGraph()
-                        with torch.cuda.graph(g, pool=pool):
+                        with current_omni_platform.guarded_graph_capture(g, pool=pool):
                             static_output = self._compiled_model_fwd(static_input, pos_ids)
 
                         self._device_graphs[(bsz, seq_len)] = (g, static_output)
@@ -1311,7 +1311,7 @@ class CodePredictorWrapper(nn.Module):
                 pos_ids = self._bucket_pos_ids[bsz]
 
                 g = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(g, pool=pool):
+                with current_omni_platform.guarded_graph_capture(g, pool=pool):
                     static_output = self._compiled_model_fwd(static_input, pos_ids)
 
                 self._device_graphs[bsz] = (g, static_output)

@@ -80,7 +80,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `shellcheck` | `*.sh` quoting / undefined vars | runs |
 | `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | runs |
 | `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API, and new top-level vendor imports in shared models | runs |
-| `check-forbidden-api` | CUDA portability and new violations of shared config, Connector and Attention API constraints | runs |
+| `check-forbidden-api` | CUDA portability, unguarded device graph captures and new violations of shared config, Connector and Attention API constraints | runs |
 | `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and JSON syntax | runs |
 | `check-added-large-files` | Files over 4096 KiB | runs |
 | `check-security` | Private key material via the upstream `detect-private-key` hook | runs |
@@ -109,6 +109,15 @@ The API hook also checks new calls at specific shared entry points. Pass
 `trust_remote_code` from the caller in the config factory, construct connectors
 through `OmniConnectorFactory` in shared KV and chunk paths, and use
 `get_attn_backend_for_role` for backend selection in the shared attention layer.
+
+The API hook also rejects new `torch.cuda.graph(...)`, `torch.xpu.graph(...)`
+and `capture_begin(...)` calls under `vllm_omni/` that leave automatic garbage
+collection running, outside the platform adapters. Capture through
+`current_omni_platform.guarded_graph_capture(graph, ...)`, which takes the same
+`pool`, `stream` and `capture_error_mode` options. Code that needs
+`capture_begin` directly can call it inside `with pause_gc_during_capture():`.
+Existing calls are counted per file against the Git baseline. The check matches
+these spellings only, so captures through an alias of the graph API are not seen.
 
 The API hook also flags direct writes to the caller's `hf_config` in the
 shared pipeline resolver and its config factory entry points. Make a local

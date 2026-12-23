@@ -466,6 +466,65 @@ def test_forbidden_api_architecture_policy(tmp_path, monkeypatch, path, source, 
         assert expected in result.stdout
 
 
+def _run_graph_capture_check(
+    monkeypatch, cwd: Path, path: Path, *, full_scan: bool
+) -> subprocess.CompletedProcess[str]:
+    for name in ("PRE_COMMIT_FROM_REF", "PRE_COMMIT_TO_REF"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "1" if full_scan else "0")
+    checker = REPO_ROOT / "tools/pre_commit/check_forbidden_api.py"
+    return subprocess.run(
+        [sys.executable, str(checker), path.as_posix()], cwd=cwd, capture_output=True, text=True, check=False
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "source", "expected"),
+    [
+        ("vllm_omni/model_executor/models/new_model/graph.py", "with torch.cuda.graph(g, pool=pool): pass", 1),
+        ("vllm_omni/diffusion/new_graph.py", "with torch.cuda.graph(g): pass", 1),
+        ("vllm_omni/worker/new_graph.py", "with torch.xpu.graph(g): pass", 1),
+        ("vllm_omni/worker/new_graph.py", "g.capture_begin(pool=pool)", 1),
+        ("vllm_omni/worker/new_graph.py", "with current_omni_platform.guarded_graph_capture(g): pass", 0),
+        ("vllm_omni/worker/new_graph.py", "with pause_gc_during_capture(), torch.cuda.graph(g): pass", 0),
+        ("vllm_omni/worker/new_graph.py", "with pause_gc_during_capture():\n    g.capture_begin()", 0),
+        ("vllm_omni/worker/new_graph.py", "with torch.cuda.graph(g), pause_gc_during_capture(): pass", 1),
+        ("vllm_omni/worker/new_graph.py", "with pause_gc_during_capture(): pass\ng.capture_begin()", 1),
+        ("vllm_omni/worker/new_graph.py", "# torch.cuda.graph(g)\ntext = 'torch.cuda.graph(g)'", 0),
+        ("vllm_omni/platforms/new/platform.py", "with torch.cuda.graph(g): pass", 0),
+        ("tests/worker/test_new_graph.py", "with torch.cuda.graph(g): pass", 0),
+    ],
+)
+def test_unguarded_graph_capture_is_rejected(tmp_path, monkeypatch, path, source, expected):
+    fixture = tmp_path / path
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text(source + "\n", encoding="utf-8")
+
+    result = _run_graph_capture_check(monkeypatch, tmp_path, Path(path), full_scan=True)
+
+    assert result.returncode == expected, result.stderr
+    assert ("guarded_graph_capture" in result.stdout) == bool(expected)
+
+
+def test_existing_unguarded_graph_capture_is_grandfathered_by_count(tmp_path, monkeypatch):
+    path = Path("vllm_omni/model_executor/models/example/graph.py")
+    fixture = tmp_path / path
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text("with torch.cuda.graph(g): pass\n", encoding="utf-8")
+    git = ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "-c", "commit.gpgsign=false"]
+    for command in (["init", "-q"], ["add", "."], ["commit", "-qm", "Baseline"]):
+        subprocess.run([*git, *command], cwd=tmp_path, check=True)
+
+    edited = "import torch\n\nwith torch.cuda.graph(g, pool=pool, stream=stream): pass\n"
+    fixture.write_text(edited, encoding="utf-8")
+    assert _run_graph_capture_check(monkeypatch, tmp_path, path, full_scan=False).returncode == 0
+
+    fixture.write_text(edited + "with torch.cuda.graph(other): pass\n", encoding="utf-8")
+    result = _run_graph_capture_check(monkeypatch, tmp_path, path, full_scan=False)
+    assert result.returncode == 1, result.stderr
+    assert result.stdout.startswith(f"{path.as_posix()}:4: ")
+
+
 @pytest.mark.parametrize(
     ("filename", "group", "command", "expected"),
     [

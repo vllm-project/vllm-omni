@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from typing import Any
 
 import torch
 from vllm.config import VllmConfig
@@ -105,18 +107,35 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     def synchronize(cls) -> None:
         torch.xpu.synchronize()
 
+    @classmethod
+    @contextmanager
+    def guarded_graph_capture(
+        cls,
+        graph: torch.xpu.XPUGraph,
+        *,
+        pool: Any = None,
+        stream: torch.xpu.Stream | None = None,
+        capture_error_mode: str = "global",
+    ) -> Iterator[None]:
+        """Capture the ``with`` body into ``graph`` with automatic GC paused.
+
+        Ignores ``capture_error_mode``, which torch.xpu.graph does not have, and
+        ``pool``: each graph gets a private pool, because on torch 2.14+xpu,
+        capturing into a shared pool after another graph in it was freed hits an
+        XPUCachingAllocator assert.
+        """
+        with pause_gc_during_capture(), torch.xpu.graph(graph, stream=stream):
+            yield
+
     def capture_graph(
         self, capture: Callable[[], None], generators: Sequence[torch.Generator] = ()
     ) -> torch.xpu.XPUGraph | None:
-        # torch.xpu.graph has no capture_error_mode. Each graph also gets a
-        # private pool: on torch 2.14+xpu, capturing into a shared pool after
-        # another graph in it was freed hits an XPUCachingAllocator assert.
         if not supports_xpu_graph():
             return None
         graph = torch.xpu.XPUGraph()
         for generator in generators:
             graph.register_generator_state(generator)
-        with pause_gc_during_capture(), torch.xpu.graph(graph):
+        with self.guarded_graph_capture(graph):
             capture()
         return graph
 

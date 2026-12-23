@@ -112,6 +112,41 @@ def scan_file(path: str) -> int:
     return 0
 
 
+def _unguarded_graph_captures(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
+    """Yield captures that leave automatic GC running.
+
+    They share one fingerprint, so the baseline is a count per file: existing
+    calls can be edited or moved within the file, but not added to.
+    """
+    tree = ast.parse(source, filename=path)
+    guarded: set[ast.AST] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.With):
+            continue
+        for index, item in enumerate(node.items):
+            match item.context_expr:
+                case ast.Call(func=ast.Name(id=name) | ast.Attribute(attr=name)) if name == "pause_gc_during_capture":
+                    for covered in (*node.items[index + 1 :], *node.body):
+                        guarded.update(ast.walk(covered))
+
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(func=ast.Attribute(value=ast.Attribute(attr="cuda" | "xpu"), attr="graph")):
+                pass
+            case ast.Call(func=ast.Attribute(attr="capture_begin")):
+                pass
+            case _:
+                continue
+        if node in guarded:
+            continue
+        yield (
+            node.lineno,
+            "unguarded graph capture",
+            "Use current_omni_platform.guarded_graph_capture(graph, ...), or capture inside "
+            "`with pause_gc_during_capture():`, to keep automatic GC out of the capture.",
+        )
+
+
 def _shared_model_findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
     tree = ast.parse(source, filename=path)
     for node in ast.walk(tree):
@@ -196,6 +231,10 @@ def main():
     for path in cuda_paths:
         returncode |= scan_file(path)
     returncode |= check_shared_models(cuda_paths, _shared_model_findings)
+    returncode |= check_new_findings(
+        (path for path in paths if path.startswith("vllm_omni/") and not path.startswith(tuple(ALLOWED_PREFIXES))),
+        _unguarded_graph_captures,
+    )
     return returncode | check_new_findings(
         (path for path in paths if path in _ARCHITECTURE_PATHS), _architecture_findings
     )

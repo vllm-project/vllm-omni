@@ -58,6 +58,13 @@ Diffusion attention implementations dispatch external platforms to
 `forward_oot` the same way. Only `SDPAImpl` provides it so far; resolution
 rejects an explicitly selected backend whose implementation does not.
 
+Models capture device graphs through the platform so that automatic garbage
+collection cannot free another graph mid-capture. `capture_graph(callable)`
+records into the shared pool and returns `None` where capture is unsupported.
+`guarded_graph_capture(graph, pool=, stream=, capture_error_mode=)` wraps a
+`with` block for models that own those objects. NPU has no override yet. On XPU
+it ignores `pool` and `capture_error_mode`: every graph gets a private pool.
+
 ## Candidate invariants
 
 ### PLATFORM-INV-001: Capabilities are explicit
