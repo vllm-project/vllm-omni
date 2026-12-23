@@ -1710,6 +1710,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             update,
             segment_output_ids=segment_output_ids,
             completed_terminator=completed_terminator,
+            defer_up_to=self._deferrable_length(scheduler, request, update),
         )
         if (
             replay_enabled
@@ -1719,6 +1720,13 @@ class MiniCPMO45SchedulerWindowPolicy:
             duplex["open_input_start"] = start
         if replaced:
             return len(update.prompt_token_ids)
+        return None
+
+    def _deferrable_length(self, scheduler: OmniARScheduler, request: Request, update: StreamingUpdate) -> int:
+        """The longest prompt whose trim may wait until after the answer; 0 trims before it."""
+        return 0
+
+    def apply_deferred_trim(self, request: Request) -> tuple[int, int] | None:
         return None
 
     def release_session(self, session_id: str) -> None:

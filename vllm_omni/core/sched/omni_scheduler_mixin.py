@@ -479,6 +479,12 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         )
         session.arrival_time = update.arrival_time
         session.sampling_params = update.sampling_params
+        self._resume_parked_session(session)
+        if self.collect_stats:
+            session.record_event(EngineCoreEventType.QUEUED)
+
+    def _resume_parked_session(self, session: Request) -> None:
+        """Send a session that waited for input back to admission."""
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
@@ -486,8 +492,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         if session in self.kv_holding_waiting:
             self.kv_holding_waiting.remove_requests((session,))
             self._enqueue_waiting_request(session)
-        if self.collect_stats:
-            session.record_event(EngineCoreEventType.QUEUED)
 
     def _replace_streaming_session(self, session: Request, update: StreamingUpdate) -> None:
         """Replace a downstream stage's placeholder with its next payload."""

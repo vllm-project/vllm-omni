@@ -414,7 +414,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         state_of_request: Callable[[str], _MiniCPMO45Stage0SessionState | None],
         live_state_of_session: Callable[[str], _MiniCPMO45Stage0SessionState | None],
     ) -> None:
-        """Follow the scheduler's barge-in carry decisions for this step, in order.
+        """Follow the scheduler's window decisions for this step, in order: barge-in carries, and trims after an answer.
 
         A managed session keeps its accepted input rows, native sampler history
         and the completed part of its open unit before the runner frees the old
@@ -431,6 +431,10 @@ class MiniCPMO45Stage0DuplexRuntime:
             if op == "restore":
                 if (record := self._replay_windows.get(operation.source_request_id)) is not None:
                     self._replay_windows[request_id] = record
+                continue
+            if op == "trim":
+                if (state := state_of_request(request_id)) is not None:
+                    self._trim_parked_window(state, operation.plan)
                 continue
             if op == "keep":
                 state = state_of_request(request_id)
@@ -509,6 +513,40 @@ class MiniCPMO45Stage0DuplexRuntime:
                     live.carried_window_units = kept.unpack() if live.window_enabled else []
                 else:
                     self._handed_window_units[session_id] = (request_id, kept)
+
+    def _trim_parked_window(self, state: _MiniCPMO45Stage0SessionState, plan: dict[str, Any]) -> None:
+        """Drop a parked session's oldest units and cache the embeddings of every row its rebuild recomputes.
+
+        A barge-in cuts the open unit from its own replay record, so that record moves with the unit. When the plan
+        does not match the worker's units, the session's rebuild reports the error and other sessions go on.
+        """
+        import torch
+
+        drop = plan["drop_units"]
+        evicted = sum(len(unit.token_ids) for unit in state.window_units[:drop])
+        try:
+            embeds, token_ids = self._window_replacement_parts(state, plan)
+        except RuntimeError as exc:
+            logger.error("MiniCPM-o Stage-0 rebuild for session %s failed: %s", state.session_id, exc)
+            state.prepared_result = {**state.prepared_result, "success": False, "request_error": str(exc)}
+            return
+        state.prepared_inputs_embeds = torch.cat([self._as_2d_tensor(embed) for embed in embeds], dim=0)
+        state.prepared_input_token_ids = token_ids
+        state.prepared_result = {
+            **state.prepared_result,
+            "num_input_tokens": len(token_ids),
+            "stage0_window_replaced": False,
+        }
+        seq = state.prepared_append_identity[1]
+        if (record := state.replay_inputs.get(seq)) is not None:
+            closed, start, *rest = record
+            state.replay_inputs[seq] = (closed[drop:], start - evicted, *rest)
+        logger.info(
+            "MiniCPM-o Stage-0 window replaced after the answer: mode=basic drop_units=%s tokens=%s seq=%s",
+            drop,
+            len(token_ids),
+            seq,
+        )
 
     def release_session_window(self, session_id: str) -> None:
         from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import duplex_stage0_session_id

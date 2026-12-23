@@ -541,6 +541,7 @@ def prepare_stage0_window(
     *,
     segment_output_ids: list[int],
     completed_terminator: int | None = None,
+    defer_up_to: int = 0,
 ) -> bool:
     """Plan an official-style MiniCPM Stage-0 window at unit boundaries.
 
@@ -550,7 +551,11 @@ def prepare_stage0_window(
     replacement when a watermark fires.  The worker rebuilds matching
     embeddings from its unit history, which recomputes RoPE at the new
     contiguous positions.
+
+    A basic trim is only marked as due while the untrimmed prompt is at most
+    ``defer_up_to`` tokens long.
     """
+    session._minicpmo45_trim_due = False
     info = getattr(update, "model_intermediate_buffer", None)
     if not isinstance(info, dict):
         return False
@@ -657,6 +662,9 @@ def prepare_stage0_window(
         if eviction is None:
             return False
         drop_count, dropped_len = eviction
+        if drop_count and not carried_units and projected_len <= defer_up_to:
+            session._minicpmo45_trim_due = True
+            drop_count = dropped_len = 0
     elif mode == "context":
         try:
             max_units = int(window.get("context_max_units", 24))

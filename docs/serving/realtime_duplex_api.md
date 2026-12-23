@@ -654,8 +654,10 @@ field, e.g. `create_duplex_session_config(ref_audio=..., temperature=0.6)`.
 MiniCPM-o 4.5 uses `sliding_window_mode: "basic"` by default for the Thinker
 (Stage 0). When the projected context exceeds `basic_window_high_tokens`
 (8000), the window drops the oldest units, including the model's own output
-in them, targeting `basic_window_low_tokens` (6000). The system/reference-audio
-prefix is kept. Dropped input and earlier replies are no longer directly
+in them, targeting `basic_window_low_tokens` (6000). When the kept part has to
+be recomputed, the unit that exceeded the limit is answered first, with the
+longer context, and the trim follows right after that answer. The
+system/reference-audio prefix is kept. Dropped input and earlier replies are no longer directly
 available to the Thinker. The retained time span depends on the input and
 generated speech; these limits are token counts, not a fixed number of seconds.
 
@@ -2199,7 +2201,8 @@ every response bound to it ended (a draining TTS response included) and every
 chunk was handled. A cancelled turn (barge-in, session close) never becomes final,
 and spans that arrive after a turn is final are counted in `late_spans` instead of
 changing it. A chunk's `done_ns` is the end of its last stage span: the wait for
-the next input is not engine time. Given the snapshot's `stages`, the helper also
+the next input is not engine time, and neither is a Stage 0 context trim that
+runs after the answer. Given the snapshot's `stages`, the helper also
 withholds numbers for a turn that emitted audio but has no spans from some stage
 (`missing_stage_ids`). The server still answers while the session closes. Times are
 comparable only when every stage runs on the API server's
