@@ -1951,10 +1951,15 @@ vllm serve MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb65
   (video) and 3 (audio), with the release's re-noising sampler, its three noise streams (`seed`, `seed + 1`,
   `seed + 7919`) and its conditioning numerics. `num_inference_steps` (6), `flow_shift` (12) and
   `audio_flow_shift` (3) may be sent or omitted; other values, `sampler`, custom `sigmas` or `timesteps`,
-  `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, timeline guides, control,
-  latent-mask editing (a `source_video` or `source_audio`, whatever its mask), `audio_mode=lock_source`,
-  `long_video_mode=continuation`, `continue_from` and `continue_into` are refused.
-  A request with `long_video: true` must also send `long_video_mode: full`.
+  `num_outputs_per_prompt` above 1, `quality=high`, `keep_steps`, `latent_refine`, request timeline guides,
+  control, latent-mask editing (a `source_video` or `source_audio`, whatever its mask), `audio_mode=lock_source`
+  and `long_video_mode=continuation` are refused. A request with `long_video: true` must also send
+  `long_video_mode: full`.
+- `continue_from` and `continue_into` chains run under the same sampler. They carry their prefix and suffix as
+  internal timeline guides, and the rows that `continuation_pin` and `continue_into` hold are replaced in every
+  step's x0 before re-noising. `continue_from` runs in request and step execution; `continue_into` needs request
+  execution, as on every H3 server (`--step-execution` refuses it). A continued clip can cut to a new shot at its
+  first new frame, most often when `continue_into` regenerates a clip.
 - `ref2va/` requires `--task-type ref2va` and encodes references in the diffusion stage, so a separate encoder
   stage (`text_encoder: false` or `vae_encoder: false`) is refused. The `fl2va/` adapter is refused at startup.
   Leave `--cache-backend` at `none`, and set neither `--lora-scale` nor a `latent_refine` default in
