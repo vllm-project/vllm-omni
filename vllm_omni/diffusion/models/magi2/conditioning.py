@@ -313,6 +313,115 @@ class Magi2Qwen35TextEncoder(nn.Module):
 
     forward = encode
 
+    # ---- OPT20-A2: 文本编码器跨卡层并行（PP）------------------------------
+    # 来自 native magi2-a5-hsl-20261116 的移植。Qwen3.5 encoder 按层切到组内
+    # 每张卡，每卡只驻 effective_layers/P 层，编码由整组接力完成；DiT 不再为
+    # 腾出 27B 编码器空间而换页。
+    #
+    # 关键事实：``encode()`` 取 ``hidden_states[-(skip_layer+1)]``，而
+    # ``capture_outputs`` 的 ``tie_last_hidden_states=True`` 会把
+    # ``hidden_states[-1]`` 覆盖成 norm 之后的 ``last_hidden_state``，因此
+    # ``[-(skip_layer+1)]`` 实际是倒数第 skip_layer+1 个 decoder 层输出，最后
+    # ``skip_layer`` 层与 final norm 不影响结果，可以整段省掉。每层数学不变。
+
+    def effective_layers(self) -> int:
+        """Number of layers that feed the returned hidden state."""
+        total = int(self.text_model.config.num_hidden_layers)
+        if self.skip_layer <= 0:
+            return total
+        return max(1, total - self.skip_layer)
+
+    def shard_layers(self, num_stages: int, stage: int) -> tuple[int, int]:
+        """Keep only this stage's layers; replace the rest with parameterless Identity.
+
+        ``len(layers)`` is preserved so ``config.layer_types[i]`` indices stay
+        valid.  Non-zero stages drop ``embed_tokens`` (the hidden state arrives
+        from the previous stage); every stage drops ``norm`` because
+        ``hidden_states[-(skip_layer+1)]`` precedes the final norm.
+        """
+        n = self.effective_layers()
+        base, rem = divmod(n, num_stages)
+        bounds: list[tuple[int, int]] = []
+        start = 0
+        for r in range(num_stages):
+            size = base + (1 if r < rem else 0)
+            bounds.append((start, start + size))
+            start += size
+        lo, hi = bounds[stage]
+
+        layers = self.text_model.layers
+        for i in range(len(layers)):
+            if not (lo <= i < hi):
+                layers[i] = nn.Identity()
+        if stage != 0:
+            self.text_model.embed_tokens = nn.Identity()
+        self.text_model.norm = nn.Identity()
+        self._pp_bounds = (lo, hi)
+        return lo, hi
+
+    def tokenize_prompt(self, prompt: str) -> tuple[torch.Tensor, torch.Tensor]:
+        inputs = self._tokenize(prompt)
+        return inputs["input_ids"], inputs["attention_mask"]
+
+    @torch.inference_mode()
+    def stage_forward(
+        self,
+        hidden: torch.Tensor | None,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        *,
+        lo: int,
+        hi: int,
+        device: str | torch.device,
+    ) -> torch.Tensor:
+        """Run this stage's ``[lo, hi)`` layers.
+
+        ``hidden`` is ``None`` only for stage 0 (starts from ``embed_tokens``);
+        other stages receive the hidden state relayed from the previous stage.
+        Mask and position-embedding construction matches
+        ``Qwen3_5TextModel.forward`` line by line.
+        """
+        from transformers.masking_utils import (
+            create_causal_mask,
+            create_recurrent_attention_mask,
+        )
+
+        model = self.text_model
+        cfg = model.config
+        input_ids = input_ids.to(device)
+        attention_mask = attention_mask.to(device)
+        if hidden is None:
+            hidden = model.embed_tokens(input_ids)
+
+        position_ids = torch.arange(hidden.shape[1], device=hidden.device)
+        position_ids = position_ids.view(1, 1, -1).expand(4, hidden.shape[0], -1)
+        text_position_ids = position_ids[0]
+        mask_kwargs = {
+            "config": cfg,
+            "inputs_embeds": hidden,
+            "attention_mask": attention_mask,
+            "past_key_values": None,
+            "position_ids": text_position_ids,
+        }
+        masks = {
+            "full_attention": create_causal_mask(**mask_kwargs),
+            "linear_attention": create_recurrent_attention_mask(**mask_kwargs),
+        }
+        position_embeddings = model.rotary_emb(hidden, position_ids[1:])
+        for i in range(lo, hi):
+            layer = model.layers[i]
+            if isinstance(layer, nn.Identity):
+                continue
+            hidden = layer(
+                hidden,
+                position_embeddings=position_embeddings,
+                attention_mask=masks[cfg.layer_types[i]],
+                position_ids=text_position_ids,
+                past_key_values=None,
+                use_cache=False,
+            )
+        return hidden
+
 
 __all__ = [
     "Magi2Qwen35TextEncoder",

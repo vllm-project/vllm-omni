@@ -72,6 +72,38 @@ def get_magi2_ulysses_group() -> Magi2ParallelGroup:
     )
 
 
+def _magi2_group_ranks(group: Magi2ParallelGroup) -> list[int]:
+    if group.group is not None:
+        return list(dist.get_process_group_ranks(group.group))
+    if group.world_size != 1:
+        raise ValueError("A multi-rank MAGI-2 group requires a process group")
+    return [dist.get_rank() if dist.is_available() and dist.is_initialized() else 0]
+
+
+def get_magi2_ep_split_indices(
+    ep_group: Magi2ParallelGroup,
+    sp_group: Magi2ParallelGroup,
+) -> tuple[int, ...] | None:
+    """Map EP rank order into SP sequence-shard index order without a collective.
+
+    Returns ``None`` when TP replicates each SP token shard (the legacy
+    layout), so callers keep their collective fallback.
+    """
+
+    if ep_group.replicated_sequence:
+        return None
+    if ep_group.group is None or sp_group.group is None:
+        if ep_group.world_size == 1 and sp_group.world_size == 1:
+            return (0,)
+        return None
+    ep_ranks = _magi2_group_ranks(ep_group)
+    sp_ranks = _magi2_group_ranks(sp_group)
+    try:
+        return tuple(sp_ranks.index(rank) for rank in ep_ranks)
+    except ValueError as exc:
+        raise ValueError("MAGI-2 head-EP group must be contained in its SP group") from exc
+
+
 def get_magi2_ep_group() -> Magi2ParallelGroup:
     """Return the process group used for MAGI's MoE-head parallelism.
 

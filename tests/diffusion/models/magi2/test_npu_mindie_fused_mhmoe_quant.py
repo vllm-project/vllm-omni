@@ -1,0 +1,573 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+"""CPU unit tests for T6 (S06/S07) vLLM-Omni MHMoE mixed-quant adaptation."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+MAGI2_DIR = REPO_ROOT / "vllm_omni" / "diffusion" / "models" / "magi2"
+ADAPTER_PATH = MAGI2_DIR / "layers" / "npu" / "mindie_fused_mhmoe.py"
+QUANT_PATH = MAGI2_DIR / "mhmoe_quant.py"
+
+
+def _load_adapter_module():
+    spec = importlib.util.spec_from_file_location("magi2_mindie_fused_mhmoe_quant_under_test", ADAPTER_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+adapter_mod = _load_adapter_module()
+
+
+def _quant_spec_dict(mode="offline", fallback=False):
+    routed = {
+        "algo": "w4a4_mxfp4",
+        "mode": mode,
+        "weight_dtype": "e2m1",
+        "scale_dtype": "e8m0",
+        "group_size": 32,
+        "clip": 7.25,
+    }
+    shared = {
+        "algo": "w8a8_mxfp8",
+        "mode": mode,
+        "weight_dtype": "e4m3fn",
+        "scale_dtype": "e8m0",
+        "group_size": 32,
+        "clip": None,
+    }
+    return {
+        "routed": routed,
+        "shared": dict(shared),
+        "modality": dict(shared),
+        "allow_quant_fallback": fallback,
+    }
+
+
+def _meta(shape, dtype=torch.uint8):
+    return torch.empty(shape, dtype=dtype, device="meta")
+
+
+def _meta_quant_buffers(rows=24):
+    return {
+        "w_gate_q": _meta((rows, 1280, 128)),
+        "w_gate_scale": _meta((rows, 1280, 8)),
+        "w_up_q": _meta((rows, 1280, 128)),
+        "w_up_scale": _meta((rows, 1280, 8)),
+        "w_down_q": _meta((rows, 256, 640)),
+        "w_down_scale": _meta((rows, 256, 40)),
+        "w_shared_fc1_q": _meta((4, 2560, 3072)),
+        "w_shared_fc1_scale": _meta((4, 2560, 96)),
+        "w_shared_fc2_q": _meta((4, 3072, 1280)),
+        "w_shared_fc2_scale": _meta((4, 3072, 40)),
+    }
+
+
+def _meta_full_layer_quant():
+    meta_bf16 = {"dtype": torch.bfloat16, "device": "meta"}
+
+    def _linear():
+        return SimpleNamespace(
+            weight=torch.empty(3072, 3072, **meta_bf16),
+            bias=None,
+            tp_group=SimpleNamespace(world_size=1),
+        )
+
+    return SimpleNamespace(
+        split_linear=_linear(),
+        merge_linear=_linear(),
+        shared_expert_fc1=None,
+        shared_expert_fc2=None,
+        modality_specific_shared_expert_fc1=None,
+        modality_specific_shared_expert_fc2=None,
+    )
+
+
+def _make_quant_layer(*, mode="offline", rows=24, with_buffers=True, with_bf16=False):
+    """Minimal layer stub for the quantized adapter (meta tensors only)."""
+
+    if with_bf16:
+        w_gate = _meta((rows, 256, 1280), torch.bfloat16)
+        w_up = _meta((rows, 256, 1280), torch.bfloat16)
+        w_down = _meta((rows, 1280, 256), torch.bfloat16)
+    else:
+        w_gate = w_up = w_down = None
+    layer = SimpleNamespace(
+        config=SimpleNamespace(
+            hidden_size=3072,
+            num_heads=12,
+            num_experts=rows // 12,
+            top_k=1,
+            expert_intermediate_size=1280,
+            params_dtype=torch.bfloat16,
+            score_func="sigmoid",
+            route_norm=True,
+            route_scale=4.9,
+            head_parallel_size=1,
+        ),
+        num_heads=12,
+        num_experts=rows // 12,
+        top_k=1,
+        d_head=256,
+        d_expert=1280,
+        layer_id=5,
+        weight_shard_enabled=False,
+        W_gate=w_gate,
+        W_up=w_up,
+        W_down=w_down,
+        gate=_meta((rows, 256), torch.float32),
+        router=SimpleNamespace(
+            expert_bias=_meta((rows,), torch.float32),
+            expert_bias_ema=_meta((rows,), torch.float32),
+        ),
+        full_layer=_meta_full_layer_quant(),
+    )
+    if with_buffers:
+        for key, tensor in _meta_quant_buffers(rows).items():
+            setattr(layer, adapter_mod.quant_buffer_name(key), tensor)
+    layer.mhmoe_quant_config = _quant_spec_dict(mode)
+    layer.register_buffer = lambda name, tensor, persistent=False: setattr(layer, name, tensor)
+    return layer
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    monkeypatch.delenv(adapter_mod.FUSED_MHMOE_ENV, raising=False)
+    monkeypatch.delenv("MAGI2_ROUTER_BIAS_SOURCE", raising=False)
+
+
+# T6-UT-04: import stays free of mindiesd (lazy dependency).
+def test_t6_ut_04_import_does_not_load_mindiesd():
+    code = (
+        "import importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('adapter_iso', r'{ADAPTER_PATH}')\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "assert 'mindiesd' not in sys.modules, 'adapter import must stay lazy'\n"
+        f"spec2 = importlib.util.spec_from_file_location('quant_iso', r'{QUANT_PATH}')\n"
+        "mod2 = importlib.util.module_from_spec(spec2)\n"
+        "spec2.loader.exec_module(mod2)\n"
+        "assert 'mindiesd' not in sys.modules, 'mhmoe_quant import must stay lazy'\n"
+        "assert mod2.QUANT_FORMAT == 'magi2-pr1021-mixed-v1'\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+# T6-UT-04: offline adapter maps quant buffers to MHMoEQuantWeightRef/SharedExpertQuantSpec.
+def test_t6_ut_04_adapter_offline_quant_mapping_and_forward():
+    mindiesd = pytest.importorskip("mindiesd")
+    layer = _make_quant_layer(mode="offline")
+    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+    assert isinstance(adapter.quant_config, mindiesd.MHMoEQuantConfig)
+    assert adapter.quant_config.mode == "offline"
+    refs = adapter.weight_refs
+    for name in ("w_gate_weight", "w_up_weight", "w_down_weight"):
+        ref = refs[name]
+        assert isinstance(ref, mindiesd.MHMoEQuantWeightRef)
+        assert ref.layout == "row_major"
+        assert ref.packing == "mxfp4_e2m1"
+        assert ref.layer_id == 5
+        assert ref.head_range == (0, 12)
+        assert ref.expert_range == (0, 24)
+    assert tuple(refs["w_gate_weight"].weight.shape) == (24, 1280, 128)
+    assert tuple(refs["w_down_weight"].scale.shape) == (24, 256, 40)
+
+    captured = {}
+
+    def fake_entry(hidden_states, **kwargs):
+        captured.update(kwargs)
+        return torch.zeros_like(hidden_states)
+
+    adapter._fused_entry = fake_entry
+    x = torch.zeros(3, 3072, dtype=torch.bfloat16)
+    out = adapter.forward_full(x, (3, 0, 0))
+    assert out is not None and tuple(out.shape) == (3, 3072)
+    assert captured["quant_config"] is adapter.quant_config
+    shared = captured["shared_expert"]
+    assert isinstance(shared, mindiesd.SharedExpertQuantSpec)
+    assert tuple(shared.w_fc1.shape) == (4, 2560, 3072)
+    assert shared.modality_group_sizes == (3, 0, 0)
+    assert isinstance(captured["w_gate_weight"], mindiesd.MHMoEQuantWeightRef)
+    # BF16 shared fields are not touched on the quantized path.
+    assert adapter.shared_fc1 is None
+
+
+def test_t6_ut_04_adapter_quant_errors_are_not_swallowed(monkeypatch):
+    mindiesd = pytest.importorskip("mindiesd")
+
+    # Missing requirement on shared/modality branch reaches QuantConfigError.
+    layer = _make_quant_layer(mode="offline")
+    bad = _quant_spec_dict("offline")
+    del bad["modality"]
+    layer.mhmoe_quant_config = bad
+    with pytest.raises(Exception) as excinfo:
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+    assert excinfo.type.__name__ in {"QuantConfigError", "ValueError"}
+
+    # Missing scale buffer fails instead of silently falling back to BF16.
+    layer = _make_quant_layer(mode="offline")
+    delattr(layer, adapter_mod.quant_buffer_name("w_down_scale"))
+    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+    with pytest.raises(RuntimeError, match="missing"):
+        adapter.weight_refs
+
+    # Bad buffer shape is rejected during mapping.
+    layer = _make_quant_layer(mode="offline")
+    setattr(
+        layer,
+        adapter_mod.quant_buffer_name("w_gate_scale"),
+        _meta((24, 1280, 4)),
+    )
+    with pytest.raises(ValueError, match="shape must be"):
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+
+    # Backend NotImplementedError with quant_config must not fall back to BF16.
+    layer = _make_quant_layer(mode="offline")
+    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+
+    def unavailable(*args, **kwargs):
+        raise NotImplementedError("quantized backend missing")
+
+    adapter._fused_entry = unavailable
+    with pytest.raises(RuntimeError, match="refusing to fall back to BF16"):
+        adapter.forward_full(torch.zeros(2, 3072, dtype=torch.bfloat16), (2, 0, 0))
+    assert isinstance(adapter.weight_refs["w_gate_weight"], mindiesd.MHMoEQuantWeightRef)
+
+    # Missing mindiesd raises ImportError, not a silent BF16 fallback.
+    layer = _make_quant_layer(mode="offline")
+    monkeypatch.setitem(sys.modules, "mindiesd", None)
+    with pytest.raises(ImportError, match="MindIE-SD"):
+        adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+
+
+def test_t6_ut_04_adapter_online_quantizes_local_shard_lazily(monkeypatch):
+    mindiesd = pytest.importorskip("mindiesd")
+    layer = _make_quant_layer(mode="online", with_buffers=False, with_bf16=True)
+    # Full layer needs real tensors for the online shared BF16 cat path.
+    layer.full_layer.shared_expert_fc1 = SimpleNamespace(
+        weight=_meta((2560, 3072), torch.bfloat16),
+        num_experts=1,
+    )
+    layer.full_layer.shared_expert_fc2 = SimpleNamespace(
+        weight=_meta((3072, 1280), torch.bfloat16),
+        num_experts=1,
+    )
+    layer.full_layer.modality_specific_shared_expert_fc1 = SimpleNamespace(
+        weight=_meta((3 * 2560, 3072), torch.bfloat16),
+        num_experts=3,
+    )
+    layer.full_layer.modality_specific_shared_expert_fc2 = SimpleNamespace(
+        weight=_meta((3 * 3072, 1280), torch.bfloat16),
+        num_experts=3,
+    )
+    adapter = adapter_mod.MindieFusedMHMoEAdapter.from_layer(layer)
+    assert adapter.quant_config.mode == "online"
+    captured = {}
+
+    def fake_quantize(
+        w_gate,
+        w_up,
+        w_down,
+        *,
+        config=None,
+        w_shared_fc1=None,
+        w_shared_fc2=None,
+        modality_group_sizes=None,
+        layer_id=None,
+        expert_range=None,
+        head_range=None,
+        shared_fc1_interleaved=True,
+    ):
+        captured.update(
+            w_gate=w_gate,
+            w_up=w_up,
+            w_down=w_down,
+            config=config,
+            w_shared_fc1=w_shared_fc1,
+            w_shared_fc2=w_shared_fc2,
+            modality_group_sizes=modality_group_sizes,
+            layer_id=layer_id,
+            expert_range=expert_range,
+            head_range=head_range,
+            shared_fc1_interleaved=shared_fc1_interleaved,
+        )
+        refs = []
+        for key in ("w_gate", "w_up", "w_down"):
+            rows = 24
+            if key == "w_down":
+                weight = _meta((rows, 256, 640))
+                scale = _meta((rows, 256, 40))
+            else:
+                weight = _meta((rows, 1280, 128))
+                scale = _meta((rows, 1280, 8))
+            refs.append(
+                mindiesd.MHMoEQuantWeightRef(
+                    weight,
+                    scale,
+                    expert_range=(0, rows),
+                    head_range=(0, 12),
+                    layer_id=5,
+                )
+            )
+        shared = mindiesd.SharedExpertQuantSpec(
+            w_fc1=_meta((4, 2560, 3072)),
+            w_fc1_scale=_meta((4, 2560, 96)),
+            w_fc2=_meta((4, 3072, 1280)),
+            w_fc2_scale=_meta((4, 3072, 40)),
+            modality_group_sizes=(1, 1, 0),
+        )
+        return mindiesd.MHMoEQuantWeights(
+            w_gate_weight=refs[0],
+            w_up_weight=refs[1],
+            w_down_weight=refs[2],
+            shared_expert=shared,
+        )
+
+    monkeypatch.setattr(mindiesd, "quantize_online_weights", fake_quantize)
+    adapter._ensure_online_quant_buffers(layer)
+    assert captured["w_gate"] is layer.W_gate
+    assert captured["w_up"] is layer.W_up
+    assert captured["w_down"] is layer.W_down
+    assert captured["config"] is adapter.quant_config
+    assert captured["layer_id"] == 5
+    assert captured["expert_range"] == (0, 24)
+    assert captured["head_range"] == (0, 12)
+    assert captured["shared_fc1_interleaved"] is True
+    assert captured["modality_group_sizes"] == (0, 0, 0)
+    assert tuple(captured["w_shared_fc1"].shape) == (4, 2560, 3072)
+    assert tuple(captured["w_shared_fc2"].shape) == (4, 3072, 1280)
+    for key in _meta_quant_buffers().keys():
+        assert getattr(layer, adapter_mod.quant_buffer_name(key), None) is not None
+
+
+def test_t6_ut_04_get_weight_store_passes_quant_config(monkeypatch):
+    created = []
+
+    class _FakeStore:
+        def __init__(self, pc, mh_config, *, stream=None, buffer_slots=2, quant_config=None):
+            self.pc = pc
+            self.mh_config = mh_config
+            self.stream = stream
+            self.buffer_slots = buffer_slots
+            self.quant_config = quant_config
+            created.append(self)
+
+    fake_mindiesd = SimpleNamespace(MHMoEWeightStore=_FakeStore)
+    pc = SimpleNamespace(world_size=8, head_groups=4, rank=0, weight_mode="sharded")
+    mh = SimpleNamespace(
+        num_heads=12,
+        head_dim=256,
+        num_experts=256,
+        top_k=6,
+        intermediate_size=1280,
+        score_func="sigmoid",
+        route_norm=True,
+        route_scale=4.9,
+    )
+    quant_cfg = SimpleNamespace(mode="offline", routed=SimpleNamespace(algo="w4a4_mxfp4"))
+    monkeypatch.setattr(adapter_mod, "_WEIGHT_STORE_CACHE", {})
+    monkeypatch.delenv(adapter_mod.GATHER_STREAM_ENV, raising=False)
+    store_q = adapter_mod._get_weight_store(fake_mindiesd, pc, mh, quant_cfg)
+    store_bf16 = adapter_mod._get_weight_store(fake_mindiesd, pc, mh)
+    assert store_q is not store_bf16
+    assert store_q.quant_config is quant_cfg
+    assert store_bf16.quant_config is None
+    # Same config reuses the cached store.
+    assert adapter_mod._get_weight_store(fake_mindiesd, pc, mh, quant_cfg) is store_q
+
+
+# mhmoe_quant helper module.
+def test_t6_mhmoe_quant_metadata_and_dropped_suffixes(tmp_path):
+    spec = importlib.util.spec_from_file_location("mhmoe_quant_under_test", QUANT_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    for suffix in (
+        "block.layers.2.mlp.moe_mlp.W_gate",
+        "block.layers.2.mlp.moe_mlp.W_up",
+        "block.layers.2.mlp.moe_mlp.W_down",
+        "block.layers.2.mlp.shared_expert_fc1.weight",
+        "block.layers.2.mlp.shared_expert_fc2.weight",
+        "block.layers.2.mlp.modality_specific_shared_expert_fc1.weight",
+        "block.layers.2.mlp.modality_specific_shared_expert_fc2.weight",
+    ):
+        assert module.is_dropped_bf16_moe_weight(suffix)
+    for kept in (
+        "block.layers.0.mlp.gate_proj.weight",
+        "block.layers.2.mlp.moe_mlp.gate",
+        "block.layers.2.mlp.moe_mlp.router.expert_bias",
+        "block.layers.2.mlp.split_linear.weight",
+        "block.layers.2.mlp.moe_mlp.W_gate_extra",
+    ):
+        assert not module.is_dropped_bf16_moe_weight(kept)
+    assert module.quant_buffer_name("w_gate_q") == "_mhmoe_quant_w_gate_q"
+    with pytest.raises(KeyError):
+        module.quant_buffer_name("bogus")
+    assert module.layer_quant_path("/x", 2).as_posix() == "/x/pr1021_mixed/layer-02.safetensors"
+
+    bad = tmp_path / "bad_meta"
+    bad.mkdir()
+    with pytest.raises(ValueError, match="missing"):
+        module.load_conversion_meta(str(bad))
+    (bad / "conversion.json").write_text(json.dumps({"format": "wrong"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported"):
+        module.load_conversion_meta(str(bad))
+    (bad / "conversion.json").write_text(
+        json.dumps({"format": module.QUANT_FORMAT, "experts": 3072, "layers": [2, 3]}),
+        encoding="utf-8",
+    )
+    loaded = module.load_conversion_meta(str(bad))
+    assert loaded["layers"] == [2, 3]
+    with pytest.raises(ValueError, match="invalid routed row slice"):
+        module.load_layer_quant_state(str(bad), 2, row_start=3000, row_count=384)
+    with pytest.raises(ValueError, match="missing layer file"):
+        module.load_layer_quant_state(str(bad), 2, row_start=0, row_count=384)
+
+
+# Pipeline config parsing / platform isolation / hard failures.
+def test_t6_pipeline_quant_config_resolution(monkeypatch):
+    import vllm_omni.diffusion.models.magi2.pipeline_magi2 as pipeline
+
+    monkeypatch.setenv("VLLM_OMNI_MAGI2_MINDIE_FUSED_MHMOE", "1")
+    for env_key in (
+        "VLLM_OMNI_MAGI2_MHMOE_QUANT_MODE",
+        "VLLM_OMNI_MAGI2_MHMOE_QUANT_ROOT",
+        "VLLM_OMNI_MAGI2_MHMOE_ALLOW_QUANT_FALLBACK",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    def _cfg(**kwargs):
+        data = dict(
+            mhmoe_quant_mode=None,
+            mhmoe_quant_root=None,
+            mhmoe_allow_quant_fallback=False,
+            custom_pipeline_args={},
+            additional_config={},
+        )
+        data.update(kwargs)
+        return SimpleNamespace(**data)
+
+    # Non-NPU platforms ignore the switches entirely (even illegal values).
+    monkeypatch.setattr(
+        pipeline, "current_omni_platform", SimpleNamespace(device_type="cuda", is_available=lambda: True)
+    )
+    assert pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode="offline"), 4) == (None, None)
+    assert pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode="bogus"), 1) == (None, None)
+
+    monkeypatch.setattr(
+        pipeline, "current_omni_platform", SimpleNamespace(device_type="npu", is_available=lambda: True)
+    )
+    assert pipeline._resolve_mhmoe_quant_config(_cfg(), 4) == (None, None)
+    assert pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode=" OFF "), 4) == (None, None)
+    config, root = pipeline._resolve_mhmoe_quant_config(
+        _cfg(mhmoe_quant_mode="offline", mhmoe_quant_root="/mnt/realquant"), 4
+    )
+    assert root == "/mnt/realquant"
+    assert config["routed"] == {
+        "algo": "w4a4_mxfp4",
+        "mode": "offline",
+        "weight_dtype": "e2m1",
+        "scale_dtype": "e8m0",
+        "group_size": 32,
+        "clip": 7.25,
+    }
+    assert config["shared"]["algo"] == "w8a8_mxfp8"
+    assert config["shared"]["weight_dtype"] == "e4m3fn"
+    assert config["modality"] == config["shared"]
+    assert config["allow_quant_fallback"] is False
+    online, default_root = pipeline._resolve_mhmoe_quant_config(
+        _cfg(mhmoe_quant_mode="online", mhmoe_allow_quant_fallback="yes"), 4
+    )
+    assert default_root is None
+    assert online["routed"]["mode"] == "online"
+    assert online["shared"]["mode"] == "online"
+    assert online["allow_quant_fallback"] is True
+
+    # Illegal combinations fail startup instead of downgrading to BF16.
+    with pytest.raises(ValueError, match="mhmoe_quant_mode must be"):
+        pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode="fast"), 4)
+    with pytest.raises(ValueError, match="mhmoe_quant_mode requires mhmoe_head_parallel_size > 1"):
+        pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode="online"), 1)
+    with pytest.raises(ValueError, match="must be a string"):
+        pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode=123), 4)
+    with pytest.raises(ValueError, match="mhmoe_allow_quant_fallback"):
+        pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode="online", mhmoe_allow_quant_fallback="maybe"), 4)
+    with pytest.raises(ValueError, match="mhmoe_quant_root"):
+        pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode="online", mhmoe_quant_root=123), 4)
+    monkeypatch.setenv("VLLM_OMNI_MAGI2_MINDIE_FUSED_MHMOE", "0")
+    with pytest.raises(ValueError, match="fused MHMoE path"):
+        pipeline._resolve_mhmoe_quant_config(_cfg(mhmoe_quant_mode="offline"), 4)
+
+
+def test_t6_transformer_quant_config_and_drop_helpers():
+    from vllm_omni.diffusion.models.magi2.modeling_magi2 import (
+        Magi2MultiHeadMoELayer,
+        Magi2PreviewTransformer,
+    )
+
+    # Build the minimal block/moe structure used by the T6 helpers without
+    # allocating the full 40-layer Preview transformer.
+    model = Magi2PreviewTransformer.__new__(Magi2PreviewTransformer)
+    torch.nn.Module.__init__(model)
+    with torch.device("meta"):
+        moe = torch.nn.Module()
+        moe.register_parameter("W_gate", torch.nn.Parameter(torch.empty(2, 256, 1280, dtype=torch.bfloat16)))
+        moe.register_parameter("W_up", torch.nn.Parameter(torch.empty(2, 256, 1280, dtype=torch.bfloat16)))
+        moe.register_parameter("W_down", torch.nn.Parameter(torch.empty(2, 1280, 256, dtype=torch.bfloat16)))
+        shared = torch.nn.Module()
+        shared.register_parameter("weight", torch.nn.Parameter(torch.empty(2560, 3072, dtype=torch.bfloat16)))
+        full = Magi2MultiHeadMoELayer.__new__(Magi2MultiHeadMoELayer)
+        torch.nn.Module.__init__(full)
+        full.moe_mlp = moe
+        full.shared_expert_fc1 = shared
+        full.shared_expert_fc2 = None
+        full.modality_specific_shared_expert_fc1 = None
+        full.modality_specific_shared_expert_fc2 = None
+        block = torch.nn.Module()
+        block.layers = torch.nn.ModuleList([torch.nn.Module()])
+        block.layers[0].mlp = full
+        model.block = block
+        model._mhmoe_quant_config = None
+
+    with pytest.raises(TypeError):
+        model.set_mhmoe_quant_config(["bad"])
+    cfg = _quant_spec_dict("offline")
+    model.set_mhmoe_quant_config(cfg)
+    assert model._mhmoe_quant_config == cfg
+    assert moe.mhmoe_quant_config == cfg
+    model.set_mhmoe_quant_config(None)
+    assert getattr(moe, "mhmoe_quant_config", "missing") is None
+
+    model.set_mhmoe_quant_config(cfg)
+    model.drop_bf16_moe_weights_for_quant()
+    names = {name for name, _ in model.named_parameters()}
+    assert not any(name.endswith(("W_gate", "W_up", "W_down")) for name in names)
+    assert "block.layers.0.mlp.shared_expert_fc1.weight" not in names
+    assert moe.W_gate is None and moe.W_up is None and moe.W_down is None
+
+    # Offline loader helpers require the config/mode to be set explicitly.
+    model._mhmoe_quant_config = None
+    with pytest.raises(RuntimeError, match="set_mhmoe_quant_config"):
+        model.load_mhmoe_quant_weights("/tmp/does-not-exist")
+    with pytest.raises(RuntimeError, match="set_mhmoe_quant_config"):
+        model.prepare_mhmoe_online_quant()
+    model._mhmoe_quant_config = _quant_spec_dict("online")
+    with pytest.raises(ValueError, match="requires mode='offline'"):
+        model.load_mhmoe_quant_weights("/tmp/does-not-exist")
+    model._mhmoe_quant_config = _quant_spec_dict("offline")
+    with pytest.raises(ValueError, match="requires mode='online'"):
+        model.prepare_mhmoe_online_quant()

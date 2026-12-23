@@ -99,6 +99,7 @@ class SamplerInput:
     ref_image_feat: torch.Tensor | None = None  # [B,M,C,1,H,W]
     ref_image_feat_len: torch.Tensor | None = None  # [B,M,2]
     ref_image_special_token_embedding: torch.Tensor | None = None  # [B,M,D]
+    fa_sparsity: float = 0.0
 
 
 def build_magi2_preview_schedulers(
@@ -186,6 +187,7 @@ class Magi2PreviewSampler(CFGParallelMixin):
                 ref_image_special_token_embedding=(sampler_input.ref_image_special_token_embedding),
                 t=timestep,
                 cfg_config=sampler_input.cfg_config,
+                fa_sparsity=sampler_input.fa_sparsity,
             )
             if get_classifier_free_guidance_world_size() > 1:
                 positive_input, negative_input = self._split_cfg_model_input(model_input)
@@ -257,6 +259,7 @@ class Magi2PreviewSampler(CFGParallelMixin):
         ref_image_special_token_embedding: torch.Tensor | None = None,
         t: torch.Tensor | float | None = None,
         cfg_config: CFGConfig | None = None,
+        fa_sparsity: float = 0.0,
     ) -> ModelInput:
         self._validate_prepare_inputs(latent, audio_latent, txt_feat, null_txt_feat)
         batch_size = latent.shape[0]
@@ -330,6 +333,7 @@ class Magi2PreviewSampler(CFGParallelMixin):
             ref_image_feat=ref_image_feat_cfg,
             ref_image_feat_len=ref_image_feat_len_cfg,
             ref_image_special_token_embedding=ref_image_special_tokens_cfg,
+            fa_sparsity=fa_sparsity,
         )
 
     @staticmethod
@@ -374,7 +378,9 @@ class Magi2PreviewSampler(CFGParallelMixin):
         }
         branches = []
         for branch in range(2):
-            branches.append(ModelInput(**{name: pair[branch] for name, pair in field_pairs.items()}))
+            branch_input = ModelInput(**{name: pair[branch] for name, pair in field_pairs.items()})
+            branch_input.fa_sparsity = float(model_input.fa_sparsity)
+            branches.append(branch_input)
         return branches[0], branches[1]
 
     @staticmethod

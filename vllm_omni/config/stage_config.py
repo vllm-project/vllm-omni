@@ -782,6 +782,11 @@ class StageDeployConfig:
 
     # Diffusion model loading and adapter construction.
     model_class_name: str | None = None
+    mhmoe_head_parallel_size: int | None = None
+    mhmoe_gather_weight: bool | None = None
+    mhmoe_quant_mode: str | None = None
+    mhmoe_quant_root: str | None = None
+    mhmoe_allow_quant_fallback: bool | None = None
     diffusion_load_format: str | None = None
     controlnet_model_path: str | None = None
     """Local original H3 Fun ControlNet Union safetensors checkpoint."""

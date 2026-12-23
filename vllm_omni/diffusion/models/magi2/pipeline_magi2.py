@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import random
+import sys
 import threading
 import time
 from collections.abc import Iterable, Mapping
@@ -64,6 +65,10 @@ from .configuration_magi2 import (
     MAGI2_GENERATION_CONFIG,
     MAGI2_PREVIEW_CONFIG,
 )
+from .mhmoe_head_parallel import (
+    validate_head_parallel_sequence_parallelism,
+    validate_mhmoe_head_parallel_size,
+)
 from .parallel import get_magi2_replica_group
 from .preview_data_proxy import Magi2DataProxy
 from .sampler_magi2 import (
@@ -72,6 +77,7 @@ from .sampler_magi2 import (
     SamplerInput,
     build_magi2_preview_schedulers,
 )
+from .stage_timing import collect_phases, phase_timer, reset_phases
 from .turbo_vae import Magi2TurboVAEDecoder
 
 logger = logging.getLogger(__name__)
@@ -172,6 +178,115 @@ def _env_flag(value: object, *, default: bool = False) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _perf_timing_enabled() -> bool:
+    """Coarse pipeline timing switch (ported from native); default ON."""
+    raw = os.environ.get("MAGI2_STEP_TIMING")
+    if raw is None or not str(raw).strip():
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "off", "no"}
+
+
+def _perf_clock() -> float:
+    """Device-synchronized wall clock so a segment ends when its work ends."""
+    if hasattr(torch, "npu"):
+        try:
+            torch.npu.synchronize()
+        except Exception:
+            pass
+    return time.perf_counter()
+
+
+def _perf_report(
+    *,
+    steps: int,
+    video_s: float,
+    textenc_s: float,
+    denoise_s: float,
+    vae_video_s: float,
+    vae_audio_s: float,
+    e2e_s: float,
+) -> None:
+    """Emit one [PERF-PIPE] line on rank 0 with coarse shares and RTF."""
+    if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+        return
+
+    def _rtf(seconds: float) -> float:
+        return (seconds / video_s) if video_s > 0 else 0.0
+
+    print(
+        f"[PERF-PIPE] rank=0 steps={steps} video_s={video_s:.3f} "
+        f"textenc={textenc_s:.3f}s denoise={denoise_s:.3f}s "
+        f"vae_video={vae_video_s:.3f}s vae_audio={vae_audio_s:.3f}s "
+        f"e2e={e2e_s:.3f}s "
+        f"rtf_denoise={_rtf(denoise_s):.4f} rtf_e2e={_rtf(e2e_s):.4f}",
+        flush=True,
+    )
+
+
+_STAGE_TIMING_ORDER = (
+    "vae_decode",
+    "attn_alltoall_pre",
+    "attn_compute",
+    "attn_alltoall_post",
+    "mhmoe_f1",
+    "mhmoe_f2",
+    "mhmoe_f3",
+    "mhmoe_f4",
+    "vae_encode",
+    "vae_decode_audio",
+)
+
+
+def _mindiesd_phase_module() -> Any:
+    """Return the loaded MindIE-SD phase timer module, if any.
+
+    Imported lazily through ``sys.modules`` so this pipeline never pulls in
+    MindIE-SD unless the fused MHMoE path already loaded it.
+    """
+    return sys.modules.get("mindiesd.utils.phase_timing")
+
+
+def _reset_all_stage_timers() -> None:
+    reset_phases()
+    module = _mindiesd_phase_module()
+    if module is not None:
+        try:
+            module.reset_phases()
+        except Exception:
+            pass
+
+
+def _collect_all_stage_timers() -> dict[str, tuple[float, int]]:
+    stages = collect_phases()
+    module = _mindiesd_phase_module()
+    if module is not None:
+        try:
+            for name, value in module.collect_phases().items():
+                if name in stages:
+                    seconds, count = stages[name]
+                    stages[name] = (seconds + value[0], count + value[1])
+                else:
+                    stages[name] = value
+        except Exception:
+            pass
+    return stages
+
+
+def _stage_report(stages: Mapping[str, tuple[float, int]]) -> None:
+    """Emit one [STAGE-TIMING] line on rank 0 with per-stage device times."""
+    if dist.is_available() and dist.is_initialized() and dist.get_rank() != 0:
+        return
+
+    def _field(name: str) -> str:
+        seconds, count = stages.get(name, (0.0, 0))
+        return f"{name}={seconds:.3f}s(n={count})"
+
+    print(
+        "[STAGE-TIMING] rank=0 " + " ".join(_field(name) for name in _STAGE_TIMING_ORDER),
+        flush=True,
+    )
+
+
 def _resolve_native_resolution(sampling: object, extra: Mapping[str, object]) -> tuple[str, int, int]:
     """Resolve MAGI-2 generation geometry from the shared sampling fields."""
     resolution_value = extra.get("resolution")
@@ -246,6 +361,152 @@ def _resolve_checkpoint_root(model: str, revision: str | None) -> str:
     return str(root)
 
 
+def _resolve_mhmoe_head_parallel_size(od_config: OmniDiffusionConfig) -> int:
+    """Validate ``mhmoe_head_parallel_size`` against the MAGI-2 MoE grid."""
+
+    parallel = od_config.parallel_config
+    dp_size = int(getattr(parallel, "data_parallel_size", 1) or 1)
+    tp_size = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+    sp_size = int(getattr(parallel, "sequence_parallel_size", 1) or 1)
+    cfg_size = int(getattr(parallel, "cfg_parallel_size", 1) or 1)
+    configured_world_size = dp_size * cfg_size * tp_size * sp_size
+    raw = getattr(od_config, "mhmoe_head_parallel_size", 1)
+    if raw is None:
+        raw = 1
+    head_parallel_size = validate_mhmoe_head_parallel_size(
+        raw,
+        num_heads=MAGI2_PREVIEW_CONFIG.moe.num_heads,
+        num_experts=MAGI2_PREVIEW_CONFIG.moe.num_experts,
+        world_size=configured_world_size,
+    )
+    validate_head_parallel_sequence_parallelism(
+        head_parallel_size,
+        sp_size=sp_size,
+        world_size=configured_world_size,
+    )
+    return head_parallel_size
+
+
+def _resolve_mhmoe_gather_weight(
+    od_config: OmniDiffusionConfig,
+    head_parallel_size: int,
+) -> bool:
+    """Validate ``mhmoe_gather_weight`` (CLI ``--mhmoe-gather-weight``).
+
+    Off keeps the S03 replicated HEAD-parallel layout.  On requires HEAD
+    parallel (G > 1): vllm-omni keeps only this rank's 1/position_size of the
+    routed expert rows and MindIE-SD all-gathers the head group per layer.
+    """
+
+    raw = getattr(od_config, "mhmoe_gather_weight", False)
+    if raw is None:
+        raw = False
+    if not isinstance(raw, bool):
+        raise ValueError(f"mhmoe_gather_weight must be a bool, got {raw!r}")
+    if raw and head_parallel_size <= 1:
+        raise ValueError(
+            "mhmoe_gather_weight (--mhmoe-gather-weight) requires "
+            "mhmoe_head_parallel_size > 1; got "
+            f"mhmoe_head_parallel_size={head_parallel_size}"
+        )
+    return raw
+
+
+def _resolve_mhmoe_quant_config(
+    od_config: OmniDiffusionConfig,
+    head_parallel_size: int,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Resolve the T6 MHMoE mixed-quant startup switches (Ascend NPU only).
+
+    Other platforms ignore the new switches entirely and keep the S1 BF16
+    path.  On NPU, ``mhmoe_quant_mode`` is ``offline`` (read the pr1021 mixed
+    checkpoint) or ``online`` (quantize this rank's BF16 shard at load time);
+    unset keeps BF16.  Illegal combinations fail startup instead of silently
+    downgrading to BF16.
+    """
+
+    if current_omni_platform.device_type != "npu":
+        return None, None
+    raw_mode = getattr(od_config, "mhmoe_quant_mode", None)
+    if raw_mode is None:
+        raw_mode = _config_value(
+            od_config,
+            "mhmoe_quant_mode",
+            "VLLM_OMNI_MAGI2_MHMOE_QUANT_MODE",
+            "",
+        )
+    if raw_mode is None:
+        raw_mode = ""
+    if not isinstance(raw_mode, str):
+        raise ValueError(f"mhmoe_quant_mode must be a string or None, got {type(raw_mode).__name__}")
+    normalized = raw_mode.strip().lower()
+    if normalized in {"", "none", "off", "false", "0", "bf16"}:
+        return None, None
+    if normalized not in {"offline", "online"}:
+        raise ValueError(f"mhmoe_quant_mode must be 'offline', 'online', or unset; got {raw_mode!r}")
+    if head_parallel_size <= 1:
+        raise ValueError(f"mhmoe_quant_mode requires mhmoe_head_parallel_size > 1 (got {head_parallel_size})")
+    from .layers.npu.mindie_fused_mhmoe import fused_mhmoe_enabled
+
+    if not fused_mhmoe_enabled():
+        raise ValueError("mhmoe_quant_mode requires the fused MHMoE path; set VLLM_OMNI_MAGI2_MINDIE_FUSED_MHMOE=1")
+    raw_root = getattr(od_config, "mhmoe_quant_root", None)
+    if raw_root is None:
+        raw_root = _config_value(
+            od_config,
+            "mhmoe_quant_root",
+            "VLLM_OMNI_MAGI2_MHMOE_QUANT_ROOT",
+            None,
+        )
+    if raw_root is not None and not isinstance(raw_root, (str, os.PathLike)):
+        raise ValueError(f"mhmoe_quant_root must be a path string or None, got {type(raw_root).__name__}")
+    raw_fallback = getattr(od_config, "mhmoe_allow_quant_fallback", None)
+    if raw_fallback is None:
+        raw_fallback = _config_value(
+            od_config,
+            "mhmoe_allow_quant_fallback",
+            "VLLM_OMNI_MAGI2_MHMOE_ALLOW_QUANT_FALLBACK",
+            False,
+        )
+    if raw_fallback is None:
+        allow_fallback = False
+    elif isinstance(raw_fallback, bool):
+        allow_fallback = raw_fallback
+    elif isinstance(raw_fallback, str):
+        lowered = raw_fallback.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            allow_fallback = True
+        elif lowered in {"0", "false", "no", "off", ""}:
+            allow_fallback = False
+        else:
+            raise ValueError(f"mhmoe_allow_quant_fallback must be a bool, got {raw_fallback!r}")
+    else:
+        raise ValueError(f"mhmoe_allow_quant_fallback must be a bool, got {type(raw_fallback).__name__}")
+    routed = {
+        "algo": "w4a4_mxfp4",
+        "mode": normalized,
+        "weight_dtype": "e2m1",
+        "scale_dtype": "e8m0",
+        "group_size": 32,
+        "clip": 7.25,
+    }
+    shared = {
+        "algo": "w8a8_mxfp8",
+        "mode": normalized,
+        "weight_dtype": "e4m3fn",
+        "scale_dtype": "e8m0",
+        "group_size": 32,
+        "clip": None,
+    }
+    config = {
+        "routed": routed,
+        "shared": shared,
+        "modality": dict(shared),
+        "allow_quant_fallback": allow_fallback,
+    }
+    return config, (os.fspath(raw_root) if raw_root is not None else None)
+
+
 def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
     parallel = od_config.parallel_config
     unsupported: list[str] = []
@@ -304,6 +565,9 @@ def _validate_native_topology(od_config: OmniDiffusionConfig) -> None:
         raise ValueError(f"MAGI-2 tensor_parallel_size={tp_size} does not divide: " + ", ".join(invalid_tp_dimensions))
 
     configured_world_size = dp_size * cfg_size * tp_size * sp_size
+    head_parallel_size = _resolve_mhmoe_head_parallel_size(od_config)
+    _resolve_mhmoe_gather_weight(od_config, head_parallel_size)
+    _resolve_mhmoe_quant_config(od_config, head_parallel_size)
     resolved_offload = resolve_offload(od_config)
     strategy = resolved_offload.strategy
     layerwise_offload = strategy is OffloadStrategy.LAYER_WISE
@@ -550,6 +814,9 @@ class Magi2Pipeline(
         if not od_config.model:
             raise ValueError("MAGI-2 requires od_config.model")
         _validate_native_topology(od_config)
+        mhmoe_head_parallel_size = _resolve_mhmoe_head_parallel_size(od_config)
+        mhmoe_gather_weight = _resolve_mhmoe_gather_weight(od_config, mhmoe_head_parallel_size)
+        mhmoe_quant_config, mhmoe_quant_root_override = _resolve_mhmoe_quant_config(od_config, mhmoe_head_parallel_size)
         if current_omni_platform.device_type == "cpu" or not current_omni_platform.is_available():
             raise RuntimeError("MAGI-2 Preview requires an accelerator")
 
@@ -581,6 +848,36 @@ class Magi2Pipeline(
         # the output rank no longer has to stage its DiT shard out to make room for the encoder.
         self._text_encoder_tp = int(getattr(od_config.parallel_config, "text_encoder_tp_size", 1) or 1)
         self._offload_aux_after_use = True
+        # OPT20-A2 (ported from native magi2-a5-hsl-20261116): text-encoder
+        # layer-parallel pipeline. 0 = off (original behavior); any > 0 value
+        # turns it on with num_stages == replica group size (each rank holds
+        # effective_layers / P layers, the group relays the hidden state).
+        self._textenc_pp = (
+            self._parallel_group.world_size if int(os.environ.get("MAGI2_OPT_TEXTENC_PP", "0") or 0) > 0 else 0
+        )
+        if self._textenc_pp and self._text_encoder_tp > 1:
+            raise ValueError(
+                "MAGI2_OPT_TEXTENC_PP (OPT20-A2 layer-parallel encoder) cannot be combined "
+                f"with text_encoder_tp_size={self._text_encoder_tp}"
+            )
+        print(
+            f"[OPT20-A2] rank={self._parallel_group.rank} "
+            f"world={self._parallel_group.world_size} textenc_pp={self._textenc_pp}",
+            flush=True,
+        )
+        # OPT22: constant negative prompt embedding is computed once.  Default
+        # off; only the negative prompt branch ever writes the cache.
+        self._opt22_neg_cache = (os.environ.get("MAGI2_OPT_NEG_CACHE") or "0").strip().lower() not in {
+            "0",
+            "false",
+            "off",
+            "no",
+        }
+        self._neg_embed_cache: dict[str, torch.Tensor] = {}
+        print(
+            f"[OPT22] rank={self._parallel_group.rank} neg_cache={int(self._opt22_neg_cache)}",
+            flush=True,
+        )
         self._transformer_is_layerwise_offloaded = offload_streams_blocks(od_config)
         self._transformer_is_hsdp = bool(getattr(od_config.parallel_config, "use_hsdp", False))
         self._distributed_video_decode = int(od_config.parallel_config.vae_patch_parallel_size) > 1
@@ -600,13 +897,46 @@ class Magi2Pipeline(
             # only this rank's orthogonal DP shard.  Constructing the 212-GiB
             # Preview transformer on CPU first would defeat that memory model.
             with torch.device("meta"):
-                self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+                self.transformer = Magi2PreviewTransformer(
+                    MAGI2_PREVIEW_CONFIG,
+                    mhmoe_head_parallel_size=mhmoe_head_parallel_size,
+                    mhmoe_gather_weight=mhmoe_gather_weight,
+                )
             # The mmap path is inference-only. Removing autograd ownership here
             # lets the shared DLO backend shard views without a MAGI-specific
             # detach branch.
             self.transformer.requires_grad_(False)
         else:
-            self.transformer = Magi2PreviewTransformer(MAGI2_PREVIEW_CONFIG)
+            self.transformer = Magi2PreviewTransformer(
+                MAGI2_PREVIEW_CONFIG,
+                mhmoe_head_parallel_size=mhmoe_head_parallel_size,
+                mhmoe_gather_weight=mhmoe_gather_weight,
+            )
+        self._mhmoe_quant_config = mhmoe_quant_config
+        self._mhmoe_quant_root = (
+            str(mhmoe_quant_root_override) if mhmoe_quant_root_override is not None else self.checkpoint_root
+        )
+        self._mhmoe_quant_loaded = False
+        if self._mhmoe_quant_config is not None:
+            self.transformer.set_mhmoe_quant_config(self._mhmoe_quant_config)
+            quant_mode = str(self._mhmoe_quant_config["routed"]["mode"])
+            if quant_mode == "offline":
+                meta_path = Path(self._mhmoe_quant_root) / "conversion.json"
+                if not meta_path.is_file():
+                    raise ValueError(
+                        "MAGI-2 offline MHMoE quantization requires "
+                        f"{meta_path} (magi2-pr1021-mixed-v1); set mhmoe_quant_root "
+                        "to the realquant checkpoint root"
+                    )
+                # The realquant preview index omits the BF16 MoE weights, so
+                # drop them before the strict loader computes its expected set.
+                self.transformer.drop_bf16_moe_weights_for_quant()
+            logger.info(
+                "MAGI-2 MHMoE mixed quantization enabled: mode=%s root=%s allow_quant_fallback=%s",
+                quant_mode,
+                self._mhmoe_quant_root,
+                bool(self._mhmoe_quant_config.get("allow_quant_fallback", False)),
+            )
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,
@@ -621,12 +951,23 @@ class Magi2Pipeline(
         # rank; Qwen, image VAE, and Oobleck remain output-rank-only.
         with torch.device("cpu"):
             text_encoder: nn.Module = nn.Identity()
-            if self._is_output_rank or self._text_encoder_tp > 1:
+            if self._is_output_rank or self._text_encoder_tp > 1 or self._textenc_pp:
                 text_encoder = Magi2Qwen35TextEncoder(
                     str(root / "text_encoder"),
                     dtype=self.dtype,
                 )
-                if self._text_encoder_tp > 1:
+                if self._textenc_pp:
+                    # Keep only this rank's 1/P layers; the rest become
+                    # parameterless Identity so the stager moves 1/P weights.
+                    lo, hi = text_encoder.shard_layers(self._textenc_pp, self._parallel_group.rank)
+                    print(
+                        f"[OPT20-A2] text-encoder PP: rank "
+                        f"{self._parallel_group.rank}/{self._textenc_pp} holds "
+                        f"layers [{lo},{hi}) of "
+                        f"{text_encoder.effective_layers()} effective",
+                        flush=True,
+                    )
+                elif self._text_encoder_tp > 1:
                     # Qwen3.5 has 4 KV heads, so TP8 keeps one whole KV head per rank.
                     maybe_shard_text_encoder(text_encoder.text_model, od_config, replicate_kv=True)
             if self._is_output_rank:
@@ -739,6 +1080,24 @@ class Magi2Pipeline(
         if not hasattr(self.transformer, "load_weights"):
             raise RuntimeError("Native MAGI-2 transformer has no strict weight loader")
         loaded = self.transformer.load_weights(stripped_weights())
+        if self._mhmoe_quant_config is not None and not self._mhmoe_quant_loaded:
+            quant_mode = str(self._mhmoe_quant_config["routed"]["mode"])
+            if quant_mode == "offline":
+                stats = self.transformer.load_mhmoe_quant_weights(self._mhmoe_quant_root)
+                logger.info(
+                    "MAGI-2 MHMoE offline quantized weights loaded: layers=%d bytes=%d root=%s",
+                    len(stats),
+                    sum(int(v) for v in stats.values()),
+                    self._mhmoe_quant_root,
+                )
+            else:
+                stats = self.transformer.prepare_mhmoe_online_quant()
+                logger.info(
+                    "MAGI-2 MHMoE online quantized weights prepared: layers=%d bytes=%d",
+                    len(stats),
+                    sum(int(v) for v in stats.values()),
+                )
+            self._mhmoe_quant_loaded = True
         return {prefix + name for name in loaded}
 
     @contextmanager
@@ -762,6 +1121,9 @@ class Magi2Pipeline(
 
         stage_transformer = (
             self._is_output_rank
+            # OPT20-A2: encoder is layer-sharded across ranks (1/P each), so
+            # it no longer needs the DiT staged out of the way.
+            and not self._textenc_pp
             and not self._transformer_is_layerwise_offloaded
             and not getattr(self, "_transformer_is_hsdp", False)
             and self._text_encoder_tp == 1
@@ -775,16 +1137,16 @@ class Magi2Pipeline(
             if stage_transformer:
                 self.transformer.to(self.device_str)
 
-    def _broadcast_tensor(self, tensor: torch.Tensor | None) -> torch.Tensor:
+    def _broadcast_tensor(self, tensor: torch.Tensor | None, *, src: int = 0) -> torch.Tensor:
         group = self._parallel_group
         if group.world_size == 1:
             if tensor is None:
                 raise RuntimeError("source rank did not provide a tensor")
             return tensor.to(self.device_str)
 
-        source_global_rank = dist.get_global_rank(group.group, 0)
+        source_global_rank = dist.get_global_rank(group.group, src)
         metadata: list[tuple[tuple[int, ...], torch.dtype] | None] = [
-            (tuple(tensor.shape), tensor.dtype) if group.rank == 0 else None
+            (tuple(tensor.shape), tensor.dtype) if group.rank == src else None
         ]
         dist.broadcast_object_list(
             metadata,
@@ -796,7 +1158,7 @@ class Magi2Pipeline(
         if resolved_metadata is None:
             raise RuntimeError("source rank did not broadcast tensor metadata")
         shape, dtype = resolved_metadata
-        if group.rank == 0:
+        if group.rank == src:
             assert tensor is not None
             output = tensor.to(device=self.device_str, dtype=dtype).contiguous()
         else:
@@ -805,17 +1167,87 @@ class Magi2Pipeline(
         return output
 
     def _encode_prompts(self, prompts: tuple[str, ...]) -> tuple[torch.Tensor, ...]:
+        if self._textenc_pp:
+            return self._encode_prompts_pp(prompts)
+        cache = self._neg_embed_cache if self._opt22_neg_cache else None
         if self._text_encoder_tp > 1:
             # Sharded encoder: all ranks encode the same prompts and each ends up with the full output.
+            sharded: list[torch.Tensor | None] = [None] * len(prompts)
             with self._component_on_device(self.text_encoder) as text_encoder:
-                return tuple(text_encoder.encode(prompt).to(self.dtype) for prompt in prompts)
+                for index, prompt in enumerate(prompts):
+                    cached = cache.get(prompt) if cache is not None else None
+                    if cached is not None:
+                        sharded[index] = cached
+                        continue
+                    sharded[index] = text_encoder.encode(prompt).to(self.dtype)
+            return tuple(sharded)  # type: ignore[arg-type]
         encoded: list[torch.Tensor | None] = [None] * len(prompts)
         if self._is_output_rank:
             with self._component_on_device(self.text_encoder) as text_encoder:
                 # Call ``encode`` directly so framework on-demand hooks do not
                 # evict the encoder between the positive and negative prompt.
-                encoded = [text_encoder.encode(prompt).to(self.dtype) for prompt in prompts]
+                for index, prompt in enumerate(prompts):
+                    cached = cache.get(prompt) if cache is not None else None
+                    if cached is not None:
+                        encoded[index] = cached
+                        continue
+                    encoded[index] = text_encoder.encode(prompt).to(self.dtype)
         return tuple(self._broadcast_tensor(value) for value in encoded)
+
+    def _encode_prompts_pp(self, prompts: tuple[str, ...]) -> tuple[torch.Tensor, ...]:
+        """OPT20-A2: relay prompts through the group's layer-parallel encoder stages.
+
+        Compared with ``_encode_prompts`` only two things change: every rank of
+        the group participates, and each rank holds 1/P layers, so the DiT no
+        longer stages out.  The per-layer math is unchanged (bit-exact with
+        the hub forward on the native probe).
+        """
+        group = self._parallel_group
+        rank = group.rank
+        last = self._textenc_pp - 1
+        results: list[torch.Tensor | None] = [None] * len(prompts)
+        cache = self._neg_embed_cache if self._opt22_neg_cache else None
+        with self._component_on_device(self.text_encoder) as encoder:
+            lo, hi = encoder._pp_bounds
+            hidden_size = int(getattr(encoder.text_model.config, "hidden_size", 0))
+            for index, prompt in enumerate(prompts):
+                # OPT22: a cache hit skips the relay on every rank at once
+                # because the key is the prompt text and all ranks share entries.
+                cached = cache.get(prompt) if cache is not None else None
+                if cached is not None:
+                    results[index] = cached
+                    continue
+                input_ids, attention_mask = encoder.tokenize_prompt(prompt)
+                if rank > 0:
+                    hidden = torch.empty(
+                        (1, input_ids.shape[1], hidden_size),
+                        dtype=self.dtype,
+                        device=self.device_str,
+                    )
+                    dist.recv(
+                        hidden,
+                        src=dist.get_global_rank(group.group, rank - 1),
+                        group=group.group,
+                    )
+                else:
+                    hidden = None
+                hidden = encoder.stage_forward(
+                    hidden,
+                    input_ids,
+                    attention_mask,
+                    lo=lo,
+                    hi=hi,
+                    device=self.device_str,
+                )
+                if rank < last:
+                    dist.send(
+                        hidden.contiguous(),
+                        dst=dist.get_global_rank(group.group, rank + 1),
+                        group=group.group,
+                    )
+                else:
+                    results[index] = hidden.to(self.dtype)
+        return tuple(self._broadcast_tensor(value, src=last) for value in results)
 
     def encode_prompt(self, prompt: str) -> torch.Tensor:
         return self._encode_prompts((prompt,))[0]
@@ -855,10 +1287,11 @@ class Magi2Pipeline(
             )
             pixels = pixels[:, :3].to(torch.float32).unsqueeze(2)
             with self._component_on_device(self.image_vae) as image_vae:
-                latent = image_vae.encode_video(
-                    pixels.to(self.device_str),
-                    use_sample=False,
-                )
+                with phase_timer("vae_encode"):
+                    latent = image_vae.encode_video(
+                        pixels.to(self.device_str),
+                        use_sample=False,
+                    )
         latent = self._broadcast_tensor(latent)
         feature = latent.unsqueeze(1)
         lengths = torch.tensor(
@@ -891,10 +1324,11 @@ class Magi2Pipeline(
         if not self._is_output_rank and not distributed_video_decode:
             return None
         with self._component_on_device(self.video_decoder) as video_decoder:
-            decoded = video_decoder.decode(
-                latent.to(self.device_str, dtype=self.dtype),
-                output_offload=True,
-            )
+            with phase_timer("vae_decode"):
+                decoded = video_decoder.decode(
+                    latent.to(self.device_str, dtype=self.dtype),
+                    output_offload=True,
+                )
         if not self._is_output_rank:
             return None
         if decoded.ndim != 5:
@@ -906,7 +1340,8 @@ class Magi2Pipeline(
         if not self._is_output_rank:
             return None
         with self._component_on_device(self.audio_decoder) as audio_decoder:
-            waveform = audio_decoder.decode(latent.transpose(1, 2).to(self.device_str))
+            with phase_timer("vae_decode_audio"):
+                waveform = audio_decoder.decode(latent.transpose(1, 2).to(self.device_str))
         audio = waveform.squeeze(0).transpose(0, 1).float().cpu().numpy()
         # MAGI emits 25 latent frames/s while Stable Audio's native latent
         # rate is 44,100/2,048. Preserve the reference Fourier resampling.
@@ -924,7 +1359,9 @@ class Magi2Pipeline(
         width: int,
         height: int,
         num_inference_steps: int,
+        fa_sparsity: float = 0.0,
     ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        _reset_all_stage_timers()
         ref_image_feat = None
         ref_image_feat_len = None
         if image is not None:
@@ -939,9 +1376,23 @@ class Magi2Pipeline(
             "MAGI2_NEGATIVE_PROMPT",
             DEFAULT_NEGATIVE_PROMPT,
         )
+        _perf_on = _perf_timing_enabled()
+        _perf_base = _perf_clock() if _perf_on else 0.0
         with self._conditioning_memory_window():
             context, context_null = self._encode_prompts((prompt, negative_prompt))
             special = self._pool_figure_token(prompt, context) if ref_image_feat is not None else None
+        _perf_textenc = _perf_clock() if _perf_on else 0.0
+        # OPT22: only the constant negative prompt is cached; user prompts are
+        # never written into the cache.
+        if self._opt22_neg_cache and context_null is not None and negative_prompt not in self._neg_embed_cache:
+            if len(self._neg_embed_cache) >= 8:
+                self._neg_embed_cache.clear()
+            self._neg_embed_cache[negative_prompt] = context_null
+            logger.info(
+                "[OPT22] cached negative embedding: shape=%s dtype=%s",
+                tuple(context_null.shape),
+                context_null.dtype,
+            )
 
         latent_height = height // MAGI2_GENERATION_CONFIG.video_vae_stride[1]
         latent_width = width // MAGI2_GENERATION_CONFIG.video_vae_stride[2]
@@ -1003,10 +1454,25 @@ class Magi2Pipeline(
             ref_image_feat=ref_image_feat,
             ref_image_feat_len=ref_image_feat_len,
             ref_image_special_token_embedding=special,
+            fa_sparsity=fa_sparsity,
         )
         latent, audio_latent = self.sampler.sample(sampler_input)
+        _perf_denoise = _perf_clock() if _perf_on else 0.0
         video = self._decode_video(latent)
+        _perf_vae_video = _perf_clock() if _perf_on else 0.0
         audio = self._decode_audio(audio_latent)
+        _perf_vae_audio = _perf_clock() if _perf_on else 0.0
+        if _perf_on:
+            _perf_report(
+                steps=num_inference_steps,
+                video_s=float(MAGI2_GENERATION_CONFIG.duration_seconds),
+                textenc_s=_perf_textenc - _perf_base,
+                denoise_s=_perf_denoise - _perf_textenc,
+                vae_video_s=_perf_vae_video - _perf_denoise,
+                vae_audio_s=_perf_vae_audio - _perf_vae_video,
+                e2e_s=_perf_vae_audio - _perf_base,
+            )
+        _stage_report(_collect_all_stage_timers())
         return video, audio
 
     @torch.inference_mode()
@@ -1074,6 +1540,19 @@ class Magi2Pipeline(
         if steps <= 0:
             raise OmniClientError("MAGI-2 inference steps must be positive")
 
+        fa_sparsity_value = extra.get("fa_sparsity", os.environ.get("MAGI2_FA_SPARSITY"))
+        if fa_sparsity_value is None or fa_sparsity_value == "":
+            fa_sparsity = 0.0
+        else:
+            try:
+                fa_sparsity = float(fa_sparsity_value)
+            except (TypeError, ValueError) as exc:
+                raise OmniClientError("MAGI-2 fa_sparsity must be a number in [0, 1)") from exc
+            if not math.isfinite(fa_sparsity) or not 0.0 <= fa_sparsity < 1.0:
+                raise OmniClientError("MAGI-2 fa_sparsity must be a finite number in [0, 1)")
+        if fa_sparsity > 0.0:
+            logger.info("MAGI-2 FA sparse attention requested: sparsity=%.3f", fa_sparsity)
+
         output_width = extra.get("output_width")
         output_height = extra.get("output_height")
         if (output_width is None) != (output_height is None):
@@ -1120,6 +1599,7 @@ class Magi2Pipeline(
                 width=width,
                 height=height,
                 num_inference_steps=steps,
+                fa_sparsity=fa_sparsity,
             )
             if has_accelerator:
                 torch.accelerator.synchronize()
