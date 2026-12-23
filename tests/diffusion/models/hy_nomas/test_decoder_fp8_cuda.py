@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 from vllm.config import LoadConfig, set_current_vllm_config
 from vllm.model_executor.kernels.linear.scaled_mm import Fp8BlockScaledMMLinearKernel
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.forward_context import set_forward_context
@@ -37,8 +37,23 @@ def runtime_config(tmp_path):
 
 
 @pytest.mark.nvidia_only
-@hardware_test(res={"cuda": ["L4", "H100", "H200", "B200"]}, num_cards=1)
-@pytest.mark.parametrize("load_device", ["cuda", "cpu"], ids=["resident", "cpu-offload"])
+@pytest.mark.parametrize(
+    "load_device",
+    [
+        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1), id="l4-resident"),
+        pytest.param("cpu", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1), id="l4-cpu-offload"),
+        pytest.param(
+            "cuda",
+            marks=hardware_marks(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1),
+            id="hopper-resident",
+        ),
+        pytest.param(
+            "cpu",
+            marks=hardware_marks(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1),
+            id="hopper-cpu-offload",
+        ),
+    ],
+)
 @torch.inference_mode()
 def test_mixed_decoder_stacking_and_fp8_execution(
     tmp_path, runtime_config, single_rank_parallel, monkeypatch, load_device
@@ -113,3 +128,15 @@ def test_mixed_decoder_stacking_and_fp8_execution(
     for actual, expected in [(actual_q, expected_q), (layer.mlp(x), reference.decoder.layers[0].mlp(x))]:
         relative_l2 = (actual.float() - expected.float()).norm() / expected.float().norm()
         assert actual.dtype == torch.bfloat16 and relative_l2 < 0.12
+
+    if load_device == "cuda":
+        marlin_options = OmniDiffusionConfig(
+            model=str(tmp_path), dtype=torch.bfloat16, enforce_eager=True, linear_backend="marlin"
+        )
+        marlin_vllm_config = create_diffusion_vllm_config(device, marlin_options)
+        with (
+            set_current_vllm_config(marlin_vllm_config),
+            set_current_diffusion_config(marlin_options),
+            pytest.raises(ValueError, match="PixelUMM requires block-FP8 compute, got MarlinFP8ScaledMMLinearKernel"),
+        ):
+            build_decoder(config, device, fp8_checkpoint=path)

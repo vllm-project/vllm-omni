@@ -67,15 +67,7 @@ LATENT_TOKEN_GRID = 2
 _QK_CHUNK_INPUT_BYTES = 16 * 2**20
 
 
-def _ensure_block_fp8_kernel(method: Fp8LinearMethod) -> None:
-    """Ensure ``method`` uses a block-FP8 kernel, rescuing automatic weight-only fallback.
-
-    vLLM's CUDA block-FP8 table orders weight-only W8A16 kernels (such as Marlin and Humming)
-    ahead of Triton block-FP8. When automatic dispatch (or fallback from an unrelated backend)
-    selects a non-block kernel, re-select among ``Fp8BlockScaledMMLinearKernel`` candidates and
-    clear ``method.use_marlin`` so post-load processing follows the block-FP8 path. Explicit
-    requests for incompatible backends continue to raise ``ValueError``.
-    """
+def _ensure_block_fp8_kernel(module: nn.Module, method: Fp8LinearMethod) -> None:
     if isinstance(method.fp8_linear, Fp8BlockScaledMMLinearKernel):
         return
 
@@ -85,6 +77,7 @@ def _ensure_block_fp8_kernel(method: Fp8LinearMethod) -> None:
         _POSSIBLE_FP8_BLOCK_KERNELS,
         choose_scaled_mm_linear_kernel,
     )
+    from vllm.model_executor.layers.fusion.quant_activation import expose_input_quant_key
 
     vllm_config = get_current_vllm_config_or_none()
     backend = "auto"
@@ -102,7 +95,10 @@ def _ensure_block_fp8_kernel(method: Fp8LinearMethod) -> None:
     }
     try:
         kernel_cls = choose_scaled_mm_linear_kernel(
-            config=method.fp8_linear.config, possible_kernels=block_kernels, quantization="fp8_block_w8a8"
+            config=method.fp8_linear.config,
+            possible_kernels=block_kernels,
+            quantization="fp8_block_w8a8",
+            activation_quant_key=method.activation_quant_key,
         )
     except ValueError as exc:
         raise ValueError(
@@ -118,6 +114,7 @@ def _ensure_block_fp8_kernel(method: Fp8LinearMethod) -> None:
     )
     method.fp8_linear = kernel_cls(method.fp8_linear.config)
     method.use_marlin = False
+    expose_input_quant_key(module, method.fp8_linear)
 
 
 @dataclass(frozen=True)
@@ -935,7 +932,7 @@ class PixelUMMDecoder(nn.Module):
                 method = getattr(module, "quant_method", None)
                 if not isinstance(method, Fp8LinearMethod):
                     continue
-                _ensure_block_fp8_kernel(method)
+                _ensure_block_fp8_kernel(module, method)
                 module._quant_weight_postprocess_device = self.device
         self.temporal_window_latents = temporal_window_latents
         self.temporal_overlap_latents = temporal_overlap_latents
