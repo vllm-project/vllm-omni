@@ -934,6 +934,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # detect image-generation requests and apply their own prompt
                 # rewrites (e.g. query-token expansion, placeholder injection).
                 mm_processor_kwargs["modalities"] = ["img2img"] if is_img2img else ["image"]
+                image_seed = extra_body.get("seed")
+                if image_seed is None:
+                    image_seed = getattr(request, "seed", None)
+                if is_img2img and image_seed is not None:
+                    mm_processor_kwargs["vae_generator_seed"] = image_seed
                 tprompt["mm_processor_kwargs"] = mm_processor_kwargs
                 if engine_prompt_image is not None:
                     tprompt["multi_modal_data"] = engine_prompt_image
@@ -1046,10 +1051,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     if hasattr(sp, "num_inference_steps") and num_inference_steps is not None:
                         sp.num_inference_steps = num_inference_steps
                     if isinstance(sp, OmniDiffusionSamplingParams):
-                        quality = extra_body.get("quality")
+                        has_stage_seed = idx < len(getattr(request, "sampling_params_list", ())) and sp.seed is not None
                         self._set_if_supported(
                             sp,
-                            quality=quality,
+                            quality=extra_body.get("quality"),
+                            seed=None if has_stage_seed else extra_body.get("seed"),
                         )
                         apply_normalized_diffusion_request_extra_args(sp, normalized_extra_args)
                     else:

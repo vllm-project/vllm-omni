@@ -67,7 +67,9 @@ The selector must not duplicate device capability or package-availability
 policy that belongs to the platform.
 
 For `method="block_sparse"`, the platform requires an explicit provider and
-checks the shared method's CUDA requirement before loading it. It resolves the
+checks that the shared method is on a supported platform (CUDA or XPU) before
+loading it. Provider adapters own their own platform and dependency checks; see
+[shared block-sparse attention on XPU](xpu_block_sparse.md). It resolves the
 registered backend and calls its adapter's `validate_selection()` with the
 unchanged implementation ID and head size (`-1` for capability queries).
 Dense availability and head-size checks do not establish sparse support and
@@ -105,6 +107,21 @@ compatibility. FP8 modes require FP8, and MXFP4 options require MXFP4. Options
 without a matching selected precision are rejected for default, per-role and
 scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
 configuration contract; they may still select native attention at execution.
+
+For ROCm `FLASH_ATTN`, explicit `fp8` selects the AITER per-tensor path for
+dense BSHD inputs. It uses separate scalar descales for Q, K and V
+and restores the caller's dtype before projection. Causal attention requires
+at least as many keys as queries. The bottom-right mask allows query `i`
+to attend to keys `j <= i + kv_len - q_len` with zero-based indices.
+For 128 queries and 192 keys, the first query can attend to keys 0 through 64
+and the last query can attend to all 192 keys.
+D128 uses separate rotation and quantization so that the per-tensor scale
+comes from the stored BF16 or FP16 values supplied to the quantizer. AITER's
+`quantize_fp8_rotated` computes partial maxima during rotation. Before switching
+to that helper, compare its FP8 values and scales with the two-step path on
+both supported architectures and input dtypes.
+Unsupported metadata must not silently switch a quantized call to SDPA.
+See the [attention precision limits](../../user_guide/diffusion/attention_backends.md).
 
 ## Model integration contract
 
