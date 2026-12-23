@@ -1558,6 +1558,7 @@ class MiniMaxH3DiTModel(nn.Module):
         modules.append((self.final_layer.adaln_proj._cache_name, self.final_layer.adaln_proj.linear))
         return modules
 
+    @torch.compiler.disable
     def _adaln_cache_key(self, unique_timesteps: torch.Tensor, t_emb: torch.Tensor) -> Any | None:
         """Name the step's timestep values instead of hashing its embedding.
 
