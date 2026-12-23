@@ -161,15 +161,17 @@ does this for a Thinker reply of at most one token, which has no hidden-state ro
 for the Talker. The count covers the tokens the output processor has seen, up to a
 stop string and including an end-of-sequence token.
 
-It also sets `SPEECH_SKIPPED_KEY` on the source output, and the orchestrator copies
-the mark to a terminal audio output. Non-streaming chat then returns the reply with a
-null `audio`. There, an empty audio output without the mark is an error, for example
+It also sets `skip_generation` on the source output, and the orchestrator copies the
+flag to a terminal audio output. Chat reads the same flag when a payload with
+`meta.skip_generation` ends the audio stages. Non-streaming chat then returns the text,
+even an empty string, with a null `audio`. A request for `["audio"]` alone has no text to
+return and gets an error. So does an empty audio output without the flag, for example
 when the Talker finishes without a codec token. A stream ends with an empty audio chunk
-in both cases.
+in all these cases.
 
 If the request's final stage has another output type, such as the `timestamps` stage
 that `--forced-aligner` appends, the reply still completes without a Talker, but the
-empty output has that type, without audio and without the mark. Chat doesn't render a
+empty output has that type, without audio and without the flag. Chat doesn't render a
 `timestamps` output, so the client gets the text alone if the request asked for text.
 With `["audio", "timestamps"]` nothing is left to render: a non-streaming reply has an
 empty `choices` list, and a stream has no choice and no `finish_reason`, only `[DONE]`

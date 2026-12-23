@@ -224,8 +224,15 @@ are the MAGI-2-specific qualified combinations.
 | VAE patch parallel | TurboVAE tile decode across the complete worker group | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | Cache-DiT | Repeated Preview transformer layers; approximate | [Cache-DiT](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md) |
 | One-device offload | Ordinary layerwise DiT plus native auxiliary CPU staging | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) |
+| MagiCompiler (optional) | Opt-in `MAGI2_COMPILER_BACKEND=magi` (`torch` default; `none` eager) and `MAGI2_MAGI_CPU_OFFLOAD=1` (`magi_compiler` runtime package; offload/whole-block mutually exclusive with vLLM-Omni offload, HSDP, and Cache-DiT) | [Regional compilation](../../docs/user_guide/diffusion/regional_compilation.md) |
 | Quantization | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Ring / pipeline parallel | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+
+With `MAGI2_COMPILER_BACKEND=magi`, setting `MAGI2_MAGI_CUDAGRAPH` to
+`PIECEWISE` or `FULL` enables whole-block compilation by default. When prompt
+encoding moves the output rank's transformer shard to CPU, all ranks discard
+that model's captured graphs. The next denoising step captures new graphs
+using the restored weights. Later steps can replay them within the request.
 
 DP request waves must contain exactly `data_parallel_size` requests with the
 same explicit step count. Data-parallel replicas require TP=1. SP-only DLO

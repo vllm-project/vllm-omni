@@ -10,6 +10,7 @@ import contextlib
 import copy
 import os
 import threading
+import time
 import uuid as _uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -48,13 +49,18 @@ from vllm_omni.engine.messages import (
 from vllm_omni.engine.stage_client import StageClient, StagePoolClient
 from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_engine_startup import (
+    ALL_CUDA_GPUS,
     LocalReplicaStartupError,
+    MPGroup,
+    MPJoin,
     OmniMasterServer,
     StageReplicaResources,
     connect_remote_diffusion_proc,
     connect_remote_engine_cores,
+    init_gpu_uuids,
     launch_diffusion_stage_replica,
     launch_stage_replica,
+    mp_init_group,
 )
 from vllm_omni.engine.stage_init_utils import (
     LogicalStageInitPlan,
@@ -722,7 +728,7 @@ class StageRuntime:
         self._init_cancelled.set()
 
     def shutdown(self) -> None:
-        self._init_cancelled.set()
+        self.cancel_initialization()
         if self.sharing is not None:
             # The orchestrator must finish async, consumer-first teardown.
             # In particular, never bypass an unconfirmed consumer exit here.
@@ -1662,6 +1668,15 @@ class StageRuntime:
 # ===========================================================================
 
 
+@dataclass
+class _MPStartup:
+    """Follower reports live only for the duration of a leader's startup."""
+
+    followers: dict[int, tuple[bytes, tuple[str, ...]]] = field(default_factory=dict)
+    admitted: bool = False
+    permitted: set[int] = field(default_factory=set)
+
+
 class DistStageRuntime(StageRuntime):
     """Stage runtime for distributed (single_stage_mode) deployment.
 
@@ -1714,6 +1729,119 @@ class DistStageRuntime(StageRuntime):
         self._coordinator_runtime: Any | None = None
         self._omni_dp_size_local = omni_dp_size_local
         self._stage_remote_factory_contexts: dict[int, StageRemoteFactoryContext] = {}
+        self._init_condition = threading.Condition()
+        self._initializing_gpus: set[str] = set()
+        self._unconfirmed_gpus: set[str] = set()
+        self._mp_groups: dict[MPGroup, _MPStartup] = {}
+
+    def _record_unconfirmed_init(self, devices: tuple[str, ...]) -> None:
+        with self._init_condition:
+            self._unconfirmed_gpus.update(devices)
+
+    def cancel_initialization(self) -> None:
+        with self._init_condition:
+            super().cancel_initialization()
+            self._init_condition.notify_all()
+
+    def _join_mp_group(self, join: MPJoin, identity: bytes) -> str:
+        """Record each rank once and grant only the original follower permission to spawn."""
+        with self._init_condition:
+            if self._init_cancelled.is_set() or not 0 < join.rank < join.group.nodes or not join.devices:
+                return "rejected"
+            startup = self._mp_groups.get(join.group)
+            if join.joined and (startup is None or join.rank not in startup.followers):
+                return "rejected"
+            if startup is None:
+                return "waiting"
+            report = (identity, join.devices)
+            if join.rank not in startup.followers:
+                startup.followers[join.rank] = report
+                self._init_condition.notify_all()
+            elif startup.followers[join.rank] != report:
+                return "rejected"
+            if not startup.admitted:
+                return "joined"
+            startup.permitted.add(join.rank)
+            self._init_condition.notify_all()
+            return "admitted"
+
+    @staticmethod
+    def _overlap(devices: tuple[str, ...], occupied: set[str]) -> set[str]:
+        """Ray's unknown placement conflicts with any nonempty CUDA reservation."""
+        if ALL_CUDA_GPUS in devices:
+            return occupied
+        if devices and ALL_CUDA_GPUS in occupied:
+            return {ALL_CUDA_GPUS}
+        return occupied.intersection(devices)
+
+    @contextmanager
+    def _reserve_init_gpus(self, devices: tuple[str, ...], group: MPGroup | None = None) -> Iterator[tuple[str, ...]]:
+        """Collect follower reports and reserve the entire replica within one deadline."""
+        deadline = time.monotonic() + self._stage_init_timeout
+        startup = _MPStartup()
+        if group is not None:
+            with self._init_condition:
+                if group in self._mp_groups:
+                    raise RuntimeError(f"Duplicate MP leader for {group}")
+                self._mp_groups[group] = startup
+                self._init_condition.notify_all()
+        ready = False
+        try:
+            with self._init_condition:
+                if group is not None:
+                    if not self._init_condition.wait_for(
+                        lambda: self._init_cancelled.is_set() or len(startup.followers) == group.nodes - 1,
+                        timeout=max(0, deadline - time.monotonic()),
+                    ):
+                        raise TimeoutError(f"Timed out waiting for MP followers for {group}")
+                    devices += tuple(gpu for _, gpus in startup.followers.values() for gpu in gpus)
+                if not self._init_condition.wait_for(
+                    lambda: self._init_cancelled.is_set() or not self._overlap(devices, self._initializing_gpus),
+                    timeout=max(0, deadline - time.monotonic()),
+                ):
+                    raise TimeoutError(f"Timed out waiting for EngineCore initialization on {devices}")
+                if self._init_cancelled.is_set():
+                    raise RuntimeError("Stage initialization was cancelled while waiting for GPUs")
+                if blocked := self._overlap(devices, self._unconfirmed_gpus):
+                    raise RuntimeError(
+                        f"Remote EngineCore initialization unconfirmed on {sorted(blocked)}. "
+                        "Stop the affected workers and restart the Stage CLI head before reusing these GPUs."
+                    )
+                self._initializing_gpus.update(devices)
+                startup.admitted = True
+                if group is not None:
+                    self._init_condition.notify_all()
+                    if not self._init_condition.wait_for(
+                        lambda: self._init_cancelled.is_set() or len(startup.permitted) == group.nodes - 1,
+                        timeout=max(0, deadline - time.monotonic()),
+                    ):
+                        raise TimeoutError(f"Timed out waiting for MP followers to collect admission for {group}")
+                    if self._init_cancelled.is_set():
+                        raise RuntimeError("Stage initialization was cancelled during MP admission")
+            yield devices
+            ready = True
+        finally:
+            with self._init_condition:
+                if group is not None:
+                    del self._mp_groups[group]
+                if not ready and startup.permitted:
+                    self._unconfirmed_gpus.update(devices)
+                if startup.admitted:
+                    self._initializing_gpus.difference_update(devices)
+                self._init_condition.notify_all()
+
+    def _initialize_local_llm_replica(self, plan: ReplicaInitPlan, stage_init_timeout: int) -> StagePoolClient:
+        if plan.stage_vllm_config is None:
+            raise RuntimeError(f"LLM stage {plan.metadata.stage_id} is missing its engine configuration")
+        cfg = plan.metadata.runtime_cfg
+        devices = self._resolve_replica_physical_devices(plan.metadata.stage_id, cfg)
+        if devices is None:
+            env = cfg.get("env") if isinstance(cfg, Mapping) else getattr(cfg, "env", None)
+            key = current_omni_platform.device_control_env_var
+            devices = str(env[key]) if isinstance(env, Mapping) and key in env else self._init_visible_devices_baseline
+        pc = plan.stage_vllm_config.parallel_config
+        with self._reserve_init_gpus(init_gpu_uuids(devices, pc), mp_init_group(plan.metadata.stage_id, pc)):
+            return super()._initialize_local_llm_replica(plan, stage_init_timeout)
 
     def create_membership_controller(self) -> Any | None:
         if self._coordinator_runtime is None:
@@ -1920,6 +2048,7 @@ class DistStageRuntime(StageRuntime):
             stage_replica_counts=stage_replica_counts,
             coordinator_router_address=self._coordinator_runtime.router_address,
             on_register=self._dispatch_master_register,
+            on_mp_join=self._join_mp_group,
             head_local_replicas=head_local_replicas,
             deployment_id=self._deployment_id,
         )
@@ -1972,7 +2101,8 @@ class DistStageRuntime(StageRuntime):
 
         Used by both initial remote slots and dynamic headless registrations.
         """
-        if self._omni_master_server is None:
+        master = self._omni_master_server
+        if master is None:
             raise RuntimeError("OmniMasterServer is not running; cannot create remote replica")
         stage_id = ctx.stage_id
         metadata = copy.deepcopy(ctx.base_metadata)
@@ -1989,7 +2119,7 @@ class DistStageRuntime(StageRuntime):
                     replica_id,
                 )
                 with connect_remote_diffusion_proc(
-                    omni_master_server=self._omni_master_server,
+                    omni_master_server=master,
                     stage_id=stage_id,
                     replica_id=replica_id,
                 ) as remote_resources:
@@ -2023,22 +2153,30 @@ class DistStageRuntime(StageRuntime):
             raise RuntimeError(f"Remote LLM stage {stage_id} is missing executor_class")
         vllm_config = copy.deepcopy(ctx.vllm_config)
         vllm_config.parallel_config.data_parallel_size_local = 0
+        alloc = master.get_allocation(stage_id, replica_id)
         resources = None
         try:
             logger.info("[DistStageRuntime] Remote LLM handshake started stage=%d replica=%d", stage_id, replica_id)
-            with connect_remote_engine_cores(
-                vllm_config=vllm_config,
-                omni_master_server=self._omni_master_server,
-                stage_id=stage_id,
-                replica_id=replica_id,
-            ) as remote_resources:
+            hello_deadline = time.monotonic() + self._stage_init_timeout
+            with (
+                self._reserve_init_gpus(alloc.init_gpu_uuids, alloc.mp_group) as reserved,
+                connect_remote_engine_cores(
+                    vllm_config=vllm_config,
+                    omni_master_server=master,
+                    stage_id=stage_id,
+                    replica_id=replica_id,
+                    hello_deadline=hello_deadline,
+                    on_unconfirmed_init=lambda: self._record_unconfirmed_init(reserved),
+                    stage_init_timeout=self._stage_init_timeout,
+                ) as remote_resources,
+            ):
                 resources = remote_resources
             if resources is None:
                 raise RuntimeError(f"Remote LLM stage {stage_id} returned no resources")
             if resources.addresses is None:
                 raise RuntimeError(f"Remote LLM stage {stage_id} returned no addresses")
             client_addresses = self._client_addresses_from_zmq(resources.addresses)
-            replica_host = self._omni_master_server.get_replica_host(stage_id, replica_id)
+            replica_host = master.get_replica_host(stage_id, replica_id)
             if replica_host:
                 client_addresses["replica_host"] = replica_host
             client = StageEngineCoreClientBase.make_async_mp_client(
@@ -2053,6 +2191,8 @@ class DistStageRuntime(StageRuntime):
             logger.info("[DistStageRuntime] Remote LLM replica attached stage=%d replica=%d", stage_id, replica_id)
             return client
         except Exception:
+            if resources is None:
+                master.release_route_port_reservations(stage_id, replica_id)
             self._cleanup_launched_resources(
                 stage_id=stage_id,
                 resources=resources,

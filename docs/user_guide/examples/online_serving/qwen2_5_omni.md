@@ -82,10 +82,10 @@ You can control output modalities to specify which types of output the model sho
 
 A reply has no speech when it has at most one token, for example with `"max_tokens": 1` or a `stop` string that matches the first token. The end-of-sequence token counts, so a one-token word followed by it is eligible for speech. The request then ends without starting the Talker. Like any speech request, it fails if no Talker replica is attached. Otherwise the reply is:
 
-- Non-streaming: `message.content` has the text and `message.audio` is `null`, in every supported chat audio format. With `["audio"]`, `message.content` is `null` too, so the response has neither text nor audio. Request `["text", "audio"]` to get the text.
+- Non-streaming: `message.content` has the text and `message.audio` is `null`. With `["audio"]` there is no text to return, so the request gets a 400 error, `Audio generation completed but no audio was produced.` Request `["text", "audio"]` to get the text.
 - Streaming: the text, then an audio chunk with empty `content`, and `[DONE]`. With `["audio"]`, only the empty chunk and `[DONE]`.
 
-This is for a pipeline that ends with the audio stage. With `--forced-aligner`, a request without `modalities` ends with the timestamps stage: its stream has the text, a chunk without content that has the `finish_reason`, and `[DONE]`, and no audio chunk.
+This is the response when the request ends at the audio stage. With `--forced-aligner`, a request without `modalities` ends at the timestamps stage instead: its stream has the text, a chunk without content that has the `finish_reason`, and `[DONE]`, and no audio chunk.
 
 ### Using curl
 

@@ -289,3 +289,11 @@ omni = Omni(model="<autoround-mxfp8-model>")
    `--output-dir`), regenerate it with the current script. The old script
    wrote a separate `quantization_config.json` that is not read by vLLM-Omni;
    the current script injects the config directly into `transformer/config.json`.
+
+## MiniMax H3 offline MX checkpoints
+
+On Ascend A5 (`Ascend950*`), MiniMax H3 overrides transformer weights with ModelSlim `W8A8_MXFP8` / `W4A4_MXFP4` / `W4A4_MXFP4_DUALSCALE` deliveries via `additional_config.offline_quantization` while keeping `model` at the original partition (`Omni(model="/path/to/FL2VA", trust_remote_code=True, quantization_config=None, additional_config={"offline_quantization": {"components": {"transformer": "/path/to/mx/transformer"}, "execution_mode": "native_mx"}})`):
+
+- Pass `path` or `components={"transformer": ...}` with transformer `quantization_config=None`; `execution_mode` defaults to `native_auto` (`native_mx` on A5 via `vllm_omni/quantization/npu_mx.py`; set `"dequantize"` explicitly on CPU without `torch_npu`). Per-layer precision follows `quant_model_description.json`; fused QKV projections share one scheme, identical `*.safetensors.index.json` aliases coexist, and conflicting maps fail.
+- Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale; `W4A4_MXFP4_DUALSCALE` is covered by unit tests while A5 E2E runs validate mixed `W4A4_MXFP4` + `W8A8_MXFP8`); unlike preprocessed FP8 checkpoints above, `native_mx` stages in BF16 and encodes once into MX groups of 32 at load time. Requires a standalone H3 partition without HSDP, HWR, file-backed offload, ControlNet, LoRA/fused adapters, or combined FL2VA/Ref2VA.
+- Manual A5 test: `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5' --run-level advanced_model`. Ascend A5 evidence is validated on `quay.io/ascend/vllm-omni:v0.35.0rc1-a5` (vLLM `0.35.0`, `torch_npu 2.13.0.post1`) and `quay.io/ascend/vllm-omni:v0.34.0-a5` (vLLM `0.34.0`, `torch_npu 2.10.0.post7`).

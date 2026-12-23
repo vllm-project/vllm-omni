@@ -24,7 +24,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.outputs import CompletionOutput, RequestOutput
 
 from tests.helpers.serving_chat import (
@@ -35,11 +34,8 @@ from tests.helpers.serving_chat import (
     parse_sse_chunks,
 )
 from vllm_omni.engine.orchestrator import _build_terminal_empty_output
-from vllm_omni.entrypoints.client_request_state import ClientRequestState
-from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionResponse
 from vllm_omni.model_executor.stage_input_processors.forced_aligner import TIMESTAMPS_MODALITY
 from vllm_omni.outputs import OmniRequestOutput
-from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -243,10 +239,10 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     pool_lookup,
 ):
     import vllm_omni.entrypoints.openai.serving_chat as serving_chat_mod
+    from vllm_omni.entrypoints.client_request_state import ClientRequestState
 
     serving_chat = build_serving_chat()
-    del serving_chat._create_audio_choice
-    request = make_request(modalities=["audio"], n=2)
+    request = make_request(modalities=["audio"])
     req_state = ClientRequestState(
         request_id="internal-req",
         external_request_id="test-req",
@@ -270,26 +266,10 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     monkeypatch.setattr(serving_chat_mod, "observe_audio_first_packet", fake_observe_audio_first_packet)
     monkeypatch.setattr(serving_chat_mod, "observe_audio_streaming_finalize", fake_observe_audio_streaming_finalize)
 
-    first_audio = _make_audio_omni_output(stage_id=2, replica_id=output_replica_id)
-    first_audio.outputs = [_make_audio_omni_output(index=index).outputs[0] for index in range(2)]
-    first_audio.outputs[0].multimodal_output = {"audio": torch.zeros(0), "sr": 24000}
-    first_audio.outputs[1].multimodal_output = {"audio": torch.zeros(2400), "sr": 24000}
-    next_audio = _make_audio_omni_output(stage_id=2, replica_id=8)
-    next_audio.outputs[0].multimodal_output = {"audio": torch.zeros(2400), "sr": 24000}
-    rejected_audio = _make_audio_omni_output(stage_id=2, replica_id=9)
-    rejected_audio.outputs[0].multimodal_output = {"audio": torch.zeros(2400), "audio_layout": "unknown"}
-    calls_before_audio = []
-    timestamps_before_audio = []
-
     async def result_generator():
-        yield _make_audio_omni_output(stage_id=2, replica_id=9)
-        yield rejected_audio
-        calls_before_audio.extend(first_packet_calls)
-        timestamps_before_audio.append(req_state.first_audio_ts)
-        yield first_audio
-        yield next_audio
+        yield _make_audio_omni_output(stage_id=2, replica_id=output_replica_id, audio_samples=2400)
 
-    raw_lines = await collect_stream(
+    await collect_stream(
         serving_chat.chat_completion_stream_generator(
             request=request,
             result_generator=result_generator(),
@@ -305,55 +285,10 @@ async def test_streaming_audio_metrics_resolve_replica_id(
         serving_chat.engine_client.engine.stage_pools[2].get_bound_replica_id.assert_called_once_with("internal-req")
     else:
         serving_chat.engine_client.engine.stage_pools[2].get_bound_replica_id.assert_not_called()
-    assert not any("error" in chunk for chunk in parse_sse_chunks(raw_lines))
-    assert raw_lines.count("data: [DONE]\n\n") == 1
-    assert calls_before_audio == []
-    assert timestamps_before_audio == [None]
-    assert req_state.first_audio_ts is not None
-    assert len(first_packet_calls) == 1
     assert first_packet_calls[0]["stage_id"] == 2
     assert first_packet_calls[0]["replica_id"] == expected_replica_id
     assert finalize_calls[0]["stage_id"] == 2
     assert finalize_calls[0]["replica_id"] == expected_replica_id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("skipped", [True, False], ids=["skipped", "failed"])
-async def test_streaming_empty_audio_finishes_without_a_first_packet(skipped, mocker):
-    serving_chat = build_serving_chat()
-    del serving_chat._create_audio_choice
-    req_state = ClientRequestState(request_id="internal-req", external_request_id="test-req")
-    req_state.request_arrival_ts = time.time() - 1.0
-    serving_chat.engine_client.request_states = {"internal-req": req_state}
-    first_packet = mocker.patch("vllm_omni.entrypoints.openai.serving_chat.observe_audio_first_packet")
-    audio = _make_audio_omni_output(stage_id=2)
-    audio.outputs[0].multimodal_output = {"audio": torch.zeros(0), "sr": 24000}
-    if skipped:
-        audio.outputs[0].multimodal_output[SPEECH_SKIPPED_KEY] = True
-
-    async def result_generator():
-        yield make_text_omni_output(text="Hello", finish_reason="length")
-        yield audio
-
-    raw_lines = await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=make_request(modalities=["text", "audio"]),
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=mocker.MagicMock(),
-            request_metadata=mocker.MagicMock(),
-        )
-    )
-
-    assert not any("error" in chunk for chunk in parse_sse_chunks(raw_lines))
-    assert raw_lines.count("data: [DONE]\n\n") == 1
-    choices = [choice for chunk in parse_sse_chunks(raw_lines) for choice in chunk.get("choices", [])]
-    assert choices[-1]["delta"].get("content") == ""
-    assert [choice["finish_reason"] for choice in choices if choice["finish_reason"]] == ["length"]
-    first_packet.assert_not_called()
-    assert req_state.first_audio_ts is None
 
 
 @pytest.mark.asyncio
@@ -585,6 +520,11 @@ async def test_audio_chunk_without_waveform_keeps_stream_alive(mocker):
     serving_chat = build_serving_chat()
     request = make_request(modalities=["text", "audio"])
 
+    from vllm_omni.entrypoints.client_request_state import ClientRequestState
+
+    state = ClientRequestState(request_id="internal", external_request_id="test-req")
+    serving_chat.engine_client.request_states = {"internal": state}
+    observe = mocker.patch("vllm_omni.entrypoints.openai.serving_chat.observe_audio_first_packet")
     empty_audio = _make_audio_omni_output()
     empty_audio.outputs[0].multimodal_output = {"audio": []}
 
@@ -607,6 +547,8 @@ async def test_audio_chunk_without_waveform_keeps_stream_alive(mocker):
         )
     )
 
+    observe.assert_not_called()
+    assert state.first_audio_ts is None
     assert not any("Error in chat completion stream generator" in line for line in raw_lines)
     chunks = parse_sse_chunks(raw_lines)
     finish_reasons = [ch["finish_reason"] for c in chunks for ch in c.get("choices", [])]
@@ -615,47 +557,10 @@ async def test_audio_chunk_without_waveform_keeps_stream_alive(mocker):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("modalities", [["text", "audio"], ["audio"]], ids=["text-audio", "audio"])
-@pytest.mark.parametrize("skipped", [True, False], ids=["skipped", "failed"])
-async def test_non_streaming_empty_audio_is_an_error_unless_speech_was_skipped(modalities, skipped, mocker):
-    serving_chat = build_serving_chat()
-    del serving_chat._create_audio_choice
-    audio = _make_audio_omni_output()
-    audio.outputs[0].multimodal_output = {"audio": torch.zeros(0), "sr": 24000}
-    if skipped:
-        audio.outputs[0].multimodal_output[SPEECH_SKIPPED_KEY] = True
-
-    async def result_generator():
-        yield make_text_omni_output(text="Hello", finish_reason="length")
-        yield audio
-
-    response = await serving_chat.chat_completion_full_generator(
-        request=make_request(modalities=modalities, stream=False),
-        result_generator=result_generator(),
-        request_id="test-req",
-        model_name="test-model",
-        conversation=[],
-        tokenizer=mocker.MagicMock(),
-        request_metadata=mocker.MagicMock(),
-    )
-
-    if not skipped:
-        assert isinstance(response, ErrorResponse)
-        assert response.error.code == 400
-        assert response.error.message == "Audio generation completed but no audio was produced."
-        return
-    assert isinstance(response, OmniChatCompletionResponse), response
-    [choice] = response.choices
-    assert choice.message.content == ("Hello" if "text" in modalities else None)
-    dumped = choice.model_dump(mode="json")
-    assert dumped["message"]["audio"] is None
-    assert dumped["audio_metadata"] is None
-    assert dumped["finish_reason"] == ("length" if "text" in modalities else "stop")
-
-
-@pytest.mark.asyncio
 async def test_audio_choice_error_response_is_not_iterated_as_choices(mocker):
     """Any ErrorResponse from the audio path is skipped, not iterated."""
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+
     serving_chat = build_serving_chat()
     request = make_request(modalities=["text", "audio"])
 

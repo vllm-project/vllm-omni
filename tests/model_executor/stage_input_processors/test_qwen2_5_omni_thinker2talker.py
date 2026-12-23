@@ -19,7 +19,6 @@ from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
     thinker2talker_full_payload,
     thinker2talker_token_only,
 )
-from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -157,7 +156,7 @@ def test_single_token_reply_has_no_talker_handoff():
     talker_inputs = thinker2talker_token_only(thinker_outputs, prompt=[{}, {}])
 
     assert [len(talker_input["prompt_token_ids"]) for talker_input in talker_inputs] == [len(prompt) + 2]
-    assert [getattr(output, SPEECH_SKIPPED_KEY, False) for output in thinker_outputs] == [True, False]
+    assert [getattr(output, "skip_generation", False) for output in thinker_outputs] == [True, False]
 
 
 def test_missing_hidden_returns_none():

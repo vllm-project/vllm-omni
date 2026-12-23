@@ -25,6 +25,7 @@ from torch import nn
 from transformers import AutoConfig, AutoModelForImageTextToText, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.diffusion.cache.cachedit import set_separate_cfg
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage21 import (
     DistributedAutoencoderKLQwenImage21,
@@ -89,6 +90,7 @@ logger = logging.getLogger(__name__)
 # Target area (in pixels) used to derive the output size from a condition
 # image's aspect ratio and to resize condition images before encoding.
 OUTPUT_RESOLUTION = 1024
+DEFAULT_NUM_INFERENCE_STEPS = 50
 
 # Re-export the shared metadata value locally so this pipeline keeps a nearby,
 # descriptive constant for validation without becoming the source of truth.
@@ -359,6 +361,9 @@ class QwenImage21Pipeline(
 
     supports_request_batch = True
     supports_step_execution: ClassVar[bool] = True
+    # Cache-DiT can skip repeated blocks while the transformer keeps its own
+    # prefix KV cache; other cache backends are still rejected for this pipeline.
+    supports_cache_dit = True
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -990,15 +995,15 @@ class QwenImage21Pipeline(
 
     @property
     def default_num_inference_steps(self):
-        """Step count implied by the model-level sampling grid, when present.
+        """Step count used when the request carries no explicit schedule.
 
-        The model runner falls back to this when the request carries neither
-        num_inference_steps, timesteps, nor sigmas.
+        A model-level sampling grid wins; otherwise this matches the 50-step
+        default that ``forward()`` resolves and the model runner refreshes for.
         """
         sample_sigmas = getattr(self, "sample_sigmas", None)
         if sample_sigmas is not None:
             return len(sample_sigmas)
-        return None
+        return DEFAULT_NUM_INFERENCE_STEPS
 
     @property
     def num_timesteps(self):
@@ -1228,7 +1233,7 @@ class QwenImage21Pipeline(
         height = common_sampling_params.height or OUTPUT_RESOLUTION
         width = common_sampling_params.width or OUTPUT_RESOLUTION
         height, width = normalize_min_aligned_size(height, width, self.vae_scale_factor * 2)
-        num_inference_steps = common_sampling_params.num_inference_steps or 50
+        num_inference_steps = common_sampling_params.num_inference_steps or DEFAULT_NUM_INFERENCE_STEPS
         sigmas = common_sampling_params.sigmas
         max_sequence_length = common_sampling_params.max_sequence_length or self._max_length
         num_images_per_prompt = (
@@ -1269,6 +1274,15 @@ class QwenImage21Pipeline(
             latents=latents,
             attention_kwargs=attention_kwargs,
         )
+        refresh_cache = getattr(self, "_cache_dit_refresh_for_schedule", None)
+        if refresh_cache is not None:
+            # The runner can only refresh before forward() resolves the request's
+            # effective sigmas. Size the context from the schedule diffuse() uses.
+            refresh_cache(self, ctx["timesteps"], None)
+        # Cache-DiT distinguishes CFG branches by transformer-forward parity.  Unlike
+        # the other diffusion pipelines this one learns the CFG mode per request, so
+        # update the installed cache context before the denoise loop starts.
+        set_separate_cfg(self.transformer, ctx["do_true_cfg"])
 
         latents = self.diffuse(
             ctx["prompt_embeds"],
@@ -1320,7 +1334,7 @@ class QwenImage21Pipeline(
             negative_prompt=negative_prompt,
             height=height,
             width=width,
-            num_inference_steps=sampling.num_inference_steps or 50,
+            num_inference_steps=sampling.num_inference_steps or DEFAULT_NUM_INFERENCE_STEPS,
             sigmas=sampling.sigmas,
             num_images_per_prompt=num_images_per_prompt,
             generator=sampling.generator,
@@ -1362,9 +1376,8 @@ class QwenImage21Pipeline(
         state.extra["width"] = width
         cache_enabled = getattr(self.transformer, "causal_condition", False)
         state.extra["kv_cache"] = (
-            QwenImage21KVCache({} for _ in self.transformer.transformer_blocks) if cache_enabled else None
+            QwenImage21KVCache({} for _ in range(self.transformer.num_transformer_blocks)) if cache_enabled else None
         )
-
         return state
 
     @staticmethod

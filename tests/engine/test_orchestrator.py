@@ -84,7 +84,6 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParam
 from vllm_omni.metrics.stats import StageRequestStats, StageStats
 from vllm_omni.model_executor.stage_input_processors import forced_aligner, qwen2_5_omni
 from vllm_omni.outputs import OmniRequestOutput, StagePostWarmupMemoryStats
-from vllm_omni.outputs.mm_outputs import SPEECH_SKIPPED_KEY
 from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 from vllm_omni.request import OmniRequest
 from vllm_omni.watermarking import AudioTensor, AudioWatermarkerBase
@@ -912,7 +911,7 @@ def _assert_reply_without_speech(messages: list[EngineQueueMessage], *, run: boo
     assert messages[0].engine_outputs.outputs[0].text == text
     completion = messages[-1].engine_outputs.outputs[0]
     assert completion.multimodal_output["audio"].numel() == 0
-    assert completion.multimodal_output[SPEECH_SKIPPED_KEY] is True
+    assert completion.multimodal_output["skip_generation"] is True
 
 
 @pytest.mark.asyncio
@@ -1151,7 +1150,7 @@ async def test_talker_output_decides_whether_code2wav_runs(orchestrator_factory,
     ]
     audio = messages[-1].engine_outputs.outputs[0].multimodal_output
     assert audio["audio"].numel() == 0
-    assert SPEECH_SKIPPED_KEY not in audio
+    assert "skip_generation" not in audio
     assert clients[2].add_request_calls == []
 
 
