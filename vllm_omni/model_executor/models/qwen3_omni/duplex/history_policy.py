@@ -17,7 +17,6 @@ from dataclasses import dataclass, field, fields, replace
 from typing import Literal
 
 import regex as re
-from vllm.logger import init_logger
 
 from vllm_omni.engine.duplex.contracts import DuplexToolCall
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
@@ -29,8 +28,6 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
     has_audio,
     is_camera_observation,
 )
-
-logger = init_logger(__name__)
 
 HISTORY_MIGRATION_GUIDE = "docs/design/fullduplex.md#migrating-qwen-history-settings"
 FULL_HISTORY_POLICY = "full_history"
@@ -81,13 +78,13 @@ class HistoryLimits:
 
     # Trigger and retention. Token targets take precedence over message counts.
     compression_trigger_tokens: int | None = None
-    recent_messages: int = 8
+    recent_messages: int | None = None
     keep_recent_dialogue_tokens: int | None = None
     keep_recent_image_tokens: int | None = None
 
     # Dialogue includes original audio. A single turn can exceed the input target.
     dialogue_input_tokens_per_summary: int | None = None
-    chunk_messages: int = 8
+    chunk_messages: int | None = None
     summary_target_tokens: int | None = None
     max_dialogue_summary_tokens: int = 512
 
@@ -113,23 +110,16 @@ class HistoryLimits:
     @classmethod
     def incremental(cls, *, max_model_len: int | None = None, **options: object) -> HistoryLimits:
         """Apply independent incremental defaults, preserving explicit limits."""
-        trigger: int | None = 15360
         cap = 4096
         target = 768
-        # Explicit retention needs a token window. Otherwise a message count
-        # or an unreachable implicit trigger selects the message window.
-        retention = ("keep_recent_dialogue_tokens", "keep_recent_image_tokens")
-        if not any(options.get(key) is not None for key in retention):
-            if "recent_messages" in options or "chunk_messages" in options:
-                trigger = None
-            elif max_model_len is not None and max_model_len <= trigger and "compression_trigger_tokens" not in options:
-                logger.warning(
-                    "Qwen default compression trigger %d cannot fit max_model_len=%d. Using message-based compression.",
-                    trigger,
-                    max_model_len,
-                )
-                trigger = None
-        options.setdefault("compression_trigger_tokens", trigger)
+        # A batch size alone never selects a message window. Explicit token
+        # retention still requires a token trigger, even with a message count.
+        if (
+            options.get("recent_messages") is None
+            or options.get("keep_recent_dialogue_tokens") is not None
+            or options.get("keep_recent_image_tokens") is not None
+        ):
+            options.setdefault("compression_trigger_tokens", 15360)
         if max_model_len is None or max_model_len > cap:
             options.setdefault("max_dialogue_summary_tokens", cap)
         options.setdefault("visual_summaries_per_merge", 3)
@@ -145,7 +135,7 @@ class HistoryLimits:
         image = limits.keep_recent_image_tokens
         if (
             "keep_recent_dialogue_tokens" not in options
-            and "chunk_messages" not in options
+            and limits.chunk_messages is None
             and limits.dialogue_input_tokens_per_summary is None
         ):
             dialogue = 8192
@@ -168,12 +158,17 @@ class HistoryLimits:
         return (
             self.dialogue_input_tokens_per_summary is None
             and self.keep_recent_dialogue_tokens is None
+            and self.chunk_messages is not None
             and size > self.chunk_messages
         )
 
     def message_cutoff(self, size: int) -> int:
         """Upper bound before the worker measures tokens or checks media pressure."""
-        return size if self.compression_trigger_tokens is not None else max(0, size - self.recent_messages)
+        if self.compression_trigger_tokens is not None:
+            return size
+        if self.recent_messages is None:
+            return 0
+        return max(0, size - self.recent_messages)
 
     def __post_init__(self) -> None:
         """Validate token/media budgets and visual decoding settings."""

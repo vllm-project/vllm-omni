@@ -337,7 +337,7 @@ def test_readding_old_cached_audio_does_not_change_eviction_order():
 @pytest.mark.asyncio
 async def test_unchanged_revision_skips_history_work_but_edits_and_progress_recompute(mocker):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
-    plugin._history_runtime = runtime()
+    plugin._history_runtime = runtime(recent_messages=8, chunk_messages=8)
     state, history = plugin.create_session_state(), text_history()
     owner = plugin._history_runtime
     bind_history(state.history_policy_state, history)
@@ -363,7 +363,7 @@ async def test_unchanged_revision_skips_history_work_but_edits_and_progress_reco
 
 def test_no_pending_work_is_cached_and_new_runtime_revalidates(mocker):
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
-    plugin._history_runtime = runtime()
+    plugin._history_runtime = runtime(recent_messages=8)
     state, history = plugin.create_session_state(), text_history(6)
     bind_history(state.history_policy_state, history)
     assert plugin.auxiliary_policy(state=state, history_revision=1, history=history) is None
@@ -431,7 +431,7 @@ def test_foreground_clipping_records_one_degradation_event(caplog):
 
 @pytest.mark.asyncio
 async def test_incremental_summary_reuses_previous_and_does_not_repeat_covered_sources():
-    owner = runtime()
+    owner = runtime(recent_messages=8, chunk_messages=8)
     state = owner.create_state()
     sync_history(state, text_history())
     first = await owner.prepare(state)
@@ -472,7 +472,7 @@ async def test_audio_pressure_precedes_text_window_and_uses_original_pcm_once():
 
 @pytest.mark.asyncio
 async def test_cached_decision_reconsiders_rejected_summary_for_custom_policy():
-    owner = runtime()
+    owner = runtime(recent_messages=8)
     state = owner.create_state()
     owner.policy = IdleHistoryPolicy()
     history = text_history()
@@ -486,7 +486,7 @@ async def test_cached_decision_reconsiders_rejected_summary_for_custom_policy():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("edit", ["truncate", "delete", "replace_audio"])
 async def test_source_edits_reject_late_results_and_invalidate_derived_memory(edit):
-    owner = runtime()
+    owner = runtime(recent_messages=8, chunk_messages=8)
     state = owner.create_state()
     history = text_history()
     if edit == "replace_audio":
@@ -636,7 +636,7 @@ async def test_cancelled_preparation_keeps_media_charged_until_cpu_worker_finish
 
 @pytest.mark.asyncio
 async def test_identical_pcm_in_distinct_turns_is_not_confused_with_current_input():
-    owner = runtime()
+    owner = runtime(recent_messages=8)
     state = owner.create_state()
     old, payload = audio_message(0)
     sync_history(state, [old, {"role": "assistant", "content": "old response"}])

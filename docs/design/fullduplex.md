@@ -510,21 +510,21 @@ example, setting `compression_trigger_tokens: 20000` changes only the
 trigger. On a 65536-token context, setting it to 15360 gives the same budgets
 as omitting it.
 
-- To keep the previous eight-message window, set `recent_messages: 8`.
-  Either `recent_messages` or `chunk_messages` selects a message window
-  unless you specify a token trigger or retention target. With a token
-  trigger, `chunk_messages` still sets the batch size if you omit both
-  dialogue token targets. To also restore
-  the old summary budgets, set `max_dialogue_summary_tokens: 512` and
-  `visual_summaries_per_merge: 5`.
+- Both message counts are optional and default to `null`. For the old
+  eight-message window and batch size, set `recent_messages: 8` and
+  `chunk_messages: 8`. To also restore the previous summary budgets, set
+  `max_dialogue_summary_tokens: 512` and `visual_summaries_per_merge: 5`.
+  Custom policies that use the built-in message selection helpers must
+  also set the counts they rely on.
 - If the combined retention targets would reach or exceed the trigger,
   Qwen keeps only the targets you supplied. For example, a 6000-token
   trigger cannot fit the default 8192 dialogue and 2048 image tokens.
   Explicitly conflicting limits still fail validation.
-- If stage 0's `max_model_len` is at most 15360 and no trigger or retention
-  target was specified, Qwen uses a message window. If the context is at
-  most 4096, the implicit dialogue output cap falls back to 512. Explicit
-  output caps must fit the context.
+- If stage 0's `max_model_len` is at most 15360, choose a lower token
+  trigger that leaves room for memory, the current input and the output.
+  The runtime warns when the trigger reaches the context limit and keeps
+  the token policy. For contexts of 4096 tokens or less, the implicit
+  dialogue output cap falls back to 512. Explicit output caps must fit the context.
 
 Update existing `duplex_session.model_custom_options` overlays before starting
 the server. Qwen rejects removed names during server configuration, even
@@ -613,7 +613,7 @@ deletes old frames.
 window. When no image target fits or you set it to `null`, Qwen uses the
 trigger as the image retention target. Visual priority and removal of fully summarized
 observations also apply with a message window.
-An explicit trigger at or above the Thinker's `max_model_len` produces a startup warning
+A trigger at or above the Thinker's `max_model_len` produces a startup warning
 because a foreground request can lose older turns before compression starts.
 
 ### Dialogue and visual summary limits
@@ -727,11 +727,14 @@ This scheduling option does not complete the response or truncate its audio.
 It provides additional compute overlap, whose latency and throughput effects
 must be measured for the actual stage placement.
 
-In message mode, Qwen uses `recent_messages` and `chunk_messages`
-(both default to 8). `compression_trigger_tokens` overrides `recent_messages`.
-Either `dialogue_input_tokens_per_summary` or `keep_recent_dialogue_tokens`
-overrides `chunk_messages`. Token targets must be positive integers. Audio count,
-audio bytes and image count can independently trigger compression.
+`recent_messages` opts into a message window when there is no explicit
+token trigger or retention target. `chunk_messages` only limits the size
+of a summary batch. Setting it alone keeps the 15360-token trigger.
+An explicit `dialogue_input_tokens_per_summary` or `keep_recent_dialogue_tokens`
+takes precedence over the batch count. An omitted count imposes no message
+limit. If both the trigger and `recent_messages` are `null`, dialogue length
+alone cannot trigger compression. Audio count, audio bytes and image count
+can independently trigger work.
 
 The image retention target controls how many original frames Qwen tries
 to keep after compression. In the video example, crossing 2048 image

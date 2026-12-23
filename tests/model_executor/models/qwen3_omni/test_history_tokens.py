@@ -139,6 +139,7 @@ async def test_incremental_deployment_defaults(tmp_path):
     state = owner.create_state()
     limits = state.limits
     assert limits.compression_trigger_tokens == 15360
+    assert limits.recent_messages is limits.chunk_messages is None
     assert (limits.keep_recent_dialogue_tokens, limits.keep_recent_image_tokens) == (8192, 2048)
     assert limits.summary_target_tokens == 768
     assert state.visual.memory.mid_group == 3
@@ -171,13 +172,41 @@ def test_incremental_overrides_only_change_requested_fields(overrides):
     assert actual.create_state().limits == replace(defaults, **overrides)
 
 
+def test_message_limits_are_opt_in():
+    limits = HistoryLimits()
+    assert limits.recent_messages is limits.chunk_messages is None
+    assert limits.message_cutoff(20) == 0
+    assert not limits.exceeds_message_batch(20)
+    assert HistoryLimits.incremental(recent_messages=None, chunk_messages=None) == HistoryLimits.incremental()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk, expected", [(None, 12), (4, 4)])
+async def test_explicit_message_window_has_no_implicit_batch_cap(chunk, expected):
+    owner = runtime(recent_messages=8, chunk_messages=chunk)
+    state = owner.create_state()
+    sync_history(state, [message for _ in range(10) for message in turn(10)])
+    request = await owner.prepare(state)
+    assert request.model_source.end == expected
+
+
+@pytest.mark.asyncio
+async def test_token_trigger_has_no_implicit_eight_message_batch():
+    owner = runtime(compression_trigger_tokens=200)
+    state = owner.create_state()
+    sync_history(state, [message for _ in range(10) for message in turn(100)])
+    request = await owner.prepare(state)
+    assert request.model_source.end == 20
+
+
 def test_incremental_window_selection():
     defaults = runtime(max_model_len=65536).limits
-    for options in (dict(recent_messages=8), dict(chunk_messages=4)):
-        limits = runtime(max_model_len=65536, **options).limits
-        assert limits.compression_trigger_tokens is None
-        assert limits.max_dialogue_summary_tokens == 4096
-        assert limits.visual_summaries_per_merge == 3
+    messages = runtime(max_model_len=65536, recent_messages=8).limits
+    assert messages.compression_trigger_tokens is None
+    assert messages.message_cutoff(20) == 12
+    assert messages.chunk_messages is None and not messages.exceeds_message_batch(12)
+    assert messages.max_dialogue_summary_tokens == 4096
+    assert messages.visual_summaries_per_merge == 3
 
     small = runtime(max_model_len=65536, compression_trigger_tokens=6000).limits
     assert small == replace(
@@ -185,7 +214,8 @@ def test_incremental_window_selection():
     )
     batch = runtime(max_model_len=65536, dialogue_input_tokens_per_summary=500).limits
     assert batch == replace(defaults, dialogue_input_tokens_per_summary=500, keep_recent_dialogue_tokens=None)
-    chunk = runtime(max_model_len=65536, compression_trigger_tokens=20000, chunk_messages=4).limits
+    chunk = runtime(max_model_len=65536, chunk_messages=4).limits
+    assert chunk.compression_trigger_tokens == 15360 and chunk.recent_messages is None
     assert chunk.keep_recent_dialogue_tokens is None and chunk.exceeds_message_batch(5)
     assert chunk.keep_recent_image_tokens == 2048
     cap = QwenHistoryRuntime("incremental", {"max_dialogue_summary_tokens": 512}).limits
@@ -193,12 +223,14 @@ def test_incremental_window_selection():
     assert cap.compression_trigger_tokens == 15360
 
 
-def test_incremental_rebind_restores_default_window():
+def test_small_context_keeps_token_policy_on_rebind():
     tiny = runtime(max_model_len=4096)
+    assert tiny.limits.compression_trigger_tokens == 15360
     assert tiny.limits.max_dialogue_summary_tokens == 512
     assert tiny.limits.summary_target_tokens is None
     owner = runtime(max_model_len=15360)
-    assert owner.limits.compression_trigger_tokens is None
+    assert owner.limits.compression_trigger_tokens == 15360
+    assert owner.limits.recent_messages is owner.limits.chunk_messages is None
     assert owner.limits.max_dialogue_summary_tokens == 4096
     assert owner.limits.visual_summaries_per_merge == 3
     owner.bind(Processor(), Mock(spec=ModelConfig, max_model_len=65536, multimodal_config=None))

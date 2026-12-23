@@ -249,7 +249,13 @@ async def test_oversized_visual_note_does_not_block_new_frames(outcome):
 @pytest.mark.parametrize("tokens", [False, True])
 @pytest.mark.parametrize(("text", "reason"), REJECTED_VISUAL_OUTPUTS)
 async def test_stalled_visual_allows_only_independent_dialogue(tokens, text, reason):
-    owner = runtime(**({"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 256} if tokens else {}))
+    owner = runtime(
+        **(
+            {"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 256}
+            if tokens
+            else {"recent_messages": 8, "chunk_messages": 8}
+        )
+    )
     state = owner.create_state()
     history = [*text_history(16), *camera_frames(11)]
     sync_history(state, history)
@@ -275,7 +281,11 @@ async def test_stalled_visual_allows_only_independent_dialogue(tokens, text, rea
 
 @pytest.mark.parametrize("tokens", [False, True])
 async def test_frame_over_context_limit_only_blocks_dependent_dialogue(tokens):
-    options = {"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 512} if tokens else {}
+    options = (
+        {"compression_trigger_tokens": 32, "dialogue_input_tokens_per_summary": 512}
+        if tokens
+        else {"recent_messages": 8}
+    )
     owner = runtime(max_model_len=4096, max_visual_summary_tokens=4000, **options)
     state = owner.create_state()
     history = [*text_history(4), image_message(), *text_history(12)]

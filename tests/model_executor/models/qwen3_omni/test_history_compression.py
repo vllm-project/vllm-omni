@@ -239,7 +239,12 @@ def test_invalid_external_policy_is_rejected_at_load(name, error, match):
 async def test_external_compressor_config_to_prompt_to_stored_memory():
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     plugin.configure_server(
-        DuplexSessionRuntimeConfig(model_custom_options={"history_policy": __name__ + ":StructuredMemoryPolicy"})
+        DuplexSessionRuntimeConfig(
+            model_custom_options={
+                "history_policy": __name__ + ":StructuredMemoryPolicy",
+                "history_limits": {"recent_messages": 8, "chunk_messages": 8},
+            }
+        )
     )
     owner = plugin._history_runtime
     reference = runtime()
@@ -265,7 +270,7 @@ async def test_external_compressor_config_to_prompt_to_stored_memory():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["not json", '{"facts": 1}', '{"facts": [1]}', "{}"])
 async def test_invalid_custom_output_keeps_memory_and_batch_for_retry(text):
-    owner = runtime(__name__ + ":StructuredMemoryPolicy")
+    owner = runtime(__name__ + ":StructuredMemoryPolicy", recent_messages=8)
     state = owner.create_state()
     sync_history(state, text_history())
     seed_summary(state, '{"facts":["old fact"]}')
@@ -281,7 +286,7 @@ async def test_invalid_custom_output_keeps_memory_and_batch_for_retry(text):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", [None, " ", "x" * 4096])
 async def test_parsed_memory_cannot_bypass_nonempty_or_output_limit(mocker, result):
-    owner = runtime(max_dialogue_summary_tokens=64)
+    owner = runtime(max_dialogue_summary_tokens=64, recent_messages=8)
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
@@ -293,7 +298,7 @@ async def test_parsed_memory_cannot_bypass_nonempty_or_output_limit(mocker, resu
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", [123, {"facts": []}, ["fact"]])
 async def test_invalid_parser_type_is_counted_and_keeps_batch_retryable(mocker, caplog, result):
-    owner = runtime()
+    owner = runtime(recent_messages=8, chunk_messages=8)
     state = owner.create_state()
     history = text_history()
     sync_history(state, history)
@@ -319,7 +324,7 @@ async def test_invalid_parser_type_is_counted_and_keeps_batch_retryable(mocker, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["truncated", "oversize", "edited_source"])
 async def test_public_guards_reject_before_custom_parser(mocker, failure):
-    owner = runtime(__name__ + ":StructuredMemoryPolicy", max_dialogue_summary_tokens=64)
+    owner = runtime(__name__ + ":StructuredMemoryPolicy", recent_messages=8, max_dialogue_summary_tokens=64)
     state = owner.create_state()
     sync_history(state, text_history())
     request = await owner.prepare(state)
@@ -344,7 +349,7 @@ async def test_public_guards_reject_before_custom_parser(mocker, failure):
 
 @pytest.mark.asyncio
 async def test_capacity_reduction_rebuilds_custom_prompt_for_actual_batch(mocker):
-    owner = runtime(__name__ + ":StructuredMemoryPolicy", max_dialogue_summary_tokens=64)
+    owner = runtime(__name__ + ":StructuredMemoryPolicy", recent_messages=8, max_dialogue_summary_tokens=64)
     state = owner.create_state()
     sync_history(state, text_history())
     first_turn = PromptGroup.from_history(state, 0, 2)
@@ -363,7 +368,7 @@ async def test_capacity_reduction_rebuilds_custom_prompt_for_actual_batch(mocker
 @pytest.mark.asyncio
 @pytest.mark.parametrize("indices", [(1, 0), (0,), (0, 0), (0, 2), (False, 1)])
 async def test_custom_prompt_cannot_drop_duplicate_or_rebind_audio(mocker, indices):
-    owner = runtime()
+    owner = runtime(recent_messages=8)
     state = owner.create_state()
     history: list[dict[str, object]] = []
     entries: list[AudioEntry] = []
@@ -386,7 +391,7 @@ async def test_custom_prompt_cannot_drop_duplicate_or_rebind_audio(mocker, indic
 
 @pytest.mark.asyncio
 async def test_compression_hook_cannot_mutate_source_messages(mocker):
-    owner = runtime()
+    owner = runtime(recent_messages=8)
     state = owner.create_state()
     history = text_history()
     sync_history(state, history)
@@ -400,7 +405,7 @@ async def test_compression_hook_cannot_mutate_source_messages(mocker):
         return original(batch, previous_memory, limits)
 
     mocker.patch.object(owner.policy, "build_compression", side_effect=checked_build)
-    await owner.prepare(state)
+    assert await owner.prepare(state) is not None
     assert history == text_history()
 
 

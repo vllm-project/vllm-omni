@@ -72,7 +72,7 @@ async def test_large_text_turn_folds_all_sources_before_publishing():
 
 @pytest.mark.asyncio
 async def test_partial_text_reject_retry_source_edit_and_late_result():
-    owner = runtime(max_dialogue_summary_tokens=64)
+    owner = runtime(max_dialogue_summary_tokens=64, recent_messages=8)
     state = owner.create_state()
     owner.max_model_len = 1200
     history = long_history()
@@ -96,7 +96,7 @@ async def test_partial_text_reject_retry_source_edit_and_late_result():
 
 @pytest.mark.asyncio
 async def test_text_fold_preserves_custom_compressor_and_parser():
-    owner = runtime(max_dialogue_summary_tokens=64)
+    owner = runtime(max_dialogue_summary_tokens=64, recent_messages=8)
     state = owner.create_state()
     owner.policy = StructuredMemoryPolicy()
     owner.max_model_len = 800
@@ -224,7 +224,7 @@ def test_image_captions_remain_interleaved_in_foreground():
 
 @pytest.mark.asyncio
 async def test_unfinished_text_fold_continues_after_unrelated_tail_is_deleted():
-    owner = runtime(max_dialogue_summary_tokens=64)
+    owner = runtime(max_dialogue_summary_tokens=64, recent_messages=8)
     state = owner.create_state()
     owner.max_model_len = 1200
     history = long_history()
