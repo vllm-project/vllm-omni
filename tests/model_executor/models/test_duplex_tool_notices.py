@@ -19,7 +19,7 @@ from vllm_omni.engine.duplex.session.tool_calls import ToolCallAbandonment, Tool
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.delegation import DELEGATION_TOOL_NAME
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.plugin import JoyAIDuplexPlugin
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.plugin import NemotronVoiceChatDuplexPlugin
-from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
+from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin, _tool_turn
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -72,10 +72,10 @@ def test_qwen_keeps_a_notice_at_the_calls_anchor_and_drops_the_anchor(reason):
     assert turn["history_len"] == 3
     assert turn["notice"] is True
     assert updated["qwen_call_anchors"] == {"call_b": 4}
-    assistant, tool = turn["messages"]
-    assert assistant["tool_calls"][0]["function"]["name"] == "get_weather"
-    assert tool["tool_call_id"] == "call_a"
-    assert json.loads(tool["content"])["reason"] == reason.value
+    exchange = turn["exchange"]
+    assert exchange.call.name == "get_weather"
+    assert exchange.call.call_id == "call_a"
+    assert json.loads(exchange.output)["reason"] == reason.value
 
 
 def test_qwen_notice_alone_opens_no_follow_up():
@@ -84,17 +84,8 @@ def test_qwen_notice_alone_opens_no_follow_up():
         CONFIG, {}, abandonment(ToolCallAbandonReason.TIMEOUT), history_len=2
     )
     assert plugin.has_pending_tool_followup(updated) is False
-    updated["qwen_tool_turns"].append({"history_len": 2, "messages": []})
+    updated["qwen_tool_turns"].append(_tool_turn(2, "call_b", "lookup", "{}", "sun"))
     assert plugin.has_pending_tool_followup(updated) is True
-
-
-def test_qwen_notice_survives_the_prompt_splice_bookkeeping():
-    plugin = qwen()
-    updated = plugin.runtime_config_for_abandoned_tool_call(
-        CONFIG, {}, abandonment(ToolCallAbandonReason.TIMEOUT), history_len=0
-    )
-    collected = plugin._collect_tool_turns(updated["qwen_tool_turns"])
-    assert collected[0]["notice"] is True
 
 
 def test_qwen_notice_is_dropped_once_a_response_stores_its_text():

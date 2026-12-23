@@ -37,6 +37,7 @@ def aura_duplex_capabilities(*, max_sessions: int = 1) -> DuplexCapabilities:
         # Video required, audio optional (vision-only / silent+frames legal).
         required_input_modalities=frozenset({"video"}),
         optional_input_modalities=frozenset({"audio"}),
+        drops_vad_silence_with_video=True,
         supports_stage_connector_handoff=False,
         supports_independent_io_streams=True,
         supports_realtime_endpoint=True,

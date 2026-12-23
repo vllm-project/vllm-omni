@@ -173,3 +173,18 @@ changed revision's results. No peak-HBM, peak-host-PSS,
 steady-state performance, or GPU-runtime claim is made by this NPU recipe.
 Generated output is a functional example, not an independent ground-truth
 reference. Unqualified profiles remain outside this recipe's support claim.
+
+## Optional fused QKV post-processing on Ascend 950
+
+Set `MAGI2_NORM_ROPE=1` before starting the server to try the built-in Triton Ascend
+kernel. The default is off. In eager BF16 inference with TP1, it reads the
+grouped QKV projection, restores token order, normalizes each Q/K head in
+FP32 and rotates its first 96 of 128 channels. V is only reordered. The gate stays in grouped order.
+The kernel uses the maps from `ModalityDispatcher` directly on the device.
+For more than 65,535 tokens per rank, successive launches write separate
+output ranges while reading from the full QKV projection.
+
+This path requires 24 Q and KV heads, FP32 norm weights and angles, and
+Triton Ascend with CANN slice intrinsics. Unsupported layouts, deterministic
+mode and installations without those intrinsics use the existing operators.
+Validate generated audio and video for the target workload before deployment.

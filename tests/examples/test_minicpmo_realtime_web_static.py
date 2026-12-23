@@ -250,7 +250,7 @@ def test_aura_holds_playback_until_the_second_chunk() -> None:
     aura = (STATIC_ROOT / "profiles" / "aura_ptt.js").read_text(encoding="utf-8")
     app = (STATIC_ROOT / "app.js").read_text(encoding="utf-8")
     minicpm = (STATIC_ROOT / "profiles" / "minicpm_native.js").read_text(encoding="utf-8")
-    assert "holdPlaybackUntilSecondChunk: true" in aura
+    assert "holdPlaybackUntilSecondChunk: !vad" in aura
     assert "holdPlaybackUntilSecondChunk" not in minicpm
     assert "holdUntilSecondChunk: profile.holdPlaybackUntilSecondChunk === true" in app
 

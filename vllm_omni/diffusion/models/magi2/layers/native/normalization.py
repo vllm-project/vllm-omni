@@ -53,9 +53,22 @@ class MultiModalityRMSNorm(nn.Module):
         else:
             if modality_dispatcher is None:
                 raise ValueError("modality_dispatcher is required for multimodal RMSNorm")
-            inputs = modality_dispatcher.dispatch(normalized)
+            perm_mod = getattr(modality_dispatcher, "permuted_modality_mapping", None)
             weights = self.weight.view(self.num_modality, *feature_shape)
-            result = modality_dispatcher.undispatch(
-                *(part * (weights[index] + 1.0) for index, part in enumerate(inputs))
+            weights_for_index = (
+                weights.squeeze(1) if (not split and normalized.ndim == 2 and self.num_patterns == 1) else weights
             )
+            if (
+                perm_mod is not None
+                and normalized.ndim >= 2
+                and perm_mod.shape[0] == normalized.shape[0]
+                and weights_for_index.ndim == normalized.ndim
+            ):
+                scale = (weights_for_index + 1.0).index_select(0, perm_mod)
+                result = normalized * scale
+            else:
+                inputs = modality_dispatcher.dispatch(normalized)
+                result = modality_dispatcher.undispatch(
+                    *(part * (weights[index] + 1.0) for index, part in enumerate(inputs))
+                )
         return result.to(self.out_dtype or original_dtype)

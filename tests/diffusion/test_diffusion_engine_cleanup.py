@@ -17,6 +17,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+from vllm_omni.diffusion.inline_stage_diffusion_client import InlineStageDiffusionClient
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched import DiffusionRequestStatus, RequestScheduler
 from vllm_omni.diffusion.worker.utils import RunnerOutput
@@ -934,7 +935,8 @@ def test_close_resets_loop_started_for_dead_worker_thread() -> None:
     assert engine._loop_started is False
 
 
-def test_close_defers_resource_shutdown_until_worker_thread_stops() -> None:
+@pytest.mark.parametrize("inline", [False, True])
+def test_close_defers_resource_shutdown_until_worker_thread_stops(inline: bool) -> None:
     engine = _make_engine()
     engine.scheduler.close = Mock()
     engine._loop_started = True
@@ -944,7 +946,14 @@ def test_close_defers_resource_shutdown_until_worker_thread_stops() -> None:
     )
     engine.worker_thread = worker_thread
 
-    engine.close()
+    close = engine.close
+    if inline:
+        engine.executor.register_failure_callback = Mock()
+        with patch.object(DiffusionEngine, "make_engine", return_value=engine):
+            client = InlineStageDiffusionClient(model="test", od_config=Mock(), metadata=Mock())
+        close = client.shutdown
+
+    close()
 
     worker_thread.join.assert_called_once_with(timeout=10)
     engine.scheduler.close.assert_not_called()
@@ -952,12 +961,16 @@ def test_close_defers_resource_shutdown_until_worker_thread_stops() -> None:
     assert engine._shutdown_complete is False
     assert engine._loop_started is True
 
-    engine.close()
+    close()
 
     engine.scheduler.close.assert_called_once()
     engine.executor.shutdown.assert_called_once()
     assert engine._shutdown_complete is True
     assert engine._loop_started is False
+
+    close()
+    engine.scheduler.close.assert_called_once()
+    engine.executor.shutdown.assert_called_once()
 
 
 def test_fail_engine_does_not_reenter_when_executor_shutdown_fails() -> None:

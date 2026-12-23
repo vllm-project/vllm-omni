@@ -32,8 +32,7 @@ def process_groups() -> Iterator[None]:
 def built_stage(model_dir: str, process_groups: None) -> Callable[[str, int], ChatterboxForConditionalGeneration]:
     """Build a checkpoint's stage on the CPU with its initial weights, once per module.
 
-    The returned function takes the checkpoint (``turbo`` or ``original``)
-    and the stage id.
+    The returned function takes the checkpoint (``original``) and the stage id.
     """
     built: dict[tuple[str, int], ChatterboxForConditionalGeneration] = {}
 
