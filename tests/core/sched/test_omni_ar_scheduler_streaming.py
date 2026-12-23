@@ -31,7 +31,7 @@ from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
-from vllm.v1.engine import EngineCoreOutput, EngineCoreRequestType, FinishReason
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, EngineCoreRequestType, FinishReason
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -164,6 +164,47 @@ def test_native_talker_waiting_for_prompt_consumes_boundary_without_decode(reque
     else:
         sched.finish_requests.assert_not_called()
         assert sched._resume_chunk_receivers == {req_id}
+
+
+@pytest.mark.parametrize("async_chunk", [True, False])
+@pytest.mark.parametrize("model_mode", ["ar", "generation"])
+def test_native_terminal_skip_finishes_without_scheduling_prompt(route_scheduler_factory, async_chunk, model_mode):
+    from vllm_omni.core.sched.omni_scheduling_coordinator import OmniSchedulingCoordinator
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    stage_id = 1 if model_mode == "ar" else 2
+    sched = route_scheduler_factory(generation=model_mode == "generation")
+    sched.finished_req_ids_dict = defaultdict(set)
+    req = _route_request("silent", max_tokens=4)
+    rid = req.request_id
+    sched.add_request(req)
+    coordinator = OmniSchedulingCoordinator(stage_id=stage_id, async_chunk=async_chunk)
+    sched.input_coordinator = coordinator
+    if async_chunk:
+        coordinator.process_pending_chunks(sched.waiting, sched.running, set(), set())
+    else:
+        coordinator.process_pending_full_payload_inputs(sched.waiting, set())
+    coordinator.restore_queues(sched.waiting, sched.running)
+    assert req.status == (RequestStatus.WAITING_FOR_CHUNK if async_chunk else RequestStatus.WAITING_FOR_INPUT)
+    assert rid in coordinator._waiting_since and req in sched.waiting
+    sched._latest_omni_connector_output = OmniConnectorOutput(
+        chunk_ready_req_ids={rid} if async_chunk else set(),
+        chunk_finished_req_ids={rid} if async_chunk else set(),
+        stage_recv_req_ids=set() if async_chunk else {rid},
+        request_metadata={rid: SchedulingMetadataUpdate(input_terminal=True, skip_generation=True)},
+    )
+    sched._consume_pending_connector_output(model_mode)
+    assert req.status == RequestStatus.FINISHED_STOPPED
+    assert rid not in sched.requests and not sched.waiting and not sched.running
+    assert rid not in coordinator._waiting_since
+    assert not coordinator.requests_with_ready_chunks and not coordinator.finished_requests
+    assert sched._pending_data_plane_terminal_req_ids == {rid}
+    outputs: dict[int, EngineCoreOutputs] = {}
+    sched._attach_finished_request_sets(outputs, synthesize_abort_outputs=model_mode == "ar")
+    assert outputs[req.client_index].finished_requests == {rid}
+    [terminal] = outputs[req.client_index].outputs
+    assert terminal.request_id == rid and terminal.finish_reason == FinishReason.STOP
+    assert terminal.new_token_ids == [] and terminal.skip_generation
 
 
 def test_ordinary_native_talker_prefills_when_first_chunk_and_terminal_coalesce():
@@ -2187,7 +2228,7 @@ def route_scheduler_factory(tmp_path, monkeypatch):
         vocab_size=256,
     ).save_pretrained(tmp_path)
 
-    def create(*, num_blocks=40, async_scheduling=False):
+    def create(*, num_blocks=40, async_scheduling=False, generation=False):
         config = VllmConfig(
             model_config=OmniModelConfig(
                 model=str(tmp_path), skip_tokenizer_init=True, dtype="float32", max_model_len=64
@@ -2227,6 +2268,10 @@ def route_scheduler_factory(tmp_path, monkeypatch):
             ],
         )
         scheduler_class = OmniARAsyncScheduler if async_scheduling else OmniARScheduler
+        if generation:
+            from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
+
+            scheduler_class = OmniGenerationScheduler
         scheduler = scheduler_class(config, cache, StructuredOutputManager(config), block_size=4)
         scheduler.use_v2_model_runner = True
         return scheduler
@@ -2919,3 +2964,77 @@ def test_mrv2_talker_reuses_confirmed_prompt_window(attention_type, prompt_len, 
         sched._free_request_blocks.assert_called_once_with(session)
     else:
         sched._free_request_blocks.assert_not_called()
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("admit", ["ready", "idle", "deadline"])
+def test_encoder_wait_is_bounded_with_busy_or_idle_pd(route_scheduler_factory, async_scheduling, admit, monkeypatch):
+    from vllm_omni.core.sched import omni_ar_scheduler
+
+    clock = MagicMock()
+    clock.monotonic.return_value = 1.0
+    monkeypatch.setattr(omni_ar_scheduler, "time", clock)
+    scheduler = route_scheduler_factory(async_scheduling=async_scheduling)
+    decode = _route_request("decode", max_tokens=5)
+    scheduler.add_request(decode)
+    _complete_route_step(scheduler, scheduler.schedule())
+    waiting = _route_request("prefill", max_tokens=2, resumable=True)
+    waiting.model_intermediate_buffer = {"duplex": {"seq": 1}}
+    scheduler.add_request(waiting)
+    scheduler.input_ready = MagicMock(return_value=False)
+    scheduler.flush_encoder_inputs = MagicMock()
+    step = scheduler.schedule()
+    scheduler.flush_encoder_inputs.assert_called_once_with()
+    assert set(step.num_scheduled_tokens) == {"decode"}
+    scheduler.input_ready.assert_called_once_with("prefill", waiting.model_intermediate_buffer)
+    assert list(scheduler.waiting) == [waiting]
+    _complete_route_step(scheduler, step)
+    clock.monotonic.return_value = 1.025
+    step = scheduler.schedule()
+    assert set(step.num_scheduled_tokens) == {"decode"}
+    _complete_route_step(scheduler, step)
+    if admit == "idle":
+        scheduler.finish_requests(["decode"], RequestStatus.FINISHED_ABORTED)
+    elif admit == "deadline":
+        clock.monotonic.return_value = 1.041
+    else:
+        scheduler.input_ready.return_value = True
+    step = scheduler.schedule()
+    assert set(step.num_scheduled_tokens) == ({"prefill"} if admit == "idle" else {"prefill", "decode"})
+    assert scheduler.input_ready.call_count == (3 if admit == "ready" else 2)
+
+
+@pytest.mark.parametrize("admit", ["ready", "deadline"])
+def test_pd_rotation_defers_pending_encoder_without_empty_step(route_scheduler_factory, admit, monkeypatch):
+    from vllm_omni.core.sched import omni_ar_scheduler
+    from vllm_omni.core.sched.pd_rotation import LocalPDRotator
+
+    clock = MagicMock()
+    clock.monotonic.return_value = 1.0
+    monkeypatch.setattr(omni_ar_scheduler, "time", clock)
+    scheduler = route_scheduler_factory(async_scheduling=False)
+    scheduler._pd_rotator = LocalPDRotator(decode_next=False)
+    decode = _route_request("decode", max_tokens=5, resumable=True)
+    scheduler.add_request(decode)
+    _complete_route_step(scheduler, scheduler.schedule())
+
+    waiting = _route_request("prefill", max_tokens=2, resumable=True)
+    waiting.model_intermediate_buffer = {"duplex": {"seq": 1}}
+    scheduler.add_request(waiting)
+    scheduler.input_ready = MagicMock(return_value=False)
+    scheduler.flush_encoder_inputs = MagicMock()
+
+    # Even on a prefill turn (decode_next=False), an encoder-deferred waiting
+    # request stays out of rotation so decode runs instead of a 0-token step.
+    step = scheduler.schedule()
+    assert set(step.num_scheduled_tokens) == {"decode"}
+    scheduler.input_ready.assert_called_once_with("prefill", waiting.model_intermediate_buffer)
+    scheduler.flush_encoder_inputs.assert_called_once_with()
+    _complete_route_step(scheduler, step)
+
+    if admit == "deadline":
+        clock.monotonic.return_value = 1.041
+    else:
+        scheduler.input_ready.return_value = True
+    step = scheduler.schedule()
+    assert set(step.num_scheduled_tokens) == {"prefill"}

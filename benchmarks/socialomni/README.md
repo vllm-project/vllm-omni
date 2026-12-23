@@ -177,11 +177,9 @@ uv run --no-sync python -m pytest -sv \
 
 Set `VLLM_SOCIALOMNI_MODEL` to use a local checkpoint. The test checks parsed
 answers, response generation, and the incomplete-quality result without
-external judges. It runs in a separate two-GPU nightly job without a
-dataset-path override. On pull requests, source filtering selects this job
-for changes to the SocialOmni implementation, its model test, or the shared
-Qwen3-Omni serving dependencies. SocialOmni-only changes do not select the
-Qwen3-Omni accuracy and performance job. The test does not run the full dataset
-or contact external judge services.
+external judges. The two-GPU mini job runs in the scheduled CUDA
+nightly pipeline (`NIGHTLY=1`) without a dataset-path override. Changes to
+files in a pull request do not trigger this job. It does not run the full
+dataset or contact external judge services.
 
 Reference: [SocialOmni paper](https://arxiv.org/abs/2603.16859).

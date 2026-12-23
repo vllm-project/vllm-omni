@@ -127,18 +127,26 @@ def test_grouped_w4a8_does_not_depend_on_the_tile(monkeypatch, tokens, k, n):
     routing = moe_gemm.dispatch(indices.to("cuda", torch.int32), experts)
     tiles = moe_gemm._prune_grouped_tiles(moe_gemm.GROUPED_TILES, {"PADDED_K": k})
     assert len(tiles) > 1
-    outputs = []
+    # The largest output is 194 MiB per tile. Keep only the reference between
+    # launches so the final FP32 check fits on L4 in the full model shard.
+    reference = None
+    tested_tiles = 0
     for tile in tiles:
         monkeypatch.setattr(moe_gemm._grouped_matmul_tuned, "configs", [tile])
         try:
-            outputs.append(
-                moe_gemm.grouped_w4a8_linear(x, weight, group_scale, channel_scale, inv_smooth, routing, gather=True)
+            output = moe_gemm.grouped_w4a8_linear(
+                x, weight, group_scale, channel_scale, inv_smooth, routing, gather=True
             )
         except moe_gemm.triton.runtime.errors.OutOfResources:
             continue
-    assert len(outputs) > 1
-    assert all(torch.equal(outputs[0], other) for other in outputs[1:])
-    assert outputs[0].float().abs().mean().item() > 0
+        if reference is None:
+            reference = output
+        else:
+            assert torch.equal(reference, output), tile
+        tested_tiles += 1
+        del output
+    assert tested_tiles > 1 and reference is not None
+    assert reference.float().abs().mean().item() > 0
 
 
 @torch.inference_mode()

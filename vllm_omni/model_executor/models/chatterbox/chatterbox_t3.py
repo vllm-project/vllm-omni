@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Stage 0 of Chatterbox Turbo: T3 on vLLM's GPT-2 backbone.
+"""Shared T3 stage base used by Chatterbox Original.
 
-vLLM runs the backbone (``tfmr.*`` in the checkpoint) with paged attention and
-continuous batching. Everything T3 adds around it is here: the text and speech
-embeddings, the speech head, the speaker projection, the prompt layout
+Original subclasses this module and replaces the GPT-2 backbone with Llama.
+The shared pieces remain: text and speech embeddings, the speech head, the
+speaker projection, the prompt layout
 ``[speaker | prompt tokens | text | start-of-speech]`` and the start-token
 mask on the speech logits vLLM samples from.
 
 Mirrors ``chatterbox/models/t3/t3.py`` (0.1.7): ``T3.__init__`` for the
-modules, ``prepare_input_embeds`` and ``inference_turbo`` for the layout.
+modules and ``prepare_input_embeds`` for the layout.
 """
 
 from collections.abc import Iterable
@@ -66,7 +66,7 @@ def prefill_embeds(
     embeddings (the GPT-2 backbone applies its own ``wpe``), so the
     conditioning is the projected speaker embedding followed by the prompt
     tokens through ``speech_emb``; the text follows, then the start-of-speech
-    token ``inference_turbo`` appends.
+    token the prompt layout appends.
 
     Args:
         heads: The loaded heads.
@@ -363,7 +363,7 @@ class ChatterboxT3ForConditionalGeneration(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        """Load ``t3_turbo_v1.safetensors``.
+        """Load the T3 checkpoint named by ``config.t3_weights``.
 
         Returns:
             The names of every parameter filled, as vLLM requires.
