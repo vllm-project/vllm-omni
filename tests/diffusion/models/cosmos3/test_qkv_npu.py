@@ -171,6 +171,20 @@ def test_pipeline_to_eagle(monkeypatch, mocker, tokens, recipe):
     actual = candidate._project_with_rope(x, cos, sin, qk_norm=True, cache_v=und)
     eagle.assert_called_once()
     assert eagle.spy_return is not None
+    if und:
+        packed = eagle.call_args.args[0]
+        assert actual[2].untyped_storage().data_ptr() != packed.untyped_storage().data_ptr()
     for got, want, heads in zip(actual, reference, (32, 8, 8), strict=True):
         assert got.shape == (1, tokens, heads, 128) and got.dtype == torch.bfloat16
         torch.testing.assert_close(got, want, rtol=0.02, atol=0.03125)
+
+    if und and recipe == "bf16":
+        x2 = torch.randn(2, tokens, 4096, generator=rng).to(x)
+        project = mocker.spy(linear, "forward")
+        eagle.reset_mock()
+        reference = split._project_with_rope(x2, cos, sin, qk_norm=True, cache_v=True)
+        actual = candidate._project_with_rope(x2, cos, sin, qk_norm=True, cache_v=True)
+        project.assert_called_once_with(x2)
+        eagle.assert_called_once()
+        assert eagle.spy_return is None
+        torch.testing.assert_close(actual, reference, rtol=0.02, atol=0.03125)
