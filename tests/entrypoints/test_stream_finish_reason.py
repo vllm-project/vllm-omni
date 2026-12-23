@@ -274,11 +274,16 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     first_audio.outputs[1].multimodal_output = {"audio": torch.zeros(2400), "sr": 24000}
     next_audio = _make_audio_omni_output(stage_id=2, replica_id=8)
     next_audio.outputs[0].multimodal_output = {"audio": torch.zeros(2400), "sr": 24000}
+    rejected_audio = _make_audio_omni_output(stage_id=2, replica_id=9)
+    rejected_audio.outputs[0].multimodal_output = {"audio": torch.zeros(2400), "audio_layout": "unknown"}
     calls_before_audio = []
+    timestamps_before_audio = []
 
     async def result_generator():
         yield _make_audio_omni_output(stage_id=2, replica_id=9)
+        yield rejected_audio
         calls_before_audio.extend(first_packet_calls)
+        timestamps_before_audio.append(req_state.first_audio_ts)
         yield first_audio
         yield next_audio
 
@@ -301,6 +306,8 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     assert not any("error" in chunk for chunk in parse_sse_chunks(raw_lines))
     assert raw_lines.count("data: [DONE]\n\n") == 1
     assert calls_before_audio == []
+    assert timestamps_before_audio == [None]
+    assert req_state.first_audio_ts is not None
     assert len(first_packet_calls) == 1
     assert first_packet_calls[0]["stage_id"] == 2
     assert first_packet_calls[0]["replica_id"] == expected_replica_id

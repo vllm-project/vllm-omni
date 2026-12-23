@@ -842,6 +842,13 @@ def _speech_batch(token_ids: tuple[int, ...], finish_reason: FinishReason | None
     return OmniEngineCoreOutputs(outputs=outputs, timestamp=1.0)
 
 
+def _stop_string_tokenizer() -> PreTrainedTokenizerFast:
+    return PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "hello": 1, "assist": 2}, unk_token="<unk>")),
+        unk_token="<unk>",
+    )
+
+
 async def _finish_at_stop_string(
     orchestrator_factory: Callable[..., OrchestratorFixture],
     bridge: Callable[..., list],
@@ -851,11 +858,8 @@ async def _finish_at_stop_string(
     late_finish: FinishReason | None = None,
     final_stage_id: int = 2,
     run: bool = False,
+    include_stop_str: bool = False,
 ) -> tuple[OrchestratorFixture, list[_SpeechStageClient]]:
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "hello": 1, "assist": 2}, unk_token="<unk>")),
-        unk_token="<unk>",
-    )
     clients = [
         _SpeechStageClient(
             final_output=True, late_batch=_speech_batch((1,), late_finish) if late_finish is not None else None
@@ -866,13 +870,14 @@ async def _finish_at_stop_string(
     orchestrator_fixture = orchestrator_factory(
         clients,
         output_processors=[
-            _CountingOutputProcessor(tokenizer, log_stats=False),
+            _CountingOutputProcessor(_stop_string_tokenizer(), log_stats=False),
             FakeOutputProcessor(),
             FakeOutputProcessor(),
         ],
         stage_vllm_configs=[_full_payload_stage_config(stage_id) for stage_id in range(3)],
     )
-    params = [SamplingParams(max_tokens=8, stop="assist"), _sampling_params(), _sampling_params()]
+    thinker_params = SamplingParams(max_tokens=8, stop="assist", include_stop_str_in_output=include_stop_str)
+    params = [thinker_params, _sampling_params(), _sampling_params()]
     await _enqueue_add_request(
         orchestrator_fixture,
         request_id=_CALL1_REQUEST_ID,
@@ -943,6 +948,23 @@ async def test_stop_string_skips_qwen_talker(orchestrator_factory, model, run, l
     batches = 1 if late_finish is None else 2
     assert await _drain_after_terminal(orchestrator_fixture, clients, batches=batches) == []
     assert clients[0].abort_calls == [[_CALL1_REQUEST_ID]]
+    assert clients[1].add_request_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_finish", [FinishReason.STOP, FinishReason.LENGTH], ids=["eos", "length-cap"])
+@pytest.mark.parametrize("model", [qwen2_5_omni, qwen3_omni], ids=["qwen2.5", "qwen3"])
+async def test_late_finish_skips_speech_when_the_reply_keeps_the_stop_string(
+    orchestrator_factory, model, late_finish
+) -> None:
+    orchestrator_fixture, clients = await _finish_at_stop_string(
+        orchestrator_factory, model.thinker2talker_token_only, late_finish=late_finish, include_stop_str=True
+    )
+    text = await _get_output_message(orchestrator_fixture)
+    assert (text.stage_id, text.engine_outputs.outputs[0].text) == (0, "hello assist")
+    terminal = await _get_output_message(orchestrator_fixture)
+    assert terminal.engine_outputs.outputs[0].multimodal_output[SPEECH_SKIPPED_KEY] is True
+    assert await _drain_after_terminal(orchestrator_fixture, clients, batches=2) == []
     assert clients[1].add_request_calls == []
 
 

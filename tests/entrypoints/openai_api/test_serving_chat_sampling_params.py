@@ -568,6 +568,19 @@ def test_openai_sampling_fields_contains_expected_fields():
 # =============================================================================
 
 
+@pytest.mark.parametrize("stage_default", [False, True])
+def test_include_stop_str_in_output_comes_from_the_stage(mock_engine_client, stage_default):
+    mock_engine_client.default_sampling_params_list[0].include_stop_str_in_output = stage_default
+    request = ChatCompletionRequest(
+        model="test", messages=[], stop=["assist"], include_stop_str_in_output=not stage_default
+    )
+
+    params = build_serving_chat(engine_client=mock_engine_client)._build_sampling_params_list_from_request(request)
+
+    assert params[0].stop == ["assist"]
+    assert params[0].include_stop_str_in_output is stage_default
+
+
 def test_preserves_yaml_defaults_when_no_request_params(mock_engine_client, mock_request):
     """Test that YAML defaults are preserved when request has no params."""
     serving_chat = build_serving_chat(engine_client=mock_engine_client)

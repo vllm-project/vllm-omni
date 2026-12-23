@@ -379,6 +379,7 @@ class StagePool:
         self._audio_sample_rate_by_request: dict[str, int] = {}
         # Run requests' stage payloads that came back on the stage output instead of a connector.
         self._stage_payloads: dict[str, bytes] = {}
+        self.frontend_aborted_request_ids: set[str] = set()
         # Tracks which requests should apply watermarking
         self._request_watermarking: dict[str, bool] = {}
 
@@ -983,6 +984,7 @@ class StagePool:
         self._audio_frames_by_request.pop(str(request_id), None)
         self._audio_sample_rate_by_request.pop(str(request_id), None)
         self._stage_payloads.pop(str(request_id), None)
+        self.frontend_aborted_request_ids.discard(request_id)
 
     def get_payload_sender_info(self, request_id: str) -> PayloadSenderInfo | None:
         """Tell the next stage where to get this request's payload."""
@@ -2057,9 +2059,9 @@ class StagePool:
 
         if processed.reqs_to_abort:
             await client.abort_requests_async([self._worker_request_ids.get(r, r) for r in processed.reqs_to_abort])
-            for output in processed.request_outputs:
-                if output.request_id in processed.reqs_to_abort:
-                    setattr(output, "engine_aborted", True)
+            self.frontend_aborted_request_ids.update(
+                r for r in processed.reqs_to_abort if self.get_bound_replica_id(r) is not None
+            )
             if self._watermarkers:
                 async with self._watermark_lock:
                     self._discard_watermark_state(processed.reqs_to_abort)

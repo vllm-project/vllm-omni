@@ -207,15 +207,21 @@ def test_generation_stage_mm_delivered_only_with_terminal(streaming):
 
 
 @pytest.mark.asyncio
-async def test_stop_string_marks_only_the_output_it_aborts():
+@pytest.mark.parametrize("distributed", [False, True])
+async def test_stage_pool_records_only_the_request_it_aborts_at_a_stop_string(distributed):
     tokenizer = PreTrainedTokenizerFast(
         tokenizer_object=Tokenizer(WordLevel({"<unk>": 0, "hello": 1, "assist": 2}, unk_token="<unk>")),
         unk_token="<unk>",
     )
-    client = MagicMock(stage_type="llm", abort_requests_async=AsyncMock())
+    address = "tcp://replica-0"
+    client = MagicMock(stage_type="llm", client_addresses={"input_address": address}, abort_requests_async=AsyncMock())
     pool = StagePool(0, [client], output_processor=MultimodalOutputProcessor(tokenizer, log_stats=False))
     finish_reasons = {"running": None, "at-max-tokens": FinishReason.LENGTH}
     for request_id in finish_reasons:
+        if distributed:
+            pool.bind(request_id, address)
+        else:
+            pool.bind_request_to_replica(request_id, 0)
         pool.output_processor.add_request(
             EngineCoreRequest(
                 request_id=request_id,
@@ -239,5 +245,7 @@ async def test_stop_string_marks_only_the_output_it_aborts():
     outputs = await pool.process_llm_raw_outputs(0, OmniEngineCoreOutputs(outputs=raw))
 
     assert [(o.finished, o.outputs[0].stop_reason) for o in outputs] == [(True, "assist")] * 2
-    assert [getattr(o, "engine_aborted", False) for o in outputs] == [True, False]
+    assert pool.frontend_aborted_request_ids == {"running"}
     client.abort_requests_async.assert_awaited_once_with(["running"])
+    pool.release_binding("running")
+    assert pool.frontend_aborted_request_ids == set()

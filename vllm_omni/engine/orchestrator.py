@@ -3681,8 +3681,10 @@ class OrchestratorBase:
         if callable(decode):
             req_state.streaming.source_token_decoder = decode
 
-        speech_skipped = getattr(output, "engine_aborted", False) and getattr(
-            next_metadata.custom_process_input_func, "_skip_when_source_aborted", False
+        speech_skipped = (
+            not req_state.session_owned
+            and getattr(next_metadata.custom_process_input_func, "_skip_when_source_aborted", False)
+            and req_id in self.stage_pools[src_stage_id].frontend_aborted_request_ids
         )
         try:
             next_inputs = (

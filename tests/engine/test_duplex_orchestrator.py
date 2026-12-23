@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from vllm.config import ModelConfig
 from vllm.outputs import CompletionOutput
+from vllm.sampling_params import SamplingParams
 from vllm.v1.engine import FinishReason
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.engine.input_processor import InputProcessor
@@ -25,7 +26,9 @@ from tests.engine.test_orchestrator import (
     FakeOutputProcessor,
     FakeRunningCounter,
     FakeStageClient,
+    _build_request_output,
     _build_stage_pools,
+    _stop_string_tokenizer,
 )
 from tests.helpers.stage_metadata import stage_metadata_for_client
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
@@ -69,7 +72,9 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
+from vllm_omni.model_executor.stage_input_processors import qwen3_omni
 from vllm_omni.outputs import OmniRequestOutput
+from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -102,19 +107,24 @@ def _build(
     *,
     stages: int = 1,
     replicas: int = 1,
+    clients: list[FakeStageClient] | None = None,
+    output_processors: list[Any] | None = None,
     running_counter: FakeRunningCounter | None = None,
     runtime_config: DuplexSessionRuntimeConfig | None = None,
     plugin=None,
     frontend_count: int = 1,
     frontend_index: int = 0,
 ) -> tuple[DuplexOrchestrator, list[FakeStageClient], asyncio.Queue, asyncio.Queue]:
-    clients = [FakeStageClient(stage_type="llm", final_output=index == stages - 1) for index in range(stages)]
+    clients = clients or [
+        FakeStageClient(stage_type="llm", final_output=index == stages - 1) for index in range(stages)
+    ]
+    stages = len(clients)
     pools = _build_stage_pools(
         [
             [client, *[FakeStageClient(final_output=index == stages - 1) for _ in range(replicas - 1)]]
             for index, client in enumerate(clients)
         ],
-        output_processors=[FakeOutputProcessor() for _ in clients],
+        output_processors=output_processors or [FakeOutputProcessor() for _ in clients],
         stage_vllm_configs=_stage_configs(stages),
     )
     rpc_q: asyncio.Queue = asyncio.Queue()
@@ -1202,6 +1212,88 @@ async def test_qwen_terminal_stage_error_allows_a_subsequent_turn(mocker) -> Non
         ]
         assert any(event.type == "error" for event in events)
         assert not any(event.type in {"session.closed", "session.expired"} for event in events)
+        assert session.state == DuplexSessionState.OPEN
+    finally:
+        await _close(orchestrator, rpc_q)
+
+
+@pytest.mark.asyncio
+async def test_qwen_stop_string_turns_complete_on_one_session(mocker) -> None:
+    plugin = Qwen3OmniDuplexPlugin(_encode_audio)
+    plugin.processor = SimpleNamespace(apply_chat_template=lambda messages, **kwargs: "audio prompt")
+    clients = [
+        FakeStageClient(final_output=True),
+        FakeStageClient(custom_process_input_func=qwen3_omni.thinker2talker_token_only),
+        FakeStageClient(final_output=True, final_output_type="audio", next_inputs=[{"prompt_token_ids": [7]}]),
+    ]
+    clients[0].default_sampling_params = SamplingParams(max_tokens=8, stop="assist")
+    talker_processor, codec_processor = FakeOutputProcessor(), FakeOutputProcessor()
+    orchestrator, _, rpc_q, output_q = _build(
+        clients=clients,
+        output_processors=[
+            MultimodalOutputProcessor(_stop_string_tokenizer(), log_stats=False),
+            talker_processor,
+            codec_processor,
+        ],
+        plugin=plugin,
+    )
+    mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
+
+    def process_inputs(**kwargs):
+        return build_engine_core_request_from_tokens(
+            request_id=kwargs["request_id"],
+            prompt={"prompt_token_ids": [151644, 872, 1, 151645]},
+            params=kwargs["params"],
+            model_config=orchestrator.stage_pools[0].stage_vllm_config.model_config,
+            resumable=kwargs["resumable"],
+        )
+
+    mocker.patch.object(
+        orchestrator, "_get_stage_input_processor", return_value=SimpleNamespace(process_inputs=process_inputs)
+    )
+
+    async def finish_stage(stage_id, request_id, token_ids, finish_reason):
+        raw = OmniEngineCoreOutputs(
+            outputs=[OmniEngineCoreOutput(request_id=request_id, new_token_ids=token_ids, finish_reason=finish_reason)]
+        )
+        routed = await orchestrator._process_llm_stage_outputs(stage_id, 0, raw, set())
+        await orchestrator._handle_processed_outputs(stage_id, 0, routed)
+        await _settle(orchestrator)
+
+    output_buffer = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+    opened = await _open(
+        orchestrator,
+        rpc_q,
+        extra_body={"auto_response": False},
+        output_buffer=output_buffer,
+        modalities=("text", "audio"),
+    )
+    assert opened.ok
+    session = orchestrator.session_manager.get(SESSION_ID)
+    try:
+        for turn in range(2):
+            await _submit(orchestrator, _append_audio())
+            await _submit(orchestrator, commands.Commit(final=True, create_response=True))
+            request_id = clients[0].add_request_calls[turn][0].request_id
+            response_id = session.active_response_id
+            assert response_id is not None
+
+            await finish_stage(0, request_id, [1, 2], None)
+            assert clients[0].abort_calls[-1] == [request_id]
+            talker_processor.request_outputs = [_build_request_output(request_id)]
+            await finish_stage(1, request_id, [5], FinishReason.STOP)
+            codec_processor.request_outputs = [_audio_request_output(request_id, samples=2400, finished=True, text="")]
+            await finish_stage(2, request_id, [5], FinishReason.STOP)
+
+            events = await _drain_events(output_buffer, output_q)
+            assert [(e.response_id, e.status) for e in events if e.type == "response.done"] == [
+                (response_id, "completed")
+            ]
+            text = [e.delta for e in events if e.type == "response.output_audio_transcript.delta"]
+            assert "".join(text).strip() == "hello"
+            assert [len(client.add_request_calls) for client in clients] == [turn + 1] * 3
+            assert session.active_response_id is None
+            await _submit(orchestrator, commands.AckPlayback(response_id=response_id, played_ms=100))
         assert session.state == DuplexSessionState.OPEN
     finally:
         await _close(orchestrator, rpc_q)
