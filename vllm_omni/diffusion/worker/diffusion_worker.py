@@ -10,6 +10,7 @@ to DiffusionModelRunner.
 
 from __future__ import annotations
 
+import errno
 import gc
 import multiprocessing as mp
 import os
@@ -2084,7 +2085,7 @@ class WorkerProc:
             # pack is failure-atomic and does not mutate it), so enqueueing it
             # would ship a broken payload. Re-raise memory/packing failures here
             # instead of swallowing them for typed media.
-            if payload_carries_typed_media(output):
+            if (isinstance(e, OSError) and e.errno == errno.ENOSPC) or payload_carries_typed_media(output):
                 raise
             if hasattr(output, "output"):
                 logger.warning("SHM pack failed for model output: %s", e)

@@ -3,6 +3,7 @@
 """Unit tests for WorkerProc async output logic."""
 
 import contextlib
+import errno
 import queue
 import threading
 import time
@@ -288,9 +289,25 @@ class TestReturnResultSyncPath:
 
         proc.result_mq.enqueue.assert_not_called()
 
-    def test_legacy_output_packing_failure_is_still_swallowed(self, mocker):
-        """Non-typed (legacy output) failures keep the historic swallow-and-
-        enqueue behavior; only typed media re-raises."""
+    def test_step_rpc_reports_enospc_without_enqueuing_raw_batch(self, mocker):
+        proc = _make_worker_proc(step_execution=True)
+        proc.worker = MagicMock()
+        output = DiffusionOutput(output=np.zeros((3, 384, 384, 3), dtype=np.uint8), finished=False)
+        proc.worker.execute_method.return_value = BatchRunnerOutput([RunnerOutput(request_id="req", result=output)])
+        proc.mq = MagicMock()
+        proc.mq.dequeue.side_effect = [
+            {"type": "rpc", "method": "execute_stepwise", "output_rank": 0, "wave_id": 7},
+            {"type": "shutdown"},
+        ]
+        error = OSError(errno.ENOSPC, "full tmpfs")
+        reserve = mocker.patch.object(diffusion_ipc.os, "posix_fallocate", side_effect=error, create=True)
+        with contextlib.closing(diffusion_ipc.StreamingVideoSHM()) as proc._video_shm:
+            proc._worker_busy_loop()
+
+        reserve.assert_called_once()
+        proc.result_mq.enqueue.assert_called_once_with({"status": "error", "error": str(error), "wave_id": 7})
+
+    def test_legacy_output_other_packing_failures_still_enqueue(self, mocker):
         proc = _make_worker_proc(step_execution=True)
         proc._async_output_queue = None
         mocker.patch(
