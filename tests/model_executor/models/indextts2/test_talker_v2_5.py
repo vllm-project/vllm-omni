@@ -83,6 +83,37 @@ def test_v25_text_tokens_filter_existing_start_and_stop_ids(monkeypatch):
     assert language_id.tolist() == [7]
 
 
+def test_v25_preprocessed_text_is_identical_in_prompt_sizing_and_talker(monkeypatch):
+    from vllm_omni.model_executor.models.indextts2 import prompt_utils, text_processing_v2_5
+
+    encoded_inputs = []
+
+    def fail_normalization(*args, **kwargs):
+        raise AssertionError("Preprocessed segments must not be normalized again")
+
+    def encode(text, **kwargs):
+        encoded_inputs.append(text)
+        return [58838, 42, 43]
+
+    monkeypatch.setattr(text_processing_v2_5, "normalize_indextts25_text", fail_normalization)
+    monkeypatch.setattr(text_processing_v2_5, "encode_indextts25_text", encode)
+    talker = object.__new__(IndexTTS2TalkerForConditionalGeneration)
+    talker.conditioning_policy = resolve_indextts_conditioning_policy("indextts2_5")
+    talker.model_path = "/model"
+    talker.config = SimpleNamespace(tokenizer_file="tokenizer.tiktoken")
+    text = "<|SPECIAL_TOKEN_2|>XING2<|SPECIAL_TOKEN_2|>"
+
+    prompt_len = prompt_utils.estimate_indextts2_prefill_prompt_len(
+        "/model", text, model_type="indextts2_5", lang="zh", text_preprocessed=True
+    )
+    token_ids, language_id = talker._tokenize_text(text, torch.device("cpu"), lang="zh", text_preprocessed=True)
+
+    assert encoded_inputs == ["<|zh|> " + text] * 2
+    assert prompt_len == token_ids.shape[1] + 3 + 1
+    assert language_id is not None
+    assert language_id.tolist() == [1]
+
+
 def test_native_fsdp_checkpoint_keys_are_normalized_at_every_nesting_level():
     assert _normalize_indextts_checkpoint_key("_fsdp_wrapped_module.spk_emb_proj.weight") == "spk_emb_proj.weight"
     assert (
@@ -438,6 +469,7 @@ def test_latent_sampled_token_payload_keeps_aligned_gpu_deltas():
 
 def test_v25_default_emotion_reuses_speaker_w2v_features(monkeypatch):
     talker = object.__new__(IndexTTS2TalkerForConditionalGeneration)
+    torch.nn.Module.__init__(talker)
     speaker_features = torch.zeros(1, 4, 1024)
     expected = torch.ones(1, 1280)
     seen = {}
@@ -474,3 +506,55 @@ def test_v25_default_emotion_reuses_speaker_w2v_features(monkeypatch):
         "emo": speaker_features,
         "alpha": 1.0,
     }
+
+
+@pytest.fixture(params=["indextts2", "indextts2_5"])
+def decode_talker(request, monkeypatch):
+    talker, _ = _make_minimal_talker(monkeypatch, model_type=request.param, use_gpt_latent=request.param == "indextts2")
+    positions = []
+
+    def record_positions(module, args):
+        positions.append(args[0].tolist())
+
+    talker.mel_pos_embedding.emb.register_forward_pre_hook(record_positions)
+    return talker, positions
+
+
+def test_decode_mel_positions_start_at_two(decode_talker):
+    talker, positions = decode_talker
+    meta = {"mel_start_offset": 5, "mel_code_count": 0}
+    for _ in range(3):
+        _, _, update = talker._preprocess_decode(torch.tensor([7]), {"meta": meta}, meta)
+        meta.update(update["meta"])
+
+    assert positions == [[2], [3], [4]]
+    assert meta["mel_code_count"] == 3
+
+
+def test_batched_decode_mel_positions_start_at_two(decode_talker):
+    talker, positions = decode_talker
+    _, _, updates = talker.preprocess_decode_batch_mrv2(
+        input_ids=torch.tensor([7, 8]),
+        input_embeds=torch.empty(2, talker.model_dim),
+        req_infos=[
+            {"meta": {"mel_start_offset": 5, "mel_code_count": 0}},
+            {"meta": {"mel_start_offset": 9, "mel_code_count": 1}},
+        ],
+    )
+    assert positions == [[2, 3]]
+    assert [update["meta"]["mel_code_count"] for update in updates] == [1, 2]
+
+
+def test_forward_fallback_decode_mel_positions(decode_talker, monkeypatch):
+    talker, positions = decode_talker
+    talker.end_layer = 0
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.indextts2.indextts2_talker.get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    talker.forward(
+        torch.tensor([7, 8]),
+        torch.tensor([6, 11]),
+        model_intermediate_buffer=[{"meta": {"mel_start_offset": 5}}, {"meta": {"mel_start_offset": 9}}],
+    )
+    assert positions == [[2, 3]]

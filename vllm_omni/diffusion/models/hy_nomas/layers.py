@@ -8,7 +8,6 @@ import torch
 from torch import nn
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionImpl
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 
 
@@ -44,7 +43,7 @@ class TimestepEmbedder(nn.Module):
         self.mlp = nn.Sequential(nn.Linear(256, hidden, **kwargs), nn.SiLU(), nn.Linear(hidden, hidden, **kwargs))
 
     def forward(self, t):
-        freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32) / 128).to(t.device)
+        freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device=t.device) / 128)
         angles = t.flatten()[:, None].float() * freqs[None]
         values = torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1).view(*t.shape, 256)
         return self.mlp(values.to(self.mlp[0].weight.dtype))
@@ -102,8 +101,7 @@ class TokenRefinerBlock(nn.Module):
         self.norm2 = nn.LayerNorm(hidden, eps=1e-6, **kwargs)
         self.mlp = MLP(hidden, 4 * hidden, **kwargs)
         self.adaLN_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, 2 * hidden, **kwargs))
-        attention_impl = FlashAttentionImpl if torch.device(kwargs.get("device") or "cpu").type == "cuda" else SDPAImpl
-        self.attn = attention_impl(
+        self.attn = SDPAImpl(
             num_heads=heads,
             head_size=hidden // heads,
             causal=False,
@@ -149,7 +147,7 @@ class SingleTokenRefiner(nn.Module):
         return self.individual_token_refiner(self.input_embedder(x), condition, mask)
 
 
-def rotary_tables(sizes, dimensions, theta, *, time_offset=0, device=None):
+def rotary_tables(sizes, dimensions, theta, *, time_offset=0, device=None, token_range=None):
     # Preserve device-local first-segment tables and CPU offset tables thereafter.
     start = (time_offset, 0, 0)
     axes = [torch.linspace(a, a + n, n + 1, dtype=torch.float32, device=device)[:n] for a, n in zip(start, sizes)]
@@ -157,7 +155,10 @@ def rotary_tables(sizes, dimensions, theta, *, time_offset=0, device=None):
     cosines, sines = [], []
     for axis, dim in zip(grid, dimensions):
         frequencies = 1.0 / (theta ** (torch.arange(0, dim, 2, device=axis.device).float() / dim))
-        angles = torch.outer(axis.reshape(-1), frequencies)
+        positions = axis.reshape(-1)
+        if token_range is not None:
+            positions = positions[token_range[0] : token_range[1]]
+        angles = torch.outer(positions, frequencies)
         cosines.append(angles.cos().repeat_interleave(2, dim=1))
         sines.append(angles.sin().repeat_interleave(2, dim=1))
     return torch.cat(cosines, dim=1), torch.cat(sines, dim=1)

@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.utils.math_utils import round_up
 
 from vllm_omni.diffusion.models.auk.auk_transformer import AuKStepContext, AuKTransformer
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
 
@@ -235,7 +236,7 @@ class AuKCUDAGraphWrapper:
         if self._pool_handle is None:
             self._pool_handle = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._pool_handle):
+        with pause_gc_during_capture(), torch.cuda.graph(graph, pool=self._pool_handle):
             # The CFG scalar stays a mutable buffer, so cfg=2 and cfg=3 share this graph.
             static_out = self._step(static_x, static_timestep, static_ctx, scale, static_step)
 

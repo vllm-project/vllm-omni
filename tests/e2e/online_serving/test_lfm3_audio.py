@@ -20,11 +20,16 @@ ASR_CLIP = Path(__file__).resolve().parents[2] / "assets" / "semantic_vad" / "co
 SERVER = OmniServerParams(
     model=MODEL,
     stage_config_path=get_deploy_config_path("lfm3_audio.yaml"),
-    server_args=["--trust-remote-code", "--async-chunk", "--limit-mm-per-prompt", '{"audio":1}'],
+    server_args=[
+        "--trust-remote-code",
+        "--async-chunk",
+        "--stage-overrides",
+        '{"0":{"limit_mm_per_prompt":{"audio":1}}}',
+    ],
 )
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", [SERVER], indirect=True)
@@ -53,7 +58,7 @@ def test_speech_response_and_concurrent_streaming(omni_server, openai_client, st
         assert_wav_sample_rate(responses[0].audio_bytes, 24000)
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", [SERVER], indirect=True)

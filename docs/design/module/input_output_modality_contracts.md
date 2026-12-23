@@ -89,7 +89,7 @@ public rendering of its error fields belong to `error_contracts.md`.
 
 ## Current audio decoding compatibility
 
-Omni retains soundfile-first automatic audio decoding when using vLLM 0.33.
+Omni retains soundfile-first automatic audio decoding when using vLLM 0.34.
 Decoder rounding can affect BF16 model inputs and generated responses.
 Missing soundfile dependencies and unsupported formats fall back to upstream
 decoders; explicit backend selections keep upstream behavior. Encoded-size,
@@ -97,16 +97,35 @@ duration and decoded-memory limits remain enforced by upstream media helpers,
 and recognized-format corruption errors propagate. Tests in
 `tests/inputs/test_audio_decode.py` cover these compatibility boundaries.
 
+## Chat output waveform layout
+
+Chat audio producers use one-dimensional mono waveforms or channels-first
+`(channels, frames)` waveforms by default, with optional leading singleton
+batch axes. The serving boundary also accepts an explicit
+`multimodal_output["audio_layout"]` of `"channels_last"` for `(frames, channels)`
+input. A shape such as `(2, 1)` is ambiguous without this metadata: by default
+it means one stereo frame; with `"channels_last"` it means two mono frames.
+The layout must stay consistent across a choice's chunks. Audio chunk lists
+received by chat serving concatenate along their declared frame axis.
+Upstream waveform accumulation continues to use channels-first, with time on
+the last axis.
+
+Chat serving passes the declared layout to `CreateAudio`, whose encoder
+normalizes to channels-last before producing PCM and `audio_metadata`. The
+first nonempty streamed WAV chunk for each choice writes its only header from
+that metadata; later chunks contain PCM only. Other `CreateAudio` callers
+without an explicit layout retain the existing compatibility behavior.
+
 ## Temporary video decoding compatibility
 
-With vLLM 0.33.0, Omni reuses one OpenCV capture for metadata and frame
-extraction within each synchronous video decode. The upstream decoder still
+With vLLM 0.33.0, 0.34.0rc3 and 0.34.0, Omni reuses one OpenCV capture for
+metadata and frame extraction within each synchronous video decode. The upstream decoder still
 owns frame counting, sampling, recovery, and output metadata. The reuse context
 is reset on completion or error and is isolated between concurrent calls.
 Standalone metadata reads open their own capture.
 
-`vllm_omni/inputs/video.py` only installs this workaround for 0.33.0 (including
-local build suffixes), and skips builds exposing the upstream optional `cap`
+`vllm_omni/inputs/video.py` only installs this workaround for these versions
+(including local build suffixes), and skips builds exposing the upstream optional `cap`
 argument from [vllm#66466](https://github.com/vllm-project/vllm/pull/66466).
 `tests/inputs/test_video_decode.py` checks frame and metadata parity, and fails
 when either CUDA/CI Docker version pin changes or the native decoder stops

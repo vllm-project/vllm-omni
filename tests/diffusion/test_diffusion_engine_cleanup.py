@@ -13,10 +13,11 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from vllm_omni.diffusion import diffusion_engine as diffusion_engine_module
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine, DiffusionExecutionMode
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor
+from vllm_omni.diffusion.inline_stage_diffusion_client import InlineStageDiffusionClient
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched import DiffusionRequestStatus, RequestScheduler
 from vllm_omni.diffusion.worker.utils import RunnerOutput
@@ -36,9 +37,10 @@ def _make_request(request_id: str) -> OmniDiffusionRequest:
 
 def _make_engine() -> DiffusionEngine:
     engine = DiffusionEngine.__new__(DiffusionEngine)
+    engine._request_chunk_states = {}
     engine.od_config = SimpleNamespace(distributed_executor_backend=None)
     engine.scheduler = RequestScheduler()
-    engine.scheduler.initialize(SimpleNamespace())
+    engine.scheduler.initialize(OmniDiffusionConfig(diffusion_attention_schedule=None))
     engine.execution_mode = DiffusionExecutionMode.REQUEST_BATCH
     engine.executor = SimpleNamespace(
         collective_rpc=Mock(),
@@ -419,7 +421,6 @@ async def test_real_stream_records_output_wait_and_excludes_it_from_execution() 
     clock = [0.0]
     materialized = DiffusionOutput(output="materialized", finished=True, stage_durations={"denoise": 10.0})
     ready: concurrent.futures.Future[DiffusionOutput] = concurrent.futures.Future()
-    ready.set_result(materialized)
     formatted = SimpleNamespace(metrics={})
     engine._check_and_start_background_loop = AsyncMock()
     engine._prepare_request_for_admission = Mock(return_value=request)
@@ -433,8 +434,13 @@ async def test_real_stream_records_output_wait_and_excludes_it_from_execution() 
 
     def wait_output_ready(output_id):
         assert output_id == "aid-timed"
+
+        def finish_ready() -> None:
+            clock[0] = 14.0
+            ready.set_result(materialized)
+
         # Advance after the real stream starts its await, without wall-clock sleep.
-        asyncio.get_running_loop().call_soon(lambda: clock.__setitem__(0, 14.0))
+        asyncio.get_running_loop().call_soon(finish_ready)
         return ready
 
     engine._add_prepared_request = Mock(side_effect=admit)
@@ -704,9 +710,15 @@ def test_init_accepts_custom_scheduler(monkeypatch: pytest.MonkeyPatch) -> None:
         custom_pipeline_args=None,
         model_class_name="CustomSchedulerPipeline",
         streaming_output=False,
+        stage_role=None,
+        model_stage=None,
+        max_num_seqs=1,
+        omni_kv_config=None,
+        diffusion_kv_mode=DiffusionKVCacheMode.DENSE_LEGACY,
     )
     custom_scheduler = RequestScheduler()
     fake_executor = SimpleNamespace(
+        register_chunk_ready_handler=Mock(),
         execute_request=Mock(),
         execute_batch=Mock(),
         execute_step=Mock(),
@@ -746,6 +758,7 @@ def test_scheduler_initialization_failure_closes_scheduler_and_executor(monkeypa
         close=Mock(),
     )
     fake_executor = SimpleNamespace(
+        register_chunk_ready_handler=Mock(),
         shutdown=Mock(),
     )
 
@@ -922,7 +935,8 @@ def test_close_resets_loop_started_for_dead_worker_thread() -> None:
     assert engine._loop_started is False
 
 
-def test_close_defers_resource_shutdown_until_worker_thread_stops() -> None:
+@pytest.mark.parametrize("inline", [False, True])
+def test_close_defers_resource_shutdown_until_worker_thread_stops(inline: bool) -> None:
     engine = _make_engine()
     engine.scheduler.close = Mock()
     engine._loop_started = True
@@ -932,7 +946,14 @@ def test_close_defers_resource_shutdown_until_worker_thread_stops() -> None:
     )
     engine.worker_thread = worker_thread
 
-    engine.close()
+    close = engine.close
+    if inline:
+        engine.executor.register_failure_callback = Mock()
+        with patch.object(DiffusionEngine, "make_engine", return_value=engine):
+            client = InlineStageDiffusionClient(model="test", od_config=Mock(), metadata=Mock())
+        close = client.shutdown
+
+    close()
 
     worker_thread.join.assert_called_once_with(timeout=10)
     engine.scheduler.close.assert_not_called()
@@ -940,12 +961,16 @@ def test_close_defers_resource_shutdown_until_worker_thread_stops() -> None:
     assert engine._shutdown_complete is False
     assert engine._loop_started is True
 
-    engine.close()
+    close()
 
     engine.scheduler.close.assert_called_once()
     engine.executor.shutdown.assert_called_once()
     assert engine._shutdown_complete is True
     assert engine._loop_started is False
+
+    close()
+    engine.scheduler.close.assert_called_once()
+    engine.executor.shutdown.assert_called_once()
 
 
 def test_fail_engine_does_not_reenter_when_executor_shutdown_fails() -> None:
