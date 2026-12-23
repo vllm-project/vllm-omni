@@ -271,10 +271,10 @@ def _regenerate_pipeline(adapter):
     return pipeline, requested
 
 
-def _draft_conditioning(*, video_mask=None, audio=True):
+def _draft_conditioning(*, video_mask=None, audio=True, num_frames=22, audio_t=3):
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
 
-    latent_t, height, width, audio_t = 2, 64, 96, 3
+    latent_t, height, width = 2, 64, 96
     rows = latent_t * (height // 32) * (width // 32)
     return MiniMaxH3EncoderConditioning(
         hidden_states=torch.zeros(5, 4, dtype=torch.bfloat16),
@@ -282,7 +282,7 @@ def _draft_conditioning(*, video_mask=None, audio=True):
         task="t2va",
         height=height,
         width=width,
-        num_frames=22,
+        num_frames=num_frames,
         latent_t=latent_t,
         audio_t=audio_t,
         video_edit_clean_rows=torch.linspace(-1, 1, rows * 96).reshape(rows, 96),
@@ -484,5 +484,68 @@ def test_silence_is_reencoded_when_the_clip_length_changes():
     assert pipeline._regenerate_silence_rows(22, 3) is first and len(calls) == 1
     # Another frame count that happens to share the audio length still re-encodes.
     pipeline._regenerate_silence_rows(23, 3)
-    assert len(calls) == 2 and calls[0] != calls[1]
+    assert len(calls) == 2 and calls == [3 * 800, 3 * 800]
     assert first.device.type == "cpu" and first.dtype == torch.float32
+
+
+@pytest.mark.parametrize(
+    ("num_frames", "expected_audio_t"),
+    [(243, 405), (124, 207), (362, 603)],
+)
+def test_silence_encodes_exactly_the_canvas_length(num_frames, expected_audio_t):
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
+        MINIMAX_H3_FPS,
+        MiniMaxH3Pipeline,
+    )
+    from vllm_omni.diffusion.models.minimax_h3.time_request import MINIMAX_H3_SHAPE_PLANNER
+
+    assert MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(num_frames / MINIMAX_H3_FPS) == expected_audio_t
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline._component_on_device = lambda _module: nullcontext()
+    calls = []
+
+    def encode_waveform(waveform, sample_rate):
+        calls.append(waveform.shape[-1])
+        encoded_t = -(-waveform.shape[-1] // 800)
+        return torch.zeros(2 * encoded_t, 32, dtype=torch.bfloat16), encoded_t
+
+    pipeline.audio_vae = SimpleNamespace(encode_waveform=encode_waveform)
+    rows = pipeline._regenerate_silence_rows(num_frames, expected_audio_t)
+    assert calls == [expected_audio_t * 800]
+    assert rows.shape[0] == 2 * expected_audio_t
+
+
+def test_regenerate_encodes_silence_through_the_consumer_path(tmp_path):
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MINIMAX_H3_FPS
+    from vllm_omni.diffusion.models.minimax_h3.time_request import MINIMAX_H3_SHAPE_PLANNER
+
+    num_frames, audio_t = 362, 603
+    assert MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(num_frames / MINIMAX_H3_FPS) == audio_t
+
+    _write_bundle(tmp_path)
+    pipeline, _ = _regenerate_pipeline(_load(tmp_path))
+    pipeline._regenerate_silence = None
+    pipeline._component_on_device = lambda _module: nullcontext()
+    calls = []
+
+    def encode_waveform(waveform, sample_rate):
+        calls.append(waveform.shape[-1])
+        encoded_t = -(-waveform.shape[-1] // 800)
+        return torch.zeros(2 * encoded_t, 32, dtype=torch.bfloat16), encoded_t
+
+    pipeline.audio_vae = SimpleNamespace(encode_waveform=encode_waveform)
+
+    context = pipeline._prepare_encoder_conditioning_inputs(
+        _draft_conditioning(num_frames=num_frames, audio_t=audio_t), _sampling()
+    )
+
+    assert calls == [audio_t * 800]
+    _, audio_latent = context["regenerate_source"]
+    assert audio_latent.shape == (2, 32, audio_t)
+    assert context["locked_audio_rows"].shape == (2 * audio_t, 32)

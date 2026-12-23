@@ -88,20 +88,11 @@ vLLM `EngineClient` versions (`checkpoint_prepare`, `checkpoint_restore`, and
 checkpoint support. All three raise `NotImplementedError` before accessing or
 changing stage state; sleep and weight-transfer APIs retain their own contracts.
 
-Standalone model services live under `entrypoints/joyvl` (HTTP orchestration
-over an external OpenAI backend) and `entrypoints/mage_vl` (WebSocket sessions
-over Transformers). Mage-VL owns the scaffold runtime and protocol required by
-its adapter; these are separate from the engine-resident duplex plugin contract.
-JoyAI's native pipeline uses the engine-resident contract. Its action parser and
-prompts live in the JoyAI model package and are shared with the HTTP service.
-See [standalone services](../../serving/standalone_servers.md) for their routes.
-
-`entrypoints/mage_vl/core` is intentionally internal to Mage-VL, its only
-production consumer. Its `DuplexRuntime`, `DuplexAdapter`, `DuplexSession`, and
-protocol helpers are not a shared model-integration API. The scaffold cases in
-`tests/e2e/features/fullduplex/test_runtime.py` and `test_core_contracts.py`
-retain coverage for this service's lifecycle behavior. Shared native duplex
-integrations use `engine/duplex`.
+Duplex models use the shared Realtime transport in `entrypoints/duplex` and
+the session runtime in `engine/duplex`. Model-specific decisions, prompts and
+output parsing belong to the model plugin, as in
+`model_executor/models/joyai_vl_interaction/duplex`. See the
+[full-duplex design](../fullduplex.md) for the plugin contract.
 
 ## Contract status
 
@@ -253,11 +244,13 @@ Test request validation, protocol conversion, model-adapter routing,
 streaming, session identity, disconnect/cancellation, and error mapping for
 each affected offline or serving entrypoint. Sleep must wait for in-flight
 `generate()` admission before EngineCore offload; `wake_up` does not resume
-admission — callers must `resume_generation()`. Sleeping tags are tracked per
+admission — callers must `resume_generation()`. A wake that started before a
+later sleep or pause must not reopen admission after that later transition
+has taken the gate. Sleeping tags are tracked per
 stage so `wake_up(stage_ids=[0])` does not skip a later `wake_up(stage_ids=[1])`.
-Keep the manual AR sleep RPC alive across caller cancellation. Wake waits for
-the full sleep operation, including diffusion acknowledgements and any AR
-RPC left running by cancellation, before reading the per-stage tags. On failure, omit a stage
+Keep the manual AR sleep RPC alive across caller cancellation. Wake rejects a
+pending level-2 diffusion sleep. Otherwise it waits for sleep bookkeeping,
+including any remaining AR RPC, before reading the per-stage tags. On failure, omit a stage
 only when every responding EngineCore explicitly reports it awake and at least
 one reply was received. Unknown state retains the recovery targets and the
 level-2 restriction if weights may have been discarded. Automatic idle sleep

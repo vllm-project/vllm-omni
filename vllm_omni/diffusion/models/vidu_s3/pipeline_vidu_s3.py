@@ -3,7 +3,7 @@
 """Vidu S3 pipeline for vLLM-Omni.
 
 Supports Avatar (audio-driven talking-head) and Editing (reference-guided
-video editing) for both the Mini (Dense INT8, 1 GPU or CP4) and Pro
+video editing) for both the Mini (Dense INT8, 1/2/4/8 GPUs via Ulysses) and Pro
 (MoE W4A8, TP4) variants.
 
 Supports offline requests and AR-Diffusion realtime streaming. Avatar runs
@@ -114,7 +114,10 @@ from .utils import (
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
     ascend_avatar_acceleration,
+    empty_device_cache,
+    is_accelerator_device,
     is_gpu_device,
+    out_of_memory,
     parse_prompt_timeline,
     same_device,
     watermark_frames,
@@ -193,6 +196,34 @@ def vidu_s3_post_process(output: tuple[bytes, int | None] | dict, output_type: s
     return result
 
 
+def resolve_avatar_dac_device(
+    *,
+    device: torch.device,
+    text_encoder_device: torch.device,
+    dac_device: torch.device | None = None,
+    enable_a5_dac: bool = True,
+    step_execution: bool = False,
+) -> torch.device:
+    """Resolve the initial target device for Avatar's DAC audio encoder."""
+    if dac_device is not None:
+        return dac_device
+    if device.type == "npu" and text_encoder_device.type == "npu":
+        from vllm_omni.platforms.npu import is_a5
+        from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
+
+        if is_a5(device):
+            return text_encoder_device if enable_a5_dac else torch.device("cpu")
+        if not step_execution and supports_avatar_acceleration(device):
+            return text_encoder_device
+    if (
+        is_gpu_device(text_encoder_device)
+        and text_encoder_device.type == device.type
+        and not same_device(text_encoder_device, device)
+    ):
+        return text_encoder_device
+    return torch.device("cpu")
+
+
 def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
     return variant == "mini" and not od_config.step_execution and od_config.parallel_config.world_size == 1
 
@@ -237,6 +268,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             tensor_parallel_size=1; defaults to rank 0's device. "cpu", or a GPU
             that no rank uses, keeps it off the video GPUs. With TP every rank
             keeps its shard on its own device, so the option is rejected.
+        dac_device (str | torch.device):
+            Optional explicit device for Avatar's DAC audio encoder (e.g.
+            ``"cpu"``, ``"cuda:0"``, ``"npu:0"``). Defaults to ``None`` (auto:
+            resident on the text encoder device for split GPUs, A5 and offline
+            910B4, otherwise CPU with on-demand staging on GPUs only).
+            Setting ``"cpu"`` keeps DAC on CPU without moving T5 or Wav2Vec2.
+        enable_a5_dac (bool):
+            Legacy A5 default, enabled unless set to False. An explicit
+            ``dac_device`` takes precedence.
         keep_models_resident (bool):
             Keep the VAE, backbone and refiner loaded between stages and
             requests. Mini defaults to whether every rank's device has room for
@@ -279,6 +319,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     dummy_run_num_frames: ClassVar[int] = 0
     support_image_input: ClassVar[bool] = True
     support_audio_input: ClassVar[bool] = True
+    # load_vae wires vae_patch_parallel_size into ViduS3VideoCodec itself, so the
+    # registry must not warn that the knob is ignored.
+    handles_vae_patch_parallel: ClassVar[bool] = True
 
     # Empty: all weights loaded lazily; loader skips the strict check.
     weights_sources: ClassVar[list] = []
@@ -309,7 +352,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # Cheap metadata read (no tensor load) so task/variant are available
         # without touching checkpoint files.
-        self.checkpoint = ViduS3Checkpoint.from_snapshot(self.model_root, variant_str, validate=False)
+        self.checkpoint = ViduS3Checkpoint.from_snapshot(
+            self.model_root,
+            variant_str,
+            backbone_precision=cfg.get("backbone_precision"),
+            refiner_precision=cfg.get("refiner_precision", "int8"),
+            validate=False,
+        )
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
         validate_parallelism(od_config, self.variant)
@@ -325,6 +374,21 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 "ViduS3Pipeline on Ascend NPU uses native Ascend attention and does not support custom "
                 "diffusion_attention_config"
             )
+        self.enable_a5_dac = cfg.get("enable_a5_dac", True)
+        if not isinstance(self.enable_a5_dac, bool):
+            raise ValueError("model_config.enable_a5_dac must be a boolean")
+        raw_dac_device = cfg.get("dac_device")
+        if raw_dac_device is None:
+            self.dac_device: torch.device | None = None
+        elif isinstance(raw_dac_device, (str, torch.device)):
+            try:
+                self.dac_device = torch.device(raw_dac_device)
+            except RuntimeError as exc:
+                raise ValueError(f"Invalid model_config.dac_device: {raw_dac_device!r}") from exc
+            if self.dac_device.type != "cpu" and not is_accelerator_device(self.dac_device):
+                raise ValueError("model_config.dac_device must be 'cpu' or a supported accelerator device")
+        else:
+            raise ValueError("model_config.dac_device must be a device string or torch.device")
         self.ascend_avatar_fast = False
         if self.task == "avatar" and self.device.type == "npu" and not od_config.step_execution:
             from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
@@ -372,8 +436,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
             if not fp8_linear_supported(self.device):
                 raise ValueError("Vidu S3 fp8_linear requires an NVIDIA SM89+ CUDA GPU")
-            if self.variant == "pro" and self.fp8_linear == "all":
-                raise ValueError("Vidu S3 Pro MoE backbone uses W4A8; use fp8_linear='refiner' instead of 'all'")
+            if self.checkpoint.refiner_precision != "int8":
+                raise ValueError(
+                    f"Vidu S3 fp8_linear={self.fp8_linear!r} requires refiner_precision='int8'. "
+                    "Use fp8_linear='off' with a BF16 refiner."
+                )
+            if self.fp8_linear == "all" and self.checkpoint.backbone_precision != "int8":
+                raise ValueError(
+                    "Vidu S3 fp8_linear='all' requires a Mini backbone with backbone_precision='int8'. "
+                    "Use fp8_linear='refiner' to convert only the INT8 refiner."
+                )
         sm90_int8_kernel = cfg.get("sm90_int8_kernel", False)
         if not isinstance(sm90_int8_kernel, bool):
             raise ValueError("sm90_int8_kernel must be a boolean")
@@ -464,6 +536,48 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             torch.accelerator.synchronize()
             torch.accelerator.empty_cache()
 
+    def _load_avatar_audio(self) -> None:
+        target_device = resolve_avatar_dac_device(
+            device=self.device,
+            text_encoder_device=self.text_encoder_device,
+            dac_device=self.dac_device,
+            enable_a5_dac=self.enable_a5_dac,
+            step_execution=self.od_config.step_execution,
+        )
+        speech_first = target_device.type != "cpu" and same_device(target_device, self.device)
+
+        def load_dac() -> None:
+            path = self.model_root / "audio_vae"
+            try:
+                self.audio_vae = DacAudioVAE(path, device=target_device)
+                return
+            except RuntimeError as exc:
+                if target_device.type == "cpu" or not out_of_memory(exc):
+                    raise
+                logger.warning(
+                    "Vidu S3 DAC load failed with OOM (phase=load, target_device=%s, final_device=cpu); "
+                    "loading DAC on CPU",
+                    target_device,
+                )
+            empty_device_cache(target_device)
+            self.audio_vae = DacAudioVAE(path, device=torch.device("cpu"))
+            self.audio_vae._cpu_fallback = True
+
+        def load_speech() -> None:
+            local_w2v = self.model_root / "local" / "wav2vec"
+            w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
+            self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
+
+        for load in (load_speech, load_dac) if speech_first else (load_dac, load_speech):
+            load()
+
+        logger.info(
+            "Vidu S3 Avatar DAC loaded (target_device=%s, final_device=%s, speech_first=%s)",
+            target_device,
+            self.audio_vae.device,
+            speech_first,
+        )
+
     def ensure_loaded(self) -> None:
         """Build the conditioning encoders (idempotent).
 
@@ -497,16 +611,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            if self.ascend_avatar_fast or (
-                is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device)
-            ):
-                audio_device = self.text_encoder_device
-            else:
-                audio_device = torch.device("cpu")
-            self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
-            local_w2v = self.model_root / "local" / "wav2vec"
-            w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
-            self.speech_encoder = Wav2Vec2Encoder(w2v_path, device=self.device)
+            self._load_avatar_audio()
 
         self.loaded = True
 
@@ -546,10 +651,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
     def load_vae(self) -> ViduS3VideoCodec:
         """Construct the video VAE codec and apply configured Wan VAE fast paths when enabled."""
+        group = None
+        if self.variant == "pro" or self.od_config.parallel_config.vae_patch_parallel_size > 1:
+            # Only a sharded VAE needs the world group; single-rank Mini never initializes it.
+            world_group = get_world_group()
+            if world_group.world_size > 1:
+                group = world_group.device_group
         codec = ViduS3VideoCodec(
             self.wan_vae_path(),
             self.model_root / "lightvae" / "decoder.safetensors",
-            group=get_world_group().device_group if self.variant == "pro" else None,
+            group=group,
             device=self.device,
         )
         enable_vae_fast_path = getattr(self, "enable_vae_fast_path", None)
@@ -572,6 +683,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 )
             if (
                 getattr(self, "expert_int8_weights", False)
+                and self.checkpoint.backbone_precision == "w4a8"
                 and current_omni_platform.is_cuda()
                 and getattr(self, "stage_residency", "auto") == "resident"
             ):
@@ -587,6 +699,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
+                gemm_backend=self.checkpoint.backbone_precision,
                 device=self.device,
                 task=self.task,
                 cp_group=cp_group,
@@ -610,6 +723,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         with set_current_diffusion_config(self.od_config):
             refiner = ViduS3DenseRefiner(
                 path=self.checkpoint.refiner,
+                gemm_backend=self.checkpoint.refiner_precision,
                 device=self.device,
                 task=self.task,
                 cp_group=get_world_group().device_group,
@@ -647,7 +761,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 )
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
-            if self.variant == "pro" and current_omni_platform.is_cuda():
+            if self.checkpoint.backbone_precision == "w4a8" and current_omni_platform.is_cuda():
                 # The first avatar chunk carries one latent frame more than the
                 # body chunks; editing chunks and conditions are smaller.
                 chunk_tokens = (BODY_FRAMES + 1) * self.ar_grid_tokens
@@ -675,11 +789,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         config, _ = resolve_checkpoint(self.checkpoint.backbone, None)
         heads = config["num_attention_heads"]
         head_size = config["hidden_size"] // heads
-        heads //= (
+        divisor = (
             self.od_config.parallel_config.ulysses_degree
             if self.variant == "mini"
             else self.od_config.parallel_config.tensor_parallel_size
         )
+        if heads % divisor:
+            raise ValueError(f"Attention heads ({heads}) must be divisible by parallel degree ({divisor})")
+        heads //= divisor
         layers = config["num_layers"]
         sink, limit = CACHE_FRAME_LIMITS[self.task]
         avatar = self.task == "avatar"
@@ -817,7 +934,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         with self._audio_stage_lock:
             dac = self.audio_vae
-            if dac is None or dac.device.type != "cpu" or not is_gpu_device(self.device):
+            if (
+                dac is None
+                or dac.device.type != "cpu"
+                or self.dac_device is not None
+                or getattr(dac, "_cpu_fallback", False)
+                or not is_gpu_device(self.device)
+            ):
                 return encode()
 
             try:
@@ -832,15 +955,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             try:
                 dac.to(self.device)
                 dac.device = self.device
-                return encode()
             except RuntimeError as exc:
                 if not out_of_memory(exc):
                     raise
-                logger.warning("Vidu S3 ran out of memory on %s, retrying with DAC on CPU", self.device)
+                logger.warning("Vidu S3 ran out of memory staging DAC on %s, retrying on CPU", self.device)
+            else:
+                return encode()
             finally:
                 cpu = torch.device("cpu")
                 dac.to(cpu)
                 dac.device = cpu
+                dac._cpu_fallback = False
+            empty_device_cache(self.device)
             return encode()
 
     def _prepare_rollout(self, payload: dict, group) -> _ViduS3Rollout:
@@ -1241,6 +1367,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
         "LoRA": od_config.lora_path is not None,
         "CFG batching": od_config.enable_cfg_batching,
         "graph compilation": not od_config.enforce_eager or od_config.diffusion_use_graph,
+        "generic offloading": od_config.offload_enabled,
     }
     if bad := [k for k, v in unsupported.items() if v]:
         raise ValueError(f"Vidu S3 does not support: {', '.join(bad)}")
@@ -1250,11 +1377,6 @@ RESIDENT_WORKING_BYTES = 16 << 30
 AVATAR_GRAPH_POOL_BYTES = 12 << 30
 REFINER_GRAPH_POOL_BYTES = 4 << 30
 DAC_WORKING_BYTES = 1 << 30
-
-
-def out_of_memory(error: BaseException) -> bool:
-    """Whether *error* reports an exhausted device, as its own type or in a backend's message."""
-    return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
 
 
 def models_fit_resident(
@@ -1321,6 +1443,11 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
                 f"tensor_parallel_size=4 on 4 devices, got tensor_parallel_size="
                 f"{parallel.tensor_parallel_size} over {parallel.world_size} devices"
             )
+        if parallel.vae_patch_parallel_size != 1:
+            raise ValueError(
+                "Vidu S3 Pro always shards its VAE over its four TP ranks; leave vae_patch_parallel_size "
+                f"at 1, got {parallel.vae_patch_parallel_size}"
+            )
         return
     if parallel.world_size != parallel.sequence_parallel_size:
         raise ValueError(
@@ -1331,8 +1458,13 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         )
     if parallel.ring_degree != 1 or parallel.allgather_degree != 1:
         raise ValueError("Vidu S3 Mini supports ulysses_degree only: leave ring_degree and allgather_degree at 1")
-    if parallel.ulysses_degree not in (1, 2, 4):
-        raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
+    if parallel.ulysses_degree not in (1, 2, 4, 8):
+        raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2, 4 or 8, got {parallel.ulysses_degree}")
+    if parallel.vae_patch_parallel_size not in (1, parallel.world_size):
+        raise ValueError(
+            "Vidu S3 Mini supports vae_patch_parallel_size 1 or matching ulysses_degree "
+            f"({parallel.world_size}), got {parallel.vae_patch_parallel_size}"
+        )
 
 
 def build_payload(

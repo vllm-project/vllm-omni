@@ -38,7 +38,8 @@ Omni Sleep Mode is optimized for high-performance computing backends:
 ### Recovering an interrupted AR sleep
 
 Cancelling a manual `AsyncOmni.sleep()` call leaves a dispatched AR sleep RPC running.
-On a live engine, `wake_up()` waits for sleep to finish recording both AR and diffusion
+On a live engine, `wake_up()` rejects a pending level-2 diffusion sleep.
+Otherwise it waits for sleep to finish recording both AR and diffusion
 state, including any remaining AR RPC. If sleep failed, stages whose
 replicas all report awake need no wake RPC. After level 1, wake any remaining targets and
 call `resume_generation()` explicitly to reopen admission, even if wake returned no ACKs.

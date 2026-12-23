@@ -6,7 +6,7 @@ This guide explains the compatibility matrix of different diffusion features in 
 
 vLLM-Omni supports combining:
 
-- **Cache methods** (TeaCache, Cache-DiT) with **Parallelism methods** (Ulysses-SP, Ring-Attention, CFG-Parallel, Tensor Parallelism)
+- **Cache methods** (TeaCache, Cache-DiT) with **Parallelism methods** (Ulysses-SP, Ring-Attention, CFG-Parallel, Tensor Parallelism), subject to the [incompatibilities](#incompatibilities) below
 - **Multiple parallelism methods** together (e.g., Ulysses-SP + Ring-Attention, CFG-Parallel + Sequence Parallelism)
 - **LoRA adapters** with most acceleration features
 - **CPU offloading** with other memory optimization features
@@ -72,11 +72,14 @@ python examples/offline_inference/image_to_image/image_edit.py \
   --prompt "transform into autumn scene" \
   --negative-prompt "low quality" \
   --image input.png \
-  --cache-backend cache_dit \
   --cfg-parallel-size 2 \
   --ulysses-degree 2 \
   --cfg-scale 4.0
 ```
+
+Cache-DiT is intentionally omitted from this combination: it rejects CFG
+parallelism combined with sequence or tensor parallelism. See
+[Incompatibilities](#incompatibilities) for the alternatives.
 
 ### 4. Hybrid Ulysses + Ring + Vae tiling
 
@@ -141,9 +144,8 @@ vllm serve Qwen/Qwen-Image-Edit --omni --port 8091 \
 ### Multiple Parallelism Methods
 
 ```bash
-# CFG-Parallel + Ulysses-SP (4 GPUs total)
+# CFG-Parallel + Ulysses-SP (4 GPUs total; Cache-DiT is not included)
 vllm serve Qwen/Qwen-Image-Edit --omni --port 8091 \
-  --cache-backend cache_dit \
   --cfg-parallel-size 2 \
   --usp 2
 
@@ -153,6 +155,10 @@ vllm serve Qwen/Qwen-Image --omni --port 8091 \
   --usp 2 \
   --ring 2
 ```
+
+Cache-DiT is omitted from the first command because it cannot be combined with
+CFG parallelism and Ulysses-SP; see
+[Incompatibilities](#incompatibilities).
 
 ### MixFusion (Mixed-Resolution Step Batching)
 
@@ -214,6 +220,8 @@ Constraints on the packed path:
 
 - **TeaCache + Cache-DiT**: These two cache methods cannot be used together. Only one cache backend can be active at a time. Attempting to enable both will result in an error.
 
+- **Cache-DiT + CFG-Parallel + Sequence/Tensor Parallelism**: The shared Cache-DiT backend rejects CFG parallelism combined with sequence or tensor parallelism for every Cache-DiT pipeline. Cache decisions are kept local to each CFG branch and are not synchronized across shards of that branch, so shards could choose different middle-block skips and leave collectives unbalanced. It raises `ValueError` when `cfg_parallel_size > 1` together with `sequence_parallel_size > 1` or `tensor_parallel_size > 1`. Disable Cache-DiT or set `sequence_parallel_size=1` and `tensor_parallel_size=1`. CFG parallelism alone and sequence or tensor parallelism alone remain supported with Cache-DiT where the model supports them.
+
 ### Partial Support
 
 - **Tensor Parallelism — Text Encoder Not Sharded**: TP currently only shards the DiT blocks. Each TP rank retains a **full copy of the text encoder weights**, leading to significant GPU memory overhead proportional to TP degree. Tracked in [Issue #771](https://github.com/vllm-project/vllm-omni/issues/771).
@@ -236,7 +244,7 @@ Constraints on the packed path:
 
 - **Model-Specific TP Constraints**: Some models impose divisibility constraints on TP size. For example, Z-Image Turbo (`num_heads=30`) only supports `tensor_parallel_size=2`. Check [Supported Models](diffusion_features.md#supported-models) for per-model constraints.
 
-- **AURA_v2 Stage1 — Native Hybrid Prefix Cache, No Async Scheduling**: The AURA_v2 thinker (`AuraQwen3_5ForConditionalGeneration`) uses Qwen3.5 hybrid attention. It sets `uses_native_kv_cache_only`, and the shipped profiles set Stage1 `enable_prefix_caching: true` with `mamba_cache_mode: align`, so hits reuse vLLM's KV and GDN state. The omni single-group output cache does not apply. The shipped profiles keep Stage1 `async_scheduling: false`. The MRV2 two-token processor does not read the output list, so that setting is conservative and not measured for V2. The shipped profile keeps Stage1 temperature at 0.2 and sets `async_chunk: true` for Talker to Code2Wav. See [Full-Duplex Runtime (AURA_v2)](../design/aura_v2_duplex.md).
+- **AURA_v2 Stage1 — Native Hybrid Prefix Cache, No Async Scheduling**: The AURA_v2 thinker (`AuraQwen3_5ForConditionalGeneration`) uses Qwen3.5 hybrid attention. It sets `uses_native_kv_cache_only`, and the shipped profiles set Stage1 `enable_prefix_caching: true`, so hits reuse vLLM's KV and GDN state. The omni single-group output cache does not apply. The shipped profiles keep Stage1 `async_scheduling: false`. The MRV2 two-token processor does not read the output list, so that setting is conservative and not measured for V2. The shipped profile keeps Stage1 temperature at 0.2 and sets `async_chunk: true` for Talker to Code2Wav. See [Full-Duplex Runtime (AURA_v2)](../design/aura_v2_duplex.md).
 
 ## Troubleshooting
 
