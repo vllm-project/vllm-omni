@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 import torch
 
+from vllm_omni.diffusion.attention.backends import fastvideo_vsa
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionMetadata,
     PackedPaddingMetadata,
@@ -39,9 +40,33 @@ def test_auto_keeps_wan_tile256_on_fastvideo(monkeypatch):
 
 
 def test_fastvideo_vsa_reports_missing_optional_kernel(monkeypatch):
+    monkeypatch.setattr(
+        fastvideo_vsa,
+        "current_omni_platform",
+        types.SimpleNamespace(is_npu=lambda: False),
+    )
     monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
     with pytest.raises(ImportError, match="fastvideo-kernel"):
         FastVideoVSABackend.validate_available()
+
+
+def test_fastvideo_vsa_npu_allows_dense_fallback_without_mindiesd(monkeypatch):
+    monkeypatch.setattr(
+        fastvideo_vsa,
+        "current_omni_platform",
+        types.SimpleNamespace(is_npu=lambda: True),
+    )
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    FastVideoVSABackend.validate_available()
+
+
+def test_fastvideo_vsa_npu_supports_packed_mask_free(monkeypatch):
+    monkeypatch.setattr(
+        fastvideo_vsa,
+        "current_omni_platform",
+        types.SimpleNamespace(is_npu=lambda: True),
+    )
+    assert FastVideoVSABackend.supports_packed_mask_free()
 
 
 def test_fastvideo_vsa_tiles_3d_sequence_and_untiles(monkeypatch):
@@ -284,6 +309,38 @@ def test_device_sdpa_fallback_never_attends_the_structural_padding(monkeypatch, 
     perturbed_input[:, valid:] += 100.0
     perturbed = forward(
         perturbed_input, perturbed_input, perturbed_input, AttentionMetadata(packed_padding=padding, extra={})
+    )
+
+    torch.testing.assert_close(baseline[:, :valid], perturbed[:, :valid])
+    assert torch.count_nonzero(baseline[:, valid:]) == 0
+
+
+def test_npu_sdpa_fallback_never_attends_the_structural_padding(monkeypatch):
+    impl = FastVideoVSAImpl(
+        num_heads=2,
+        head_size=8,
+        softmax_scale=8**-0.5,
+        backend_kwargs={"topk": 1, "min_seq_len": 4096},
+    )
+    valid = 40
+    torch.manual_seed(0)
+    query = torch.randn(1, 64, 2, 8)
+    padding = PackedPaddingMetadata(
+        q_length=valid,
+        kv_length=valid,
+        cu_seqlens_q=torch.tensor([0, valid], dtype=torch.int32),
+        cu_seqlens_k=torch.tensor([0, valid], dtype=torch.int32),
+    )
+    monkeypatch.setattr(impl.sdpa_fallback, "forward", impl.sdpa_fallback.forward_cuda)
+
+    baseline = impl.forward_npu(query, query, query, AttentionMetadata(packed_padding=padding, extra={}))
+    perturbed_input = query.clone()
+    perturbed_input[:, valid:] += 100.0
+    perturbed = impl.forward_npu(
+        perturbed_input,
+        perturbed_input,
+        perturbed_input,
+        AttentionMetadata(packed_padding=padding, extra={}),
     )
 
     torch.testing.assert_close(baseline[:, :valid], perturbed[:, :valid])

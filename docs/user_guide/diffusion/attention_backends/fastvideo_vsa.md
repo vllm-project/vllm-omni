@@ -33,6 +33,16 @@ otherwise H3 uses FastVideo. The `vsa` extra installs
 `fastvideo-kernel==0.3.4` for that path. Wan's tile256 route keeps FastVideo.
 The default precision remains BF16; auto selection never enables Sage itself.
 
+On Ascend NPU, FastH3 V2 selects the MindIE-SD block-sparse attention kernel
+through `FASTVIDEO_VSA`. For this checkpoint the provider accepts `auto`
+(which resolves to `mindiesd`) and `mindiesd`; inputs must be BF16/FP16, and
+MindIE-SD must be installed. Other providers are rejected when FastH3 resolves
+its sparse provider. Base VSA implementations without FastH3 routing keep the
+dense SDPA fallback on NPU. This path is validated for tile-64 FastH3 V2;
+tile-128 FastH3 Omni on NPU is not yet validated. See the
+[MindIE-SD guide](../parallelism/mindiesd.md) for the Ascend installation and
+distributed-attention setup.
+
 For H3 tile64/128 on Ada, select `fastvideo_vsa_provider: triton`.
 The portable FastVideo Triton kernel accepts BF16 on SM80 and newer;
 tile128 auto selection also chooses this route on SM8x. It computes a
