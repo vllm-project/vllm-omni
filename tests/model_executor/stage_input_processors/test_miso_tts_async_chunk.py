@@ -178,6 +178,26 @@ def test_full_payload_reads_nested_frames_on_finish() -> None:
     assert payload.codes.audio.tolist() == _FRAME
 
 
+def test_full_payload_receives_accumulated_step_rows() -> None:
+    """The talker emits [1, Q] per step; the full-payload accumulator cats rows to [T, Q]."""
+    tm = _tm()
+    rid = "req-accumulated"
+    rows = [torch.tensor([_FRAME]), torch.tensor([[x + 100 for x in _FRAME]])]
+    pooled = torch.cat(rows, dim=0)
+    payload = talker2mimi_full_payload(
+        transfer_manager=tm,
+        pooling_output={"codes.audio": pooled},
+        request=_req(rid, finished=True),
+        is_finished=True,
+    )
+    assert payload is not None
+    audio = payload.codes.audio
+    assert len(audio) == _Q * 2
+    assert audio[0].item() == _FRAME[0]
+    assert audio[1].item() == _FRAME[0] + 100
+    assert audio[_Q * 2 - 2].item() == _FRAME[-1]
+
+
 def test_async_chunk_windows_cover_every_frame_once() -> None:
     chunk, left = 4, 2
     tm = _tm(chunk_frames=chunk, left_context=left)

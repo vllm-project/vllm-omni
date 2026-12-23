@@ -166,7 +166,9 @@ def test_talker_forward_dummy_emits_zero_codec_frames() -> None:
     assert isinstance(out, OmniOutput)
     codes = out.multimodal_outputs["codes"]["audio"]
     assert len(codes) == 1
-    assert codes[0].shape == (_Q,)
+    # One row per codec frame so the full-payload accumulator can concatenate
+    # steps along dim 0 instead of treating each frame as a scalar.
+    assert codes[0].shape == (1, _Q)
     assert codes[0].eq(0).all()
 
 
@@ -207,6 +209,7 @@ def test_talker_step_stops_on_all_zero_frame() -> None:
     )
     frame, done = talker._step(sess)
     assert done is True
+    assert frame.shape == (1, _Q)
     assert frame.eq(0).all()
     assert sess.frames_left == 9
 
