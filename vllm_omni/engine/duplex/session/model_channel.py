@@ -2707,6 +2707,7 @@ class ModelChannel:
                 response_id=response_id,
                 response_owned=response_owned,
                 expected_epoch=expected_epoch,
+                ack_revision=session.config_revision,
                 expected_model_turn_id=model_turn_id,
             )
             if not scheduled:

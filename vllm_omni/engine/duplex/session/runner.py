@@ -2973,6 +2973,7 @@ class DuplexSessionRunner:
         expected_epoch: int | None,
         expected_model_turn_id: int | None,
         fast_path: bool = False,
+        ack_revision: int | None = None,
     ) -> bool:
         session = self.session
         model_state = self.model_state
@@ -3087,6 +3088,8 @@ class DuplexSessionRunner:
             return False
 
         def _still_valid() -> bool:
+            if ack_revision is not None and session.config_revision != ack_revision:
+                return False
             if fast_path and (not self.run.fast_path_active or session.config_generation != config_generation):
                 return False
             if not self._silence_continuation_enabled():

@@ -140,7 +140,7 @@ def test_tool_response_injection_frames_are_suppressed():
 
 def test_ack_tokens_do_not_end_turn_while_tool_call_is_pending():
     tokenizer = SimpleNamespace(encode=lambda *_args, **_kwargs: [42])
-    tokens = _ack_token_sequence(tokenizer, "One moment.", bos_id=0, pad_id=12)
+    tokens = _ack_token_sequence(tokenizer, "One moment.", bos_id=0, eos_id=1, pad_id=12)
     projector = _projector(lambda *_: "audio")
 
     events = []

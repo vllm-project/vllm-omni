@@ -1086,6 +1086,40 @@ async def test_an_accepted_result_reaches_the_next_model_turn_after_the_call_bec
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pads", [0, 1, 64])
+async def test_short_result_after_ack_close_drives_decode_without_microphone(harness, pads):
+    h = harness
+    await h.run(append_audio(samples=1280))
+    assert h.runner.session.active_response_id is None
+    thinker = sampler_shell()
+    session = thinker._sessions["one"]
+    session.update(
+        nvc_tool_ack_queues={"call": [12] * pads},
+        nvc_tool_ack_order=["call"],
+        nvc_speaking_call="call",
+        nvc_speaking_pad=12,
+    )
+    runtime = {
+        "nvc_function_response_generation": 1,
+        "nvc_function_response_batches": [{"generation": 1, "token_ids": [20]}],
+    }
+    Thinker._sync_tool_ack(session, runtime)
+    assert session.get("nvc_result_pacing_budget", 0) == min(pads, 24)
+    Thinker._sync_forced_function_response(session, runtime)
+    hidden = torch.zeros((1, 32), dtype=torch.float32)
+    hidden[0, 12] = 1.0
+    output = thinker.make_omni_output(
+        hidden, model_intermediate_buffer=[{"request_id": "one"}], request_token_spans=[(0, 1)]
+    )
+    key = "nvc_ack_continuation" if pads else "nvc_function_fast_path"
+    flag = int(output.multimodal_outputs[key][0])
+    assert flag == (1 if pads else 2)
+    before = len(h.port.submissions)
+    await deliver(h, **{key: flag})
+    assert len(h.port.submissions) == before + 1
+
+
 def thinker_ack_client_payload(*, remaining: int) -> dict[str, object]:
     """Build a real Thinker ACK payload and split it the way MRv2 does."""
     thinker = sampler_shell()
@@ -1670,22 +1704,25 @@ async def test_refused_fast_append_keeps_client_paced_decoding(harness, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_queued_fast_append_is_invalidated_even_if_continuation_is_reenabled(harness, monkeypatch):
+@pytest.mark.parametrize("paced_ack", [False, True])
+async def test_queued_append_is_invalidated_even_if_continuation_is_reenabled(harness, monkeypatch, paced_ack):
     h = harness
     await h.run(append_audio(samples=1280))
     entered, release = asyncio.Event(), asyncio.Event()
     start_append = h.runner._start_append
 
-    async def pause_fast_append(payload, **kwargs):
-        if payload.get("fast_path"):
+    async def pause_append(payload, **kwargs):
+        if paced_ack or payload.get("fast_path"):
             entered.set()
             await release.wait()
         return await start_append(payload, **kwargs)
 
-    monkeypatch.setattr(h.runner, "_start_append", pause_fast_append)
+    monkeypatch.setattr(h.runner, "_start_append", pause_append)
     # Hold the synthetic append after planning but before its wire-order task
     # starts, so both real session updates can run through the owner mailbox.
-    delivery = asyncio.create_task(deliver_decoded_frame(h, fast_path=True))
+    delivery = asyncio.create_task(
+        deliver(h, **thinker_ack_client_payload(remaining=2)) if paced_ack else deliver_decoded_frame(h, fast_path=True)
+    )
     try:
         await asyncio.wait_for(entered.wait(), timeout=2)
         for enabled in (False, True):

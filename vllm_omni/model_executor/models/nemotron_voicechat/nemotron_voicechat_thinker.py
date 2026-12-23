@@ -75,6 +75,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# At 80 ms/frame, retain up to 1.28 s of PAD to finish pending words,
+# then allow up to 1.92 s of acoustic drain during result injection.
+_ACK_FINISH_PAD_FRAMES = 16
+_ACK_RESULT_PACING_FRAMES = 24
+
 # Mel columns kept ahead of the earliest column a perception chunk consumes,
 # so reflect-pad / preemphasis boundary effects at the trimmed rolling-window
 # head (which only reach the first ~2 columns) never touch a consumed column.
@@ -586,7 +591,10 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                 remaining += len(session.get("nvc_finishing_ack", ()))
                 owns_frame = bool(fast_flag.item())
                 waiting = bool(session.get("nvc_awaiting_publication"))
-                needs_more = remaining > (0 if waiting else 1)
+                # Feed the last paced result token back even if the ACK
+                # response has closed and the microphone is idle.
+                needs_feedback = waiting or session.get("nvc_paced_result")
+                needs_more = remaining > (0 if needs_feedback else 1)
                 ack_continuations.append(torch.tensor([int(needs_more and not owns_frame)], dtype=torch.int64))
                 pad = session.get("nvc_text_pad_id")
                 finishing = session.get("nvc_finishing_ack")
@@ -1192,16 +1200,14 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                     if remainder and runtime_config.get("nvc_function_response_generation", 0) > session.get(
                         "function_response_generation", 0
                     ):
-                        session["nvc_result_pacing_budget"] = 24
-                        if any(token != session.get("nvc_speaking_pad") for token in remainder):
-                            words = len(remainder)
-                            while words and remainder[words - 1] == session.get("nvc_speaking_pad"):
-                                words -= 1
-                            del remainder[words + 16 :]
-                        else:
-                            remainder.clear()
-                        if remainder:
-                            session["nvc_finishing_ack"] = remainder
+                        words = len(remainder)
+                        while words and remainder[words - 1] == session.get("nvc_speaking_pad"):
+                            words -= 1
+                        if words:
+                            finishing = remainder[: words + _ACK_FINISH_PAD_FRAMES]
+                            session["nvc_finishing_ack"] = finishing
+                            del remainder[: len(finishing)]
+                        session["nvc_result_pacing_budget"] = min(len(remainder), _ACK_RESULT_PACING_FRAMES)
         order = [call_id for call_id in order if call_id in outstanding and call_id in queues]
 
         raw_batches = runtime_config.get("nvc_tool_ack_batches")
