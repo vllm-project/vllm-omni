@@ -33,6 +33,7 @@ class InteractionHandler(ABC):
     # boundary runs apply even with no prior enqueue so the handler can create
     # its session and materialize default chunk data (e.g. identity camera hold).
     lazy_initialize_session: ClassVar[bool] = True
+    max_images: ClassVar[int | None] = None
 
     @classmethod
     def from_pipeline(cls, pipeline: object) -> Self:

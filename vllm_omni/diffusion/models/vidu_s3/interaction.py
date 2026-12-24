@@ -70,7 +70,6 @@ class QueuedReferenceEvent(InteractionEvent):
 class ReferenceSession(InteractionSession):
     pending_event: QueuedReferenceEvent | None = None
     coalesced_event_ids: list[str] = field(default_factory=list)
-    active_event: QueuedReferenceEvent | None = None
     active_latents: tuple[torch.Tensor, ...] = ()
     version: int = 0
 
@@ -78,6 +77,7 @@ class ReferenceSession(InteractionSession):
 class ViduS3ReferenceInteractionHandler(InteractionHandler):
     modality: ClassVar[str] = "reference"
     lazy_initialize_session: ClassVar[bool] = True
+    max_images: ClassVar[int | None] = MAX_AVATAR_REFERENCES
 
     def __init__(
         self,
@@ -163,7 +163,7 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
                     raise ValueError("reference images entries must be PIL images")
             items = list(raw_images)
 
-        resolution = str(getattr(rollout, "resolution", "512"))
+        resolution = rollout.resolution
         prepared = self._validate_references(items, resolution=resolution, check_ar_grid=self._check_ar_grid)
         return prepared, resolution
 
@@ -171,12 +171,13 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
     def validate_payload(
         self, state: StepRequestState, *, event_id: str, payload: InteractionPayload, transition_chunks: int | None
     ) -> None:
-        self._validate_and_extract(
+        prepared, resolution = self._validate_and_extract(
             state,
             event_id=event_id,
             payload=payload,
             transition_chunks=transition_chunks,
         )
+        state.extra["_prepared_reference_interaction"] = (event_id, id(payload), prepared, resolution)
 
     @override
     def enqueue(
@@ -188,12 +189,16 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
         payload: InteractionPayload,
         transition_chunks: int | None,
     ) -> None:
-        prepared, resolution = self._validate_and_extract(
-            state,
-            event_id=event_id,
-            payload=payload,
-            transition_chunks=transition_chunks,
-        )
+        stashed = state.extra.pop("_prepared_reference_interaction", None)
+        if isinstance(stashed, tuple) and len(stashed) == 4 and stashed[:2] == (event_id, id(payload)):
+            _, _, prepared, resolution = stashed
+        else:
+            prepared, resolution = self._validate_and_extract(
+                state,
+                event_id=event_id,
+                payload=payload,
+                transition_chunks=transition_chunks,
+            )
         sources = [source for source, _ in prepared]
         target_sizes = [size for _, size in prepared]
         target_latents = (
@@ -249,7 +254,6 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
             session.coalesced_event_ids = []
 
             if pending_event is not None:
-                session.active_event = pending_event
                 session.active_latents = pending_event.target_latents
                 session.version += 1
                 started_event_ids.append(pending_event.event_id)

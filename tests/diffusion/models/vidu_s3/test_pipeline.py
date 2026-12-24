@@ -4757,3 +4757,92 @@ def test_avatar_reference_timeline_residency_and_lazy_encoding(tmp_path, monkeyp
     assert remaining_staged == [4, 4, 3, 0, 0, 0]
     assert rollout_staged.ref_latents == ()
     assert rollout_staged.ref_timeline_latents == []
+
+
+def test_avatar_deferred_timeline_rejects_replaced_file_without_cache_poisoning(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3
+    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline, build_payload
+
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda *_a, **_kw: torch.zeros(1, 65, 8 + 3 * 25))
+    monkeypatch.setattr(pipeline_vidu_s3, "load_request_audio", lambda *_a, **_kw: torch.zeros(1, 1, 72_000))
+
+    class _Group:
+        world_size = 1
+        rank_in_group = 0
+
+    class _PixelMeanVAE:
+        def reset_causal_state(self):
+            return None
+
+        def encode(self, pixels, *, image=False):
+            assert image
+            h, w = pixels.shape[-2] // 16, pixels.shape[-1] // 16
+            return torch.full((1, 48, 1, h, w), float(pixels.mean().item()))
+
+    class _BackboneStub:
+        def __init__(self):
+            self.seen_means: list[tuple[float, ...]] = []
+
+        def reset(self):
+            return None
+
+        def infer(self, req, *, ar_kv=None):
+            del ar_kv
+            self.seen_means.append(tuple(round(float(ref.mean().item()), 4) for ref in req.references))
+            frames = 1 if req.mode == "prefill" else 3
+            return torch.zeros(1, 48, frames, req.resolution[0] // 16, req.resolution[1] // 16)
+
+    ref_a = tmp_path / "swap_target.png"
+    Image.new("RGB", (32, 32), (255, 0, 0)).save(ref_a)
+    original_bytes = ref_a.read_bytes()
+
+    cfg = _config_for(tmp_path, "avatar-mini")
+    cfg.model_config["conditioning_cache_size"] = 4
+    pipe = ViduS3Pipeline(od_config=cfg)
+    pipe.keep_models_resident = True
+    pipe.resident_models["vae"] = _PixelMeanVAE()
+    pipe.backbone = _BackboneStub()
+    monkeypatch.setattr(
+        pipe,
+        "_encode_text",
+        lambda texts, _g: ([torch.ones(1, 2, 4) for _ in texts], [torch.ones(1, 2, dtype=torch.bool) for _ in texts]),
+    )
+    monkeypatch.setattr(pipe, "release", lambda: None)
+
+    timeline = [
+        {"start": 0.0, "images": []},
+        {"start": 0.5, "images": [str(ref_a)]},
+    ]
+    batch1 = _batch(
+        tmp_path,
+        task="avatar",
+        num_frames=37,
+        extra_overrides={"backbone_resolution": "384", "reference_timeline": timeline},
+    )
+    payload1 = build_payload(batch1, "avatar", cache=pipe.conditioning)
+    expected_digest_a = payload1["digests"]["reference_timeline"][str(ref_a.resolve())]
+    rollout1 = pipe._prepare_rollout(payload1, _Group())
+
+    Image.new("RGB", (32, 32), (0, 255, 0)).save(ref_a)
+
+    with pytest.raises(OmniClientError, match="changed on disk before encoding"):
+        pipe.run_backbone(rollout=rollout1)
+
+    cached_refs = pipe.conditioning.entries.get("avatar_reference", {})
+    assert all(key[0] != expected_digest_a for key in cached_refs)
+
+    ref_a.write_bytes(original_bytes)
+    pipe.backbone = _BackboneStub()
+    batch2 = _batch(
+        tmp_path,
+        task="avatar",
+        num_frames=25,
+        extra_overrides={"backbone_resolution": "384", "reference_image_paths": [str(ref_a)]},
+    )
+    payload2 = build_payload(batch2, "avatar", cache=pipe.conditioning)
+    assert payload2["digests"]["references"] == [expected_digest_a]
+    rollout2 = pipe._prepare_rollout(payload2, _Group())
+    pipe.run_backbone(rollout=rollout2)
+    expected_pixel_mean = round((1.0 + (-1.0) + (-1.0)) / 3.0, 4)
+    assert pipe.backbone.seen_means[0] == (expected_pixel_mean,)

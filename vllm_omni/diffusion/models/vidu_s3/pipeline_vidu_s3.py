@@ -108,6 +108,7 @@ from .conditioning import (
     load_editing_reference,
     load_image,
     load_video,
+    open_local_image,
     probe_editing_source,
 )
 from .interaction import ReferenceSession
@@ -1003,8 +1004,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 source: str | Path | Image.Image = image
             elif isinstance(reference, (str, Path)) and str(reference).strip():
                 path = Path(reference).resolve()
-                width, height = image_size(path, "Avatar reference")
-                source = str(path)
+                image = open_local_image(path, "Avatar reference")
+                width, height = image.size
+                source = image
             else:
                 raise ValueError("Avatar reference must be a local image path or PIL image")
             prepared.append((source, avatar_reference_size(side, width, height)))
@@ -1040,6 +1042,28 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         pixel_batches = [load_avatar_reference(source, size) for source, size in prepared]
         return tuple(codec.encode(pixels.to(self.device), image=True) for pixels in pixel_batches)
 
+    def _get_cached_avatar_reference(
+        self,
+        codec: ViduS3VideoCodec,
+        source: str | Path | Image.Image,
+        size: tuple[int, int],
+        digest: str | None,
+    ) -> torch.Tensor:
+        def compute() -> torch.Tensor:
+            try:
+                pixels = load_avatar_reference(source, size, expected_digest=digest)
+            except ValueError as exc:
+                raise OmniClientError(str(exc)) from exc
+            return codec.encode(pixels.to(self.device), image=True).detach().cpu()
+
+        if digest is None:
+            return compute()
+        return self.conditioning.get(
+            "avatar_reference",
+            lambda: (digest, size),
+            compute,
+        )
+
     def _encode_timeline_entry(
         self,
         spec: tuple[tuple[str, tuple[int, int]], ...],
@@ -1058,18 +1082,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 vae=codec,
                 target_sizes=[size for _, size in spec],
             )
-        return tuple(
-            self.conditioning.get(
-                "avatar_reference",
-                lambda path=path, size=size: (digests[path], size),
-                lambda codec=codec, path=path, size=size: codec.encode(
-                    load_avatar_reference(path, size).to(self.device), image=True
-                )
-                .detach()
-                .cpu(),
-            )
-            for path, size in spec
-        )
+        return tuple(self._get_cached_avatar_reference(codec, path, size, digests[path]) for path, size in spec)
 
     def _prepare_rollout(self, payload: dict, group) -> _ViduS3Rollout:
         task = payload["task"]
@@ -1133,14 +1146,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 if references:
                     ref_digests = payload["digests"].get("references", [])
                     ref_latents = tuple(
-                        self.conditioning.get(
-                            "avatar_reference",
-                            lambda index=index, size=size: (ref_digests[index], size),
-                            lambda codec=vae, image=image, size=size: codec.encode(
-                                load_avatar_reference(image, size).to(self.device), image=True
-                            )
-                            .detach()
-                            .cpu(),
+                        self._get_cached_avatar_reference(
+                            vae,
+                            image,
+                            size,
+                            ref_digests[index] if index < len(ref_digests) else None,
                         )
                         for index, (image, size) in enumerate(zip(references, ref_sizes, strict=True))
                     )
@@ -1153,17 +1163,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                         ]
                         ref_timeline_digests = dict(timeline_digests)
                     else:
-                        encoded_refs: dict[str, torch.Tensor] = {}
-                        for path, size in timeline_sizes.items():
-                            encoded_refs[path] = self.conditioning.get(
-                                "avatar_reference",
-                                lambda path=path, size=size: (timeline_digests[path], size),
-                                lambda codec=vae, path=path, size=size: codec.encode(
-                                    load_avatar_reference(path, size).to(self.device), image=True
-                                )
-                                .detach()
-                                .cpu(),
-                            )
+                        encoded_refs: dict[str, torch.Tensor] = {
+                            path: self._get_cached_avatar_reference(vae, path, size, timeline_digests.get(path))
+                            for path, size in timeline_sizes.items()
+                        }
                         ref_timeline_latents = [
                             tuple(encoded_refs[path] for path in paths) for _, paths in raw_timeline
                         ]

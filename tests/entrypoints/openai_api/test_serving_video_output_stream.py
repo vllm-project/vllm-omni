@@ -2651,3 +2651,172 @@ async def test_realtime_start_reference_image_references_decoded_and_redacted(mo
     assert "reference_image_references" not in gen_params.extra_args
     refs = prompt["multi_modal_data"]["reference_images"]
     assert len(refs) == 1 and isinstance(refs[0], Image.Image) and refs[0].size == (24, 24)
+
+
+@pytest.mark.asyncio
+async def test_realtime_control_loop_parsed_budgets_mixed_and_escaped_keys(mocker: MockerFixture):
+    from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
+
+    large_url = _png_data_url((320, 320), padding_bytes=1)
+    assert len(large_url) > 128 * 1024
+    small_url = _png_data_url((16, 16))
+
+    mixed_valid_escaped = json.dumps(
+        {
+            "type": "session.interaction",
+            "interaction": {
+                "event_id": "mixed-ok",
+                "event": {
+                    "prompt": "wear varsity jacket",
+                    "multi_modal_data": {"reference": {"image_references": [{"image_url": large_url}]}},
+                },
+            },
+        }
+    ).replace('"image_references"', '"image\\u005freferences"')
+    assert '"image_references"' not in mixed_valid_escaped
+
+    mixed_oversized_control = json.dumps(
+        {
+            "type": "session.interaction",
+            "interaction": {
+                "event_id": "mixed-oversized-prompt",
+                "event": {
+                    "prompt": "p" * (128 * 1024 + 64),
+                    "multi_modal_data": {"reference": {"image_references": [{"image_url": small_url}]}},
+                },
+            },
+        }
+    )
+
+    smuggled_prompt_key_text = json.dumps(
+        {
+            "type": "session.interaction",
+            "interaction": {
+                "event_id": "smuggled-text",
+                "event": {"prompt": '"image_references"' + ("x" * (128 * 1024 + 64))},
+            },
+        }
+    )
+    stop_msg = json.dumps({"type": "session.stop"})
+
+    class _OdConfig:
+        model_class_name = "ViduS3Pipeline"
+
+    engine = mocker.MagicMock()
+    engine.get_diffusion_od_config.return_value = _OdConfig()
+    engine.abort = mocker.AsyncMock()
+    handler = OmniStreamingVideoOutputHandler(engine_client=engine)
+    ws = _MockVideoOutputWebSocket([mixed_valid_escaped, mixed_oversized_control, smuggled_prompt_key_text, stop_msg])
+    responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+    interaction_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=64)
+    stop_event = asyncio.Event()
+
+    await handler._control_loop(
+        ws,
+        "req-budgets",
+        stop_event,
+        asyncio.Lock(),
+        _SessionProgress(),
+        set(),
+        interaction_queue,
+        stop_received_at=[],
+        response_queue=responses,
+    )
+
+    resp1 = responses.get_nowait()
+    assert resp1["type"] == "session.interaction.queued"
+    assert resp1["event_id"] == "mixed-ok"
+    queued = interaction_queue.get_nowait()
+    assert queued["event"]["prompt"] == "wear varsity jacket"
+    assert queued["event"]["multi_modal_data"]["reference"]["images"][0].size == (320, 320)
+
+    resp2 = responses.get_nowait()
+    assert resp2["type"] == "error" and resp2["message"] == "control message too large"
+    resp3 = responses.get_nowait()
+    assert resp3["type"] == "error" and resp3["message"] == "control message too large"
+
+    too_many_refs = [{"image_url": small_url} for _ in range(4)]
+    with pytest.raises(InvalidInputReferenceError, match="supports at most 3 images"):
+        await handler._normalize_interaction_multi_modal_data({"reference": {"image_references": too_many_refs}})
+
+    with pytest.raises(InvalidInputReferenceError, match="data:image/"):
+        await handler._normalize_interaction_multi_modal_data(
+            {"reference": {"image_references": [{"image_url": "data:image/png;base64"}]}}
+        )
+
+    upper_url = "DATA:IMAGE/PNG;base64," + small_url.split(",", 1)[1]
+    upper_norm = await handler._normalize_interaction_multi_modal_data(
+        {"reference": {"image_references": [{"image_url": upper_url}]}}
+    )
+    assert upper_norm["reference"]["images"][0].size == (16, 16)
+
+
+@pytest.mark.asyncio
+async def test_realtime_slow_reference_image_decode_does_not_block_other_session(mocker: MockerFixture):
+    import threading
+
+    import vllm_omni.entrypoints.openai.serving_video_output_stream as stream_mod
+
+    decode_started = threading.Event()
+    allow_finish = threading.Event()
+    real_decode = stream_mod._decode_base64_image
+
+    def slow_decode(data_url: str, *, source: str) -> Image.Image:
+        decode_started.set()
+        assert allow_finish.wait(timeout=5.0)
+        return real_decode(data_url, source=source)
+
+    mocker.patch.object(stream_mod, "_decode_base64_image", side_effect=slow_decode)
+
+    engine = mocker.MagicMock()
+    engine.abort = mocker.AsyncMock()
+    handler = OmniStreamingVideoOutputHandler(engine_client=engine)
+    data_url = _png_data_url((16, 16))
+
+    responses_1: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+    queue_1: asyncio.Queue[Any] = asyncio.Queue(maxsize=64)
+    task_1 = asyncio.create_task(
+        handler._handle_interaction(
+            _MockVideoOutputWebSocket([]),
+            {
+                "interaction": {
+                    "event_id": "slow-img",
+                    "event": {"multi_modal_data": {"reference": {"image_references": [{"image_url": data_url}]}}},
+                }
+            },
+            request_id="req-slow",
+            send_lock=asyncio.Lock(),
+            interaction_event_ids=set(),
+            interaction_queue=queue_1,
+            stop_event=asyncio.Event(),
+            progress=_SessionProgress(),
+            track_playback=False,
+            response_queue=responses_1,
+        )
+    )
+
+    assert await asyncio.to_thread(decode_started.wait, 5.0)
+    assert not task_1.done()
+
+    responses_2: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=64)
+    ws_2 = _MockVideoOutputWebSocket([json.dumps({"type": "session.ping"}), json.dumps({"type": "session.stop"})])
+    await asyncio.wait_for(
+        handler._control_loop(
+            ws_2,
+            "req-fast",
+            asyncio.Event(),
+            asyncio.Lock(),
+            _SessionProgress(),
+            set(),
+            asyncio.Queue(maxsize=64),
+            stop_received_at=[],
+            response_queue=responses_2,
+        ),
+        timeout=2.0,
+    )
+    assert responses_2.get_nowait() == {"type": "session.pong"}
+    assert not task_1.done()
+
+    allow_finish.set()
+    await asyncio.wait_for(task_1, timeout=2.0)
+    assert responses_1.get_nowait()["type"] == "session.interaction.queued"

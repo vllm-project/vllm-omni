@@ -18,6 +18,8 @@ Contents
 
 from __future__ import annotations
 
+import hashlib
+import io
 import itertools
 import json
 import math
@@ -162,6 +164,29 @@ def probe_editing_source(path: Path, frame_limit: int | None, *, max_frames: int
     raise ValueError("Could not determine Editing source dimensions")
 
 
+def open_local_image(
+    path: str | Path,
+    label: str = "image",
+    *,
+    expected_digest: str | None = None,
+) -> Image.Image:
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise ValueError(f"{label} requires a readable local image: {file_path}")
+    try:
+        raw_bytes = file_path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"{label} requires a readable local image: {file_path}") from exc
+    if expected_digest is not None and hashlib.sha256(raw_bytes).hexdigest() != expected_digest:
+        raise ValueError(f"{label} changed on disk before encoding: {file_path}")
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img.load()
+            return ImageOps.exif_transpose(img).copy()
+    except OSError as exc:
+        raise ValueError(f"{label} requires a readable local image: {file_path}") from exc
+
+
 def image_size(path: str | Path, label: str = "image") -> tuple[int, int]:
     path = Path(path)
     if not path.is_file():
@@ -225,11 +250,17 @@ def pil_to_tensor(image: Image.Image, size: tuple[int, int] | None, *, resample:
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
 
 
-def load_avatar_reference(image: str | Path | Image.Image, size: tuple[int, int]) -> torch.Tensor:
-    image_context = nullcontext(image) if isinstance(image, Image.Image) else Image.open(image)
-    with image_context as source:
-        reference = ImageOps.exif_transpose(source)
+def load_avatar_reference(
+    image: str | Path | Image.Image,
+    size: tuple[int, int],
+    *,
+    expected_digest: str | None = None,
+) -> torch.Tensor:
+    if isinstance(image, Image.Image):
+        reference = ImageOps.exif_transpose(image)
         return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
+    reference = open_local_image(image, "Avatar reference", expected_digest=expected_digest)
+    return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
 
 
 def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> torch.Tensor:

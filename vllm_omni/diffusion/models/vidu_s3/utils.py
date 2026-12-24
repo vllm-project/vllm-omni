@@ -21,7 +21,7 @@ import functools
 import gc
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -320,17 +320,14 @@ def parse_avatar_reference_timeline(
     timeline: str | Path | Sequence[object],
     *,
     duration: float | None = None,
+    resolve_path: Callable[[object], str] | None = None,
+    max_file_bytes: int | None = None,
+    max_references: int | None = MAX_AVATAR_REFERENCES,
 ) -> list[AvatarReferenceChange]:
     base_dir: Path | None = None
+    file_path: Path | None = None
     if isinstance(timeline, Path):
-        file_path = timeline.resolve()
-        if not file_path.is_file():
-            raise ValueError(f"reference_timeline file does not exist: {file_path}")
-        try:
-            raw = json.loads(file_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"reference_timeline is not valid JSON: {file_path}") from exc
-        base_dir = file_path.parent
+        file_path = Path(resolve_path(str(timeline))) if resolve_path is not None else timeline.resolve()
     elif isinstance(timeline, str):
         text = timeline.strip()
         if not text:
@@ -341,18 +338,25 @@ def parse_avatar_reference_timeline(
             except json.JSONDecodeError as exc:
                 raise ValueError("reference_timeline is not valid timeline JSON") from exc
         else:
-            file_path = Path(text).resolve()
-            if not file_path.is_file():
-                raise ValueError(f"reference_timeline file does not exist: {file_path}")
-            try:
-                raw = json.loads(file_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise ValueError(f"reference_timeline is not valid JSON: {file_path}") from exc
-            base_dir = file_path.parent
+            file_path = Path(resolve_path(text)) if resolve_path is not None else Path(text).resolve()
     elif isinstance(timeline, (list, tuple)):
         raw = timeline
     else:
         raise ValueError("reference_timeline must be a JSON list or path to a JSON file")
+
+    if file_path is not None:
+        if not file_path.is_file():
+            raise ValueError(f"reference_timeline file does not exist: {file_path}")
+        try:
+            if max_file_bytes is not None and file_path.stat().st_size > max_file_bytes:
+                raise ValueError(f"reference_timeline file exceeds {max_file_bytes} bytes.")
+        except OSError as exc:
+            raise ValueError(f"reference_timeline is not valid JSON: {file_path}") from exc
+        try:
+            raw = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"reference_timeline is not valid JSON: {file_path}") from exc
+        base_dir = file_path.parent
 
     if not isinstance(raw, (list, tuple)):
         raise ValueError("reference_timeline must be a JSON list")
@@ -375,18 +379,30 @@ def parse_avatar_reference_timeline(
         raw_images = item["images"]
         if not isinstance(raw_images, (list, tuple)):
             raise ValueError(f"reference_timeline item {index} images must be a list of image paths")
-        if len(raw_images) > MAX_AVATAR_REFERENCES:
-            raise ValueError(
-                f"reference_timeline item {index} accepts at most {MAX_AVATAR_REFERENCES} reference images"
-            )
+        if max_references is not None and len(raw_images) > max_references:
+            raise ValueError(f"reference_timeline item {index} accepts at most {max_references} reference images")
         resolved_images: list[str] = []
         for image_index, image_path in enumerate(raw_images):
-            if not isinstance(image_path, (str, Path)) or not str(image_path).strip():
-                raise ValueError(f"reference_timeline item {index} image {image_index} must be a non-empty path string")
-            candidate = Path(image_path)
-            if base_dir is not None and not candidate.is_absolute():
-                candidate = base_dir / candidate
-            resolved_images.append(str(candidate.resolve()))
+            if resolve_path is not None:
+                if not isinstance(image_path, str) or not image_path.strip():
+                    raise ValueError(
+                        f"reference_timeline item {index} image {image_index} must be a non-empty path string"
+                    )
+                candidate_str = (
+                    str(base_dir / image_path)
+                    if base_dir is not None and not Path(image_path).is_absolute()
+                    else image_path
+                )
+                resolved_images.append(resolve_path(candidate_str))
+            else:
+                if not isinstance(image_path, (str, Path)) or not str(image_path).strip():
+                    raise ValueError(
+                        f"reference_timeline item {index} image {image_index} must be a non-empty path string"
+                    )
+                candidate = Path(image_path)
+                if base_dir is not None and not candidate.is_absolute():
+                    candidate = base_dir / candidate
+                resolved_images.append(str(candidate.resolve()))
         changes.append(AvatarReferenceChange(start=start, images=tuple(resolved_images)))
 
     if duration is not None:

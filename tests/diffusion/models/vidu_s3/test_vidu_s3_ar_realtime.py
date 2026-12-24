@@ -771,3 +771,304 @@ def test_vidu_avatar_realtime_reference_timeline_lazy_startup_and_live_override(
     assert rollout.ref_timeline_specs == []
     assert rollout.ref_timeline_latents == []
     assert peak_live_refs == 2
+
+
+def test_vidu_avatar_composite_encode_failure_restores_pending_prompt_and_reuses_prepared_image(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
+    from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptSession
+    from vllm_omni.diffusion.models.vidu_s3 import conditioning as vidu_cond
+
+    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(vidu.current_omni_platform, "synchronize", lambda: None)
+
+    class _Group:
+        world_size = 1
+        rank_in_group = 0
+
+    monkeypatch.setattr(vidu, "get_world_group", lambda: _Group())
+    monkeypatch.setattr(
+        vidu, "resolve_checkpoint", lambda *_: ({"num_attention_heads": 32, "hidden_size": 128, "num_layers": 2}, None)
+    )
+    monkeypatch.setitem(vidu.RESOLUTION_PRESETS, "384", 16)
+    monkeypatch.setattr(vidu, "build_avatar_audio", lambda *_a, **_kw: torch.zeros(1, 65, HEAD_AUDIO + 3 * BODY_AUDIO))
+
+    config = _config_for(tmp_path, "avatar-mini")
+    config.step_execution = True
+    config.streaming_output = True
+    config.engine_backend = vidu.AR_ENGINE
+    config.model_config["stage_residency"] = "resident"
+    config.model_config["ar_diffusion_max_grid_tokens"] = 1
+    pipe = vidu.ViduS3Pipeline(od_config=config)
+    monkeypatch.setattr(
+        pipe,
+        "_encode_text",
+        lambda texts, _: (
+            [torch.full((1, len(text.split()), 4), float(len(text))) for text in texts],
+            [torch.ones(1, len(text.split()), dtype=torch.bool) for text in texts],
+        ),
+    )
+
+    fail_vae = False
+
+    class _ToggleCodec(_Codec):
+        def encode(self, pixels, *, image=False):
+            if fail_vae and image:
+                raise RuntimeError("injected reference encode failure")
+            return super().encode(pixels, image=image)
+
+    class _RefinerStub:
+        def reset(self):
+            return None
+
+        def infer(self, req):
+            return req.video_latent.repeat_interleave(2, dim=-1).repeat_interleave(2, dim=-2)
+
+    seen_requests = []
+
+    class _BackboneStub:
+        def reset(self):
+            return None
+
+        def infer(self, req, *, ar_kv):
+            first = req.mode == "prefill"
+            frames = 1 if first else BODY_FRAMES
+            audio = HEAD_AUDIO if first else BODY_AUDIO
+            paged = ViduS3PagedHistory(ar_kv, frames, audio)
+            seen_requests.append(req)
+            rows = [torch.full((frames, 32, 4), float(len(seen_requests))) for _ in range(2)]
+            layers = [(row, -row, row[:1].expand(audio, -1, -1), -row[:1].expand(audio, -1, -1)) for row in rows]
+            paged.append(layers, sink_chunks=2, window_chunks=5)
+            return torch.zeros(1, 48, frames, 1, 1)
+
+    pipe.vae = _ToggleCodec()
+    pipe.refiner = _RefinerStub()
+    pipe.backbone = _BackboneStub()
+
+    ref_file = tmp_path / "single_read_ref.png"
+    Image.new("RGB", (16, 16), (90, 40, 20)).save(ref_file)
+
+    coordinator = InteractionCoordinator.build(pipe, config)
+    state = StepRequestState(
+        request_id="req-1",
+        prompt={
+            "prompt": "initial prompt",
+            "multi_modal_data": {"image": Image.new("RGB", (16, 16)), "audio": (torch.ones(72_000), 48_000)},
+        },
+        sampling=OmniDiffusionSamplingParams(num_frames=37, extra_args={"backbone_resolution": "384"}),
+    )
+    runner = make_runner(pipe, step_execution=True)
+
+    def execute(self, _scheduled):
+        if not state.chunk_index:
+            pipe.prepare_encode(state)
+            self.state_cache[state.request_id] = state
+        pipe.prepare_next_chunk(state)
+        pipe.denoise_step(InputBatch.make_batch([state]), states=[state])
+        result = pipe.post_decode(state)
+        return BatchRunnerOutput.from_list(
+            [RunnerOutput(request_id=state.request_id, finished=result.finished, result=result)]
+        )
+
+    monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
+    runner.execute_stepwise(scheduler_output())
+
+    coordinator.enqueue_parts(
+        state,
+        parts=[("prompt", {"prompt": "oldest"})],
+        event_id="p0",
+        received_at=1.0,
+        transition_chunks=0,
+    )
+    coordinator.enqueue_parts(
+        state,
+        parts=[("prompt", {"prompt": "earlier pending prompt"})],
+        event_id="p1",
+        received_at=1.1,
+        transition_chunks=0,
+    )
+    prompt_session = state.interaction_sessions["prompt"]
+    assert isinstance(prompt_session, PromptSession)
+    assert prompt_session.pending_event is not None and prompt_session.pending_event.event_id == "p1"
+    assert prompt_session.coalesced_event_ids == ["p0"]
+
+    fail_vae = True
+    with pytest.raises(RuntimeError, match="injected reference encode failure"):
+        coordinator.enqueue_parts(
+            state,
+            parts=[
+                ("prompt", {"prompt": "failed composite prompt that must roll back"}),
+                ("reference", {"reference_image_paths": [str(ref_file)]}),
+            ],
+            event_id="failed-composite",
+            received_at=1.2,
+            transition_chunks=0,
+        )
+    assert prompt_session.pending_event is not None
+    assert prompt_session.pending_event.event_id == "p1"
+    assert prompt_session.pending_event.prompt == "earlier pending prompt"
+    assert prompt_session.coalesced_event_ids == ["p0"]
+    assert "reference" not in state.interaction_sessions
+
+    fail_vae = False
+    open_calls = 0
+    real_open_local_image = vidu_cond.open_local_image
+
+    def counting_open(path, label="image", *, expected_digest=None):
+        nonlocal open_calls
+        open_calls += 1
+        return real_open_local_image(path, label, expected_digest=expected_digest)
+
+    monkeypatch.setattr(vidu_cond, "open_local_image", counting_open)
+    monkeypatch.setattr(vidu, "open_local_image", counting_open)
+
+    coordinator.enqueue_parts(
+        state,
+        parts=[("reference", {"reference_image_paths": [str(ref_file)]})],
+        event_id="ref-ok",
+        received_at=1.3,
+        transition_chunks=0,
+    )
+    assert open_calls == 1
+    ref_session = state.interaction_sessions["reference"]
+    assert not hasattr(ref_session, "active_event")
+
+    meta = coordinator.apply_at_chunk_boundary(state, boundary_at=2.0)
+    assert meta.started_event_ids == ["p1", "ref-ok"]
+    assert meta.coalesced_event_ids == ["p0"]
+    runner.execute_stepwise(scheduler_output())
+    assert seen_requests[-1].prompt.size(-2) == 3
+    assert len(seen_requests[-1].references) == 1
+
+
+def test_vidu_avatar_cpu_offload_reference_swap_and_clear(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
+
+    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(vidu.current_omni_platform, "synchronize", lambda: None)
+
+    class _Group:
+        world_size = 1
+        rank_in_group = 0
+
+    monkeypatch.setattr(vidu, "get_world_group", lambda: _Group())
+    monkeypatch.setattr(
+        vidu, "resolve_checkpoint", lambda *_: ({"num_attention_heads": 32, "hidden_size": 128, "num_layers": 2}, None)
+    )
+    monkeypatch.setitem(vidu.RESOLUTION_PRESETS, "384", 16)
+    monkeypatch.setattr(vidu, "build_avatar_audio", lambda *_a, **_kw: torch.zeros(1, 65, HEAD_AUDIO + 3 * BODY_AUDIO))
+
+    config = _config_for(tmp_path, "avatar-mini")
+    config.step_execution = True
+    config.streaming_output = True
+    config.engine_backend = vidu.AR_ENGINE
+    config.model_config["stage_residency"] = "cpu_offload"
+    config.model_config["ar_diffusion_max_grid_tokens"] = 1
+    pipe = vidu.ViduS3Pipeline(od_config=config)
+    monkeypatch.setattr(
+        pipe,
+        "_encode_text",
+        lambda texts, _: (
+            [torch.ones(1, len(text.split()), 4) for text in texts],
+            [torch.ones(1, len(text.split()), dtype=torch.bool) for text in texts],
+        ),
+    )
+
+    stage_transitions: list[tuple[str, object]] = []
+    seen_ref_counts: list[int] = []
+
+    class _OffloadBackbone(torch.nn.Module):
+        def reset(self):
+            return None
+
+        def to(self, *args, **kwargs):
+            stage_transitions.append(("backbone", args[0] if args else None))
+            return self
+
+        def infer(self, req, *, ar_kv):
+            first = req.mode == "prefill"
+            frames = 1 if first else BODY_FRAMES
+            audio = HEAD_AUDIO if first else BODY_AUDIO
+            paged = ViduS3PagedHistory(ar_kv, frames, audio)
+            seen_ref_counts.append(len(req.references))
+            rows = [torch.ones((frames, 32, 4)) for _ in range(2)]
+            layers = [(row, -row, row[:1].expand(audio, -1, -1), -row[:1].expand(audio, -1, -1)) for row in rows]
+            paged.append(layers, sink_chunks=2, window_chunks=5)
+            return torch.zeros(1, 48, frames, 1, 1)
+
+    class _OffloadRefiner(torch.nn.Module):
+        def reset(self):
+            return None
+
+        def to(self, *args, **kwargs):
+            stage_transitions.append(("refiner", args[0] if args else None))
+            return self
+
+        def infer(self, req):
+            return req.video_latent.repeat_interleave(2, dim=-1).repeat_interleave(2, dim=-2)
+
+    pipe.vae = _Codec()
+    pipe.backbone = _OffloadBackbone()
+    pipe.refiner = _OffloadRefiner()
+
+    ref_a = tmp_path / "offload_a.png"
+    ref_b = tmp_path / "offload_b.png"
+    Image.new("RGB", (16, 16), (20, 40, 60)).save(ref_a)
+    Image.new("RGB", (16, 16), (80, 100, 120)).save(ref_b)
+
+    coordinator = InteractionCoordinator.build(pipe, config)
+    state = StepRequestState(
+        request_id="req-1",
+        prompt={
+            "prompt": "hello",
+            "multi_modal_data": {"image": Image.new("RGB", (16, 16)), "audio": (torch.ones(72_000), 48_000)},
+        },
+        sampling=OmniDiffusionSamplingParams(
+            num_frames=37,
+            extra_args={"backbone_resolution": "384", "reference_image_paths": [str(ref_a)]},
+        ),
+    )
+    runner = make_runner(pipe, step_execution=True)
+
+    def execute(self, _scheduled):
+        if not state.chunk_index:
+            pipe.prepare_encode(state)
+            self.state_cache[state.request_id] = state
+        pipe.prepare_next_chunk(state)
+        pipe.denoise_step(InputBatch.make_batch([state]), states=[state])
+        result = pipe.post_decode(state)
+        return BatchRunnerOutput.from_list(
+            [RunnerOutput(request_id=state.request_id, finished=result.finished, result=result)]
+        )
+
+    monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
+    runner.execute_stepwise(scheduler_output())
+
+    coordinator.enqueue_parts(
+        state,
+        parts=[("reference", {"reference_image_paths": [str(ref_a), str(ref_b)]})],
+        event_id="swap-two",
+        received_at=1.0,
+        transition_chunks=0,
+    )
+    coordinator.apply_at_chunk_boundary(state, boundary_at=1.0)
+    runner.execute_stepwise(scheduler_output())
+
+    coordinator.enqueue_parts(
+        state,
+        parts=[("reference", {"images": []})],
+        event_id="clear-zero",
+        received_at=2.0,
+        transition_chunks=0,
+    )
+    coordinator.apply_at_chunk_boundary(state, boundary_at=2.0)
+    runner.execute_stepwise(scheduler_output())
+
+    assert seen_ref_counts == [1, 1, 2, 0]
+    assert len(stage_transitions) == 14
+    assert stage_transitions[:4] == [
+        ("refiner", "cpu"),
+        ("backbone", pipe.device),
+        ("backbone", "cpu"),
+        ("refiner", pipe.device),
+    ]
+    assert stage_transitions[-2:] == [("backbone", "cpu"), ("refiner", "cpu")]
