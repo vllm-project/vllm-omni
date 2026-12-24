@@ -121,6 +121,8 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_omni.data_entry_keys import OmniPayload
+from vllm_omni.distributed.ec_transfer.client import uses_external_encoder
+from vllm_omni.distributed.ec_transfer.stateless import ExternalEncoderSpec
 from vllm_omni.model_executor.models.common.audio_in_video import check_interleaved_audio_video
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
     Qwen2_5OmniConditionalGenerationMixin,
@@ -1241,7 +1243,17 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     supported_languages = ISO639_1_SUPPORTED_LANGS
 
-    external_encoder_spec = None  # Populated below after class definition.
+    external_encoder_spec = ExternalEncoderSpec(
+        model_arch="Qwen3OmniMoeThinkerForConditionalGeneration",
+        model_stage="thinker",
+        weight_prefixes=("thinker.visual.", "thinker.audio_tower.", "visual.", "audio_tower."),
+        cpu_metadata_keys=("image_grid_thw", "video_grid_thw", "audio_feature_lengths"),
+        ipc_tensor_keys=("pixel_values", "pixel_values_videos"),
+        # DeepStack vision embeddings are 4x wider than text hidden_size (8192 * bf16 = 16 KiB/token).
+        ipc_buffer_bytes=64 * 1024 * 1024,
+        default_prefetch_batch_tokens=3584,
+        limit_mm_per_prompt={"image": 1, "audio": 1, "video": 0},
+    )
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
@@ -1256,8 +1268,6 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "", encoder_only: bool = False):
         super().__init__()
-        from vllm_omni.distributed.ec_transfer.client import uses_external_encoder
-
         self.vllm_config = vllm_config  # needed for torch compile forward context
         hf_config = vllm_config.model_config.hf_config
         thinker_config: Qwen3OmniMoeThinkerConfig = getattr(hf_config, "thinker_config", None) or hf_config
@@ -1991,22 +2001,3 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             connector="visual.merger",
             tower_model=["visual.", "audio_tower."],
         )
-
-
-def _qwen3_external_encoder_spec():
-    from vllm_omni.distributed.ec_transfer.stateless import ExternalEncoderSpec
-
-    return ExternalEncoderSpec(
-        model_arch="Qwen3OmniMoeThinkerForConditionalGeneration",
-        model_stage="thinker",
-        weight_prefixes=("thinker.visual.", "thinker.audio_tower.", "visual.", "audio_tower."),
-        cpu_metadata_keys=("image_grid_thw", "video_grid_thw", "audio_feature_lengths"),
-        ipc_tensor_keys=("pixel_values", "pixel_values_videos"),
-        # DeepStack vision embeddings are 4x wider than text hidden_size (8192 * bf16 = 16 KiB/token).
-        ipc_buffer_bytes=64 * 1024 * 1024,
-        default_prefetch_batch_tokens=3584,
-        limit_mm_per_prompt={"image": 1, "audio": 1, "video": 0},
-    )
-
-
-Qwen3OmniMoeThinkerForConditionalGeneration.external_encoder_spec = _qwen3_external_encoder_spec()

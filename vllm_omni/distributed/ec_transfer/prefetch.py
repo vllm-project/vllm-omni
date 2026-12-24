@@ -131,7 +131,7 @@ class ExternalMMFeaturePrefetcher:
             for entry in queued:
                 if not entry.future.cancelled():
                     by_modality.setdefault(entry.modality, []).append(entry)
-            for modality, entries in by_modality.items():
+            for entries in by_modality.values():
                 idx = 0
                 count = len(entries)
                 while idx < count:
@@ -148,9 +148,9 @@ class ExternalMMFeaturePrefetcher:
                         chunk_tokens += entry.num_tokens
                         idx += 1
                     if chunk:
-                        self._run_chunk(modality, chunk)
+                        self._run_chunk(chunk)
 
-    def _run_chunk(self, modality: str, chunk: list[_PrefetchedFeature]) -> None:
+    def _run_chunk(self, chunk: list[_PrefetchedFeature]) -> None:
         active = [entry for entry in chunk if entry.future.set_running_or_notify_cancel()]
         if not active:
             return
@@ -173,10 +173,6 @@ class ExternalMMFeaturePrefetcher:
                         )
                     outputs.extend(batch_out)
                 ready = self._stream.record_event()
-            if len(outputs) != len(active):
-                raise EncoderRequestError(
-                    f"Encoder returned {len(outputs)} embeddings for {len(active)} {modality} items"
-                )
         except Exception as exc:  # noqa: BLE001
             with self._lock:
                 for entry in active:
@@ -210,14 +206,11 @@ class ExternalMMFeaturePrefetcher:
                         if entry.future.cancel():
                             entry.data = None
                         continue
-                    if entry.future.cancelled():
-                        entry.data = None
-                        continue
-                    if entry.future.done() or not entry.future.cancel():
-                        entries_to_claim.append((mm_hash, entry))
-                    else:
+                    if entry.future.cancelled() or entry.future.cancel():
                         # Cancelled before starting; sync execute_mm_encoder will batch it directly.
                         entry.data = None
+                        continue
+                    entries_to_claim.append((mm_hash, entry))
 
         for mm_hash, entry in entries_to_claim:
             try:
@@ -245,8 +238,10 @@ class ExternalMMFeaturePrefetcher:
                 if entry is not None and entry.future.cancel():
                     entry.data = None
 
-    def clear(self) -> None:
+    def _clear_entries(self, *, close: bool = False) -> None:
         with self._lock:
+            if close:
+                self._closed = True
             entries = list(self._entries.values())
             self._entries.clear()
             self._queue.clear()
@@ -254,13 +249,9 @@ class ExternalMMFeaturePrefetcher:
             if entry.future.cancel():
                 entry.data = None
 
+    def clear(self) -> None:
+        self._clear_entries()
+
     def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            entries = list(self._entries.values())
-            self._entries.clear()
-            self._queue.clear()
-        for entry in entries:
-            if entry.future.cancel():
-                entry.data = None
+        self._clear_entries(close=True)
         self._executor.shutdown(wait=True)

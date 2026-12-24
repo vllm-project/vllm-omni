@@ -405,7 +405,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         results: list[Any] = [None] * len(requests)
         futures: dict[int, Future] = {}
         try:
-            if self._replica_executor is not None and self._client.tp_group is None:
+            if self._replica_executor is not None:
                 for owner, indices in groups.items():
                     futures[owner] = self._replica_executor.submit(
                         self._encode_audio_requests, [requests[i] for i in indices]

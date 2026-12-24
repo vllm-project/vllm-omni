@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import queue
 import shutil
@@ -49,11 +48,6 @@ from .transport import (
 )
 
 logger = init_logger(__name__)
-
-# Returns (scoped_payload, touched_sessions). Every touched session key must use
-# the ``(peer, session_id)`` tuple format so explicit ``release`` messages and
-# disconnect cleanup match the same keys.
-ScopePayloadHook = Callable[[str, str, Any], tuple[Any, Iterable[Any]]]
 
 
 @dataclass
@@ -342,8 +336,6 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         *,
         ipc: bool = False,
         capabilities: object = None,
-        device: object | None = None,
-        scope_payload: ScopePayloadHook | None = None,
     ):
         self.inbox: queue.Queue[EncoderWork | None] = queue.Queue()
         self.directory = Path(directory)
@@ -353,13 +345,13 @@ class EncoderServer(socketserver.ThreadingUnixStreamServer):
         self.ipc = ipc
         if capabilities is None and hasattr(self.model, "encoder_capabilities"):
             capabilities = self.model.encoder_capabilities()
+        device = getattr(self.model, "encoder_device", None)
         if device is None:
-            device = getattr(self.model, "encoder_device", None)
-        if device is None:
-            device_cfg = getattr(engine.vllm_config, "device_config", None)
-            device = getattr(device_cfg, "device", None)
+            device = getattr(getattr(engine.vllm_config, "device_config", None), "device", None)
         self.device = device
-        self.scope_payload: ScopePayloadHook | None = scope_payload or getattr(self.model, "scope_payload", None)
+        self.scope_payload: Callable[[str, str, Any], tuple[Any, Iterable[Any]]] | None = getattr(
+            self.model, "scope_payload", None
+        )
         revision = resolve_encoder_revision(mc.revision)
         self.info = (mc.model, revision, str(mc.dtype), str(directory), capabilities)
         super().__init__(str(path), EncoderConnection)
@@ -434,8 +426,6 @@ def add_encoder_server_args(
     parser.add_argument("--ec-transfer-config", type=json.loads)
     parser.add_argument("--hf-overrides", type=json.loads, default={}, help=argparse.SUPPRESS)
     parser.add_argument("--enforce-eager", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--target-arch", default=None, help="Model architecture to host in the encoder-only engine.")
-    parser.add_argument("--model-stage", default=None, help="Stage name (e.g. 'thinker') for multi-stage models.")
     return parser
 
 
@@ -481,26 +471,20 @@ def build_encoder_engine_args(
 def serve_encoder_engine(
     args: Any,
     build_engine: Callable[[Any, ECTransferConfig], EngineCore],
-    *,
-    transfer: ECTransferConfig | None = None,
-    ipc: bool | None = None,
 ) -> None:
     """Run an independent V1 encoder-only ``EngineCore`` behind ``EncoderServer``."""
-    explicit_transfer = transfer is not None or args.ec_transfer_config is not None
-    if transfer is None:
-        resolved = ECTransferConfig(
-            **(
-                args.ec_transfer_config
-                if args.ec_transfer_config is not None
-                else {"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"}
-            )
+    explicit_transfer = args.ec_transfer_config is not None
+    resolved = ECTransferConfig(
+        **(
+            args.ec_transfer_config
+            if explicit_transfer
+            else {"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"}
         )
-    else:
-        resolved = copy.copy(transfer)
-        resolved.ec_connector_extra_config = dict(transfer.ec_connector_extra_config)
+    )
+    resolved.ec_connector_extra_config = dict(resolved.ec_connector_extra_config)
     if not resolved.is_encode_only or resolved.ec_connector != "ECExampleConnector":
         raise ValueError("Independent encoder engine requires an ECExampleConnector ec_producer")
-    use_ipc = (args.control_fd is not None and not explicit_transfer) if ipc is None else ipc
+    use_ipc = args.control_fd is not None and not explicit_transfer
     root = resolved.ec_connector_extra_config.get("shared_storage_path")
     with ExitStack() as resources:
         directory = resources.enter_context(ec_temp_dir(root))
@@ -547,7 +531,7 @@ def _create_generic_engine(args: Any, transfer: ECTransferConfig) -> EngineCore:
     from vllm.transformers_utils.config import get_config
     from vllm.v1.executor.uniproc_executor import UniProcExecutor
 
-    from vllm_omni.engine.arg_utils import OmniEngineArgs, register_omni_models_to_vllm
+    from vllm_omni.engine.arg_utils import register_omni_models_to_vllm
 
     from .stateless import make_generic_encoder_producer, resolve_external_encoder_spec
 
@@ -571,7 +555,6 @@ def _create_generic_engine(args: Any, transfer: ECTransferConfig) -> EngineCore:
         transfer,
         model_arch=producer_cls.__name__,
         model_stage=args.model_stage or spec.model_stage or "thinker",
-        engine_args_cls=OmniEngineArgs,
         **overrides,
     )
     return EngineCore(engine_args.create_engine_config(), UniProcExecutor, collect_stats=False)
@@ -583,6 +566,8 @@ def main() -> None:
         argparse.ArgumentParser(description=__doc__),
         default_max_num_batched_tokens=32768,
     )
+    parser.add_argument("--target-arch", default=None, help="Model architecture to host in the encoder-only engine.")
+    parser.add_argument("--model-stage", default=None, help="Stage name (e.g. 'thinker') for multi-stage models.")
     serve_encoder_engine(parser.parse_args(), _create_generic_engine)
 
 

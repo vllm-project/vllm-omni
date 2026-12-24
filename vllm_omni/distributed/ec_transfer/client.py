@@ -118,14 +118,9 @@ def parse_encoder_int(additional_config: Mapping[str, Any] | None, key: str, def
     return raw
 
 
-def parse_encoder_rpc_timeout(
-    additional_config: Mapping[str, Any] | None,
-    *,
-    key: str = "duplex_encoder_rpc_timeout_s",
-    default: float = DEFAULT_RPC_TIMEOUT_S,
-) -> float:
+def parse_encoder_rpc_timeout(additional_config: Mapping[str, Any] | None) -> float:
     """Read and validate the per-RPC deadline for encoder requests."""
-    return parse_encoder_number(additional_config, key, default)
+    return parse_encoder_number(additional_config, "duplex_encoder_rpc_timeout_s", DEFAULT_RPC_TIMEOUT_S)
 
 
 def resolve_tp_group(vllm_config: Any) -> Any:
@@ -277,7 +272,7 @@ class EncoderEndpoint:
                 resources,
                 device,
                 self.channel.exchange,
-                buffer_bytes=getattr(self, "_ipc_buffer_bytes", IPC_BUFFER_BYTES),
+                buffer_bytes=self._ipc_buffer_bytes,
             )
         except (OSError, EOFError, RuntimeError) as exc:
             self._ipc_target = None
@@ -495,13 +490,12 @@ class EncoderClient:
 
     def close(self) -> None:
         """Interrupt blocked RPCs, drain registered workers LIFO, then close child and IPC."""
-        if getattr(self, "_closed", False):
+        if self._closed:
             return
         self._closed = True
         self.interrupt()
-        teardowns = getattr(self, "_teardowns", [])
         with ExitStack() as stack:
             stack.callback(self._resources.close)
-            for callback in teardowns:
+            for callback in self._teardowns:
                 stack.callback(callback)
-        teardowns.clear()
+        self._teardowns.clear()

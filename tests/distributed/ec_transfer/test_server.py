@@ -235,9 +235,7 @@ def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, mon
     ]
     assert len(created_dir) == 1 and not (tmp_path / created_dir[0]).exists()
 
-    # Reject non-ECExampleConnector configs and avoid mutating an explicit transfer.
-    from vllm.config import ECTransferConfig
-
+    # Reject non-ECExampleConnector configs and avoid mutating an explicit ec_transfer_config.
     with pytest.raises(ValueError, match="ECExampleConnector ec_producer"):
         serve_encoder_engine(
             SimpleNamespace(
@@ -248,11 +246,11 @@ def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, mon
             fake_build_engine,
         )
 
-    explicit = ECTransferConfig(
-        ec_connector="ECExampleConnector",
-        ec_role="ec_producer",
-        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
-    )
+    explicit = {
+        "ec_connector": "ECExampleConnector",
+        "ec_role": "ec_producer",
+        "ec_connector_extra_config": {"shared_storage_path": str(tmp_path)},
+    }
     seen_ipc: list[bool] = []
 
     def fake_server(*_a, **kw):
@@ -264,15 +262,14 @@ def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, mon
     monkeypatch.setattr(ec_server.signal, "signal", Mock())
     try:
         serve_encoder_engine(
-            SimpleNamespace(ec_transfer_config=None, control_fd=child2.detach(), socket_path=None),
+            SimpleNamespace(ec_transfer_config=explicit, control_fd=child2.detach(), socket_path=None),
             fake_build_engine,
-            transfer=explicit,
         )
     finally:
         owner2.close()
     assert seen_ipc == [False]
-    assert explicit.ec_connector == "ECExampleConnector"
-    assert explicit.ec_connector_extra_config["shared_storage_path"] == str(tmp_path)
+    assert explicit["ec_connector"] == "ECExampleConnector"
+    assert explicit["ec_connector_extra_config"]["shared_storage_path"] == str(tmp_path)
 
 
 def test_ipc_connector_publishes_to_slot_falls_back_to_ec_and_records_copy_error(tmp_path, monkeypatch):

@@ -106,11 +106,12 @@ def test_generic_stateless_producer_and_client_roundtrip(tmp_path, monkeypatch):
     engine.post_step.side_effect = lambda _: None
 
     sock_path = tmp_path / "generic.sock"
+    vc.additional_config["duplex_encoder_endpoints"] = [str(sock_path)]
     with EncoderServer(sock_path, tmp_path, engine) as server:
         t = Thread(target=server.run, daemon=True)
         t.start()
         try:
-            client = StatelessEncoderClient(vc, spec, device="cpu", encoder_endpoints=(str(sock_path),))
+            client = StatelessEncoderClient(vc, spec, device="cpu")
             try:
                 img_out = client.encode_mm_inputs(
                     "image",
@@ -184,9 +185,9 @@ def test_stateless_encoder_client_gc_finalizer_runs_cleanup_once(monkeypatch):
     vc = SimpleNamespace(
         model_config=SimpleNamespace(model="dummy", revision=None, dtype=torch.float32),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
-        additional_config={"duplex_encoder_prefetch": True},
+        additional_config={"duplex_encoder_prefetch": True, "duplex_encoder_endpoints": ["/run/e.sock"]},
     )
-    owner = StatelessEncoderClient(vc, ExternalEncoderSpec(), device="cpu", encoder_endpoints=("/run/e.sock",))
+    owner = StatelessEncoderClient(vc, ExternalEncoderSpec(), device="cpu")
     assert owner.prefetcher is not None
     shutdown_spy = Mock(wraps=owner.prefetcher._executor.shutdown)
     owner.prefetcher._executor.shutdown = shutdown_spy  # type: ignore[method-assign]

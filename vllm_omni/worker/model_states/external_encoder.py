@@ -48,10 +48,14 @@ class ExternalEncoderModelState(OmniModelState):
             spec = resolve_external_encoder_spec(model, getattr(model, "model_stage", None))
             client = StatelessEncoderClient(vllm_config, spec, device=device)
             self._external_encoder_client = client
-            model.external_encoder_client = client
-            inner = getattr(model, "model", None)
-            if inner is not None and inner is not model and getattr(inner, "uses_encoder_engine", False):
-                inner.external_encoder_client = client
+            for target in self._client_targets():
+                target.external_encoder_client = client
+
+    def _client_targets(self):
+        yield self.model
+        inner = getattr(self.model, "model", None)
+        if inner is not None and inner is not self.model and getattr(inner, "uses_encoder_engine", False):
+            yield inner
 
     @property
     def external_encoder_client(self) -> Any:
@@ -65,15 +69,9 @@ class ExternalEncoderModelState(OmniModelState):
         client = self._external_encoder_client
         self._external_encoder_client = None
         if client is not None:
-            if getattr(self.model, "external_encoder_client", None) is client:
-                self.model.external_encoder_client = None
-            inner = getattr(self.model, "model", None)
-            if (
-                inner is not None
-                and inner is not self.model
-                and getattr(inner, "external_encoder_client", None) is client
-            ):
-                inner.external_encoder_client = None
+            for target in self._client_targets():
+                if getattr(target, "external_encoder_client", None) is client:
+                    target.external_encoder_client = None
             client.close()
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> None:

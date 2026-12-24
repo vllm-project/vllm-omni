@@ -21,7 +21,6 @@ from .client import (
     parse_encoder_rpc_timeout,
     parse_external_encoder_settings,
     resolve_tp_group,
-    uses_external_encoder,
 )
 from .prefetch import ExternalMMFeaturePrefetcher
 from .server import EncoderProducerMixin, EncoderWork
@@ -42,7 +41,6 @@ __all__ = [
     "prepare_dict_ipc",
     "resolve_external_encoder_spec",
     "unpack_dict_ipc",
-    "uses_external_encoder",
 ]
 
 
@@ -171,13 +169,8 @@ class StatelessEncoderClient:
         spec: ExternalEncoderSpec,
         *,
         device: torch.device | str,
-        encoder_config: dict[str, Any] | None = None,
-        encoder_endpoints: tuple[str, ...] | None = None,
     ) -> None:
-        if encoder_config is None and encoder_endpoints is None:
-            encoder_config, encoder_endpoints = parse_external_encoder_settings(vllm_config)
-        else:
-            encoder_endpoints = encoder_endpoints or ()
+        encoder_config, encoder_endpoints = parse_external_encoder_settings(vllm_config)
         self.spec = spec
         self.device = torch.device(device)
         extra = getattr(vllm_config, "additional_config", None) or {}
@@ -284,16 +277,16 @@ def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSp
 
         def dispatch_encoder_work(self, operation: str, payload: dict[str, Any]):
             device = self._encoder_device
+
+            def _to_device(tensor: torch.Tensor) -> torch.Tensor:
+                return tensor if tensor.device == device else tensor.to(device, non_blocking=True)
+
             inputs: dict[str, Any] = {}
             for key, value in payload.items():
                 if key in cpu_metadata_keys:
                     inputs[key] = value
                 else:
-                    inputs[key] = tree_map_only(
-                        torch.Tensor,
-                        lambda t, dev=device: t if t.device == dev else t.to(dev, non_blocking=True),
-                        value,
-                    )
+                    inputs[key] = tree_map_only(torch.Tensor, _to_device, value)
             return target_cls.embed_multimodal(self, **inputs)
 
         def load_weights(self, weights):
