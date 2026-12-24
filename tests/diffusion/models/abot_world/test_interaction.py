@@ -124,6 +124,17 @@ def test_actions_match_the_typed_tick_reducer(name: str) -> None:
     assert actions == expected
 
 
+@pytest.mark.parametrize("updates", [[_hold("wj", "w")], [_hold("wj"), _hold("w")]])
+def test_tap_while_moving_pulses_only_the_first_frame(updates) -> None:
+    actions, _ = _run([[_hold("w")], updates, []])
+    assert actions == [_f("w", "w", "w"), _f("wj", "w", "w"), _f("w", "w", "w")]
+
+
+def test_releasing_a_previously_held_turn_does_not_pulse() -> None:
+    actions, _ = _run([[_hold("wj")], [_hold("wj", "w")]])
+    assert actions[1] == _f("w", "w", "w")
+
+
 def test_state_update_is_acknowledged_at_its_boundary() -> None:
     _, metadata = _run([[_hold("w")], []])
     first, second = metadata

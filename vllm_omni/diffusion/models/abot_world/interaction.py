@@ -234,8 +234,18 @@ def _advance(
         session.chunk_actions = frames + ((),) * (num_frames - len(frames))
     elif session.mode == "state":
         final = transitions[-1] if transitions else session.held_actions
-        pulse = next((actions for actions in reversed(transitions) if actions), None)
-        if pulse is not None and pulse != final:
+        if final:
+            pulse = final
+            previous = session.held_actions
+            for actions in transitions:
+                if not all(key in actions for key in final):
+                    pulse = final
+                elif any(key not in previous and key not in final for key in actions):
+                    pulse = tuple(key for key in actions if key in final or key not in previous)
+                previous = actions
+        else:
+            pulse = next((actions for actions in reversed(transitions) if actions), ())
+        if pulse != final:
             session.chunk_actions = (pulse,) + (final,) * (num_frames - 1)
         else:
             session.chunk_actions = (final,) * num_frames
