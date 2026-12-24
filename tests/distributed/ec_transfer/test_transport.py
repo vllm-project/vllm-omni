@@ -256,16 +256,16 @@ def test_pack_and_consume_heterogeneous_embeddings_via_ipc_and_ec(tmp_path, monk
     packed, layout, meta = pack_embeddings(output)
     assert packed is not None and packed.ndim == 2 and packed.dtype == torch.uint8
 
+    _, _, offset, size = meta[2]
+    padding = packed[0, offset + size : meta[3][2]]
+    assert padding.numel() > 0 and not padding.any()
+
     # IPC buffer round-trip.
     slot_buf = torch.zeros(packed.nbytes + 64, dtype=torch.uint8)
     slot_buf[: packed.nbytes].view_as(packed).copy_(packed)
     ipc_desc = ({"dtype": "uint8", "shape": list(packed.shape)}, layout, meta)
     ipc_restored = consume_embeddings(None, tmp_path, ipc_desc, slot_buf)
-    assert ipc_restored[1] is None
-    for idx in (0, 2, 3, 4, 5):
-        assert ipc_restored[idx].shape == output[idx].shape
-        assert ipc_restored[idx].dtype == output[idx].dtype
-        torch.testing.assert_close(ipc_restored[idx], output[idx], atol=0, rtol=0)
+    torch.testing.assert_close(ipc_restored, output, atol=0, rtol=0)
 
     # Host EC + MsgPack round-trip.
     producer = create_ec_connector(str(tmp_path), "ec_producer")
@@ -276,8 +276,4 @@ def test_pack_and_consume_heterogeneous_embeddings_via_ipc_and_ec(tmp_path, monk
     with reader, writer:
         send_message(writer, (key, layout, meta))
         ec_restored = consume_embeddings(consumer, tmp_path, receive_message(reader))
-    assert ec_restored[1] is None
-    for idx in (0, 2, 3, 4, 5):
-        assert ec_restored[idx].shape == output[idx].shape
-        assert ec_restored[idx].dtype == output[idx].dtype
-        torch.testing.assert_close(ec_restored[idx], output[idx], atol=0, rtol=0)
+    torch.testing.assert_close(ec_restored, output, atol=0, rtol=0)

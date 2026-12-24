@@ -42,6 +42,11 @@ length cap deliver the final chunk. Finishing the request early can leave the
 downstream stage waiting for that chunk. The runner reserves new draft slots
 when all rows have codec state again.
 
+When external encoding and [prefix caching](../feature/prefix_caching.md#what-about-multimodal-inputs)
+are both enabled, multimodal prefills defer KV publication until the step
+succeeds. The scheduler subtracts in-flight tokens from the computed length
+before publication, including when an async decode overlaps the last prefill.
+
 Cross-stage KV export consumes one bound cache per logical attention layer.
 Ascend MRv2's flat page-copy buffer list contains K and V as separate entries;
 the NPU runner retains the attention bindings for export instead, including

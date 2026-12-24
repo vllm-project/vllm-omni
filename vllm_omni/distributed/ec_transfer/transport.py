@@ -223,7 +223,7 @@ def _pack_heterogeneous(leaves: list[Any], tensors: list[torch.Tensor]) -> tuple
             chunks.append(raw)
             pad = (-nbytes) % _PACK_ALIGN
             if pad:
-                chunks.append(torch.empty(pad, dtype=torch.uint8, device=device))
+                chunks.append(torch.zeros(pad, dtype=torch.uint8, device=device))
             offset += nbytes + pad
     # Keep a 2D shape so vLLM's sanity_check_mm_encoder_outputs passes on the producer.
     packed = torch.cat(chunks).unsqueeze(0) if chunks else torch.empty((1, 0), dtype=torch.uint8, device=device)

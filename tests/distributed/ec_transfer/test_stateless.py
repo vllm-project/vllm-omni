@@ -235,6 +235,7 @@ def test_qwen3_omni_external_encoder_spec_resolution_and_validation():
 def test_stateless_mixed_modality_embed_multimodal_preserves_shapes_and_order(tmp_path, monkeypatch, order, use_ipc):
     from vllm.config import ECTransferConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+    from vllm.v1.request import Request
     from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
 
     from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector
@@ -301,7 +302,7 @@ def test_stateless_mixed_modality_embed_multimodal_preserves_shapes_and_order(tm
     engine.vllm_config.scheduler_config.max_num_seqs = 8
     engine.model_executor.driver_worker.worker.get_model.return_value = encoder
 
-    requests = []
+    requests: list[Request] = []
 
     def step():
         batch = list(requests)

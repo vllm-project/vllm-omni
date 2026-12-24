@@ -178,6 +178,36 @@ camera observations or `joyai_vl_interaction_asr_duplex.yaml` to add speech inpu
 See the [JoyAI recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/JD/JoyAI-VL-Interaction.md#unified-realtime-session-textvideo)
 for the deployment commands and client events.
 
+## Run a separate Qwen3-Omni encoder
+
+On CUDA, the Qwen3-Omni Thinker can send stateless media to a separate
+encoder process. This example uses GPU 0 for the encoder and GPUs 1 and 2
+for the duplex service. Run both commands on the same host as the same
+user, with the same checkpoint, revision and dtype.
+
+In the first terminal, create a private directory for the Unix socket and
+start the encoder.
+
+```bash
+mkdir -m 700 /tmp/qwen3-e
+CUDA_VISIBLE_DEVICES=0 python -m vllm_omni.distributed.ec_transfer.server \
+  --model Qwen/Qwen3-Omni-30B-A3B-Instruct --model-stage thinker \
+  --trust-remote-code --dtype bfloat16 --socket-path /tmp/qwen3-e/encoder.sock
+```
+
+Once the socket exists, start the duplex service in a second terminal.
+
+```bash
+CUDA_VISIBLE_DEVICES=1,2 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+  --trust-remote-code --dtype bfloat16 --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml \
+  --stage-overrides '{"0":{"additional_config":{"duplex_encoder_endpoints":["/tmp/qwen3-e/encoder.sock"]}}}'
+```
+
+To launch the encoder on the single-rank Thinker's GPU instead, replace
+`duplex_encoder_endpoints` with `duplex_encoder_config` and budget GPU memory
+for both processes. Set `duplex_encoder_prefetch` to `false` in Stage 0's
+`additional_config` to run encoding synchronously.
+
 ## MiniCPM-o Quick Start
 
 Start the duplex deployment:

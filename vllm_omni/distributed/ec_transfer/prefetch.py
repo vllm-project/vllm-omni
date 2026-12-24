@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Container, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from threading import Lock
@@ -53,6 +53,7 @@ class ExternalMMFeaturePrefetcher:
         self._max_retained_entries = max(1, int(max_retained_entries))
         self._lock = Lock()
         self._entries: OrderedDict[str, _PrefetchedFeature] = OrderedDict()
+        self._cached_hashes: Container[str] = ()
         self._queue: list[_PrefetchedFeature] = []
         self._worker_scheduled = False
         self._closed = False
@@ -67,22 +68,23 @@ class ExternalMMFeaturePrefetcher:
         with self._lock:
             if self._closed:
                 return
-            self._evict_completed_locked(self._max_retained_entries)
             added = False
             for feature in mm_features:
                 if feature.data is None or feature.modality == "prompt_embeds":
                     continue
                 mm_hash = feature.identifier
+                if mm_hash in self._cached_hashes:
+                    continue
                 if mm_hash in self._entries:
                     self._entries.move_to_end(mm_hash)
                     continue
                 if len(self._entries) >= self._max_retained_entries:
-                    self._evict_completed_locked(self._max_retained_entries - 1)
-                    if len(self._entries) >= self._max_retained_entries:
+                    oldest = next((key for key, entry in self._entries.items() if entry.future.done()), None)
+                    if oldest is None:
                         # All slots hold unfinished work; fall back to synchronous encoding.
                         continue
-                pos = getattr(feature, "mm_position", None)
-                num_tokens = max(1, int(getattr(pos, "length", 1)))
+                    del self._entries[oldest]
+                num_tokens = feature.mm_position.get_num_embeds()
                 entry = _PrefetchedFeature(mm_hash, feature.modality, feature.data, num_tokens)
                 self._entries[mm_hash] = entry
                 self._queue.append(entry)
@@ -99,14 +101,6 @@ class ExternalMMFeaturePrefetcher:
                             del self._entries[entry.mm_hash]
                     self._queue.clear()
 
-    def _evict_completed_locked(self, target_size: int) -> None:
-        if len(self._entries) <= target_size:
-            return
-        excess = len(self._entries) - target_size
-        evicted = [mm_hash for mm_hash, entry in self._entries.items() if entry.future.done()][:excess]
-        for mm_hash in evicted:
-            self._entries.pop(mm_hash, None)
-
     def is_request_ready(self, request: Any) -> bool:
         """Return False while any prefetched feature of *request* is still running on E."""
         mm_features = getattr(request, "mm_features", None)
@@ -114,6 +108,8 @@ class ExternalMMFeaturePrefetcher:
             return True
         with self._lock:
             for feature in mm_features:
+                if feature.identifier in self._cached_hashes:
+                    continue
                 entry = self._entries.get(feature.identifier)
                 if entry is not None and not entry.future.done():
                     return False
@@ -186,33 +182,34 @@ class ExternalMMFeaturePrefetcher:
         for entry, tensor in zip(active, outputs, strict=True):
             entry.data = None
             entry.future.set_result((tensor, ready))
-        with self._lock:
-            self._evict_completed_locked(self._max_retained_entries)
 
     def claim_scheduled(self, scheduled_encoder_inputs: dict[str, list[int]], encoder_cache: Any) -> None:
         """Populate ``encoder_cache.encoder_outputs`` from prefetched futures before sync fallback."""
-        entries_to_claim: list[tuple[str, _PrefetchedFeature]] = []
+        entries_to_claim: dict[str, _PrefetchedFeature] = {}
         with self._lock:
+            self._cached_hashes = encoder_cache.encoder_outputs.keys()
             for req_id, indices in scheduled_encoder_inputs.items():
                 features = encoder_cache.mm_features.get(req_id)
                 if not features:
                     continue
                 for index in indices:
                     mm_hash = features[index].identifier
-                    entry = self._entries.pop(mm_hash, None)
+                    entry = self._entries.get(mm_hash)
                     if entry is None:
                         continue
                     if mm_hash in encoder_cache.encoder_outputs:
+                        del self._entries[mm_hash]
                         if entry.future.cancel():
                             entry.data = None
                         continue
                     if entry.future.cancelled() or entry.future.cancel():
+                        del self._entries[mm_hash]
                         # Cancelled before starting; sync execute_mm_encoder will batch it directly.
                         entry.data = None
                         continue
-                    entries_to_claim.append((mm_hash, entry))
+                    entries_to_claim[mm_hash] = entry
 
-        for mm_hash, entry in entries_to_claim:
+        for mm_hash, entry in entries_to_claim.items():
             try:
                 tensor, ready = entry.future.result()
             except EncoderRequestError:
@@ -229,7 +226,9 @@ class ExternalMMFeaturePrefetcher:
                 ready.wait()
             if tensor.device.type != "cpu":
                 tensor.record_stream(torch.accelerator.current_stream(tensor.device))
-            encoder_cache.encoder_outputs[mm_hash] = tensor
+            with self._lock:
+                encoder_cache.encoder_outputs[mm_hash] = tensor
+                self._entries.pop(mm_hash, None)
 
     def discard_hashes(self, mm_hashes: Iterable[str]) -> None:
         with self._lock:
@@ -242,6 +241,7 @@ class ExternalMMFeaturePrefetcher:
         with self._lock:
             if close:
                 self._closed = True
+                self._cached_hashes = ()
             entries = list(self._entries.values())
             self._entries.clear()
             self._queue.clear()

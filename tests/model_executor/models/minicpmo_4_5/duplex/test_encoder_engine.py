@@ -186,7 +186,7 @@ def test_managed_encoder_options_parse_and_create_engine(monkeypatch, case, enfo
     args = encoder_engine._parse_args()
     assert {k: getattr(args, k) for k in options} == options
     engine_args = Mock()
-    monkeypatch.setattr(encoder_engine, "OmniEngineArgs", engine_args)
+    monkeypatch.setattr("vllm_omni.engine.arg_utils.OmniEngineArgs", engine_args)
     monkeypatch.setattr(encoder_engine, "EngineCore", Mock())
     monkeypatch.setattr(encoder_engine.ModelRegistry, "register_model", Mock())
     encoder_engine._create_engine(args, Mock())
@@ -215,7 +215,7 @@ def test_standalone_encoder_keeps_eager_default(monkeypatch):
 
     monkeypatch.setattr("sys.argv", [encoder_engine.__name__, "--model", "mini", "--socket-path", "/run/e.sock"])
     engine_args = Mock()
-    monkeypatch.setattr(encoder_engine, "OmniEngineArgs", engine_args)
+    monkeypatch.setattr("vllm_omni.engine.arg_utils.OmniEngineArgs", engine_args)
     monkeypatch.setattr(encoder_engine, "EngineCore", Mock())
     monkeypatch.setattr(encoder_engine.ModelRegistry, "register_model", Mock())
     encoder_engine._create_engine(encoder_engine._parse_args(), Mock())

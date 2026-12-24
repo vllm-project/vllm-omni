@@ -7,8 +7,6 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any
 
-import numpy as np
-import torch
 from vllm.multimodal.utils import get_mm_features_in_window, group_and_batch_mm_kwargs
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -186,27 +184,25 @@ class ExternalEncoderModelState(OmniModelState):
             return
         hash_to_tokens: dict[str, int] = {}
         for req_id, indices in scheduled_encoder_inputs.items():
-            features = self.encoder_cache.mm_features.get(req_id) or ()
+            features = self.encoder_cache.mm_features[req_id]
             for index in indices:
-                if index < len(features):
-                    feature = features[index]
-                    pos = getattr(feature, "mm_position", None)
-                    hash_to_tokens[feature.identifier] = max(1, int(getattr(pos, "length", 1)))
+                feature = features[index]
+                hash_to_tokens[feature.identifier] = feature.mm_position.get_num_embeds()
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
-        ordered_tokens = [hash_to_tokens.get(mm_hashes[i], 1) for i in order]
-        encoder_outputs: list[torch.Tensor] = []
+        ordered_hashes = [mm_hashes[i] for i in order]
         offset = 0
         with self.encoder_runner.timed_encoder_operation(scheduled_encoder_inputs.keys()):
             for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
                 [mm_kwargs[i] for i in order], device="cpu", pin_memory=False
             ):
-                batch_tokens = sum(ordered_tokens[offset : offset + num_items])
+                batch_hashes = ordered_hashes[offset : offset + num_items]
+                batch_tokens = sum(hash_to_tokens[key] for key in batch_hashes)
                 batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=batch_tokens)
-                offset += num_items
                 sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
-                encoder_outputs.extend(batch_outputs)
-        restored = [encoder_outputs[i] for i in np.argsort(order)]
-        self.encoder_cache.encoder_outputs.update(zip(mm_hashes, restored, strict=True))
+                self.encoder_cache.encoder_outputs.update(zip(batch_hashes, batch_outputs, strict=True))
+                if client.prefetcher is not None:
+                    client.prefetcher.discard_hashes(batch_hashes)
+                offset += num_items
 
     def prepare_inputs_embeds(self, scheduled_encoder_inputs, input_batch, req_states):
         self._encoder_errors = None
@@ -232,7 +228,9 @@ class ExternalEncoderModelState(OmniModelState):
                     if not features:
                         continue
                     for index in indices:
-                        retry_errors[features[index].identifier] = batch_error
+                        key = features[index].identifier
+                        if key not in self.encoder_cache.encoder_outputs:
+                            retry_errors[key] = batch_error
                 if isinstance(exc, EncoderBatchRejectedError) and len(inputs) > 1:
                     for req_id, indices in inputs.items():
                         try:

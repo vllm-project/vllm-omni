@@ -24,7 +24,6 @@ from vllm_omni.distributed.ec_transfer.server import (
     build_encoder_engine_args,
     serve_encoder_engine,
 )
-from vllm_omni.engine.arg_utils import OmniEngineArgs
 
 from ..config import patch_minicpmo_remote_config
 from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration
@@ -199,7 +198,6 @@ def _create_engine(args, transfer: ECTransferConfig) -> EngineCore:
         transfer,
         model_arch="MiniCPMODuplexEncoder",
         model_stage="llm",
-        engine_args_cls=OmniEngineArgs,
         session_mode="duplex",
         duplex_max_sessions=args.duplex_max_sessions or max(args.max_num_seqs, 16),
         limit_mm_per_prompt={"image": 1, "audio": 1, "video": 0},

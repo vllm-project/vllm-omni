@@ -435,14 +435,11 @@ def build_encoder_engine_args(
     *,
     model_arch: str,
     model_stage: str,
-    engine_args_cls: Any = None,
     **overrides: Any,
 ):
     """Build standard V1 encoder-only ``OmniEngineArgs`` with model-specific overrides."""
-    if engine_args_cls is None:
-        from vllm_omni.engine.arg_utils import OmniEngineArgs
+    from vllm_omni.engine.arg_utils import OmniEngineArgs
 
-        engine_args_cls = OmniEngineArgs
     kwargs: dict[str, Any] = {
         "model": args.model,
         "revision": args.revision,
@@ -465,7 +462,7 @@ def build_encoder_engine_args(
         "mm_processor_cache_gb": 0,
     }
     kwargs.update(overrides)
-    return engine_args_cls(**kwargs)
+    return OmniEngineArgs(**kwargs)
 
 
 def serve_encoder_engine(

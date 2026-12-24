@@ -269,7 +269,7 @@ def test_serve_encoder_engine_dev_shm_fallback_and_startup_sigterm(tmp_path, mon
         owner2.close()
     assert seen_ipc == [False]
     assert explicit["ec_connector"] == "ECExampleConnector"
-    assert explicit["ec_connector_extra_config"]["shared_storage_path"] == str(tmp_path)
+    assert explicit["ec_connector_extra_config"] == {"shared_storage_path": str(tmp_path)}
 
 
 def test_ipc_connector_publishes_to_slot_falls_back_to_ec_and_records_copy_error(tmp_path, monkeypatch):
@@ -370,7 +370,7 @@ def test_run_encoder_step_clears_pending_on_error_and_orders_ipc_events():
     model.discard_state.assert_called_with(bad_work)
 
 
-def test_encoder_producer_mixin_dispatch_spans_mrope_and_engine_args():
+def test_encoder_producer_mixin_dispatch_spans_mrope_and_engine_args(monkeypatch):
     class Base:
         def get_mrope_input_positions(self, input_tokens, mm_features=None, **kwargs):
             return torch.full((3, len(input_tokens)), 7, dtype=torch.long), 42
@@ -419,7 +419,8 @@ def test_encoder_producer_mixin_dispatch_spans_mrope_and_engine_args():
         enforce_eager=False,
     )
     stub = Mock()
-    build_encoder_engine_args(args, Mock(), model_arch="Dummy", model_stage="thinker", engine_args_cls=stub)
+    monkeypatch.setattr("vllm_omni.engine.arg_utils.OmniEngineArgs", stub)
+    build_encoder_engine_args(args, Mock(), model_arch="Dummy", model_stage="thinker")
     kw = stub.call_args.kwargs
     assert kw["mm_encoder_only"] is True
     assert kw["enforce_eager"] is True

@@ -70,6 +70,12 @@ def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch)
         # h2 was deduplicated and encoded only once; exact token budgets forwarded.
         assert sum(count for _, count, _ in calls) == 3
         assert sum(tokens for _, _, tokens in calls) == 12
+
+        prefetcher.prefetch_request(req2)
+        assert prefetcher.is_request_ready(req2)
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert sum(count for _, count, _ in calls) == 3
+        assert not prefetcher._entries
     finally:
         prefetcher.close()
 
@@ -215,4 +221,42 @@ def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entrie
         )
     finally:
         gate.set()
+        prefetcher.close()
+
+
+def test_prefetch_counts_interleaved_embeddings_across_cache_eviction_and_reset(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    calls = []
+
+    def encode(modality, kwargs, tokens):
+        calls.append((modality, tokens))
+        return [torch.ones(tokens, 2)]
+
+    cache = EncoderCache()
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8)
+    video = _mm_feature("v", "video")
+    audio = _mm_feature("a", "audio")
+    positions = torch.arange(12)
+    video.mm_position = PlaceholderRange(0, 12, is_embed=positions % 2 == 0)
+    audio.mm_position = PlaceholderRange(0, 12, is_embed=(positions % 2 == 1) & (positions < 8))
+    request = SimpleNamespace(mm_features=[video, audio])
+    cache.add_request("av", request.mm_features)
+
+    def submit_and_drain():
+        prefetcher.prefetch_request(request)
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+
+    try:
+        submit_and_drain()
+        prefetcher.claim_scheduled({"av": [0, 1]}, cache)
+        assert calls == [("video", 6), ("audio", 4)]
+        cache.free_encoder_cache("v")
+        prefetcher.discard_hashes(["v"])
+        submit_and_drain()
+        assert calls[2:] == [("video", 6)]
+        cache.reset_encoder_cache()
+        prefetcher.clear()
+        submit_and_drain()
+        assert calls[3:] == [("video", 6), ("audio", 4)]
+    finally:
         prefetcher.close()

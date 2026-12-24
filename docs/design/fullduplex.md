@@ -116,6 +116,15 @@ E drops audio history for rejected batches, including failures before
 scheduler admission. On shutdown the Thinker interrupts pending RPCs
 before joining its workers, stopping the managed E and freeing IPC memory.
 
+The [Qwen3-Omni stateless encoder](../serving/full_duplex_api.md#run-a-separate-qwen3-omni-encoder)
+groups inputs by modality and charges each item for its embedding rows. For
+interleaved audio and video, each modality counts only its own positions.
+The prefetcher checks membership in a live view of the worker's encoder
+cache keys. A claimed feature stays visible until its result enters the
+cache. Eviction and reset make the key eligible for prefetch again.
+Each successful synchronous RPC populates that cache immediately, so rows using
+its embeddings can complete even if a later modality times out.
+
 Ordinary multimodal chat requests can share a duplex Thinker. Each chat
 multimodal batch reserves E's full token budget so it runs alone in an encoder
 step while duplex media waits for the next step. When E

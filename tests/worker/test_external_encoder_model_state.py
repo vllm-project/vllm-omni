@@ -267,6 +267,8 @@ def test_external_encoder_model_state_claims_prefetch_aligns_sync_tokens_and_clo
     torch.testing.assert_close(cache.encoder_outputs["prefetched"], claimed_tensor)
     torch.testing.assert_close(cache.encoder_outputs["sync"], sync_tensor)
 
+    client.prefetcher.discard_hashes.assert_called_once_with(["sync"])
+    client.prefetcher.discard_hashes.reset_mock()
     step = SchedulerOutput.make_empty()
     step.free_encoder_mm_hashes = ["prefetched"]
     state.get_request_lifecycle(step)
@@ -281,3 +283,42 @@ def test_external_encoder_model_state_claims_prefetch_aligns_sync_tokens_and_clo
     client.close.assert_called_once()
     assert state.external_encoder_client is None
     assert state.model.external_encoder_client is None
+
+
+def test_stateless_later_rpc_failure_preserves_successful_shared_media(state):
+    cache = state.encoder_cache
+    audio = replace(_image("a"), modality="audio")
+    cache.add_request("image", [_image("i")])
+    cache.add_request("audio", [audio])
+    cache.add_request("shared", [replace(audio, data=None)])
+    client = Mock(prefetcher=None)
+    client.encode_mm_inputs.side_effect = [[torch.ones(1, 2)], EncoderRequestError("image timeout")]
+    state._external_encoder_client = client
+
+    batch = _batch("image", "audio", "shared")
+    state.prepare_inputs_embeds({"image": [0], "audio": [0]}, batch, None)
+    state.run_preprocess(batch, {})
+    mask, reasons = state.get_request_errors()
+    assert mask.tolist() == [True, False, False]
+    assert reasons == {"image": "image timeout"}
+    assert [call.args[0] for call in client.encode_mm_inputs.call_args_list] == ["audio", "image"]
+    torch.testing.assert_close(cache.encoder_outputs["a"], torch.ones(1, 2))
+    assert state._missing_cache_keys == {"i"}
+
+
+def test_stateless_sync_counts_interleaved_embeddings(state):
+    client = Mock(prefetcher=None)
+    client.encode_mm_inputs.side_effect = [[torch.ones(4, 2)], [torch.ones(6, 2)]]
+    state._external_encoder_client = client
+    positions = torch.arange(12)
+    features = [
+        replace(_image(modality), modality=modality, mm_position=PlaceholderRange(0, 12, is_embed=mask))
+        for modality, mask in [("video", positions % 2 == 0), ("audio", (positions % 2 == 1) & (positions < 8))]
+    ]
+    state.encoder_cache.add_request("av", features)
+    state.execute_mm_encoder({"av": [0, 1]})
+    assert [(call.args[0], call.kwargs["num_tokens"]) for call in client.encode_mm_inputs.call_args_list] == [
+        ("audio", 4),
+        ("video", 6),
+    ]
+    assert state.encoder_cache.encoder_outputs["video"].shape == (6, 2)
