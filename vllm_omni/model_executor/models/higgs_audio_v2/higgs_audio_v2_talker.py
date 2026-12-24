@@ -407,7 +407,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
         self._mrv2_query_start_loc: list[int] = []
         self._audio_state_uses_request_ids = False
 
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_model_state(self, vllm_config, encoder_cache, device):
         from .model_state import HiggsAudioV2ModelState
 
         self._mrv2_active = True
@@ -1227,7 +1227,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
     # text hidden states.
     have_multimodal_outputs: bool = True
 
-    def mrv2_custom_sampler(self, sampler: Sampler) -> tuple[HiggsAudioV2Sampler, None]:
+    def create_custom_sampler(self, sampler: Sampler) -> tuple[HiggsAudioV2Sampler, None]:
         """Preserve Higgs V2 text sampling and delay-pattern code generation."""
         return HiggsAudioV2Sampler(sampler, self), None
 

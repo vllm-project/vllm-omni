@@ -1260,7 +1260,7 @@ class _ForcedEosSampling:
 class MiniCPMO45TalkerRejectionSampler(RejectionSampler):
     """Verifies draft codes with the Talker's codec EOS control.
 
-    ``make_omni_output_mrv2`` decides EOS per logits row. A forced row's target
+    ``make_omni_output_from_batch`` decides EOS per logits row. A forced row's target
     distribution is codec EOS alone, so a draft is accepted there only if it is
     EOS and otherwise the row samples EOS, as ``MiniCPMO45TalkerSampler`` does
     for a step without drafts.
@@ -1447,7 +1447,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # placeholders.
         self._init_native_talker(prefix)
         # Model Runner V2 keeps the sampled id, codec history and EOS state on
-        # the GPU (see make_omni_output_mrv2 and mrv2_custom_sampler).
+        # the GPU (see make_omni_output_from_batch and create_custom_sampler).
         # Per request slot: the Thinker handed over an empty condition.
         self._mrv2_empty_speech: torch.Tensor | None = None
         # Rows the sampler must force to codec EOS, computed with this step's output.
@@ -1988,11 +1988,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     # stay on the device and derive directly from runner state.
 
     @property
-    def mrv2_decode_preprocess_is_identity(self) -> bool:
+    def decode_preprocess_is_identity(self) -> bool:
         """K<=1 decode rows need no model-side preprocess.
 
         With one frame per step the runner's ``embed_input_ids`` already wrote
-        the real codec token, and ``preprocess_decode_batch_mrv2`` early-returns
+        the real codec token, and ``preprocess_decode_rows`` early-returns
         the inputs unchanged, so the runner can skip decode rows entirely (no
         per-row info build, no batched call). K>1 rows carry K-step placeholder
         codes that must be re-embedded from the previous real codec frame, so
@@ -2004,7 +2004,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     def logits_vocab_size(self) -> int:
         return int(self._num_audio_tokens)
 
-    def preprocess_decode_batch_mrv2(
+    def preprocess_decode_rows(
         self,
         *,
         input_ids: torch.Tensor,
@@ -2079,7 +2079,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         inputs_embeds[first : last + 1 : width].copy_(self.emb_code[0](torch.cat(sampled_ids)))
         return True
 
-    def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, Any]:
+    def create_custom_sampler(self, sampler: Any) -> tuple[Any, Any]:
         talker_sampler = _install_mrv2_talker_sampler(sampler, self)
         spec_config = getattr(self.vllm_config, "speculative_config", None)
         if spec_config is None:
@@ -2140,7 +2140,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             )
         self.tts_model._set_aux_hidden_state_layers(layers)
 
-    def make_omni_output_mrv2(
+    def make_omni_output_from_batch(
         self,
         model_outputs: torch.Tensor | OmniOutput,
         *,
@@ -2165,7 +2165,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         _flush_cuda_kstep_host_pending(self)
         empty_speech = self._mrv2_empty_speech
         if empty_speech is None:
-            raise RuntimeError("MiniCPM-o Talker MRv2 output requires its MRv2 sampler (mrv2_custom_sampler)")
+            raise RuntimeError("MiniCPM-o Talker MRv2 output requires its MRv2 sampler (create_custom_sampler)")
         num_reqs = int(input_batch.num_reqs)
         device = hidden.device
         if input_batch.has_prefill:
@@ -2976,7 +2976,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if spans is None or len(spans) != len(infos):
             raise RuntimeError("MiniCPM-o continuous Talker requires one request_token_span per request")
         if self._k_step_frames <= 0:
-            raise RuntimeError("MiniCPM-o single-frame output requires make_omni_output_mrv2")
+            raise RuntimeError("MiniCPM-o single-frame output requires make_omni_output_from_batch")
         sample_eligible = kwargs.get("request_sample_eligible")
         if sample_eligible is None:
             sample_eligible = [True] * len(infos)

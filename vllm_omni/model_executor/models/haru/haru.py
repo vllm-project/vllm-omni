@@ -57,7 +57,7 @@ class AudioProjector(nn.Module):
 class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
     has_preprocess = True
     have_multimodal_outputs = True
-    mrv2_forward_returns_tensor = True
+    forward_returns_tensor = True
     omni_pooler_payload_include_hidden = False
     # A conversation's prompt grows by one frame per step: keep its batch row.
     resume_streaming_rows_in_place = True
@@ -125,7 +125,7 @@ class HaruForConditionalGeneration(Qwen3_5ForCausalLM):
     def on_requests_finished(self, finished_req_ids: set[str] | list[str]) -> None:
         self.runtime.release(finished_req_ids)
 
-    def create_mrv2_model_state(
+    def create_model_state(
         self, vllm_config: VllmConfig, encoder_cache: EncoderCache | None, device: torch.device
     ) -> HaruModelState:
         from vllm_omni.model_executor.models.haru.model_state import HaruModelState

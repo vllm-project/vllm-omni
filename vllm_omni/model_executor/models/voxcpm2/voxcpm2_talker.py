@@ -4081,7 +4081,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
 
     # -------------------- preprocess / postprocess --------------------
 
-    def preprocess_batch_mrv2(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
+    def prepare_prefill_batch(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
         """MRV2 batch embeddings; each reference waveform is encoded separately."""
         split_map = self._get_multichar_zh_split()
         candidates: list[tuple[dict[str, Any], list[int]]] = []
@@ -4216,7 +4216,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 cache, embeds, text_mask, audio_mask, inputs.audio_feat, feat_embed
             )
 
-    def preprocess_decode_batch_mrv2(
+    def preprocess_decode_rows(
         self,
         *,
         input_ids: torch.Tensor,

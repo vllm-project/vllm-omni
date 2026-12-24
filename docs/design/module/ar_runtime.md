@@ -75,6 +75,15 @@ native graph buffers; FULL replay restores the tree before postprocessing.
 Both paths therefore publish the same named hidden-state fields to prefix
 caching and downstream stages.
 
+Model hooks use capability names. The runner checks `create_model_state`
+for a model-owned state factory and `create_custom_sampler` for sampling.
+The existing `create_omni_model_state` override still takes precedence.
+`make_omni_output_from_batch` receives the live batch and request state.
+The separate `make_omni_output` path receives request spans and remains
+available when the batch hook has not produced an `OmniOutput`.
+Versioned hook names remain fallbacks for external models. An explicit
+canonical value, including `False` or `None`, takes precedence.
+
 OmniModelState adds forward metadata only when the model's signature accepts
 it. Real inputs and capture dummy inputs share this contract, resolved before
 capture temporarily wraps the model's forward method. Models accepting
@@ -84,7 +93,7 @@ used by preprocess and postprocess hooks.
 
 Models such as Qwen3-TTS whose `forward()` returns a tensor and whose
 `make_omni_output()` builds the multimodal payload afterward declare
-`mrv2_forward_returns_tensor = True`. Their multimodal-output capability does
+`forward_returns_tensor = True`. Their multimodal-output capability does
 not require excluding FULL capture.
 
 MRv2 computes prompt logprobs after sampling and may split prompt hidden states

@@ -375,7 +375,7 @@ class Audio8TTSSlowARForConditionalGeneration(nn.Module):
         token_ids = self._local_to_token_id(local_ids).to(dtype=torch.int32)
         return SamplerOutput(sampled_token_ids=token_ids.unsqueeze(-1), logprobs_tensors=None)
 
-    def mrv2_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
+    def create_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
         if type(sampler) is not MRv2Sampler or self.vllm_config.speculative_config is not None:
             return None
         # As in GLM-TTS, replace the draw and retain MRv2's request state,

@@ -533,7 +533,7 @@ def test_decode_mel_positions_start_at_two(decode_talker):
 
 def test_batched_decode_mel_positions_start_at_two(decode_talker):
     talker, positions = decode_talker
-    _, _, updates = talker.preprocess_decode_batch_mrv2(
+    _, _, updates = talker.preprocess_decode_rows(
         input_ids=torch.tensor([7, 8]),
         input_embeds=torch.empty(2, talker.model_dim),
         req_infos=[

@@ -1024,7 +1024,7 @@ def test_talker_output_contract(monkeypatch, mrv2, packed):
     model.make_omni_output = lambda *args, **kwargs: sentinel
     if mrv2:
         model._sampling_eps = 1e-6
-        model.mrv2_custom_sampler(SimpleNamespace(penalties_state=None))
+        model.create_custom_sampler(SimpleNamespace(penalties_state=None))
     output = model.forward(torch.ones(2, dtype=torch.long), torch.arange(2), inputs_embeds=hidden)
     assert output is hidden
 

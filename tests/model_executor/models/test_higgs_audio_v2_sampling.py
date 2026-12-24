@@ -126,7 +126,7 @@ def test_higgs_audio_v2_registers_model_owned_mrv2_sampler(mocker) -> None:
     model = _model()
     base_sampler = mocker.Mock()
 
-    sampler, draft_sampler = model.mrv2_custom_sampler(base_sampler)
+    sampler, draft_sampler = model.create_custom_sampler(base_sampler)
 
     assert isinstance(sampler, HiggsAudioV2Sampler)
     assert sampler.base_sampler is base_sampler

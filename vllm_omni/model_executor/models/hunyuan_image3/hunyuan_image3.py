@@ -2217,7 +2217,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
     #      restrict vocab to ratio tokens only (greedy).
     # ------------------------------------------------------------------
 
-    def mrv2_custom_sampler(self, sampler: MRv2Sampler) -> tuple[HunyuanImage3ARSampler, None]:
+    def create_custom_sampler(self, sampler: MRv2Sampler) -> tuple[HunyuanImage3ARSampler, None]:
         from vllm_omni.model_executor.models.hunyuan_image3.ar_sampler import HunyuanImage3ARSampler
 
         if self.vllm_config.speculative_config is not None:

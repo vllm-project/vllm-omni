@@ -100,6 +100,12 @@ to its inner model; model-specific MRV2 state should reuse that cleanup entry.
 
 ### Routing guarantee
 
+The runner first offers prefill rows to `preprocess_prefill_rows`.
+`prepare_prefill_batch` can prepare any remaining requests before their
+individual `preprocess` calls. For decode, `preprocess_decode_rows` takes
+precedence over `preprocess_decode_batch`, which can omit `input_embeds`.
+The runner also accepts the previous versioned hook names on external models.
+
 With `has_preprocess=True`, the batched decode hook is eligible only when it is
 callable, the scheduled span is one token, and
 `_omni_is_prefill` is false. Otherwise the normal `preprocess` hook runs.

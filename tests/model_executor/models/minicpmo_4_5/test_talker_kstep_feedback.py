@@ -270,7 +270,7 @@ def test_decode_batch_reembeds_live_rows_from_last_code():
     input_ids = torch.tensor([0, 0, 5], dtype=torch.long)
     req_infos = [{"request_id": request_id, "audio_state": states[request_id]} for request_id in ("r1", "r2", "r3")]
 
-    _, embeds, _, _, updates = model.preprocess_decode_batch_mrv2(
+    _, embeds, _, _, updates = model.preprocess_decode_rows(
         input_ids=input_ids, input_embeds=torch.zeros(3, 4), req_infos=req_infos
     )
 
@@ -1669,7 +1669,7 @@ def _single_frame_eos(drain: int, previous: list[int], current: list[int]) -> tu
                 )
             ]
         )
-        talker.make_omni_output_mrv2(
+        talker.make_omni_output_from_batch(
             torch.ones(batch.input_ids.numel(), 2),
             input_batch=batch,
             req_states=states,

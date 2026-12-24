@@ -129,7 +129,7 @@ def test_batched_prefill_rows_match_per_request_preprocess():
         embeds_before = embeds.clone()
         infos = [dict(info) for _start, _span, info in rows]
         if batched:
-            results = model.preprocess_prefill_rows_mrv2(
+            results = model.preprocess_prefill_rows(
                 entries=[(start, span, info) for (start, span, _), info in zip(rows, infos)],
                 input_ids=ids,
                 input_embeds=embeds,

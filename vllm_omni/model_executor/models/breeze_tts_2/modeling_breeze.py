@@ -49,7 +49,7 @@ class BreezeState(TypedDict):
 
 class BreezeForConditionalGeneration(nn.Module):
     have_multimodal_outputs = True
-    mrv2_forward_returns_tensor = True
+    forward_returns_tensor = True
     has_preprocess = True
     has_postprocess = False
     requires_full_prefix_cached_hidden_states = False
@@ -173,7 +173,7 @@ class BreezeForConditionalGeneration(nn.Module):
                 embeds = torch.cat((reference_embeds[reference_keys[request_id]], embeds), dim=0)
             info["breeze_prepared"] = {"embeds": embeds}
 
-    def preprocess_batch_mrv2(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
+    def prepare_prefill_batch(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
         """Model Runner V2 passes only this step's prefill buffers."""
         buffers = {str(info["req_id"]): info for info in req_infos}
         self.preprocess_batch(req_ids=list(buffers), model_intermediate_buffer=buffers, device=device)
@@ -243,7 +243,7 @@ class BreezeForConditionalGeneration(nn.Module):
             embeds = self.depth_decoder.embed_tokens(current + self.offsets).sum(1)
         return input_ids, embeds, [{} for _ in req_infos]
 
-    def preprocess_decode_batch_mrv2(
+    def preprocess_decode_rows(
         self,
         *,
         input_ids: torch.Tensor,

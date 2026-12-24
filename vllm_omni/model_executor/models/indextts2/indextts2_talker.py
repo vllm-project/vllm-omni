@@ -132,7 +132,7 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
     """
 
     have_multimodal_outputs = True
-    mrv2_forward_returns_tensor = True
+    forward_returns_tensor = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -158,7 +158,7 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
         self.have_multimodal_outputs = True
         # forward() returns a plain hidden_states tensor; MRv2 builds multimodal
         # outputs from the live batch after CUDA graph replay (#10435).
-        self.mrv2_forward_returns_tensor = True
+        self.forward_returns_tensor = True
         self.has_preprocess = True
         self.has_postprocess = self.use_gpt_latent
         self.requires_raw_input_tokens = True
@@ -569,7 +569,7 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
             },
         )
 
-    def preprocess_decode_batch_mrv2(
+    def preprocess_decode_rows(
         self,
         *,
         input_ids: torch.Tensor,
@@ -877,7 +877,7 @@ class IndexTTS2TalkerForConditionalGeneration(nn.Module):
 
         return {"meta": {"latent_acc": hidden_states.detach()}}
 
-    def postprocess_batch_mrv2(
+    def postprocess_batch(
         self,
         *,
         hidden_states: torch.Tensor,

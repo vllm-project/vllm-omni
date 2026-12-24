@@ -137,7 +137,7 @@ def test_scheduler_preemption_restores_voxtral_frames_without_cross_request_leak
 
     def emit_mrv2_frames(req_ids, request_infos, values, scheduled_tokens):
         model.model.next_frames = [torch.full((1, 1, 4), value) for value in values]
-        output = model.make_omni_output_mrv2(
+        output = model.make_omni_output_from_batch(
             torch.zeros((len(req_ids), 4)),
             input_batch=SimpleNamespace(
                 num_reqs=len(req_ids),

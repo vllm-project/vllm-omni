@@ -45,7 +45,11 @@ from vllm_omni.core.sched.omni_scheduling_coordinator import (
     uses_native_data_plane,
 )
 from vllm_omni.model_executor.mm_request_rng import supports_mm_request_rng
-from vllm_omni.model_executor.models.interfaces import SupportsKStepDecode, supports_multi_frame_decode
+from vllm_omni.model_executor.models.interfaces import (
+    SupportsKStepDecode,
+    get_model_capability,
+    supports_multi_frame_decode,
+)
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker import staged_writes
@@ -90,22 +94,22 @@ def _needs_capture_tensor_unwrap(model: Any) -> bool:
     if getattr(model, "_returns_tuple", False):
         return True
     # Native drafters own their (hidden states, target layers) tuple.
-    if getattr(model, "mrv2_forward_returns_native_aux", False) is True:
+    if get_model_capability(model, "forward_returns_native_aux") is True:
         return False
     # Some models build multimodal outputs from the live batch after replay.
     return bool(getattr(model, "have_multimodal_outputs", False)) and (
-        getattr(model, "mrv2_forward_returns_tensor", False) is not True
+        get_model_capability(model, "forward_returns_tensor") is not True
     )
 
 
 def _supports_full_graph_aux_outputs(model: Any) -> bool:
     """Tuple-returning model whose auxiliary output FULL graphs may replay.
 
-    The model declares ``supports_mrv2_full_graph_aux_outputs`` when its
+    The model declares ``supports_full_graph_aux_outputs`` when its
     auxiliary output is a tensor-only pytree with the same structure for every
     batch shape and each leaf's leading dimension is the token axis.
     """
-    return _needs_capture_tensor_unwrap(model) and bool(getattr(model, "supports_mrv2_full_graph_aux_outputs", False))
+    return _needs_capture_tensor_unwrap(model) and bool(get_model_capability(model, "supports_full_graph_aux_outputs"))
 
 
 class OmniGPUModelRunner(StageOutputPrefixCacheMixin, GPUModelRunner):
@@ -189,7 +193,7 @@ class OmniGPUModelRunner(StageOutputPrefixCacheMixin, GPUModelRunner):
         num_tokens = hidden.shape[0]
         if not leaves or any(not isinstance(leaf, torch.Tensor) or leaf.shape[:1] != (num_tokens,) for leaf in leaves):
             raise RuntimeError(
-                f"{type(self.model).__name__} declares supports_mrv2_full_graph_aux_outputs, but its auxiliary "
+                f"{type(self.model).__name__} declares supports_full_graph_aux_outputs, but its auxiliary "
                 "output is not a non-empty tensor pytree on the token axis"
             )
         if self._aux_output_spec is None:

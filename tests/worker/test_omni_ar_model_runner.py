@@ -452,7 +452,7 @@ def test_last_pp_rank_orchestration_and_kv_resolver(
     )
     if include_hidden is not None:
         runner.model.omni_pooler_payload_include_hidden = include_hidden
-    runner.model.mrv2_sampling_context = sampling_context
+    runner.model.sampling_context = sampling_context
     runner.sampler = None
     runner.speculator = None
     runner.num_speculative_steps = 0
@@ -582,8 +582,8 @@ def test_last_pp_rank_grid_sampling_metadata(monkeypatch, mocker, sampling_mode)
     )
     runner.model = SimpleNamespace(
         compute_logits=lambda hidden: hidden,
-        mrv2_sampling_needs_runtime_info=True,
-        mrv2_sampling_context=sampling_context,
+        sampling_needs_runtime_info=True,
+        sampling_context=sampling_context,
     )
     runner.model_state = SimpleNamespace(
         postprocess_model_output=lambda *_: (hidden, {}),

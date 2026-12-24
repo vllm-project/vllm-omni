@@ -180,4 +180,4 @@ def test_request_key_matches_runner_identity(info, row, expected):
 @pytest.mark.parametrize(("k_frames", "identity"), [(0, True), (1, True), (8, False)])
 def test_mrv2_decode_preprocess_identity(k_frames, identity):
     # K-step rows must re-embed the previous real codec frame, not placeholders.
-    assert _talker(k_frames).mrv2_decode_preprocess_is_identity is identity
+    assert _talker(k_frames).decode_preprocess_is_identity is identity

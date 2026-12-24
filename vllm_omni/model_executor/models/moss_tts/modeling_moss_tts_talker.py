@@ -126,7 +126,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
 
     # vLLM-Omni integration flags
     have_multimodal_outputs: bool = True
-    mrv2_forward_returns_tensor = True
+    forward_returns_tensor = True
     has_preprocess: bool = True
     has_postprocess: bool = True
 
@@ -803,7 +803,7 @@ class MossTTSRealtimeTalkerForGeneration(nn.Module):
     have_multimodal_outputs: bool = True
     # forward() returns plain backbone hidden states; make_omni_output() builds
     # multimodal outputs after replay, keeping MRv2 FULL CUDA graphs enabled (#10435).
-    mrv2_forward_returns_tensor: bool = True
+    forward_returns_tensor: bool = True
     has_preprocess: bool = True
     has_postprocess: bool = True
     # Intermediate prefill chunks reach make_omni_output but must not produce
@@ -1331,7 +1331,7 @@ class MossTTSLocalTalkerForGeneration(nn.Module):
     """
 
     have_multimodal_outputs: bool = True
-    mrv2_forward_returns_tensor = True
+    forward_returns_tensor = True
     has_preprocess: bool = True
     has_postprocess: bool = True
 
@@ -1756,7 +1756,7 @@ class MossTTSLocalTalkerForGeneration(nn.Module):
     mtp = talker_mtp
     get_mtp_seed = staticmethod(get_tts_local_seed)
 
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_model_state(self, vllm_config, encoder_cache, device):
         # MRV2 always uses Local's dedicated request-slot state. Continuation
         # controls primary-token sampling, so Local owns its MTP schedule.
         from .local_model_state import MossLocalModelState

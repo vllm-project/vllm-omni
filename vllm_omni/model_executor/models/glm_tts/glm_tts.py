@@ -1430,7 +1430,7 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
         sampled = torch.tensor(sampled_ids, device=logits.device, dtype=torch.int32)
         return SamplerOutput(sampled_token_ids=sampled.unsqueeze(-1), logprobs_tensors=None)
 
-    def mrv2_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
+    def create_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
         """Install GLM-TTS's official audio-only RAS policy on MRv2."""
         if self.model_stage != "glm_tts":
             return None

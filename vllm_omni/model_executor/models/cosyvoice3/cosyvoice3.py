@@ -852,7 +852,7 @@ class CosyVoice3Model(
     _sampling_eps = 1e-5
 
     @property
-    def mrv2_forward_returns_tensor(self) -> bool:
+    def forward_returns_tensor(self) -> bool:
         """Declare the Talker's base MRv2 output contract.
 
         The Talker returns hidden states directly. When DSpark requests target
@@ -1302,7 +1302,7 @@ class CosyVoice3Model(
             raise RuntimeError("CosyVoice3 sampled-token feedback belongs to another step")
         return tokens
 
-    def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+    def create_custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Model Runner V2: the V1 sampling policies on the MRv2 sampler.
 
         RAS replaces the sampling step (``_ras_mrv2_sample``). Standard

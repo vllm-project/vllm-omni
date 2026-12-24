@@ -193,11 +193,11 @@ def test_glm_tts_registers_mrv2_ras_sampler(mocker) -> None:
     sampler.sample = mocker.Mock()
     original_sample = sampler.sample
 
-    registered = model.mrv2_custom_sampler(sampler)
+    registered = model.create_custom_sampler(sampler)
 
     assert registered == (sampler, None)
     assert sampler.sample is not original_sample
-    assert isinstance(sampler.sample, type(model.mrv2_custom_sampler))
+    assert isinstance(sampler.sample, type(model.create_custom_sampler))
 
 
 def test_glm_tts_text_frontend_applies_official_symbol_replacements() -> None:

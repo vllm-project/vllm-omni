@@ -327,7 +327,7 @@ class FishOmniForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
     def get_mamba_state_copy_func(cls):
         return Qwen3_5ForCausalLMBase.get_mamba_state_copy_func()
 
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_model_state(self, vllm_config, encoder_cache, device):
         from .model_state import create_fish_omni_model_state
 
         return create_fish_omni_model_state(vllm_config, self, encoder_cache, device)

@@ -180,7 +180,7 @@ above.
   states.
 - The talker's `forward()` returns the hidden-state tensor and builds its
   multimodal payload afterwards in `make_omni_output`, so it declares
-  `mrv2_forward_returns_tensor = True`. Without that declaration MRv2 treats it
+  `forward_returns_tensor = True`. Without that declaration MRv2 treats it
   as a structured-output model, drops FULL CUDA graph capture, and Stage 0
   falls back to PIECEWISE graphs: single-request latency was about twice as
   high (1.5 s instead of 0.9 s for the first prompt below, 3.8 s instead of

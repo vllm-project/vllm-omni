@@ -127,7 +127,7 @@ class NemotronDenseAudexForConditionalGeneration(
 ):
     _LM_ARCHITECTURE = "NemotronDenseForCausalLM"
 
-    def mrv2_custom_sampler(self, sampler):
+    def create_custom_sampler(self, sampler):
         from vllm_omni.model_executor.models.audex.cfg import AudexCFGSampler
 
         return AudexCFGSampler(sampler), None

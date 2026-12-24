@@ -178,7 +178,7 @@ class Ming3TTSForConditionalGeneration(
         return self.model.embed_input_ids(input_ids=input_ids, **kwargs)
 
     @property
-    def mrv2_forward_returns_tensor(self) -> bool:
+    def forward_returns_tensor(self) -> bool:
         return self.model_stage == "llm"
 
     def forward(self, *args: Any, **kwargs: Any):

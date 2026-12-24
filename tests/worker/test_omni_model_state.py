@@ -73,12 +73,12 @@ def _make_state(max_num_reqs=4, has_preprocess=False, has_postprocess=False, hav
     model.mtp_sampling_params = {}
     model.get_mtp_sampling_overrides = None
     model.get_mtp_seed = lambda params: (getattr(params, "extra_args", None) or {}).get("test_seed")
-    model.preprocess_batch_mrv2 = None
-    model.preprocess_prefill_rows_mrv2 = None
+    model.prepare_prefill_batch = None
+    model.preprocess_prefill_rows = None
     model.preprocess_prefill_updates_owned = False
-    model.preprocess_decode_batch_mrv2 = None
+    model.preprocess_decode_rows = None
     model.preprocess_decode_batch = None
-    model.postprocess_batch_mrv2 = None
+    model.postprocess_batch = None
     model.eager_decode_settled = None
     model.eager_frames_need_postprocess = True
     # Explicit False so MagicMock does not look truthy to the eligibility helper.
@@ -183,7 +183,7 @@ def test_warmup_skips_model_preprocess_and_postprocess(req_id):
     _fill_buffers(state, req_id)
     state.model.preprocess.side_effect = AssertionError("warmup has no model conditioning")
     state.model.postprocess.side_effect = AssertionError("warmup must not update model state")
-    state.model.postprocess_batch_mrv2 = MagicMock(side_effect=AssertionError("warmup must not use batch postprocess"))
+    state.model.postprocess_batch = MagicMock(side_effect=AssertionError("warmup must not use batch postprocess"))
     batch = _DummyInputBatch([0], num_computed_tokens_cpu=[0])
     inputs = {"input_ids": torch.tensor([1]), "inputs_embeds": torch.zeros(1, 4)}
 
@@ -192,7 +192,7 @@ def test_warmup_skips_model_preprocess_and_postprocess(req_id):
 
     state.model.preprocess.assert_not_called()
     state.model.postprocess.assert_not_called()
-    state.model.postprocess_batch_mrv2.assert_not_called()
+    state.model.postprocess_batch.assert_not_called()
     assert state.intermediate_buffer.buffers[0] == {"req_id": req_id}
 
 
@@ -391,7 +391,9 @@ def test_postprocess_eligibility_fails_loudly_when_keep_mask_arrays_are_short():
         state.postprocess_model_output(torch.zeros(4, 2), batch, SimpleNamespace())
 
 
-@pytest.mark.parametrize("hook_name", ["preprocess_decode_batch_mrv2", "preprocess_decode_batch", "legacy"])
+@pytest.mark.parametrize(
+    "hook_name", ["preprocess_decode_rows", "preprocess_decode_batch_mrv2", "preprocess_decode_batch", "legacy"]
+)
 def test_decode_cohort_uses_batch_hook(hook_name):
     state = _make_state(max_num_reqs=2, has_preprocess=True)
     state.intermediate_buffer.buffers[0] = {"req_id": "r1", "meta": {"step": 1}}
@@ -416,9 +418,9 @@ def test_decode_cohort_uses_batch_hook(hook_name):
     else:
         setattr(state.model, hook_name, preprocess_decode_batch)
         if hook_name == "preprocess_decode_batch_mrv2":
-            state.model.preprocess_decode_batch = MagicMock(
-                side_effect=AssertionError("MRV2 hook must take precedence")
-            )
+            del state.model.preprocess_decode_rows
+        if hook_name in ("preprocess_decode_rows", "preprocess_decode_batch_mrv2"):
+            state.model.preprocess_decode_batch = MagicMock(side_effect=AssertionError("row hook must take precedence"))
     state.model.preprocess = MagicMock(side_effect=AssertionError("decode requests must use the batch hook"))
     seen_text_steps = []
 
@@ -704,7 +706,7 @@ def test_batched_postprocess_gpu_snapshot_writeback(owned):
             return (("hidden_states", "last"), OwnedBatchTensor(gathered))
         return (("hidden_states", "last"), gathered)
 
-    state.model.postprocess_batch_mrv2 = postprocess_batch
+    state.model.postprocess_batch = postprocess_batch
     batch = _DummyInputBatch([1, 0])
     batch.num_scheduled_tokens = [2, 2]
     batch.query_start_loc_np = [0, 2]
@@ -1474,13 +1476,13 @@ def test_prefill_rows_written_for_the_batch_skip_per_request_preprocess():
     seen_rows: list[list[tuple[int, int, str]]] = []
     preprocessed: list[str] = []
 
-    def preprocess_prefill_rows_mrv2(*, entries, input_ids, input_embeds):
+    def preprocess_prefill_rows(*, entries, input_ids, input_embeds):
         seen_rows.append([(start, n_tok, info["req_id"]) for start, n_tok, info in entries])
         start, n_tok, _info = entries[0]
         input_embeds[start : start + n_tok] = 9.0
         return [{"meta": {"talker_prefill_offset": n_tok}}, None]
 
-    state.model.preprocess_prefill_rows_mrv2 = preprocess_prefill_rows_mrv2
+    state.model.preprocess_prefill_rows = preprocess_prefill_rows
 
     def preprocess(input_ids, input_embeds, **info):
         preprocessed.append(info["req_id"])

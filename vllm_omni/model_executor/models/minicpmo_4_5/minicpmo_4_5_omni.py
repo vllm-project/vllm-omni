@@ -340,17 +340,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # Model Runner V2 hooks: device-side codec output, EOS control and
             # codec penalty (see MiniCPMO45OmniTTSForConditionalGeneration).
             for hook_name in (
-                "preprocess_decode_batch_mrv2",
-                "make_omni_output_mrv2",
-                "mrv2_custom_sampler",
+                "preprocess_decode_rows",
+                "make_omni_output_from_batch",
+                "create_custom_sampler",
                 "finalize_multimodal_outputs_from_cpu_snapshot",
             ):
                 hook = getattr(self.talker, hook_name, None)
                 if callable(hook):
                     setattr(self, hook_name, hook)
-            self.mrv2_decode_preprocess_is_identity = bool(
-                getattr(self.talker, "mrv2_decode_preprocess_is_identity", False)
-            )
+            self.decode_preprocess_is_identity = bool(getattr(self.talker, "decode_preprocess_is_identity", False))
             self.logits_vocab_size = int(self.talker.logits_vocab_size)
             # The runner sees this wrapper. The Talker owns codec state and CUDA K-step hooks.
             for hook_name in (
@@ -406,7 +404,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
         if self.model_stage == "llm" and is_duplex:
             # Only the duplex Thinker exposes the MRv2 batch-preprocess hook.
-            self.preprocess_batch_mrv2 = self._preprocess_batch_mrv2
+            self.prepare_prefill_batch = self._prepare_prefill_batch
 
         if self.model_stage == "llm" and getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
             # Build the Stage-0 duplex runtime (remote-code processor and
@@ -952,8 +950,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if len(staged) >= 2:
             helper.stage_prefill_batch(staged)
 
-    def _preprocess_batch_mrv2(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
-        """MRv2 ``preprocess_batch_mrv2`` hook (prefill rows only): ``preprocess_batch``'s cross-session batching.
+    def _prepare_prefill_batch(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
+        """MRv2 ``prepare_prefill_batch`` hook (prefill rows only): ``preprocess_batch``'s cross-session batching.
 
         Without it MRv2 builds every duplex append in ``preprocess`` one session
         at a time: one batch-1 streaming-encoder pass per unit and no shared
@@ -1220,19 +1218,19 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         raise ValueError(f"Unsupported model stage: {self.model_stage}")
 
     @property
-    def mrv2_forward_returns_tensor(self) -> bool:
+    def forward_returns_tensor(self) -> bool:
         # The runner attaches multimodal outputs from the live batch after replay.
         return self.model_stage == "tts" or (self.model_stage == "llm" and not self._returns_aux_hidden_states)
 
     @property
-    def mrv2_forward_returns_native_aux(self) -> bool:
+    def forward_returns_native_aux(self) -> bool:
         # Target layers belong to the native drafter, not Omni's auxiliary slot.
         return self.model_stage == "llm" and self._returns_aux_hidden_states
 
-    def make_omni_output_mrv2(self, model_outputs, *, input_batch, req_states, model_intermediate_buffer):
+    def make_omni_output_from_batch(self, model_outputs, *, input_batch, req_states, model_intermediate_buffer):
         """Attach the Thinker row identities used by the llm2tts bridge."""
         if self.model_stage != "llm":
-            return self.talker.make_omni_output_mrv2(
+            return self.talker.make_omni_output_from_batch(
                 model_outputs,
                 input_batch=input_batch,
                 req_states=req_states,
@@ -1280,12 +1278,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
     @property
     def mm_outputs_fresh_per_step(self) -> bool:
-        """MRv2 Talker outputs are allocated per step by ``make_omni_output_mrv2``."""
+        """MRv2 Talker outputs are allocated per step by ``make_omni_output_from_batch``."""
         return self.model_stage == "tts"
 
-    def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
+    def create_custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         if self.model_stage == "tts":
-            return self.talker.mrv2_custom_sampler(sampler)
+            return self.talker.create_custom_sampler(sampler)
         if self.model_stage == "llm" and getattr(self.vllm_config.model_config, "session_mode", "turn") == "duplex":
             from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import (
                 MiniCPMO45DuplexSampler,

@@ -58,7 +58,7 @@ def test_multimodal_runner_preserves_forwarded_token_identities(monkeypatch):
     batch.positions = torch.tensor([10, 11])
     forward_output = wrapper.forward(input_ids=input_ids, positions=batch.positions, inputs_embeds=inputs_embeds)
     torch.testing.assert_close(forward_output, hidden)
-    out = wrapper.make_omni_output_mrv2(
+    out = wrapper.make_omni_output_from_batch(
         forward_output, input_batch=batch, req_states=None, model_intermediate_buffer=[]
     )
 

@@ -109,7 +109,7 @@ def test_mrv2_output_emits_decode_input_codes_with_validity_and_forced_eos() -> 
     batch, padded = _batch(rows, pad_to=8)
     buffers = [{"audio_state": {"finished": False}}, {}, {}]
     hidden = torch.zeros((padded, 4))
-    out = talker.make_omni_output_mrv2(
+    out = talker.make_omni_output_from_batch(
         hidden,
         input_batch=batch,
         req_states=_req_states({cast(int, row["slot"]): cast(int, row["prompt_len"]) for row in rows}),
@@ -131,7 +131,7 @@ def test_mrv2_output_empty_condition_and_length_cap() -> None:
     prompt_lens = {3: 6, 4: 4096 - 100}
     # Empty Thinker condition: preprocess marks the request finished at prefill.
     batch, _ = _batch([dict(slot=3, prompt_len=6, computed=0, span=[0] * 6, prefill=True)])
-    talker.make_omni_output_mrv2(
+    talker.make_omni_output_from_batch(
         torch.zeros((6, 4)),
         input_batch=batch,
         req_states=_req_states(prompt_lens),
@@ -140,7 +140,7 @@ def test_mrv2_output_empty_condition_and_length_cap() -> None:
     assert talker.take_mrv2_forced_eos(batch, None, 1).tolist() == [True]
     # Its later decode rows stay forced and emit nothing, whatever the input id.
     batch, _ = _batch([dict(slot=3, prompt_len=6, computed=6, span=[42], prefill=False)])
-    out = talker.make_omni_output_mrv2(
+    out = talker.make_omni_output_from_batch(
         torch.zeros((1, 4)), input_batch=batch, req_states=_req_states(prompt_lens), model_intermediate_buffer=[{}]
     )
     assert out.multimodal_outputs["meta"]["codec_frame_valid"].tolist() == [False]
@@ -152,7 +152,7 @@ def test_mrv2_output_empty_condition_and_length_cap() -> None:
         batch, _ = _batch(
             [dict(slot=4, prompt_len=prompt_lens[4], computed=prompt_lens[4] + step - 1, span=[5], prefill=False)]
         )
-        out = talker.make_omni_output_mrv2(
+        out = talker.make_omni_output_from_batch(
             torch.zeros((1, 4)), input_batch=batch, req_states=_req_states(prompt_lens), model_intermediate_buffer=[{}]
         )
         assert out.multimodal_outputs["meta"]["codec_frame_valid"].tolist() == [True]
@@ -194,7 +194,7 @@ def test_mrv2_talker_native_duplex_output(condition_seq) -> None:
         }
     ]
     hidden = torch.zeros((1, 4))
-    out = talker.make_omni_output_mrv2(
+    out = talker.make_omni_output_from_batch(
         hidden,
         input_batch=batch,
         req_states=_req_states({0: 4}),
@@ -215,7 +215,7 @@ def test_mrv2_talker_rejects_native_duplex_without_fence_identity(fence) -> None
     """Condition fencing needs non-negative int identities."""
     batch, _ = _batch([dict(slot=0, prompt_len=4, computed=6, span=[17], prefill=False)], pad_to=1)
     with pytest.raises(RuntimeError, match="requires non-negative integer epoch and turn_id"):
-        _talker().make_omni_output_mrv2(
+        _talker().make_omni_output_from_batch(
             torch.zeros((1, 4)),
             input_batch=batch,
             req_states=_req_states({0: 4}),
@@ -226,7 +226,7 @@ def test_mrv2_talker_rejects_native_duplex_without_fence_identity(fence) -> None
 def test_mrv2_context_with_only_eos_slot_forces_eos_at_prefill():
     talker = _talker(max_position_embeddings=5)
     batch, _ = _batch([dict(slot=2, prompt_len=4, computed=0, span=[0] * 4, prefill=True)])
-    talker.make_omni_output_mrv2(
+    talker.make_omni_output_from_batch(
         torch.zeros((4, 4)),
         input_batch=batch,
         req_states=_req_states({2: 4}),
@@ -249,7 +249,7 @@ def test_mrv2_turn_end_drain_masks_cadence_eos(mocker, step, turn_start, turn_en
     talker = _talker()
     batch, _ = _batch([dict(slot=2, prompt_len=4, computed=3 + step, span=[17], prefill=False)])
     states = _req_states({2: 4})
-    talker.make_omni_output_mrv2(
+    talker.make_omni_output_from_batch(
         torch.zeros((1, 4)),
         input_batch=batch,
         req_states=states,
@@ -280,7 +280,7 @@ def _mrv2_turn_end_samples_eos(mocker, talker, *, step: int, code: int, wants_eo
 
     batch, _ = _batch([dict(slot=2, prompt_len=4, computed=3 + step, span=[code], prefill=False)])
     states = _req_states({2: 4})
-    talker.make_omni_output_mrv2(
+    talker.make_omni_output_from_batch(
         torch.zeros((1, 4)),
         input_batch=batch,
         req_states=states,
@@ -333,7 +333,7 @@ _TURN_END_BUFFER = {
 def _turn_end_stop_rule(talker, *, slot: int, span: list[int], computed: int, prefill: bool, history=None):
     """One Talker step of a sentence-final turn-end condition (prompt length 4): its (forced, masked) EOS."""
     batch, _ = _batch([dict(slot=slot, prompt_len=4, computed=computed, span=span, prefill=prefill)])
-    talker.make_omni_output_mrv2(
+    talker.make_omni_output_from_batch(
         torch.zeros((len(span), 4)),
         input_batch=batch,
         req_states=_req_states({slot: 4}, token_ids={slot: history} if history else None),
@@ -439,7 +439,7 @@ def test_mrv2_prefill_seeds_codec_history_for_the_actual_slot(mocker):
     talker = _talker()
     talker._mrv2_penalty_state = mocker.Mock()
     batch, _ = _batch([dict(slot=3, prompt_len=2, computed=0, span=[0, 0], prefill=True)])
-    talker.make_omni_output_mrv2(
+    talker.make_omni_output_from_batch(
         torch.zeros(2, 4),
         input_batch=batch,
         req_states=_req_states({3: 2}),
@@ -457,7 +457,7 @@ def test_turn_decode_does_not_build_duplex_limit_tensors(monkeypatch):
     talker = _talker()
     monkeypatch.setattr(module, "index_to_device", reject_copy)
     batch, _ = _batch([dict(slot=0, prompt_len=4, computed=5, span=[1], prefill=False)])
-    talker.make_omni_output_mrv2(
+    talker.make_omni_output_from_batch(
         torch.zeros(1, 4),
         input_batch=batch,
         req_states=_req_states({0: 4}),
@@ -531,7 +531,7 @@ def test_mrv2_output_marks_each_draft_row() -> None:
         ),
     ]
     batch, _ = _batch(rows)
-    out = talker.make_omni_output_mrv2(
+    out = talker.make_omni_output_from_batch(
         torch.zeros((8, 4)), input_batch=batch, req_states=_req_states(prompt_lens), model_intermediate_buffer=[{}] * 3
     )
     assert out.multimodal_outputs["codes"]["audio"][:, 0].tolist() == batch.input_ids.tolist()
@@ -696,7 +696,7 @@ def test_draft_verification_at_forced_rows_with_the_rejection_kernels():
         dict(slot=1, prompt_len=4, computed=0, span=[0] * 4, prefill=True),
     ]
     batch, padded = _batch(rows)
-    out = talker.make_omni_output_mrv2(
+    out = talker.make_omni_output_from_batch(
         torch.zeros((padded, 4)),
         input_batch=batch,
         req_states=_req_states(prompt_lens),
@@ -763,12 +763,12 @@ def test_talker_verifies_drafts_with_its_codec_sampler(mocker, monkeypatch):
     talker.vllm_config = SimpleNamespace(speculative_config=None)
     mocker.patch.object(module, "_install_mrv2_talker_sampler", return_value="talker-sampler")
     sampler = SimpleNamespace(req_states=SimpleNamespace(device="cpu", max_num_reqs=4))
-    assert talker.mrv2_custom_sampler(sampler) == ("talker-sampler", None)
+    assert talker.create_custom_sampler(sampler) == ("talker-sampler", None)
     spec_config = _spec_config(7)
     talker.vllm_config = SimpleNamespace(
         speculative_config=spec_config, model_config=SimpleNamespace(session_mode="turn")
     )
-    talker_sampler, rejection = talker.mrv2_custom_sampler(sampler)
+    talker_sampler, rejection = talker.create_custom_sampler(sampler)
     assert talker_sampler == "talker-sampler"
     assert isinstance(rejection, module.MiniCPMO45TalkerRejectionSampler)
     # The stock sampler carries the codec window penalty installed above.
@@ -786,7 +786,7 @@ def test_talker_verifies_drafts_with_its_codec_sampler(mocker, monkeypatch):
         )
         talker._k_step_frames = k_step
         with pytest.raises(NotImplementedError, match=pattern):
-            talker.mrv2_custom_sampler(sampler)
+            talker.create_custom_sampler(sampler)
     # K-step frames on a turn session sample inside the runner's frame
     # orchestration, so no draft-code verification sampler is built.
     talker.vllm_config = SimpleNamespace(
@@ -796,7 +796,7 @@ def test_talker_verifies_drafts_with_its_codec_sampler(mocker, monkeypatch):
     for platform in ("cuda", "npu"):
         monkeypatch.setattr(module.current_omni_platform, "is_cuda", lambda enabled=platform == "cuda": enabled)
         monkeypatch.setattr(module.current_omni_platform, "is_npu", lambda enabled=platform == "npu": enabled)
-        assert talker.mrv2_custom_sampler(sampler) == ("talker-sampler", None)
+        assert talker.create_custom_sampler(sampler) == ("talker-sampler", None)
 
 
 def test_drafter_loading_finds_the_codec_table_and_no_head(mocker):

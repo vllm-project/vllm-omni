@@ -142,7 +142,7 @@ def test_mrv2_sampling_applies_grid_constraints_to_each_logit_row(has_draft: boo
     lengths = [0, _AR_WIDTH - 1, _AR_WIDTH, _AR_WIDTH + 1] if has_draft else [0, 0]
     expected = [0, _VISUAL_START, _EOL, _VISUAL_START] if has_draft else [0, _VISUAL_START]
 
-    with wrapper.mrv2_sampling_context(
+    with wrapper.sampling_context(
         req_ids=["chat", "image"],
         num_output_tokens=torch.tensor(lengths),
         runtime_additional_information=infos,

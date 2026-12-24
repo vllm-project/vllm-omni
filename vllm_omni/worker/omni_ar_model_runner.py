@@ -45,7 +45,7 @@ from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
 )
 from vllm_omni.distributed.omni_connectors.utils.config import stage_sends_async_output
-from vllm_omni.model_executor.models.interfaces import SupportsKStepDecode
+from vllm_omni.model_executor.models.interfaces import SupportsKStepDecode, get_model_capability
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
@@ -433,8 +433,8 @@ class OmniARModelRunner(OmniGPUModelRunner):
 
         # --- Standard v2 sampling ---
         sampling_context = nullcontext()
-        model_sampling_context = getattr(self.model, "mrv2_sampling_context", None)
-        needs_runtime_info = getattr(self.model, "mrv2_sampling_needs_runtime_info", False) is True
+        model_sampling_context = get_model_capability(self.model, "sampling_context")
+        needs_runtime_info = get_model_capability(self.model, "sampling_needs_runtime_info") is True
         if callable(model_sampling_context) and (
             needs_runtime_info or getattr(self.model, "logitsprocs_need_output_token_ids", False)
         ):
