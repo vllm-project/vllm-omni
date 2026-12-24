@@ -89,20 +89,11 @@ def _make_audio_omni_output(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_single_modality_text_only_one_stop():
-    """Text-only streaming: exactly one chunk has finish_reason='stop'."""
-    serving_chat = build_serving_chat()
-    request = make_request(modalities=["text"])
-
-    async def result_generator():
-        yield make_text_omni_output(text="he", token_ids=[10, 11], finish_reason=None)
-        yield make_text_omni_output(text="llo", token_ids=[12], finish_reason="stop")
-
-    raw_lines = await collect_stream(
+async def _collect_chat_lines(serving_chat, request, outputs):
+    return await collect_stream(
         serving_chat.chat_completion_stream_generator(
             request=request,
-            result_generator=result_generator(),
+            result_generator=outputs,
             request_id="test-req",
             model_name="test-model",
             conversation=[],
@@ -111,49 +102,36 @@ async def test_single_modality_text_only_one_stop():
         )
     )
 
-    chunks = parse_sse_chunks(raw_lines)
-    finish_reasons = [c["choices"][0]["finish_reason"] for c in chunks if c.get("choices")]
-
-    assert finish_reasons[-1] == "stop"
-    assert finish_reasons.count("stop") == 1
-    for fr in finish_reasons[:-1]:
-        assert fr is None
-
 
 @pytest.mark.asyncio
-async def test_multi_modal_text_audio_only_last_stop():
-    """text+audio: text finish sends finish_reason=null, audio sends stop."""
-    serving_chat = build_serving_chat()
-    request = make_request(modalities=["text", "audio"])
-
+@pytest.mark.parametrize(
+    ("modalities", "emit_audio"),
+    [(["text"], False), (["text", "audio"], True), (["text", "audio"], False), (["audio"], True)],
+    ids=["text", "text-then-audio", "missing-audio", "audio"],
+)
+async def test_stream_emits_one_final_stop(modalities, emit_audio):
     async def result_generator():
-        yield make_text_omni_output(text="he", token_ids=[10, 11], finish_reason=None)
-        yield make_text_omni_output(text="llo", token_ids=[12], finish_reason="stop")
-        yield _make_audio_omni_output()
+        if "text" in modalities:
+            yield make_text_omni_output(text="he", token_ids=[10, 11])
+            yield make_text_omni_output(text="llo", token_ids=[12], finish_reason="stop")
+        if emit_audio:
+            yield _make_audio_omni_output()
 
-    raw_lines = await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=request,
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=MagicMock(),
-            request_metadata=MagicMock(),
-        )
-    )
-
-    chunks = parse_sse_chunks(raw_lines)
-    finish_reasons = [ch["finish_reason"] for c in chunks for ch in c.get("choices", [])]
-
-    assert finish_reasons.count("stop") == 1
-    assert finish_reasons[-1] == "stop"
-
-    # The text finish chunk must have finish_reason=None
-    for idx, c in enumerate(chunks):
-        for ch in c.get("choices", []):
-            if c.get("modality") == "text" and ch.get("delta", {}).get("content") == "lo":
-                assert ch["finish_reason"] is None
+    lines = await _collect_chat_lines(build_serving_chat(), make_request(modalities), result_generator())
+    assert lines[-1] == "data: [DONE]\n\n"
+    choices = [
+        (chunk.get("modality"), choice) for chunk in parse_sse_chunks(lines) for choice in chunk.get("choices", [])
+    ]
+    assert choices
+    assert all(choice["finish_reason"] is None for _, choice in choices[:-1])
+    assert choices[-1][1]["finish_reason"] == "stop"
+    if "text" in modalities:
+        text_ends = [
+            choice for modality, choice in choices if modality == "text" and choice["delta"].get("content") == "llo"
+        ]
+        assert [choice["finish_reason"] for choice in text_ends] == [None if "audio" in modalities else "stop"]
+    if emit_audio:
+        assert choices[-1][0] == "audio"
 
 
 @pytest.mark.asyncio
@@ -170,17 +148,7 @@ async def test_multi_modal_n2_independent_per_choice():
         yield _make_audio_omni_output(index=0)
         yield _make_audio_omni_output(index=1)
 
-    raw_lines = await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=request,
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=MagicMock(),
-            request_metadata=MagicMock(),
-        )
-    )
+    raw_lines = await _collect_chat_lines(serving_chat, request, result_generator())
 
     chunks = parse_sse_chunks(raw_lines)
     per_choice: dict[int, list] = {}
@@ -188,37 +156,10 @@ async def test_multi_modal_n2_independent_per_choice():
         for ch in c.get("choices", []):
             per_choice.setdefault(ch["index"], []).append(ch["finish_reason"])
 
+    assert set(per_choice) == {0, 1}
     for idx, reasons in per_choice.items():
         assert reasons.count("stop") == 1, f"Choice {idx} has {reasons.count('stop')} stops"
         assert reasons[-1] == "stop", f"Choice {idx} last reason is {reasons[-1]}"
-
-
-@pytest.mark.asyncio
-async def test_single_modality_audio_only_one_stop():
-    """Audio-only streaming: the audio chunk carries finish_reason='stop'."""
-    serving_chat = build_serving_chat()
-    request = make_request(modalities=["audio"])
-
-    async def result_generator():
-        yield _make_audio_omni_output()
-
-    raw_lines = await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=request,
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=MagicMock(),
-            request_metadata=MagicMock(),
-        )
-    )
-
-    chunks = parse_sse_chunks(raw_lines)
-    finish_reasons = [ch["finish_reason"] for c in chunks for ch in c.get("choices", [])]
-
-    assert finish_reasons.count("stop") == 1
-    assert finish_reasons[-1] == "stop"
 
 
 @pytest.mark.parametrize(
@@ -267,17 +208,7 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     async def result_generator():
         yield _make_audio_omni_output(stage_id=2, replica_id=output_replica_id, audio_samples=2400)
 
-    await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=request,
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=MagicMock(),
-            request_metadata=MagicMock(),
-        )
-    )
+    await _collect_chat_lines(serving_chat, request, result_generator())
 
     if pool_lookup:
         serving_chat.engine_client.engine.stage_pools[2].get_bound_replica_id.assert_called_once_with("internal-req")
@@ -287,78 +218,6 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     assert first_packet_calls[0]["replica_id"] == expected_replica_id
     assert finalize_calls[0]["stage_id"] == 2
     assert finalize_calls[0]["replica_id"] == expected_replica_id
-
-
-# ---------------------------------------------------------------------------
-# Tests: fallback stop chunk when declared modality is not produced
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_declared_modality_not_produced_emits_fallback_stop():
-    """If request.modalities declares ["text","audio"] but engine only produces
-    text, a fallback stop chunk is emitted at stream end."""
-    serving_chat = build_serving_chat()
-    request = make_request(modalities=["text", "audio"])
-
-    async def result_generator():
-        # Engine only produces text, no audio output at all
-        yield make_text_omni_output(text="hi", token_ids=[10], finish_reason=None)
-        yield make_text_omni_output(text="!", token_ids=[11], finish_reason="stop")
-
-    raw_lines = await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=request,
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=MagicMock(),
-            request_metadata=MagicMock(),
-        )
-    )
-
-    chunks = parse_sse_chunks(raw_lines)
-    finish_reasons = [ch["finish_reason"] for c in chunks for ch in c.get("choices", [])]
-
-    # Text finish is suppressed (audio not seen yet), but fallback stop
-    # chunk must appear at end.
-    assert finish_reasons.count("stop") == 1, f"Expected 1 stop, got {finish_reasons}"
-    assert finish_reasons[-1] == "stop"
-
-
-@pytest.mark.asyncio
-async def test_declared_modality_not_produced_text_finish_suppressed():
-    """When text finishes but audio (declared in modalities) never appears,
-    the text finish chunk has finish_reason=null (suppressed)."""
-    serving_chat = build_serving_chat()
-    request = make_request(modalities=["text", "audio"])
-
-    async def result_generator():
-        yield make_text_omni_output(text="hi", token_ids=[10], finish_reason=None)
-        yield make_text_omni_output(text="!", token_ids=[11], finish_reason="stop")
-        # No audio output — stream ends
-
-    raw_lines = await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=request,
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=MagicMock(),
-            request_metadata=MagicMock(),
-        )
-    )
-
-    chunks = parse_sse_chunks(raw_lines)
-
-    # Find the text finish chunk (content "!")
-    for c in chunks:
-        for ch in c.get("choices", []):
-            if c.get("modality") == "text" and ch.get("delta", {}).get("content") == "!":
-                # Text finish should be suppressed because audio hasn't appeared
-                assert ch["finish_reason"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -419,17 +278,7 @@ async def test_streaming_wav_header_is_only_in_first_chunk(choice_order, empty_a
                 for result in batch:
                     yield result
 
-    raw_lines = await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=request,
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=mocker.MagicMock(),
-            request_metadata=mocker.MagicMock(),
-        )
-    )
+    raw_lines = await _collect_chat_lines(serving_chat, request, result_generator())
 
     chunks = parse_sse_chunks(raw_lines)
     per_choice: dict[int, list[bytes]] = {}
@@ -490,17 +339,7 @@ async def test_audio_chunk_without_waveform_keeps_stream_alive(mocker):
         yield make_text_omni_output(text="!", token_ids=[11], finish_reason="stop")
         yield empty_audio
 
-    raw_lines = await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=request,
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=mocker.MagicMock(),
-            request_metadata=mocker.MagicMock(),
-        )
-    )
+    raw_lines = await _collect_chat_lines(serving_chat, request, result_generator())
 
     observe.assert_not_called()
     assert state.first_audio_ts is None
@@ -530,17 +369,7 @@ async def test_audio_choice_error_response_is_not_iterated_as_choices(mocker):
         yield make_text_omni_output(text="hi", token_ids=[10], finish_reason="stop")
         yield _make_audio_omni_output()
 
-    raw_lines = await collect_stream(
-        serving_chat.chat_completion_stream_generator(
-            request=request,
-            result_generator=result_generator(),
-            request_id="test-req",
-            model_name="test-model",
-            conversation=[],
-            tokenizer=mocker.MagicMock(),
-            request_metadata=mocker.MagicMock(),
-        )
-    )
+    raw_lines = await _collect_chat_lines(serving_chat, request, result_generator())
 
     assert isinstance(serving_chat._create_error_response("boom"), ErrorResponse)
     assert not any("AttributeError" in line for line in raw_lines)
