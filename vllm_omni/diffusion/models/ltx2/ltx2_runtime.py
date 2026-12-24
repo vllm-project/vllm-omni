@@ -871,21 +871,12 @@ class LTXRuntime(
         ts: torch.Tensor,
         forward_ctx: LTXForwardContext,
         denoise_ctx: LTXDenoiseContext,
-        *,
-        video_token_count: int,
-        audio_token_count: int,
     ) -> dict[str, torch.Tensor]:
         del forward_ctx, denoise_ctx
-        # Keep unconditioned timesteps 1-D (B,) so time_embed and AdaLN
-        # broadcast (B, 1, C) rather than materializing per-token (B, T, C)
-        # modulation tables. The SP split hook leaves 1-D timesteps replicated,
-        # while conditioned I2V overrides `timestep` with the 2-D masked tensor.
-        return self.guidance_executor.timestep_kwargs(
-            ts,
-            video_token_count,
-            audio_token_count,
-            expand_for_sequence_parallel=False,
-        )
+        # Keep timesteps (B,) so AdaLN broadcasts (B, 1, C) instead of
+        # materializing (B, T, C). The SP hook's one-time "Skipping split"
+        # warning is expected: only conditioned I2V supplies a 2-D video timestep.
+        return self.guidance_executor.timestep_kwargs(ts)
 
     def _video_guidance_model_sigma(
         self,

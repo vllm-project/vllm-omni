@@ -531,13 +531,13 @@ def test_ltx_gated_attention_uses_tp_sharded_projection(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("is_per_token", "expected_sharded"),
+    "is_per_token",
     [
-        pytest.param(False, False, id="1d_per_batch_unsplit"),
-        pytest.param(True, True, id="2d_per_token_sharded"),
+        pytest.param(False, id="1d_per_batch_unsplit"),
+        pytest.param(True, id="2d_per_token_sharded"),
     ],
 )
-def test_ltx_sp_plan_timestep_sharding(monkeypatch, is_per_token, expected_sharded):
+def test_ltx_sp_plan_timestep_sharding(monkeypatch, is_per_token):
     from vllm_omni.diffusion.hooks import sequence_parallel
 
     shards: list[tuple[tuple[int, ...], int]] = []
@@ -561,7 +561,6 @@ def test_ltx_sp_plan_timestep_sharding(monkeypatch, is_per_token, expected_shard
     else:
         per_token = per_batch.reshape(2, 1).expand(2, 16).contiguous()
         out = hook._prepare_sp_input(per_token, plan["timestep"])
-        assert expected_sharded
         assert out.shape == (2, 8)
         assert shards == [((2, 16), 1)]
 

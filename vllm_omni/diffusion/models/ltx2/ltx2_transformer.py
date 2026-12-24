@@ -1614,9 +1614,8 @@ class LTX2VideoTransformer3DModel(nn.Module):
                 # prompt streams remain replicated on every SP rank.
                 "hidden_states": SequenceParallelInput(split_dim=1, expected_dims=3, split_output=False),
                 "keyframes_mask": SequenceParallelInput(split_dim=1, expected_dims=3, split_output=False),
-                # Keep per-token video timestep embeddings aligned with the
-                # video latent shard. LTX guidance supplies a separate,
-                # replicated audio_timestep under SP.
+                # Leave (B,) timesteps replicated. Shard (B, T) video timesteps
+                # (e.g. masked I2V) with the video latents. Audio stays replicated.
                 "timestep": SequenceParallelInput(split_dim=1, expected_dims=2, split_output=False),
             },
             "rope": {
@@ -1950,7 +1949,7 @@ class LTX2VideoTransformer3DModel(nn.Module):
             audio_encoder_hidden_states (`torch.Tensor`):
                 Input audio text embeddings of shape `(batch_size, text_seq_len, self.config.caption_channels)`.
             timestep (`torch.Tensor`):
-                Input timestep of shape `(batch_size, num_video_tokens)`. These should already be scaled by
+                Input timestep of shape `(batch_size,)` or `(batch_size, num_video_tokens)`, already scaled by
                 `self.config.timestep_scale_multiplier`.
             audio_timestep (`torch.Tensor`, *optional*):
                 Input timestep of shape `(batch_size,)` or `(batch_size, num_audio_tokens)` for audio modulation

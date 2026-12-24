@@ -239,13 +239,7 @@ class TestLTXImageToVideoForwardStages:
             conditioning_mask_for_model=torch.tensor([[1.0, 0.0], [0.0, 1.0]]),
         )
 
-        kwargs = pipe._denoise_timestep_kwargs(
-            ts,
-            SimpleNamespace(guidance_parallel_ready=False),
-            denoise_ctx,
-            video_token_count=2,
-            audio_token_count=3,
-        )
+        kwargs = pipe._denoise_timestep_kwargs(ts, SimpleNamespace(guidance_parallel_ready=False), denoise_ctx)
 
         torch.testing.assert_close(kwargs["timestep"], torch.tensor([[0.0, 2.0], [4.0, 0.0]]))
         assert kwargs["audio_timestep"] is ts

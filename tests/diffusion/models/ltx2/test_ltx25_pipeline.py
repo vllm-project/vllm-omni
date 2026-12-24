@@ -69,14 +69,7 @@ def test_ltx_denoise_timestep_kwargs_keeps_unconditioned_per_batch(model_version
     pipe.od_config = SimpleNamespace(parallel_config=SimpleNamespace(sequence_parallel_size=1))
     ts = torch.tensor([750.0, 500.0])
 
-    kwargs = LTXRuntime._denoise_timestep_kwargs(
-        pipe,
-        ts,
-        SimpleNamespace(),
-        SimpleNamespace(),
-        video_token_count=4,
-        audio_token_count=3,
-    )
+    kwargs = pipe._denoise_timestep_kwargs(ts, SimpleNamespace(), SimpleNamespace(conditioning_mask=None))
 
     assert kwargs["timestep"] is ts
     assert kwargs["audio_timestep"] is ts
