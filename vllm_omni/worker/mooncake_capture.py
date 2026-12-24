@@ -26,12 +26,12 @@ if TYPE_CHECKING:
     from vllm_omni.distributed.kv_transfer.mooncake.connector import OmniMooncakeStoreConnector
     from vllm_omni.outputs import OmniModelRunnerOutput
     from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
-    from vllm_omni.worker.prefix_cache import MRv2PrefixCacheMixin
+    from vllm_omni.worker.prefix_cache import StageOutputPrefixCacheMixin
 
 OutputFinalizer = Callable[["OmniModelRunnerOutput"], "OmniModelRunnerOutput"]
 
 
-def bind_mooncake_prefix_cache(runner: MRv2PrefixCacheMixin) -> None:
+def bind_mooncake_prefix_cache(runner: StageOutputPrefixCacheMixin) -> None:
     """Bind promotion after both the native connector and local pool exist."""
     connector = cast("OmniMooncakeStoreConnector", runner.kv_connector.kv_connector)
     if runner.omni_prefix_cache is None:

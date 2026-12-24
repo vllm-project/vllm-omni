@@ -78,10 +78,10 @@ def test_v2_load_model_calls_ensure_after_publish(monkeypatch):
     monkeypatch.setattr(OmniGPUModelRunner, "_configure_cudagraph_output_contract", lambda self: None)
     monkeypatch.setattr(OmniGPUModelRunner, "_publish_shared_backbone_if_configured", lambda self: None)
 
-    # ``super().load_model`` resolves to MRv2PrefixCacheMixin first; stub that
+    # ``super().load_model`` resolves to StageOutputPrefixCacheMixin first; stub that
     # entry so we don't need the full upstream load path.
     parent = next(cls for cls in OmniGPUModelRunner.__mro__[1:] if "load_model" in vars(cls))
-    assert parent.__name__ == "MRv2PrefixCacheMixin", parent
+    assert parent.__name__ == "StageOutputPrefixCacheMixin", parent
     monkeypatch.setattr(parent, "load_model", _super_load)
 
     with patch(

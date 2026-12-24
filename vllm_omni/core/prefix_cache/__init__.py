@@ -31,10 +31,12 @@ from vllm_omni.core.prefix_cache.adapter import (
 from vllm_omni.core.prefix_cache.block_pool import PrefixBlockPool
 from vllm_omni.core.prefix_cache.controller import OmniPrefixCacheController
 from vllm_omni.core.prefix_cache.group_view import (
+    BlockLedgerGroupView,
     MRv2FullAttentionGroupView,
     check_mrv2_prefix_cache_layout,
     check_prefix_cache_kv_groups,
     check_prefix_cache_kv_transfer,
+    check_prefix_cache_layout,
     stage_prefix_cache_config,
 )
 from vllm_omni.core.prefix_cache.interface import (
@@ -50,7 +52,9 @@ from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 
 __all__ = [
     "HIDDEN_KEY",
+    "BlockLedgerGroupView",
     "MRv2FullAttentionGroupView",
+    "check_mrv2_prefix_cache_layout",
     "ModelCachePolicy",
     "OmniPrefixCacheController",
     "OmniPrefixCacheManager",
@@ -67,7 +71,7 @@ __all__ = [
     "PrefixBlockPool",
     "PrefixCacheConfig",
     "WriteSchedule",
-    "check_mrv2_prefix_cache_layout",
+    "check_prefix_cache_layout",
     "check_prefix_cache_kv_groups",
     "check_prefix_cache_kv_transfer",
     "stage_prefix_cache_config",
