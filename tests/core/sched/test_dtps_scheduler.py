@@ -829,7 +829,6 @@ def _make_finish_hook_scheduler(
     sched.finished_req_ids_dict = None
     sched._new_prompt_len_snapshot = {}
     sched.num_spec_tokens = 0
-    sched.chunk_transfer_adapter = None
     sched._should_transfer_kv_for_request = lambda request_id: kv_transfer
     sched._free_blocks = MagicMock()
     sched._dtps = dtps
