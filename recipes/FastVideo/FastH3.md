@@ -110,9 +110,10 @@ Model-level CPU offload uses the ordinary checkpoint loader, completes FastH3
 fusion and validation, and only then installs the offloader. Layer-mode and
 submodule configurations, including `--enable-layerwise-offload`,
 `--enable-distributed-layerwise-offload`, and `--enable-submodule-offload`,
-continue to fail fast because their loading paths can bypass the fusion. VSA
-plus model-level CPU offload is also rejected until that combination receives
-its own device-level validation.
+continue to fail fast: distributed-layerwise and submodule host-weight paths
+can bypass the fusion during loading, while plain layerwise offload remains
+unvalidated with FastH3. VSA plus model-level CPU offload is also rejected
+until that combination receives its own device-level validation.
 
 When model-level CPU offload loads the base parameters on CPU, FastH3 computes
 each delta on the accelerator and copies the fused result back to the CPU

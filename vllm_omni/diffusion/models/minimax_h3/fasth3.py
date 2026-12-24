@@ -639,10 +639,11 @@ class FastH3WeightFusion(MiniMaxH3WeightFusion):
             OffloadStrategy.DISTRIBUTED_LAYER_WISE,
             OffloadStrategy.SUBMODULE,
         ):
-            # Layerwise and submodule host-weight paths can install the
-            # transformer without going through load_weights(), which is where
-            # the fusion and its completeness check live. Dense model-level CPU
-            # offload is installed only after ordinary loading and is compatible.
+            # Distributed-layerwise and submodule host-weight paths can install
+            # the transformer without going through load_weights(), where the
+            # fusion and its completeness check live, and plain layerwise
+            # offload remains unvalidated with FastH3. Dense model-level CPU
+            # offload installs only after ordinary loading and is compatible.
             remedy = (
                 "Serve VSA without offload."
                 if self.requires_vsa

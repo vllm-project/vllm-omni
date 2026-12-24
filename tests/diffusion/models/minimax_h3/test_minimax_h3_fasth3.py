@@ -529,8 +529,8 @@ def test_layerwise_offload_is_refused_because_it_bypasses_the_fusion(offload_con
     else:
         fusion = _fusion(tmp_path)
 
-    # Layerwise host-weight paths can install the transformer without
-    # load_weights(), so the fusion and its completeness check would be skipped.
+    # Distributed-layerwise and submodule host-weight paths can bypass
+    # load_weights(), while plain layerwise offload remains unvalidated.
     with pytest.raises(ValueError, match="cannot be combined with") as exc_info:
         fusion.check_serving_contract(
             partition="fl2va",
