@@ -43,7 +43,7 @@ PERSONAPLEX_PIPELINE = PipelineConfig(
             stage_id=0,
             model_stage="personaplex",
             execution_type=StageExecutionType.LLM_AR,
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
             input_sources=(),
             owns_tokenizer=True,
             # The per-frame text token reaches the API server: Live sessions
@@ -82,8 +82,8 @@ PERSONAPLEX_PIPELINE = PipelineConfig(
             # built by lead.
             sync_process_input_func=f"{_PROC}.talker2code2wav_token_only",
             sampling_constraints={"detokenize": True},
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             requires_full_payload_input=True,
         ),
     ),

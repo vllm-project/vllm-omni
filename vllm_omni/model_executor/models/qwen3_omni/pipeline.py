@@ -56,8 +56,8 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
             # Duplex commits each utterance as a fresh request, so the turn-mode
             # native data plane also serves duplex. Resumable DFlash speech
             # acknowledges each segment before publishing to that plane.
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             supports_resumable_speech=True,
             sampling_constraints={"detokenize": True},
         ),
@@ -73,8 +73,8 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
             async_chunk_process_next_stage_input_func=(f"{_PROC}.talker2code2wav_async_chunk"),
             first_frame_connector_spec_func=f"{_CODEC}.resolve_first_frame_connector_spec",
             first_frame_finalize_func=f"{_CODEC}.finalize_first_frame_decoder",
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             supports_resumable_speech=True,
             sampling_constraints={
                 "detokenize": False,
@@ -97,8 +97,8 @@ QWEN3_OMNI_PIPELINE = PipelineConfig(
             final_output_type="audio",
             hf_config_name="thinker_config",
             engine_output_type="audio",
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             supports_resumable_speech=True,
             sampling_constraints={"detokenize": True},
             requires_full_payload_input=True,

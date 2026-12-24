@@ -29,7 +29,7 @@ def construct_scheduler(monkeypatch):
 def _config(*, native=True, stateful=True, tp=1, pp=1, extras=None, capacity=128):
     return SimpleNamespace(
         model_config=SimpleNamespace(
-            supports_native_mrv2_data_plane=native,
+            supports_native_data_plane=native,
             retains_state_across_chunks=stateful,
             async_chunk=True,
             stage_id=1,

@@ -593,7 +593,7 @@ def _starts_with_tool_call(transfer_manager: Any, request: OmniEngineCoreRequest
         and len(ids) > 0
         and ids[0] == TOOL_CALL_START_TOKEN_ID
         and not getattr(request, "resumable", False)
-        and getattr(getattr(transfer_manager, "model_config", None), "supports_native_mrv2_data_plane", False)
+        and getattr(getattr(transfer_manager, "model_config", None), "supports_native_data_plane", False)
     )
 
 

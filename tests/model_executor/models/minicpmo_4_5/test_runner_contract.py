@@ -129,18 +129,24 @@ def test_required_members_covers_the_protocol():
     assert declared - {"supports_multi_frame_decode"} == set(_REQUIRED_MULTI_FRAME_MEMBERS)
 
 
+def test_kstep_hooks_are_only_required_for_the_kstep_loop():
+    assert supports_multi_frame_decode(_Model())
+    with pytest.raises(TypeError, match="prepare_kstep_inputs"):
+        supports_multi_frame_decode(_Model(), require_kstep_hooks=True)
+    with pytest.raises(TypeError, match="prepare_kstep_inputs"):
+        supports_multi_frame_decode(_Model(), mrv2=True)
+
+
 def test_required_mrv2_members_cover_the_protocol():
     from vllm_omni.model_executor.models.interfaces import (
-        _REQUIRED_MRV2_MULTI_FRAME_MEMBERS,
-        SupportsMRv2MultiFrameDecode,
+        _REQUIRED_KSTEP_MEMBERS,
+        SupportsKStepDecode,
     )
 
     declared = {
-        name
-        for name in (*vars(SupportsMRv2MultiFrameDecode), *SupportsMRv2MultiFrameDecode.__annotations__)
-        if not name.startswith("_")
+        name for name in (*vars(SupportsKStepDecode), *SupportsKStepDecode.__annotations__) if not name.startswith("_")
     }
-    assert declared == set(_REQUIRED_MRV2_MULTI_FRAME_MEMBERS)
+    assert declared == set(_REQUIRED_KSTEP_MEMBERS)
 
 
 def test_flag_on_without_members_raises_and_names_them():

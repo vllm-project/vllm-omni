@@ -24,7 +24,7 @@ MOSS_TTS_NANO_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=0,
             model_stage="moss_tts_nano",
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
             execution_type=StageExecutionType.LLM_AR,
             input_sources=(),
             final_output=True,

@@ -62,7 +62,7 @@ requests.
 - Python: `>=3.11,<3.14`, as declared by the current project
 - vLLM: `0.34.0`, the version the current checkout requires. vLLM-Omni now runs
   every LLM stage on Model Runner V2, and both stages of this pipeline declare
-  `supports_native_mrv2_data_plane`.
+  `supports_native_data_plane`.
 - vLLM-Omni: install or load the current checkout rather than pinning the
   original qualification commit
 

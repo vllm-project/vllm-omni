@@ -96,7 +96,7 @@ def test_packaged_deploy_config_merges_two_stage_pipeline() -> None:
     assert stages[0].yaml_extras["output_connectors"] == {"to_stage_1": "confucius4_tts_shm"}
     assert stages[1].yaml_extras["input_connectors"] == {"from_stage_0": "confucius4_tts_shm"}
     assert "dtype" not in stages[0].yaml_engine_args
-    assert all(stage.yaml_engine_args["supports_native_mrv2_data_plane"] for stage in stages)
+    assert all(stage.yaml_engine_args["supports_native_data_plane"] for stage in stages)
     assert stages[1].yaml_engine_args["dtype"] == "float32"
     assert stages[0].yaml_extras["default_sampling_params"]["max_tokens"] == 1518
 

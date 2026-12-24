@@ -35,7 +35,7 @@ CHATTERBOX_ORIGINAL_PIPELINE = PipelineConfig(
             owns_tokenizer=True,
             engine_output_type="latent",
             async_chunk_process_next_stage_input_func=f"{_PROC}.chatterbox.t3_to_s3gen_async_chunk",
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
             scheduler_cls="vllm_omni.core.sched.omni_cfg_ar_scheduler.OmniCFGARScheduler",
             prompt_transform_func=f"{_PROC}.chatterbox.prepare_original_prompt",
             prompt_expand_func=f"{_PROC}.chatterbox.expand_original_cfg_prompts",
@@ -55,7 +55,7 @@ CHATTERBOX_ORIGINAL_PIPELINE = PipelineConfig(
             engine_output_type="audio",
             retains_state_across_chunks=True,
             sync_process_input_func=f"{_PROC}.chatterbox.t3_to_s3gen",
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
         ),
     ),
 )

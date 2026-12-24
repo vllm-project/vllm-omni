@@ -178,8 +178,8 @@ class OmniModelConfig(ModelConfig):
     supports_running_prefix_cache_reset: bool = True
     recompute_preemption: Literal["allow", "fail"] = "allow"
     use_v2_model_runner: bool = True
-    supports_native_mrv2_data_plane: bool = False
-    supports_duplex_mrv2: bool = False
+    supports_native_data_plane: bool = False
+    supports_duplex: bool = False
     duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False

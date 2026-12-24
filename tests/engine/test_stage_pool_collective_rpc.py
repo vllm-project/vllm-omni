@@ -210,7 +210,7 @@ def test_release_request_resources_runs_on_native_mrv2_data_plane_without_async_
                 model_config=SimpleNamespace(
                     async_chunk=False,
                     use_v2_model_runner=True,
-                    supports_native_mrv2_data_plane=True,
+                    supports_native_data_plane=True,
                 )
             ),
         )
