@@ -21,7 +21,6 @@
     const semanticHint = hint + ' --semantic-vad also needs Smart Turn ONNX in the backend cache or at duplex_session.semantic_vad_model_path.';
     return {
     title: 'AURA Realtime',
-    eyebrow: semantic ? 'Semantic VAD duplex' : vad ? 'Server VAD duplex' : 'Push-to-talk duplex',
     policy: semantic ? 'Speak and pause • semantic commit' : vad ? 'Speak and pause • server commits' : 'Hold to talk • release to commit',
     description: semantic
       ? 'Pause to send your turn; speak again to interrupt. Complete turns wait about 1.2 s before the semantic check; incomplete turns may wait up to 4 s. Between utterances the camera still submits, so the model can speak first (same vision-follow as PTT, video-only so it does not fight VAD). Requires Silero and the pre-downloaded Smart Turn artifact.'
@@ -31,8 +30,6 @@
     waiting: vad ? 'Waiting for you' : 'Ready',
     camera: true,
     cameraMaxDimension: 448,
-    // Display only. Shared CSS puts .camera-preview-large on its own row.
-    // Other profiles keep the 96×72 preview in index.html.
     cameraPreviewLarge: true,
     playbackAck: true,
     clientCommit: false,

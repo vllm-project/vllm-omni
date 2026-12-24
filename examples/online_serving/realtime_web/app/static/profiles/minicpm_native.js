@@ -2,7 +2,7 @@
   'use strict';
   const profiles = root.OmniRealtimeProfiles;
   profiles['minicpm-native'] = () => ({
-    title: 'MiniCPM-o 4.5 Voice', eyebrow: 'Experimental full-duplex runtime',
+    title: 'MiniCPM-o 4.5 Voice',
     policy: 'Model-controlled listen / speak',
     description: 'Speak naturally. The model can listen and speak at the same time. Camera frames are sent with your audio.',
     waiting: 'Listening', camera: true, playbackAck: true, clientCommit: false,

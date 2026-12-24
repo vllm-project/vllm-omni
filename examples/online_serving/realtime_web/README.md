@@ -4,6 +4,17 @@ One browser shell provides microphone capture, speaker playback, a level meter,
 conversation text, and an event log. Model profiles own the wire protocol.
 This implements [RFC #7222](https://github.com/vllm-project/vllm-omni/issues/7222).
 
+Select **Start call** to connect. The toolbar shows the controls available for
+the selected profile. Open **Transcript** for conversation text or **Settings**
+for the turn policy, supported prompt controls, and event log. The header
+also provides a light/dark theme toggle.
+Select **End session** or leave the page to end the call and release local media.
+
+Select the camera preview to expand it and select it again to return to the
+call view. Call controls remain available over the expanded video. Front and
+rear camera selection is available when the browser exposes multiple cameras
+and supports camera facing selection. Browser capture requires HTTPS or localhost.
+
 | Profile | Turn control | Camera | Playback acknowledgement |
 | --- | --- | --- | --- |
 | `minicpm-native` | Model-controlled listen/speak, continuous audio input | Frames accompany audio | Yes |
@@ -93,13 +104,16 @@ python -m examples.online_serving.realtime_web --profile aura-ptt \
 ```
 
 Add `--vad` or `--semantic-vad` to either UI command. Open the UI, start a
-session, and enable **Camera**. Frames are captured at 2 fps.
+session, and enable **Camera** for push-to-talk. VAD starts the camera
+automatically and requires a frame before sending audio. Frames are captured at 2 fps.
 
 ### Push-to-talk (default)
 
 **Hold to talk** streams `is_speech=true` PCM (with sticky camera frames).
 **Release** sends `input_audio_buffer.commit`. Holding the button stops playback
 in the browser only; the in-flight response is not cancelled on the server.
+The camera switch is disabled while you hold the button. Release it to finish
+the turn before switching between the front and rear cameras.
 
 While the button is up, idle frames are committed once per two frames: a
 frame-only `input_audio_buffer.append` (`video_frames`, `is_speech: false`, no
@@ -138,6 +152,17 @@ python -m examples.online_serving.realtime_web --profile aura-ptt --vad \
 python -m examples.online_serving.realtime_web --profile aura-ptt --semantic-vad \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
 ```
+
+### Camera grounding
+
+Camera grounding overlays with a separate `--ws-backend` require a backend
+that echoes the client commit ID as `event.realtime_event_id` in
+`input_audio_buffer.committed`. For VAD speech, the engine commits the turn
+and returns the last audio append ID as `event.input_event_id`.
+The UI uses the ID to match each reply to the camera that supplied its
+frames. It keeps up to 32 unmatched input IDs. If the backend omits the ID,
+the ID has expired, or the camera has changed, the transcript still appears
+without the boxes.
 
 ## JoyAI: camera observations and spoken replies
 
@@ -333,9 +358,10 @@ python -m examples.online_serving.realtime_web --profile qwen3-turn \
     --backend ws://127.0.0.1:8091 --semantic-vad --port 7863
 ```
 
-Semantic mode uses INT8 Smart Turn on CPU with the `auto` 1200 ms candidate
-pause and 4 s silence limit. Missing Smart Turn artifacts stop the browser
-session with setup guidance; the UI does not silently switch detection modes.
+Qwen3 semantic mode uses INT8 Smart Turn on CPU with the `high` setting.
+It checks after 300 ms of silence and can wait up to 2 s when the turn seems
+incomplete. A pause between clauses can end the turn early. Missing Smart Turn
+artifacts stop the browser session and display setup guidance.
 
 Stop the existing UI process before starting another on the same port, then
 refresh the browser and reconnect. To enable VAD on a default backend, restart

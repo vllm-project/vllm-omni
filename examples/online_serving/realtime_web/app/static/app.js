@@ -9,6 +9,8 @@
   const muteButton = document.getElementById('muteButton');
   const cameraButton = document.getElementById('cameraButton');
   const cameraPreview = document.getElementById('cameraPreview');
+  const cameraSwitchButton = document.getElementById('cameraSwitchButton');
+  const cameraNotice = document.getElementById('cameraNotice');
   const promptPreset = document.getElementById('promptPreset');
   const systemPromptInput = document.getElementById('systemPrompt');
   const connectionState = document.getElementById('connectionState');
@@ -34,42 +36,13 @@
   const PROMPT_PRESETS = profile.presets;
   document.title = profile.title;
   document.getElementById('pageTitle').textContent = profile.title;
-  document.getElementById('pageEyebrow').textContent = profile.eyebrow;
   document.getElementById('profileDescription').textContent = profile.description;
   document.getElementById('policyLabel').textContent = profile.policy;
   cameraButton.hidden = !profile.camera;
   muteButton.hidden = Boolean(profile.videoOnly);
   document.getElementById('microphoneMeter').hidden = Boolean(profile.videoOnly);
-  if (profile.cameraPreviewLarge) {
-    cameraPreview.classList.add('camera-preview-large');
-    // Inline, so a cached stylesheet cannot leave the 96×72 HTML default.
-    cameraPreview.style.width = '100%';
-    cameraPreview.style.height = 'auto';
-    cameraPreview.style.maxHeight = '480px';
-    cameraPreview.style.flex = '0 0 100%';
-    const cameraStage = document.getElementById('cameraStage');
-    if (cameraStage) {
-      cameraStage.style.display = 'block';
-      cameraStage.style.position = 'relative';
-      cameraStage.style.order = '-1';
-      cameraStage.style.flex = '0 0 100%';
-      cameraStage.style.width = '100%';
-    }
-    const highlightLayer = document.getElementById('highlightLayer');
-    if (highlightLayer) {
-      highlightLayer.style.display = 'block';
-      highlightLayer.style.position = 'absolute';
-      highlightLayer.style.inset = '0';
-      highlightLayer.style.pointerEvents = 'none';
-      highlightLayer.style.overflow = 'hidden';
-      highlightLayer.style.zIndex = '2';
-    }
-    const cameraActions = cameraPreview.closest('.call-actions');
-    if (cameraActions) {
-      cameraActions.style.flexWrap = 'wrap';
-      cameraActions.style.gridColumn = '1 / -1';
-    }
-  }
+  if (profile.videoOnly) document.getElementById('welcomeTitle').textContent = 'Start a camera session';
+  cameraPreview.closest('.call-stage').toggleAttribute('data-camera-first', Boolean(profile.cameraPreviewLarge));
   sendTurnButton.hidden = !profile.clientCommit;
   if (profile.cameraObservations) sendTurnButton.textContent = 'Send observation';
   pttButton.hidden = !profile.pushToTalk;
@@ -100,12 +73,19 @@
   let assistantActive = false;
   let captureRate = INPUT_RATE;
   let cameraStream = null;
+  let cameraRequest = 0;
+  let cameraFacing = 'user';
   let cameraTimer = null;
   let cameraPendingFrame = null;
   let cameraLastFrame = null;
   // AURA vision clock only. Other profiles leave this empty and never read it.
   let visionFollowQueue = [];
   let visionTurnLocked = false;
+  const cameraInputGenerations = new Map();
+  const recentCameraTurns = new Map();
+  const MAX_RECENT_CAMERA_TURNS = 32;
+  const responseCameraGenerations = new Map();
+  let speechCameraGeneration = null;
   let userVadActive = false;
   let pendingVadInput = false;
   let ignoreVadStartUntilCleared = false;
@@ -147,6 +127,7 @@
   const transcriptDoneResponses = new Set();
   let connectionReady = false;
   let turnCounter = 0;
+  let starting = null;
   let stopping = null;
   let turnTimeout = null;
 
@@ -330,8 +311,8 @@
     if (display.width < 1 || display.height < 1) return;
     const frameW = cameraPreview.videoWidth || display.width;
     const frameH = cameraPreview.videoHeight || display.height;
-    // The preview is the whole frame (object-fit: contain), same pixels the model sees.
-    const scale = Math.min(display.width / frameW, display.height / frameH);
+    const scaleToFit = window.getComputedStyle(cameraPreview).objectFit === 'cover' ? Math.max : Math.min;
+    const scale = scaleToFit(display.width / frameW, display.height / frameH);
     const drawnW = frameW * scale;
     const drawnH = frameH * scale;
     const drawnLeft = (display.width - drawnW) / 2;
@@ -368,7 +349,10 @@
       const presented = profile.presentAssistantText(turn.value);
       turn.text.textContent = presented.displayText;
       turn.row.hidden = presented.displayText.length === 0;
-      drawVideoHighlights(presented.boxes);
+      const responseId = turn.responseId?.replace(/^item_/, '');
+      if (responseCameraGenerations.get(responseId) === cameraRequest) {
+        drawVideoHighlights(presented.boxes);
+      }
       return;
     }
     turn.text.textContent = turn.value;
@@ -376,7 +360,9 @@
   }
 
   if (typeof profile.presentAssistantText === 'function') {
-    window.addEventListener('resize', () => drawVideoHighlights(videoHighlightBoxes));
+    const redrawHighlights = () => drawVideoHighlights(videoHighlightBoxes);
+    new ResizeObserver(redrawHighlights).observe(cameraPreview);
+    cameraPreview.addEventListener('resize', redrawHighlights);
   }
 
   function ensureTurn(role) {
@@ -399,9 +385,10 @@
     return turn;
   }
 
-  function addTranscript(role, delta) {
+  function addTranscript(role, delta, responseId) {
     if (!delta) return;
     const turn = ensureTurn(role);
+    if (role === 'assistant') turn.responseId = responseId;
     // Deltas are incremental, including a longer one that starts with the
     // previous delta ("哈" then "哈哈"). Cumulative text arrives as text-final.
     turn.value += delta;
@@ -506,6 +493,35 @@
   function queueVisionFrame(frame) {
     visionFollowQueue.push(frame);
     if (visionFollowQueue.length > 2) visionFollowQueue.shift();
+  }
+
+  function rememberCameraGeneration(history, id, generation) {
+    history.set(id, generation);
+    if (history.size > MAX_RECENT_CAMERA_TURNS) history.delete(history.keys().next().value);
+  }
+
+  function trackAuraCameraResponse(event, responseId) {
+    const inputId = event.event?.realtime_event_id ?? event.event?.input_event_id;
+    if (event.type === 'input_audio_buffer.committed' && cameraInputGenerations.has(inputId)) {
+      const generation = cameraInputGenerations.get(inputId);
+      cameraInputGenerations.delete(inputId);
+      const { turn_id: turnId, no_response: noResponse, overlap_deferred: deferred } = event.event;
+      if (noResponse || deferred || !Number.isInteger(turnId)) return;
+      const previous = recentCameraTurns.get(turnId);
+      const sameCamera = previous === undefined || previous === generation;
+      rememberCameraGeneration(recentCameraTurns, turnId, sameCamera ? generation : null);
+      return;
+    }
+    if (event.type === 'error') {
+      cameraInputGenerations.delete(event.error?.event_id);
+      return;
+    }
+    const turnId = event.metadata?.vllm_omni?.model_turn_id;
+    if (responseId && recentCameraTurns.has(turnId) && !responseCameraGenerations.has(responseId)) {
+      responseCameraGenerations.set(responseId, recentCameraTurns.get(turnId));
+      const turn = assistantRowByResponse.get(responseId);
+      if (turn) showTurnText(turn, 'assistant');
+    }
   }
 
   function commitVisionFollow() {
@@ -631,9 +647,20 @@
     const appendEvent = profile.pushToTalk
       ? profile.append(int16ToBase64(pcm), frame, { isSpeech: true })
       : profile.append(int16ToBase64(pcm), frame);
+    if (profile.pushToTalk) {
+      pttUploadedInput = true;
+      if (profile.visionFollowWhileSpeaking && appendEvent.video_frames?.length) {
+        speechCameraGeneration = cameraRequest;
+      }
+    } else if (appendEvent.is_speech !== false && appendEvent.audio) {
+      pendingVadInput = true;
+      // VAD commits on the server and echoes the last audio append ID.
+      if (profile.visionFollowWhileSpeaking && appendEvent.video_frames?.length) {
+        appendEvent.event_id = `web-audio-${++commitCounter}`;
+        rememberCameraGeneration(cameraInputGenerations, appendEvent.event_id, cameraRequest);
+      }
+    }
     socket.send(JSON.stringify(appendEvent));
-    if (profile.pushToTalk) pttUploadedInput = true;
-    else if (appendEvent.is_speech !== false && appendEvent.audio) pendingVadInput = true;
   }
 
   function submitObservation(frame) {
@@ -655,6 +682,10 @@
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
     for (const event of profile.commitMessages(opts)) {
       assignCommitEventId(event);
+      if (profile.visionFollowWhileSpeaking && event.type === 'input_audio_buffer.commit') {
+        const generation = opts?.visionFollow ? cameraRequest : speechCameraGeneration;
+        rememberCameraGeneration(cameraInputGenerations, event.event_id, generation);
+      }
       socket.send(JSON.stringify(event));
     }
   }
@@ -683,10 +714,11 @@
     if (!profile.pushToTalk || !running || pttHeld === held) return;
     if (held) {
       pttHeld = true;
+      if (profile.visionFollowWhileSpeaking) updateCameraSwitchButton();
       pttUploadedInput = false;
+      speechCameraGeneration = null;
       if (!profile.cameraObservations) suppressLocalPlayback();
       pttButton.classList.toggle('is-active', true);
-      pttButton.textContent = 'Release to send';
       setModel('Talking');
       appendLog('PTT down');
       return;
@@ -706,8 +738,8 @@
       visionFollowQueue = [];
     }
     pttHeld = false;
+    if (profile.visionFollowWhileSpeaking) updateCameraSwitchButton();
     pttButton.classList.toggle('is-active', false);
-    pttButton.textContent = 'Hold to talk';
     setModel(profile.waiting);
     appendLog(committed ? 'PTT up · commit' : 'PTT up · no input');
   }
@@ -840,7 +872,7 @@
       return;
     }
     if (action.kind === 'text') {
-      addTranscript(action.role, action.text);
+      addTranscript(action.role, action.text, responseId);
       if (action.role === 'assistant' && transcriptId && liveAssistantTurn) {
         assistantRowByResponse.set(transcriptId, liveAssistantTurn);
       }
@@ -849,6 +881,7 @@
     if (profile.deduplicateTranscript && action.role === 'assistant') {
       if (action.text) {
         const turn = ensureTurn('assistant');
+        turn.responseId = responseId;
         turn.value = action.text;
         showTurnText(turn, 'assistant');
         if (transcriptId) assistantRowByResponse.set(transcriptId, turn);
@@ -860,6 +893,7 @@
     appendEventLog(event);
     const responseId = action.responseId || responseIdOf(event);
     if (responseId && interruptedResponses.has(responseId) && action.kind !== 'interrupt') return;
+    if (profile.visionFollowWhileSpeaking) trackAuraCameraResponse(event, responseId);
     switch (action.kind) {
       case 'connected':
         setConnection('Connected', 'online');
@@ -958,6 +992,7 @@
         if (!pendingCommits.size) clearTimeout(turnTimeout);
         responseComplete = true;
         finishTranscript('assistant');
+        responseCameraGenerations.delete(responseId);
         // Hold vision-follow until the tool follow-up answers, or a camera
         // commit can preempt it. Say so out loud: this turn has no speech of its own.
         if (action.toolCall) announceToolWait(action.toolCall);
@@ -993,10 +1028,11 @@
     }
   }
 
-  async function openPlayback() {
+  async function openPlayback(signal) {
     playbackContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: OUTPUT_RATE });
     playbackRate = playbackContext.sampleRate;
     await playbackContext.audioWorklet.addModule(staticAssetUrl('static/playback_worklet.js'));
+    signal.throwIfAborted();
     playbackNode = new AudioWorkletNode(playbackContext, 'fullduplex-pcm-playback');
     const currentPlaybackNode = playbackNode;
     playbackNode.port.onmessage = (message) => {
@@ -1016,8 +1052,8 @@
     await playbackContext.resume();
   }
 
-  async function openCapture() {
-    mediaStream = await navigator.mediaDevices.getUserMedia({
+  async function openCapture(signal) {
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
         echoCancellation: true,
@@ -1026,6 +1062,11 @@
         sampleRate: { ideal: profile.inputSampleRate || INPUT_RATE },
       },
     });
+    if (signal.aborted) {
+      for (const track of stream.getTracks()) track.stop();
+      signal.throwIfAborted();
+    }
+    mediaStream = stream;
     try {
       captureContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: profile.inputSampleRate || INPUT_RATE });
     } catch (_error) {
@@ -1033,6 +1074,7 @@
     }
     captureRate = captureContext.sampleRate;
     await captureContext.audioWorklet.addModule(staticAssetUrl('static/pcm_worklet.js'));
+    signal.throwIfAborted();
     const source = captureContext.createMediaStreamSource(mediaStream);
     captureNode = new AudioWorkletNode(captureContext, 'fullduplex-pcm-capture');
     captureNode.port.onmessage = (message) => {
@@ -1065,7 +1107,8 @@
     });
   }
 
-  function openSocket() {
+  function openSocket(signal) {
+    signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const url = realtimeUrl();
       const current = new WebSocket(url);
@@ -1075,16 +1118,27 @@
       let settled = false;
       const timer = window.setTimeout(() => {
         if (settled) return;
-        settled = true;
         current.onclose = null;
         current.close();
-        reject(new Error(`Session handshake timed out. ${profile.connectionHint}`));
+        rejectOnce(`Session handshake timed out. ${profile.connectionHint}`);
       }, 15000);
-      const rejectOnce = (message) => {
+      const finishHandshake = () => {
+        settled = true;
         clearTimeout(timer);
-        if (!settled) { settled = true; reject(new Error(message)); }
+        signal?.removeEventListener('abort', abortHandshake);
       };
+      const abortHandshake = () => {
+        finishHandshake();
+        reject(signal.reason);
+      };
+      const rejectOnce = (message) => {
+        if (settled) return;
+        finishHandshake();
+        reject(new Error(message));
+      };
+      signal?.addEventListener('abort', abortHandshake, { once: true });
       current.onopen = () => {
+        if (socket !== current) return;
         const instructions = systemPromptInput.value.trim();
         for (const event of profile.initialMessages(config, instructions)) current.send(JSON.stringify(event));
         appendLog(`websocket open  ${url}`);
@@ -1112,8 +1166,7 @@
           return;
         }
         if (event.type === profile.readyEvent && !settled) {
-          clearTimeout(timer);
-          settled = true;
+          finishHandshake();
           connectionReady = true;
           runtimeDetail.textContent = `${captureRate} Hz capture / ${playbackRate} Hz playback`;
           resolve();
@@ -1150,7 +1203,10 @@
   }
 
   async function startSession() {
-    if (running) return;
+    if (running || starting || stopping) return;
+    const attempt = new AbortController();
+    const { signal } = attempt;
+    starting = attempt;
     callButton.disabled = true;
     setConnection('Connecting', 'connecting');
     runtimeDetail.textContent = profile.videoOnly ? 'Connecting to the server' : 'Requesting microphone access';
@@ -1159,16 +1215,19 @@
       audioChain = Promise.resolve();
       interruptedResponses.clear();
       pendingEvents.clear();
-      await openPlayback();
+      await openPlayback(signal);
+      signal.throwIfAborted();
       if (profile.autoCamera) {
         runtimeDetail.textContent = 'Requesting camera access';
         await startCamera();
+        signal.throwIfAborted();
         if (profile.requireVideoFrames && !cameraLastFrame && !cameraPendingFrame) {
           throw new Error('This profile needs a camera frame before audio can be sent.');
         }
       }
-      if (!profile.videoOnly) await openCapture();
-      await openSocket();
+      if (!profile.videoOnly) await openCapture(signal);
+      await openSocket(signal);
+      signal.throwIfAborted();
       running = true;
       muted = false;
       inputSamplesSent = 0;
@@ -1192,27 +1251,42 @@
       setModel(profile.waiting);
       appendLog('session started');
     } catch (error) {
+      if (signal.aborted) return;
       appendLog(`start failed: ${error.message || error}`, true);
       await stopSession({ terminal: false });
       setConnection('Error', 'error');
       runtimeDetail.textContent = String(error.message || error);
     } finally {
-      callButton.disabled = false;
+      if (starting === attempt) {
+        starting = null;
+        callButton.disabled = false;
+      }
     }
   }
 
-  async function startCamera() {
-    if (!profile.camera || cameraStream) return;
-    cameraStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-    cameraPreview.srcObject = cameraStream;
+  function cameraRequestIsCurrent(request) {
+    return request === cameraRequest && (running || Boolean(starting));
+  }
+
+  async function openCameraStream(video, request, preferredFacing) {
+    const stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+    if (!cameraRequestIsCurrent(request)) {
+      for (const track of stream.getTracks()) track.stop();
+      return false;
+    }
+    cameraStream = stream;
+    const facing = stream.getVideoTracks()[0]?.getSettings?.().facingMode;
+    cameraFacing = facing === 'user' || facing === 'environment' ? facing : preferredFacing;
+    cameraPreview.srcObject = stream;
     cameraPreview.style.display = '';
     await cameraPreview.play().catch(() => {});
-    // JPEG quality defaults to 0.7; no client-side resize (server scale_resolution=448).
+    if (!cameraRequestIsCurrent(request)) return false;
+    // Profiles can cap the longest edge before JPEG encoding.
     // Interval is per-profile: AURA 2 fps, MiniCPM/Qwen stay at 1 s.
     const cameraIntervalMs = profile.cameraIntervalMs || 1000;
     const cameraJpegQuality = profile.cameraJpegQuality || 0.7;
     const captureCameraFrame = () => {
-      if (!cameraStream || cameraPreview.videoWidth === 0) return;
+      if (!cameraStream || cameraPreview.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
       const scale = profile.cameraMaxDimension
         ? Math.min(1, profile.cameraMaxDimension / Math.max(cameraPreview.videoWidth, cameraPreview.videoHeight)) : 1;
       cameraCanvas.width = Math.max(1, Math.round(cameraPreview.videoWidth * scale));
@@ -1230,31 +1304,25 @@
     };
     // Do not make the first spoken turn race a one-second timer.
     captureCameraFrame();
-    const stream = cameraStream;
-    if (!stream) return;
     if (profile.requireVideoFrames) {
       for (let i = 0; i < 30 && !cameraLastFrame && !cameraPendingFrame; i++) {
-        if (cameraStream !== stream) return;
+        if (cameraStream !== stream) return false;
         await new Promise((resolve) => setTimeout(resolve, 100));
-        if (cameraStream !== stream) return;
+        if (cameraStream !== stream) return false;
         captureCameraFrame();
       }
     }
-    if (!cameraStream || cameraStream !== stream) return;
     cameraTimer = window.setInterval(captureCameraFrame, cameraIntervalMs);
-    cameraButton.textContent = 'Camera off';
-    cameraButton.classList.add('is-active');
-    appendLog(`camera on (${(1000 / cameraIntervalMs).toFixed(0)} fps omni frames)`);
+    return true;
   }
 
-  function stopCamera() {
+  function releaseCameraStream() {
     if (cameraTimer !== null) clearInterval(cameraTimer);
     cameraTimer = null;
     if (cameraStream) {
       for (const track of cameraStream.getTracks()) track.stop();
     }
     cameraStream = null;
-    visionFollowQueue = [];
     if (profile.requireVideoFrames) {
       // AURA rejects audio-only silence. Drop the open VAD utterance instead
       // of padding zeros after the last JPEG is gone. Appends can leave before
@@ -1269,20 +1337,110 @@
     }
     cameraPendingFrame = null;
     cameraLastFrame = null;
+    visionFollowQueue = [];
     cameraPreview.srcObject = null;
+    drawVideoHighlights([]);
+  }
+
+  function setCameraNotice(text) {
+    cameraNotice.textContent = text;
+    cameraNotice.hidden = !text;
+  }
+
+  function updateCameraSwitchButton() {
+    cameraSwitchButton.disabled = cameraSwitchButton.hidden || cameraTimer === null
+      || (profile.visionFollowWhileSpeaking && pttHeld);
+    const label = cameraFacing === 'environment' ? 'Switch to front camera' : 'Switch to rear camera';
+    cameraSwitchButton.setAttribute('aria-label', label);
+    cameraSwitchButton.title = label;
+  }
+
+  async function startCamera() {
+    if (!profile.camera || cameraStream) return;
+    if (!(starting && profile.autoCamera) && (!running || cameraButton.disabled)) return;
+    const request = ++cameraRequest;
+    const supportsFacing = navigator.mediaDevices?.getSupportedConstraints?.().facingMode;
+    cameraButton.disabled = true;
+    setCameraNotice('');
+    try {
+      const video = supportsFacing ? { facingMode: { ideal: cameraFacing } } : true;
+      if (!await openCameraStream(video, request, cameraFacing)) return;
+      cameraButton.textContent = 'Camera off';
+      cameraButton.classList.add('is-active');
+      appendLog(`camera on (${(1000 / (profile.cameraIntervalMs || 1000)).toFixed(0)} fps omni frames)`);
+      if (supportsFacing) {
+        const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+        if (!cameraRequestIsCurrent(request)) return;
+        cameraSwitchButton.hidden = devices.filter(device => device.kind === 'videoinput').length < 2;
+        updateCameraSwitchButton();
+      }
+    } catch (error) {
+      if (!cameraRequestIsCurrent(request)) return;
+      stopCamera();
+      if (starting) throw error;
+      cameraButton.disabled = false;
+      setCameraNotice('Could not start the camera.');
+      appendLog(`camera failed: ${error.message || error}`, true);
+    } finally {
+      if (cameraRequestIsCurrent(request)) cameraButton.disabled = !running;
+    }
+  }
+
+  async function switchCamera() {
+    if (!running || !cameraStream || cameraSwitchButton.disabled) return;
+    const request = ++cameraRequest;
+    const previousFacing = cameraFacing;
+    const previousDevice = cameraStream.getVideoTracks()[0]?.getSettings?.().deviceId;
+    const nextFacing = previousFacing === 'environment' ? 'user' : 'environment';
+    const nextLabel = nextFacing === 'environment' ? 'rear' : 'front';
+    cameraSwitchButton.disabled = true;
+    setCameraNotice('Switching camera…');
+    releaseCameraStream();
+    try {
+      if (!await openCameraStream({ facingMode: { exact: nextFacing } }, request, nextFacing)) return;
+      setCameraNotice('');
+      appendLog(`switched to ${nextLabel} camera`);
+    } catch (error) {
+      if (!cameraRequestIsCurrent(request)) return;
+      appendLog(`camera switch failed: ${error.message || error}`, true);
+      releaseCameraStream();
+      const previousVideo = previousDevice
+        ? { deviceId: { exact: previousDevice } }
+        : { facingMode: { ideal: previousFacing } };
+      try {
+        if (!await openCameraStream(previousVideo, request, previousFacing)) return;
+        setCameraNotice(`Could not switch to the ${nextLabel} camera. Restored the previous camera.`);
+      } catch (restoreError) {
+        if (!cameraRequestIsCurrent(request)) return;
+        stopCamera();
+        setCameraNotice('Camera stopped. Tap the camera button to try again.');
+        appendLog(`camera restore failed: ${restoreError.message || restoreError}`, true);
+      }
+    } finally {
+      if (cameraRequestIsCurrent(request)) updateCameraSwitchButton();
+    }
+  }
+
+  function stopCamera() {
+    cameraRequest += 1;
+    releaseCameraStream();
     cameraPreview.style.display = 'none';
     cameraButton.textContent = 'Camera';
     cameraButton.classList.remove('is-active');
+    cameraSwitchButton.hidden = true;
+    cameraSwitchButton.disabled = true;
+    setCameraNotice('');
   }
 
   cameraButton.addEventListener('click', () => {
-    if (cameraStream) {
+    if (cameraButton.classList.contains('is-active')) {
       stopCamera();
       appendLog('camera off');
       return;
     }
-    startCamera().catch((error) => appendLog(`camera failed: ${error.message || error}`, true));
+    void startCamera();
   });
+  cameraSwitchButton.addEventListener('click', switchCamera);
 
   function waitForSessionClosed(targetSocket, timeoutMs) {
     if (!targetSocket || targetSocket.readyState !== WebSocket.OPEN) return Promise.resolve();
@@ -1306,7 +1464,9 @@
     return stopping;
   }
 
-  async function cleanupSession({ terminal = true } = {}) {
+  async function cleanupSession({ terminal = true, waitForCloseAck = true } = {}) {
+    starting?.abort();
+    starting = null;
     sessionGeneration += 1;
     pendingEvents.clear();
     connectionReady = false;
@@ -1317,6 +1477,9 @@
     playbackComplete = true;
     turnSubmitted = false;
     pendingCommits.clear();
+    cameraInputGenerations.clear();
+    recentCameraTurns.clear();
+    responseCameraGenerations.clear();
     pendingCommitsOwnBusy = false;
     assistantTextChannel = null;
     assistantRowByResponse.clear();
@@ -1332,7 +1495,6 @@
     pttUploadedInput = false;
     pttButton.disabled = true;
     pttButton.classList.remove('is-active');
-    pttButton.textContent = 'Hold to talk';
     running = false;
     assistantActive = false;
     visionFollowQueue = [];
@@ -1343,25 +1505,28 @@
     if (clockTimer !== null) clearInterval(clockTimer);
     sendTimer = null;
     clockTimer = null;
-    if (socket) {
-      closingSocket = socket;
-      socket = null;
-      closingSocket.onclose = null;
-      if (terminal && profile.closeSession && closingSocket.readyState === WebSocket.OPEN) {
-        const closed = waitForSessionClosed(closingSocket, SESSION_CLOSE_TIMEOUT_MS);
-        closingSocket.send(JSON.stringify({ type: 'session.close' }));
-        await closed;
-      }
-      closingSocket.close(1000, 'client stop');
-      closingSocket = null;
-    }
-    if (playbackNode) playbackNode.port.postMessage({ type: 'clear' });
     if (mediaStream) {
       for (const track of mediaStream.getTracks()) track.stop();
     }
     mediaStream = null;
     stopCamera();
+    cameraFacing = 'user';
     cameraButton.disabled = true;
+    if (socket) {
+      closingSocket = socket;
+      socket = null;
+      closingSocket.onclose = null;
+      if (terminal && profile.closeSession && closingSocket.readyState === WebSocket.OPEN) {
+        const closed = waitForCloseAck
+          ? waitForSessionClosed(closingSocket, SESSION_CLOSE_TIMEOUT_MS)
+          : null;
+        closingSocket.send(JSON.stringify({ type: 'session.close' }));
+        if (closed) await closed;
+      }
+      closingSocket.close(1000, 'client stop');
+      closingSocket = null;
+    }
+    if (playbackNode) playbackNode.port.postMessage({ type: 'clear' });
     if (captureContext) await captureContext.close().catch(() => {});
     if (playbackContext) await playbackContext.close().catch(() => {});
     captureContext = null;
@@ -1375,6 +1540,7 @@
     meterFill.style.width = '0%';
     sessionTimer.textContent = '00:00';
     callButton.textContent = 'Start session';
+    callButton.disabled = false;
     callButton.classList.remove('is-active');
     muteButton.textContent = 'Mute';
     muteButton.classList.remove('is-active');
@@ -1437,5 +1603,7 @@
     logCount = 0;
     eventCount.textContent = '0 events';
   });
-  window.addEventListener('beforeunload', () => { stopSession({ terminal: false }); });
+  window.addEventListener('pagehide', () => {
+    void stopSession({ waitForCloseAck: false });
+  });
 })();
