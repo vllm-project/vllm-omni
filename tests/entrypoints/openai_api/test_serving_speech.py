@@ -491,47 +491,41 @@ class TestAudioMixin:
         assert result.shape == (12000, 2)
 
 
-# Helper to create mock model output for endpoint tests
+def _mock_audio_output(request_id: str, multimodal_output: dict, *, finished: bool) -> OmniRequestOutput:
+    output = SimpleNamespace(
+        index=0,
+        text="",
+        token_ids=[],
+        finish_reason="stop",
+        stop_reason=None,
+        logprobs=None,
+    )
+    source = SimpleNamespace(
+        request_id=request_id,
+        outputs=[output],
+        multimodal_output=multimodal_output,
+        finished=finished,
+        prompt_token_ids=None,
+        encoder_prompt_token_ids=None,
+        num_cached_tokens=None,
+        prompt_logprobs=None,
+        kv_transfer_params=None,
+    )
+    return OmniRequestOutput.from_stage_output(source, stage_id=0, final_output_type="audio", finished=finished)
+
+
 def create_mock_audio_output_for_test(
     request_id: str = "speech-mock-123",
     metrics: dict | None = None,
     audio_sample_rate: int | None = None,
 ) -> OmniRequestOutput:
-    class MockCompletionOutput:
-        def __init__(self, index: int = 0):
-            self.index = index
-            self.text = ""
-            self.token_ids: list[int] = []
-            self.finish_reason = "stop"
-            self.stop_reason = None
-            self.logprobs = None
-
-    class MockRequestOutput:
-        def __init__(self, request_id: str, audio_tensor: torch.Tensor):
-            self.request_id = request_id
-            self.outputs = [MockCompletionOutput(index=0)]
-            self.multimodal_output = {"audio": audio_tensor}
-            if audio_sample_rate is not None:
-                self.multimodal_output["audio_sample_rate"] = audio_sample_rate
-            self.finished = True
-            self.prompt_token_ids = None
-            self.encoder_prompt_token_ids = None
-            self.num_cached_tokens = None
-            self.prompt_logprobs = None
-            self.kv_transfer_params = None
-
-    num_samples = 24000
-    audio_tensor = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, num_samples))
-    mock_request_output = MockRequestOutput(request_id=request_id, audio_tensor=audio_tensor)
-
+    payload: dict = {"audio": torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))}
+    if audio_sample_rate is not None:
+        payload["audio_sample_rate"] = audio_sample_rate
+    output = _mock_audio_output(request_id, payload, finished=True)
     if metrics is None:
         metrics = {"stage_metrics": {"0": {"num_tokens_in": 0, "num_tokens_out": 5}}}
 
-    output = OmniRequestOutput.from_stage_output(
-        mock_request_output,
-        stage_id=0,
-        final_output_type="audio",
-    )
     output.metrics = metrics
     return output
 
@@ -4663,96 +4657,22 @@ class TestStreamingProtocolValidation:
         assert req.is_raw_audio_stream() is False
 
 
-def _build_streaming_speech_app(
-    mocker: MockerFixture,
-    chunk: torch.Tensor | None = None,
-    sample_rate: int | None = None,
-    sparse_first: bool = False,
-) -> FastAPI:
-    """Speech app whose mock engine yields one intermediate then one final chunk.
-
-    ``sample_rate`` is reported as the model's ``sr`` when given; omitted, the
-    serving layer's 24 kHz default applies (as for most TTS models).
-    """
+def _streaming_speech_server(mocker, generate):
     mock_engine_client = mocker.MagicMock()
     mock_engine_client.errored = False
-    if chunk is None:
-        chunk = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))
-
-    def _make_output(
-        finished: bool,
-        *,
-        output_chunk: torch.Tensor = chunk,
-        output_sample_rate: int | torch.Tensor | None = sample_rate,
-    ) -> OmniRequestOutput:
-        mm_output: dict = {"audio": output_chunk}
-        if output_sample_rate is not None:
-            mm_output["sr"] = (
-                output_sample_rate if isinstance(output_sample_rate, torch.Tensor) else torch.tensor(output_sample_rate)
-            )
-
-        class MockCompletionOutput:
-            def __init__(self, index: int = 0):
-                self.index = index
-                self.text = ""
-                self.token_ids: list[int] = []
-                self.finish_reason = "stop"
-                self.stop_reason = None
-                self.logprobs = None
-
-        class MockRequestOutput:
-            def __init__(self, multimodal_output: dict):
-                self.request_id = "speech-stream-test"
-                self.outputs = [MockCompletionOutput(index=0)]
-                self.multimodal_output = multimodal_output
-                self.finished = finished
-                self.prompt_token_ids = None
-                self.encoder_prompt_token_ids = None
-                self.num_cached_tokens = None
-                self.prompt_logprobs = None
-                self.kv_transfer_params = None
-
-        return OmniRequestOutput.from_stage_output(
-            MockRequestOutput(mm_output),
-            stage_id=0,
-            final_output_type="audio",
-            finished=finished,
-        )
-
-    async def mock_generate_streaming(*args, **kwargs):
-        if sparse_first:
-            yield _make_output(
-                finished=False,
-                output_chunk=torch.empty(0),
-                output_sample_rate=torch.empty(0),
-            )
-        else:
-            yield _make_output(finished=False)
-        yield _make_output(finished=True)
-
-    mock_engine_client.generate = mocker.MagicMock(side_effect=mock_generate_streaming)
+    mock_engine_client.generate = mocker.MagicMock(side_effect=generate)
     mock_engine_client.default_sampling_params_list = [{}]
     mock_models = mocker.MagicMock()
     mock_models.is_base_model.return_value = True
 
-    speech_server = OmniOpenAIServingSpeech(
+    return OmniOpenAIServingSpeech(
         engine_client=mock_engine_client,
         models=mock_models,
         request_logger=mocker.MagicMock(),
     )
-    speech_server._tts_model_type = None
-    speech_server._adapter = None
-    speech_server._diffusion_mode = False
-    mocker.patch.object(speech_server, "_uses_native_speed_control", return_value=False)
-    mocker.patch.object(
-        speech_server,
-        "create_error_response",
-        side_effect=lambda message, **_: JSONResponse(
-            status_code=400,
-            content={"error": {"message": message}},
-        ),
-    )
 
+
+def _speech_app(speech_server):
     original_create_speech = speech_server.create_speech
     sig = signature(original_create_speech)
     new_parameters = [p for name, p in sig.parameters.items() if name != "raw_request"]
@@ -4768,6 +4688,62 @@ def _build_streaming_speech_app(
     app.add_api_route("/v1/audio/speech", speech_server.create_speech, methods=["POST"], response_model=None)
     app.state.speech_server = speech_server
     return app
+
+
+def _build_streaming_speech_app(
+    mocker: MockerFixture,
+    chunk: torch.Tensor | None = None,
+    sample_rate: int | None = None,
+    sparse_first: bool = False,
+) -> FastAPI:
+    """Speech app whose mock engine yields one intermediate then one final chunk.
+
+    ``sample_rate`` is reported as the model's ``sr`` when given; omitted, the
+    serving layer's 24 kHz default applies (as for most TTS models).
+    """
+    if chunk is None:
+        chunk = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))
+
+    def _make_output(
+        finished: bool,
+        *,
+        output_chunk: torch.Tensor = chunk,
+        output_sample_rate: int | torch.Tensor | None = sample_rate,
+    ) -> OmniRequestOutput:
+        mm_output: dict = {"audio": output_chunk}
+        if output_sample_rate is not None:
+            mm_output["sr"] = (
+                output_sample_rate if isinstance(output_sample_rate, torch.Tensor) else torch.tensor(output_sample_rate)
+            )
+
+        return _mock_audio_output("speech-stream-test", mm_output, finished=finished)
+
+    async def mock_generate_streaming(*args, **kwargs):
+        if sparse_first:
+            yield _make_output(
+                finished=False,
+                output_chunk=torch.empty(0),
+                output_sample_rate=torch.empty(0),
+            )
+        else:
+            yield _make_output(finished=False)
+        yield _make_output(finished=True)
+
+    speech_server = _streaming_speech_server(mocker, mock_generate_streaming)
+    speech_server._tts_model_type = None
+    speech_server._adapter = None
+    speech_server._diffusion_mode = False
+    mocker.patch.object(speech_server, "_uses_native_speed_control", return_value=False)
+    mocker.patch.object(
+        speech_server,
+        "create_error_response",
+        side_effect=lambda message, **_: JSONResponse(
+            status_code=400,
+            content={"error": {"message": message}},
+        ),
+    )
+
+    return _speech_app(speech_server)
 
 
 class TestStreamingResponse:
@@ -5017,33 +4993,7 @@ class TestStreamingResponse:
             raise RuntimeError("boom: simulated engine failure")
             yield  # pragma: no cover - generator marker, unreachable
 
-        mock_engine_client = mocker.MagicMock()
-        mock_engine_client.errored = False
-        mock_engine_client.generate = mocker.MagicMock(side_effect=mock_generate_streaming)
-        mock_engine_client.default_sampling_params_list = [{}]
-        mock_models = mocker.MagicMock()
-        mock_models.is_base_model.return_value = True
-
-        speech_server = OmniOpenAIServingSpeech(
-            engine_client=mock_engine_client,
-            models=mock_models,
-            request_logger=mocker.MagicMock(),
-        )
-
-        original_create_speech = speech_server.create_speech
-        sig = signature(original_create_speech)
-        new_parameters = [p for name, p in sig.parameters.items() if name != "raw_request"]
-        new_sig = Signature(parameters=new_parameters, return_annotation=sig.return_annotation)
-
-        async def awaitable_create_speech(*args, **kwargs):
-            return await original_create_speech(*args, **kwargs)
-
-        awaitable_create_speech.__signature__ = new_sig  # type: ignore[attr-defined]
-        speech_server.create_speech = awaitable_create_speech
-
-        app = FastAPI()
-        app.add_api_route("/v1/audio/speech", speech_server.create_speech, methods=["POST"], response_model=None)
-        return app
+        return _speech_app(_streaming_speech_server(mocker, mock_generate_streaming))
 
     def test_sse_emits_error_event_on_generator_failure(self, erroring_streaming_app):
         """An exception inside the SSE generator must surface as a speech.audio.error event."""
@@ -6245,69 +6195,13 @@ class TestWAVStreaming:
     @pytest.fixture
     def wav_streaming_app(self, mocker: MockerFixture):
         """Test app configured for WAV streaming."""
-        mock_engine_client = mocker.MagicMock()
-        mock_engine_client.errored = False
 
-        def _make_output(finished: bool) -> OmniRequestOutput:
-            chunk = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))
+        async def generate(*args, **kwargs):
+            for finished in (False, True):
+                chunk = torch.sin(torch.linspace(0, 440 * 2 * torch.pi, 24000))
+                yield _mock_audio_output("speech-wav-stream-test", {"audio": chunk, "sr": 24000}, finished=finished)
 
-            class MockCompletionOutput:
-                def __init__(self, index: int = 0):
-                    self.index = index
-                    self.text = ""
-                    self.token_ids: list[int] = []
-                    self.finish_reason = "stop"
-                    self.stop_reason = None
-                    self.logprobs = None
-
-            class MockRequestOutput:
-                def __init__(self, audio_tensor: torch.Tensor):
-                    self.request_id = "speech-wav-stream-test"
-                    self.outputs = [MockCompletionOutput(index=0)]
-                    self.multimodal_output = {"audio": audio_tensor, "sr": 24000}
-                    self.finished = finished
-                    self.prompt_token_ids = None
-                    self.encoder_prompt_token_ids = None
-                    self.num_cached_tokens = None
-                    self.prompt_logprobs = None
-                    self.kv_transfer_params = None
-
-            return OmniRequestOutput.from_stage_output(
-                MockRequestOutput(audio_tensor=chunk),
-                stage_id=0,
-                final_output_type="audio",
-                finished=finished,
-            )
-
-        async def mock_generate_streaming(*args, **kwargs):
-            yield _make_output(finished=False)
-            yield _make_output(finished=True)
-
-        mock_engine_client.generate = mocker.MagicMock(side_effect=mock_generate_streaming)
-        mock_engine_client.default_sampling_params_list = [{}]
-        mock_models = mocker.MagicMock()
-        mock_models.is_base_model.return_value = True
-
-        speech_server = OmniOpenAIServingSpeech(
-            engine_client=mock_engine_client,
-            models=mock_models,
-            request_logger=mocker.MagicMock(),
-        )
-
-        original_create_speech = speech_server.create_speech
-        sig = signature(original_create_speech)
-        new_parameters = [p for name, p in sig.parameters.items() if name != "raw_request"]
-        new_sig = Signature(parameters=new_parameters, return_annotation=sig.return_annotation)
-
-        async def awaitable_create_speech(*args, **kwargs):
-            return await original_create_speech(*args, **kwargs)
-
-        awaitable_create_speech.__signature__ = new_sig  # type: ignore[attr-defined]
-        speech_server.create_speech = awaitable_create_speech
-
-        app = FastAPI()
-        app.add_api_route("/v1/audio/speech", speech_server.create_speech, methods=["POST"], response_model=None)
-        return app
+        return _speech_app(_streaming_speech_server(mocker, generate))
 
     def test_wav_streaming_success(self, wav_streaming_app):
         """Test WAV format streaming returns correct content type and includes WAV header."""

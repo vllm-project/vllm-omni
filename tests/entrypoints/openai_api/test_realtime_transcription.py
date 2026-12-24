@@ -25,66 +25,16 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
 from vllm.sampling_params import SamplingParams
 
+from tests.entrypoints.openai_api.realtime_helpers import FakeTurnDetector, ScriptedWebSocket
 from vllm_omni.engine.duplex.turn_detection import (
-    ServerTurnDetector,
-    TurnDetectionConfig,
     TurnDetectionResult,
 )
 from vllm_omni.entrypoints.openai.realtime.connection import OpenAIFullDuplexConnection
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-
-
-class _FakeWebSocket:
-    def __init__(self) -> None:
-        self.messages: list[str] = []
-
-    async def send_text(self, message: str) -> None:
-        self.messages.append(message)
-
-
-class _InboundFakeWebSocket(_FakeWebSocket):
-    """Feeds scripted client frames to ``handle_connection``'s read loop.
-
-    Once the scripted frames are exhausted the socket stays open until
-    ``disconnect_event`` is set, then raises ``WebSocketDisconnect`` — the
-    client choosing when to hang up while the session is otherwise idle.
-    """
-
-    def __init__(self, incoming_messages: list[str], disconnect_event: asyncio.Event | None = None) -> None:
-        super().__init__()
-        self.incoming_messages = list(incoming_messages)
-        self.disconnect_event = disconnect_event
-
-    async def accept(self) -> None:
-        pass
-
-    async def receive_text(self) -> str:
-        if self.incoming_messages:
-            return self.incoming_messages.pop(0)
-        if self.disconnect_event is not None:
-            await self.disconnect_event.wait()
-        raise WebSocketDisconnect()
-
-
-class _FakeTurnDetector(ServerTurnDetector):
-    def __init__(self, results: list[TurnDetectionResult]) -> None:
-        super().__init__(TurnDetectionConfig())
-        self.results = list(results)
-
-    def process(
-        self,
-        base64_audio: str,
-        *,
-        fmt: str,
-        sample_rate_hz: int | None,
-        audio_end_ms: int | None = None,
-    ) -> TurnDetectionResult:
-        return self.results.pop(0)
 
 
 class _TranscribingEngine(SimpleNamespace):
@@ -116,7 +66,7 @@ class _TranscriptionConnection(OpenAIFullDuplexConnection):
         return {"prompt": "transcription-input"}
 
 
-def _make_connection(websocket: _FakeWebSocket, engine) -> _TranscriptionConnection:
+def _make_connection(websocket: ScriptedWebSocket, engine) -> _TranscriptionConnection:
     chat_handler = SimpleNamespace(renderer=SimpleNamespace(get_tokenizer=lambda: object()))
     connection = _TranscriptionConnection(
         websocket=websocket,
@@ -150,11 +100,11 @@ def _audio_append(audio: bytes) -> str:
     )
 
 
-def _sent_events(websocket: _FakeWebSocket) -> list[dict]:
+def _sent_events(websocket: ScriptedWebSocket) -> list[dict]:
     return [json.loads(message) for message in websocket.messages]
 
 
-def _events_of_type(websocket: _FakeWebSocket, event_type: str) -> list[dict]:
+def _events_of_type(websocket: ScriptedWebSocket, event_type: str) -> list[dict]:
     return [e for e in _sent_events(websocket) if e.get("type") == event_type]
 
 
@@ -171,7 +121,7 @@ async def _wait_for(predicate, timeout: float = 5.0) -> bool:
 async def test_transcription_session_over_wire() -> None:
     """The full loop: update, append, commit, stream, complete, disconnect."""
     hold = asyncio.Event()
-    websocket = _InboundFakeWebSocket(
+    websocket = ScriptedWebSocket(
         [
             _transcription_update(),
             _audio_append(b"\x01\x02" * 100),
@@ -210,7 +160,7 @@ async def test_transcription_session_over_wire() -> None:
 async def test_transcription_session_turn_detection_null_disables_vad() -> None:
     """An explicit ``turn_detection: null`` update disables server VAD."""
     hold = asyncio.Event()
-    websocket = _InboundFakeWebSocket(
+    websocket = ScriptedWebSocket(
         [
             json.dumps(
                 {
@@ -255,7 +205,7 @@ async def test_transcription_session_turn_detection_null_disables_vad() -> None:
 @pytest.mark.asyncio
 async def test_realtime_session_transcribes_committed_audio() -> None:
     """audio.input.transcription uses the same worker in a conversation session."""
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
     session = types.RealtimeSessionCreateRequest.model_validate(
         {
@@ -344,7 +294,7 @@ async def test_realtime_transcription_and_response_complete_concurrently(monkeyp
 
             return _stream()
 
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _HeldASREngine())
     session = types.RealtimeSessionCreateRequest.model_validate(
         {
@@ -358,7 +308,7 @@ async def test_realtime_transcription_and_response_complete_concurrently(monkeyp
         }
     )
     await connection._handle_session_update(types.SessionUpdateEvent(type="session.update", session=session))
-    connection._turn_detector = _FakeTurnDetector(
+    connection._turn_detector = FakeTurnDetector(
         [
             TurnDetectionResult(
                 is_speech=False,
@@ -408,7 +358,7 @@ async def test_realtime_transcription_and_response_complete_concurrently(monkeyp
 
 @pytest.mark.asyncio
 async def test_realtime_session_without_transcription_does_not_enqueue() -> None:
-    connection = _make_connection(_FakeWebSocket(), _TranscribingEngine(["unused"]))
+    connection = _make_connection(ScriptedWebSocket(), _TranscribingEngine(["unused"]))
     connection.session.input_audio_buffer.extend(b"\x01\x02" * 100)
 
     await connection._handle_audio_commit(types.InputAudioBufferCommitEvent(type="input_audio_buffer.commit"))
@@ -420,7 +370,7 @@ async def test_realtime_session_without_transcription_does_not_enqueue() -> None
 @pytest.mark.asyncio
 async def test_session_update_clears_transcription_logprob_include() -> None:
     """Logprobs are not implemented, so session.updated must not echo them."""
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _TranscribingEngine([]))
     session = types.RealtimeSessionCreateRequest.model_validate(
         {
@@ -458,7 +408,7 @@ async def test_rejected_update_keeps_live_mode_and_knobs() -> None:
             },
         }
     )
-    websocket = _InboundFakeWebSocket(
+    websocket = ScriptedWebSocket(
         [
             _transcription_update(),
             rejected_update,
@@ -503,7 +453,7 @@ async def test_partial_transcription_update_preserves_asr_options() -> None:
             "session": {"type": "transcription", "audio": {"input": {"turn_detection": None}}},
         }
     )
-    websocket = _InboundFakeWebSocket(
+    websocket = ScriptedWebSocket(
         [
             _transcription_update(),
             partial_update,
@@ -561,7 +511,7 @@ async def test_read_loop_stays_live_during_asr_and_abort_on_disconnect() -> None
         async def abort(self, request_id):
             aborted.append(request_id)
 
-    websocket = _InboundFakeWebSocket(
+    websocket = ScriptedWebSocket(
         [
             _transcription_update(),
             _audio_append(b"\x01\x02" * 100),
@@ -598,11 +548,11 @@ async def test_vad_committed_turn_transcribes_without_create_response() -> None:
     never creates; without this routing the committed audio would be
     dropped from ASR with nothing but input_audio_buffer.committed sent.
     """
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
     connection._absorb_transcription_session(_transcription_update())
     connection._commit_transcription_session()
-    connection._turn_detector = _FakeTurnDetector(
+    connection._turn_detector = FakeTurnDetector(
         [
             TurnDetectionResult(
                 is_speech=False,
@@ -632,7 +582,7 @@ async def test_vad_committed_turn_transcribes_without_create_response() -> None:
 @pytest.mark.asyncio
 async def test_realtime_session_vad_commit_transcribes() -> None:
     """A VAD commit in a conversation session also reaches input ASR."""
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
     session = types.RealtimeSessionCreateRequest.model_validate(
         {
@@ -641,7 +591,7 @@ async def test_realtime_session_vad_commit_transcribes() -> None:
         }
     )
     await connection._handle_session_update(types.SessionUpdateEvent(type="session.update", session=session))
-    connection._turn_detector = _FakeTurnDetector(
+    connection._turn_detector = FakeTurnDetector(
         [
             TurnDetectionResult(
                 is_speech=False,
@@ -672,11 +622,11 @@ async def test_realtime_session_vad_commit_transcribes() -> None:
 @pytest.mark.asyncio
 async def test_server_vad_committed_turn_transcribes() -> None:
     """A VAD end-of-speech commit routes to ASR, not response.create."""
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _TranscribingEngine(["hello"]))
     connection._absorb_transcription_session(_transcription_update())
     connection._commit_transcription_session()
-    connection._turn_detector = _FakeTurnDetector(
+    connection._turn_detector = FakeTurnDetector(
         [
             TurnDetectionResult(
                 is_speech=False,
@@ -707,7 +657,7 @@ async def test_server_vad_committed_turn_transcribes() -> None:
 
 @pytest.mark.asyncio
 async def test_response_create_rejected_in_transcription_session() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _TranscribingEngine([]))
     connection._absorb_transcription_session(_transcription_update())
     connection._commit_transcription_session()
@@ -737,7 +687,7 @@ async def test_transcription_engine_failure_emits_failed() -> None:
 
             return _stream()
 
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _FailingEngine())
     connection._absorb_transcription_session(_transcription_update())
     connection._commit_transcription_session()
@@ -795,7 +745,7 @@ async def test_committed_turns_snapshot_their_asr_options() -> None:
             "session": {"type": "transcription", "input_audio_transcription": {"language": "fr"}},
         }
     )
-    websocket = _InboundFakeWebSocket(
+    websocket = ScriptedWebSocket(
         [
             _transcription_update(),
             _audio_append(b"\x01\x02" * 100),
@@ -840,7 +790,7 @@ async def test_committed_turns_snapshot_their_asr_options() -> None:
 @pytest.mark.asyncio
 async def test_flat_transcription_prompt_null_clears_prompt() -> None:
     """An explicit prompt null clears it while omitted options are retained."""
-    connection = _make_connection(_FakeWebSocket(), _TranscribingEngine([]))
+    connection = _make_connection(ScriptedWebSocket(), _TranscribingEngine([]))
     normalized = connection._absorb_transcription_session(_transcription_update())
     await connection._handle_session_update(types.SessionUpdateEvent.model_validate(json.loads(normalized)))
 
@@ -866,7 +816,7 @@ async def test_ga_session_shape_knobs_reach_the_asr() -> None:
     The OpenAI SDK's ``type: "transcription"`` session sends language and
     prompt there with no flat key; both shapes must reach the ASR.
     """
-    connection = _make_connection(_FakeWebSocket(), _TranscribingEngine(["hello"]))
+    connection = _make_connection(ScriptedWebSocket(), _TranscribingEngine(["hello"]))
     ga_update = json.dumps(
         {
             "type": "session.update",
@@ -895,14 +845,14 @@ async def test_ga_session_shape_knobs_reach_the_asr() -> None:
 
 
 @pytest.mark.asyncio
-async def test_prompt_preparation_failure_is_a_per_item_event() -> None:
+async def test_prompt_preparation_failure_is_a_per_item_event(monkeypatch: pytest.MonkeyPatch) -> None:
     """A prompt-preparation failure ends with a per-item .failed event.
 
     The committed item is already announced and turns run asynchronously,
     so a generic session error without an item_id would leave the client
     unable to tell which item failed.
     """
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _TranscribingEngine([]))
     connection._absorb_transcription_session(_transcription_update())
     connection._commit_transcription_session()
@@ -910,7 +860,7 @@ async def test_prompt_preparation_failure_is_a_per_item_event() -> None:
     async def _failing_prompt(tools=None, *, instructions=None, items=None, **_kwargs):
         raise RuntimeError("prompt rendering exploded")
 
-    connection._build_full_prompt = _failing_prompt
+    monkeypatch.setattr(connection, "_build_full_prompt", _failing_prompt)
     audio = base64.b64encode(b"\x01\x02" * 100).decode("ascii")
     item = types.RealtimeConversationItemUserMessage(
         type="message",
@@ -939,7 +889,7 @@ async def test_session_acknowledgement_echo_keeps_transcription_on() -> None:
     A client that echoes the acknowledged settings back as its next update
     must keep the mode (and the knobs) instead of switching it off.
     """
-    connection = _make_connection(_FakeWebSocket(), _TranscribingEngine([]))
+    connection = _make_connection(ScriptedWebSocket(), _TranscribingEngine([]))
     normalized = connection._absorb_transcription_session(_transcription_update())
     await connection._handle_session_update(types.SessionUpdateEvent.model_validate(json.loads(normalized)))
 
@@ -966,7 +916,7 @@ async def test_session_acknowledgement_echo_keeps_transcription_on() -> None:
 
 
 def test_absorb_stages_the_mode_and_normalizes_for_the_adapter() -> None:
-    connection = _make_connection(_FakeWebSocket(), _TranscribingEngine([]))
+    connection = _make_connection(ScriptedWebSocket(), _TranscribingEngine([]))
 
     out = connection._absorb_transcription_session(_transcription_update())
 
@@ -982,7 +932,7 @@ def test_absorb_stages_the_mode_and_normalizes_for_the_adapter() -> None:
 
 
 def test_absorb_without_type_keeps_the_mode() -> None:
-    connection = _make_connection(_FakeWebSocket(), _TranscribingEngine([]))
+    connection = _make_connection(ScriptedWebSocket(), _TranscribingEngine([]))
     connection._absorb_transcription_session(_transcription_update())
     connection._commit_transcription_session()
 
@@ -1000,7 +950,7 @@ def test_absorb_without_type_keeps_the_mode() -> None:
 @pytest.mark.asyncio
 async def test_switching_back_to_realtime_clears_transcription_config() -> None:
     """A type-only realtime switch must not keep the old transcription knobs."""
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_connection(websocket, _TranscribingEngine([]))
     normalized = connection._absorb_transcription_session(_transcription_update())
     await connection._handle_session_update(types.SessionUpdateEvent.model_validate(json.loads(normalized)))
@@ -1022,7 +972,7 @@ async def test_switching_back_to_realtime_clears_transcription_config() -> None:
 
 
 def test_absorb_passes_other_frames_through() -> None:
-    connection = _make_connection(_FakeWebSocket(), _TranscribingEngine([]))
+    connection = _make_connection(ScriptedWebSocket(), _TranscribingEngine([]))
 
     for text in (
         json.dumps({"type": "input_audio_buffer.append", "audio": "dGVzdA=="}),
