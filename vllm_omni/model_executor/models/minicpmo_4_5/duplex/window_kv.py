@@ -817,6 +817,8 @@ class MiniCPMO45DuplexWindowPolicy:
         if not isinstance(window, dict):
             return None
         mode = window.get("sliding_window_mode", "off")
+        if runtime_config.get("duplex_preserve_tool_frames"):
+            return None
         if mode != "basic":
             # Only basic mode uses zero-copy KV reuse with in-place Re-RoPE.
             # Context mode relies on previous-text accumulation and partial forward,
@@ -927,6 +929,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             return None
         dual = (
             window.get("basic_dual_span")
+            and not runtime.get("duplex_preserve_tool_frames")
             and window.get("sliding_window_mode") == "basic"
             and current_platform.is_cuda()
         )
@@ -1240,12 +1243,20 @@ class MiniCPMO45SchedulerWindowPolicy:
                 "generated_token_ids": [t for t in active_ids if t not in special],
             }
         )
+        if backend_text:
+            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import accepted_tool_spans
+
+            lengths = tuple(cfg.get("duplex_tool_frame_lengths", ()))
+            spans = accepted_tool_spans(request.num_prompt_tokens - start, lengths, 0, rows)
+            if spans:
+                units[-1]["tool_lengths"] = tuple(end - first for first, end in spans)
         request._minicpmo45_settled = {
             "seq": seq,
             "units": units,
             "previous": list(getattr(request, "_minicpmo45_window_previous_token_ids", ())),
             "start": start,
             "rows": rows,
+            "archive_lengths": list(getattr(request, "_duplex_archived_tool_lengths", ())),
             "tail": [*active_ids, *tail],
             "turn": turn,
             "close_on_next_input": parked and not ended,
@@ -1301,7 +1312,8 @@ class MiniCPMO45SchedulerWindowPolicy:
         close_before_text = window["close_on_next_input"] and opens_from_text and bool(units)
         close_on_next_input = window["close_on_next_input"] and not opens_from_text
         extra = carried + previous_len + int(close_before_text or close_on_next_input)
-        length = request.num_prompt_tokens + extra
+        archived_lengths = list(window.get("archive_lengths", ()))
+        length = request.num_prompt_tokens + extra + sum(archived_lengths)
         config = cfg["duplex_window_config"]
         # If the next prefill crosses the same window watermark as an ordinary
         # append, evict whole oldest units before admission.
@@ -1311,17 +1323,27 @@ class MiniCPMO45SchedulerWindowPolicy:
             if length > high:
                 cap = min(cap, int(config.get("basic_window_low_tokens", high)))
         max_units = int(config.get("context_max_units", len(units))) if mode == "context" else len(units)
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import retained_tool_lengths
+
         skipped = 0
         while mode != "off" and units and (length > cap or len(units) > max_units):
             unit = units.pop(0)
             skipped += 1
             carried -= unit["length"]
+            if unit.get("tool_lengths"):
+                archived_lengths = retained_tool_lengths([*archived_lengths, *unit["tool_lengths"]])
             if mode == "context":
                 limit = max(0, int(config.get("context_previous_max_tokens", 500)))
                 previous = (previous + unit["generated_token_ids"])[-limit:] if limit else []
                 previous_len = len(marker) + len(previous) if previous else 0
             close_before_text = close_before_text and bool(units)
-            length = request.num_prompt_tokens + carried + previous_len + int(close_before_text or close_on_next_input)
+            length = (
+                request.num_prompt_tokens
+                + carried
+                + previous_len
+                + sum(archived_lengths)
+                + int(close_before_text or close_on_next_input)
+            )
         if length > max_prompt_len:
             return length
         prompt_ids = [cfg["duplex_scheduler_token_id"]] * length
@@ -1335,6 +1357,8 @@ class MiniCPMO45SchedulerWindowPolicy:
         if close_before_text:
             units[-1] = {**units[-1], "length": units[-1]["length"] + 1}
             carried += 1
+        request._duplex_archived_tool_lengths = archived_lengths
+        carried += sum(archived_lengths)
         request._minicpmo45_window_units = [carried_unit_record(unit) for unit in units]
         request._minicpmo45_window_previous_token_ids = list(previous)
         request._minicpmo45_window_previous_len = previous_len

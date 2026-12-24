@@ -9,6 +9,7 @@ import sys
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Any, TypedDict, cast
 
@@ -36,6 +37,7 @@ from vllm_omni.core.sched.omni_scheduler_mixin import (
     _request_finishes_on_next_stop,
 )
 from vllm_omni.core.sched.output import OmniCachedRequestData, OmniChunkCommit, OmniNewRequestData
+from vllm_omni.core.sched.pd_rotation import LocalPDRotator
 from vllm_omni.core.sched.preemption_reserve import PreemptionReserve, install_preemption_reserve
 from vllm_omni.core.sched.seeded_isolation import isolation_plan, request_is_seeded
 from vllm_omni.core.sched.utils import (
@@ -56,6 +58,7 @@ from vllm_omni.worker_v2.ngram_adapter import is_thinker_ngram, use_scheduler_ng
 logger = init_logger(__name__)
 
 _TEXT_INPUT_WAIT_TIMEOUT_SECONDS = 10.0
+_ENCODER_DEFER_SECONDS = 0.040
 
 
 class _ChunkSaveKwargs(TypedDict, total=False):
@@ -232,8 +235,38 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
     max_num_active_reqs: int
     max_num_running_reqs: int
     max_num_scheduled_tokens: int
+    prefill_capacity_bound: bool
 
     _dtps: DTPSScheduler | None = None
+    _pd_rotator: LocalPDRotator | None = None
+    input_ready: Callable[[str, dict[str, Any]], bool] | None = None
+    flush_encoder_inputs: Callable[[], None] | None = None
+
+    def _encoder_input_ready_for_admission(self, request: Request) -> bool:
+        """Return False while a local encoder is still preparing *request* within its deferral bound."""
+        if self.input_ready is None or request.status != RequestStatus.WAITING:
+            return True
+        generation = getattr(request, "_omni_segment_generation", 0)
+        wait = getattr(request, "_omni_encoder_wait", None)
+        if wait is not None and wait[0] == generation and time.monotonic() >= wait[1]:
+            return True
+        buffer = getattr(request, "model_intermediate_buffer", None)
+        if not isinstance(buffer, dict) or self.input_ready(request.request_id, buffer):
+            return True
+        if wait is None or wait[0] != generation:
+            request._omni_encoder_wait = (generation, time.monotonic() + _ENCODER_DEFER_SECONDS)
+        logger.info_once("PD deferred a pending encoder input while scheduling other requests")
+        return False
+
+    def _handle_blocked_waiting_request(self, request: Request) -> bool:
+        """Let other rows run while a local encoder prepares an accepted streaming update."""
+        if not super()._handle_blocked_waiting_request(request):
+            return False
+        if self.input_ready is None or request.status != RequestStatus.WAITING:
+            return True
+        if not any(getattr(req, "next_decode_eligible_step", 0) <= self.current_step + 1 for req in self.running):
+            return True
+        return self._encoder_input_ready_for_admission(request)
 
     def _update_request_with_output(
         self, request: Request, new_token_ids: list[int], is_stale: bool = False
@@ -358,6 +391,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # External finishes release Request before their terminal output is assembled.
         self._held_token_ids: dict[str, list[int]] = {}
         extra = self._get_scheduler_extra_config()
+        self._pd_rotator = LocalPDRotator.from_vllm_config(self.vllm_config)
         self._init_prefill_admission_policy(extra)
         self._init_generation_coalescing(extra)
 
@@ -1617,7 +1651,17 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     self.max_num_scheduled_tokens = 0
             if coalesce_talker_refill or (coalescing_enabled and not defer_generation):
                 self._drop_talker_drafts_if_prefill_pending(prefill_admission_deferred=prefill_admission_deferred)
-            scheduler_output = super().schedule(throttle_prefills)
+            phase_guard = (
+                self._pd_rotator.step(self, throttle_prefills)
+                if self._pd_rotator is not None
+                and not defer_generation
+                and not (step.solo or step.drain or step.deferred)
+                else nullcontext()
+            )
+            with phase_guard:
+                scheduler_output = super().schedule(throttle_prefills)
+            if self.flush_encoder_inputs is not None:
+                self.flush_encoder_inputs()
             scheduled_tokens = getattr(scheduler_output, "num_scheduled_tokens", None)
             if scheduled_tokens is None and isinstance(scheduler_output, dict):
                 scheduled_tokens = scheduler_output.get("num_scheduled_tokens")

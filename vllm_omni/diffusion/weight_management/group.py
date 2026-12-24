@@ -22,7 +22,7 @@ from vllm_omni.diffusion.weight_management.errors import (
     GroupConfirmationError,
     PeerFailureError,
     PlanningError,
-    WeightStackError,
+    WeightManagementError,
 )
 from vllm_omni.diffusion.weight_management.interfaces import (
     AllGatherGroup,
@@ -59,7 +59,7 @@ class RoundMessage:
         cls,
         point: str,
         rank: int,
-        pending: WeightStackError | None,
+        pending: WeightManagementError | None,
         payload: object | None,
     ) -> RoundMessage:
         if pending is not None:
@@ -170,7 +170,7 @@ class GroupConfirmation:
 
         seconds = self.timeout.total_seconds()
         deadline = time.monotonic() + seconds
-        thread = threading.Thread(target=_run, name="weight-stack-exchange", daemon=True)
+        thread = threading.Thread(target=_run, name="weight-management-exchange", daemon=True)
         thread.start()
         thread.join(max(0.0, deadline - time.monotonic()))
         if confirmed:
@@ -207,7 +207,7 @@ class GroupConfirmation:
         return store.compare_set(key, b"", b"abort") == b"commit"
 
 
-def raise_if_any_failed(gathered: Sequence[RoundMessage], pending: WeightStackError | None) -> None:
+def raise_if_any_failed(gathered: Sequence[RoundMessage], pending: WeightManagementError | None) -> None:
     """Re-raise local pending error or aggregate peer failures."""
     if pending is not None:
         raise pending

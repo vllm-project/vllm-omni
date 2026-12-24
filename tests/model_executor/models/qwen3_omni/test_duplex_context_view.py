@@ -8,7 +8,7 @@ import pytest
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex.config import DuplexContextViewPolicy, DuplexSessionConfig
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
-from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
+from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin, _tool_turn
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -106,21 +106,7 @@ def test_keep_zero_tool_followup_keeps_retained_current_audio():
     config = {
         "conversation": history,
         "conversation_view": list(conversation.session.render_history_view(conversation.policy).messages),
-        "qwen_tool_turns": [
-            {
-                "history_len": len(history),
-                "messages": [
-                    {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [
-                            {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
-                        ],
-                    },
-                    {"role": "tool", "tool_call_id": "call_1", "content": "tool result"},
-                ],
-            }
-        ],
+        "qwen_tool_turns": [_tool_turn(len(history), "call_1", "lookup", "{}", "tool result")],
     }
 
     prepared = conversation.plugin.prepare_prompt_config(
