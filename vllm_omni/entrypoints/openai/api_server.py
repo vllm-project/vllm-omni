@@ -110,20 +110,17 @@ from vllm_omni.entrypoints.openai.live.serving import router as live_router
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest as OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.protocol.images import ImageGenerationRequest as ImageGenerationRequest
-from vllm_omni.entrypoints.openai.protocol.rollout import (
-    CreateSessionRequest,
-    RolloutStepRequest,
-)
 from vllm_omni.entrypoints.openai.protocol.run import RunRequest
 from vllm_omni.entrypoints.openai.realtime.api_router import realtime_websocket as realtime_websocket
 from vllm_omni.entrypoints.openai.realtime.api_router import router as realtime_router
 from vllm_omni.entrypoints.openai.realtime.duplex.serving import OmniDuplexSessionHandler
 from vllm_omni.entrypoints.openai.realtime.turn.serving import TurnRealtimeHandler
-from vllm_omni.entrypoints.openai.rollout_session import (
-    RolloutSessionCapacityError,
-    RolloutSessionClosedError,
-    RolloutSessionNotFoundError,
-)
+from vllm_omni.entrypoints.openai.rollout_router import close_rollout_session as close_rollout_session
+from vllm_omni.entrypoints.openai.rollout_router import create_rollout_session as create_rollout_session
+from vllm_omni.entrypoints.openai.rollout_router import reset_rollout_session as reset_rollout_session
+from vllm_omni.entrypoints.openai.rollout_router import rollout_session_status as rollout_session_status
+from vllm_omni.entrypoints.openai.rollout_router import rollout_step as rollout_step
+from vllm_omni.entrypoints.openai.rollout_router import router as rollout_router
 from vllm_omni.entrypoints.openai.serving_audio_generate import OmniOpenAIServingAudioGenerate
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 from vllm_omni.entrypoints.openai.serving_rl_rollout import ServingRLRollout
@@ -376,18 +373,7 @@ async def omni_run_server_worker(
         AsyncExitStack() as server_lifecycle,
     ):
         server_lifecycle.callback(sock.close)
-        supported_tasks: tuple[str, ...]
-        if hasattr(engine_client, "get_supported_tasks"):
-            supported_tasks = tuple(await engine_client.get_supported_tasks())
-        else:
-            supported_tasks = ("generate",)
-        if not supported_tasks:
-            # Only default to "generate" when get_supported_tasks is not implemented;
-            # TTS-only models intentionally return an empty set.
-            if not hasattr(engine_client, "get_supported_tasks"):
-                supported_tasks = ("generate",)
-
-        # OMNI: Pass supported_tasks to build_app (required by upstream vLLM)
+        supported_tasks = await _supported_tasks(engine_client)
         app = build_openai_app(args, supported_tasks)
         provider = getattr(getattr(engine_client, "engine", None), "tracer_provider", None)
         if provider is not None:
@@ -845,8 +831,6 @@ async def _init_duplex_app_state(
     # ordinary chat service runs on it unchanged: a chat request is a turn-based
     # request on the same pipeline, not a session, and costs no admission slot.
     state.openai_serving_chat = await _init_duplex_chat(engine_client, state, args, request_logger)
-    state.enable_server_load_tracking = getattr(args, "enable_server_load_tracking", False)
-    state.server_load_metrics = 0
     if engine_client.engine.duplex_frontend_group_count == 0:
         logger.warning("Duplex sessions unavailable on this frontend: no complete replica group survived startup")
     elif state.openai_serving_chat is not None:
@@ -878,10 +862,7 @@ async def _init_duplex_chat(
     """
     if engine_client.session_only or not engine_client.duplex_capabilities.supports_chat_completions:
         return None
-    supported_tasks: set[str] = {"generate"}
-    if hasattr(engine_client, "get_supported_tasks"):
-        supported_tasks = set(await engine_client.get_supported_tasks())
-    if "generate" not in supported_tasks:
+    if "generate" not in state.supported_tasks:
         return None
 
     resolved_chat_template = await _resolve_chat_template(engine_client, args)
@@ -1006,6 +987,113 @@ class _UnsupportedAnthropicMessages:
         return self._unsupported()
 
 
+async def _supported_tasks(engine_client: EngineClient) -> tuple[str, ...]:
+    # An explicit empty result is meaningful for some speech deployments.
+    if hasattr(engine_client, "get_supported_tasks"):
+        return tuple(await engine_client.get_supported_tasks())
+    return ("generate",)
+
+
+def _init_diffusion_app_state(
+    engine_client: EngineClient,
+    state: State,
+    args: Namespace,
+    base_model_paths: list[BaseModelPath],
+    served_model_names: list[str],
+    request_logger: RequestLogger | None,
+    speech_cache_config: SpeechCacheConfig,
+) -> None:
+    supported_tasks = state.supported_tasks
+    model_name = served_model_names[0] if served_model_names else args.model
+    state.vllm_config = None
+    state.diffusion_engine = engine_client
+    state.openai_serving_models = openai_models_serving._DiffusionServingModels(base_model_paths)
+    # OMNI: tokenization endpoints are not supported in pure diffusion mode.
+    state.serving_tokenization = None
+    # OMNI: the Anthropic Messages API is LLM-only; reject it with a clear
+    # 501 instead of leaving the state key missing (the router otherwise
+    # falls back to the None tokenization handler).
+    state.anthropic_serving_messages = _UnsupportedAnthropicMessages()
+
+    # Image models also serve chat requests that return generated images.
+    enable_chat = bool(supported_tasks & {"generate", "x2i"})
+    state.openai_serving_chat = (
+        OmniOpenAIServingChat.for_diffusion(
+            diffusion_engine=engine_client,  # type: ignore
+            model_name=model_name,
+            enable_force_include_usage=args.enable_force_include_usage,
+        )
+        if enable_chat
+        else None
+    )
+
+    state.openai_serving_chat_batch = (
+        OmniOpenAIServingChatBatch.for_diffusion(
+            diffusion_engine=engine_client,  # type: ignore
+            model_name=model_name,
+        )
+        if enable_chat
+        else None
+    )
+
+    state.openai_serving_audio_generate = (
+        OmniOpenAIServingAudioGenerate.for_diffusion(
+            engine_client, state.openai_serving_models, request_logger=request_logger, model_name=model_name
+        )
+        if "audio_generate" in supported_tasks
+        else None
+    )
+
+    # video related
+    state.openai_serving_video = (
+        OmniOpenAIServingVideo.for_diffusion(
+            diffusion_engine=engine_client,  # type: ignore
+            model_name=model_name,
+            stage_configs=state.stage_configs,
+        )
+        if "x2v" in supported_tasks
+        else None
+    )
+    state.openai_streaming_video_output = (
+        OmniStreamingVideoOutputHandler(
+            engine_client=engine_client,
+            model_name=model_name,
+            stage_configs=state.stage_configs,
+            proxy_spec=live_proxy_spec(engine_client, state.stage_configs),
+            allowed_local_media_path=getattr(args, "allowed_local_media_path", "") or "",
+        )
+        if "x2v" in supported_tasks
+        else None
+    )
+    state.openai_serving_speech = (
+        OmniOpenAIServingSpeech.for_diffusion(
+            diffusion_engine=engine_client,
+            model_name=model_name,
+            served_model_names=served_model_names,
+            stage_configs=state.stage_configs,
+            speech_cache_config=speech_cache_config,
+            allowed_local_media_path=getattr(args, "allowed_local_media_path", ""),
+            allowed_media_domains=getattr(args, "allowed_media_domains", None),
+            request_logger=request_logger,
+        )
+        if "speech" in supported_tasks
+        else None
+    )
+    state.openai_serving_duplex = None
+    state.openai_streaming_speech = None
+    state.openai_streaming_video = None
+    state.openai_serving_realtime_robot = ServingRealtimeRobotOpenPI.create_policy_server(
+        engine_client=engine_client,
+        model_name=model_name,
+    )
+    if state.openai_serving_realtime_robot is not None:
+        state.rl_rollout_serving = ServingRLRollout(state.openai_serving_realtime_robot)
+    else:
+        state.rl_rollout_serving = None
+
+    logger.info("Pure diffusion API server initialized for model: %s", model_name)
+
+
 async def omni_init_app_state(
     engine_client: EngineClient,
     state: State,
@@ -1015,8 +1103,7 @@ async def omni_init_app_state(
 
     Sets up the application state with model information, request logger,
     and other server configuration needed for handling API requests.
-    Automatically detects pure diffusion mode (single diffusion stage) and
-    handles it appropriately.
+    Selects native duplex, all-diffusion or standard serving based on the engine.
 
     Args:
         engine_client: Engine client instance (AsyncOmni)
@@ -1032,22 +1119,8 @@ async def omni_init_app_state(
     # Get vllm_config from engine_client (following 0.14.0 pattern)
     vllm_config = await openai_app_state._get_vllm_config(engine_client)
 
-    # Detect if it's Diffusion mode (every stage is a diffusion stage). This
-    # covers both single-stage diffusion and multi-stage diffusion pipelines
-    # such as the Wan Encode/Generation (EG) (text_encode + dit) disaggregation,
-    # which must use the diffusion serving path (no vllm_config) rather than the
-    # LLM/multi-stage path.
-    is_pure_diffusion = False
-    if hasattr(engine_client, "stage_configs") and engine_client.stage_configs:
-        stage_configs = engine_client.stage_configs
-        if all(get_stage_type(sc) == "diffusion" for sc in stage_configs):
-            is_pure_diffusion = True
-            logger.info("Detected diffusion mode (%d diffusion stage(s))", len(stage_configs))
-
-    supported_tasks: set[str] = {"generate"}
-    if hasattr(engine_client, "get_supported_tasks"):
-        supported_tasks = set(await engine_client.get_supported_tasks())
-    state.supported_tasks = frozenset(supported_tasks)
+    supported_tasks = frozenset(await _supported_tasks(engine_client))
+    state.supported_tasks = supported_tasks
     logger.info("Supported tasks: %s", supported_tasks)
 
     if args.served_model_name is not None:
@@ -1069,110 +1142,24 @@ async def omni_init_app_state(
     state.live_session_deploy_config = None
 
     # For omni models
-    state.stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None
-    model_name = served_model_names[0] if served_model_names else args.model
+    state.stage_configs = getattr(engine_client, "stage_configs", None)
     state.run_serving = ServingRun(engine_client)
+    state.enable_server_load_tracking = getattr(args, "enable_server_load_tracking", False)
+    state.server_load_metrics = 0
 
     # Initialize the API surface for the selected engine, not just the model.
     if isinstance(engine_client, DuplexOmni):
         await _init_duplex_app_state(engine_client, state, args, base_model_paths, vllm_config, request_logger)
         return
 
-    # Pure Diffusion mode: use simplified initialization logic
-    if is_pure_diffusion:
-        state.vllm_config = None
-        state.diffusion_engine = engine_client
-        state.openai_serving_models = openai_models_serving._DiffusionServingModels(base_model_paths)
-        # OMNI: tokenization endpoints are not supported in pure diffusion mode.
-        state.serving_tokenization = None
-        # OMNI: the Anthropic Messages API is LLM-only; reject it with a clear
-        # 501 instead of leaving the state key missing (the router otherwise
-        # falls back to the None tokenization handler).
-        state.anthropic_serving_messages = _UnsupportedAnthropicMessages()
-
-        # Image models also serve chat requests that return generated images.
-        enable_chat = bool(supported_tasks & {"generate", "x2i"})
-        state.openai_serving_chat = (
-            OmniOpenAIServingChat.for_diffusion(
-                diffusion_engine=engine_client,  # type: ignore
-                model_name=model_name,
-                enable_force_include_usage=args.enable_force_include_usage,
-            )
-            if enable_chat
-            else None
+    # This includes pipelines that split text encoding and denoising across diffusion stages.
+    if state.stage_configs and all(get_stage_type(sc) == "diffusion" for sc in state.stage_configs):
+        _init_diffusion_app_state(
+            engine_client, state, args, base_model_paths, served_model_names, request_logger, speech_cache_config
         )
-
-        state.openai_serving_chat_batch = (
-            OmniOpenAIServingChatBatch.for_diffusion(
-                diffusion_engine=engine_client,  # type: ignore
-                model_name=model_name,
-            )
-            if enable_chat
-            else None
-        )
-
-        state.openai_serving_audio_generate = (
-            OmniOpenAIServingAudioGenerate.for_diffusion(
-                engine_client, state.openai_serving_models, request_logger=request_logger, model_name=model_name
-            )
-            if "audio_generate" in supported_tasks
-            else None
-        )
-
-        # video related
-        diffusion_stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None
-        state.openai_serving_video = (
-            OmniOpenAIServingVideo.for_diffusion(
-                diffusion_engine=engine_client,  # type: ignore
-                model_name=model_name,
-                stage_configs=diffusion_stage_configs,
-            )
-            if "x2v" in supported_tasks
-            else None
-        )
-        state.openai_streaming_video_output = (
-            OmniStreamingVideoOutputHandler(
-                engine_client=engine_client,
-                model_name=model_name,
-                stage_configs=diffusion_stage_configs,
-                proxy_spec=live_proxy_spec(engine_client, diffusion_stage_configs),
-                allowed_local_media_path=getattr(args, "allowed_local_media_path", "") or "",
-            )
-            if "x2v" in supported_tasks
-            else None
-        )
-        state.openai_serving_speech = (
-            OmniOpenAIServingSpeech.for_diffusion(
-                diffusion_engine=engine_client,
-                model_name=model_name,
-                served_model_names=served_model_names,
-                stage_configs=diffusion_stage_configs,
-                speech_cache_config=speech_cache_config,
-                allowed_local_media_path=getattr(args, "allowed_local_media_path", ""),
-                allowed_media_domains=getattr(args, "allowed_media_domains", None),
-                request_logger=request_logger,
-            )
-            if "speech" in supported_tasks
-            else None
-        )
-        state.openai_serving_duplex = None
-        state.openai_streaming_speech = None
-        state.openai_streaming_video = None
-        state.openai_serving_realtime_robot = ServingRealtimeRobotOpenPI.create_policy_server(
-            engine_client=engine_client,
-            model_name=model_name,
-        )
-        if state.openai_serving_realtime_robot is not None:
-            state.rl_rollout_serving = ServingRLRollout(state.openai_serving_realtime_robot)
-        else:
-            state.rl_rollout_serving = None
-
-        state.enable_server_load_tracking = getattr(args, "enable_server_load_tracking", False)
-        state.server_load_metrics = 0
-        logger.info("Pure diffusion API server initialized for model: %s", model_name)
         return
 
-    # LLM or multi-stage mode: use standard initialization logic
+    model_name = served_model_names[0] if served_model_names else args.model
     if vllm_config is None:
         # Try to get vllm_config from engine_client
         vllm_config = await openai_app_state._get_vllm_config(engine_client)
@@ -1504,9 +1491,6 @@ async def omni_init_app_state(
     )
     state.rl_rollout_serving = None
 
-    state.enable_server_load_tracking = args.enable_server_load_tracking
-    state.server_load_metrics = 0
-
 
 def _resolve_api_server_count(args: Namespace, client_config: OmniClientConfig | None) -> int:
     """Resolve frontend topology once, from the launcher's client configuration."""
@@ -1549,76 +1533,7 @@ async def run_stage(request: RunRequest, raw_request: Request):
     return response.model_dump(exclude_none=True)
 
 
-# RL Rollout serving (RFC #3747, P0)
-
-
-def _rl_rollout_serving(request: Request) -> ServingRLRollout:
-    serving = getattr(request.app.state, "rl_rollout_serving", None)
-    if serving is None:
-        raise HTTPException(status_code=501, detail="RL rollout serving not available for this model.")
-    return serving
-
-
-@router.post("/v1/realtime/sessions")
-async def create_rollout_session(body: CreateSessionRequest, request: Request):
-    serving = _rl_rollout_serving(request)
-    try:
-        return (await serving.create_session(body)).model_dump()
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RolloutSessionCapacityError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-
-
-@router.post("/v1/realtime/sessions/{session_id}/step")
-async def rollout_step(session_id: str, body: RolloutStepRequest, request: Request):
-    serving = _rl_rollout_serving(request)
-    response = await serving.step(session_id, body)
-    if response.error is not None:
-        status_code = None
-        if response.error.code == "session_not_found":
-            status_code = 404
-        elif response.error.code == "session_closed":
-            status_code = 410
-        elif response.error.code in {"invalid_request", "step_already_committed", "step_out_of_order"}:
-            status_code = 400
-        if status_code is not None:
-            return JSONResponse(content=response.model_dump(), status_code=status_code)
-    return response.model_dump()
-
-
-@router.post("/v1/realtime/sessions/{session_id}/reset")
-async def reset_rollout_session(session_id: str, request: Request):
-    serving = _rl_rollout_serving(request)
-    try:
-        return (await serving.reset_session(session_id)).model_dump()
-    except RolloutSessionNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found.")
-    except RolloutSessionClosedError:
-        raise HTTPException(status_code=410, detail=f"Session {session_id!r} is closed.")
-
-
-@router.post("/v1/realtime/sessions/{session_id}/close")
-async def close_rollout_session(session_id: str, request: Request):
-    serving = _rl_rollout_serving(request)
-    try:
-        await serving.close_session(session_id)
-        return {"session_id": session_id, "closed": True}
-    except RolloutSessionNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found.")
-    except RolloutSessionClosedError:
-        return {"session_id": session_id, "closed": True}
-
-
-@router.get("/v1/realtime/sessions/{session_id}/status")
-async def rollout_session_status(session_id: str, request: Request):
-    serving = _rl_rollout_serving(request)
-    try:
-        return (await serving.get_status(session_id)).model_dump()
-    except RolloutSessionNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Session {session_id!r} not found.")
-    except RolloutSessionClosedError:
-        raise HTTPException(status_code=410, detail=f"Session {session_id!r} is closed.")
+router.include_router(rollout_router)
 
 
 # Health and Model endpoints for diffusion mode

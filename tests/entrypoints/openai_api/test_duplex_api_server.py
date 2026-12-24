@@ -664,11 +664,12 @@ async def test_duplex_chat_initialization_respects_model_gates(
     chat_ctor = mocker.patch.object(api_server, "OmniOpenAIServingChat")
     engine = _FakeDuplexOmni()
     engine._capabilities = DuplexCapabilities(supports_chat_completions=supports_chat)
-    mocker.patch.object(engine, "get_supported_tasks", return_value=supported_tasks)
+    get_tasks = mocker.patch.object(engine, "get_supported_tasks", return_value=supported_tasks)
     state = State()
 
     await api_server.omni_init_app_state(engine, state, _minimal_args())
 
+    get_tasks.assert_awaited_once_with()
     assert state.openai_serving_chat is None
     assert state.openai_serving_chat_batch is None
     renderer_ctor.assert_not_called()
