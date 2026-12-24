@@ -4949,7 +4949,7 @@
     "tests/model_executor/models/minicpmo_4_5/test_pipeline.py::TestArchAliases::test_shared_minicpmo_alias_present": 0.0017564594745635986,
     "tests/model_executor/models/minicpmo_4_5/test_pipeline.py::TestDeployTopology::test_no_async_chunk_selects_full_payload_processor": 0.021144304424524307,
     "tests/model_executor/models/minicpmo_4_5/test_pipeline.py::TestDeployTopology::test_npu_graph_configuration_is_stage_scoped[minicpmo_4_5.yaml]": 0.021060479804873466,
-    "tests/model_executor/models/minicpmo_4_5/test_pipeline.py::TestDeployTopology::test_npu_graph_configuration_is_stage_scoped[minicpmo_4_5_2gpu.yaml]": 0.010828642174601555,
+    "tests/model_executor/models/minicpmo_4_5/test_pipeline.py::TestDeployTopology::test_npu_graph_configuration_is_stage_scoped[minicpmo_4_5_2device.yaml]": 0.010828642174601555,
     "tests/model_executor/models/minicpmo_4_5/test_pipeline.py::TestDeployTopology::test_npu_graph_configuration_is_stage_scoped[minicpmo_4_5_3gpu.yaml]": 0.011308033019304276,
     "tests/model_executor/models/minicpmo_4_5/test_pipeline.py::TestDeployTopology::test_pipeline_exposes_full_and_async_payload_hooks": 0.0017167460173368454,
     "tests/model_executor/models/minicpmo_4_5/test_pipeline.py::TestHfConfigPredicate::test_accepts_4_5_string": 0.0017049089074134827,

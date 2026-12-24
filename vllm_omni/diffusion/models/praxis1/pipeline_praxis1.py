@@ -340,6 +340,8 @@ class Praxis1Pipeline(nn.Module):
         }
         optional = {
             "action_horizon": self.sampler.exec_horizon,
+            "max_action_horizon": self.sampler.exec_horizon,
+            "default_action_horizon": self.sampler.exec_horizon,
             "first_action_horizon": min(21, self.sampler.exec_horizon),
             "control_mode": self.sampler.control_mode,
         }

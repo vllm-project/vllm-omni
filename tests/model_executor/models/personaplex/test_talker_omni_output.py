@@ -33,6 +33,35 @@ def test_make_omni_output_keeps_token_rows_for_mixed_prefill_and_live_rows():
     assert torch.equal(out.multimodal_outputs["codes"]["audio"], live_codes)
 
 
+def test_make_omni_output_emits_live_codes_per_request_by_req_id():
+    class _Live:
+        def __init__(self):
+            self.codes = {"a": torch.full((1, 8), 3, dtype=torch.long)}
+
+        def take_codes(self, request_id):
+            return self.codes.pop(request_id, None)
+
+        def is_preempted(self, request_id):
+            return request_id == "b"
+
+    talker = SimpleNamespace(_personaplex_live_stage0=_Live(), dep_q=16)
+    hidden = torch.randn(2, 16)
+
+    out = PersonaPlexTalkerForConditionalGeneration.make_omni_output(
+        talker,
+        hidden,
+        model_intermediate_buffer=[
+            {"req_id": "a", "personaplex_live": {"seq": 2}},
+            {"req_id": "b", "personaplex_live": {"seq": 3}},
+        ],
+    )
+
+    codes = out.multimodal_outputs["codes"]["audio"]
+    assert codes[0].tolist() == [[3] * 8]
+    assert codes[1].shape == (0, 16)
+    assert out.multimodal_outputs["live_preempted"] == [False, True]
+
+
 def test_personaplex_talker_creates_owned_v2_state():
     model = SimpleNamespace()
     with patch("vllm_omni.model_executor.models.personaplex.model_state.PersonaPlexModelState") as state:
@@ -56,15 +85,18 @@ def test_personaplex_tensor_forward_keeps_full_graph_eligible():
 
 
 @pytest.mark.parametrize(
-    ("use_v2", "mode", "async_chunk", "supported"),
+    ("use_v2", "mode", "async_chunk", "live", "supported"),
     [
-        (True, "turn", False, False),
-        (True, "turn", True, False),
-        (True, "duplex", False, False),
-        (True, "duplex", True, True),
+        (True, "turn", False, False, False),
+        (True, "turn", True, False, False),
+        (True, "turn", True, True, True),
+        (True, "turn", False, True, False),
+        (True, "duplex", False, False, False),
+        (True, "duplex", True, False, True),
+        (True, "duplex", True, True, True),
     ],
 )
-def test_personaplex_runner_mode_guard(use_v2, mode, async_chunk, supported):
+def test_personaplex_runner_mode_guard(use_v2, mode, async_chunk, live, supported):
     from vllm_omni.model_executor.models.personaplex.configuration_personaplex import PersonaPlexConfig
 
     config = SimpleNamespace(
@@ -72,6 +104,7 @@ def test_personaplex_runner_mode_guard(use_v2, mode, async_chunk, supported):
             use_v2_model_runner=use_v2,
             session_mode=mode,
             async_chunk=async_chunk,
+            supports_live_sessions=live,
             hf_config=PersonaPlexConfig(),
             dtype=torch.bfloat16,
         )

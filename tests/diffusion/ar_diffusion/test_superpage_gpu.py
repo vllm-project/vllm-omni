@@ -72,6 +72,7 @@ def tag_keys(key, start):
         key[:, 0, j] = (ids // 128**j) % 128
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
 @pytest.mark.parametrize("frame,sink,heads", [(1560, 9, 10), (168, 9, 2), (168, 0, 2)])
 @torch.inference_mode()
@@ -140,6 +141,7 @@ def test_superpage_visible_multiset_and_dense_order(frame, sink, heads):
     ss.close()
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
 @torch.inference_mode()
 def test_superpage_compiled_graph_changes_layers_and_current_kv():
@@ -175,6 +177,7 @@ def test_superpage_compiled_graph_changes_layers_and_current_kv():
         state.close()
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
 @torch.inference_mode()
 def test_superpage_action_and_capacity_errors(monkeypatch):
@@ -214,3 +217,35 @@ def test_runner_superpage_selection(monkeypatch, page, version, expected):
     assert runner.kv_cache.block_size == expected
     assert runner.kv_cache.visibility_block_size == 16
     assert runner.kv_cache.superpage_size == (page if expected == page else 0)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "key,page,version,served",
+    [
+        ("lingbot_sp_fast_path", 160, 3, True),
+        ("lingbot_sp2_fast_path", 160, 3, True),
+        ("lingbot_sp_fast_path", 160, 2, False),
+        ("lingbot_sp_fast_path", 0, 3, False),
+        ("lingbot_sp_fast_path", 128, 4, False),
+    ],
+)
+def test_runner_sp_fast_path_requires_effective_160_page(monkeypatch, key, page, version, served):
+    import importlib
+    from dataclasses import replace
+
+    from tests.diffusion.ar_diffusion.test_capability_runner import CapablePipeline, lingbot_like_spec, make_runner
+
+    paged_attention = importlib.import_module("vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention")
+    monkeypatch.setattr(paged_attention, "_resolve_fa_version", lambda _: version)
+    pipeline = CapablePipeline(replace(lingbot_like_spec(), tokens_per_frame=1560))
+    runner = make_runner(pipeline, preallocate=False)
+    runner.od_config.model_config = {key: True}
+    runner.ar_diffusion_kv_config.superpage_tokens = page
+    if served:
+        runner._preallocate_kv_cache(available_bytes=1 << 30)
+        assert runner.kv_cache.superpage_size == runner.kv_cache.block_size == 160
+    else:
+        with pytest.raises(RuntimeError, match="requires 160-token KV superpages.*FA3/FA4.*lingbot_profile"):
+            runner._preallocate_kv_cache(available_bytes=1 << 30)
+        assert runner.kv_cache is None

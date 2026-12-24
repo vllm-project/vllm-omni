@@ -161,6 +161,9 @@ class HiggsAudioRMSNorm(nn.Module):
         return self.weight * hidden_states.to(input_dtype)
 
 
+_RoutingIndices = tuple[torch.Tensor, torch.Tensor]
+
+
 class HiggsAudioV2DecoderLayer(LlamaDecoderLayer):
     """One transformer block: vLLM-native attention + DualFFN-routed MLPs.
 
@@ -180,7 +183,7 @@ class HiggsAudioV2DecoderLayer(LlamaDecoderLayer):
 
     The classical (non-fused-residual) transformer pattern is used so the per-
     position split is straightforward. vLLM's compiled forward path passes
-    ``audio_token_mask`` through as an extra layer kwarg via
+    ``routing`` through as an extra layer kwarg via
     :class:`HiggsAudioV2TalkerForConditionalGeneration.forward`.
     """
 
@@ -213,7 +216,7 @@ class HiggsAudioV2DecoderLayer(LlamaDecoderLayer):
         hidden: torch.Tensor,
         text_norm: nn.Module,
         audio_norm: HiggsAudioRMSNorm,
-        audio_mask: torch.Tensor | None,
+        routing: _RoutingIndices | None,
         residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per-position routed RMSNorm with residual handling.
@@ -231,44 +234,35 @@ class HiggsAudioV2DecoderLayer(LlamaDecoderLayer):
         if residual is not None:
             hidden = hidden + residual
         new_residual = hidden
-        if audio_mask is None:
+        if routing is None:
             return audio_norm(hidden), new_residual
-        mask_flat = audio_mask.reshape(-1)
-        if hidden.ndim == 3:
-            hidden_flat = hidden.reshape(-1, hidden.shape[-1])
-        else:
-            hidden_flat = hidden
-        out = hidden_flat.clone()
-        if (~mask_flat).any():
-            text_out = text_norm(hidden_flat[~mask_flat])
-            # vLLM compiled RMSNorm.forward(x) returns Tensor; some variants
-            # return (Tensor, residual). Normalize to Tensor.
+        text, audio = routing
+        rows = hidden.reshape(-1, hidden.shape[-1])
+        out = torch.empty_like(rows)
+        if text.numel():
+            text_out = text_norm(rows.index_select(0, text))
             if isinstance(text_out, tuple):
                 text_out = text_out[0]
-            out[~mask_flat] = text_out.to(out.dtype)
-        if mask_flat.any():
-            audio_out = audio_norm(hidden_flat[mask_flat])
-            out[mask_flat] = audio_out.to(out.dtype)
+            out.index_copy_(0, text, text_out.to(out.dtype))
+        if audio.numel():
+            out.index_copy_(0, audio, audio_norm(rows.index_select(0, audio)).to(out.dtype))
         return out.reshape_as(hidden), new_residual
 
     def _routed_mlp(
         self,
         hidden: torch.Tensor,
-        audio_mask: torch.Tensor | None,
+        routing: _RoutingIndices | None,
     ) -> torch.Tensor:
         """Apply ``audio_mlp`` to mask positions and ``mlp`` to non-mask positions."""
-        if audio_mask is None:
+        if routing is None:
             return self.audio_mlp(hidden)
-        mask_flat = audio_mask.reshape(-1)
-        if hidden.ndim == 3:
-            hidden_flat = hidden.reshape(-1, hidden.shape[-1])
-        else:
-            hidden_flat = hidden
-        out = torch.zeros_like(hidden_flat)
-        if (~mask_flat).any():
-            out[~mask_flat] = self.mlp(hidden_flat[~mask_flat]).to(out.dtype)
-        if mask_flat.any():
-            out[mask_flat] = self.audio_mlp(hidden_flat[mask_flat]).to(out.dtype)
+        text, audio = routing
+        rows = hidden.reshape(-1, hidden.shape[-1])
+        out = torch.empty_like(rows)
+        if text.numel():
+            out.index_copy_(0, text, self.mlp(rows.index_select(0, text)).to(out.dtype))
+        if audio.numel():
+            out.index_copy_(0, audio, self.audio_mlp(rows.index_select(0, audio)).to(out.dtype))
         return out.reshape_as(hidden)
 
     # ------------------------------------------------------------------ forward
@@ -278,7 +272,7 @@ class HiggsAudioV2DecoderLayer(LlamaDecoderLayer):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         *,
-        audio_token_mask: torch.Tensor | None = None,
+        routing: _RoutingIndices | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Fused-residual pattern (compatible with vLLM's LlamaModel forward
         # loop which calls ``hidden, residual = self.norm(hidden, residual)``
@@ -287,7 +281,7 @@ class HiggsAudioV2DecoderLayer(LlamaDecoderLayer):
             hidden_states,
             self.input_layernorm,
             self.audio_input_layernorm,
-            audio_token_mask,
+            routing,
             residual,
         )
         attn_out = self.self_attn(positions=positions, hidden_states=attn_input)
@@ -296,10 +290,10 @@ class HiggsAudioV2DecoderLayer(LlamaDecoderLayer):
             attn_out,
             self.post_attention_layernorm,
             self.audio_post_attention_layernorm,
-            audio_token_mask,
+            routing,
             residual,
         )
-        mlp_out = self._routed_mlp(mlp_input, audio_token_mask)
+        mlp_out = self._routed_mlp(mlp_input, routing)
         return mlp_out, residual
 
 
@@ -963,10 +957,11 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
             # ``self._audio_state[req_id]`` by :meth:`sample`).
             hidden_states = self._maybe_apply_audio_feedback(hidden_states, input_ids)
 
-        audio_mask = self.audio_token_mask(input_ids) if input_ids is not None else None
-        # Resolve uniform audio routing once instead of indexing in every layer.
-        if audio_mask is not None and audio_mask.all().item():
-            audio_mask = None
+        routing = None
+        if input_ids is not None:
+            mask = self.audio_token_mask(input_ids).reshape(-1)
+            if not mask.all().item():
+                routing = ((~mask).nonzero().flatten(), mask.nonzero().flatten())
 
         # Fused-residual loop: layers return (hidden, residual)
         # where ``residual`` carries everything up to the post-MLP add.
@@ -976,7 +971,7 @@ class HiggsAudioV2TalkerForConditionalGeneration(nn.Module):
                 positions,
                 hidden_states,
                 residual,
-                audio_token_mask=audio_mask,
+                routing=routing,
             )
 
         # Final fused norm: combine final mlp_out with carried residual.

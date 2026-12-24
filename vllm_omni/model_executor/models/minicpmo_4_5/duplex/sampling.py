@@ -10,13 +10,10 @@ import torch
 from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
+from vllm_omni.model_executor.duplex_action_capture import publish_action_capture
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingHelper
 from vllm_omni.utils.device_copy import index_to_device
 from vllm_omni.worker_v2.omni_sampler import OmniSampler
-
-
-def _keep_thinker_payload(payload: dict[str, Any], num_sampled: list[int]) -> dict[str, Any]:
-    return payload
 
 
 def _sampling_context(input_batch: Any, infos: dict[str, Any]) -> SimpleNamespace:
@@ -137,7 +134,24 @@ class MiniCPMO45DuplexSampler(OmniSampler):
         # mirrors it into multimodal_output too, so every llm2tts row would be
         # accumulated twice and the per-unit ledger lookup would fail.
         output = super().sample_step(hidden_states, input_batch, req_states, grammar_output, standard_sample)
-        return replace(output, include_hidden_states=False, finalize_multimodal=_keep_thinker_payload)
+        request_sessions = getattr(self.model, "_minicpmo45_duplex_request_sessions", None) or {}
+        helper = getattr(self.model, "_minicpmo45_duplex_data_plane_helper", None)
+        sessions = getattr(helper, "sessions", None) or {}
+        speech_yield = []
+        for request_id in input_batch.req_ids:
+            state = sessions.get(request_sessions.get(str(request_id)))
+            speech_yield.append(int(state is not None and state.keep_listen_this_step))
+            if state is not None:
+                state.keep_listen_this_step = False
+
+        def finalize(payload: dict[str, Any], num_sampled: list[int]) -> dict[str, Any]:
+            return {**payload, "duplex_speech_yield": speech_yield}
+
+        output = replace(output, include_hidden_states=False, finalize_multimodal=finalize)
+        # The step's capture payloads ride the dedicated field, never multimodal_outputs.
+        producer = getattr(self.model, "_action_capture_producer", None)
+        entries = producer.take_step() if producer is not None else {}
+        return publish_action_capture(output, entries) if entries else output
 
     def __call__(self, logits: torch.Tensor, input_batch: Any) -> SamplerOutput:
         infos = getattr(self.model, "_mrv2_sampling_infos", {})

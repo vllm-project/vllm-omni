@@ -525,3 +525,38 @@ def test_optional_prefetch_failure_is_logged_once_and_can_retry(monkeypatch):
     assert log.warning.call_count == 1
     assert log.debug.call_count == 1
     runner._call_optional_model_hook("absent")
+
+
+def test_flat_generation_snapshot_partitions_ragged_audio_and_scalar_columns():
+    audio = [torch.empty(0), torch.arange(3, dtype=torch.float32), torch.ones(1)]
+    epoch = torch.tensor([6, 2, -1], dtype=torch.int32)
+    flags = torch.tensor([True, False, True])
+    snapshot = {"model_outputs": audio, "meta.duplex_epoch": epoch, "meta.turn_end": flags}
+    rows = OmniGenerationModelRunner._build_pooler_output_from_cpu(snapshot, 3)
+    for i, row in enumerate(rows):
+        assert torch.equal(row["model_outputs"], audio[i])
+        assert torch.equal(row["meta.duplex_epoch"], epoch[i])
+        assert torch.equal(row["meta.turn_end"], flags[i])
+    rows[0]["meta.duplex_epoch"].fill_(9)
+    assert rows[1]["meta.duplex_epoch"].item() == 2
+
+    snapshot["meta"] = {"broadcast": torch.tensor(17), "turn": epoch}
+    rows = OmniGenerationModelRunner._build_pooler_output_from_cpu(snapshot, 3)
+    assert [row["meta.turn"].item() for row in rows] == [9, 2, -1]
+    assert all(row["meta.broadcast"].item() == 17 for row in rows)
+
+
+def test_sample_tokens_updates_pending_generation_recv_hold():
+    output = OmniOutput(text_hidden_states=torch.empty(0), multimodal_outputs={})
+    runner = _make_runner(output, num_reqs=2)
+    runner._retains_state_across_chunks = True
+    runner._reserve_native_data_plane_outputs = MagicMock()
+    runner._finalize_native_data_plane_output = lambda value: value
+    runner.model = SimpleNamespace(get_pending_generation_request_ids=lambda: {"req-0"})
+    plane = SimpleNamespace(update_pending_generation_recv_hold=MagicMock())
+    runner._omni_data_plane = plane
+
+    result = runner.sample_tokens()
+
+    assert result.pending_generation_req_ids == {"req-0"}
+    plane.update_pending_generation_recv_hold.assert_called_once_with(["req-0", "req-1"], {"req-0"})

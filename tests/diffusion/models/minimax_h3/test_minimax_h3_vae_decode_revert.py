@@ -9,6 +9,8 @@ copies, and ``_release_stage_cache`` must force the allocator-cache release
 (or fall back to a plain empty_cache when no component cache exists).
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -126,13 +128,20 @@ def test_stage_cache_release_forces_component_cache():
     assert cache.calls == [True]
 
 
+# Replace the module's platform instead of patching the shared one: vLLM's
+# Platform.__getattr__ resolves empty_cache from torch.<device_type>, so
+# monkeypatch would record and later restore a stale instance attribute.
+def test_stage_cache_release_allows_cpu_without_allocator(monkeypatch):
+    monkeypatch.setattr(pipeline_module, "current_omni_platform", SimpleNamespace(device_type="cpu"))
+    _pipeline()._release_stage_cache()
+
+
 def test_stage_cache_release_falls_back_to_empty_cache(monkeypatch):
     released = []
     monkeypatch.setattr(
-        pipeline_module.current_omni_platform,
-        "empty_cache",
-        lambda: released.append(True),
-        raising=True,
+        pipeline_module,
+        "current_omni_platform",
+        SimpleNamespace(device_type="cuda", empty_cache=lambda: released.append(True)),
     )
     pipeline = _pipeline()
     pipeline._release_stage_cache()

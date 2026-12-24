@@ -36,9 +36,19 @@ class PrecomputedDecodeRopeState(RopeState):
         self.table_lens = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
 
     def init_prefill_positions(
-        self, req_idx: int, model: torch.nn.Module, prefill_token_ids: list[int], mm_features: list
+        self,
+        req_idx: int,
+        model: torch.nn.Module,
+        prefill_token_ids: list[int],
+        mm_features: list,
+        position_delta: int | None = None,
     ) -> None:
         positions, delta = model.get_mrope_input_positions(prefill_token_ids, mm_features, **(_target_size.get() or {}))
+        if position_delta is not None and not mm_features:
+            # Transferred (P/D) text-only prefill: shift out-of-place so the
+            # model's own tensor is never mutated, and track the shift.
+            positions = (positions + position_delta).clamp(min=0)
+            delta = position_delta
         positions = positions[:, : self.max_model_len].cpu().numpy()
         self.table_lens.np[req_idx] = positions.shape[1]
         self.prefill_delta.np[req_idx] = delta

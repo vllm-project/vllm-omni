@@ -65,6 +65,12 @@
       }
     ]
   },
+  "additional_schedules": {
+    "transfer": {
+      "coordinate": "step_index",
+      "phases": [{"until": null, "layout": "dense"}]
+    }
+  },
   "small_request": {
     "below_tokens": 20000,
     "layout": "dense"

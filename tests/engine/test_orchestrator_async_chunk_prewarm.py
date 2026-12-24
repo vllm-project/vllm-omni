@@ -69,6 +69,8 @@ class _FakePool:
     def live_replica_ids(self) -> list[int]:
         return [0]
 
+    route_by_reference = False
+
     def select_code2wav_replica(self, request_id: str) -> int | None:
         return None
 
@@ -80,7 +82,9 @@ class _FakePool:
         prompt_text=None,
         expected_replica_id=None,
         requested_replica_id=None,
+        pinned_replica_id=None,
     ):
+        self.pin = pinned_replica_id
         self.submitted.append(request)
         return 0
 
@@ -458,3 +462,19 @@ async def test_duplex_session_submit_prewarms_bypassed_nonzero_entry_stage(mocke
 
     prewarm.assert_awaited_once()
     assert prewarm.await_args.args[0] == "bypass-req"
+
+
+@pytest.mark.asyncio
+async def test_reference_route_pins_prewarmed_turn(mocker):
+    orchestrator = _orchestrator(code2wav_prewarm_payload)
+    pool = orchestrator.stage_pools[2]
+    pool.route_by_reference = True
+    pool.select_reference_replica = mocker.Mock(return_value=1)
+    state = OrchestratorRequestState(
+        request_id="req", prompt=_prompt(_waveform()), sampling_params_list=_sampling_params(), final_stage_id=2
+    )
+    assert await orchestrator._prewarm_async_chunk_stages(
+        "req", _stage0(resumable=False), state, attach_prewarm_payload=True
+    )
+    pool.select_reference_replica.assert_called_once()
+    assert pool.pin == 1

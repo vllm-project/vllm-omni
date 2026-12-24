@@ -20,8 +20,8 @@ report generation. The `function` filter excludes this benchmark job.
 | NPU | async-prefix | English Seed-TTS | 1 / 16 / 32 / 64 | 32 / 256 / 1088 / 1088 | at 32 |
 
 The CUDA matrix has five runs. A3 nightly runs the four async-prefix Seed-TTS
-cases and uploads their performance JSON. Seed-TTS accuracy cases use all
-1088 utterances.
+cases and uploads their performance JSON plus the evaluated Seed-TTS
+`result_acc_*.json`. Seed-TTS accuracy cases use all 1088 utterances.
 Performance-only tiers use fixed prefixes of the pinned manifest:
 32 utterances at c1, 256 at c16 and 512 at CUDA c32. Every tier requires
 complete request/audio/metric coverage for its configured sample count.
@@ -42,8 +42,11 @@ parameters, so another model can reuse the same path with its own settings.
 
 The async-prefix benchmark profile uses MRv2 and enables async chunk and
 Thinker prefix caching only.
-CUDA uses two inference devices: Thinker TP1 on device 0, Talker and Code2Wav
-share device 1. CUDA Seed-TTS evaluators reuse device 1 after measurement.
+
+The CUDA nightly job inherits the production layout from `qwen3_omni_moe.yaml`.
+The Thinker (TP1) and Code2Wav share GPU 0 through MPS, and the Talker runs
+on GPU 1. The CUDA Seed-TTS evaluators reuse GPU 1 after measurement.
+
 NPU inherits the production topology and memory limits: Thinker TP2 on devices
 0 and 1, Talker and Code2Wav share device 2, and device 3 runs the evaluators.
 These IDs identify software Devices. Each A3 physical NPU contains two Devices
@@ -136,7 +139,6 @@ The numerical performance check uses mean busy RTF. The other measurements below
 | Mean client RTF | 0.777752 | 0.794242 | +2.12% |
 | Mean audio RTF | 0.771014 | 0.788487 | +2.27% |
 | Mean stall ratio | 0.053411 | 0.053518 | +0.20% |
-| Mean client TTFT (ms) | 529.631 | 576.200 | +8.79% |
 | Mean client TTFP (ms) | 812.461 | 884.290 | +8.84% |
 | Mean response TTFT (ms) | 400.083 | 449.960 | +12.47% |
 | Mean response TTFP (ms) | 661.450 | 738.439 | +11.64% |
@@ -146,12 +148,21 @@ The numerical performance check uses mean busy RTF. The other measurements below
 | P99 response TTFP (ms) | 1072.009 | 2058.277 | +92.00% |
 
 The shared runner persists one `result_test_*.json` for each dataset case,
-including quality, performance, software/data revisions, qualification scope
+including performance, software/data revisions, qualification scope
 and validation errors, before asserting success. HTML/Excel readers consume
 these ordinary performance artifacts. Performance subsets are marked
 `qualification_scope: performance-subset`; accuracy cases are `full-dataset`.
 Performance references must match the exact request count; subset and
 full-dataset measurements are separate workloads. Unmeasurable TPOT is null.
+
+When `ACC_BENCH_RESULT_DIR` is set, Daily-Omni and evaluated Seed-TTS cases
+also publish `result_acc_*.json` and omit the prefixed quality keys from the
+performance JSON. The CUDA async-prefix job writes Daily-Omni reports under
+`tests/e2e/accuracy/daily_omni/results` and Seed-TTS reports under
+`tests/e2e/accuracy/seed_tts/results`; the evaluated Seed-TTS case sets the
+Seed-TTS directory in `benchmark_env` so both suites in the combined job keep
+separate paths. The A3 async-prefix Seed-TTS job writes the Seed-TTS directory.
+Both jobs upload those accuracy files together with the performance JSON.
 
 Evaluated DuplexEval cases also publish `result_acc_*.json` under
 `tests/e2e/accuracy/omni_duplex_eval/results` (or `ACC_BENCH_RESULT_DIR`). This

@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 from torch import nn
@@ -35,6 +36,16 @@ from .transformer_cosmos3 import (
     _is_sp_active,
     _tf_config_get,
 )
+
+
+class _PackedPrepared(NamedTuple):
+    """State of one packed request, shared by the GEN phases."""
+
+    items: tuple[MaskItem, ...]
+    streams: list[torch.Tensor]
+    context: MultiviewAttentionContext
+    final_context: MultiviewAttentionContext | None
+    embed: Callable[[], torch.Tensor]
 
 
 class Cosmos3MultiviewCrossAttention(Cosmos3CrossAttention):
@@ -252,7 +263,7 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
             embeddings.append(hidden)
         return torch.cat(embeddings, dim=1)
 
-    def forward(
+    def _packed_preprocess(
         self,
         hidden_states: torch.Tensor,
         timestep: torch.Tensor,
@@ -265,8 +276,8 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
         noisy_frame_mask: torch.Tensor | None = None,
         rig_view_ids: torch.Tensor | None = None,
         lidar_condition_frames: int = 0,
-    ) -> torch.Tensor:
-        """Pack sensor-specific embeddings around the base transformer's shared GEN execution.
+    ) -> _PackedPrepared:
+        """Validate a packed request and prepare its UND cache, attention plan and streams.
 
         Captions arrive compacted from the pipeline with host-side lengths;
         no text-mask reduction or device-to-host synchronization is needed here.
@@ -346,18 +357,48 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
                 streams.append(targets[1])
             if len(streams) != len(items):
                 raise ValueError("Packed stream boundaries do not match the camera/LiDAR inputs.")
-            # Pass a temporary: retaining the packed embedding in this frame
-            # would keep it alive after SP sharding and throughout every layer.
-            hidden = self._run_gen_layers(
-                self._embed_packed_streams(
-                    items, streams, timestep, camera, noisy_frame_mask, rig_view_ids, lidar_condition_frames
-                ),
-                multiview_layout=context,
-                final_multiview_layout=final_context,
+
+        def embed() -> torch.Tensor:
+            return self._embed_packed_streams(
+                items, streams, timestep, camera, noisy_frame_mask, rig_view_ids, lidar_condition_frames
             )
+
+        return _PackedPrepared(items, streams, context, final_context, embed)
+
+    def _packed_gen_inputs(self, prep: _PackedPrepared) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """Embed and shard the packed streams, for callers that keep the GEN input (cache hooks)."""
+        with self._offload_context("generator"):
+            return self._shard_gen_inputs(prep.embed())
+
+    def _run_packed_gen_layers(
+        self,
+        prep: _PackedPrepared,
+        hidden_gen: torch.Tensor | None = None,
+        freqs_gen: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        gather_output: bool = True,
+    ) -> torch.Tensor:
+        """Run the GEN layers, on the output of ``_packed_gen_inputs`` when given."""
+        with self._offload_context("generator"):
+            return self._run_gen_layers(
+                prep.embed() if hidden_gen is None else hidden_gen,
+                freqs_gen=freqs_gen,
+                gather_output=gather_output,
+                multiview_layout=prep.context,
+                final_multiview_layout=prep.final_context,
+            )
+
+    def _packed_postprocess(self, hidden: torch.Tensor, prep: _PackedPrepared, *, gather: bool = False) -> torch.Tensor:
+        """Project GEN outputs of the target streams back to packed latents.
+
+        ``gather`` applies the SP gather first, for outputs left rank-local.
+        """
+        with self._offload_context("generator"):
+            if gather:
+                hidden = self.gen_sp_gather(hidden)
             outputs = []
             for item, latent, part in zip(
-                items, streams, hidden.split([item.num_tokens for item in items], dim=1), strict=True
+                prep.items, prep.streams, hidden.split([item.num_tokens for item in prep.items], dim=1), strict=True
             ):
                 if item.is_control:
                     continue
@@ -368,3 +409,33 @@ class Cosmos3MultiviewVFMTransformer(Cosmos3VFMTransformer):
                 patch = self.lidar_patch_hw if item.is_lidar else self.latent_patch_size
                 outputs.append(unpatchify_sensor(projected, tuple(latent.shape[1:]), patch))
             return pack_state(outputs)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.Tensor,
+        text_ids: torch.Tensor,
+        multiview_layout: MultiviewLayout,
+        packed_shapes: tuple[tuple[int, ...], ...],
+        caption_lengths: tuple[int, ...],
+        control_latents: list[torch.Tensor] | None = None,
+        lidar_control_latents: torch.Tensor | None = None,
+        noisy_frame_mask: torch.Tensor | None = None,
+        rig_view_ids: torch.Tensor | None = None,
+        lidar_condition_frames: int = 0,
+    ) -> torch.Tensor:
+        """Pack sensor-specific embeddings around the base transformer's shared GEN execution."""
+        prep = self._packed_preprocess(
+            hidden_states,
+            timestep,
+            text_ids,
+            multiview_layout,
+            packed_shapes,
+            caption_lengths,
+            control_latents=control_latents,
+            lidar_control_latents=lidar_control_latents,
+            noisy_frame_mask=noisy_frame_mask,
+            rig_view_ids=rig_view_ids,
+            lidar_condition_frames=lidar_condition_frames,
+        )
+        return self._packed_postprocess(self._run_packed_gen_layers(prep), prep)

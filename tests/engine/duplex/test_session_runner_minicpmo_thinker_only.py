@@ -62,7 +62,15 @@ def _thinker_only_plugin() -> MiniCPMO45DuplexPlugin:
     return plugin
 
 
-def _stage0(request_id: str, token_ids: list[int], text: str, *, stop: bool) -> SimpleNamespace:
+def _stage0(
+    request_id: str, token_ids: list[int], text: str, *, stop: bool, speech_yield: bool = False
+) -> SimpleNamespace:
+    multimodal_output: dict[str, object] = {
+        "latent": np.ones((1, 16), dtype=np.float32),
+        "special_token_ids": dict(SPECIAL_TOKEN_IDS),
+    }
+    if speech_yield:
+        multimodal_output["duplex_speech_yield"] = 1
     return SimpleNamespace(
         request_id=request_id,
         finished=False,
@@ -75,11 +83,37 @@ def _stage0(request_id: str, token_ids: list[int], text: str, *, stop: bool) -> 
                 multimodal_output={},
             )
         ],
-        multimodal_output={
-            "latent": np.ones((1, 16), dtype=np.float32),
-            "special_token_ids": dict(SPECIAL_TOKEN_IDS),
-        },
+        multimodal_output=multimodal_output,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speech_yield", [True, False], ids=["speech-yield", "ordinary-listen"])
+async def test_speech_yield_listen_closes_the_active_response_instead_of_continuing(speech_yield: bool) -> None:
+    h = await open_harness(plugin=_thinker_only_plugin(), stage_count=1)
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+
+        async def deliver(token_ids: list[int], text: str, *, stop: bool, yielded: bool = False):
+            snapshot = _stage0(request_id, token_ids, text, stop=stop, speech_yield=yielded)
+            return await h.deliver_and_settle(snapshot, stage_id=0, segment_finished=stop)
+
+        await deliver([LISTEN], "", stop=True)
+        await deliver([LISTEN, SPEAK, A], "嗯，", stop=False)
+        response_id = h.session.active_response_id
+        assert response_id is not None
+        submissions = len(h.port.submissions)
+
+        yielded = await deliver([LISTEN, SPEAK, A, CHUNK_EOS, LISTEN], "嗯，", stop=True, yielded=speech_yield)
+        done = [event for event in yielded if event.type == "response.done"]
+        assert [event.response_id for event in done] == ([response_id] if speech_yield else [])
+        assert ("response.listen" in types(yielded)) is speech_yield
+        assert (h.session.active_response_id is None) is speech_yield
+        assert len(h.port.submissions) == submissions + (0 if speech_yield else 1)
+        assert not any(event.type == "error" for event in yielded), types(yielded)
+    finally:
+        await close_harness(h)
 
 
 @pytest.mark.asyncio

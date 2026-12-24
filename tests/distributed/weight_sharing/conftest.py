@@ -43,7 +43,13 @@ def contracts(weight_sharing):
     return importlib.import_module(f"{weight_sharing.__name__}.contracts")
 
 
-@pytest.fixture(params=[False, True], ids=["native", "expandable"])
+@pytest.fixture(
+    params=[
+        pytest.param(False, id="native"),
+        # HIP rejects expandable-segment IPC imports with hipErrorInvalidValue.
+        pytest.param(True, id="expandable", marks=pytest.mark.nvidia_only),
+    ]
+)
 def ipc_allocator(request, monkeypatch):
     # Set before spawning: each CUDA worker initializes its own allocator.
     monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)

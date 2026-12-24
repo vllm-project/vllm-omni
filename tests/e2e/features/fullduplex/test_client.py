@@ -218,9 +218,12 @@ async def test_realtime_client_stops_streaming_when_server_vad_is_unavailable():
     assert 0 < len(received) < len(units)
 
 
-@pytest.mark.parametrize("code", ["playback_ack_too_late", "session_stats_disabled", "tool_result_timeout", []])
+@pytest.mark.parametrize(
+    "code", ["playback_ack_too_late", "session_stats_disabled", "tool_result_timeout", "resource_exhausted", []]
+)
 def test_realtime_client_keeps_advisory_errors_nonfatal(code):
     client = RealtimeDuplexClient("ws://unused")
+    client.events.add({"type": "session.created"})
     client.events.add({"type": "error", "error": {"code": code, "message": "advisory"}})
     client.raise_if_reader_stopped()
     assert len(client.events.errors()) == 1

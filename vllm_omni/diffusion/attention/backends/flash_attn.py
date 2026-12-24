@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
+from packaging.version import InvalidVersion, Version
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import (
@@ -24,6 +25,7 @@ from vllm_omni.diffusion.attention.backends.utils.piecewise_attn import (
     piecewise_attn,
     run_paged_piecewise_plan,
 )
+from vllm_omni.diffusion.attention.backends.utils.rocm_fp8 import dense_fp8_attention
 from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
 from vllm_omni.diffusion.attention.capabilities import (
     AttentionComputation,
@@ -53,6 +55,21 @@ def _packed_query_ranges(attn_metadata: AttentionMetadata | None) -> tuple[Query
     if attn_metadata is None or attn_metadata.query_ranges is None:
         return None
     return tuple(attn_metadata.query_ranges)
+
+
+def _use_npu_prefix_kv_slice(metadata: AttentionMetadata | None, key: torch.Tensor) -> bool:
+    op = os.environ.get("MINDIE_SD_FA_TYPE")
+    if op == "ascend_laser_attention":
+        return True
+    if op not in (None, "fused_attn_score") or metadata is None or metadata.attn_mask is not None:
+        return False
+
+    padding = metadata.packed_padding
+    return (
+        padding is not None
+        and padding.kv_length == metadata.extra.get("max_seqlen_k")
+        and padding.kv_length < key.shape[1]
+    )
 
 
 @cache
@@ -134,6 +151,8 @@ class FA4SparseAdapter(BlockSparseAdapter):
     provider = "FLASH_ATTN"
     kernel_variant = "fa4"
     compilation_mode = CompilationMode.CUSTOM_OP
+    _MIN_SM80_SM120_SPARSE_VERSION = Version("4.0.0b42")
+    _SM80_SPARSE_AFFECTED_MAJORS = (8, 12)
 
     @staticmethod
     @cache
@@ -143,6 +162,32 @@ class FA4SparseAdapter(BlockSparseAdapter):
         from flash_attn.cute.block_sparsity import BlockSparseTensorsTorch
 
         return flash_attn_func, BlockSparseTensorsTorch, version("flash-attn-4")
+
+    @classmethod
+    def _validate_device_support(cls, device: torch.device, dependency_version: str) -> None:
+        if device.type != "cuda":
+            return
+        try:
+            if Version(dependency_version) >= cls._MIN_SM80_SM120_SPARSE_VERSION:
+                return
+        except InvalidVersion:
+            return
+        if device.index is not None:
+            device_id = device.index
+        elif torch.cuda.is_available():
+            device_id = torch.accelerator.current_device_index()
+        else:
+            return
+        capability = current_omni_platform.get_device_capability(device_id)
+        if capability is not None and capability.major in cls._SM80_SPARSE_AFFECTED_MAJORS:
+            raise ValueError(
+                f"FA4 block-sparse attention is unsupported with flash-attn-4=={dependency_version} "
+                f"on CUDA compute capability {capability.major}.{capability.minor}. "
+                f"flash-attn-4 releases before {cls._MIN_SM80_SM120_SPARSE_VERSION} silently ignore "
+                "block_sparse_tensors on SM 8.x and SM 12.x and compute dense attention. "
+                f"Upgrade flash-attn-4 to >={cls._MIN_SM80_SM120_SPARSE_VERSION}, run on Hopper SM 9.x or "
+                "datacenter Blackwell SM 10.x, or select another attention backend."
+            )
 
     @classmethod
     def _run(cls, query, key, value, indices, scale, block_size, counts):
@@ -188,9 +233,13 @@ class FA4SparseAdapter(BlockSparseAdapter):
         block_size: tuple[int, int],
     ) -> None:
         self.validate_selection(implementation, head_size)
+        if device.type != "cuda":
+            raise ValueError(f"The FA4 shared-block adapter requires CUDA tensors; got device type {device.type!r}")
         # FA4 tile compatibility is intentionally deferred to execute() with
         # actual Q/K/V; see docs/design/feature/fa4_subblock_poc.md.
-        _, _, self.dependency_version = self._load_api()
+        _, _, dependency_version = self._load_api()
+        self._validate_device_support(device, dependency_version)
+        self.dependency_version = dependency_version
 
     def execute(
         self,
@@ -319,6 +368,58 @@ if not hasattr(torch.ops.vllm_omni, "varlen_dense_attention"):
 _varlen_dense_attention_op = torch.ops.vllm_omni.varlen_dense_attention
 
 
+def _run_varlen_packed_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    causal: bool,
+) -> torch.Tensor:
+    from vllm_omni.diffusion.attention.backends.utils.fa import (
+        flash_attn_varlen_func,
+        vllm_varlen_version_kwargs,
+    )
+
+    if flash_attn_varlen_func is None:
+        raise ImportError("Packed variable-length attention requires flash_attn_varlen_func")
+    if query.shape[0] != 1 or key.shape[0] != 1 or value.shape[0] != 1:
+        raise ValueError("Packed variable-length attention currently requires batch size 1")
+
+    out = flash_attn_varlen_func(
+        q=query.flatten(0, 1),
+        k=key.flatten(0, 1),
+        v=value.flatten(0, 1),
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        causal=causal,
+        softmax_scale=softmax_scale,
+        **vllm_varlen_version_kwargs(flash_attn_varlen_func),
+    )
+    out = out[0] if isinstance(out, tuple) else out
+    return out.reshape_as(query)
+
+
+if not hasattr(torch.ops.vllm_omni, "varlen_packed_attention"):
+    _varlen_packed_attention_op = torch.library.custom_op(
+        "vllm_omni::varlen_packed_attention", _run_varlen_packed_attention, mutates_args=()
+    )
+
+    @_varlen_packed_attention_op.register_fake
+    def _varlen_packed_attention_fake(
+        query, key, value, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, causal
+    ):
+        return torch.empty_like(query, memory_format=torch.contiguous_format)
+
+
+_varlen_packed_attention_op = torch.ops.vllm_omni.varlen_packed_attention
+
+
 _PACKED_KEYS = ("cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k")
 
 
@@ -414,7 +515,7 @@ class FlashAttentionBackend(AttentionBackend):
     supports_paged_kv: bool = True
 
     @classmethod
-    def get_block_sparse_adapter(cls) -> type[FA4SparseAdapter]:
+    def get_block_sparse_adapter(cls) -> type[FA4SparseAdapter] | None:
         return FA4SparseAdapter
 
     @classmethod
@@ -510,6 +611,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
     # ``Attention(disable_kv_quant=True)``.
     _supported_kv_cache_dtypes = {
         "cuda": {"fp8"},
+        "rocm": {"fp8"},
         "npu": {"fp8", "mxfp8", "mxfp4"},
     }
 
@@ -537,6 +639,15 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         self._kernel_variant = "fa4" if IS_FLASH_ATTN_4 else "aiter" if IS_AITER else None
         cfg = get_current_diffusion_config_or_none()
         self.fa_deterministic = bool(getattr(cfg, "fa_deterministic", False)) if cfg is not None else False
+        backend_kwargs = dict(backend_kwargs or {})
+        self.quant_options = dict(backend_kwargs.pop("quant", None) or {})
+        mindiesd_options = [
+            name
+            for name in ("fp8_fa_mode", "mxfp4_scale_alg", "mxfp4_dst_type_max")
+            if self.quant_options.get(name) is not None
+        ]
+        if mindiesd_options and not current_omni_platform.is_npu():
+            raise ValueError(f"MindIE-SD options {mindiesd_options} require the NPU platform.")
         if backend_kwargs:
             logger.warning("FlashAttentionImpl ignoring backend_kwargs: %s", list(backend_kwargs.keys()))
 
@@ -657,11 +768,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         path = "npu_masked" if attn_metadata is not None and attn_metadata.attn_mask is not None else "npu_dense"
         if extra.get("npu_attn_varlen", False):
             if self._resolve_packed_seq_npu(query, key, extra, _packed_query_ranges(attn_metadata)) is not None:
-                path = (
-                    "npu_prefix_kv_slice"
-                    if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
-                    else "npu_packed_varlen"
-                )
+                path = "npu_prefix_kv_slice" if _use_npu_prefix_kv_slice(attn_metadata, key) else "npu_packed_varlen"
             else:
                 # This route may reject the request if neither an explicit mask
                 # nor usable valid_kv_length is supplied; it is not support.
@@ -786,30 +893,12 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         boundaries. Reusing those boundaries avoids rebuilding boolean masks
         and gathering/scattering Q/K/V in every attention layer.
         """
-        from vllm_omni.diffusion.attention.backends.utils.fa import (
-            flash_attn_varlen_func,
-            vllm_varlen_version_kwargs,
+        attention = _run_varlen_packed_attention
+        if torch.compiler.is_compiling() and current_omni_platform.is_cuda() and not torch.is_grad_enabled():
+            attention = _varlen_packed_attention_op
+        return attention(
+            query, key, value, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, self.softmax_scale, self.causal
         )
-
-        if flash_attn_varlen_func is None:
-            raise ImportError("Packed variable-length attention requires flash_attn_varlen_func")
-        if query.shape[0] != 1 or key.shape[0] != 1 or value.shape[0] != 1:
-            raise ValueError("Packed variable-length attention currently requires batch size 1")
-
-        out = flash_attn_varlen_func(
-            q=query.flatten(0, 1),
-            k=key.flatten(0, 1),
-            v=value.flatten(0, 1),
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            causal=self.causal,
-            softmax_scale=self.softmax_scale,
-            **vllm_varlen_version_kwargs(flash_attn_varlen_func),
-        )
-        out = self._unwrap_flash_output(out)
-        return out.reshape_as(query)
 
     def _forward_varlen_dense(
         self,
@@ -922,6 +1011,40 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             )
         return paged_kv_context.restore_output(output)
 
+    def forward_hip(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> torch.Tensor:
+        if attn_metadata is None or attn_metadata.extra.get("kv_cache_dtype") in (None, "float", "auto"):
+            return self.forward_cuda(query, key, value, attn_metadata)
+
+        method = attn_metadata.extra["kv_cache_dtype"]
+        if method != "fp8":
+            raise ValueError(f"ROCm FLASH_ATTN supports only 'fp8' attention precision, got {method!r}")
+        if self._kernel_variant != "aiter":
+            raise RuntimeError("ROCm FP8 attention requires AITER FlashAttention")
+        if self.causal and query.ndim == key.ndim == 4 and query.shape[1] > key.shape[1]:
+            raise NotImplementedError("ROCm causal FP8 attention requires query length <= key length")
+        if self.fa_deterministic:
+            raise NotImplementedError("ROCm FP8 attention does not support fa_deterministic")
+        if self.qkv_layout is not None and self.qkv_layout.upper() not in ("BSHD", "BSND"):
+            raise ValueError("ROCm FP8 attention requires BSHD inputs")
+        if (
+            attn_metadata.attn_mask is not None
+            or attn_metadata.joint_attn_mask is not None
+            or attn_metadata.cross_query_mask is not None
+            or attn_metadata.full_attn_spans is not None
+            or attn_metadata.packed_padding is not None
+            or attn_metadata.query_ranges is not None
+            or attn_metadata.extra.get("valid_kv_length") is not None
+            or any(name in attn_metadata.extra for name in _PACKED_KEYS)
+        ):
+            raise NotImplementedError("ROCm FP8 attention requires dense, unmasked Q/K/V")
+        return dense_fp8_attention(query, key, value, self.softmax_scale, self.causal)
+
     def forward_cuda(
         self,
         query: torch.Tensor,
@@ -956,7 +1079,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             if kv_quant_method != "fp8":
                 raise ValueError(
                     f"CUDA FLASH_ATTN supports only 'fp8' attention precision, got {kv_quant_method!r}. "
-                    "Use the NPU backend for mxfp8/mxfp4 or set diffusion_kv_cache_dtype='auto'."
+                    "Use the NPU backend for mxfp8/mxfp4 or disable attention quantization."
                 )
             return self.forward_fa_quant_cuda(query, key, value, attn_metadata)
 
@@ -1111,7 +1234,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         if reason is not None:
             raise ValueError(
                 f"CUDA attention precision 'fp8' is unavailable: {reason}. "
-                "Set diffusion_kv_cache_dtype to 'auto', or select a backend with fp8 "
+                "Disable attention quantization, or select a backend with fp8 "
                 "support. Automatic precision fallback is not performed."
             )
 
@@ -1316,13 +1439,23 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         self,
         method: str,
         query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
         attn_metadata: AttentionMetadata | None,
     ) -> None:
         extra = attn_metadata.extra if attn_metadata else {}
+        packed = attn_metadata.packed_padding if attn_metadata else None
+        has_varlen_metadata = (
+            packed is not None
+            or any(name in extra for name in ("cu_seqlens_q", "cu_seqlens_k"))
+            or extra.get("npu_attn_varlen")
+        )
+        supports_packed_padding = packed is not None and method in ("fp8", "mxfp8", "mxfp4")
+
         reason = None
         if self.causal:
             reason = "causal quantized FA is not supported"
-        elif any(name in extra for name in ("cu_seqlens_q", "cu_seqlens_k")) or extra.get("npu_attn_varlen"):
+        elif has_varlen_metadata and not supports_packed_padding:
             reason = "packed/varlen metadata requires the float attention path"
         elif attn_metadata is not None and attn_metadata.full_attn_spans is not None:
             reason = "piecewise attention requires the float attention path"
@@ -1332,11 +1465,19 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             query.ndim != 4 or query.shape[-1] <= 0 or query.shape[-1] & (query.shape[-1] - 1)
         ):
             reason = "generated Hadamard rotations require a four-dimensional input and power-of-two head size"
+        elif (
+            method == "fp8"
+            and self.quant_options.get("fp8_fa_mode") == "C8V16_TILING512"
+            and any(tensor.shape[0] != 1 or tensor.shape[-1] != 128 for tensor in (query, key, value))
+        ):
+            reason = "C8V16_TILING512 requires Q/K/V batch size 1 and head dimensions of 128"
+        elif packed is not None and (self.qkv_layout not in (None, "BSND") or query.shape[0] != 1):
+            reason = "packed padding requires a single BSND sequence"
         if reason is not None:
             raise ValueError(
                 f"NPU attention precision {method!r} is unavailable: {reason}. "
-                "Set diffusion_kv_cache_dtype to a supported method, or set it to "
-                "'auto'. Automatic precision fallback is not performed."
+                "Select a supported quant.precision or diffusion_kv_cache_dtype, or disable "
+                "attention quantization. Automatic precision fallback is not performed."
             )
 
     def forward_fa_quant_npu(
@@ -1349,17 +1490,32 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         extra = attn_metadata.extra if attn_metadata else {}
         method = extra.get("kv_cache_dtype", "fp8")
         layout = self.qkv_layout or "BSND"
-        self._validate_quant_request(method, query, attn_metadata)
+        self._validate_quant_request(method, query, key, value, attn_metadata)
+        query_padding = None
+        packed = attn_metadata.packed_padding if attn_metadata else None
+        if packed is not None:
+            q_length, kv_length = packed.q_length, packed.kv_length
+            if not (0 < q_length <= query.shape[1] and 0 < kv_length <= key.shape[1]):
+                raise ValueError("NPU quantized attention packed padding lengths must be within the Q/KV sequences.")
+            if q_length < query.shape[1]:
+                query_padding = query[:, q_length:]
+            query, key, value = query[:, :q_length], key[:, :kv_length], value[:, :kv_length]
         try:
             runtime = self.load_quant_runtime(method)
         except ImportError as exc:
             raise ImportError(
                 f"NPU attention precision {method!r} requires a compatible MindIE-SD "
                 "quant Runtime. Install a compatible MindIE-SD build, select another "
-                "diffusion_kv_cache_dtype, or set it to 'auto'. Automatic precision "
+                "quant.precision or diffusion_kv_cache_dtype, or disable quantization. Automatic precision "
                 "fallback is not performed."
             ) from exc
         kwargs = dict(precision=method, layout=layout, scale=self.softmax_scale)
+        if method == "fp8" and self.quant_options.get("fp8_fa_mode") is not None:
+            kwargs["fp8_fa_mode"] = self.quant_options["fp8_fa_mode"]
+        elif method == "mxfp4":
+            for name in ("mxfp4_scale_alg", "mxfp4_dst_type_max"):
+                if self.quant_options.get(name) is not None:
+                    kwargs[name] = self.quant_options[name]
         # Apply Omni's deterministic Q/K rotation before every Dense quantized path.
         if method in ("fp8", "mxfp8", "mxfp4"):
             from vllm_omni.platforms.npu.quant.kv_quant_npu import get_quant_attention_rotation
@@ -1368,7 +1524,15 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             kwargs.update(q_rot=rotation, k_rot=rotation)
         logger.info_once("NPU attention uses MindIE-SD %s Runtime, layout=%s.", method, layout)
         # Execution errors propagate. Never retry with another precision.
-        return runtime(query, key, value, **kwargs)
+        out = runtime(query, key, value, **kwargs)
+        if packed is not None and (out.shape[1] != query.shape[1] or out.dtype != query.dtype):
+            raise ValueError(
+                "MindIE-SD quant_attention must preserve the original query sequence length and dtype, "
+                "including when applying internal alignment padding. "
+                f"Expected length={query.shape[1]}, dtype={query.dtype}; "
+                f"got length={out.shape[1]}, dtype={out.dtype}."
+            )
+        return torch.cat((out, query_padding), dim=1) if query_padding is not None else out
 
     @staticmethod
     def _npu_fusion_attention(
@@ -1459,18 +1623,10 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         from mindiesd import attention_forward
 
-        # Opt-in mask-free paths (mirror the CUDA cu_seqlens behavior): the
-        # model marks extra["npu_attn_varlen"] and carries packed metadata, so
-        # the padding document is excluded without reading or materializing
-        # the quadratic full_qk mask.
-        #   - default: packed varlen via mindiesd attention_forward_varlen;
-        #   - when MINDIE_SD_FA_TYPE=ascend_laser_attention: prefix K/V
-        #     slicing via mindiesd attention_forward (so the env-selected op
-        #     type is honored; the TND varlen op cannot be).
         extra = attn_metadata.extra if attn_metadata else {}
         if extra.get("npu_attn_varlen", False):
             query_ranges = _packed_query_ranges(attn_metadata)
-            if os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention":
+            if _use_npu_prefix_kv_slice(attn_metadata, key):
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra, query_ranges=query_ranges)
             else:
                 out = self._forward_varlen_packed_npu(query, key, value, extra, query_ranges=query_ranges)
@@ -1706,9 +1862,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         Query keeps full length; outputs on padding rows are never consumed
         downstream. Returns None when the packed contract does not hold.
 
-        Used when MINDIE_SD_FA_TYPE=ascend_laser_attention: the TND varlen op
-        cannot honor the env-selected op type, while attention_forward can.
-
         The laser kernel stores unscaled S=QK^T in an fp16 GM workspace, so
         bf16 activations with large outliers overflow 65504 into ±inf and the
         affected rows turn NaN. Models may opt into exact power-of-two input
@@ -1732,7 +1885,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         key = key[:, :used_k]
         value = value[:, :used_k]
 
-        input_scale_raw = extra.get("laser_input_scale")
+        use_laser = os.environ.get("MINDIE_SD_FA_TYPE") == "ascend_laser_attention"
+        input_scale_raw = extra.get("laser_input_scale") if use_laser else None
         if isinstance(input_scale_raw, (int, float)) and input_scale_raw > 1:
             input_scale = float(input_scale_raw)
         else:

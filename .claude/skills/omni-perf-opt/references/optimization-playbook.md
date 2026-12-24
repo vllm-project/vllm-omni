@@ -24,7 +24,7 @@ Knobs (deploy YAML, per stage): `devices`, `gpu_memory_utilization`
 `tensor_parallel_size`, `kv_cache_memory_bytes`, `max_model_len`.
 
 - Start with the thinker alone on one GPU and talker plus code2wav on
-  another (`qwen3_omni_moe.yaml`, `minicpmo_4_5_2gpu.yaml`).
+  another (`qwen3_omni_moe.yaml`, `minicpmo_4_5_2device.yaml`).
 - Scale the talker with `num_replicas` before raising thinker batch limits;
   device count must equal replicas × per-replica world size
   (`minicpmo_4_5_{3,4}gpu_stage1_replicas.yaml`).

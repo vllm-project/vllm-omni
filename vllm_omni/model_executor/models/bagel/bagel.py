@@ -21,10 +21,11 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.bagel import BagelForConditionalGeneration
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
-from vllm.model_executor.models.qwen2 import Qwen2DecoderLayer, Qwen2MLP
-from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3MLP
+from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer, WeightsMapper
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
     MultiModalFieldConfig,
     MultiModalKwargsItems,
 )
@@ -64,6 +65,15 @@ from vllm_omni.diffusion.models.bagel.image_transforms import (
     vit_size,
 )
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import default_ae_params
+from vllm_omni.model_executor.mm_request_rng import (
+    MM_RNG_ITEM_KEY,
+    RandomDrawSpec,
+    RequestRNGProvider,
+    validate_vae_generator_seed,
+)
+
+VAE_GENERATOR_SEED = "vae_generator_seed"
+VAE_PIXEL_HW = "vae_pixel_hw_img2img"
 
 
 class OmniBagelProcessor(BagelProcessor):
@@ -119,7 +129,7 @@ class OmniBagelProcessingInfo(BaseProcessingInfo):
     def get_hf_processor(self, **kwargs: object):
         # These vary per request and are consumed by __call__; including them
         # in the constructor cache key reloads the same processor for each size.
-        for key in ("target_h", "target_w", "modalities"):
+        for key in ("target_h", "target_w", "modalities", VAE_GENERATOR_SEED):
             kwargs.pop(key, None)
         return self.ctx.get_hf_processor(OmniBagelProcessor, **kwargs)
 
@@ -256,6 +266,9 @@ class OmniBagelMultiModalProcessor(BaseMultiModalProcessor[OmniBagelProcessingIn
     IMG2IMG_PLACEHOLDER = "<|fim_middle|>"
 
     def apply(self, inputs, timing_ctx):
+        seed = inputs.hf_processor_mm_kwargs.get(VAE_GENERATOR_SEED)
+        if seed is not None:
+            validate_vae_generator_seed(seed, "BAGEL")
         num_img2img = inputs.mm_data_items.get_all_counts().get("img2img", 0)
         if num_img2img:
             token_id = self.info.get_tokenizer().get_vocab().get(self.IMG2IMG_PLACEHOLDER)
@@ -274,7 +287,7 @@ class OmniBagelMultiModalProcessor(BaseMultiModalProcessor[OmniBagelProcessingIn
         # OpenAI / GLM-style serving may pass target_h/target_w for output grid sizing.
         # BagelProcessor does not accept these in img2img mode; strip here so callers
         # (e.g. serving_chat) can stay model-agnostic.
-        return {k: v for k, v in mm_kwargs.items() if k not in ("target_h", "target_w")}
+        return {k: v for k, v in mm_kwargs.items() if k not in ("target_h", "target_w", VAE_GENERATOR_SEED)}
 
     def _cached_apply_hf_processor(self, inputs, timing_ctx):
         # img2img: prompt text must be modified based on mm data presence,
@@ -284,11 +297,15 @@ class OmniBagelMultiModalProcessor(BaseMultiModalProcessor[OmniBagelProcessingIn
         return super()._cached_apply_hf_processor(inputs, timing_ctx)
 
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
-        return {
+        config = {
             "pixel_values": MultiModalFieldConfig.batched("image"),
             "pixel_values_img2img": MultiModalFieldConfig.batched("img2img"),
             "vit_pixel_values_img2img": MultiModalFieldConfig.batched("img2img"),
         }
+        for key in (VAE_GENERATOR_SEED, VAE_PIXEL_HW):
+            if key in hf_inputs:
+                config[key] = MultiModalFieldConfig.batched("img2img", keep_on_cpu=True)
+        return config
 
     def _apply_hf_processor_main(
         self,
@@ -311,7 +328,11 @@ class OmniBagelMultiModalProcessor(BaseMultiModalProcessor[OmniBagelProcessingIn
         processed_data = BatchFeature()
 
         if has_image:
-            image_kwargs = {**hf_kwargs, **self.info.get_image_geometry(), "is_img2img": False}
+            image_kwargs = {
+                **{k: v for k, v in hf_kwargs.items() if k != VAE_GENERATOR_SEED},
+                **self.info.get_image_geometry(),
+                "is_img2img": False,
+            }
             image_outputs = self.info.ctx.call_hf_processor(
                 processor,
                 {"text": prompt_text, "images": mm_data["images"]},
@@ -338,6 +359,13 @@ class OmniBagelMultiModalProcessor(BaseMultiModalProcessor[OmniBagelProcessingIn
                 processed_data["vit_pixel_values_img2img"] = vit_pixel_values
             for key, value in img2img_outputs.items():
                 processed_data.setdefault(key, value)
+            seed = hf_kwargs.get(VAE_GENERATOR_SEED)
+            if seed is not None:
+                vae_pixels = processed_data["pixel_values_img2img"]
+                processed_data[VAE_GENERATOR_SEED] = torch.full((len(vae_pixels),), int(seed), dtype=torch.long)
+                processed_data[VAE_PIXEL_HW] = torch.tensor(
+                    [tuple(pixels.shape[-2:]) for pixels in vae_pixels], dtype=torch.long
+                ).reshape(-1, 2)
 
         if not has_image and not has_img2img:
             processed_data = BatchFeature(dict(passthrough_data))
@@ -429,6 +457,12 @@ class VAEEncoder(nn.Module):
         z = self.scale_factor * (z - self.shift_factor)
         return z
 
+    def sample_latent(self, moments: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
+        mean, logvar = moments.chunk(2, dim=self.reg.chunk_dim)
+        noise = torch.randn(mean.shape, generator=generator, dtype=mean.dtype, device=mean.device)
+        z = mean + torch.exp(0.5 * logvar) * noise
+        return self.scale_factor * (z - self.shift_factor)
+
 
 def _image_tensors(pixel_values: object) -> list[torch.Tensor]:
     if isinstance(pixel_values, torch.Tensor):
@@ -476,6 +510,10 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
         ],
     }
 
+    supports_mm_request_rng = True
+    mm_rng_seed_field = VAE_GENERATOR_SEED
+    _mm_rng_provider: RequestRNGProvider | None = None
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         config = vllm_config.model_config.hf_config
@@ -516,29 +554,40 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
         self._install_mot_modules(config)
 
     def _install_mot_modules(self, config):
-        """Add generation-mode (MoT) weight modules to each Qwen2 decoder layer.
+        """Add generation-mode (MoT) weight modules to each decoder layer.
 
         The single-stage DiT routes VAE latent tokens through separate
         ``qkv_proj_moe_gen / o_proj_moe_gen / mlp_moe_gen`` weight matrices
         (``mode="gen"``).  We replicate that structure here so the AR stage
         produces the same KV cache values.
+
+        The language model is upstream's ``Qwen3ForCausalLM`` built from the
+        Qwen2 child config, so attention dimensions are read from each layer's
+        ``Qwen3Attention`` rather than re-derived from the config.
         """
         llm_cfg = config.llm_config
-        hidden_size = llm_cfg.hidden_size
         intermediate_size = llm_cfg.intermediate_size
-        num_heads = llm_cfg.num_attention_heads
-        num_kv_heads = llm_cfg.num_key_value_heads
-        head_dim = hidden_size // num_heads
         rms_eps = llm_cfg.rms_norm_eps
 
-        qwen2_model = self.language_model.model  # Qwen2Model
+        qwen_model = self.language_model.model  # Qwen3Model
 
-        qwen2_model.norm_moe_gen = VllmRMSNorm(hidden_size, eps=rms_eps)
+        qwen_model.norm_moe_gen = VllmRMSNorm(llm_cfg.hidden_size, eps=rms_eps)
 
-        for layer in qwen2_model.layers:
-            if not isinstance(layer, Qwen2DecoderLayer):
+        for layer_idx, layer in enumerate(qwen_model.layers):
+            if isinstance(layer, PPMissingLayer):
                 continue
+            # Validated once here; _mot_forward only needs the PPMissingLayer
+            # check. Any other type would leave the MoT modules uninstalled.
+            if not isinstance(layer, Qwen3DecoderLayer):
+                raise TypeError(
+                    f"BAGEL MoT expects Qwen3DecoderLayer at language_model.model.layers[{layer_idx}], "
+                    f"got {type(layer).__module__}.{type(layer).__qualname__}"
+                )
             attn = layer.self_attn
+            hidden_size = attn.hidden_size
+            head_dim = attn.head_dim
+            num_heads = attn.total_num_heads
+            num_kv_heads = attn.total_num_kv_heads
 
             attn.qkv_proj_moe_gen = QKVParallelLinear(
                 hidden_size,
@@ -555,7 +604,7 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
             attn.q_norm_moe_gen = VllmRMSNorm(head_dim, eps=rms_eps)
             attn.k_norm_moe_gen = VllmRMSNorm(head_dim, eps=rms_eps)
 
-            layer.mlp_moe_gen = Qwen2MLP(
+            layer.mlp_moe_gen = Qwen3MLP(
                 hidden_size=hidden_size,
                 intermediate_size=intermediate_size,
                 hidden_act=llm_cfg.hidden_act,
@@ -630,6 +679,34 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
                     meta["ropes"] = [int(r.item()) if isinstance(r, torch.Tensor) else r for r in ropes]
                 self._ropes_metadata[rid] = meta
 
+    def bind_mm_rng_provider(self, provider: RequestRNGProvider) -> None:
+        self._mm_rng_provider = provider
+
+    def _vae_draw_spec(self, height: int, width: int) -> RandomDrawSpec:
+        weight = self.vae.encoder.conv_out.weight
+        if height % self.downsample or width % self.downsample:
+            raise ValueError("img2img source dimensions must align with the VAE downsample factor")
+        shape = (1, self.latent_channel, height // self.downsample, width // self.downsample)
+        return RandomDrawSpec(shape, weight.dtype, weight.device)
+
+    def get_mm_rng_specs(self, features: list[MultiModalFeatureSpec], seed: int) -> dict[int, RandomDrawSpec]:
+        specs = {}
+        for index, feature in enumerate(features):
+            if feature.modality != "img2img":
+                continue
+            data = feature.data
+            if data is None or VAE_GENERATOR_SEED not in data or VAE_PIXEL_HW not in data:
+                raise ValueError("Seeded BAGEL requests require VAE metadata for every img2img image")
+            if int(data[VAE_GENERATOR_SEED].data.item()) != seed:
+                raise ValueError("VAE image seed does not match the request seed")
+            height, width = data[VAE_PIXEL_HW].data.tolist()
+            specs[index] = self._vae_draw_spec(height, width)
+        return specs
+
+    @staticmethod
+    def advance_mm_rng(generator: torch.Generator, spec: RandomDrawSpec) -> None:
+        torch.randn(spec.shape, generator=generator, dtype=spec.dtype, device=spec.device)
+
     def _parse_and_validate_multimodal_inputs(self, **kwargs: object) -> dict:
         mm_input_by_modality = {}
         if kwargs.get("pixel_values") is not None:
@@ -638,6 +715,8 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
             mm_input_by_modality["img2img"] = {
                 "pixel_values": kwargs["pixel_values_img2img"],
                 "vit_pixel_values": kwargs["vit_pixel_values_img2img"],
+                VAE_GENERATOR_SEED: kwargs.get(VAE_GENERATOR_SEED),
+                MM_RNG_ITEM_KEY: kwargs.get(MM_RNG_ITEM_KEY),
             }
         return mm_input_by_modality
 
@@ -694,19 +773,44 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
             results.append(torch.cat([start, vit_emb, end], dim=0))
         return tuple(results)
 
+    def _img2img_rng_items(self, multimodal_input, num_images: int) -> list[tuple[int, int]] | None:
+        seeds = multimodal_input.get(VAE_GENERATOR_SEED)
+        rng_items = multimodal_input.get(MM_RNG_ITEM_KEY)
+        if seeds is None:
+            if rng_items is not None:
+                raise ValueError("VAE RNG context requires an explicit processor seed")
+            return None
+        if not isinstance(seeds, torch.Tensor) or seeds.numel() != num_images:
+            raise ValueError("VAE seeds must align with the img2img images")
+        if not isinstance(rng_items, torch.Tensor) or rng_items.shape != (num_images, 2):
+            raise ValueError("Seeded VAE sampling requires aligned request RNG context from the Omni Runner")
+        if self._mm_rng_provider is None:
+            raise ValueError("Seeded VAE sampling requires a Runner RNG provider")
+        return [tuple(item) for item in rng_items.tolist()]
+
+    def _encode_vae(self, pixel_values: torch.Tensor, rng_item: tuple[int, int] | None) -> torch.Tensor:
+        if rng_item is None:
+            return self.vae.encode(pixel_values)
+        moments = self.vae.encoder(pixel_values)
+        mean = moments.chunk(2, dim=self.vae.reg.chunk_dim)[0]
+        spec = RandomDrawSpec(tuple(mean.shape), mean.dtype, mean.device)
+        with self._mm_rng_provider.sample(*rng_item, spec) as generator:
+            return self.vae.sample_latent(moments, generator=generator)
+
     def _process_img2img_input(self, multimodal_input):
         vae_pixel_values = _image_tensors(multimodal_input["pixel_values"])
         vit_pixel_values = _image_tensors(multimodal_input["vit_pixel_values"])
+        rng_items = self._img2img_rng_items(multimodal_input, len(vae_pixel_values))
         p = self.latent_patch_size
         timestep = 0
 
         results = []
 
-        for vae_pv, vit_pv in zip(vae_pixel_values, vit_pixel_values):
+        for index, (vae_pv, vit_pv) in enumerate(zip(vae_pixel_values, vit_pixel_values)):
             single_pv = vae_pv.unsqueeze(0)
             H, W = single_pv.shape[2:]
 
-            padded_latent = self.vae.encode(single_pv)
+            padded_latent = self._encode_vae(single_pv, rng_items[index] if rng_items is not None else None)
             h = H // self.latent_downsample
             w = W // self.latent_downsample
 
@@ -864,20 +968,20 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
         while all other tokens (markers, ViT, separator, text) use the
         standard understanding-mode weights.
         """
-        qwen2_model = self.language_model.model  # Qwen2Model
+        qwen_model = self.language_model.model  # Qwen3Model
 
         if inputs_embeds is not None:
             hidden_states = inputs_embeds
         else:
-            hidden_states = qwen2_model.embed_input_ids(input_ids)
+            hidden_states = qwen_model.embed_input_ids(input_ids)
 
         residual = None
         vae_mask = self._vae_token_mask
         self._vae_token_mask = None  # consumed
 
-        for layer in qwen2_model.layers:
-            if not isinstance(layer, Qwen2DecoderLayer):
-                continue  # skip PPMissingLayer (pipeline parallelism)
+        for layer in qwen_model.layers:
+            if isinstance(layer, PPMissingLayer):
+                continue  # pipeline parallelism placeholder
             hidden_states, residual = self._mot_layer_forward(
                 layer,
                 positions,
@@ -893,17 +997,17 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
             out = torch.empty_like(hidden_states)
             non_vae = ~vae_mask
             if self._has_non_vae_tokens:
-                out[non_vae] = qwen2_model.norm(hidden_states[non_vae])
-            out[vae_mask] = qwen2_model.norm_moe_gen(hidden_states[vae_mask])
+                out[non_vae] = qwen_model.norm(hidden_states[non_vae])
+            out[vae_mask] = qwen_model.norm_moe_gen(hidden_states[vae_mask])
             hidden_states = out
         else:
-            hidden_states = qwen2_model.norm(hidden_states)
+            hidden_states = qwen_model.norm(hidden_states)
 
         return hidden_states
 
     def _mot_layer_forward(
         self,
-        layer: Qwen2DecoderLayer,
+        layer: Qwen3DecoderLayer,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
@@ -948,7 +1052,7 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
 
     def _mot_attn_forward(
         self,
-        attn,  # Qwen2Attention
+        attn,  # Qwen3Attention
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         vae_mask: torch.Tensor,
