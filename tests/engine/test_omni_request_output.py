@@ -10,7 +10,7 @@ from PIL import Image
 from vllm.outputs import CompletionOutput, RequestOutput
 
 from vllm_omni.outputs import OmniRequestOutput
-from vllm_omni.outputs.mm_outputs import MultimodalCompletionOutput
+from vllm_omni.outputs.mm_outputs import MultimodalCompletionOutput, MultimodalPayload
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -86,6 +86,39 @@ class TestFromStageOutput:
         assert out.finished is True
         assert out.stage_id == 0
         assert out.final_output_type == "text"
+
+    @pytest.mark.parametrize("has_multimodal", [False, True], ids=["text", "multimodal"])
+    def test_stage_wrapping_preserves_completion_routes(self, has_multimodal: bool) -> None:
+        source = _make_text_request_output()
+        [completion] = source.outputs
+        expected_routes = np.arange(20, dtype=np.uint8).reshape(5, 2, 2)
+        completion.routed_experts = expected_routes.copy()
+        if has_multimodal:
+            completion = MultimodalCompletionOutput(
+                index=completion.index,
+                text=completion.text,
+                token_ids=completion.token_ids,
+                cumulative_logprob=completion.cumulative_logprob,
+                logprobs=completion.logprobs,
+                finish_reason=completion.finish_reason,
+                routed_experts=completion.routed_experts,
+                multimodal_output=MultimodalPayload(metadata={"sample_rate": 24000}),
+            )
+            source.outputs = [completion]
+
+        wrapped = OmniRequestOutput.from_stage_output(source, stage_id=0)
+        forwarded = OmniRequestOutput.from_stage_output(wrapped, stage_id=1)
+        np.testing.assert_array_equal(source.outputs[0].routed_experts, expected_routes, strict=True)
+
+        # Replacing the source completion must leave both stage snapshots intact.
+        source.outputs[:] = _make_text_request_output(token_ids=[99]).outputs
+        for result in (wrapped, forwarded):
+            assert result.request_id == source.request_id
+            assert result.finished
+            assert list(result.outputs[0].token_ids) == [10, 11, 12]
+            np.testing.assert_array_equal(result.outputs[0].routed_experts, expected_routes, strict=True)
+            if has_multimodal:
+                assert result.multimodal_output["sample_rate"] == 24000
 
     def test_copies_omni_content(self):
         """Diffusion fields are copied when source is another OmniRequestOutput."""
