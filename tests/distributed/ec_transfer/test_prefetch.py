@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from threading import Event, RLock
+from threading import Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -16,60 +16,23 @@ from vllm.multimodal.inputs import (
 )
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
-from vllm_omni.distributed.ec_transfer.client import StatefulEncoderEndpoint, validate_encoder_endpoints
-from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
 from vllm_omni.distributed.ec_transfer.prefetch import (
     AsyncStreamBatcher,
     ExternalMMFeaturePrefetcher,
     PendingItem,
 )
-from vllm_omni.distributed.ec_transfer.server import EncoderProducerMixin, EncoderWork, build_encoder_engine_args
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
 
-def _mm_feature(key: str, modality: str = "image", length: int = 4) -> MultiModalFeatureSpec:
-    elem = MultiModalFieldElem(data=torch.ones(1, 2), field=MultiModalBatchedField(keep_on_cpu=True))
+def _mm_feature(key: str, modality: str = "image", length: int = 4, value: float = 1.0) -> MultiModalFeatureSpec:
+    elem = MultiModalFieldElem(data=torch.full((1, 2), value), field=MultiModalBatchedField(keep_on_cpu=True))
     return MultiModalFeatureSpec(
         data=MultiModalKwargsItem({"pixel_values": elem}),
         modality=modality,
         identifier=key,
         mm_position=PlaceholderRange(offset=0, length=length),
     )
-
-
-def test_validate_encoder_endpoints():
-    assert validate_encoder_endpoints(None) == ()
-    assert validate_encoder_endpoints(["/run/e0.sock", "/run/e1.sock"]) == ("/run/e0.sock", "/run/e1.sock")
-    for bad in ("/run/e.sock", [], ["relative.sock"], ["/run/e.sock", "/run/e.sock"]):
-        with pytest.raises(ValueError, match="distinct absolute"):
-            validate_encoder_endpoints(bad)
-
-
-def test_stateful_encoder_endpoint_filters_stale_continuations_and_tracks_releases():
-    ep = StatefulEncoderEndpoint.__new__(StatefulEncoderEndpoint)
-    ep.lock = RLock()
-    ep.closed = False
-    ep.channel = Mock(slot=None)
-    ep._sessions = set()
-    ep.channel.call.side_effect = lambda op, units: [torch.full((1, 2), float(idx)) for _, idx, _ in units]
-
-    # Fresh chunk 0 establishes session "s1"; stale continuation for unknown "s2" fails locally.
-    out = ep.call("audio", [("s1", 0, {}), ("s2", 1, {})])
-    assert torch.is_tensor(out[0])
-    assert isinstance(out[1], EncoderRequestError)
-    assert ep._sessions == {"s1"}
-    assert ep.channel.call.call_args.args == ("audio", [("s1", 0, {})])
-
-    # Continuation for established "s1" reaches the channel.
-    out2 = ep.call("audio", [("s1", 1, {})])
-    assert torch.is_tensor(out2[0])
-
-    # Explicit release clears session tracking so subsequent continuation fails locally.
-    ep.release("s1")
-    assert "s1" not in ep._sessions
-    out3 = ep.call("audio", [("s1", 2, {})])
-    assert len(out3) == 1 and isinstance(out3[0], EncoderRequestError)
 
 
 def test_async_stream_batcher_coalesces_resolves_and_falls_back(monkeypatch):
@@ -105,15 +68,18 @@ def test_async_stream_batcher_coalesces_resolves_and_falls_back(monkeypatch):
 
 def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch):
     monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    with pytest.raises(TypeError):
+        ExternalMMFeaturePrefetcher(lambda m, kw, toks: [], "cpu")  # type: ignore[call-arg]
+
     gate = Event()
     started = Event()
-    calls: list[tuple[str, int]] = []
+    calls: list[tuple[str, int, int]] = []
 
-    def encode_fn(modality: str, kwargs: dict):
+    def encode_fn(modality: str, kwargs: dict, batch_tokens: int):
         started.set()
         gate.wait(timeout=5)
         n = int(kwargs["pixel_values"].shape[0])
-        calls.append((modality, n))
+        calls.append((modality, n, batch_tokens))
         return [torch.full((1, 2), float(i + 1)) for i in range(n)]
 
     prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=10)
@@ -135,53 +101,114 @@ def test_external_mm_feature_prefetcher_coalesces_dedups_and_claims(monkeypatch)
         cache.add_request("r2", req2.mm_features)
         prefetcher.claim_scheduled({"r1": [0, 1], "r2": [0, 1]}, cache)
         assert set(cache.encoder_outputs) == {"h1", "h2", "h3"}
-        # h2 was deduplicated and encoded only once.
-        assert sum(count for _, count in calls) == 3
+        # h2 was deduplicated and encoded only once; exact token budgets forwarded.
+        assert sum(count for _, count, _ in calls) == 3
+        assert sum(tokens for _, _, tokens in calls) == 12
     finally:
         prefetcher.close()
 
 
-def test_encoder_producer_mixin_coalescing_spans_and_engine_args():
-    class DummyProducer(EncoderProducerMixin):
-        def __init__(self):
-            self.config = SimpleNamespace(hidden_size=4)
-            self._init_encoder_producer()
-            self.calls = []
+def test_external_mm_feature_prefetcher_cancels_unstarted_chunk_without_waiting_for_earlier_chunk(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    chunk_a_started = Event()
+    chunk_a_gate = Event()
+    encoded_values: list[list[float]] = []
 
-        def dispatch_encoder_work(self, operation, payload):
-            self.calls.append((operation, list(payload)))
-            return [torch.ones(1, 4) * x for x in payload]
+    def encode_fn(modality: str, kwargs: dict, batch_tokens: int):
+        vals = [float(row.reshape(-1)[0].item()) for row in kwargs["pixel_values"]]
+        encoded_values.append(vals)
+        if 1.0 in vals:
+            chunk_a_started.set()
+            assert chunk_a_gate.wait(timeout=5)
+        return [torch.full((1, 2), v) for v in vals]
 
-        def can_merge_encoder_work(self, work):
-            return work.operation == "vision", set()
+    # Token budget 4 splits a single queued request with two 4-token features into two serial chunks: A then B.
+    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=4)
+    try:
+        feat_a = _mm_feature("a", "image", 4, value=1.0)
+        feat_b = _mm_feature("b", "image", 4, value=2.0)
+        prefetcher.prefetch_request(SimpleNamespace(mm_features=[feat_a, feat_b]))
+        assert chunk_a_started.wait(timeout=5)
 
-    producer = DummyProducer()
-    w1 = EncoderWork("vision", [1, 2], spans=[])
-    w2 = EncoderWork("vision", [3], spans=[])
-    w3 = EncoderWork("other", [4])
-    producer.pending = [w1, w2, w3]
-    out = producer.embed_multimodal(duplex_slot=torch.tensor([0, 1, 2]))
-    assert len(out) == 3
-    assert producer.calls == [("vision", [1, 2, 3]), ("other", [4])]
-    assert w1.spans and w2.spans and w1.spans == w2.spans
-    assert w1.descriptor is not None and w2.descriptor is not None and w3.descriptor is not None
+        # Claim chunk B while chunk A is blocked: B must cancel immediately for sync fallback instead of blocking on A.
+        cache = EncoderCache()
+        cache.add_request("rb", [feat_b])
+        prefetcher.claim_scheduled({"rb": [0]}, cache)
+        assert "b" not in cache.encoder_outputs
 
-    args = SimpleNamespace(
-        model="m",
-        revision=None,
-        trust_remote_code=False,
-        dtype="bfloat16",
-        max_num_seqs=8,
-        max_num_batched_tokens=4096,
-        gpu_memory_utilization=0.1,
-        hf_overrides={"a": 1},
-        control_fd=None,
-        enforce_eager=False,
-    )
-    stub = Mock()
-    build_encoder_engine_args(args, Mock(), model_arch="Dummy", model_stage="thinker", engine_args_cls=stub)
-    kw = stub.call_args.kwargs
-    assert kw["mm_encoder_only"] is True
-    assert kw["enforce_eager"] is True
-    assert kw["model_arch"] == "Dummy"
-    assert kw["hf_overrides"] == {"a": 1}
+        # Release chunk A and confirm chunk B is skipped by the background worker.
+        chunk_a_gate.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert encoded_values == [[1.0]]
+
+        cache.add_request("ra", [feat_a])
+        prefetcher.claim_scheduled({"ra": [0]}, cache)
+        assert "a" in cache.encoder_outputs
+    finally:
+        chunk_a_gate.set()
+        prefetcher.close()
+
+
+def test_external_mm_feature_prefetcher_bounds_burst_and_evicts_completed_entries(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    started = Event()
+    gate = Event()
+    encoded_count = 0
+
+    def encode_fn(modality: str, kwargs: dict, batch_tokens: int):
+        nonlocal encoded_count
+        if modality == "audio":
+            started.set()
+            assert gate.wait(timeout=5)
+        n = int(kwargs["pixel_values"].shape[0])
+        encoded_count += n
+        return [torch.ones(1, 2) for _ in range(n)]
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode_fn, "cpu", max_tokens_per_batch=64, max_retained_entries=16)
+    try:
+        # Enqueue 17 distinct features while the worker is blocked on the first audio feature.
+        first_req = SimpleNamespace(mm_features=[_mm_feature("h0", "audio", 2)])
+        prefetcher.prefetch_request(first_req)
+        assert started.wait(timeout=5)
+        burst_reqs = [SimpleNamespace(mm_features=[_mm_feature(f"h{i}", "image", 2)]) for i in range(1, 17)]
+        for req in burst_reqs:
+            prefetcher.prefetch_request(req)
+
+        # Retention/outstanding capacity (16) is full; h16 falls back to normal sync encoding.
+        assert len(prefetcher._entries) == 16
+        assert "h16" not in prefetcher._entries
+        assert prefetcher.is_request_ready(burst_reqs[-1])
+
+        # Let all 16 accepted features finish without another enqueue or claim.
+        gate.set()
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert encoded_count == 16
+        assert len(prefetcher._entries) == 16
+        assert all(entry.data is None for entry in prefetcher._entries.values())
+
+        # Once completed, a subsequent enqueue evicts the oldest completed entry and stays within the limit.
+        prefetcher.prefetch_request(burst_reqs[-1])
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert len(prefetcher._entries) == 16
+        assert "h0" not in prefetcher._entries and "h16" in prefetcher._entries
+
+        # Out-of-order completion: an unfinished oldest entry does not block eviction of finished newer entries.
+        prefetcher.clear()
+        for i in range(15):
+            prefetcher.prefetch_request(SimpleNamespace(mm_features=[_mm_feature(f"img-{i}", "image", 2)]))
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        started.clear()
+        gate.clear()
+        prefetcher.prefetch_request(SimpleNamespace(mm_features=[_mm_feature("blocked", "audio", 2)]))
+        assert started.wait(timeout=5)
+        with prefetcher._lock:
+            prefetcher._entries.move_to_end("blocked", last=False)
+        # Cache is at 16 with oldest entry unfinished and 15 newer entries done; enqueueing evicts a done entry.
+        prefetcher.prefetch_request(SimpleNamespace(mm_features=[_mm_feature("fresh", "image", 2)]))
+        assert len(prefetcher._entries) == 16
+        assert (
+            "blocked" in prefetcher._entries and "fresh" in prefetcher._entries and "img-0" not in prefetcher._entries
+        )
+    finally:
+        gate.set()
+        prefetcher.close()

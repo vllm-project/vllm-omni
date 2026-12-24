@@ -3379,23 +3379,10 @@ class MiniCPMO45OmniLLMForConditionalGeneration(
         config: MiniCPMOConfig = model_config.hf_config
         multimodal_config = model_config.multimodal_config
 
+        from vllm_omni.distributed.ec_transfer.client import parse_external_encoder_settings
+
         options = vllm_config.additional_config or {}
-        endpoints = options.get("duplex_encoder_endpoints")
-        self.encoder_config = options.get("duplex_encoder_config")
-        if self.encoder_config is not None:
-            if endpoints is not None or vllm_config.parallel_config.tensor_parallel_size != 1:
-                raise ValueError(
-                    "duplex_encoder_config requires a single-rank Thinker without duplex_encoder_endpoints"
-                )
-            from vllm_omni.distributed.ec_transfer.client import validate_encoder_config
-
-            validate_encoder_config(self.encoder_config)
-        if endpoints is not None:
-            from vllm_omni.distributed.ec_transfer.client import validate_encoder_endpoints
-
-            self.encoder_endpoints = validate_encoder_endpoints(endpoints)
-        else:
-            self.encoder_endpoints = ()
+        self.encoder_config, self.encoder_endpoints = parse_external_encoder_settings(vllm_config)
         self.uses_encoder_engine = self.encoder_config is not None or bool(self.encoder_endpoints)
         if self.uses_encoder_engine and (
             encoder_only

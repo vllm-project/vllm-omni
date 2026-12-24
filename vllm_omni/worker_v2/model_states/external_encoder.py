@@ -39,9 +39,7 @@ class ExternalEncoderModelState(OmniModelState):
     def __init__(self, vllm_config, model, encoder_cache, device) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self._external_encoder_client = None
-        if getattr(model, "uses_external_encoder", False) and not callable(
-            getattr(model, "early_input_prefetch", None)
-        ):
+        if getattr(model, "uses_external_encoder", False):
             from vllm_omni.distributed.ec_transfer.stateless import (
                 StatelessEncoderClient,
                 resolve_external_encoder_spec,
@@ -61,14 +59,21 @@ class ExternalEncoderModelState(OmniModelState):
 
     def _get_prefetcher(self) -> Any:
         client = self._external_encoder_client
-        if client is not None:
-            return client.prefetcher
-        return getattr(self.model, "external_encoder_prefetcher", None)
+        return None if client is None else client.prefetcher
 
     def close(self) -> None:
         client = self._external_encoder_client
         self._external_encoder_client = None
         if client is not None:
+            if getattr(self.model, "external_encoder_client", None) is client:
+                self.model.external_encoder_client = None
+            inner = getattr(self.model, "model", None)
+            if (
+                inner is not None
+                and inner is not self.model
+                and getattr(inner, "external_encoder_client", None) is client
+            ):
+                inner.external_encoder_client = None
             client.close()
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> None:
@@ -173,37 +178,32 @@ class ExternalEncoderModelState(OmniModelState):
         return True
 
     def execute_mm_encoder(self, scheduled_encoder_inputs: dict[str, list[int]]) -> None:
-        """Send CPU multimodal batches directly to external encoders when supported."""
+        """Send CPU multimodal batches directly to the owned stateless external encoder."""
         client = self._external_encoder_client
-        encode_external = None if client is not None else getattr(self.model, "encode_external_mm_inputs", None)
-        if client is None and not callable(encode_external):
+        if client is None:
             super().execute_mm_encoder(scheduled_encoder_inputs)
             return
         mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(scheduled_encoder_inputs)
         if not mm_kwargs:
             return
-        token_counts: list[int] = []
-        if client is not None:
-            for req_id, indices in scheduled_encoder_inputs.items():
-                features = self.encoder_cache.mm_features.get(req_id) or ()
-                for index in indices:
-                    if index < len(features) and features[index].data is not None:
-                        pos = getattr(features[index], "mm_position", None)
-                        token_counts.append(max(1, int(getattr(pos, "length", 1))))
+        hash_to_tokens: dict[str, int] = {}
+        for req_id, indices in scheduled_encoder_inputs.items():
+            features = self.encoder_cache.mm_features.get(req_id) or ()
+            for index in indices:
+                if index < len(features):
+                    feature = features[index]
+                    pos = getattr(feature, "mm_position", None)
+                    hash_to_tokens[feature.identifier] = max(1, int(getattr(pos, "length", 1)))
         order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
-        ordered_tokens = [token_counts[i] for i in order] if len(token_counts) == len(mm_kwargs) else None
+        ordered_tokens = [hash_to_tokens.get(mm_hashes[i], 1) for i in order]
         encoder_outputs: list[torch.Tensor] = []
         offset = 0
         with self.encoder_runner.timed_encoder_operation(scheduled_encoder_inputs.keys()):
             for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
                 [mm_kwargs[i] for i in order], device="cpu", pin_memory=False
             ):
-                if client is not None:
-                    batch_tokens = sum(ordered_tokens[offset : offset + num_items]) if ordered_tokens else None
-                    batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=batch_tokens)
-                else:
-                    assert callable(encode_external)
-                    batch_outputs = encode_external(modality, mm_kwargs_batch)
+                batch_tokens = sum(ordered_tokens[offset : offset + num_items])
+                batch_outputs = client.encode_mm_inputs(modality, mm_kwargs_batch, num_tokens=batch_tokens)
                 offset += num_items
                 sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
                 encoder_outputs.extend(batch_outputs)

@@ -238,14 +238,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     _dtps: DTPSScheduler | None = None
     _pd_rotator: LocalPDRotator | None = None
-    input_ready: Callable[[str, dict[str, Any]], bool] | None = None
     request_input_ready: Callable[[Request], bool] | None = None
     input_defer_seconds: float = 0.0
     flush_encoder_inputs: Callable[[], None] | None = None
 
     def _encoder_input_ready_for_admission(self, request: Request) -> bool:
         """Return False while a local encoder is still preparing *request* within its deferral bound."""
-        if (self.input_ready is None and self.request_input_ready is None) or request.status != RequestStatus.WAITING:
+        if self.request_input_ready is None or request.status != RequestStatus.WAITING:
             return True
         if not (math.isfinite(self.input_defer_seconds) and self.input_defer_seconds > 0):
             return True
@@ -253,14 +252,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         wait = getattr(request, "_omni_encoder_wait", None)
         if wait is not None and wait[0] == generation and time.monotonic() >= wait[1]:
             return True
-        if self.request_input_ready is not None and not self.request_input_ready(request):
-            ready = False
-        elif self.input_ready is not None:
-            buffer = getattr(request, "model_intermediate_buffer", None)
-            ready = not isinstance(buffer, dict) or self.input_ready(request.request_id, buffer)
-        else:
-            ready = True
-        if ready:
+        if self.request_input_ready(request):
             return True
         if wait is None or wait[0] != generation:
             request._omni_encoder_wait = (generation, time.monotonic() + self.input_defer_seconds)
@@ -271,7 +263,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         """Let other rows run while a local encoder prepares an accepted streaming update."""
         if not super()._handle_blocked_waiting_request(request):
             return False
-        if (self.input_ready is None and self.request_input_ready is None) or request.status != RequestStatus.WAITING:
+        if self.request_input_ready is None or request.status != RequestStatus.WAITING:
             return True
         if self._pd_rotator is not None and request.request_id in self._pd_rotator.deferred_inputs:
             return False

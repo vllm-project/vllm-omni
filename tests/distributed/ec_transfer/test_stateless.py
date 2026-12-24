@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
+import weakref
 from threading import Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -8,72 +10,17 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 
-from vllm_omni.distributed.ec_transfer.server import EncoderProducerMixin, EncoderServer
+from vllm_omni.distributed.ec_transfer import stateless as ec_stateless
+from vllm_omni.distributed.ec_transfer.server import EncoderServer
 from vllm_omni.distributed.ec_transfer.stateless import (
     ExternalEncoderSpec,
     StatelessEncoderClient,
     make_generic_encoder_producer,
     resolve_external_encoder_spec,
 )
-from vllm_omni.distributed.ec_transfer.transport import (
-    DICT_IPC_SUFFIX,
-    create_ec_connector,
-    prepare_dict_ipc,
-    stage_tensors,
-    unpack_dict_ipc,
-)
+from vllm_omni.distributed.ec_transfer.transport import create_ec_connector
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
-
-
-def test_prepare_and_unpack_dict_ipc_explicit_and_auto():
-    pixels = torch.arange(24, dtype=torch.float32).reshape(6, 4)
-    grid = torch.tensor([[1, 2, 2], [1, 4, 2]], dtype=torch.int32)
-    payload = ({"pixel_values": pixels, "image_grid_thw": grid}, 12)
-
-    ipc = prepare_dict_ipc("image", payload, tensor_keys=("pixel_values",))
-    assert ipc.operation == f"image{DICT_IPC_SUFFIX}"
-    buf = torch.zeros(4096, dtype=torch.uint8)
-    desc = stage_tensors(ipc.tensors, buf)
-    assert desc is not None
-    op, restored, extra = unpack_dict_ipc(ipc.operation, (*desc, *ipc.metadata), buf)
-    assert op == "image"
-    assert extra == (12,)
-    torch.testing.assert_close(restored["pixel_values"], pixels)
-    torch.testing.assert_close(restored["image_grid_thw"], grid)
-
-    # Auto mode stages CPU tensors >= min_bytes matching the largest tensor's dtype.
-    auto_ipc = prepare_dict_ipc("video", payload, min_bytes=64)
-    assert len(auto_ipc.tensors) == 1
-    auto_desc = stage_tensors(auto_ipc.tensors, buf)
-    assert auto_desc is not None
-    auto_op, auto_restored, auto_extra = unpack_dict_ipc(auto_ipc.operation, (*auto_desc, *auto_ipc.metadata), buf)
-    assert auto_op == "video"
-    assert auto_extra == (12,)
-    torch.testing.assert_close(auto_restored["pixel_values"], pixels)
-    torch.testing.assert_close(auto_restored["image_grid_thw"], grid)
-
-
-def test_encoder_producer_mixin_mrope_positions():
-    class Base:
-        def get_mrope_input_positions(self, input_tokens, mm_features=None, **kwargs):
-            return torch.full((3, len(input_tokens)), 7, dtype=torch.long), 42
-
-    class Model(EncoderProducerMixin, Base):
-        pass
-
-    model = Model()
-    duplex_feature = SimpleNamespace(data={"duplex_slot": SimpleNamespace(data=torch.tensor([0]))})
-    positions, delta = model.get_mrope_input_positions([1, 2, 3, 4], mm_features=[duplex_feature])
-    assert delta == 0
-    assert positions.shape == (3, 4)
-    torch.testing.assert_close(positions[0], torch.arange(4, dtype=torch.long))
-    torch.testing.assert_close(positions[2], torch.arange(4, dtype=torch.long))
-
-    normal_feature = SimpleNamespace(data={"image_grid_thw": SimpleNamespace(data=torch.tensor([[1, 2, 2]]))})
-    fallback_pos, fallback_delta = model.get_mrope_input_positions([1, 2, 3], mm_features=[normal_feature])
-    assert fallback_delta == 42
-    torch.testing.assert_close(fallback_pos, torch.full((3, 3), 7, dtype=torch.long))
 
 
 def test_generic_stateless_producer_and_client_roundtrip(tmp_path, monkeypatch):
@@ -188,14 +135,62 @@ def test_generic_stateless_producer_and_client_roundtrip(tmp_path, monkeypatch):
             t.join(timeout=5)
 
 
-def test_qwen3_omni_external_encoder_spec_resolution():
+def test_stateless_encoder_client_gc_finalizer_runs_cleanup_once(monkeypatch):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    events: list[str] = []
+
+    class FakeEncoderClient:
+        def __init__(self, *args, **kwargs):
+            self.early = [Mock()]
+
+        def interrupt(self):
+            events.append("interrupt")
+
+        def close(self):
+            events.append("close")
+
+        def call_stateless(self, *args, **kwargs):
+            return ()
+
+    monkeypatch.setattr(ec_stateless, "EncoderClient", FakeEncoderClient)
+    vc = SimpleNamespace(
+        model_config=SimpleNamespace(model="dummy", revision=None, dtype=torch.float32),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        additional_config={"duplex_encoder_prefetch": True},
+    )
+    owner = StatelessEncoderClient(vc, ExternalEncoderSpec(), device="cpu", encoder_endpoints=("/run/e.sock",))
+    assert owner.prefetcher is not None
+    shutdown_spy = Mock(wraps=owner.prefetcher._executor.shutdown)
+    owner.prefetcher._executor.shutdown = shutdown_spy  # type: ignore[method-assign]
+    ref = weakref.ref(owner)
+    del owner
+    gc.collect()
+    assert ref() is None
+    assert events == ["interrupt", "close"]
+    shutdown_spy.assert_called_once_with(wait=True)
+
+
+def test_qwen3_omni_external_encoder_spec_resolution_and_validation():
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
+    from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
+        Qwen3OmniMoeThinkerForConditionalGeneration,
+    )
 
     spec = resolve_external_encoder_spec(Qwen3OmniMoeForConditionalGeneration, "thinker")
     assert spec.model_arch == "Qwen3OmniMoeThinkerForConditionalGeneration"
     assert spec.model_stage == "thinker"
     assert spec.module == "vllm_omni.distributed.ec_transfer.server"
     assert spec.ipc_buffer_bytes == 64 * 1024 * 1024
+    assert spec.default_prefetch_batch_tokens == 3584
     assert "image_grid_thw" in spec.cpu_metadata_keys
     assert "audio_feature_lengths" in spec.cpu_metadata_keys
     assert Qwen3OmniMoeForConditionalGeneration.get_external_encoder_spec("talker") is None
+
+    for bad in (0, -1, True, "3584"):
+        with pytest.raises(ValueError, match="duplex_encoder_prefetch_batch_tokens"):
+            ec_stateless._parse_prefetch_batch_tokens({"duplex_encoder_prefetch_batch_tokens": bad}, 2048)
+
+    thinker = Qwen3OmniMoeThinkerForConditionalGeneration.__new__(Qwen3OmniMoeThinkerForConditionalGeneration)
+    thinker.uses_encoder_engine = True
+    with pytest.raises(RuntimeError, match="separate encoder"):
+        thinker.validate_weight_reload()

@@ -354,6 +354,33 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
 
     from vllm_omni.engine import stage_engine_core_proc as module
 
+    monkeypatch.setattr(module.current_omni_platform, "prepare_stage_engine", lambda: None)
+    monkeypatch.setattr(module, "_bind_first_audio_sink", lambda *a, **kw: False)
+    monkeypatch.setattr(module, "_bind_native_data_plane_ready_sink", lambda *a, **kw: False)
+
+    def make_proc(model, model_state=None):
+        executor = UniProcExecutor.__new__(UniProcExecutor)
+        executor.driver_worker = SimpleNamespace(
+            worker=SimpleNamespace(model_runner=SimpleNamespace(model=model, model_state=model_state))
+        )
+        scheduler = SimpleNamespace(request_input_ready=None, input_defer_seconds=0.0, flush_encoder_inputs=None)
+
+        def init_parent(self, *args, **kwargs):
+            self.vllm_config = SimpleNamespace(
+                model_config=SimpleNamespace(
+                    architectures=["Dummy"],
+                    registry=SimpleNamespace(resolve_model_cls=lambda *a, **kw: (SimpleNamespace(), None)),
+                )
+            )
+            self.model_executor = executor
+            self.scheduler = scheduler
+            self.output_queue = Mock()
+            self.input_queue = Mock()
+
+        monkeypatch.setattr(EngineCoreProc, "__init__", init_parent)
+        return StageEngineCoreProc(), scheduler
+
+    # Buffer-level model hook (MiniCPM-o) is adapted to a single request-level readiness hook.
     ready_fn = Mock(return_value=False)
     flush_fn = Mock()
     model = SimpleNamespace(
@@ -362,29 +389,24 @@ def test_stage_engine_core_proc_binds_encoder_readiness_and_defer_budget(monkeyp
         input_defer_seconds=0.040,
         flush_encoder_inputs=flush_fn,
     )
-    executor = UniProcExecutor.__new__(UniProcExecutor)
-    executor.driver_worker = SimpleNamespace(worker=SimpleNamespace(model_runner=SimpleNamespace(model=model)))
-    scheduler = SimpleNamespace(input_ready=None, input_defer_seconds=0.0, flush_encoder_inputs=None)
-
-    def init_parent(self, *args, **kwargs):
-        self.vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(
-                architectures=["Dummy"],
-                registry=SimpleNamespace(resolve_model_cls=lambda *a, **kw: (SimpleNamespace(), None)),
-            )
-        )
-        self.model_executor = executor
-        self.scheduler = scheduler
-        self.output_queue = Mock()
-        self.input_queue = Mock()
-
-    monkeypatch.setattr(module.current_omni_platform, "prepare_stage_engine", lambda: None)
-    monkeypatch.setattr(EngineCoreProc, "__init__", init_parent)
-    monkeypatch.setattr(module, "_bind_first_audio_sink", lambda *a, **kw: False)
-    monkeypatch.setattr(module, "_bind_native_data_plane_ready_sink", lambda *a, **kw: False)
-
-    proc = StageEngineCoreProc()
+    proc, scheduler = make_proc(model)
     assert proc._early_input_prefetch is model.early_input_prefetch
-    assert scheduler.input_ready is ready_fn
+    assert callable(scheduler.request_input_ready)
+    assert scheduler.request_input_ready(SimpleNamespace(request_id="r0", model_intermediate_buffer=None)) is True
+    ready_fn.assert_not_called()
+    req_with_buf = SimpleNamespace(request_id="r1", model_intermediate_buffer={"duplex": {}})
+    assert scheduler.request_input_ready(req_with_buf) is False
+    ready_fn.assert_called_once_with("r1", {"duplex": {}})
     assert scheduler.input_defer_seconds == pytest.approx(0.040)
     assert scheduler.flush_encoder_inputs is flush_fn
+
+    # Stateless external encoder client binds request-level prefetch, readiness, and deferral directly.
+    ext_client = SimpleNamespace(
+        early_request_prefetch=Mock(),
+        request_input_ready=Mock(return_value=True),
+        input_defer_seconds=0.080,
+    )
+    proc2, scheduler2 = make_proc(SimpleNamespace(), SimpleNamespace(external_encoder_client=ext_client))
+    assert proc2._early_request_prefetch is ext_client.early_request_prefetch
+    assert scheduler2.request_input_ready is ext_client.request_input_ready
+    assert scheduler2.input_defer_seconds == pytest.approx(0.080)

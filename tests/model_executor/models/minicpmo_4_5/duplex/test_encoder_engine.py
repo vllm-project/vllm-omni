@@ -24,6 +24,7 @@ from vllm_omni.distributed.ec_transfer import server as ec_server
 from vllm_omni.distributed.ec_transfer.client import EncoderClient
 from vllm_omni.distributed.ec_transfer.client import connect_encoder as _connect
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
+from vllm_omni.distributed.ec_transfer.prefetch import PendingItem
 from vllm_omni.distributed.ec_transfer.server import EncoderConnection as _Connection
 from vllm_omni.distributed.ec_transfer.server import EncoderIPCConnector
 from vllm_omni.distributed.ec_transfer.server import EncoderServer as _EncoderServer
@@ -53,7 +54,6 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_client import (
     ExternalEncoderRuntime,
     _encoder_options,
     _Endpoint,
-    _PendingFrame,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_engine import (
     MiniCPMODuplexEncoder,
@@ -95,9 +95,8 @@ def test_external_stage_skips_both_towers_and_checks_placement(monkeypatch):
     assert model.uses_encoder_engine
     assert model.vpm is model.apm is model.resampler is model.audio_projection_layer is None
     assert model.encoder_endpoints == tuple(paths)
-    for bad in ("e", [], ["relative"], [paths[0]] * 2):
-        with pytest.raises(ValueError, match="distinct absolute"):
-            _thinker(bad)
+    with pytest.raises(ValueError, match="distinct absolute"):
+        _thinker(["relative"])
     with pytest.raises(ValueError, match="CUDA duplex"):
         _thinker(paths, mode="turn")
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
@@ -496,7 +495,7 @@ def test_managed_slots_outlive_encoder_and_respect_explicit_ec(monkeypatch, expl
     cfg = {"ec_transfer_config": {"ec_connector": "ECExampleConnector"}} if explicit_ec else {}
     runtime = _managed_runtime(monkeypatch, config=cfg, open_slot=open_slot, events=events)
     main, early = runtime._client.main[0].channel, runtime._client.early[0].channel
-    assert runtime._vision_executor is not None
+    assert runtime._vision_batcher is not None
     if explicit_ec:
         assert main.slot is early.slot is None
     else:
@@ -691,8 +690,8 @@ def test_pending_audio_is_never_replayed(pipeline, case):
 def test_failed_vision_after_pipelined_audio_ends_request(pipeline, failed_vision):
     runtime, state, buffer, waveform = pipeline
     buffer["duplex"]["payload"]["video_frames"] = ["frame"]
-    future: Future[list[_PendingFrame]] = Future()
-    frame = _PendingFrame({}, Event())
+    future: Future[list[PendingItem]] = Future()
+    frame = PendingItem({}, Event())
     future.set_result([frame])
     runtime._early_vision_frames[("session", 1, 6)] = (("frame",), future, Event())
     runtime._call = Mock(return_value=[torch.ones(1, 2)])
@@ -770,7 +769,7 @@ def test_pipeline_checks_vision_completion_and_session_ownership(pipeline):
     # First audio chunk stays on foreground even while early vision runs.
     state.audio_encoder_chunk_idx = 0
     first_future: Future = Future()
-    first_frame = _PendingFrame({}, Event())
+    first_frame = PendingItem({}, Event())
     first_future.set_result([first_frame])
     runtime._early_vision_frames[("session", 1, 6)] = (("frame",), first_future, Event())
     assert not runtime.input_ready("request", buffer)
@@ -782,7 +781,7 @@ def test_pipeline_checks_vision_completion_and_session_ownership(pipeline):
     future: Future = Future()
     runtime._early_vision_frames[("session", 1, 6)] = (("frame",), future, Event())
     assert not runtime.input_ready("request", buffer)
-    frame = _PendingFrame({}, Event(), ready=Mock())
+    frame = PendingItem({}, Event(), ready=Mock())
     future.set_result([frame])
     assert not runtime.input_ready("request", buffer)
     assert len(runtime._queued_audio) == 1
@@ -934,7 +933,7 @@ def test_close_interrupts_blocked_executors_before_stopping_encoder_and_freeing_
     monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
     runtime = _managed_runtime(monkeypatch, device="cuda:0", connect=connect, open_slot=open_slot, events=events)
     try:
-        assert runtime._audio_executor is not None and runtime._vision_executor is not None
+        assert runtime._audio_executor is not None and runtime._vision_batcher is not None
         audio_started, vision_started = Event(), Event()
 
         def block_call(endpoint, started, tag):
@@ -945,7 +944,7 @@ def test_close_interrupts_blocked_executors_before_stopping_encoder_and_freeing_
                 events.append(tag)
 
         audio_fut = runtime._audio_executor.submit(block_call, runtime._client.main[0], audio_started, "audio_exit")
-        vision_fut = runtime._vision_executor.submit(
+        vision_fut = runtime._vision_batcher._executor.submit(
             block_call, runtime._client.early[0], vision_started, "vision_exit"
         )
         assert audio_started.wait(timeout=5) and vision_started.wait(timeout=5)
@@ -1017,19 +1016,51 @@ def test_weight_loading_splits_encoder_and_thinker_weights():
     assert [k for k, _ in model.thinker.load_weights.call_args.args[0]] == ["llm.model.weight"]
 
 
-def test_unreferenced_runtime_closes_replica_connections(monkeypatch):
+@pytest.mark.parametrize("background", [False, True])
+def test_unreferenced_runtime_closes_replica_connections(monkeypatch, background):
     import gc
     import weakref
 
-    channels = [Mock(), Mock()]
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0._vision_cpu_budget",
+        lambda: 4 if background else 0,
+    )
+    channels = [Mock(slot=None) for _ in range(4 if background else 2)]
     monkeypatch.setattr(ec_client, "connect_encoder", Mock(side_effect=[(channel, True) for channel in channels]))
-    runtime = _two_replicas()
+    stage = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            additional_config={},
+            parallel_config=SimpleNamespace(tensor_parallel_size=1),
+            model_config=SimpleNamespace(dtype=torch.float32),
+        ),
+        thinker=SimpleNamespace(encoder_endpoints=("a", "b"), uses_encoder_engine=True),
+        processor=SimpleNamespace(),
+    )
+    runtime = ExternalEncoderRuntime(stage, device="cpu")
+    assert (runtime._vision_batcher is not None) is background
+    shutdown_spy = None
+    if runtime._vision_batcher is not None:
+        shutdown_spy = Mock(wraps=runtime._vision_batcher._executor.shutdown)
+        runtime._vision_batcher._executor.shutdown = shutdown_spy  # type: ignore[method-assign]
+    close_calls = 0
+    orig_resources_close = runtime._client._resources.close
+
+    def count_close():
+        nonlocal close_calls
+        close_calls += 1
+        orig_resources_close()
+
+    runtime._client._resources.close = count_close  # type: ignore[method-assign]
     ref = weakref.ref(runtime)
     del runtime
     gc.collect()
     assert ref() is None
+    assert close_calls == 1
     for channel in channels:
         channel.sock.shutdown.assert_called_with(socket.SHUT_RDWR)
+    if shutdown_spy is not None:
+        shutdown_spy.assert_called_once_with(wait=True)
 
 
 def test_stalled_audio_replica_times_out_concurrently_without_replaying_or_losing_healthy_result(tmp_path, monkeypatch):

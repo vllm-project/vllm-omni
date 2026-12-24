@@ -389,7 +389,7 @@ def test_select_phase_clears_stale_deferred_inputs():
     s.add_request(prompt)
 
     ready = False
-    s.input_ready = lambda req_id, buf: ready
+    s.request_input_ready = lambda req: ready
     s.input_defer_seconds = 10.0
     s._pd_rotator.decode_next = False
 
@@ -418,7 +418,7 @@ def test_held_decode_keeps_readiness_check_for_later_waiting_and_rejects_nan_bud
     second.model_intermediate_buffer = {"mm": "pending"}
     s.add_request(first)
     s.add_request(second)
-    s.input_ready = lambda req_id, buf: req_id == "first"
+    s.request_input_ready = lambda req: req.request_id == "first"
     s.input_defer_seconds = 10.0
     s._pd_rotator.decode_next = False
 

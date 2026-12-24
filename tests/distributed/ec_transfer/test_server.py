@@ -15,8 +15,10 @@ from huggingface_hub import ResolvedRevision
 from vllm_omni.distributed.ec_transfer.client import connect_encoder
 from vllm_omni.distributed.ec_transfer.server import (
     EncoderIPCConnector,
+    EncoderProducerMixin,
     EncoderServer,
     EncoderWork,
+    build_encoder_engine_args,
     run_encoder_step,
 )
 from vllm_omni.distributed.ec_transfer.transport import (
@@ -369,3 +371,64 @@ def test_run_encoder_step_clears_pending_on_error_and_orders_ipc_events():
     assert bad_work.result.result() == (False, "AssertionError")
     assert slot.sent.record.call_count == slot.received.wait.call_count == 2
     model.discard_state.assert_called_with(bad_work)
+
+
+def test_encoder_producer_mixin_coalescing_spans_mrope_and_engine_args():
+    class Base:
+        def get_mrope_input_positions(self, input_tokens, mm_features=None, **kwargs):
+            return torch.full((3, len(input_tokens)), 7, dtype=torch.long), 42
+
+    class DummyProducer(EncoderProducerMixin, Base):
+        def __init__(self):
+            self.config = SimpleNamespace(hidden_size=4)
+            self._init_encoder_producer()
+            self.calls = []
+
+        def dispatch_encoder_work(self, operation, payload):
+            self.calls.append((operation, list(payload)))
+            return [torch.ones(1, 4) * x for x in payload]
+
+        def can_merge_encoder_work(self, work):
+            return work.operation == "vision", set()
+
+    producer = DummyProducer()
+    w1 = EncoderWork("vision", [1, 2], spans=[])
+    w2 = EncoderWork("vision", [3], spans=[])
+    w3 = EncoderWork("other", [4])
+    producer.pending = [w1, w2, w3]
+    out = producer.embed_multimodal(duplex_slot=torch.tensor([0, 1, 2]))
+    assert len(out) == 3
+    assert producer.calls == [("vision", [1, 2, 3]), ("other", [4])]
+    assert w1.spans and w2.spans and w1.spans == w2.spans
+    assert w1.descriptor is not None and w2.descriptor is not None and w3.descriptor is not None
+
+    duplex_feature = SimpleNamespace(data={"duplex_slot": SimpleNamespace(data=torch.tensor([0]))})
+    positions, delta = producer.get_mrope_input_positions([1, 2, 3, 4], mm_features=[duplex_feature])
+    assert delta == 0 and positions.shape == (3, 4)
+    torch.testing.assert_close(positions[0], torch.arange(4, dtype=torch.long))
+    torch.testing.assert_close(positions[2], torch.arange(4, dtype=torch.long))
+
+    normal_feature = SimpleNamespace(data={"image_grid_thw": SimpleNamespace(data=torch.tensor([[1, 2, 2]]))})
+    fallback_pos, fallback_delta = producer.get_mrope_input_positions([1, 2, 3], mm_features=[normal_feature])
+    assert fallback_delta == 42
+    torch.testing.assert_close(fallback_pos, torch.full((3, 3), 7, dtype=torch.long))
+
+    args = SimpleNamespace(
+        model="m",
+        revision=None,
+        trust_remote_code=False,
+        dtype="bfloat16",
+        max_num_seqs=8,
+        max_num_batched_tokens=4096,
+        gpu_memory_utilization=0.1,
+        hf_overrides={"a": 1},
+        control_fd=None,
+        enforce_eager=False,
+    )
+    stub = Mock()
+    build_encoder_engine_args(args, Mock(), model_arch="Dummy", model_stage="thinker", engine_args_cls=stub)
+    kw = stub.call_args.kwargs
+    assert kw["mm_encoder_only"] is True
+    assert kw["enforce_eager"] is True
+    assert kw["model_arch"] == "Dummy"
+    assert kw["hf_overrides"] == {"a": 1}

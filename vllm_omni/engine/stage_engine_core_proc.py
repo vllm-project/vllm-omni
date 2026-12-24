@@ -14,6 +14,7 @@ import contextlib
 import math
 import os
 import signal
+from collections.abc import Callable
 from typing import Any
 
 import msgspec
@@ -165,6 +166,27 @@ def _extend_handshake_timeout(timeout_s: float) -> None:
         _vllm_engine_core_module.HANDSHAKE_TIMEOUT_MINS = minutes
 
 
+def _adapt_request_input_ready(
+    input_ready: Callable[[str, dict[str, Any]], bool] | None,
+    request_input_ready: Callable[[Any], bool] | None,
+) -> Callable[[Any], bool] | None:
+    """Adapt optional buffer-level and request-level readiness hooks to one request callback."""
+    has_buffer = callable(input_ready)
+    has_request = callable(request_input_ready)
+    if not has_buffer and not has_request:
+        return None
+    if has_request and not has_buffer:
+        return request_input_ready
+
+    def _check_buffer(request: Any) -> bool:
+        buffer = getattr(request, "model_intermediate_buffer", None)
+        return not isinstance(buffer, dict) or input_ready(request.request_id, buffer)  # type: ignore[misc]
+
+    if not has_request:
+        return _check_buffer
+    return lambda request: request_input_ready(request) and _check_buffer(request)  # type: ignore[misc]
+
+
 class StageEngineCoreProc(EngineCoreProc):
     """Stage-specific engine core process for vLLM-Omni.
 
@@ -190,20 +212,18 @@ class StageEngineCoreProc(EngineCoreProc):
             self._early_request_prefetch = getattr(model, "early_request_prefetch", None) or (
                 None if ext_client is None else ext_client.early_request_prefetch
             )
-            input_ready = getattr(model, "input_ready", None)
-            request_input_ready = getattr(model, "request_input_ready", None) or (
-                None if ext_client is None else ext_client.request_input_ready
+            ready_hook = _adapt_request_input_ready(
+                getattr(model, "input_ready", None),
+                getattr(model, "request_input_ready", None)
+                or (None if ext_client is None else ext_client.request_input_ready),
             )
-            if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
-                self.scheduler.input_ready = input_ready
-            if callable(request_input_ready) and hasattr(self.scheduler, "request_input_ready"):
-                self.scheduler.request_input_ready = request_input_ready
-            if (callable(input_ready) or callable(request_input_ready)) and hasattr(
-                self.scheduler, "input_defer_seconds"
-            ):
-                default_defer = 0.0 if ext_client is None else ext_client.input_defer_seconds
-                self.scheduler.input_defer_seconds = getattr(model, "input_defer_seconds", default_defer)
-                self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
+            if ready_hook is not None and hasattr(self.scheduler, "request_input_ready"):
+                self.scheduler.request_input_ready = ready_hook
+                if hasattr(self.scheduler, "input_defer_seconds"):
+                    default_defer = 0.0 if ext_client is None else ext_client.input_defer_seconds
+                    self.scheduler.input_defer_seconds = getattr(model, "input_defer_seconds", default_defer)
+                if hasattr(self.scheduler, "flush_encoder_inputs"):
+                    self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")

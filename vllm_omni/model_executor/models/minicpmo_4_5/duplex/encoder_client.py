@@ -8,6 +8,7 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from functools import partial
 from threading import Lock
 
 import numpy as np
@@ -22,7 +23,7 @@ from vllm_omni.distributed.ec_transfer.client import (
     parse_encoder_rpc_timeout,
 )
 from vllm_omni.distributed.ec_transfer.errors import EncoderRequestError
-from vllm_omni.distributed.ec_transfer.prefetch import AsyncStreamBatcher, PendingItem
+from vllm_omni.distributed.ec_transfer.prefetch import AsyncStreamBatcher
 from vllm_omni.distributed.ec_transfer.transport import capture_encoder_work
 
 from ..config import resolve_vision_resampler_max_frames
@@ -33,7 +34,11 @@ from .stage0 import MiniCPMO45Stage0DuplexRuntime, _MiniCPMO45Stage0SessionState
 logger = init_logger(__name__)
 
 _LOST_HISTORY = "MiniCPM-o encoder lost audio history on this connection"
-_PendingFrame = PendingItem
+
+
+def _encode_vision_frames(client: EncoderClient, processed, *, early: bool = False):
+    frames = [{k: frame[k] for k in ("pixel_values", "tgt_sizes")} for frame in processed]
+    return client.call_stateless("vision", frames, early=early)
 
 
 def _encoder_options(vc, config: dict) -> dict:
@@ -162,10 +167,6 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
     def close(self):
         self._finalize()
 
-    @property
-    def _vision_executor(self) -> ThreadPoolExecutor | None:
-        return None if self._vision_batcher is None else self._vision_batcher._executor
-
     def _init_vision(self, dtype: torch.dtype, *, background: bool, resources: ExitStack) -> None:
         self._vision_batcher: AsyncStreamBatcher | None = None
         if dtype == torch.bfloat16:
@@ -173,8 +174,10 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
         if background:
+            client = self._client
+            # Capture only the underlying client so the finalizer never retains ``self``.
             self._vision_batcher = AsyncStreamBatcher(
-                lambda frames: self._encode_frames(frames, early=True),
+                partial(_encode_vision_frames, client, early=True),
                 self.device,
                 thread_name_prefix="minicpmo-vision",
                 incomplete_error="MiniCPM-o encoder returned an incomplete vision batch",
@@ -248,8 +251,7 @@ class ExternalEncoderRuntime(MiniCPMO45Stage0DuplexRuntime):
         return self._call("reference", ref_audio)
 
     def _encode_frames(self, processed, *, early=False):
-        frames = [{k: frame[k] for k in ("pixel_values", "tgt_sizes")} for frame in processed]
-        return self._call("vision", frames, early=early)
+        return _encode_vision_frames(self._client, processed, early=early)
 
     def multimodal_embeddings(self, inputs):
         return self._call("multimodal", inputs)

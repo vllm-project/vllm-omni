@@ -18,11 +18,14 @@ from vllm_omni.distributed.ec_transfer import transport as ec_transport
 from vllm_omni.distributed.ec_transfer.client import (
     EncoderClient,
     EncoderEndpoint,
+    StatefulEncoderEndpoint,
     client_safe_error,
     create_replica_executor,
     launch_local_encoder,
     parse_encoder_rpc_timeout,
+    parse_external_encoder_settings,
     validate_encoder_config,
+    validate_encoder_endpoints,
 )
 from vllm_omni.distributed.ec_transfer.errors import EncoderBatchRejectedError, EncoderRequestError
 from vllm_omni.distributed.ec_transfer.transport import send_message
@@ -68,6 +71,60 @@ def test_validate_encoder_config_rejects_invalid_options(config):
 def test_parse_encoder_rpc_timeout_rejects_invalid_values(timeout_s):
     with pytest.raises(ValueError, match="duplex_encoder_rpc_timeout_s"):
         parse_encoder_rpc_timeout({"duplex_encoder_rpc_timeout_s": timeout_s})
+
+
+def test_validate_encoder_endpoints_and_parse_settings():
+    assert validate_encoder_endpoints(None) == ()
+    assert validate_encoder_endpoints(["/run/e0.sock", "/run/e1.sock"]) == ("/run/e0.sock", "/run/e1.sock")
+    for bad in ("/run/e.sock", [], ["relative.sock"], ["/run/e.sock", "/run/e.sock"]):
+        with pytest.raises(ValueError, match="distinct absolute"):
+            validate_encoder_endpoints(bad)
+
+    vc_conflict = SimpleNamespace(
+        additional_config={"duplex_encoder_config": {}, "duplex_encoder_endpoints": ["/run/e.sock"]},
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    with pytest.raises(ValueError, match="single-rank Thinker"):
+        parse_external_encoder_settings(vc_conflict)
+
+
+def test_stateful_encoder_endpoint_requires_explicit_operation_and_filters_stale_continuations():
+    # Base StatefulEncoderEndpoint carries no model-specific operation default.
+    base = StatefulEncoderEndpoint.__new__(StatefulEncoderEndpoint)
+    base.lock = RLock()
+    base.closed = False
+    base.channel = Mock(slot=None)
+    base._sessions = set()
+    base.channel.call.return_value = ["passed-through"]
+    assert base.stateful_operation is None
+    assert base.call("audio", [("s2", 1, {})]) == ["passed-through"]
+
+    class StreamEndpoint(StatefulEncoderEndpoint):
+        stateful_operation = "stream"
+
+    ep = StreamEndpoint.__new__(StreamEndpoint)
+    ep.lock = RLock()
+    ep.closed = False
+    ep.channel = Mock(slot=None)
+    ep._sessions = set()
+    ep.channel.call.side_effect = lambda op, units: [torch.full((1, 2), float(idx)) for _, idx, _ in units]
+
+    # Fresh chunk 0 establishes session "s1"; stale continuation for unknown "s2" fails locally.
+    out = ep.call("stream", [("s1", 0, {}), ("s2", 1, {})])
+    assert torch.is_tensor(out[0])
+    assert isinstance(out[1], EncoderRequestError)
+    assert ep._sessions == {"s1"}
+    assert ep.channel.call.call_args.args == ("stream", [("s1", 0, {})])
+
+    # Continuation for established "s1" reaches the channel.
+    out2 = ep.call("stream", [("s1", 1, {})])
+    assert torch.is_tensor(out2[0])
+
+    # Explicit release clears session tracking so subsequent continuation fails locally.
+    ep.release("s1")
+    assert "s1" not in ep._sessions
+    out3 = ep.call("stream", [("s1", 2, {})])
+    assert len(out3) == 1 and isinstance(out3[0], EncoderRequestError)
 
 
 def test_tp_client_contacts_encoder_on_leader_only_and_broadcasts_results_and_errors(monkeypatch):

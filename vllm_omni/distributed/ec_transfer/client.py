@@ -77,6 +77,20 @@ def validate_encoder_endpoints(endpoints: Any, *, key: str = "duplex_encoder_end
     return tuple(endpoints)
 
 
+def parse_external_encoder_settings(vllm_config: Any) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
+    """Parse and validate ``duplex_encoder_config`` and ``duplex_encoder_endpoints``."""
+    options = getattr(vllm_config, "additional_config", None) or {}
+    encoder_config = options.get("duplex_encoder_config")
+    endpoints = options.get("duplex_encoder_endpoints")
+    if encoder_config is not None:
+        tp_size = getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_size", 1)
+        if endpoints is not None or tp_size != 1:
+            raise ValueError("duplex_encoder_config requires a single-rank Thinker without duplex_encoder_endpoints")
+        validate_encoder_config(encoder_config)
+    encoder_endpoints = validate_encoder_endpoints(endpoints) if endpoints is not None else ()
+    return encoder_config, encoder_endpoints
+
+
 def parse_encoder_rpc_timeout(
     additional_config: Mapping[str, Any] | None,
     *,
@@ -337,7 +351,7 @@ class StatefulEncoderEndpoint(EncoderEndpoint):
     same batch.
     """
 
-    stateful_operation: str = "audio"
+    stateful_operation: str | None = None
     lost_history_message: str = "Encoder lost session history on this connection"
     incomplete_batch_message: str = "Encoder returned an incomplete stateful batch"
 
@@ -357,7 +371,7 @@ class StatefulEncoderEndpoint(EncoderEndpoint):
         self._sessions.discard(session_id)
 
     def _invoke(self, channel: EncoderChannel, operation: str, payload):
-        if operation != self.stateful_operation:
+        if self.stateful_operation is None or operation != self.stateful_operation:
             return super()._invoke(channel, operation, payload)
         stale = {i for i, (sid, idx, _) in enumerate(payload) if sid is not None and idx and sid not in self._sessions}
         valid = [unit for i, unit in enumerate(payload) if i not in stale] if stale else payload

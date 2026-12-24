@@ -19,8 +19,7 @@ from torch.utils._pytree import tree_map_only
 from .client import (
     EncoderClient,
     parse_encoder_rpc_timeout,
-    validate_encoder_config,
-    validate_encoder_endpoints,
+    parse_external_encoder_settings,
 )
 from .prefetch import ExternalMMFeaturePrefetcher
 from .server import EncoderProducerMixin, EncoderWork
@@ -34,7 +33,7 @@ from .transport import (
 
 _DEFAULT_TOKEN_BUDGET = 32768
 _DEFAULT_GPU_MEMORY_UTILIZATION = 0.08
-_DEFAULT_PREFETCH_BATCH_TOKENS = 3584
+_DEFAULT_PREFETCH_BATCH_TOKENS = 2048
 _DEFAULT_DEFER_SECONDS = 0.080
 
 
@@ -61,20 +60,6 @@ class ExternalEncoderSpec:
     default_defer_seconds: float = _DEFAULT_DEFER_SECONDS
     limit_mm_per_prompt: dict[str, int] | None = None
     enforce_eager: bool = True
-
-
-def parse_external_encoder_settings(vllm_config: Any) -> tuple[dict[str, Any] | None, tuple[str, ...]]:
-    """Parse and validate ``duplex_encoder_config`` and ``duplex_encoder_endpoints``."""
-    options = getattr(vllm_config, "additional_config", None) or {}
-    encoder_config = options.get("duplex_encoder_config")
-    endpoints = options.get("duplex_encoder_endpoints")
-    if encoder_config is not None:
-        tp_size = getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_size", 1)
-        if endpoints is not None or tp_size != 1:
-            raise ValueError("duplex_encoder_config requires a single-rank Thinker without duplex_encoder_endpoints")
-        validate_encoder_config(encoder_config)
-    encoder_endpoints = validate_encoder_endpoints(endpoints) if endpoints is not None else ()
-    return encoder_config, encoder_endpoints
 
 
 def uses_external_encoder(vllm_config: Any, *, encoder_only: bool = False) -> bool:
@@ -112,6 +97,30 @@ def _parse_defer_seconds(additional_config: Mapping[str, Any] | None, default: f
     if type(raw) not in (int, float) or not math.isfinite(raw) or raw < 0:
         raise ValueError("duplex_encoder_defer_seconds must be a finite non-negative number")
     return float(raw)
+
+
+def _parse_prefetch_batch_tokens(additional_config: Mapping[str, Any] | None, default: int) -> int:
+    raw = (additional_config or {}).get("duplex_encoder_prefetch_batch_tokens", default)
+    if type(raw) is not int or raw <= 0:
+        raise ValueError("duplex_encoder_prefetch_batch_tokens must be a positive integer")
+    return raw
+
+
+def _encode_mm_inputs_via_client(
+    client: EncoderClient,
+    modality: str,
+    mm_kwargs: dict[str, Any],
+    num_tokens: int | None = None,
+    *,
+    early: bool = False,
+) -> tuple[torch.Tensor, ...]:
+    cpu_kwargs = tree_map_only(
+        torch.Tensor,
+        lambda t: t.detach().cpu() if t.device.type != "cpu" else t,
+        mm_kwargs,
+    )
+    outputs = client.call_stateless(modality, (cpu_kwargs, num_tokens), early=early)
+    return tuple(outputs)
 
 
 def _managed_encoder_options(
@@ -185,7 +194,7 @@ class StatelessEncoderClient:
         enable_prefetch = tp_group is None and bool(extra.get("duplex_encoder_prefetch", True))
         self.prefetcher: ExternalMMFeaturePrefetcher | None = None
         with ExitStack() as resources:
-            self._client = EncoderClient(
+            client = EncoderClient(
                 vllm_config.model_config,
                 encoder_endpoints,
                 module=spec.module,
@@ -197,23 +206,20 @@ class StatelessEncoderClient:
                 ipc_preparers=_DictIpcPreparers(spec.ipc_tensor_keys),
                 ipc_buffer_bytes=spec.ipc_buffer_bytes,
             )
-            resources.callback(self._client.close)
-            if enable_prefetch and self._client.early:
-                max_batch_tokens = int(
-                    extra.get("duplex_encoder_prefetch_batch_tokens", spec.default_prefetch_batch_tokens)
-                )
+            self._client = client
+            resources.callback(client.close)
+            if enable_prefetch and client.early:
+                max_batch_tokens = _parse_prefetch_batch_tokens(extra, spec.default_prefetch_batch_tokens)
+                # Capture only the underlying client so the finalizer never retains ``self``.
                 self.prefetcher = ExternalMMFeaturePrefetcher(
-                    lambda modality, kwargs, num_tokens=None: self.encode_mm_inputs(
-                        modality, kwargs, num_tokens=num_tokens, early=True
-                    ),
+                    partial(_encode_mm_inputs_via_client, client, early=True),
                     self.device,
                     max_tokens_per_batch=max_batch_tokens,
                     thread_name_prefix="ec-mm-prefetch",
-                    pass_num_tokens=True,
                 )
                 resources.callback(self.prefetcher.close)
             # Interrupt blocked RPCs before joining prefetch threads and freeing IPC buffers.
-            resources.callback(self._client.interrupt)
+            resources.callback(client.interrupt)
             self._finalize = weakref.finalize(self, resources.pop_all().close)
 
     def close(self) -> None:
@@ -234,13 +240,7 @@ class StatelessEncoderClient:
         num_tokens: int | None = None,
         early: bool = False,
     ) -> tuple[torch.Tensor, ...]:
-        cpu_kwargs = tree_map_only(
-            torch.Tensor,
-            lambda t: t.detach().cpu() if t.device.type != "cpu" else t,
-            mm_kwargs,
-        )
-        outputs = self._client.call_stateless(modality, (cpu_kwargs, num_tokens), early=early)
-        return tuple(outputs)
+        return _encode_mm_inputs_via_client(self._client, modality, mm_kwargs, num_tokens=num_tokens, early=early)
 
     def embed_multimodal(self, **kwargs: Any) -> tuple[torch.Tensor, ...]:
         if not kwargs:
@@ -291,13 +291,13 @@ def make_generic_encoder_producer(target_cls: type[Any], spec: ExternalEncoderSp
             num_tokens: int | None = None
             if work.operation.endswith(DICT_IPC_SUFFIX) and work.slot is not None:
                 work.operation, work.payload, extra = unpack_dict_ipc(work.operation, work.payload, work.slot.buffer)
-                if extra and isinstance(extra[0], int):
+                if extra and type(extra[0]) is int:
                     num_tokens = extra[0]
             elif (
                 isinstance(work.payload, (tuple, list)) and len(work.payload) == 2 and isinstance(work.payload[0], dict)
             ):
                 work.payload, raw_tokens = work.payload
-                if isinstance(raw_tokens, int):
+                if type(raw_tokens) is int:
                     num_tokens = raw_tokens
             if not isinstance(work.payload, dict):
                 raise ValueError(f"Expected mapping payload for encoder operation {work.operation!r}")

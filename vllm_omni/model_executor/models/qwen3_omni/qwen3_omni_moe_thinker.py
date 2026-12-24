@@ -1325,16 +1325,6 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
 
         if self.uses_encoder_engine:
             self.visual = None
-            if self.use_deepstack:
-                self.deepstack_input_embeds = [
-                    torch.zeros(
-                        vllm_config.scheduler_config.max_num_batched_tokens,
-                        thinker_config.text_config.hidden_size,
-                        device=vllm_config.device_config.device,
-                    )
-                    for _ in range(self.deepstack_num_level)
-                ]
-                self.deepstack_input_embeds_num_tokens = 0
         else:
             with self._mark_tower_model(vllm_config, {"image", "video"}):
                 self.visual = Qwen3Omni_VisionTransformer(
@@ -1344,26 +1334,21 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                     prefix=maybe_prefix(prefix, "visual"),
                 )
 
-                # register buffer for deepstack
-                if self.use_deepstack and not encoder_only:
-                    # Create the buffers on the target device explicitly. They are
-                    # built inside the `_mark_tower_model` block, which runs under
-                    # vLLM's meta-device `no_init_weights` context when the image and
-                    # video limits are both 0 (audio-only serving), so a bare
-                    # torch.zeros(...) would stay on meta and the first profile_run
-                    # fails with "Tensor on device meta is not on the expected device".
-                    self.deepstack_input_embeds = [
-                        torch.zeros(
-                            vllm_config.scheduler_config.max_num_batched_tokens,
-                            thinker_config.text_config.hidden_size,
-                            device=vllm_config.device_config.device,
-                        )
-                        for _ in range(self.deepstack_num_level)
-                    ]
-                    self.deepstack_input_embeds_num_tokens = 0
-
             if not encoder_only:
                 self._enable_image_encoder_cudagraph()
+
+        # Allocate DeepStack buffers explicitly on target device (kept even when
+        # vision runs in an external encoder or image/video limits are zero).
+        if self.use_deepstack and not encoder_only:
+            self.deepstack_input_embeds = [
+                torch.zeros(
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                    thinker_config.text_config.hidden_size,
+                    device=vllm_config.device_config.device,
+                )
+                for _ in range(self.deepstack_num_level)
+            ]
+            self.deepstack_input_embeds_num_tokens = 0
 
         if encoder_only:
             self.language_model = None
@@ -1386,6 +1371,10 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
     @property
     def uses_external_encoder(self) -> bool:
         return self.uses_encoder_engine
+
+    def validate_weight_reload(self) -> None:
+        if self.uses_encoder_engine:
+            raise RuntimeError("Qwen3-Omni with a separate encoder requires a restart to reload weights")
 
     def _get_deepstack_input_embeds(
         self,
