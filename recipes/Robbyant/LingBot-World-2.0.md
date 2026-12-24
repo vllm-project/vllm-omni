@@ -130,6 +130,43 @@ reserves a smaller KV budget to leave space for VAE activations. Each block
 retains three latent frames and a full clean KV writeback. The standard
 width-sharded decoder runs without the CUDA optimizations.
 
+## Experimental Ascend A5 block-sparse attention
+
+On eight Ascend A5 devices, explicitly select `a5_sp8` for eager BF16
+stepwise inference at 1280×768. The profile uses dense self-attention by
+default. To enable MindIE-SD block-sparse attention (BSA), run:
+
+```bash
+vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
+  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml \
+  --stage-overrides '{"0":{"lingbot_profile":"a5_sp8","model_config":{"lingbot_bsa_keep_ratio":0.5}}}'
+```
+
+Send requests with explicit width and height matching the stage. For a
+matched dense control, omit the nested `model_config` override or set
+`lingbot_bsa_keep_ratio` to `1.0`. The ratio is the fraction of **all**
+128-token KV blocks to keep, in `(0, 1]`. At 1280×768, a full window holds
+540 blocks. A ratio of 0.5 keeps 120 mandatory blocks and selects 150 more
+per query block and head. The first latent frame and the entire current
+chunk always remain visible, even when they exceed the requested budget.
+
+The first five chunks use dense attention. Starting with the sixth, BSA
+applies to both the four denoising probes and the clean KV writeback.
+It keeps full KV storage and can change generated frames. Use the NPU
+requirements with MindIE-SD's explicit block-mask operator. Keep WorldKV,
+first-block sharing, last-step reuse, superpages and leased post-attention
+off, and use native pixel output.
+
+To change resolution, set `ar_diffusion_width` and `ar_diffusion_height`
+in the same stage's `model_config` and restart the worker. For example,
+set them to 832 and 480 for the smaller workload. The deployment-only
+`lingbot_max_pixel_area` defaults to 399360 and is 983040 in `a5_sp8`.
+Raising this ceiling requires A5 BF16 eager SP8 TP1 step execution.
+The implicit aspect-ratio sizing and offline area limit stay unchanged.
+Use multiples of 16, ensure the three-frame token count divides evenly
+across eight ranks, and check memory admission, operator support, quality
+and steady chunk latency separately for each shape and ratio.
+
 ## Experimental KV writeback reuse
 
 To reuse KV from the final denoising step instead of running the additional

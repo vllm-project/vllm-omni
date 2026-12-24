@@ -147,6 +147,19 @@ provider consumes tile64 or tile128 directly; selecting it does not change
 the model's top-k policy. Startup checks and execution use the same provider
 resolution path.
 
+LingBot-World v2 uses the explicit `mindiesd` provider on Ascend A5.
+The model supplies protected KV column counts and a middle-block budget.
+The shared pooling and routing helpers build a contiguous int8 mask
+that the provider passes directly to the kernel without a cast or copy.
+The provider accepts a single packed BF16 sequence
+with 128-token tiles and head dimension 128. The provider removes the
+singleton batch axis from BSHD inputs to call MindIE-SD in TND layout,
+then restores it on the output. It passes separate Q and KV lengths for
+short final tiles and keeps the int8 mask four-dimensional. Per-tile
+padding metadata is unsupported.
+See [LingBot sparse self-attention](realtime_ar_diffusion.md#lingbot-a5-sparse-self-attention)
+for the paged read layout.
+
 Qwen-Image-2.1 publishes a zero-based denoising index in
 `ForwardContext.denoise_step_idx` before running the transformer. Both CFG
 branches see the same index. In step execution, Qwen defers new first-step

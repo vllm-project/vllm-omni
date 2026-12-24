@@ -184,10 +184,21 @@ platforms:
                 warmup_cudagraph: false
       a2_sp8:
         stages:
-          - <<: *a2_stage
+          - &npu_sp8_stage
+            <<: *a2_stage
             devices: "0,1,2,3,4,5,6,7"
             diffusion_offload_config: null
             parallel_config:
               <<: *a2_parallel
               sequence_parallel_size: 8
               ulysses_degree: 8
+      a5_sp8:
+        stages:
+          - <<: *npu_sp8_stage
+            model_config:
+              ar_diffusion_height: 768
+              ar_diffusion_width: 1280
+              lingbot_max_pixel_area: 983040
+              ar_diffusion_kv_config:
+                gpu_memory_fraction: 0.1
+                warmup_cudagraph: false

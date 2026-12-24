@@ -604,6 +604,22 @@ def test_session_admission_budgets_camera_modulation_per_rank(sp_size: int) -> N
     assert forty_layers - one_layer == 2 * 39 * (4680 // sp_size) * 5120 * 2
 
 
+@pytest.mark.parametrize("bsa,extended", [(False, False), (True, False), (False, True), (True, True)])
+def test_chunk_divisibility_precheck_is_limited_to_opt_in_paths(bsa, extended):
+    pipeline = _pipeline(_load_pipeline_module())
+    pipeline._ar_height, pipeline._ar_width = 480, 816
+    pipeline.od_config.parallel_config.ulysses_degree = 8
+    if extended:
+        pipeline._ar_max_pixel_area = 1280 * 768
+    if bsa:
+        pipeline.transformer.bsa_keep_ratio = (1, 2)
+    if bsa or extended:
+        with pytest.raises(ValueError, match="divisible by the Ulysses degree"):
+            pipeline.ar_diffusion_kv_cache_spec()
+    else:
+        assert pipeline.ar_diffusion_kv_cache_spec().tokens_per_frame == 30 * 51
+
+
 def test_camera_history_budget_and_release() -> None:
     module = _load_pipeline_module()
     pipeline = _pipeline(module)
@@ -3336,3 +3352,28 @@ def test_ar_text_projection_activates_offloaded_transformer(monkeypatch, fail):
     count = len(events)
     pipeline._ar_text_caches(embeds, condition_revision="prompt")
     assert len(events) == count  # Cache hit must not reload transformer weights.
+
+
+@pytest.mark.parametrize(
+    "settings,message",
+    [
+        ({"lingbot_bsa_keep_ratio": 0.5}, "Ascend A5"),
+        ({"lingbot_max_pixel_area": 768 * 1280}, "Ascend A5"),
+        ({"lingbot_max_pixel_area": True}, "positive integer"),
+        ({"lingbot_bsa_keep_ratio": 0}, "keep_ratio"),
+    ],
+)
+def test_npu_options_reject_unsupported_config_before_loading(settings, message):
+    with pytest.raises(ValueError, match=message):
+        _pipeline(lingbot_pipeline, od_config=_od_config(model_config=settings))
+    assert not lingbot_pipeline._loader_state.prefetch_calls
+
+
+def test_high_resolution_is_opt_in_for_stepwise_only():
+    pipeline = _pipeline(lingbot_pipeline, od_config=_od_config(model_config={"lingbot_bsa_keep_ratio": 1.0}))
+    assert pipeline.transformer.bsa_keep_ratio is None
+    request = _RequestBatch(_prompt(), _SamplingParams(height=768, width=1280, num_frames=9))
+    with pytest.raises(ValueError, match="pixel area"):
+        pipeline._parse_request(request)
+    parsed = pipeline._parse_request(request, max_pixel_area=768 * 1280)
+    assert (parsed.height, parsed.width) == (768, 1280)

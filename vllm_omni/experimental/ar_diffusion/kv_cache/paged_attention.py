@@ -89,6 +89,8 @@ class ARDiffusionPagedLayerInputs(NamedTuple):
     # retain None so growing sequence lengths do not introduce Python guards.
     npu_lengths: tuple[int, int] | None = None
     sp2_length: int | None = None
+    # Protected prefix/suffix block counts and middle top-k, shared by all local heads.
+    npu_bsa: tuple[int, int, int] | None = None
 
 
 @dataclass
@@ -822,11 +824,15 @@ def ar_diffusion_paged_attention(
     current_tokens: int = 0,
     stage_first_block: int = 0,
     npu_lengths: tuple[int, int] | None = None,
+    npu_bsa: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
     """Run non-causal paged attention over a vLLM block table.
 
     ``query`` may be ``(B, L, H, D)`` or already flattened as ``(T, H, D)``.
     ``key_cache`` / ``value_cache`` are ``(num_blocks, block_size, H, D)``.
+    On NPU, ``npu_lengths`` bounds the packed read and ``npu_bsa`` optionally
+    selects blocks within that read. Both dense and sparse paths return
+    attention in the original query layout.
     """
     batched = query.dim() == 4
     if batched:
@@ -836,8 +842,7 @@ def ar_diffusion_paged_attention(
         query_flat = query
 
     if query_flat.device.type == "npu":
-        # NPU: gather the visible blocks on device, then run the fused
-        # npu_fusion_attention kernel over the packed (contiguous) window.
+        # Gather the visible blocks once for either NPU attention kernel.
         # Mirrors the ROCm gather path; the reference implementation below is
         # the correctness oracle but pays per-block gathers and fp32 einsum.
         import torch_npu
@@ -875,6 +880,14 @@ def ar_diffusion_paged_attention(
             block_ids = block_ids.long()
         packed_k = key_cache.index_select(0, block_ids).flatten(0, 1)[:kv_len]
         packed_v = value_cache.index_select(0, block_ids).flatten(0, 1)[:kv_len]
+        if npu_bsa is not None:
+            from vllm_omni.diffusion.attention.ops.block_sparse import block_sparse_attn_bshd, build_protected_block_map
+            from vllm_omni.diffusion.attention.ops.mindiesd_bsa import BLOCK_SIZE
+
+            q, k, v = query_flat.unsqueeze(0), packed_k.unsqueeze(0), packed_v.unsqueeze(0)
+            mask = build_protected_block_map(q, k, *npu_bsa, block_size=BLOCK_SIZE, dtype=torch.int8)
+            out = block_sparse_attn_bshd(q, k, v, mask, None, softmax_scale, provider="mindiesd", block_size=BLOCK_SIZE)
+            return out.reshape(query.shape)
         out = torch_npu.npu_fusion_attention(
             query_flat.contiguous(),
             packed_k.contiguous(),
@@ -1084,6 +1097,7 @@ def _paged_write_attn_impl(
     private_slots: torch.Tensor | None = None,
     npu_lengths: tuple[int, int] | None = None,
     sp2_length: int | None = None,
+    npu_bsa: tuple[int, int, int] | None = None,
 ) -> torch.Tensor:
     if (
         sp2_length is not None
@@ -1182,6 +1196,7 @@ def _paged_write_attn_impl(
         current_tokens=int(k_curr.shape[0]),
         stage_first_block=stage_first_block,
         npu_lengths=npu_lengths,
+        npu_bsa=npu_bsa,
     )
 
 
@@ -1299,6 +1314,9 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_npu_paged_write_attn"):
         query_len: int,
         kv_len: int,
         private_slots: torch.Tensor | None,
+        prefix_blocks: int = 0,
+        suffix_blocks: int = 0,
+        middle_keep: int = 0,
     ) -> torch.Tensor:
         return _paged_write_attn_impl(
             query,
@@ -1319,6 +1337,7 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_npu_paged_write_attn"):
             softmax_scale,
             private_slots=private_slots,
             npu_lengths=(query_len, kv_len),
+            npu_bsa=(prefix_blocks, suffix_blocks, middle_keep) if prefix_blocks else None,
         )
 
     @_npu_paged_write_attn_op.register_fake
@@ -1342,6 +1361,9 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_npu_paged_write_attn"):
         query_len,
         kv_len,
         private_slots,
+        prefix_blocks=0,
+        suffix_blocks=0,
+        middle_keep=0,
     ):
         return torch.empty_like(query)
 
@@ -1370,6 +1392,7 @@ def paged_write_attn(
             softmax_scale,
             *inputs.npu_lengths,
             inputs.private_slots,
+            *(inputs.npu_bsa or ()),
         )
     sp2_length = None
     if inputs.sp2_length is not None:
