@@ -81,7 +81,7 @@ def ras_probabilities(
         rejected = (counts >= win_size * tau_r) & valid.any(dim=-1, keepdim=True)
         probability = full.double()
         initial = nucleus.double()
-        dominant = probability.argmax(dim=-1, keepdim=True)
+        dominant = sorted_ids[:, :1]
         redraw_logits = scores.scatter(1, dominant, -torch.inf)
         has_other = torch.isfinite(redraw_logits).any(dim=-1, keepdim=True)
         redraw_logits = torch.where(has_other, redraw_logits, scores)
