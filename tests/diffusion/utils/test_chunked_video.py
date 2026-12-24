@@ -118,6 +118,16 @@ def test_session_crops_the_decoder_padding_away():
     assert _decoded(session.finish()[0]).shape[1:3] == (8, 16)
 
 
+def test_session_crops_from_the_given_top_row_before_encoding():
+    session = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, crop=(16, 16), crop_top=8)
+    frames = torch.zeros(1, 3, 4, 32, 16)
+    frames[..., 8:24, :] = 1
+    session.push(frames)
+    video = _decoded(session.finish()[0])
+    assert video.shape[1:3] == (16, 16)
+    assert video.min() > 245
+
+
 def test_session_muxes_one_waveform_per_batch_entry():
     audio = [np.zeros(8000, dtype=np.float32), np.full(8000, 0.5, dtype=np.float32)]
     session = ChunkedVideoMP4Session(value_range=(0.0, 1.0), fps=24, audio_waveforms=audio, audio_sample_rate=16000)
@@ -132,12 +142,15 @@ def test_session_can_start_before_frames_without_changing_output():
     """Eager initialization must preserve encoded media and timestamps."""
     time = np.arange(8000, dtype=np.float32) / 16000
     audio = [0.1 * np.sin(2 * np.pi * 440 * time)]
+    # mbtree lookahead is not bit-stable across the pauses before eager and
+    # lazy sessions receive their first frames.
+    video_codec_options = {"threads": "1", "mbtree": "0"}
     kwargs = dict(
         value_range=(0.0, 1.0),
         fps=24,
         audio_waveforms=audio,
         audio_sample_rate=16000,
-        video_codec_options={"threads": "1"},
+        video_codec_options=video_codec_options,
         transfer_slots=0,
     )
     lazy = ChunkedVideoMP4Session(**kwargs)

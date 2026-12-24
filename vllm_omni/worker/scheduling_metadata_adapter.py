@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Runner-side adapters for payload metadata that affects scheduling."""
 
 from __future__ import annotations
 
 import importlib
 import inspect
+from collections.abc import Mapping
 from typing import Any, Protocol, cast
 
 from vllm.logger import init_logger
 
+from vllm_omni.core.sched.duplex_stage_work import parse_perf_chunk
 from vllm_omni.data_entry_keys import OmniPayload
 from vllm_omni.outputs import SchedulingMetadataUpdate
 
@@ -20,8 +22,7 @@ class SchedulingMetadataAdapter(Protocol):
     """Translate runner payloads into generic scheduler-visible effects.
 
     Configured adapters apply to runner-owned full-payload receive. Native
-    MRV2 async receive uses the built-in adapter; other async-chunk paths
-    remain owned by OmniChunkTransferAdapter.
+    MRV2 async receive uses the built-in adapter for every streaming edge.
 
     Treat payload and all nested values, including tensors, as read-only.
     They may share storage with the runner's cached payload. Extraction must
@@ -49,16 +50,23 @@ class DefaultSchedulingMetadataAdapter:
         meta = meta if isinstance(meta, dict) else {}
 
         resize_prompt_to = self._extract_prompt_length(payload, meta)
-        prompt_token_ids = self._extract_prompt_token_ids(payload) if model_mode != "ar" else None
-        if resize_prompt_to is None and prompt_token_ids is None:
+        prompt_token_ids = None
+        if model_mode != "ar":
+            prompt = meta.get("next_stage_prompt_ids")
+            prompt_token_ids = (
+                tuple(self._flatten(prompt)) if prompt is not None else self._extract_prompt_token_ids(payload)
+            )
+        duplex_perf_chunk = parse_perf_chunk(meta.get("duplex_perf_chunk"))
+        if resize_prompt_to is None and prompt_token_ids is None and duplex_perf_chunk is None:
             return None
         return SchedulingMetadataUpdate(
             prompt_token_ids=prompt_token_ids,
             resize_prompt_to=resize_prompt_to,
+            duplex_perf_chunk=duplex_perf_chunk,
         )
 
     @staticmethod
-    def _extract_prompt_length(payload: OmniPayload, meta: dict[str, Any]) -> int | None:
+    def _extract_prompt_length(payload: Mapping[str, object], meta: Mapping[str, object]) -> int | None:
         value = meta.get("next_stage_prompt_len")
         if value is None and "next_stage_prompt_len" in payload:
             logger.warning_once(

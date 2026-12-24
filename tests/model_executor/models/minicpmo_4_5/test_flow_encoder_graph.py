@@ -3,14 +3,16 @@
 """FlowEncoderGraphs: shared startup arena, dynamic CUDA capture and NPU fallback."""
 
 import functools
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-import vllm_omni.model_executor.models.minicpmo_4_5.flow_encoder_graph as graph_module
+import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_encoder_graph as graph_module
 from tests.helpers.mark import hardware_test
-from vllm_omni.model_executor.models.minicpmo_4_5.flow_encoder_graph import (
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_encoder_graph import (
     FlowEncoderGraphs,
     reachable_conformer_cache_frames,
 )
@@ -196,7 +198,7 @@ def test_explicit_shared_batches_bypass_opportunistic_capture_cutoff(fake_captur
 def test_startup_precapture_admission_policy(fake_capture, mock_nvidia_platform, runtime_capture):
     from contextlib import nullcontext
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 
     weight = torch.randn(_HIDDEN, _HIDDEN)
     graphs = FlowEncoderGraphs(
@@ -211,7 +213,9 @@ def test_startup_precapture_admission_policy(fake_capture, mock_nvidia_platform,
     probes = []
     backend = SimpleNamespace(
         _chunk_encoder_graph=graphs,
+        _flow_cache_suffix=100,
         _chunk_encoder_token_widths=(6,),
+        _chunk_encoder_steady_width=6,
         _flow_supports_graphs=lambda: True,
         _pre_lookahead_len=lambda: _LOOKAHEAD,
         _upsample_stride=lambda: 2,
@@ -233,7 +237,7 @@ def test_startup_precapture_admission_policy(fake_capture, mock_nvidia_platform,
 
 @pytest.mark.cpu
 def test_legacy_graph_options_share_one_owner():
-    from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 
     graph = FlowEncoderGraphs(lambda *args, **kwargs: args, max_graphs=16)
     encoder = SimpleNamespace(embed=SimpleNamespace(pos_enc=SimpleNamespace(pe=torch.zeros(1))), up_layer=object())
@@ -250,26 +254,6 @@ def test_legacy_graph_options_share_one_owner():
     assert result.token_widths == (6,)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
-@pytest.mark.nvidia_only
-@_requires_nvidia_capture
-@torch.inference_mode()
-def test_exact_precapture_failure_blocks_retry(monkeypatch):
-    graph = FlowEncoderGraphs(lambda x, **kwargs: (x, x, x))
-
-    def fail(*args):
-        raise RuntimeError("capture failed")
-
-    monkeypatch.setattr(graph, "_capture", fail)
-    tokens = torch.zeros(1, 6, device="cuda")
-    with pytest.raises(RuntimeError, match="capture failed"):
-        graph.capture_now(tokens, last_chunk=False, cnn_cache=None, att_cache=None)
-    with pytest.raises(RuntimeError, match="restart"):
-        graph.capture_now(tokens, last_chunk=False, cnn_cache=None, att_cache=None)
-    with pytest.raises(RuntimeError, match="restart"):
-        graph(tokens, last_chunk=False, cnn_cache=None, att_cache=None)
-
-
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("amp", [False, True])
@@ -277,7 +261,10 @@ def test_exact_precapture_failure_blocks_retry(monkeypatch):
 def test_shared_real_conformer_preserves_mixed_cache_dtypes(amp):
     from cosyvoice2.transformer.upsample_encoder_v2 import UpsampleConformerEncoderV2
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav, _undecorate_dynamo
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
+        BatchedToken2Wav,
+        _undecorate_dynamo,
+    )
 
     backend = BatchedToken2Wav.__new__(BatchedToken2Wav)
     torch.nn.Module.__init__(backend)
@@ -347,7 +334,7 @@ def test_cpu_fallback_and_capacity():
 @pytest.mark.cpu
 @torch.inference_mode()
 def test_rocm_cuda_devices_fall_back_before_nvidia_stream_creation(monkeypatch):
-    from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 
     def forbidden(*args, **kwargs):
         pytest.fail("ROCm fallback must not create or capture NVIDIA streams")
@@ -369,7 +356,7 @@ def test_rocm_cuda_devices_fall_back_before_nvidia_stream_creation(monkeypatch):
 @pytest.mark.skipif(torch.version.hip is None or not torch.cuda.is_available(), reason="ROCm GPU required")
 @torch.inference_mode()
 def test_rocm_eager_chunks_preserve_outputs_and_cache(monkeypatch):
-    from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 
     def forbidden(*args, **kwargs):
         pytest.fail("ROCm eager chunks must not enter NVIDIA capture")
@@ -604,7 +591,10 @@ def test_configurable_admission_avoids_short_lived_shape_capture():
 def test_real_conformer_chunks_replay_and_preserve_state(amp):
     from cosyvoice2.transformer.upsample_encoder_v2 import UpsampleConformerEncoderV2
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav, _undecorate_dynamo
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
+        BatchedToken2Wav,
+        _undecorate_dynamo,
+    )
 
     encoder = (
         UpsampleConformerEncoderV2(
@@ -746,6 +736,7 @@ def test_failed_capture_blocks_even_eager_retry(monkeypatch, mock_nvidia_platfor
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.nvidia_only
 @_requires_nvidia_capture
+@pytest.mark.usefixtures("clean_gpu_memory_between_tests")
 @torch.inference_mode()
 def test_full_cache_preserves_graphs_outputs_and_bounded_metadata():
     weight = torch.randn(32, 32, device="cuda")
@@ -842,6 +833,64 @@ def test_capture_streams_are_not_reused_by_torch_pool():
     assert wrapper.stats["capacity"] == 6
 
 
+def _stale_graphs_in_a_cycle():
+    # Mimics an earlier test's wrapper: once the caller drops its reference,
+    # only a reference cycle keeps it and its CUDA graphs alive, so they are
+    # freed by cyclic GC, not by refcount.
+    weight = torch.randn(64, 64, device="cuda")
+    stale = FlowEncoderGraphs(lambda x, **kw: ((x @ weight).sin(),) * 3, max_graphs=2)
+    for size in (4, 6):
+        x = torch.randn(size, 64, device="cuda")
+        for _ in range(2):
+            stale(x, last_chunk=False, cnn_cache=None, att_cache=None)
+    torch.accelerator.synchronize()
+    stale.cycle = stale
+    return stale, [weakref.ref(entry[0]) for entry in stale.exact_graphs.values()]
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.nvidia_only
+@_requires_nvidia_capture
+@torch.inference_mode()
+def test_capture_survives_a_cyclic_gc_of_a_stale_graph():
+    # Regression for an order-dependent CI failure: a GC cycle landing inside
+    # capture reset a stale CUDAGraph and invalidated the capture. The stale
+    # wrapper's strong reference is held across the capture guard's entry
+    # collect and dropped only once the stream is capturing, so the collect
+    # runs on graphs that are alive during the capture: the same-run case,
+    # unlike the between-test cleanup of #10481.
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        stale, stale_graphs = _stale_graphs_in_a_cycle()
+        assert stale_graphs and all(ref() is not None for ref in stale_graphs)
+        collected: list[int] = []
+        weight = torch.randn(32, 32, device="cuda")
+
+        def forward(x, **kw):
+            nonlocal stale
+            if torch.cuda.is_current_stream_capturing() and not collected:
+                stale = None  # only the reference cycle is left
+                collected.append(gc.collect())
+            y = (x @ weight).sin()
+            return y, y + 1, y + 2
+
+        wrapper = FlowEncoderGraphs(forward, max_graphs=2)
+        for size in (1, 2):
+            x = torch.randn(size, 32, device="cuda")
+            for _ in range(2):
+                wrapper(x, last_chunk=False, cnn_cache=None, att_cache=None)
+        torch.accelerator.synchronize()
+        assert collected, "no GC ran during capture"
+        assert wrapper.stats["captures"] == 2
+        # The guard unfreezes and collects on exit; the cycle is gone by then.
+        assert all(ref() is None for ref in stale_graphs)
+    finally:
+        if was_enabled:
+            gc.enable()
+        gc.collect()
+
+
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.nvidia_only
 @_requires_nvidia_capture
@@ -890,3 +939,286 @@ def test_large_batch_rejects_incompatible_cache_rows(fake_capture):
     tokens, cnn, att = _inputs(5, 6, 18, "cpu")
     att[-1] = att[-1].double()
     assert graphs.run(tokens, cnn, att) is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA positional projection")
+def test_position_linear_uses_only_its_own_centered_table_and_keeps_graph_storage():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_encoder_graph import FlowPositionLinear
+
+    encoding = torch.nn.Module()
+    encoding.register_buffer("pe", torch.randn(1, 3001, 32, device="cuda"))
+    linear = torch.nn.Linear(32, 16, device="cuda", bias=False).eval()
+    projection = FlowPositionLinear(linear, encoding)
+    with torch.inference_mode():
+        center = encoding.pe[:, 1450:1551]
+        torch.testing.assert_close(projection(center), linear(center))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = projection(center) + 0
+        pointer = projection._projected.data_ptr()
+        for sample in (center.clone(), encoding.pe[:, 10:111], encoding.pe):
+            torch.testing.assert_close(projection(sample), linear(sample))
+        graph.replay()
+        torch.testing.assert_close(result, linear(center))
+        assert projection._projected.data_ptr() == pointer
+
+
+@_requires_nvidia_capture
+def test_terminal_graph_masks_old_rows_and_returns_owned_outputs():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_encoder_graph import TerminalFlowGraph
+
+    cnn = torch.zeros(1, 8, 6, device="cuda")
+    att = torch.randn(2, 1, 1, 8, 4, device="cuda")
+    table = [torch.zeros(1, device="cuda")]
+
+    def body(tokens, convolution, low, high, lengths, valid, offsets, *, terminal_only):
+        assert terminal_only
+        mask = torch.arange(high.shape[3], device=high.device)[None, :] >= offsets[:, None]
+        old = (high[0, :, 0, :, 0] * mask).sum(-1)
+        mask = torch.arange(tokens.shape[1], device=tokens.device)[None, :] < lengths[:, None]
+        current = (tokens * mask).sum(-1) + old
+        return current[:, None, None].expand(-1, 2 * tokens.shape[1], 2).contiguous()
+
+    with torch.inference_mode():
+        runner = TerminalFlowGraph(
+            body, cnn=cnn, att=att, split=1, rows=2, width=5, history=8, position_tables=lambda: table
+        )
+        tokens = [torch.arange(n, device="cuda") for n in (5, 2)]
+        states = [
+            SimpleNamespace(flow_cache={"conformer_cnn_cache": cnn, "conformer_att_cache": att[..., :n, :]})
+            for n in (8, 4)
+        ]
+        assert all(runner.accepts(t, s) for t, s in zip(tokens, states, strict=True))
+        first = runner.run(tokens, states, [0, 1])
+        again = runner.run(tokens, states, [1])
+        for row, output in enumerate(first):
+            expected = tokens[row].sum() + states[row].flow_cache["conformer_att_cache"][1, 0, 0, :, 0].sum()
+            torch.testing.assert_close(output, expected.expand(1, 2 * tokens[row].numel(), 2))
+        torch.testing.assert_close(again[0], first[1])
+        assert runner.compatible()
+        table[0] = table[0].clone()
+        assert not runner.compatible()
+
+
+@_requires_nvidia_capture
+@torch.inference_mode()
+def test_smaller_prompt_reuses_matching_capture_without_sharing_output_storage():
+    def body(tokens, *, last_chunk, cnn_cache, att_cache):
+        hidden = tokens + 1
+        return hidden, hidden * 2, (hidden * 3).unsqueeze(0)
+
+    backend = FlowEncoderGraphs(body, max_graphs=1)
+    tokens = torch.arange(24, device="cuda").view(4, 6)
+    table = torch.zeros(1, device="cuda")
+    assert backend.capture_prompt(tokens.clone(), (table,))
+    backend.capture_on_request = False
+
+    def run(value, table=table, last=False):
+        return backend(value, last_chunk=last, cnn_cache=None, att_cache=None, position_tables=(table,))
+
+    saved = []
+    for rows in (1, 3, 2, 4):
+        current = tokens[:rows] + rows
+        saved.append((run(current), body(current, last_chunk=False, cnn_cache=None, att_cache=None)))
+    for actual, expected in saved:
+        torch.testing.assert_close(actual, expected)
+    assert backend.stats["partial_prompt_hits"] == 3
+    run(tokens[:1, :4])
+    run(tokens[:1], table.clone())
+    run(tokens[:1], last=True)
+    assert backend.stats["partial_prompt_hits"] == 3
+    assert backend.stats["captures"] == 1
+
+
+@_requires_nvidia_capture
+@torch.inference_mode()
+def test_prompt_graph_widens_s3_indices_and_orders_multiple_streams():
+    def encode(ids, **_kwargs):
+        hidden = ids.float() + 1
+        return hidden, hidden * 2, (hidden * 3).unsqueeze(0)
+
+    runner = FlowEncoderGraphs(encode, max_graphs=1)
+    capture_ids = torch.zeros(4, 6, dtype=torch.long, device="cuda")
+    assert runner.capture_prompt(capture_ids, ())
+    runner.capture_on_request = False
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    results = []
+    for i, rows in enumerate((4, 1, 3)):
+        with torch.cuda.stream(streams[i % 2]):
+            ids = torch.arange(rows * 6, device="cuda", dtype=torch.int32).reshape(rows, 6) + i
+            results.append((runner(ids, last_chunk=False, cnn_cache=None, att_cache=None), encode(ids)))
+    for stream in streams:
+        torch.cuda.current_stream().wait_stream(stream)
+    for actual, expected in results:
+        torch.testing.assert_close(actual, expected)
+    assert runner.stats["prompt_hits"] == 3
+    assert runner.stats["captures"] == 1
+
+
+def _stub_cuda_capture(monkeypatch):
+    import contextlib
+    from unittest.mock import Mock
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import flow_encoder_graph as feg
+
+    caller, side = Mock(), Mock()
+    monkeypatch.setattr(feg.torch.cuda, "current_stream", lambda _device: caller)
+    monkeypatch.setattr(feg, "create_cuda_stream", lambda _device: side)
+    monkeypatch.setattr(feg.torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(feg.torch, "autocast", lambda *_a, **_k: contextlib.nullcontext())
+    monkeypatch.setattr(feg.torch, "is_autocast_enabled", lambda *_a: False)
+    monkeypatch.setattr(feg.torch, "get_autocast_dtype", lambda *_a: torch.float16)
+    monkeypatch.setattr(feg.torch.cuda, "CUDAGraph", Mock)
+    monkeypatch.setattr(feg.torch.cuda, "graph", lambda *_a, **_k: contextlib.nullcontext())
+    return feg, caller, side
+
+
+@pytest.mark.parametrize("fail_at", ["warmup", "capture"])
+def test_terminal_flow_graph_joins_capture_stream_on_failure(monkeypatch, fail_at):
+    feg, caller, side = _stub_cuda_capture(monkeypatch)
+    calls = 0
+
+    def body(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if (fail_at == "warmup" and calls == 2) or (fail_at == "capture" and calls == 3):
+            raise torch.OutOfMemoryError("injected OOM")
+        return torch.zeros(2, 10, 2)
+
+    cnn = torch.zeros(1, 8, 6)
+    att = torch.zeros(2, 1, 1, 8, 4)
+    with pytest.raises(torch.OutOfMemoryError, match="injected OOM"):
+        feg.TerminalFlowGraph(body, cnn=cnn, att=att, split=1, rows=2, width=5, history=8, position_tables=lambda: ())
+    caller.wait_stream.assert_called_once_with(side)
+
+
+def test_capture_prompt_does_not_publish_key_when_replay_stream_fails(monkeypatch):
+    from unittest.mock import Mock
+
+    feg, _, _ = _stub_cuda_capture(monkeypatch)
+    monkeypatch.setattr(feg.torch.cuda, "Stream", Mock(side_effect=torch.OutOfMemoryError("stream OOM")))
+
+    runner = FlowEncoderGraphs(lambda ids, **_k: (ids.float(), ids.float(), ids.float()), max_graphs=1)
+    tokens = torch.zeros(2, 4, dtype=torch.long)
+    with pytest.raises(torch.OutOfMemoryError, match="stream OOM"):
+        runner.capture_prompt(tokens, ())
+    assert runner._prompt_capture_key is None
+    assert runner._prompt_replay_stream is None
+    assert runner.exact_graphs == {}
+    assert runner.stats["captures"] == 0
+
+
+@pytest.mark.cpu
+def test_side_stream_and_non_cuda_capture_pause_gc(monkeypatch):
+    from unittest.mock import Mock
+
+    feg, _, _ = _stub_cuda_capture(monkeypatch)
+    monkeypatch.setattr(feg.torch.cuda, "Stream", Mock)
+
+    side_stream_gc: list[bool] = []
+
+    def prompt_body(ids, **_k):
+        side_stream_gc.append(gc.isenabled())
+        return ids.float(), ids.float(), ids.float()
+
+    non_cuda_gc: list[bool] = []
+    weight = torch.randn(_HIDDEN, _HIDDEN, generator=torch.Generator().manual_seed(0))
+    graphs = FlowEncoderGraphs(
+        functools.partial(_encode, weight=weight),
+        rows=(1,),
+        token_widths=[6],
+        lookahead=_LOOKAHEAD,
+        upsample=2,
+    )
+
+    def record_non_cuda(views):
+        non_cuda_gc.append(gc.isenabled())
+        return SimpleNamespace(replay=functools.partial(graphs._body, views))
+
+    monkeypatch.setattr(graphs, "_record", record_non_cuda)
+
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        runner = FlowEncoderGraphs(prompt_body, max_graphs=1)
+        assert runner.capture_prompt(torch.zeros(2, 4, dtype=torch.long), ())
+        side_stream_gc_after = gc.isenabled()
+
+        assert (
+            graphs.capture(
+                [(1, 6, 8)],
+                cnn_shape=_CNN,
+                att_layout=(_DEPTH, _HEADS, _WIDTH),
+                hidden_dim=_HIDDEN,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+            )
+            == 1
+        )
+        non_cuda_gc_after = gc.isenabled()
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+
+    assert side_stream_gc == [True, True, False]
+    assert side_stream_gc_after
+    assert non_cuda_gc == [False]
+    assert non_cuda_gc_after
+
+
+def test_cuda_flow_attention_preserves_checkpoint_and_cpu_cross_attention():
+    attention = pytest.importorskip("cosyvoice2.transformer.attention")
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention
+
+    norm = attention.RelPositionMultiHeadedAttention(2, 16, 0, key_bias=False).eval()
+    packed = CudaFlowSelfAttention(norm)
+    assert set(packed.state_dict()) == set(norm.state_dict())
+    x, y, z = torch.randn(3, 1, 4, 16)
+    pe = torch.randn(1, 7, 16)
+    with torch.inference_mode():
+        torch.testing.assert_close(packed(x, y, z, pos_emb=pe), norm(x, y, z, pos_emb=pe), rtol=0, atol=0)
+
+
+@_requires_nvidia_capture
+@pytest.mark.parametrize("autocast", [False, True])
+def test_cuda_flow_attention_handles_cached_and_fully_masked_rows(autocast):
+    attention = pytest.importorskip("cosyvoice2.transformer.attention")
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention
+
+    dtype = torch.float32 if autocast else torch.float16
+    attention = attention.RelPositionMultiHeadedAttention(8, 512, 0).cuda().to(dtype).eval()
+    packed = CudaFlowSelfAttention(attention)
+    x = torch.randn(2, 25, 512, device="cuda", dtype=dtype)
+    cache = x.new_zeros(2, 8, 75, 128)
+    pe = x.new_empty(1, 199, 512).normal_()
+    mask = torch.ones(2, 1, 100, device="cuda", dtype=torch.bool)
+    mask[0] = False
+    mask[1, :, :13] = False
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=autocast):
+        ref, original_history = attention(x, x, x, mask, pe, cache)
+        out, history = packed(x, x, x, mask, pe, cache)
+        assert "_packed_flow_qkv" in packed.__dict__
+        torch.testing.assert_close(out, ref, rtol=0.003, atol=0.003)
+        torch.testing.assert_close(history, original_history, rtol=0.003, atol=0.003)
+        torch.testing.assert_close(out[0], ref[0], rtol=0, atol=0)
+
+
+def test_flow_attention_cpu_fallback_preserves_weights_and_cross_attention():
+    attention_module = pytest.importorskip("cosyvoice2.transformer.attention")
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention
+
+    attention = attention_module.RelPositionMultiHeadedAttention(2, 8, dropout_rate=0.0).eval()
+    packed = CudaFlowSelfAttention(attention)
+    assert dict(packed.named_parameters()).keys() == dict(attention.named_parameters()).keys()
+    for name, param in attention.named_parameters():
+        assert packed.get_parameter(name) is param
+    query = torch.randn(1, 3, 8, requires_grad=True)
+    context = torch.randn_like(query)
+    position = torch.randn_like(query)
+    reference, cache = attention(query, context, context, pos_emb=position)
+    actual, actual_cache = packed(query, context, context, pos_emb=position)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    torch.testing.assert_close(actual_cache, cache, rtol=0, atol=0)
+    grad = torch.autograd.grad(actual.sum(), query)[0]
+    torch.testing.assert_close(grad, torch.autograd.grad(reference.sum(), query)[0], rtol=0, atol=0)
+    assert "_packed_flow_qkv" not in packed.__dict__

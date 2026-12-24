@@ -3,6 +3,11 @@
 
 """MAGI-2-specific Ascend RMSNorm and RoPE layout adapters."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import torch
 
@@ -120,7 +125,6 @@ def test_npu_rmsnorm_unsupported_layouts_use_native(mocker, npu_runtime, shape, 
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 @pytest.mark.parametrize("angle_ndim", [2, 3])
 def test_real_npu_rope_fp32_partial_rotation_matches_native(mocker, npu_runtime, angle_ndim):
-    pytest.importorskip("mindiesd")
     generator = torch.Generator().manual_seed(17)
     # MAGI-2 normalizes Q/K to FP32 and casts to checkpoint dtype after RoPE.
     x = torch.randn(1, 11, 3, 128, generator=generator)
@@ -131,8 +135,7 @@ def test_real_npu_rope_fp32_partial_rotation_matches_native(mocker, npu_runtime,
     expected = native_apply_rotary_emb(x, cos, sin)
     device_x = x.to("npu").transpose(1, 2).contiguous().transpose(1, 2)
     assert not device_x.is_contiguous()
-    assert npu_rope._HAS_MINDIESD
-    provider = mocker.spy(npu_rope, "apply_rotary_emb_mindiesd")
+    provider = mocker.spy(npu_rope, "apply_rotary_emb_torch_npu")
     fallback = mocker.spy(npu_rope, "native_apply_rotary_emb")
 
     with torch.inference_mode():
@@ -153,24 +156,20 @@ def test_real_npu_rope_fp32_partial_rotation_matches_native(mocker, npu_runtime,
 @hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
 @pytest.mark.parametrize(
-    "batch,shared_angles,interleaved,has_mindiesd",
+    "batch,shared_angles,interleaved",
     [
-        pytest.param(2, False, False, True, id="batch-specific-angles"),
-        pytest.param(1, True, True, True, id="interleaved"),
-        pytest.param(1, True, False, False, id="without-mindiesd"),
+        pytest.param(2, False, False, id="batch-specific-angles"),
+        pytest.param(1, True, True, id="interleaved"),
     ],
 )
-def test_npu_rope_unsupported_contracts_use_native(
-    mocker, monkeypatch, npu_runtime, batch, shared_angles, interleaved, has_mindiesd
-):
+def test_npu_rope_unsupported_contracts_use_native(mocker, npu_runtime, batch, shared_angles, interleaved):
     generator = torch.Generator().manual_seed(23)
     x = torch.randn(batch, 11, 3, 128, generator=generator)
     angle_shape = (11, 48) if shared_angles else (batch, 11, 48)
     angles = torch.randn(angle_shape, generator=generator)
     cos, sin = angles.cos(), angles.sin()
     expected = native_apply_rotary_emb(x, cos, sin, interleaved=interleaved)
-    monkeypatch.setattr(npu_rope, "_HAS_MINDIESD", has_mindiesd)
-    provider = mocker.spy(npu_rope, "apply_rotary_emb_mindiesd")
+    provider = mocker.spy(npu_rope, "apply_rotary_emb_torch_npu")
     fallback = mocker.spy(npu_rope, "native_apply_rotary_emb")
 
     with torch.inference_mode():
@@ -184,14 +183,13 @@ def test_npu_rope_unsupported_contracts_use_native(
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("interleaved", [False, True])
-def test_npu_rope_cpu_inputs_use_native(mocker, monkeypatch, interleaved):
+def test_npu_rope_cpu_inputs_use_native(mocker, interleaved):
     generator = torch.Generator().manual_seed(29)
     x = torch.randn(1, 7, 2, 64, generator=generator)
     angles = torch.randn(7, 24, generator=generator)
     cos, sin = angles.cos(), angles.sin()
     expected = native_apply_rotary_emb(x, cos, sin, interleaved=interleaved)
-    monkeypatch.setattr(npu_rope, "_HAS_MINDIESD", True)
-    provider = mocker.spy(npu_rope, "apply_rotary_emb_mindiesd")
+    provider = mocker.spy(npu_rope, "apply_rotary_emb_torch_npu")
     fallback = mocker.spy(npu_rope, "native_apply_rotary_emb")
 
     actual = npu_rope.apply_rotary_emb(x, cos, sin, interleaved=interleaved)
@@ -199,3 +197,113 @@ def test_npu_rope_cpu_inputs_use_native(mocker, monkeypatch, interleaved):
     provider.assert_not_called()
     fallback.assert_called_once()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@pytest.mark.parametrize("enabled", [False, True], ids=["unset", "enabled"])
+def test_npu_fused_qkv_startup(npu_runtime, enabled):
+    """Import the model in a fresh interpreter because the fusion switch is read at import time."""
+    from vllm_omni.platforms.npu import is_a5
+
+    if not is_a5():
+        pytest.skip("requires Ascend 950")
+
+    env = os.environ.copy()
+    env.pop("PYTHONOPTIMIZE", None)
+    code = "from vllm_omni.diffusion.models.magi2 import modeling_magi2\n"
+    if enabled:
+        env["MAGI2_NORM_ROPE"] = "1"
+        code += "from vllm_omni.diffusion.models.magi2.layers.npu.norm_rope import try_fused_qkv\n"
+        code += "assert modeling_magi2.try_fused_qkv is try_fused_qkv"
+    else:
+        env.pop("MAGI2_NORM_ROPE", None)
+        code += "assert modeling_magi2.try_fused_qkv is None"
+    subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[4],
+        env=env,
+        check=True,
+        timeout=300,
+    )
+
+
+@hardware_test(res={"npu": "A5"}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires NPU")
+@pytest.mark.parametrize("num_modality", [1, 3])
+@torch.inference_mode()
+def test_npu_fused_qkv_project(monkeypatch, npu_runtime, num_modality):
+    """Compare the same projections against the reference with non-identity token order.
+
+    With a grid of two, output row 0 reads grouped row 3 and the last launch has one row.
+    """
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.magi2 import modeling_magi2
+    from vllm_omni.diffusion.models.magi2.layers.npu import norm_rope
+
+    if not norm_rope.is_a5():
+        pytest.skip("requires Ascend 950")
+
+    gen = torch.Generator().manual_seed(42)
+    dispatcher = ModalityDispatcher(torch.tensor([2, 0, 1, 0, 2], device="npu"), 3)
+    packed = torch.randn(5, 9216, generator=gen).to(device="npu", dtype=torch.bfloat16)
+    gates = torch.randn(5, 24, generator=gen).to(packed)
+    angles = torch.randn(5, 48, generator=gen)
+    rope = torch.cat((angles.sin(), angles.cos()), dim=-1).to("npu")
+    norms = [_norm_pair(128, num_modality=num_modality, out_dtype=torch.float32)[1].to("npu") for _ in range(2)]
+    norms[1].weight.neg_()
+    attention = SimpleNamespace(
+        tp_group=SimpleNamespace(world_size=1),
+        num_heads_q=24,
+        num_heads_kv=24,
+        head_dim=128,
+        q_size=3072,
+        kv_size=3072,
+        config=SimpleNamespace(params_dtype=torch.bfloat16),
+        pre_norm=lambda x, d: x,
+        linear_g=lambda x, d: gates,
+        linear_qkv=lambda x, d: packed,
+        q_norm=norms[0],
+        k_norm=norms[1],
+    )
+
+    def project():
+        return modeling_magi2.Magi2Attention.project(attention, packed, rope, dispatcher)
+
+    monkeypatch.setattr(modeling_magi2, "try_fused_qkv", None)
+    expected = project()
+
+    def unexpected_fusion(*args, **kwargs):
+        pytest.fail("The projection must bypass the fused adapter under TP or compilation")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(modeling_magi2, "try_fused_qkv", unexpected_fusion)
+        mp.setattr(attention.tp_group, "world_size", 2)
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+    with monkeypatch.context() as mp:
+        mp.setattr(modeling_magi2, "try_fused_qkv", unexpected_fusion)
+        mp.setattr(torch.compiler, "is_compiling", lambda: True)
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+
+    monkeypatch.setattr(modeling_magi2, "try_fused_qkv", norm_rope.try_fused_qkv)
+    with monkeypatch.context() as mp:
+        mp.setattr(norm_rope, "extract_slice", None)
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+    assert norm_rope.try_fused_qkv(packed, rope[:, :48], dispatcher, *norms, packed.dtype) is None
+    assert norm_rope.try_fused_qkv(packed, rope, dispatcher, *norms, torch.float32) is None
+    strided = packed.t().contiguous().t()
+    assert norm_rope.try_fused_qkv(strided, rope, dispatcher, *norms, packed.dtype) is None
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+        assert norm_rope.try_fused_qkv(packed, rope, dispatcher, *norms, packed.dtype) is None
+        torch.testing.assert_close(project(), expected, rtol=0, atol=0)
+
+    if not norm_rope._has_ascend_triton():
+        pytest.skip("requires Triton Ascend with CANN slice intrinsics")
+    monkeypatch.setattr(dispatcher, "inverse_permute", lambda x: pytest.fail("unexpected native fallback"))
+    for limit in (norm_rope._MAX_GRID, 2):
+        monkeypatch.setattr(norm_rope, "_MAX_GRID", limit)
+        actual = project()
+        assert actual[3].shape == (5, 24, 1)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)

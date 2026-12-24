@@ -256,12 +256,14 @@ def print_summary_table(results: list[dict[str, Any]]) -> None:
         ttfp = r.get("mean_audio_ttfp_ms", float("nan"))
         ttfp_p50, ttfp_p99 = _first_audio_latency_rows(r)
         throughput = r.get("audio_throughput", float("nan"))
-        wer = r.get("seed_tts_mean_wer", float("nan"))
-        sim = r.get("seed_tts_mean_sim", float("nan"))
-        utmos = r.get("seed_tts_mean_utmos", float("nan"))
+        # Keys written by vllm_omni/benchmarks/data_modules/seed_tts_eval.py;
+        # a metric with no evaluated samples is saved as null.
+        wer = r.get("seed_tts_content_error_mean")
+        sim = r.get("seed_tts_sim_mean")
+        utmos = r.get("seed_tts_utmos_mean")
 
-        def fmt(v: float, digits: int = 3) -> str:
-            return f"{v:.{digits}f}" if not math.isnan(v) else "  n/a"
+        def fmt(v: float | None, digits: int = 3) -> str:
+            return f"{v:.{digits}f}" if v is not None and not math.isnan(v) else "  n/a"
 
         print(
             f"{task:<16} {task_type:<12} {str(conc):>11} {fmt(rtf):>10} {fmt(ttfp, 0):>11} "
@@ -327,7 +329,7 @@ def main() -> None:
         help="Root of seed-tts-eval dataset (required for voice_clone/default_voice)",
     )
     parser.add_argument("--wer-eval", action="store_true", help="Enable WER/SIM/UTMOS quality eval")
-    parser.add_argument("--output-dir", default=None, help="Directory to save result JSON files")
+    parser.add_argument("--output-dir", default=".", help="Directory to save result JSON files")
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
@@ -433,10 +435,9 @@ def main() -> None:
                     result["_task_type"] = task_type
                 all_results.append(result)
                 # Persist the metadata so plot_results.py can pick it up.
-                if args.output_dir and result_filename:
-                    result_path = Path(args.output_dir) / result_filename
-                    if result_path.is_file():
-                        result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+                result_path = Path(args.output_dir) / result_filename
+                if result_path.is_file():
+                    result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
     print_summary_table(all_results)
 

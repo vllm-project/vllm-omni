@@ -23,7 +23,7 @@ from tests.model_tests.diffusion.task_runners import (
 )
 
 # NOTE: Hardware and model type marks are added dynamically based on test requirements and model type
-pytestmark = [pytest.mark.xdist]
+pytestmark = [pytest.mark.xdist, pytest.mark.usefixtures("diffusion_master_port")]
 
 
 @pytest.mark.parametrize(
@@ -56,6 +56,8 @@ def test_pipeline_on_supported_tasks(
     if settings.checkpoint_filename is not None:
         model_path = str(Path(model_path) / settings.checkpoint_filename)
         model_kwargs["model_class_name"] = model_name
+    if settings.offline_init_timeout_s is not None:
+        model_kwargs["init_timeout"] = settings.offline_init_timeout_s
     omni = build_omni_from_diff_accelerations(
         accelerations=accelerations,
         model=model_path,

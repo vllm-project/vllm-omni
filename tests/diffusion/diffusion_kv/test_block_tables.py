@@ -7,14 +7,14 @@ import math
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
-from vllm.v1.worker import block_table as native_block_table
 
+from vllm_omni.diffusion.attention.layer import DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv import model_runner_backend as model_runner_backend_module
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.metadata import (
@@ -62,7 +62,7 @@ def test_cache_layer_registration_installs_adapters_with_ulysses_local_geometry(
     )
     unrelated = object()
     vllm_config.compilation_config.static_forward_context.update({"layer-0": layer, "unrelated": unrelated})
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=16,
         num_kv_heads=4,
         head_size=8,
@@ -102,7 +102,7 @@ def test_cache_layer_registration_rejects_backend_without_paged_support() -> Non
     layer = SimpleNamespace(
         attn_backend=SimpleNamespace(supports_paged_kv=False, get_name=lambda: "SDPA"),
     )
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=16,
         num_kv_heads=4,
         head_size=8,
@@ -126,7 +126,7 @@ def test_cache_layer_registration_resolves_platform_paged_hooks(monkeypatch: pyt
     )
 
     with pytest.raises(NotImplementedError, match="no paged BlockTables"):
-        backend.register_kv_cache_layers({"layer-0": (object(), Mock(spec=FullAttentionSpec))})
+        backend.register_kv_cache_layers({"layer-0": (object(), Mock(spec=DiffusionFullAttentionSpec))})
 
 
 @pytest.mark.parametrize(
@@ -162,6 +162,16 @@ class _FakeSpec:
         return math.ceil(max_len / self.block_size)
 
 
+class _FakeGroup:
+    def __init__(self, layer_names: list[str], spec: _FakeSpec) -> None:
+        self.layer_names = layer_names
+        self.kv_cache_spec = spec
+        self.block_size = spec.block_size
+
+    def max_num_blocks_per_req(self, vllm_config: object, max_len: int) -> int:
+        return self.kv_cache_spec.max_num_blocks_per_req(vllm_config, max_len)
+
+
 class _FakeStagedTable:
     def __init__(self) -> None:
         self.staged: list[tuple[int, tuple[int, ...]]] = []
@@ -186,12 +196,12 @@ class _FakeBlockTables:
 
     def __init__(self, **kwargs: object) -> None:
         self.kwargs = kwargs
-        self.block_sizes = list(kwargs["block_sizes"])
-        self.max_num_reqs = int(kwargs["max_num_reqs"])
-        self.max_num_batched_tokens = int(kwargs["max_num_batched_tokens"])
-        self.cp_size = int(kwargs["cp_size"])
-        self.cp_rank = int(kwargs["cp_rank"])
-        self.cp_interleave = int(kwargs["cp_interleave"])
+        self.block_sizes = list(cast(list[int], kwargs["block_sizes"]))
+        self.max_num_reqs = int(cast(int, kwargs["max_num_reqs"]))
+        self.max_num_batched_tokens = int(cast(int, kwargs["max_num_batched_tokens"]))
+        self.cp_size = int(cast(int, kwargs["cp_size"]))
+        self.cp_rank = int(cast(int, kwargs["cp_rank"]))
+        self.cp_interleave = int(cast(int, kwargs["cp_interleave"]))
         self.blocks_per_kv_block = [1] * len(self.block_sizes)
         self.block_tables = [_FakeStagedTable() for _ in self.block_sizes]
         self.num_blocks = _FakeNumBlocks(len(self.block_sizes), self.max_num_reqs)
@@ -300,7 +310,7 @@ def _install_native_modules(monkeypatch: pytest.MonkeyPatch, events: list[tuple]
         "get_diffusion_kv_block_tables_cls",
         lambda: _FakeBlockTables,
     )
-    monkeypatch.setattr(native_block_table, "get_block_table_width", get_block_table_width, raising=False)
+    monkeypatch.setattr(model_runner_backend_module, "get_block_table_width", get_block_table_width)
 
 
 def _runner(
@@ -352,8 +362,8 @@ def _runner(
     config = SimpleNamespace(
         num_blocks=32,
         kv_cache_groups=[
-            SimpleNamespace(layer_names=["layer-0"], kv_cache_spec=_FakeSpec(4)),
-            SimpleNamespace(layer_names=["layer-1"], kv_cache_spec=_FakeSpec(8)),
+            _FakeGroup(["layer-0"], _FakeSpec(4)),
+            _FakeGroup(["layer-1"], _FakeSpec(8)),
         ],
     )
     backend.initialize_kv_cache(config)
@@ -426,8 +436,8 @@ def test_initialize_failure_does_not_publish_partial_cache_state(
     config = SimpleNamespace(
         num_blocks=32,
         kv_cache_groups=[
-            SimpleNamespace(layer_names=["layer-0"], kv_cache_spec=_FakeSpec(4)),
-            SimpleNamespace(layer_names=["layer-1"], kv_cache_spec=_FakeSpec(8)),
+            _FakeGroup(["layer-0"], _FakeSpec(4)),
+            _FakeGroup(["layer-1"], _FakeSpec(8)),
         ],
     )
 
