@@ -249,3 +249,29 @@ def test_supports_diffusion_dense_flash_attention_tracks_mindiesd_on_non_310p(
     )
 
     assert platform_cls.supports_diffusion_dense_flash_attention() is available
+
+
+@pytest.mark.parametrize(("model_class_name", "expected_calls"), [("ViduS3Pipeline", 1), ("WanPipeline", 0)])
+def test_apply_diffusion_model_patches_gates_vidu_s3(
+    monkeypatch: pytest.MonkeyPatch,
+    model_class_name: str,
+    expected_calls: int,
+):
+    platform_cls = _load_platform_module(monkeypatch, is_310p=False)
+    patched: list[tuple[object, object]] = []
+    _install_fake_module(monkeypatch, "vllm_omni.platforms.npu._310p", is_310p=lambda device=None: False)
+    _install_fake_module(monkeypatch, "vllm_omni.platforms.npu.models")
+    _install_fake_module(
+        monkeypatch,
+        "vllm_omni.platforms.npu.models.minimax_h3_image",
+        apply_minimax_h3_image_graphs=lambda model, od_config: None,
+    )
+    _install_fake_module(
+        monkeypatch,
+        "vllm_omni.platforms.npu.models.vidu_s3",
+        apply_vidu_s3_patches=lambda model, od_config: patched.append((model, od_config)),
+    )
+    model = SimpleNamespace()
+    od_config = SimpleNamespace(model_class_name=model_class_name)
+    platform_cls.apply_diffusion_model_patches(model, od_config)
+    assert len(patched) == expected_calls
