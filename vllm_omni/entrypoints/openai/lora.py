@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from vllm_omni.entrypoints.openai.utils import parse_lora_request, parse_lora_requests
+from vllm_omni.entrypoints.openai.utils import parse_lora_requests
 
 
 def _get_lora_from_json_str(lora_body):
@@ -26,16 +26,6 @@ def _get_lora_from_json_str(lora_body):
         raise HTTPException(status_code=400, detail="LoRA must be a JSON object or an array of objects")
 
     return lora_dict
-
-
-def _parse_lora_request(lora_body: dict[str, Any]):
-    try:
-        return parse_lora_request(lora_body)
-    except ValueError as e:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST.value,
-            detail=str(e),
-        ) from e
 
 
 def _parse_lora_requests(lora_body: Any):
