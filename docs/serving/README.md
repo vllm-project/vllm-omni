@@ -227,15 +227,15 @@ and closes the connection with code `1008`.
 | Release and restore stage memory | `POST /v1/omni/sleep`, `POST /v1/omni/wakeup` | [Sleep Mode](../features/sleep_mode.md) |
 | Run one stage per call (experimental) | `POST /v1/run` | [Independent Stage Execution](../features/independent_stage_execution.md) |
 
-## Standalone Servers
-
-JoyVL provides a stateful HTTP interaction orchestrator in front of another
-model server. Mage-VL provides a WebSocket service backed by Transformers.
-Both run as separate processes with their own routes. See
-[Standalone Servers](standalone_servers.md) for deployment and module locations.
-
 ## Compatibility Notes
 
+- The standalone JoyVL HTTP and Mage-VL WebSocket servers have been removed.
+  JoyAI clients can migrate to [Realtime duplex](full_duplex_api.md) using
+  camera observations and session events. The former per-frame HTTP session
+  protocol has no direct equivalent on Chat Completions. Mage-VL has no
+  replacement online endpoint. The
+  [offline example](https://github.com/vllm-project/vllm-omni/blob/main/examples/offline_inference/mage_vl/end2end.py)
+  runs Microsoft's reference scripts.
 - A registered path does not mean every model supports it. Unsupported tasks
   return an OpenAI-style error or a WebSocket `error` event.
 - Use JSON for Chat, Speech, Audio Generation, and Image Generation. Use
