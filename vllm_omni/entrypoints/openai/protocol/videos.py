@@ -15,7 +15,16 @@ from enum import Enum
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from vllm_omni.entrypoints.openai.image_api_utils import parse_size
 from vllm_omni.entrypoints.openai.protocol.images import SegmentationRLE
@@ -33,8 +42,20 @@ class VideoGenerationStatus(str, Enum):
     FAILED = "failed"
 
 
-SizeStr = Annotated[str, StringConstraints(pattern=r"^\d+x\d+$")]
-SecondStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d*$")]
+def _validate_size(value: str) -> str:
+    if max(parse_size(value)) > _INT64_MAX:
+        raise ValueError("Video dimensions must fit in a signed 64-bit integer")
+    return value
+
+
+def _validate_seconds(value: str) -> str:
+    if int(value) > _INT64_MAX:
+        raise ValueError("Video duration must fit in a signed 64-bit integer")
+    return value
+
+
+SizeStr = Annotated[str, StringConstraints(pattern=r"^\d+x\d+$"), AfterValidator(_validate_size)]
+SecondStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d*$"), AfterValidator(_validate_seconds)]
 DEFAULT_FPS = 24
 
 

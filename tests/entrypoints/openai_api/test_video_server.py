@@ -3239,6 +3239,12 @@ def test_invalid_size_parse_returns_422(test_client):
     assert body["detail"][0]["input"] == "640x"
 
 
+def test_positive_video_dimensions_with_leading_zeros():
+    request = VideoGenerationRequest(prompt="test", size="01280x0720", seconds="4")
+    params = request.resolve_video_params()
+    assert (params.width, params.height, params.num_frames) == (1280, 720, 96)
+
+
 def test_rejects_input_reference_and_image_reference_together(test_client):
     response = test_client.post(
         "/v1/videos",
