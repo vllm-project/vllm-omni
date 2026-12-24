@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1559
+R2_01_EXPECTED_COUNT = 1556
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -901,7 +901,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        265,
+        274,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -4462,7 +4462,7 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
         assert "vllm_omni/metrics/utils.py" in dependency_paths
         assert "vllm_omni/outputs/" in dependency_paths
         if dependency == "tts_breeze_tts2_weekly":
-            assert "vllm_omni/worker_v2/" in dependency_paths
+            assert "vllm_omni/worker/" in dependency_paths
 
         for pipeline_path in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE, AMD_NIGHTLY_PIPELINE):
             assert label not in pipeline_path.read_text(encoding="utf-8")
@@ -6059,7 +6059,7 @@ _MINICPMO_READY_JOBS = (
         (
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::"
             "test_duplex_websocket_protocol_smoke[three-stage-single-gpu]",
-            "tests/e2e/online_serving/test_duplex_client_live.py::"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::"
             "test_duplex_client_live_session[three-stage-single-gpu]",
         ),
         "exactly two executed MiniCPM-o duplex tests",
@@ -6120,7 +6120,7 @@ _MINICPMO_MERGE_JOBS = (
         (
             "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::"
             "test_duplex_websocket_protocol_smoke[three-stage-single-gpu]",
-            "tests/e2e/online_serving/test_duplex_client_live.py::"
+            "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py::"
             "test_duplex_client_live_session[three-stage-single-gpu]",
         ),
     ),
@@ -6185,7 +6185,7 @@ def test_minicpmo_ready_core_model_cases_declare_mi325() -> None:
             "def test_mix_to_text_audio_001(",
         ),
         "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py": ("def test_duplex_websocket_protocol_smoke(",),
-        "tests/e2e/online_serving/test_duplex_client_live.py": ("def test_duplex_client_live_session(",),
+        "tests/e2e/online_serving/test_minicpmo_4_5_duplex_client_live.py": ("def test_duplex_client_live_session(",),
     }
     for path, functions in cases.items():
         source = Path(path).read_text(encoding="utf-8")
@@ -6342,11 +6342,11 @@ _WORKER_ONE_CARD_FILES = (
     "tests/worker/test_batched_omni_output.py",
     "tests/worker/test_process_gpu_memory_cuda.py",
     "tests/worker/test_talker_cuda_graph.py",
-    "tests/worker_v2/test_eager_frame_kernels.py",
+    "tests/worker/test_eager_frame_kernels.py",
 )
 _WORKER_ONE_CARD_EXCLUDED = (
-    "tests/worker_v2/test_capture_query_bound_gpu.py",
-    "tests/worker_v2/test_decode_query_bound_gpu.py",
+    "tests/worker/test_capture_query_bound_gpu.py",
+    "tests/worker/test_decode_query_bound_gpu.py",
 )
 _WORKER_ONE_CARD_NODES = (
     "tests/worker/test_batched_omni_output.py::test_mixed_stop_flags_do_not_synchronize_cuda",
@@ -6354,18 +6354,18 @@ _WORKER_ONE_CARD_NODES = (
     "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[False]",
     "tests/worker/test_talker_cuda_graph.py::test_real_cuda_fused_first_capture_and_replay_match_eager_frames[True]",
     "tests/worker/test_talker_cuda_graph.py::test_narrow_metadata_group_refresh_and_cache_reuse_cuda",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_settled_decode_reuses_startup_kernel",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[8-8-1]",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[2-4-25]",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[3-8]",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[8-8]",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_history_scatter_preserves_independent_storage_and_offsets",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_codec_direct_inputs_wait_for_slow_side_stream",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_batched_history_recording_preserves_ragged_reordered_requests",
-    "tests/worker_v2/test_eager_frame_kernels.py::test_eager_mtp_kernels_compile_once_for_every_batch_size",
+    "tests/worker/test_eager_frame_kernels.py::test_settled_decode_reuses_startup_kernel",
+    "tests/worker/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype0]",
+    "tests/worker/test_eager_frame_kernels.py::test_settled_frames_match_torch[step_dtype1]",
+    "tests/worker/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[3-8-1]",
+    "tests/worker/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[8-8-1]",
+    "tests/worker/test_eager_frame_kernels.py::test_codec_graph_inputs_match_the_copies[2-4-25]",
+    "tests/worker/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[3-8]",
+    "tests/worker/test_eager_frame_kernels.py::test_eager_post_fills_codec_graph_inputs_and_scratch[8-8]",
+    "tests/worker/test_eager_frame_kernels.py::test_history_scatter_preserves_independent_storage_and_offsets",
+    "tests/worker/test_eager_frame_kernels.py::test_codec_direct_inputs_wait_for_slow_side_stream",
+    "tests/worker/test_eager_frame_kernels.py::test_batched_history_recording_preserves_ragged_reordered_requests",
+    "tests/worker/test_eager_frame_kernels.py::test_eager_mtp_kernels_compile_once_for_every_batch_size",
 )
 
 
@@ -6416,7 +6416,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     # expression for this step is still core_model and rocm and MI325 and cards_1.
     talker = Path("tests/worker/test_talker_cuda_graph.py").read_text(encoding="utf-8")
     assert talker.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 2
-    eager = Path("tests/worker_v2/test_eager_frame_kernels.py").read_text(encoding="utf-8")
+    eager = Path("tests/worker/test_eager_frame_kernels.py").read_text(encoding="utf-8")
     assert eager.count('res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1') == 3
     assert eager.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 5
 
@@ -6504,27 +6504,26 @@ def test_device_reduction_ready_pins_collected_gpu_nodes() -> None:
 _WORKER_COPY_MARKER = "core_model and rocm and MI325 and cards_1"
 _WORKER_COPY_FILES = (
     "tests/worker/test_device_copy.py",
-    "tests/worker_v2/test_intermediate_buffer_cuda_residency.py",
-    "tests/worker_v2/test_omni_ar_model_runner_cuda.py",
+    "tests/worker/test_intermediate_buffer_cuda_residency.py",
+    "tests/worker/test_omni_ar_model_runner_cuda.py",
 )
 _WORKER_COPY_OWNED_BY_9552 = _WORKER_ONE_CARD_FILES
 _WORKER_COPY_EXCLUDED = (
     "tests/worker/test_index_staging.py",
-    "tests/worker_v2/test_index_staging.py",
-    "tests/worker_v2/test_shared_stage_cuda.py",
-    "tests/worker_v2/test_staged_writes.py",
-    "tests/worker_v2/test_capture_query_bound_gpu.py",
-    "tests/worker_v2/test_decode_query_bound_gpu.py",
+    "tests/worker/test_shared_stage_cuda.py",
+    "tests/worker/test_staged_writes.py",
+    "tests/worker/test_capture_query_bound_gpu.py",
+    "tests/worker/test_decode_query_bound_gpu.py",
 )
 _WORKER_COPY_NODES = (
     "tests/worker/test_device_copy.py::test_tensor_copy_cuda_handles_pageable_and_pinned_sources",
     "tests/worker/test_device_copy.py::test_device_stager_views_survive_until_their_readers_finish",
     "tests/worker/test_device_copy.py::test_device_stager_empty_input_does_not_consume_a_ring_slot",
-    "tests/worker_v2/test_intermediate_buffer_cuda_residency.py::"
+    "tests/worker/test_intermediate_buffer_cuda_residency.py::"
     "test_gpu_resident_values_stay_on_device_after_update[key0-dtype0]",
-    "tests/worker_v2/test_intermediate_buffer_cuda_residency.py::"
+    "tests/worker/test_intermediate_buffer_cuda_residency.py::"
     "test_gpu_resident_values_stay_on_device_after_update[key1-dtype1]",
-    "tests/worker_v2/test_omni_ar_model_runner_cuda.py::test_chunked_fixed_token_scores_are_copied_from_cuda",
+    "tests/worker/test_omni_ar_model_runner_cuda.py::test_chunked_fixed_token_scores_are_copied_from_cuda",
 )
 
 
@@ -6553,9 +6552,9 @@ def test_worker_copy_ready_pins_remaining_one_card_nodes() -> None:
     assert set(quoted).isdisjoint(_WORKER_ONE_CARD_NODES)
     residency = [node for node in quoted if "test_intermediate_buffer_cuda_residency.py::" in node]
     assert residency == [
-        "tests/worker_v2/test_intermediate_buffer_cuda_residency.py::"
+        "tests/worker/test_intermediate_buffer_cuda_residency.py::"
         "test_gpu_resident_values_stay_on_device_after_update[key0-dtype0]",
-        "tests/worker_v2/test_intermediate_buffer_cuda_residency.py::"
+        "tests/worker/test_intermediate_buffer_cuda_residency.py::"
         "test_gpu_resident_values_stay_on_device_after_update[key1-dtype1]",
     ]
     for path in _WORKER_COPY_FILES:

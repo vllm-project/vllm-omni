@@ -128,9 +128,11 @@ def test_build_prompt_audio_segment_fills_codebook_columns() -> None:
         def encode(self, _text: str) -> list[int]:
             return [1]
 
+    codes = torch.arange(1, _Q * 3 + 1).reshape(_Q, 3)
+
     class _Mimi:
         def encode(self, _audio: torch.Tensor) -> list[torch.Tensor]:
-            return [torch.tensor([[10, 11, 12], [20, 21, 22]], dtype=torch.long)]
+            return [codes]
 
     model = SimpleNamespace(config=SimpleNamespace(audio_num_codebooks=_Q))
     seg = talker_module._Segment(speaker=0, text="", audio=torch.zeros(4))
@@ -144,13 +146,12 @@ def test_build_prompt_audio_segment_fills_codebook_columns() -> None:
         context=[seg],
         max_gen_frames=50,
     )
-    # context audio (3 frames) + target text (1 frame)
-    assert prompt.shape[1] == 4
-    assert prompt[0, 0, 0].item() == 10
-    assert prompt[0, 0, 1].item() == 20
-    assert prompt[0, 2, 0].item() == 12
-    assert mask[0, :3, :-1].all()
-    assert not mask[0, :3, -1].any()
+    assert prompt.shape == (1, 6, _Q + 1)
+    assert torch.equal(prompt[0, 1:4, :-1], codes.T)
+    assert prompt[0, 4, :-1].eq(0).all()
+    assert mask[0, 1:5, :-1].all()
+    assert not mask[0, 1:5, -1].any()
+    assert mask[0, :, -1].tolist() == [True, False, False, False, False, True]
 
 
 def test_talker_forward_dummy_emits_zero_codec_frames() -> None:
@@ -166,8 +167,6 @@ def test_talker_forward_dummy_emits_zero_codec_frames() -> None:
     assert isinstance(out, OmniOutput)
     codes = out.multimodal_outputs["codes"]["audio"]
     assert len(codes) == 1
-    # One row per codec frame so the full-payload accumulator can concatenate
-    # steps along dim 0 instead of treating each frame as a scalar.
     assert codes[0].shape == (1, _Q)
     assert codes[0].eq(0).all()
 
@@ -185,18 +184,22 @@ def test_talker_compute_logits_marks_eos_on_last_chunk_only() -> None:
     assert logits[0, 1] == pytest.approx(1e6)
     assert logits[0, 2] == pytest.approx(-1e9)
     assert logits[1, 2] == pytest.approx(1e6)
-    assert logits[1, 1] < 0
+    assert logits.argmax(dim=-1).tolist() == [1, 2]
+    assert MISO_TTS_PIPELINE.stages[0].sampling_constraints["stop_token_ids"] == [2]
 
 
-def test_talker_step_stops_on_all_zero_frame() -> None:
+@pytest.mark.parametrize("eos", [False, True])
+def test_talker_step_emits_one_codec_row(eos: bool) -> None:
     talker = object.__new__(MisoTTSTalkerForConditionalGeneration)
     torch.nn.Module.__init__(talker)
+
+    codes = torch.zeros(1, _Q, dtype=torch.long) if eos else torch.arange(_Q).unsqueeze(0)
 
     class _Model:
         config = SimpleNamespace(audio_num_codebooks=_Q)
 
         def generate_frame(self, *_args, **_kwargs) -> torch.Tensor:
-            return torch.zeros(1, _Q, dtype=torch.long)
+            return codes
 
     talker._model = _Model()
     sess = talker_module._Session(
@@ -208,9 +211,8 @@ def test_talker_step_stops_on_all_zero_frame() -> None:
         topk=50,
     )
     frame, done = talker._step(sess)
-    assert done is True
-    assert frame.shape == (1, _Q)
-    assert frame.eq(0).all()
+    assert done is eos
+    assert torch.equal(frame, codes)
     assert sess.frames_left == 9
 
 
@@ -263,19 +265,80 @@ class _FakeMimi:
 
     def decode(self, codes: torch.Tensor) -> torch.Tensor:
         # 4 samples per frame, each carrying that frame's codebook-0 value.
+        self.codes = codes
         return codes[:, :1, :].repeat_interleave(4, dim=-1).float()
 
 
-def test_mimi_forward_splits_batch_and_trims_left_context() -> None:
+@pytest.fixture
+def mimi_decoder() -> MisoTTSMimiDecoder:
     decoder = object.__new__(MisoTTSMimiDecoder)
     torch.nn.Module.__init__(decoder)
     decoder._mimi = _FakeMimi()
     decoder._device = torch.device("cpu")
     decoder._sample_rate = 24000
+    return decoder
 
+
+def test_mimi_receives_all_frames_from_non_streaming_connector(mimi_decoder: MisoTTSMimiDecoder) -> None:
+    import time
+    import uuid
+    from contextlib import closing
+
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
+    from vllm_omni.core.sched.output import OmniChunkRecvHandle
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
+
+    path = get_deploy_config_path("miso_tts.yaml")
+    deploy = load_deploy_config(path)
+    deploy.async_chunk = False
+    stages = merge_pipeline_deploy(MISO_TTS_PIPELINE, deploy)
+    transfer = load_omni_transfer_config_for_model("miso_tts", path, deployment_scope=uuid.uuid4().hex)
+
+    def plane(stage_id: int) -> OmniRunnerDataPlane:
+        args = stages[stage_id].to_omegaconf().engine_args
+        connector = get_stage_connector_spec(transfer, stage_id, async_chunk=False)
+        model = SimpleNamespace(**args, stage_id=stage_id, stage_connector_config=connector)
+        return OmniRunnerDataPlane(SimpleNamespace(model_config=model), model)
+
+    rid = uuid.uuid4().hex
+    request = SimpleNamespace(req_id=rid, external_req_id=rid, prompt_token_ids=[1])
+    rows = [torch.arange(_Q), torch.arange(_Q) + 100]
+    with closing(plane(1)) as receiver, closing(plane(0)) as sender:
+        receiver.register_receivers([OmniChunkRecvHandle(request_id=rid, external_req_id=rid)])
+        receiver.register_request(request)
+        sender.register_request(request)
+        for row in rows:
+            sender.complete_outputs(
+                req_ids=[rid], inter_stage_outputs=[{"codes.audio": row.unsqueeze(0)}], sampled_token_ids=[[1]]
+            )
+        sender.request_terminal({rid})
+        deadline = time.monotonic() + 5
+        while not receiver.recv_full_payload_inputs(scheduler_output=None):
+            assert time.monotonic() < deadline, "Mimi did not receive the full codec payload"
+            time.sleep(0.005)
+        payload = receiver.pop_local_stage_payload(rid)
+        assert payload is not None
+        buffer = OmniIntermediateBuffer(max_num_reqs=1)
+        buffer.update(0, payload)
+
+    handoff = resolve_obj_by_qualname(stages[1].custom_process_input_func)
+    (prompt,) = handoff([SimpleNamespace(finished=True)])
+    mimi_decoder.forward(
+        input_ids=torch.tensor(prompt["prompt_token_ids"]), runtime_additional_information=buffer.buffers
+    )
+    assert mimi_decoder._mimi.codes.shape == (1, _Q, len(rows))
+    assert torch.equal(mimi_decoder._mimi.codes.flatten(), torch.stack(rows).T.contiguous().flatten())
+
+
+def test_mimi_forward_splits_batch_and_trims_left_context(mimi_decoder: MisoTTSMimiDecoder) -> None:
     req_a = torch.tensor([[1] * _Q, [2] * _Q, [3] * _Q], dtype=torch.long).transpose(0, 1).reshape(-1)
     req_b = torch.tensor([[7] * _Q], dtype=torch.long).reshape(-1)
-    out = decoder.forward(
+    out = mimi_decoder.forward(
         input_ids=torch.cat([req_a, req_b]),
         runtime_additional_information=[{"meta": {"left_context_size": 1}}, {}],
         seq_token_counts=[req_a.numel(), req_b.numel()],

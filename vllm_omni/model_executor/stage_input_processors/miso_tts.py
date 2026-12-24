@@ -156,17 +156,10 @@ def talker2mimi_async_chunk(
     request_id = request.external_req_id
     finished = bool(is_finished or request.is_finished())
 
-    # Check if talker signaled done via multimodal_output
     if isinstance(multimodal_output, dict):
         frame = _extract_last_frame(multimodal_output)
         if frame is not None:
             transfer_manager.code_prompt_token_ids[request_id].append(frame.cpu().tolist())
-        # Check done flag from talker
-        done_flags = multimodal_output.get("done")
-        if isinstance(done_flags, (list, tuple)) and len(done_flags) > 0:
-            finished = finished or bool(done_flags[0])
-        elif isinstance(done_flags, torch.Tensor):
-            finished = finished or bool(done_flags.item())
 
     connector = getattr(transfer_manager, "connector", None)
     raw_cfg = getattr(connector, "config", {}) or {}
@@ -227,11 +220,8 @@ def talker2mimi_full_payload(
     pooled_frames = _extract_full_frames(pooling_output)
     accumulated = transfer_manager.code_prompt_token_ids.get(rid, [])
     if pooled_frames is not None and len(pooled_frames) >= len(accumulated):
-        # ``--no-async-chunk`` calls this once with the whole sequence in
-        # ``pooling_output`` and never appends per-step frames.
         code_tensor = pooled_frames.transpose(0, 1).reshape(-1)
     elif accumulated:
-        # Codebook-major flat [Q*T], matching _frames_from_runtime_info in the Mimi stage.
         code_tensor = torch.tensor(accumulated, dtype=torch.long).transpose(0, 1).reshape(-1)
     else:
         return OmniPayloadStruct(

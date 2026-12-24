@@ -7,6 +7,20 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.stage_config import load_deploy_config, merge_pipeline_deploy
+from vllm_omni.core.sched.omni_scheduling_coordinator import (
+    uses_full_payload_input_coordinator,
+    uses_native_mrv2_data_plane,
+)
+from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
+    _OmniConnectorPayloadTransportMixin,
+)
+from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime import (
+    should_accumulate_full_payload_output,
+)
+from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerde
+from vllm_omni.model_executor.models.miso_tts.pipeline import MISO_TTS_PIPELINE
 from vllm_omni.model_executor.stage_input_processors.miso_tts import (
     _MISO_NUM_CODEBOOKS,
     talker2mimi,
@@ -98,7 +112,7 @@ def test_async_chunk_emits_codebook_major_tensor() -> None:
     assert payload is not None
     audio = payload.codes.audio
     assert len(audio) == _Q * 2
-    # Layout: for each codebook q, all frames f 鈥?window[f][q]
+    # Layout: for each codebook q, all frames f — window[f][q]
     assert audio[0].item() == f0[0]
     assert audio[1].item() == f1[0]
     assert audio[2].item() == f0[1]
@@ -142,25 +156,60 @@ def test_full_payload_flushes_accumulated_frames_on_finish() -> None:
     assert tm.code_prompt_token_ids[rid] == []
 
 
-def test_full_payload_reads_unaccumulated_frames_on_finish() -> None:
-    """--no-async-chunk calls the builder once with the whole sequence in pooling_output."""
+@pytest.mark.parametrize("async_chunk", [False, True], ids=["full-payload", "default-streaming"])
+def test_deployed_miso_delivers_all_codes_to_mimi(async_chunk: bool) -> None:
+    deploy = load_deploy_config(get_deploy_config_path("miso_tts.yaml"))
+    if not async_chunk:
+        deploy.async_chunk = False
+    stages = merge_pipeline_deploy(MISO_TTS_PIPELINE, deploy)
+    talker, mimi = (stage.to_omegaconf() for stage in stages)
+    assert talker.output_connectors.to_stage_1 == mimi.input_connectors.from_stage_0
+    assert talker.engine_args.async_chunk is mimi.engine_args.async_chunk is async_chunk
+    if not async_chunk:
+        assert all(uses_native_mrv2_data_plane(stage.engine_args) for stage in (talker, mimi))
+    receiver = SimpleNamespace(stage_id=mimi.stage_id, **mimi.engine_args)
+    assert uses_full_payload_input_coordinator(receiver) is not async_chunk
+
+    transport = _OmniConnectorPayloadTransportMixin()
+    _, builder = transport._load_custom_func(talker.engine_args)
+    assert builder is (talker2mimi_async_chunk if async_chunk else talker2mimi_full_payload)
+    assert should_accumulate_full_payload_output(talker.engine_args, builder) is not async_chunk
+    rows = [torch.arange(_Q), torch.arange(_Q) + 100]
     tm = _tm()
-    rid = "req-no-async"
-    frames = torch.tensor([_FRAME, [x + 100 for x in _FRAME]], dtype=torch.long)
-    payload = talker2mimi_full_payload(
-        transfer_manager=tm,
-        pooling_output={"codes.audio": frames},
-        request=_req(rid, finished=True),
-        is_finished=True,
-    )
+    tm.connector.config = deploy.connectors[talker.output_connectors.to_stage_1]
+    req = _req("miso", finished=False)
+    if async_chunk:
+        for row in rows:
+            assert builder(tm, {"codes": {"audio": row.unsqueeze(0)}}, req) is None
+        payload = builder(tm, None, req, is_finished=True)
+    else:
+        transport._pending_full_payload_send = {}
+        for row in rows:
+            transport.accumulate_full_payload_output("miso", {"codes.audio": row.unsqueeze(0)}, req)
+        full, req = transport._materialize_full_payload_entry(transport._pending_full_payload_send["miso"])
+        payload = builder(tm, full, req, is_finished=True)
+
     assert payload is not None
-    audio = payload.codes.audio
-    assert len(audio) == _Q * 2
-    # Codebook-major: frame 0's codebook q sits next to frame 1's codebook q.
-    assert audio[0].item() == _FRAME[0]
-    assert audio[1].item() == _FRAME[0] + 100
-    assert audio[_Q * 2 - 2].item() == _FRAME[-1]
-    assert payload.meta.finished.item() is True
+    serde = OmniSerde()
+    received = serde.deserialize(serde.serialize(payload))
+    assert received["meta"]["finished"].item()
+    assert torch.equal(received["codes"]["audio"], torch.stack(rows).T.contiguous().flatten())
+
+
+@pytest.mark.parametrize("final_rows", [1, 2, 3], ids=["shorter", "equal", "longer"])
+def test_full_payload_prefers_terminal_codes_unless_cache_is_longer(final_rows: int) -> None:
+    tm = _tm()
+    rid = "miso-final"
+    cached = torch.stack([torch.arange(_Q), torch.arange(_Q) + 100])
+    terminal = torch.arange(final_rows * _Q).reshape(final_rows, _Q) + 200
+    tm.code_prompt_token_ids[rid] = cached.tolist()
+
+    payload = talker2mimi_full_payload(tm, {"codes.audio": terminal}, _req(rid, finished=True), is_finished=True)
+
+    assert payload is not None
+    expected = cached if final_rows == 1 else terminal
+    assert torch.equal(payload.codes.audio, expected.T.contiguous().flatten())
+    assert payload.meta.finished.item()
     assert tm.code_prompt_token_ids[rid] == []
 
 
@@ -176,26 +225,6 @@ def test_full_payload_reads_nested_frames_on_finish() -> None:
     )
     assert payload is not None
     assert payload.codes.audio.tolist() == _FRAME
-
-
-def test_full_payload_receives_accumulated_step_rows() -> None:
-    """The talker emits [1, Q] per step; the full-payload accumulator cats rows to [T, Q]."""
-    tm = _tm()
-    rid = "req-accumulated"
-    rows = [torch.tensor([_FRAME]), torch.tensor([[x + 100 for x in _FRAME]])]
-    pooled = torch.cat(rows, dim=0)
-    payload = talker2mimi_full_payload(
-        transfer_manager=tm,
-        pooling_output={"codes.audio": pooled},
-        request=_req(rid, finished=True),
-        is_finished=True,
-    )
-    assert payload is not None
-    audio = payload.codes.audio
-    assert len(audio) == _Q * 2
-    assert audio[0].item() == _FRAME[0]
-    assert audio[1].item() == _FRAME[0] + 100
-    assert audio[_Q * 2 - 2].item() == _FRAME[-1]
 
 
 def test_async_chunk_windows_cover_every_frame_once() -> None:
@@ -230,6 +259,8 @@ def test_async_chunk_finish_without_pending_frames_sends_eof_only() -> None:
         multimodal_output={"done": [True]},
         request=_req(rid, finished=False),
     )
+    assert payload is None
+    payload = talker2mimi_async_chunk(tm, None, _req(rid, finished=True))
     assert payload is not None
     assert payload.codes.audio.tolist() == []
     assert payload.meta.finished.item() is True
