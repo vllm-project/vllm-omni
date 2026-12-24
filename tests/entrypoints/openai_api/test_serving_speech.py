@@ -6436,6 +6436,29 @@ class TestCosyVoice3Serving:
             "instruct2": True,
         }
 
+    @pytest.mark.parametrize(
+        ("instructions", "prompt_text"),
+        [
+            ("   ", "You are a helpful assistant.<|endofprompt|>Stored transcript"),
+            ("Speak slowly", "You are a helpful assistant. Speak slowly<|endofprompt|>"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_cosyvoice3_uploaded_voice_prompt(self, cosyvoice3_server, mocker, instructions, prompt_text):
+        server = cosyvoice3_server
+        mocker.patch.object(server, "_refresh_uploaded_speakers")
+        server.uploaded_speakers["alice"] = {"ref_text": "Stored transcript", "created_at": 81}
+        mocker.patch.object(server, "_get_uploaded_audio_data", return_value="data:audio/wav;base64,abc")
+        server._resolve_ref_audio_array = mocker.AsyncMock(return_value=([0.0], 24000, "key"))
+        request = OpenAICreateSpeechRequest(input="Hello", voice="alice", instructions=instructions)
+
+        assert server._validate_tts_request(request) is None
+        prepared = await server._adapter.build(request, [], has_inline_ref_audio=False)
+        kwargs = prepared.prompt["mm_processor_kwargs"]
+        assert kwargs["voice_name"] == "alice"
+        assert kwargs["prompt_text"] == prompt_text
+        assert kwargs.get("instruct2", False) is bool(instructions.strip())
+
     @pytest.mark.parametrize("instructions", ["a" * 201, "bad<|endofprompt|>transcript", "<|endofprompt|>"])
     def test_validate_cosyvoice3_invalid_instructions(self, cosyvoice3_server, instructions):
         request = OpenAICreateSpeechRequest(
