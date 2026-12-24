@@ -26,8 +26,6 @@ __all__ = [
 ]
 
 
-# Older external models still implement versioned hooks. Keep the fallback
-# here so model authors and runners use a single spelling for each capability.
 _LEGACY_MODEL_ATTRIBUTES = {
     "create_custom_sampler": "mrv2_custom_sampler",
     "create_model_state": "create_mrv2_model_state",
@@ -49,9 +47,10 @@ _MISSING = object()
 def get_model_capability(model: object, name: str) -> Any:
     """Prefer the canonical attribute, including an explicit False or None."""
     value = getattr(model, name, _MISSING)
-    if value is _MISSING:
-        return getattr(model, _LEGACY_MODEL_ATTRIBUTES[name], None)
-    return value
+    if value is not _MISSING:
+        return value
+    legacy = _LEGACY_MODEL_ATTRIBUTES.get(name)
+    return getattr(model, legacy, None) if legacy else None
 
 
 @runtime_checkable
@@ -101,7 +100,6 @@ class SupportsKStepDecode(SupportsMultiFrameDecode, Protocol):
     def flush_cuda_kstep_feedback(self) -> None: ...
 
 
-# Compatibility for models importing the original public protocol.
 SupportsMRv2MultiFrameDecode = SupportsKStepDecode
 
 

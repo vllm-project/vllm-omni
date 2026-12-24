@@ -210,6 +210,5 @@ def stage_prefix_cache_config(
     )
 
 
-# Preserve imports for external runners using the previous public names.
 MRv2FullAttentionGroupView = BlockLedgerGroupView
 check_mrv2_prefix_cache_layout = check_prefix_cache_layout

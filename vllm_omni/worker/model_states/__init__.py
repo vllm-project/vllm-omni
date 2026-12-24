@@ -69,7 +69,6 @@ def init_omni_model_state(
     if factory is not None:
         return factory(vllm_config, encoder_cache, device)
     model_config = getattr(vllm_config, "model_config", None)
-    # get_model_state_cls and create_model_state already name the state.
     # Drama 3's factory returns NPUFishOmniModelState on NPU; replacing it with
     # the generic hybrid state drops Ascend attention metadata and the NPU
     # runner refuses to start.

@@ -1012,6 +1012,15 @@ class TestStagePipelineConfig:
         )
         assert all("mrv2" not in f.name for f in fields(legacy))
 
+    def test_conflicting_sampler_declarations_are_rejected(self):
+        with pytest.raises(ValueError, match="Conflicting values for unsupported_sampling_params"):
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="ar",
+                unsupported_sampling_params=("logprobs",),
+                mrv2_unsupported_sampling_params=("min_p",),
+            )
+
     def test_frozen(self):
         s = StagePipelineConfig(stage_id=0, model_stage="a")
         with pytest.raises(AttributeError):

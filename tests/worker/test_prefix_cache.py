@@ -69,6 +69,10 @@ def test_output_cache_legacy_opt_in_and_explicit_opt_out():
     class NativeOnlyModel(LegacyModel):
         supports_prefix_cache_outputs = False
 
+    class DisabledModel(LegacyModel):
+        supports_prefix_cache_outputs = None
+
+    assert ModelCachePolicy.for_stage(DisabledModel()).native_kv_cache_only
     assert ModelCachePolicy.for_stage(object()).native_kv_cache_only
     assert ModelCachePolicy.for_stage(LegacyModel()).needs_full_hidden_states
     assert ModelCachePolicy.for_stage(NativeOnlyModel()).native_kv_cache_only

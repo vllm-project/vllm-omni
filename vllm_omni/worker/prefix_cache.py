@@ -19,9 +19,7 @@ import torch
 
 from vllm_omni.core.prefix_cache import stage_prefix_cache_config
 from vllm_omni.core.prefix_cache.group_view import check_prefix_cache_layout
-from vllm_omni.core.prefix_cache.interface import (
-    OmniPrefixCacheUnmatchError,
-)
+from vllm_omni.core.prefix_cache.interface import OmniPrefixCacheUnmatchError
 from vllm_omni.core.prefix_cache.manager import OmniPrefixCacheManager
 from vllm_omni.core.prefix_cache.runner_mixin import PrefixCacheRunnerMixin
 
@@ -226,3 +224,6 @@ class StageOutputPrefixCacheMixin(PrefixCacheRunnerMixin, _RunnerBase):
             return output if finalize is None else finalize(output)
 
         return _finalize
+
+
+MRv2PrefixCacheMixin = StageOutputPrefixCacheMixin

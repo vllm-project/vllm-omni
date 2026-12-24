@@ -306,4 +306,4 @@ def test_the_eos_check_applies_to_mrv2_sampling_only():
         late = model.compute_logits(hidden)
     assert torch.isinf(early[1, CODEC_EOS]) and torch.isinf(early).sum() == 1
     assert not torch.isinf(late).any()
-    assert model._num_output_tokens is None
+    assert model._sampled_frame_counts is None
