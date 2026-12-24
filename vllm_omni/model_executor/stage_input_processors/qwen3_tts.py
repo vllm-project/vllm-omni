@@ -20,6 +20,7 @@ from vllm_omni.data_entry_keys import (
     request_flag_is_set,
     to_dict,
 )
+from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import (
     PRECOMPUTED_TEXT_IDS_KEY,
 )
@@ -100,7 +101,7 @@ def _qwen3_tts_degenerate_finished_payload():
     full-payload deploys: it produces a zero-token Stage-1 request, which the
     generation scheduler placeholder-schedules once and then never collects
     (the ``required_tokens <= 0`` branch only finishes requests through the
-    async-chunk transfer adapter). The request is left parked in ``running``
+    chunk coordinator). The request is left parked in ``running``
     while the base-scheduler fallback schedules it at ``num_new_tokens = -1``,
     which killed the whole stage EngineCore before #5269 and no-ops after it,
     so the request never finishes either way (#5196, #5471).
@@ -187,7 +188,8 @@ def talker2code2wav_async_chunk(
     is_finished: bool = False,
 ) -> OmniPayloadStruct | None:
     request_id = request.external_req_id
-    finished = bool(is_finished or request.is_finished())
+    segment_finished = bool(getattr(request, "is_segment_finished", False))
+    finished = bool(is_finished or request.is_finished() or segment_finished)
     request_payload = getattr(transfer_manager, "request_payload", None)
     if request_payload is None:
         request_payload = {}
@@ -284,13 +286,23 @@ def talker2code2wav_async_chunk(
         )
         initial_chunk_size = chunk_size
     length = len(transfer_manager.code_prompt_token_ids[request_id])
-    emitted_frames = getattr(transfer_manager, "_qwen3_tts_emitted_frames", None)
-    if emitted_frames is None:
-        emitted_frames = {}
-        transfer_manager._qwen3_tts_emitted_frames = emitted_frames
+    get_state = getattr(transfer_manager, "get_processor_request_state", None)
+    if callable(get_state):
+        emitted_frames = get_state("_qwen3_tts_emitted_frames")
+    else:
+        emitted_frames = getattr(transfer_manager, "_qwen3_tts_emitted_frames", None)
+        if emitted_frames is None:
+            emitted_frames = {}
+            transfer_manager._qwen3_tts_emitted_frames = emitted_frames
+
+    def _finish_empty() -> OmniPayloadStruct:
+        if segment_finished:
+            emitted_frames.pop(request_id, None)
+        return _empty_finished_async_chunk(request_id, request)
+
     if request_id in emitted_frames and length <= emitted_frames[request_id]:
         if finished:
-            return _empty_finished_async_chunk(request_id, request)
+            return _finish_empty()
         return None
 
     # Full-utterance Code2Wav is gated by ``full_utterance_decode`` (explicit
@@ -304,7 +316,7 @@ def talker2code2wav_async_chunk(
 
     if length <= 0:
         if finished:
-            return _empty_finished_async_chunk(request_id, request)
+            return _finish_empty()
         return None
 
     if full_utterance_decode is True:
@@ -365,7 +377,7 @@ def talker2code2wav_async_chunk(
                 return None
             if context_length == 0:
                 ctrl.log_summary(request_id)
-                return _empty_finished_async_chunk(request_id, request)
+                return _finish_empty()
 
     elif ramp is not None:
         chunk_index = transfer_manager.ramp_chunk_count.get(request_id, 0)
@@ -374,7 +386,7 @@ def talker2code2wav_async_chunk(
         if not emit:
             return None
         if context_length == 0:
-            return _empty_finished_async_chunk(request_id, request)
+            return _finish_empty()
     else:
         first_chunk = request_id not in emitted_frames
         use_first_chunk = initial_chunk_size > 0 and initial_chunk_size < chunk_size
@@ -440,9 +452,6 @@ def talker2code2wav_async_chunk(
             ref_context = ref_context[-ref_code_context_frames:]
         ref_context_size = int(ref_context.shape[0]) if ref_context.ndim > 1 else 0
         if ref_context_size > 0:
-            # Transport chunk IDs span segments. The adapter clears this watermark
-            # in OmniChunkTransferAdapter._send_single_request_for_generation
-            # when is_segment_finished is set, so the next segment re-sends reference.
             if request_id not in emitted_frames:
                 ref_context_request_id = request_id
                 ref_frames = list(ref_context.to(device="cpu").unbind(0))
@@ -478,7 +487,10 @@ def talker2code2wav_async_chunk(
         meta.request_text_tokens = request_text_tokens
     _stamp_finish_on_next_stop(meta, request, finished=finished)
 
-    emitted_frames[request_id] = length
+    if segment_finished:
+        emitted_frames.pop(request_id, None)
+    else:
+        emitted_frames[request_id] = length
     return OmniPayloadStruct(
         codes=CodesStruct(audio=code_predictor_codes),
         meta=meta,
@@ -519,7 +531,7 @@ def talker2code2wav_async_chunk_batch(
     pooling_outputs: list[OmniPayload | dict[str, Any] | None],
     requests: list[Any],
     is_finished: list[bool],
-) -> list[OmniPayloadStruct | None]:
+) -> list[OmniPayloadStruct | OmniClientError | None]:
     """Build one Talker model-step worth of Code2Wav payloads.
 
     MRv2 invokes this hook from its ordered native output worker. Codec frames
@@ -559,18 +571,21 @@ def talker2code2wav_async_chunk_batch(
         else:
             request_payload[request_id] = value.contiguous()
 
-    payloads: list[OmniPayloadStruct | None] = []
+    payloads: list[OmniPayloadStruct | OmniClientError | None] = []
     for request, finished, pooling_output in zip(requests, is_finished, pooling_outputs):
-        payloads.append(
-            talker2code2wav_async_chunk(
-                transfer_manager=transfer_manager,
-                multimodal_output={"meta": pooling_output.get("meta", {})}
-                if isinstance(pooling_output, Mapping)
-                else {},
-                request=request,
-                is_finished=finished,
+        try:
+            payloads.append(
+                talker2code2wav_async_chunk(
+                    transfer_manager=transfer_manager,
+                    multimodal_output={"meta": pooling_output.get("meta", {})}
+                    if isinstance(pooling_output, Mapping)
+                    else {},
+                    request=request,
+                    is_finished=finished,
+                )
             )
-        )
+        except OmniClientError as exc:
+            payloads.append(exc)
     return payloads
 
 

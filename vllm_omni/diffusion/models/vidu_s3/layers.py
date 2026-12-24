@@ -13,6 +13,8 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention.layer import Attention
+
 from .kernels.fused import swiglu
 from .kernels.gemm import (
     expand_w4a8_weight,
@@ -54,16 +56,57 @@ def precompute_adaln(
     return precompute_device
 
 
-def vidu_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
-    """Unmasked, noncausal attention on [batch, head, token, channel] tensors."""
-    if query.device.type == "npu":
-        from vllm_omni.platforms.npu.models import vidu_s3
+def build_vidu_attention(num_heads: int, head_dim: int, *, role: str) -> Attention:
+    """Construct the shared diffusion Attention layer."""
+    return Attention(
+        num_heads,
+        head_dim,
+        causal=False,
+        softmax_scale=head_dim**-0.5,
+        qkv_layout="BSND",
+        role=role,
+        role_category="self",
+        skip_sequence_parallel=True,
+    )
 
-        return vidu_s3.fused_attention_bnsd(query, key, value)
-    return F.scaled_dot_product_attention(query, key, value)
+
+def enable_fp8_linear(model: nn.Module) -> None:
+    """Convert every quantized ``Int8Linear`` layer in *model* to per-channel W8A8 FP8."""
+    for module in model.modules():
+        if isinstance(module, Int8Linear):
+            module.enable_fp8_linear()
+
+
+def enable_sm90_int8(model: nn.Module, device: torch.device) -> bool:
+    """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on ``Int8Linear`` layers."""
+    from .kernels.int8_sm90 import prepare_sm90_module
+
+    if prepare_sm90_module(device) is None:
+        return False
+    for module in model.modules():
+        if isinstance(module, Int8Linear):
+            module.enable_sm90_int8()
+    return True
 
 
 class ViduS3BackboneBlock(nn.Module):
+    x_adamod: AdaLN | None
+    c_adamod: AdaLN | None
+    a_adamod: AdaLN | None
+
+    def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
+        assert self.x_adamod is not None and self.c_adamod is not None
+        self.register_buffer(
+            "x_modulation",
+            torch.stack([torch.cat(self.x_adamod(time), dim=0) for time in embeddings]),
+            persistent=False,
+        )
+        self.register_buffer("c_modulation", torch.cat(self.c_adamod(embeddings[0]), dim=0), persistent=False)
+        if self.a_adamod is not None:
+            self.register_buffer("a_modulation", torch.cat(self.a_adamod(embeddings[0]), dim=0), persistent=False)
+            self.a_adamod = None
+        self.x_adamod = self.c_adamod = None
+
     def forward(self, operation, *args, **kwargs):
         return operation(*args, **kwargs)
 
@@ -228,6 +271,32 @@ class RMSNorm(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         weight = self.weight.float() if self.weight is not None else None
         return F.rms_norm(x.float(), (x.shape[-1],), weight, eps=1e-6).to(x.dtype)
+
+
+class FinalLayer(nn.Module):
+    def __init__(
+        self,
+        hidden: int,
+        video_channels: int,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        norm: nn.Module | None = None,
+    ):
+        super().__init__()
+        self.adaln_modulation = nn.Sequential(nn.SiLU(), nn.Linear(hidden, hidden, dtype=dtype))
+        self.linear = nn.Linear(hidden, video_channels, dtype=dtype)
+        self.norm = RMSNorm(hidden, affine=False) if norm is None else norm
+
+    def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:
+        self.register_buffer(
+            "scale",
+            torch.cat([1 + self.adaln_modulation(time) for time in embeddings]),
+            persistent=False,
+        )
+        self.adaln_modulation = None
+
+    def forward(self, video: Tensor, step: int) -> Tensor:
+        return self.linear(self.norm(video) * self.scale[step])
 
 
 class Int8Linear(nn.Module):
