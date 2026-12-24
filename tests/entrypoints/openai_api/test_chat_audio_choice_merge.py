@@ -42,7 +42,9 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish_reason", ["stop", "length"])
 @pytest.mark.parametrize(
-    "modalities", [("audio", "text"), ("text", "audio"), ("text",)], ids=["audio-first", "audio-last", "missing-audio"]
+    "modalities",
+    [("audio", "text"), ("text", "audio"), ("text",), ("text", "audio", "audio")],
+    ids=["audio-first", "audio-last", "missing-audio", "repeated-audio-terminal"],
 )
 async def test_stream_preserves_text_termination_until_last_modality(mocker, finish_reason, modalities):
     serving = build_serving_chat()

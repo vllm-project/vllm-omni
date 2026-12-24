@@ -4,6 +4,7 @@
 import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
 from fastapi import Request
@@ -46,6 +47,34 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+@dataclass
+class _ChoiceProgress:
+    """Emit one terminal reason per choice, after all requested modalities finish."""
+
+    finished: set[str] = field(default_factory=set)
+    text_reason: str | None = None
+    emitted: bool = False
+
+    def finish(self, modality: str, reason: str | None, requested: set[str]) -> str | None:
+        if reason is None or self.emitted:
+            return None
+        self.finished.add(modality)
+        if modality == "text":
+            self.text_reason = reason
+        if self.finished != requested:
+            return None
+        self.emitted = True
+        if self.text_reason == "length" or (self.text_reason == "tool_calls" and reason == "stop"):
+            return self.text_reason
+        return reason
+
+    def fallback(self) -> str | None:
+        if not self.finished or self.emitted:
+            return None
+        self.emitted = True
+        return self.text_reason if self.text_reason in ("length", "tool_calls") else "stop"
+
+
 async def stream_chat_completion(
     serving: "OmniOpenAIServingChat",
     request: ChatCompletionRequest,
@@ -61,22 +90,17 @@ async def stream_chat_completion(
 ) -> AsyncGenerator[str, None]:
     created_time = int(time.time())
     chunk_object_type: Final = "chat.completion.chunk"
-    first_iteration_dict = {}
     assert hasattr(request, "modalities") and request.modalities is not None, (
         "Streaming request must specify output modalities"
     )
-    for modality in request.modalities:
-        first_iteration_dict[modality] = True
+    requested = set(request.modalities)
+    first_text = True
 
     # Send response for each token for each request.n (index)
     num_choices = 1 if request.n is None else request.n
     previous_num_tokens = [0] * num_choices
-    finish_reason_sent = [False] * num_choices
-    modality_finished: list[set[str]] = [set() for _ in range(num_choices)]
-    modality_seen: list[set[str]] = [set() for _ in range(num_choices)]
-    stop_reason_emitted: list[bool] = [False] * num_choices
+    progress = [_ChoiceProgress() for _ in range(num_choices)]
     wav_header_sent: set[int] = set()
-    text_finish_reason: list[str | None] = [None] * num_choices
     num_prompt_tokens = 0
     num_cached_tokens = None
     num_cache_creation_tokens = None
@@ -144,16 +168,9 @@ async def stream_chat_completion(
         async for omni_res in result_generator:
             final_output_type = omni_res.final_output_type
             res = omni_res
-            if final_output_type not in first_iteration_dict:
+            if final_output_type not in requested:
                 logger.warning(f"final output type: {final_output_type} is not needed by the request")
                 continue
-
-            # Track which modalities have actually appeared in the stream.
-            # This is used to determine when all *produced* modalities have
-            # finished, which may be a subset of request.modalities when the
-            # engine does not produce every requested modality.
-            for output in res.outputs:
-                modality_seen[output.index].add(final_output_type)
 
             if omni_res.metrics:
                 last_metrics = omni_res.metrics
@@ -168,7 +185,7 @@ async def stream_chat_completion(
             # We need to do it here, because if there are exceptions in
             # the result_generator, it needs to be sent as the FIRST
             # response (by the try...catch).
-            if first_iteration_dict[final_output_type] and final_output_type == "text":
+            if first_text and final_output_type == "text":
                 # NOTE: prompt token IDs / cached tokens are based on the first iteration
                 # of the stage that producing text output for consistency for current
                 # non-stream behaviors.
@@ -247,14 +264,14 @@ async def stream_chat_completion(
 
                             data = chunk.model_dump_json(exclude_unset=True)
                             yield f"data: {data}\n\n"
-                first_iteration_dict[final_output_type] = False
+                first_text = False
 
             if final_output_type == "text":
                 for output in res.outputs:
                     i = output.index
                     tool_parser = tool_parsers[i]
 
-                    if finish_reason_sent[i]:
+                    if "text" in progress[i].finished:
                         continue
 
                     if request.logprobs:
@@ -729,27 +746,14 @@ async def stream_chat_completion(
                             request,
                             tool_calls_made,
                         )
-                        text_finish_reason[i] = finish_reason_
-                        # Only emit finish_reason on the last modality to
-                        # comply with OpenAI streaming spec: exactly one
-                        # chunk per choice carries a terminal finish_reason.
-                        modality_finished[i].add("text")
-                        if modality_seen[i] < set(request.modalities) or not all(
-                            m in modality_finished[i] for m in modality_seen[i]
-                        ):
-                            finish_reason_ = None
-                        else:
-                            stop_reason_emitted[i] = True
                         choice_data = ChatCompletionResponseStreamChoice(
                             index=i,
                             delta=delta_message,
                             logprobs=logprobs,
-                            finish_reason=finish_reason_,
+                            finish_reason=progress[i].finish("text", finish_reason_, requested),
                             stop_reason=output.stop_reason,
                             token_ids=(as_list(output.token_ids) if request.return_token_ids else None),
                         )
-
-                        finish_reason_sent[i] = True
 
                     choice_data = maybe_filter_parallel_tool_calls(choice_data, request)
                     chunk = OmniChatCompletionStreamResponse(
@@ -832,24 +836,8 @@ async def stream_chat_completion(
                     )
                     continue
                 wav_header_sent.update(header_emitted_indices)
-                # Only emit finish_reason on the last modality to
-                # comply with OpenAI streaming spec.
                 for choice in choices_data:
-                    if choice.finish_reason is not None:
-                        modality_finished[choice.index].add("audio")
-                    if modality_seen[choice.index] < set(request.modalities) or not all(
-                        m in modality_finished[choice.index] for m in modality_seen[choice.index]
-                    ):
-                        choice.finish_reason = None
-                    else:
-                        stop_reason_emitted[choice.index] = True
-                        if text_finish_reason[choice.index] == "length":
-                            choice.finish_reason = "length"
-                        elif text_finish_reason[choice.index] == "tool_calls" and choice.finish_reason in (
-                            None,
-                            "stop",
-                        ):
-                            choice.finish_reason = "tool_calls"
+                    choice.finish_reason = progress[choice.index].finish("audio", choice.finish_reason, requested)
                 # Record per-chunk PCM byte count + arrival timestamp for
                 # audio_underrun_s / audio_continuity_ok_total at finalize.
                 if req_state is not None and req_state.request_arrival_ts > 0 and chunk_bytes > 0:
@@ -886,23 +874,9 @@ async def stream_chat_completion(
                         index=choice.index,
                         delta=delta,
                         logprobs=None,
-                        finish_reason=choice.finish_reason,
+                        finish_reason=progress[choice.index].finish("image", choice.finish_reason, requested),
                         stop_reason=choice.stop_reason,
                     )
-                    if stream_choice.finish_reason is not None:
-                        modality_finished[stream_choice.index].add("image")
-                    if modality_seen[stream_choice.index] < set(request.modalities) or not all(
-                        m in modality_finished[stream_choice.index] for m in modality_seen[stream_choice.index]
-                    ):
-                        stream_choice.finish_reason = None
-                    else:
-                        stop_reason_emitted[stream_choice.index] = True
-                        if text_finish_reason[stream_choice.index] == "length":
-                            stream_choice.finish_reason = "length"
-                        elif text_finish_reason[
-                            stream_choice.index
-                        ] == "tool_calls" and stream_choice.finish_reason in (None, "stop"):
-                            stream_choice.finish_reason = "tool_calls"
                     choices_data.append(stream_choice)
                 chunk = OmniChatCompletionStreamResponse(
                     id=request_id,
@@ -923,17 +897,13 @@ async def stream_chat_completion(
                 logger.warning(f"Unsupported streaming final output type: {final_output_type}")
                 continue
 
-        # Fallback: if a choice had modalities finish but no terminal finish_reason
-        # was emitted (e.g. request.modalities included a modality the engine
-        # never produced), emit a final stop chunk for that choice.
-        for i in range(num_choices):
-            if modality_finished[i] and not stop_reason_emitted[i]:
+        # The engine may omit a requested modality.
+        for i, state in enumerate(progress):
+            if reason := state.fallback():
                 stop_choice = ChatCompletionResponseStreamChoice(
                     index=i,
                     delta=DeltaMessage(),
-                    finish_reason=(
-                        text_finish_reason[i] if text_finish_reason[i] in ("length", "tool_calls") else "stop"
-                    ),
+                    finish_reason=reason,
                 )
                 stop_chunk = OmniChatCompletionStreamResponse(
                     id=request_id,
