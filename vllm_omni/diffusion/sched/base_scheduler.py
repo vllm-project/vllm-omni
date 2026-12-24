@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import fields
+from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -55,6 +56,9 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import absorb_attention_schedule_extra_args
 from vllm_omni.lora.utils import build_lora_batch_key
 
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
+
 logger = init_logger(__name__)
 
 BatchSamplingParamsKey = StepBatchSamplingParamsKey | RequestBatchSamplingParamsKey
@@ -92,7 +96,7 @@ class BaseScheduler(ABC):
         self.max_num_running_reqs: int = 1
         self._prefetch_enabled: bool = False
         self._diffusion_kv_manager: DiffusionKVCacheManager | None = None
-        self._kv_connector = None
+        self._kv_connector: KVConnectorBase_V1 | None = None
         self._kv_transfer_request_ids: set[str] = set()
         self._kv_finished_request_ids: set[str] = set()
         self._kv_loading_request_ids: set[str] = set()
@@ -171,7 +175,7 @@ class BaseScheduler(ABC):
         self._reset_scheduler_state()
 
     @property
-    def kv_connector(self):
+    def kv_connector(self) -> KVConnectorBase_V1 | None:
         """Upstream vLLM Scheduler-role connector, when configured."""
 
         return self._kv_connector
@@ -188,6 +192,7 @@ class BaseScheduler(ABC):
                     normalize_shift(value, name=name)
                 except ValueError as exc:
                     raise OmniClientError(str(exc)) from exc
+        assert self.od_config is not None
         try:
             # A schedule written into extra_args after construction reaches here unabsorbed on the
             # inline stage client, whose clone() does not re-run __post_init__; the subprocess client
@@ -361,6 +366,7 @@ class BaseScheduler(ABC):
             self._try_native_prefetch()
             prefetch_finished_ids = self._kv_finished_request_ids - scheduler_output.kv_finished_request_ids
             if self._kv_transfer_request_ids or prefetch_finished_ids:
+                assert self._kv_connector is not None
                 scheduler_output.kv_prefetch_connector_metadata = self._kv_connector.build_connector_meta(
                     scheduler_output
                 )
@@ -389,6 +395,8 @@ class BaseScheduler(ABC):
         if state is None or state.is_finished() or not state.diffusion_kv_requests:
             return
         manager = self._diffusion_kv_manager
+        connector = self._kv_connector
+        assert manager is not None and connector is not None
         if manager.has_request(request_id):
             return
         matched_tokens = []
@@ -401,7 +409,7 @@ class BaseScheduler(ABC):
                 or params["num_transfer_tokens"] <= 0
             ):
                 return
-            num_tokens, _ = self._kv_connector.get_num_new_matched_tokens(request, 0)
+            num_tokens, _ = connector.get_num_new_matched_tokens(request, 0)
             if num_tokens is None:
                 return
             matched_tokens.append(num_tokens)
@@ -427,7 +435,7 @@ class BaseScheduler(ABC):
         self._kv_request_generations[request_id] = allocation.allocation_generation
         try:
             transfer_ids = commit_kv_load(
-                self._kv_connector, manager.native_manager, state.diffusion_kv_requests, matched_tokens
+                connector, manager.native_manager, state.diffusion_kv_requests, matched_tokens
             )
         except KVTransferRegistrationError as exc:
             # Rollback may already notify the producer to release its pages.
@@ -692,6 +700,7 @@ class BaseScheduler(ABC):
     def _release_request_kv(self, state: SchedulerRequestState, status: DiffusionRequestStatus) -> None:
         request_id = state.request_id
         if self._kv_connector is not None:
+            assert self._diffusion_kv_manager is not None
             for request in state.diffusion_kv_requests:
                 request.status = (
                     RequestStatus.FINISHED_ABORTED
@@ -813,6 +822,7 @@ class BaseScheduler(ABC):
         self, request: OmniDiffusionRequest
     ) -> StepBatchSamplingParamsKey | RequestBatchSamplingParamsKey | None:  # return type loosened for subclassing
         """Build a step-batch compatibility key from sampling parameters."""
+        assert self.od_config is not None
         sampling = request.sampling_params
         # LoRA identity is optional on sampling params (and on test stubs).
         lora_request = getattr(sampling, "lora_request", None)
