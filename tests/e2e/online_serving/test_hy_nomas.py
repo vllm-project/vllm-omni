@@ -9,7 +9,7 @@ import pytest
 from tests.helpers.assertions import assert_video_valid
 from tests.helpers.mark import hardware_marks
 from tests.helpers.runtime import OmniServer, OmniServerParams, OnlineOmniClient, get_model_prefix
-from tests.model_tests.diffusion.utils import resolve_tiny_model_path
+from tests.model_tests.model_builders.utils import resolve_tiny_model_path
 
 pytestmark = pytest.mark.diffusion
 

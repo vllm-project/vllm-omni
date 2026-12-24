@@ -9,8 +9,10 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tests.model_tests.diffusion import anima_builder, test_common_offline, test_common_online
-from tests.model_tests.diffusion.config_types import DiffusionTasks
+from tests.model_tests import test_common_offline, test_common_online
+from tests.model_tests.config_types import ModelTasks
+from tests.model_tests.model_builders import anima_builder
+from tests.model_tests.task_runners import TASK_RUNNERS
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -20,19 +22,22 @@ def test_common_runners_resolve_native_checkpoint(model_name, tmp_path, monkeypa
     """Both entry points receive the file and class; directory models keep their existing arguments."""
     paths = {model_name: str(tmp_path)}
     subtests = SimpleNamespace(test=lambda **kwargs: nullcontext())
+    runner = MagicMock()
+    monkeypatch.setitem(TASK_RUNNERS, ModelTasks.TEXT_TO_IMAGE, runner)
     build_omni = MagicMock()
+    build_omni.return_value.num_stages = 1
     monkeypatch.setattr(test_common_offline, "build_omni_from_diff_accelerations", build_omni)
-    monkeypatch.setattr(test_common_offline, "run_and_validate_text_to_image_request", MagicMock())
     test_common_offline.test_pipeline_on_supported_tasks(
-        model_name, None, [DiffusionTasks.TEXT_TO_IMAGE], False, False, False, paths, subtests
+        model_name, None, [ModelTasks.TEXT_TO_IMAGE], False, False, False, paths, subtests
     )
     server = MagicMock()
     monkeypatch.setattr(test_common_online, "OmniServer", server)
     monkeypatch.setattr(test_common_online, "OnlineOmniClient", MagicMock())
-    monkeypatch.setattr(test_common_online, "run_and_validate_online_text_to_image_request", MagicMock())
     test_common_online.test_online_on_supported_tasks(
-        model_name, None, [DiffusionTasks.TEXT_TO_IMAGE], False, False, paths, "core_model", subtests
+        model_name, None, [ModelTasks.TEXT_TO_IMAGE], False, False, paths, "core_model", subtests
     )
+    runner.offline.assert_called_once()
+    runner.online.assert_called_once()
     if model_name == "AnimaPipeline":
         checkpoint = str(tmp_path / anima_builder.CHECKPOINT_FILENAME)
         build_omni.assert_called_once_with(

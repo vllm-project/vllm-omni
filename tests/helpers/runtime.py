@@ -37,7 +37,7 @@ from tests.helpers.media import (
     release_audio_transcriber,
 )
 from tests.helpers.stage_config import load_stage_ids, load_stage_replica_counts, stage_config_path_for_run_level
-from tests.model_tests.diffusion.utils import resolve_tiny_model_path
+from tests.model_tests.model_builders.utils import resolve_tiny_model_path
 from vllm_omni.config.stage_config import resolve_deploy_yaml
 from vllm_omni.outputs import OmniRequestOutput
 
