@@ -255,6 +255,40 @@ def test_eager_batch_cannot_replace_installed_graphs(graph_runtime):
         adapter.apply_minimax_h3_image_graphs(model, config)
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_eager_tile_batch_syncs_oom_before_gather(monkeypatch, rank):
+    from vllm_omni.diffusion.models.minimax_h3 import image_vae, pipeline_minimax_h3
+
+    model = _model()
+    model._vae_group = object()
+    cpu_group = object()
+    config = _config(npu_vae_tile_batch=4)
+    config.enforce_eager = True
+    monkeypatch.setattr(pipeline_minimax_h3, "_dit_cpu_rank_world", lambda: (cpu_group, rank, 2))
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, rank))
+
+    def decode(batch):
+        assert batch.shape[0] == 4
+        if rank == 0:
+            raise torch.OutOfMemoryError("tile batch")
+        return batch
+
+    def all_reduce(status, op, group):
+        assert group is cpu_group and status.item() == int(rank == 0)
+        status.fill_(1)
+
+    def fail_gather(*args, **kwargs):
+        pytest.fail("tile gather reached after a peer failed")
+
+    monkeypatch.setattr(image_vae.dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", fail_gather)
+    model.vae._decode_tile = decode
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    tiles = [torch.ones(1, 2).as_subclass(_NpuTensor) for _ in range(8)]
+    with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
+        image_vae._run_tiles(tiles, model.vae._decode_tile, model._vae_group, error_group=model.vae.tile_error_group)
+
+
 @pytest.mark.parametrize("batch,streams", [(True, 1), (3, 1), (4, 2)])
 def test_invalid_eager_batch_rejected_before_install(batch, streams):
     model = _model()

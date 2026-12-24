@@ -604,7 +604,7 @@ def _run_tiles(
     mine = tiles if local_only else tiles[rank::world]
     local_stage = (
         sync_stage_errors("MiniMax H3 image VAE tiles", error_group, torch.zeros(1, dtype=torch.int32, device="cpu"))
-        if tile_batch_size > 1 and error_group is not None and world > 1
+        if error_group is not None and world > 1 and (tile_batch_size > 1 or hasattr(fn, "map"))
         else nullcontext()
     )
     with local_stage:

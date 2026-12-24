@@ -107,7 +107,9 @@ batching are approximate and require explicit configuration. Multiple decoder
 streams remain an alternative to batching. With `--enforce-eager`, an explicit
 `npu_vae_tile_batch` above one groups matching decoder tiles without graphs.
 The NPU adapter keeps each decoder linear projection at single-tile shape to
-avoid BF16 rounding changes from larger matrix multiplications. Graph disable
+avoid BF16 rounding changes from larger matrix multiplications. When tiles
+are distributed, ranks synchronize local eager batch errors on the DiT CPU
+group before gathering decoded tiles. Graph disable
 alone retains native VAE execution. Batching conflicts with multiple decoder
 streams, and graph encoder batching requires reduced precision.
 Implicit graphs fall back to native VAE execution with a warning when NPUGraph

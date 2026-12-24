@@ -104,6 +104,10 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         return
     if eager_batch and getattr(vae, "_h3_npu_tile_graph_installed", False):
         raise ValueError("Switching from graph to eager VAE tile batching requires a new pipeline")
+    if eager_batch and getattr(model, "_vae_group", None) is not None:
+        from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _dit_cpu_rank_world
+
+        vae.tile_error_group = _dit_cpu_rank_world()[0]
 
     if deterministic or enabled or disable_internal_format or disable_jit_compile:
         original_forward = model.forward
