@@ -202,7 +202,7 @@ def test_preencoded_mp4_trims_frames_and_audio(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
 
     class FakeEncoder:
-        instances: list["FakeEncoder"] = []
+        instances: list[FakeEncoder] = []
 
         def __init__(self, **kwargs):
             self.pushes = []
