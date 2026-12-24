@@ -565,27 +565,18 @@ async def test_video_frame_selection_pairs_metadata_by_position(num_frames, fram
         assert consumed["latest_pts_ms"] == expected_indices[-1] * 100
 
 
+class _EmptyEngine:
+    async def generate(self, **_kwargs):
+        if False:
+            yield None
+
+
 @pytest.mark.asyncio
-async def test_audio_in_video_sets_mm_processor_kwargs():
-    captured_requests = []
-
-    class EmptyEngine:
-        def generate(self, **_kwargs):
-            async def _gen():
-                if False:
-                    yield None
-
-            return _gen()
-
-    class CapturingHandler(QwenOmniStreamingVideoHandler):
-        async def _preprocess_to_engine_prompt(self, request):
-            captured_requests.append(request)
-            return {"prompt": "x"}
-
+@pytest.mark.parametrize(("enabled", "expected"), [(True, {"use_audio_in_video": True}), (False, None)])
+async def test_audio_in_video_processor_kwargs(enabled, expected):
+    handler = PromptRecordingHandler(chat_service=object(), engine_client=_EmptyEngine())
+    config = StreamingVideoSessionConfig(model="test", modalities=["text", "audio"], use_audio_in_video=enabled)
     ws = MockWebSocket()
-    handler = CapturingHandler(chat_service=object(), engine_client=EmptyEngine())
-    config = StreamingVideoSessionConfig(model="test", modalities=["text", "audio"], use_audio_in_video=True)
-
     await handler._process_query_engine(
         ws,
         config,
@@ -598,64 +589,11 @@ async def test_audio_in_video_sets_mm_processor_kwargs():
         {},
     )
 
-    assert captured_requests
-    assert captured_requests[0].mm_processor_kwargs == {"use_audio_in_video": True}
-
-
-@pytest.mark.asyncio
-async def test_audio_in_video_disabled_omits_mm_processor_kwargs():
-    captured_requests = []
-
-    class EmptyEngine:
-        def generate(self, **_kwargs):
-            async def _gen():
-                if False:
-                    yield None
-
-            return _gen()
-
-    class CapturingHandler(QwenOmniStreamingVideoHandler):
-        async def _preprocess_to_engine_prompt(self, request):
-            captured_requests.append(request)
-            return {"prompt": "x"}
-
-    ws = MockWebSocket()
-    handler = CapturingHandler(chat_service=object(), engine_client=EmptyEngine())
-    config = StreamingVideoSessionConfig(model="test", modalities=["text", "audio"], use_audio_in_video=False)
-
-    await handler._process_query_engine(
-        ws,
-        config,
-        [_b64(_make_jpeg())],
-        bytearray(b"\x00\x00"),
-        [],
-        "what is happening?",
-        "req-1",
-        asyncio.Event(),
-        {},
-    )
-
-    assert captured_requests
-    assert captured_requests[0].mm_processor_kwargs is None
+    assert handler.mm_processor_kwargs == [expected]
 
 
 @pytest.mark.asyncio
 async def test_query_inline_audio_data_sets_mm_processor_kwargs():
-    captured_requests = []
-
-    class EmptyEngine:
-        def generate(self, **_kwargs):
-            async def _gen():
-                if False:
-                    yield None
-
-            return _gen()
-
-    class CapturingHandler(QwenOmniStreamingVideoHandler):
-        async def _preprocess_to_engine_prompt(self, request):
-            captured_requests.append(request)
-            return {"prompt": "x"}
-
     ws = MockWebSocket(
         [
             json.dumps({"type": "session.config", "model": "test"}),
@@ -670,12 +608,11 @@ async def test_query_inline_audio_data_sets_mm_processor_kwargs():
             json.dumps({"type": "video.done"}),
         ]
     )
-    handler = CapturingHandler(chat_service=object(), engine_client=EmptyEngine(), idle_timeout=2.0)
+    handler = PromptRecordingHandler(chat_service=object(), engine_client=_EmptyEngine(), idle_timeout=2.0)
 
     await handler.handle_session(ws)
 
-    assert captured_requests
-    assert captured_requests[0].mm_processor_kwargs == {"use_audio_in_video": True}
+    assert handler.mm_processor_kwargs == [{"use_audio_in_video": True}]
     assert "session.done" in [m.get("type") for m in ws.sent]
 
 
@@ -1260,14 +1197,6 @@ async def test_frame_filter_error_sends_invalid_image(monkeypatch):
 async def test_audio_buffer_overflow_clears_buffer_before_query(monkeypatch):
     captured_audio_lengths: list[int] = []
 
-    class EmptyEngine:
-        def generate(self, **_kwargs):
-            async def _gen():
-                if False:
-                    yield None
-
-            return _gen()
-
     class CapturingHandler(QwenOmniStreamingVideoHandler):
         async def _process_query_engine(
             self,
@@ -1286,7 +1215,7 @@ async def test_audio_buffer_overflow_clears_buffer_before_query(monkeypatch):
     monkeypatch.setattr(video_stream_base, "_MAX_AUDIO_BUFFER_BYTES", 4)
 
     ws = TimedWebSocket()
-    handler = CapturingHandler(chat_service=object(), engine_client=EmptyEngine(), idle_timeout=5.0)
+    handler = CapturingHandler(chat_service=object(), engine_client=_EmptyEngine(), idle_timeout=5.0)
     task = asyncio.create_task(handler.handle_session(ws))
 
     ws.put({"type": "session.config", "model": "test"})
