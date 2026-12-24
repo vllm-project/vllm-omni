@@ -36,6 +36,7 @@ from .diffusion import (
 )
 from .negative_kv import VibeVoiceNegativeKV
 from .processing_vibevoice import (
+    AUDIO_SEED_FIELD,
     VibeVoiceDummyInputsBuilder,
     VibeVoiceMultiModalProcessor,
     VibeVoiceProcessingInfo,
@@ -133,11 +134,17 @@ class VibeVoiceModel(nn.Module):
         self,
         input_values: torch.Tensor | Sequence[torch.Tensor],
         audio_num_tokens: torch.Tensor | Sequence[torch.Tensor],
+        audio_seed: torch.Tensor | Sequence[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, ...]:
         """Encode a ragged reference batch with the official sampled VAE path.
 
         Token counts stay on CPU. Acoustic latents alone are used for reference
         conditioning; semantic feedback applies only to generated waveform.
+
+        Items with a request seed are encoded one at a time, unpadded, under a
+        forked RNG seeded with it, so the result depends only on (audio, seed):
+        not on batch mates, padding, or the global RNG stream, which is left
+        untouched. Unseeded items keep the batched global-RNG path.
         """
         counts = []
         for count in audio_num_tokens:
@@ -147,13 +154,44 @@ class VibeVoiceModel(nn.Module):
         rows = list(input_values)
         if not rows or len(rows) != len(counts):
             raise ValueError("VibeVoice reference waveform/count batches must be non-empty and aligned.")
-        lengths = [row.shape[-1] for row in rows]
         hop = self.samples_per_token
         for row, count in zip(rows, counts, strict=True):
             if row.ndim != 2 or row.shape[0] != 1 or not 0 < count * hop <= row.shape[-1]:
                 raise ValueError("VibeVoice reference waveform shape does not match its token count.")
+        seeds: list[int | None] = [None] * len(rows)
+        if audio_seed is not None:
+            if len(audio_seed) != len(rows):
+                raise ValueError("VibeVoice reference seed/waveform batches must be aligned.")
+            for index, item in enumerate(audio_seed):
+                flag, value = item.reshape(-1).tolist()
+                seeds[index] = int(value) if flag else None
         parameter = next(self.audio_tower.parameters())
-        batch = torch.stack([nn.functional.pad(row, (0, max(lengths) - row.shape[-1])) for row in rows])
+        embeddings: list[torch.Tensor | None] = [None] * len(rows)
+        unseeded = [i for i, seed in enumerate(seeds) if seed is None]
+        if unseeded:
+            batched = self._encode_references([rows[i] for i in unseeded], [counts[i] for i in unseeded])
+            for i, embedding in zip(unseeded, batched, strict=True):
+                embeddings[i] = embedding
+        device = parameter.device
+        fork_devices = [] if device.type == "cpu" else [device]
+        for i, seed in enumerate(seeds):
+            if seed is None:
+                continue
+            # Seed only the streams the fork restores: torch.manual_seed would also
+            # reseed every other visible accelerator without restoring it.
+            with torch.random.fork_rng(devices=fork_devices, device_type=device.type):
+                torch.default_generator.manual_seed(seed)
+                if fork_devices:
+                    device_module = torch.get_device_module(device)
+                    with device_module.device(device):
+                        device_module.manual_seed(seed)
+                (embeddings[i],) = self._encode_references([rows[i][:, : counts[i] * hop]], [counts[i]])
+        return tuple(embeddings)  # type: ignore[arg-type]
+
+    def _encode_references(self, rows: list[torch.Tensor], counts: list[int]) -> tuple[torch.Tensor, ...]:
+        parameter = next(self.audio_tower.parameters())
+        longest = max(row.shape[-1] for row in rows)
+        batch = torch.stack([nn.functional.pad(row, (0, longest - row.shape[-1])) for row in rows])
         latents = self.audio_tower.encode(batch.to(parameter), sample=True).latents
         latents = (latents + self.latent_bias_factor) * self.latent_scaling_factor
         embeddings = self.multi_modal_projector(latents)
@@ -223,11 +261,11 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
     """Eager single-stage TTS through the runner's synchronous model hooks.
 
     Positive Qwen runs in ``forward``; the CFG negative branch, diffusion and
-    decode run after sampling in ``post_sample_multimodal_outputs``.
+    decode run after the stock token sampler in ``VibeVoiceSampler``.
     """
 
     has_preprocess = True
-    supports_sampled_token_ids_cpu_override = True
+    preprocess_keeps_mm_inputs = True
     omni_pooler_payload_include_hidden = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -261,7 +299,7 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
         input_values = kwargs.get("input_values")
         if input_values is None:
             return ()
-        return self.model.reference_embeddings(input_values, kwargs["audio_num_tokens"])
+        return self.model.reference_embeddings(input_values, kwargs["audio_num_tokens"], kwargs.get(AUDIO_SEED_FIELD))
 
     def forward(
         self,
@@ -277,25 +315,21 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
             self._kv_capacity_checked = True
         return self.model.language_model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
-    # Runner hooks, in call order. Dummy/profile runs call only forward and
-    # compute_logits, so no request state is created outside preprocess.
-    def on_requests_finished(self, finished_req_ids: set[str]) -> None:
-        # Called before this step's preprocess; finished requests are no
-        # longer scheduled and their audio is already owned by the output.
-        self.inference.release(finished_req_ids)
+    def create_omni_model_state(self, vllm_config, encoder_cache, device):
+        from .model_state import VibeVoiceModelState
 
-    def preprocess_batch(self, **_: Any) -> None:
-        self.inference.begin_step()
+        return VibeVoiceModelState(vllm_config, self, encoder_cache, device)
 
     def preprocess(
         self, input_ids: torch.Tensor, input_embeds: torch.Tensor, **info: Any
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
         embeds = self.inference.add_row(
-            info["request_id"],
+            info["req_id"],
             num_computed=info["_omni_num_computed_tokens"],
             num_scheduled=input_ids.shape[0],
             prompt_len=info["_omni_prompt_len"],
             input_embeds=input_embeds,
+            seed=info.get("_omni_seed"),
         )
         return input_ids, embeds, {}
 
@@ -303,24 +337,6 @@ class VibeVoiceForConditionalGeneration(nn.Module, SupportsMultiModal):
         if self.inference.has_rows:
             self.inference.record_hidden(hidden_states)
         return self.logits_processor(self.lm_head, hidden_states)
-
-    def consume_sampled_token_ids_cpu_override(self, sampled_token_ids: torch.Tensor) -> list[list[int]] | None:
-        if not self.inference.has_rows:
-            return None
-        sampled = sampled_token_ids.tolist()
-        self.inference.record_sampled(sampled)
-        return sampled
-
-    def post_sample_multimodal_outputs(
-        self,
-        *,
-        req_ids: list[str],
-        invalid_req_indices: list[int],
-        multimodal_outputs: dict[str, Any] | None,
-    ) -> dict[str, Any] | None:
-        if not self.inference.has_rows:
-            return multimodal_outputs
-        return self.inference.finish_step(list(req_ids))
 
     def model_local_kv_specs(self) -> Sequence[ModelLocalKVSpec]:
         return self.negative_kv.model_local_kv_specs()
@@ -338,9 +354,7 @@ def _check_supported_config(vllm_config: VllmConfig) -> None:
     parallel = vllm_config.parallel_config
     unsupported = {
         "enforce_eager=False": not vllm_config.model_config.enforce_eager,
-        "model runner V2 (VibeVoice requires V1 post-sampling hooks)": getattr(
-            vllm_config.model_config, "use_v2_model_runner", True
-        ),
+        "model runner V1": not getattr(vllm_config.model_config, "use_v2_model_runner", True),
         "a quantized KV cache": vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"),
         "async_scheduling": vllm_config.scheduler_config.async_scheduling,
         "enable_prefix_caching": vllm_config.cache_config.enable_prefix_caching,
