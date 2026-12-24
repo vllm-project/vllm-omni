@@ -69,9 +69,7 @@ def test_hunyuan_xpu_connector_uses_the_platform_overlay(monkeypatch, platform, 
     assert config.connectors[("0", "1")].name == connector_name
 
 
-def test_multihop_shm_first_writes_share_deployment_scope(tmp_path):
-    from unittest.mock import Mock
-
+def test_multihop_shm_first_writes_share_deployment_scope(tmp_path, mocker):
     import torch
     from vllm.config import VllmConfig
 
@@ -115,7 +113,7 @@ def test_multihop_shm_first_writes_share_deployment_scope(tmp_path):
             if stage_id == 0:
                 manager = OmniKVTransferManager.from_od_config(od_config)
             else:
-                runner = DiffusionModelRunner(Mock(spec=VllmConfig), od_config, torch.device("cpu"))
+                runner = DiffusionModelRunner(mocker.Mock(spec=VllmConfig), od_config, torch.device("cpu"))
                 manager = runner.kv_transfer_manager
                 assert manager is not None
             stack.callback(manager.close)
@@ -130,9 +128,7 @@ def test_multihop_shm_first_writes_share_deployment_scope(tmp_path):
             assert managers[dst].connector.get(*edge, key)[0] == {"hop": src}
 
 
-def test_h3_agkv2_first_write_and_inline_decoder(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-
+def test_h3_agkv2_first_write_and_inline_decoder(tmp_path, monkeypatch, mocker):
     import torch
     from vllm.config import VllmConfig
 
@@ -173,7 +169,7 @@ def test_h3_agkv2_first_write_and_inline_decoder(tmp_path, monkeypatch):
                     assert not od_config.stage_output_payload_keys
                 else:
                     assert not od_config.stage_input_payload_keys
-                runner = DiffusionModelRunner(Mock(spec=VllmConfig), od_config, torch.device("cpu"))
+                runner = DiffusionModelRunner(mocker.Mock(spec=VllmConfig), od_config, torch.device("cpu"))
                 manager = runner.kv_transfer_manager
                 assert manager is not None
             stack.callback(manager.close)
