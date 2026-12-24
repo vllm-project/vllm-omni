@@ -236,7 +236,7 @@ def test_finalizer_refuses_model_owned_outputs():
 
 
 def _two_request_output(monkeypatch, finalize_output, *, async_chunk):
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     batch = SimpleNamespace(
         num_reqs=2,
         query_start_loc_np=np.array([0, 1, 3]),
@@ -319,7 +319,7 @@ def test_tp_output_consumption_recycles_staging_slots(monkeypatch, caplog, tp_ra
 
     monkeypatch.setattr(parallel_state, "get_pp_group", lambda: SimpleNamespace(is_last_rank=True))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(is_first_rank=tp_rank == 0))
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     executor_backend = backend
     worker_cls = WorkerProc
     if backend == "ray":

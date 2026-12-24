@@ -15,12 +15,15 @@ The refiner defaults to the released INT8 checkpoint. Set
 `model_config.refiner_precision` to `bf16` only with a complete BF16 export
 in `refiner/<task>/bf16/`.
 
-Avatar Mini and Pro run the DAC audio encoder on the A5 text encoder device
-by default. DAC uses the process's convolution precision settings, so video
-output can differ from CPU encoding. Set `stages[0].model_config.enable_a5_dac`
-to `false` to keep DAC on CPU without moving T5 or Wav2Vec2. Offline callers
-can set `enable_a5_dac=False` in the model configuration. If DAC runs out of
-NPU memory during loading or encoding, it retries on CPU and stays there.
+Avatar Mini and Pro load the DAC audio encoder on the A5 text encoder device
+by default. Set `stages[0].model_config.dac_device` to `"cpu"` to keep DAC on CPU
+without moving T5 or Wav2Vec2, or specify an NPU such as `"npu:0"`. If DAC runs
+out of NPU memory during loading or encoding, it retries on CPU and stays there.
+
+Remove `enable_a5_dac` from existing configurations before startup. Replace
+`enable_a5_dac: false` with `dac_device: "cpu"`. For the former `true` setting,
+omit `dac_device` to use the default. If you already specify `dac_device`, keep
+that setting and remove the old key.
 
 ## Prepare the environment
 

@@ -586,6 +586,17 @@ def _resumable_dflash_talker_chunk(
     )
 
 
+def _starts_with_tool_call(transfer_manager: Any, request: OmniEngineCoreRequest) -> bool:
+    ids = getattr(request, "output_token_ids", None)
+    return bool(
+        ids is not None
+        and len(ids) > 0
+        and ids[0] == TOOL_CALL_START_TOKEN_ID
+        and not getattr(request, "resumable", False)
+        and getattr(getattr(transfer_manager, "model_config", None), "supports_native_mrv2_data_plane", False)
+    )
+
+
 def thinker2talker_async_chunk(
     transfer_manager: Any,
     multimodal_output: OmniPayload | dict[str, Any],
@@ -602,6 +613,11 @@ def thinker2talker_async_chunk(
 
     request_id = request.external_req_id
     chunk_id = transfer_manager.put_req_chunk[request_id]
+    if chunk_id == 0 and _starts_with_tool_call(transfer_manager, request):
+        transfer_manager.request_payload.pop(request_id, None)
+        if not is_finished:
+            return None
+        return OmniPayloadStruct(meta=MetaStruct(finished=torch.tensor(True), skip_generation=True))
     if not isinstance(multimodal_output, Mapping):
         logger.debug("thinker2talker_async_chunk: skip non-dict multimodal_output for req=%s", request_id)
         return None
@@ -921,6 +937,8 @@ def thinker2talker_full_payload(
     request: OmniEngineCoreRequest,
 ) -> OmniPayload | None:
     """Pack complete thinker output for the non-async connector path."""
+    if _starts_with_tool_call(transfer_manager, request):
+        return {"meta": {"finished": torch.tensor(True), "skip_generation": True}}
     rid = getattr(request, "request_id", None)
     if not isinstance(pooling_output, Mapping):
         logger.warning(

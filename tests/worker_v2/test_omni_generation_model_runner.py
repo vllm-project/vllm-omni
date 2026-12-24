@@ -544,3 +544,19 @@ def test_flat_generation_snapshot_partitions_ragged_audio_and_scalar_columns():
     rows = OmniGenerationModelRunner._build_pooler_output_from_cpu(snapshot, 3)
     assert [row["meta.turn"].item() for row in rows] == [9, 2, -1]
     assert all(row["meta.broadcast"].item() == 17 for row in rows)
+
+
+def test_sample_tokens_updates_pending_generation_recv_hold():
+    output = OmniOutput(text_hidden_states=torch.empty(0), multimodal_outputs={})
+    runner = _make_runner(output, num_reqs=2)
+    runner._retains_state_across_chunks = True
+    runner._reserve_native_data_plane_outputs = MagicMock()
+    runner._finalize_native_data_plane_output = lambda value: value
+    runner.model = SimpleNamespace(get_pending_generation_request_ids=lambda: {"req-0"})
+    plane = SimpleNamespace(update_pending_generation_recv_hold=MagicMock())
+    runner._omni_data_plane = plane
+
+    result = runner.sample_tokens()
+
+    assert result.pending_generation_req_ids == {"req-0"}
+    plane.update_pending_generation_recv_hold.assert_called_once_with(["req-0", "req-1"], {"req-0"})

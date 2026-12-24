@@ -125,6 +125,7 @@ class Ids(TypedDict, total=False):
 
 class OmniPayloadMeta(TypedDict, total=False):
     finished: torch.Tensor
+    skip_generation: bool
     is_segment_finished: torch.Tensor
     stream_finished: torch.Tensor
     request_id: str
@@ -254,6 +255,7 @@ class IdsStruct(_StructBase):
 
 class MetaStruct(_StructBase):
     finished: torch.Tensor | None = None
+    skip_generation: bool | None = None
     is_segment_finished: torch.Tensor | None = None
     stream_finished: torch.Tensor | None = None
     request_id: str | None = None
@@ -315,8 +317,6 @@ class MetaStruct(_StructBase):
     # derives one segment's n_k as the increase between consecutive segment
     # boundaries; the value itself is not segment-local.
     request_text_tokens: int | None = None
-    # Duplex session stats (RFC #8325): [epoch, seq] of the chunk the sending
-    # request worked on, stamped by the chunk transfer adapter.
     duplex_perf_chunk: list[int] | None = None
     decode_span: bool | None = None
     committed_token_count: int | None = None
