@@ -1137,7 +1137,6 @@ async def omni_init_app_state(
     state.engine_client = engine_client
     state.log_stats = not args.disable_log_stats
     state.args = args
-    state.sleeping_stages = set()
     state.live_session_config = None
     state.live_session_deploy_config = None
 
@@ -3848,7 +3847,6 @@ async def stop_profile(raw_request: Request, request: ProfileRequest | None = No
 async def omni_sleep(request: OmniSleepRequest, raw_request: Request):
     _reject_process_local_state_with_multiple_api_workers(raw_request, "Sleep")
     engine_client = raw_request.app.state.engine_client
-    sleeping_set = raw_request.app.state.sleeping_stages
     if not hasattr(engine_client, "sleep"):
         raise HTTPException(status_code=501, detail="Engine does not support sleep")
     if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
@@ -3859,9 +3857,6 @@ async def omni_sleep(request: OmniSleepRequest, raw_request: Request):
         raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e)) from e
     except RuntimeError as e:
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Failed to sleep: {e}") from e
-    finally:
-        # Mirror the engine: a failed sleep may still leave stages for wakeup to reach.
-        sleeping_set.update([sid for sid in request.stage_ids if await engine_client.is_sleeping(stage_ids=[sid])])
     return {
         "status": "SUCCESS",
         "acks": [dataclasses.asdict(a) if dataclasses.is_dataclass(a) and not isinstance(a, type) else a for a in acks],
@@ -3872,14 +3867,13 @@ async def omni_sleep(request: OmniSleepRequest, raw_request: Request):
 async def omni_wakeup(request: OmniWakeupRequest, raw_request: Request):
     _reject_process_local_state_with_multiple_api_workers(raw_request, "Wakeup")
     engine_client = raw_request.app.state.engine_client
-    sleeping_set = raw_request.app.state.sleeping_stages
     if isinstance(getattr(engine_client, "_idle_timeout_s", None), (int, float)):
         raise HTTPException(status_code=409, detail="Automatic idle sleep owns the lifecycle")
-    if not any(sid in sleeping_set for sid in request.stage_ids):
-        return {"status": "SKIPPED", "reason": "Target stages are not sleeping."}
-    if not hasattr(engine_client, "wake_up"):
+    if not hasattr(engine_client, "wake_up") or not hasattr(engine_client, "is_sleeping"):
         raise HTTPException(status_code=501, detail="Engine does not support wake_up")
     try:
+        if not await engine_client.is_sleeping(stage_ids=request.stage_ids):
+            return {"status": "SKIPPED", "reason": "Target stages are not sleeping."}
         acks = await engine_client.wake_up(stage_ids=request.stage_ids)
     except NotImplementedError:
         raise
@@ -3887,9 +3881,6 @@ async def omni_wakeup(request: OmniWakeupRequest, raw_request: Request):
         raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e)) from e
     except RuntimeError as e:
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Failed to wake up: {e}") from e
-    for sid in request.stage_ids:
-        if sid in sleeping_set:
-            sleeping_set.remove(sid)
     return {
         "status": "SUCCESS",
         "acks": [dataclasses.asdict(a) if dataclasses.is_dataclass(a) and not isinstance(a, type) else a for a in acks],
