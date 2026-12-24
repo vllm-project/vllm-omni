@@ -453,9 +453,9 @@ async def stream_chat_completion(
                             )
                             tools_streamed[i] = True
 
-                    elif required_tool_call_scanners is not None:
-                        reasoning_from_this_batch: str | None = None
+                    elif required_tool_call_scanners is not None or tool_choice_auto:
                         scanner_delta_text = delta_text
+                        reasoning_from_this_batch = ""
                         if choice_reasoning_parser is not None and not reasoning_end_arr[i]:
                             output_token_ids = as_list(output.token_ids)
                             delta_message = choice_reasoning_parser.extract_reasoning_streaming(
@@ -475,16 +475,20 @@ async def stream_chat_completion(
                             )
                             if ended_now:
                                 reasoning_end_arr[i] = True
+                                if required_tool_call_scanners is None:
+                                    current_token_ids = (
+                                        choice_reasoning_parser.extract_content_ids(output_token_ids)
+                                        if hasattr(choice_reasoning_parser, "extract_content_ids")
+                                        else output_token_ids
+                                    )
                                 flush_delta = (
                                     choice_reasoning_parser.finish_streaming()
                                     if is_engine_rp and hasattr(choice_reasoning_parser, "finish_streaming")
                                     else None
                                 )
-                                combined_reasoning = ((delta_message.reasoning if delta_message else None) or "") + (
-                                    (flush_delta.reasoning if flush_delta else None) or ""
-                                )
-                                if combined_reasoning:
-                                    reasoning_from_this_batch = combined_reasoning
+                                reasoning_from_this_batch = (
+                                    (delta_message.reasoning if delta_message else None) or ""
+                                ) + ((flush_delta.reasoning if flush_delta else None) or "")
                                 current_text = ((delta_message.content if delta_message else None) or "") + (
                                     (flush_delta.content if flush_delta else None) or ""
                                 )
@@ -493,120 +497,46 @@ async def stream_chat_completion(
                                 scanner_delta_text = current_text
 
                         if choice_reasoning_parser is None or reasoning_end_arr[i]:
-                            tool_delta, _ = extract_required_tool_call_streaming(
-                                delta_text=scanner_delta_text,
-                                scanner=required_tool_call_scanners[i],
-                                tool_call_idx=history_tool_call_cnts[i],
-                                tool_call_id_type=serving.tool_call_id_type,
-                            )
-                            if tool_delta and tool_delta.tool_calls:
-                                started = sum(tc.id is not None for tc in tool_delta.tool_calls)
-                                if started:
-                                    history_tool_call_cnts[i] += started
+                            if required_tool_call_scanners is not None:
+                                delta_message, _ = extract_required_tool_call_streaming(
+                                    delta_text=scanner_delta_text,
+                                    scanner=required_tool_call_scanners[i],
+                                    tool_call_idx=history_tool_call_cnts[i],
+                                    tool_call_id_type=serving.tool_call_id_type,
+                                )
+                                if delta_message and delta_message.tool_calls:
+                                    started = sum(tc.id is not None for tc in delta_message.tool_calls)
+                                    if started:
+                                        history_tool_call_cnts[i] += started
+                                        tools_streamed[i] = True
+                            else:
+                                assert tool_parser is not None
+                                delta_token_ids = output.token_ids
+                                if choice_reasoning_parser is not None:
+                                    delta_token_ids = as_list(output.token_ids)
+                                    if not added_content_delta_arr[i]:
+                                        added_content_delta_arr[i] = True
+                                        previous_text = ""
+                                        previous_token_ids = []
+                                        delta_text = current_text
+                                        delta_token_ids = current_token_ids
+                                delta_message = tool_parser.extract_tool_calls_streaming(
+                                    previous_text=previous_text,
+                                    current_text=current_text,
+                                    delta_text=delta_text,
+                                    previous_token_ids=previous_token_ids,
+                                    current_token_ids=current_token_ids,
+                                    delta_token_ids=delta_token_ids,
+                                    request=request,
+                                )
+                                if delta_message and delta_message.tool_calls:
                                     tools_streamed[i] = True
 
-                            if reasoning_from_this_batch is not None:
-                                if tool_delta is None:
+                            if reasoning_from_this_batch:
+                                if delta_message is None:
                                     delta_message = DeltaMessage(reasoning=reasoning_from_this_batch)
-                                else:
-                                    if not tool_delta.reasoning:
-                                        tool_delta.reasoning = reasoning_from_this_batch
-                                    delta_message = tool_delta
-                            else:
-                                delta_message = tool_delta
-
-                    elif tool_choice_auto and choice_reasoning_parser is not None:
-                        assert tool_parser is not None
-                        assert added_content_delta_arr is not None
-                        assert reasoning_end_arr is not None
-                        output_token_ids = as_list(output.token_ids)
-                        reasoning_from_this_batch = None
-                        if not reasoning_end_arr[i]:
-                            delta_message = choice_reasoning_parser.extract_reasoning_streaming(
-                                previous_text,
-                                current_text,
-                                delta_text,
-                                previous_token_ids,
-                                current_token_ids,
-                                output_token_ids,
-                            )
-                            is_engine_rp = getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
-                            ended_now = (
-                                choice_reasoning_parser.has_engine_confirmed_reasoning_end()
-                                if is_engine_rp
-                                and hasattr(choice_reasoning_parser, "has_engine_confirmed_reasoning_end")
-                                else choice_reasoning_parser.is_reasoning_end(output_token_ids)
-                            )
-                            if ended_now:
-                                reasoning_end_arr[i] = True
-                                current_token_ids = (
-                                    choice_reasoning_parser.extract_content_ids(output_token_ids)
-                                    if hasattr(choice_reasoning_parser, "extract_content_ids")
-                                    else output_token_ids
-                                )
-                                flush_delta = (
-                                    choice_reasoning_parser.finish_streaming()
-                                    if is_engine_rp and hasattr(choice_reasoning_parser, "finish_streaming")
-                                    else None
-                                )
-                                combined_reasoning = ((delta_message.reasoning if delta_message else None) or "") + (
-                                    (flush_delta.reasoning if flush_delta else None) or ""
-                                )
-                                if combined_reasoning:
-                                    reasoning_from_this_batch = combined_reasoning
-                                current_text = ((delta_message.content if delta_message else None) or "") + (
-                                    (flush_delta.content if flush_delta else None) or ""
-                                )
-                                if delta_message:
-                                    delta_message.content = None
-
-                        if reasoning_end_arr[i]:
-                            delta_token_ids = output_token_ids
-                            # First time to tool call,
-                            # add the remaining text and token ids
-                            # to delta from previous
-                            if not added_content_delta_arr[i]:
-                                added_content_delta_arr[i] = True
-                                previous_text = ""
-                                previous_token_ids = []
-                                delta_text = current_text
-                                delta_token_ids = current_token_ids
-
-                            tool_delta = tool_parser.extract_tool_calls_streaming(
-                                previous_text=previous_text,
-                                current_text=current_text,
-                                delta_text=delta_text,
-                                previous_token_ids=previous_token_ids,
-                                current_token_ids=current_token_ids,
-                                delta_token_ids=delta_token_ids,
-                                request=request,
-                            )
-                            if tool_delta and tool_delta.tool_calls:
-                                tools_streamed[i] = True
-
-                            if reasoning_from_this_batch is not None:
-                                if tool_delta is None:
-                                    delta_message = DeltaMessage(reasoning=reasoning_from_this_batch)
-                                else:
-                                    if not tool_delta.reasoning:
-                                        tool_delta.reasoning = reasoning_from_this_batch
-                                    delta_message = tool_delta
-                            else:
-                                delta_message = tool_delta
-                    # when only tool calls
-                    elif tool_choice_auto:
-                        assert tool_parser is not None
-                        delta_message = tool_parser.extract_tool_calls_streaming(
-                            previous_text=previous_text,
-                            current_text=current_text,
-                            delta_text=delta_text,
-                            previous_token_ids=previous_token_ids,
-                            current_token_ids=current_token_ids,
-                            delta_token_ids=output.token_ids,
-                            request=request,
-                        )
-                        if delta_message and delta_message.tool_calls:
-                            tools_streamed[i] = True
+                                elif not delta_message.reasoning:
+                                    delta_message.reasoning = reasoning_from_this_batch
 
                     # when only reasoning
                     elif choice_reasoning_parser is not None:
