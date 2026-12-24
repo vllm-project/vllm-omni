@@ -165,7 +165,7 @@ which is why the single-GPU profile places it on a second GPU or the host.
 
 | Item | Value |
 | --- | --- |
-| vLLM | 0.34.0 |
+| vLLM | `>= 0.34.0` (recipe baseline `0.34.0`; measurements below run on `0.35.0`) |
 | vLLM-Omni | This checkout |
 | PyTorch | 2.14.0+cu130 |
 | Precision | Mini INT8 backbone, Pro W4A8 backbone, BF16 activations and VAE |
@@ -306,41 +306,75 @@ the video.
 
 ## Measured performance (single RTX 5090)
 
-Measured on one NVIDIA GeForce RTX 5090 (32,607 MiB), driver `595.80`,
-CUDA `13.0`, PyTorch `2.14.0+cu130`, Triton `3.8.0`, vLLM `0.35.0`, and
-vLLM-Omni `5e59ee8`, using `text_encoder_device="cpu"`, `enforce_eager=True`,
-`backbone_resolution="512"`, `seed=42`, and default `keep_models_resident`
-(one stage at a time on 32 GiB) and `conditioning_cache_size=4`.
+### Environment and pinned revisions
 
-> On `vllm 0.35.0`, running `text_encoder_device="cpu"` requires the
-> `T5GemmaEncoder` CPU RoPE fix (`RotaryEmbedding.forward_static`, tracked in
-> `#12741`).
+| Item | Value |
+| --- | --- |
+| GPU | 1× NVIDIA GeForce RTX 5090 (32,607 MiB), driver `595.80` |
+| Host | 2× Intel Xeon Gold 6530 (64 cores / 128 threads), 503 GiB RAM, local NVMe XFS |
+| Stack | PyPI `vllm==0.35.0` (bundling `torch 2.14.0+cu130`, CUDA `13.0`, `triton 3.8.0`), `vllm-omni` `5e59ee8` |
+| Config | `text_encoder_device="cpu"`, `enforce_eager=True`, `backbone_resolution="512"`, `seed=42`, default `keep_models_resident` (one stage at a time on 32 GiB), default `conditioning_cache_size=4` |
+| Vidu-S3 checkpoint | `GensPI/Vidu-S3@0031aea0f533417800f9f4e32f7bddf25110ae9f` |
+| Wan2.2 VAE | `Wan-AI/Wan2.2-TI2V-5B@921dbaf3f1674a56f47e83fb80a34bac8a8f203e` |
+| Wav2Vec2 | `facebook/wav2vec2-base-960h@22aad52d435eb6dbaf354bdad9b0da84ce7d6156` |
+| T5Gemma-9B | `google/t5gemma-9b-9b-prefixlm-it` (ModelScope mirror rev `3a755e8e24b2d1ef2b3edae8b22f7800ab480fd4`) |
 
-Unit and CUDA/Triton kernel test suite on the same GPU:
+> The measurements above used `vllm==0.35.0` (newer than the `0.34.0` baseline
+> listed in Software environment). On `vllm 0.35.0`, `text_encoder_device="cpu"`
+> currently fails in `T5GemmaEncoder` without the CPU RoPE fix tracked in
+> `#12741` (not yet merged into `main`); the runs below applied the equivalent
+> `RotaryEmbedding.forward_static` patch locally on top of `5e59ee8`.
+
+### Unit and GPU kernel tests
 
 ```bash
 pytest -q tests/diffusion/models/vidu_s3/
 # 417 passed, 72 skipped (Ascend NPU / MUSA / SM90 CUTLASS), 0 failed in 49.09s
 ```
 
+### Methodology and disk vs. GPU footprint
+
+- **Inputs**: deterministic synthetic assets — for Avatar, a 512×512 RGB
+  portrait PNG and a 4.0 s 48 kHz mono WAV tone (`prompt="the presenter smiles
+  and speaks calmly"`); for Editing, a 2.0 s 24 fps 640×368 H.264 clip
+  (`ffmpeg -f lavfi -i testsrc2=size=640x368:rate=24:duration=2.0 -c:v libx264 -pix_fmt yuv420p source.mp4`)
+  and a 512×512 RGB reference PNG (`prompt="turn the main object bright orange"`).
+- **Timing boundaries**: `Cold E2E` and `Warm E2E` measure wall-clock time
+  around `Omni.generate()` for two consecutive identical requests (1 cold + 1
+  warm) in one `Omni` process. Stage breakdowns wrap `pipeline.run()` methods
+  with `torch.cuda.synchronize()` before and after each call.
+- **Peak VRAM sampling**: recorded per stage via
+  `torch.cuda.reset_peak_memory_stats()` and `torch.cuda.max_memory_allocated()`
+  (PyTorch allocated memory only; excludes CUDA context and caching-allocator
+  reservations).
+- **Disk vs. GPU footprint reconciliation**: the Hardware section's `26.3 GB`
+  figure is the on-disk size of `avatar-mini/backbone/quantized/` (`24.49 GiB`),
+  whereas `editing-mini/backbone/quantized/` is `18.02 GB` (`16.78 GiB`),
+  `refiner/editing/quantized/` is `8.47 GB` (`7.89 GiB`), and
+  `refiner/avatar/quantized/` is `16.75 GB` (`15.60 GiB`). After loading into
+  CUDA, `torch.cuda.memory_allocated()` holds `11.03 GiB` (Editing backbone),
+  `5.01 GiB` (Editing refiner), `16.12 GiB` (Avatar backbone), `10.06 GiB`
+  (Avatar refiner), and `0.36 GiB` (LightVAE).
+
 ### End-to-end latency and peak VRAM
 
-Each row runs two consecutive identical requests in one `Omni` process using
-synthetic inputs (a 512x512 portrait + 48 kHz WAV for Avatar; a 640x368 24 fps
-2.0 s H.264 clip + 512x512 reference image for Editing). The cold run includes
-first-use Triton JIT compilation and uncached CPU T5Gemma encoding
-(`8.15–11.96 s`); the warm run reuses compiled kernels and cached conditioning
-(single-run warm totals vary by a few seconds due to stage-reload host I/O).
-All cold vs. warm outputs were verified bit-identical (`MSE = 0.0`,
-`PSNR = inf`) after decoding every MP4 frame.
+The 27.5–41.2 s cold-to-warm delta combines three effects: cold-disk weight
+reads before OS page-cache warmup (+10.7–16.3 s across `load_backbone` and
+`load_refiner`), uncached CPU T5Gemma encoding (`8.15–11.96 s`) and media
+conditioning, and first-use Triton JIT compilation (~3–11 s). Single-run warm
+totals vary by ~1–3 s with host-disk reload variance. All cold vs. warm MP4
+outputs were decoded frame-by-frame with `av` and verified bit-identical
+(`MSE = 0.0`, `PSNR = inf`).
 
-| Variant | Output (`ffprobe`) | Cold E2E | Warm E2E | Peak VRAM | Cold vs. warm |
+| Variant | Output (`ffprobe`) | Cold E2E | Warm E2E | Peak VRAM (`allocated`) | Cold vs. warm |
 | --- | --- | ---: | ---: | ---: | --- |
-| Editing Mini (48 frames) | `1344x768`, 24 fps, 2.00 s | 62.56 s | 21.36 s | 15.19 GiB | Bit-identical |
-| Avatar Mini (25 frames) | `1024x1024`, 24 fps, 1.04 s + 48 kHz AAC | 63.80 s | 35.31 s | 19.21 GiB | Bit-identical |
-| Avatar Mini (49 frames) | `1024x1024`, 24 fps, 2.04 s + 48 kHz AAC | 61.80 s | 34.27 s | 21.72 GiB | Bit-identical |
+| Editing Mini (512, 48 frames) | `1344x768`, 24 fps, 2.00 s | 62.56 s | 21.36 s | 15.19 GiB | Bit-identical |
+| Avatar Mini (512, 25 frames) | `1024x1024`, 24 fps, 1.04 s + 48 kHz AAC | 63.80 s | 35.31 s | 19.21 GiB | Bit-identical |
+| Avatar Mini (512, 49 frames) | `1024x1024`, 24 fps, 2.04 s + 48 kHz AAC | 61.80 s | 34.27 s | 21.72 GiB | Bit-identical |
+| Editing Mini (720p, 48 frames) | 24 fps, 2.00 s | — | 58.42 s | 25.56 GiB | Bit-identical |
+| Avatar Mini (720p, 25 frames) | 24 fps, 1.04 s + 48 kHz AAC | — | 53.00 s | 26.91 GiB | Bit-identical |
 
-### Warm stage breakdown
+### Warm stage breakdown (`backbone_resolution="512"`)
 
 On a single 32 GiB card, stage weight reload and release dominate steady-state
 wall time while backbone denoising is under 10%:
