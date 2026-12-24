@@ -11,7 +11,7 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import (
     Qwen3TTSTalkerForConditionalGeneration,
 )
-from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_mm
+from vllm_omni.worker.omni_ar_model_runner import _async_copy_mm
 
 pytestmark = [pytest.mark.core_model]
 
@@ -54,7 +54,7 @@ def test_output_validity_preserves_values_without_waiting_for_forward(eager_fram
     # Use the same stream dependency and D2H helper as the V2 async output.
     copy_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(copy_stream):
-        snapshot = _async_copy_mm(output.multimodal_outputs, 3, copy_stream=copy_stream, pin_memory=True)
+        snapshot = _async_copy_mm(output.multimodal_outputs, copy_stream=copy_stream, pin_memory=True)
         copy_complete.record()
     copy_complete.synchronize()
 

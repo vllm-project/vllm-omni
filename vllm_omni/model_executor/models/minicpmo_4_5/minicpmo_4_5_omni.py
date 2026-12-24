@@ -1334,21 +1334,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         talker = getattr(self, "talker", None)
         return talker is not None and bool(getattr(talker, "requires_request_sample_eligibility", False))
 
-    # Runner-side forwards for multi-frame decode. The baseline declares these
-    # four methods on this outer wrapper class; the runner only ever sees the
-    # wrapper (talker_multiframe.applies / is_multi_token_decode /
-    # ensure_stop_token_vocab all resolve through getattr(model, ...)), so
-    # without them:
+    # Runner-side forwards for multi-frame decode. The runner only ever sees
+    # this outer wrapper (talker_multiframe.applies and the runner's stop-row
+    # hooks all resolve through getattr(model, ...)), so without them:
     #   * missing supports_multi_frame_decode -> the check silently reads False,
     #     the multi-frame loop never runs and no reason is logged;
     #   * missing take/set_batch_stop_logits -> per-frame stop rows unavailable;
     #   * missing batch_stop_logits -> the runner's gate probe reads None and
     #     always falls back to text_hidden_states;
     #   * missing merge_frame_outputs -> multi-frame results cannot be merged.
-    # The speculative config alone is not enough: the runner-side loop and its
-    # vocab-width correction (ensure_stop_token_vocab) stay dormant, the
-    # rejection sampler consumes width-0 rows, AIV goes out of bounds (507035)
-    # and the stage-1 engine dies with empty audio.
     @property
     def supports_multi_frame_decode(self) -> bool:
         # "This wrapper implements the multi-frame path", not "the loop is
@@ -1364,7 +1358,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
     @property
     def batch_stop_logits(self):
         # The runner probes this attribute on the registered architecture
-        # (getattr in npu_model_runner); without the forward it reads None and
+        # (getattr in the runner); without the forward it reads None and
         # the gate always falls back to text_hidden_states.
         if self.model_stage != "tts":
             return None
