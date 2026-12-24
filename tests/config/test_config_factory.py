@@ -2165,7 +2165,7 @@ stages:
             ({"stage_1_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
             ({"stage_2_enable_layerwise_offload": True}, ["vae", "text_encoder"], []),
             (
-                {"stage_2_diffusion_offload_config": {"mode": "module", "components": ["vae"]}},
+                {"stage_2_diffusion_offload_config": {"mode": "module", "components": ["dit"]}},
                 ["vae", "text_encoder"],
                 [],
             ),
@@ -2214,6 +2214,15 @@ stages:
         if "stage_1_diffusion_offload_config" in overrides:
             assert dit.diffusion_config.diffusion_offload_config == overrides["stage_1_diffusion_offload_config"]
         assert not decoder.diffusion_config.enable_distributed_layerwise_offload
+
+    def test_h3_split_component_residency_rejects_unknown_public_vae_selector(self):
+        deploy = get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml")
+        with pytest.raises(ValueError, match="Unknown diffusion offload component"):
+            VllmOmniConfig.from_pipeline_config(
+                OMNI_PIPELINES["minimax_h3_disaggregated_decode"],
+                deploy_config_path=str(deploy),
+                cli_overrides={"stage_2_diffusion_offload_config": {"mode": "module", "components": ["vae"]}},
+            )
 
     def test_h3_two_stage_config_preserves_encoder_placement(self):
         deploy = get_deploy_config_path("minimax_h3_disaggregated.yaml")
