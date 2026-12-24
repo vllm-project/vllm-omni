@@ -1,0 +1,149 @@
+meta:
+  title: "ZONOS3-Small"
+  slug: "zonos3-small"
+  provider: "Zyphra"
+  description: "Serve Zyphra's 61B audio-language model on one or two H100s for streaming speech, voice cloning, sound generation, transcription, translation and audio chat."
+  date_added: "2026-12-22"
+  date_updated: "2026-12-22"
+  tasks:
+    - omni
+  default_hardware: h100
+  hardware:
+    h100: supported
+
+model:
+  model_id: "Zyphra/ZONOS3-Small"
+  min_vllm_version: "0.35.0"
+  docker_image: "vllm/vllm-omni:zonos3-small"
+  install:
+    docker:
+      note: "The ZONOS3-Small image includes the model pipeline and both H100 deployment files."
+    pip: false
+  architecture: moe
+  parameter_count: "61B"
+  active_parameters: "3.9B"
+  context_length: 0
+  base_args:
+    - "--omni"
+    - "--host"
+    - "0.0.0.0"
+    - "--deploy-config"
+    - "/app/vllm-omni/vllm_omni/deploy/zonos3_small.yaml"
+  base_env: {}
+
+omni:
+  port: 8000
+  tasks:
+    - id: t2a
+      label: "Text → Speech"
+      endpoint: "/v1/audio/speech"
+      description: "Stream speech to out.wav. Use this file for the speech-to-text example."
+      curl: |
+        curl -fsS http://localhost:8000/v1/audio/speech \
+          -H "Content-Type: application/json" \
+          -d '{
+            "model": "Zyphra/ZONOS3-Small",
+            "input": "The last train now leaves at ten.",
+            "response_format": "wav",
+            "stream": true,
+            "stream_format": "audio"
+          }' -o out.wav
+    - id: t2a
+      key: asr
+      label: "Speech → Text"
+      endpoint: "/v1/chat/completions"
+      description: "Transcribe out.wav from the speech example, or replace it with your own WAV file."
+      curl: |
+        curl -fsS http://localhost:8000/v1/chat/completions \
+          -H "Content-Type: application/json" \
+          --data-binary @- <<EOF
+        {
+          "model": "Zyphra/ZONOS3-Small",
+          "messages": [{
+            "role": "user",
+            "content": [{
+              "type": "audio_url",
+              "audio_url": {"url": "data:audio/wav;base64,$(base64 < out.wav | tr -d '\n')"}
+            }]
+          }],
+          "chat_template_kwargs": {"task": "asr"},
+          "temperature": 0.0
+        }
+        EOF
+
+features: {}
+opt_in_features: []
+
+variants:
+  default:
+    precision: bf16
+    vram_minimum_gb: 160
+    description: "2x H100 80 GB with BF16 weights and TP=2"
+    supported_hardware: [h100]
+    hardware_overrides:
+      h100:
+        docker_serve_command: "vllm serve"
+  int8-1xh100:
+    precision: int8
+    vram_minimum_gb: 80
+    description: "1x H100 80 GB with INT8 W8A16 MoE and TP=1"
+    supported_hardware: [h100]
+    base_args:
+      - "--omni"
+      - "--host"
+      - "0.0.0.0"
+      - "--deploy-config"
+      - "/app/vllm-omni/vllm_omni/deploy/zonos3_small_1gpu.yaml"
+    hardware_overrides:
+      h100:
+        docker_serve_command: "vllm serve"
+
+compatible_strategies: []
+hardware_overrides: {}
+strategy_overrides: {}
+
+guide: |
+  ## Overview
+
+  [ZONOS3-Small](https://huggingface.co/Zyphra/ZONOS3-Small) is a 61B
+  audio-language model with 3.9B active parameters per token. Its hybrid
+  Gated DeltaNet and attention backbone uses a 256-expert latent MoE.
+  ZAC-1 decodes 10 codebooks at 15 frames per second into 44.1 kHz mono audio.
+
+  ## Prerequisites
+
+  Use Docker with the NVIDIA Container Toolkit and the
+  `vllm/vllm-omni:zonos3-small` image (Linux amd64 or arm64).
+  The image includes both deployment profiles. The server loads
+  `Zyphra/ZAC-1-hf` automatically. To use local codec weights, mount the
+  directory into the container and set `ZONOS3_CODEC_PATH` to its path inside
+  the container.
+
+  ## Launch the server
+
+  Select a variant and run the generated Docker command. Both profiles use
+  CUDA MPS to share a GPU with the ZAC-1 decoder.
+
+  | Hardware | Variant | Deployment file |
+  | --- | --- | --- |
+  | 2x H100 80 GB | BF16 with TP=2 | `zonos3_small.yaml` |
+  | 1x H100 80 GB | INT8 expert weights with BF16 linear layers | `zonos3_small_1gpu.yaml` |
+
+  ## Client usage
+
+  Start with **Text → Speech** to write `out.wav`. Then select **Speech → Text**
+  and run its request from the same directory. The transcript should read
+  “The last train now leaves at ten.” Both tasks use the same running server.
+
+  | Task | Request controls |
+  | --- | --- |
+  | Streaming speech | Set `stream_format` to `audio` for raw WAV or PCM bytes. |
+  | Voice cloning | Supply `ref_audio` or pre-encoded `ref_audio_codes` with `ref_text`. |
+  | Sound generation and continuation | Set `extra_params.task` to `generate` or `continue`. Continuation requires reference audio or codes. |
+  | Transcription and captioning | Set `chat_template_kwargs.task` to `asr` or `caption` on `/v1/chat/completions`. |
+  | Translation and audio chat | Send a text prompt together with audio in a user message. |
+
+  ## References
+
+  - [H100 deployment and verification examples](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Zyphra/Zonos3-Small-H100.md)
+  - [ZAC-1 codec](https://huggingface.co/Zyphra/ZAC-1-hf)
