@@ -827,6 +827,8 @@ def test_encoder_loads_vaes_on_cpu_for_staged_requests(monkeypatch, tmp_path, en
     assert model._offload_text is enforce_eager
     assert model.video_vae.pin_memory is model.audio_vae.pin_memory is pin
     if enforce_eager:
+        model.language_model = torch.nn.Identity()
+        model.visual = torch.nn.Identity()
         stager = Mock()
         monkeypatch.setattr(encoder, "PinnedModuleStager", stager)
         with model._text_on_device():
@@ -837,6 +839,7 @@ def test_cancelled_prefill_releases_text_without_sampling():
     model = _bare_encoder()
     model._text_stager = Mock()
     for _ in range(2):
+        model._token_tags = torch.tensor([1])
         model.make_omni_output(torch.zeros(1, 5120), request_sample_eligible=[False])
     model._text_stager.offload.assert_not_called()
     model.on_requests_finished({"cancelled"})
