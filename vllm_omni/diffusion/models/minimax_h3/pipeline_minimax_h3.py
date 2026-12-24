@@ -3375,6 +3375,7 @@ class MiniMaxH3Pipeline(
         *,
         height: int,
         width: int,
+        training_precision: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Denoise just ended: its freed activation pages must not stay mapped
         # through the VAE decode peak. Decoding needs only the ViT decoder
@@ -3384,7 +3385,7 @@ class MiniMaxH3Pipeline(
             with current_omni_platform.create_autocast_context(
                 device_type=self.device.type,
                 dtype=self.video_vae.decode_dtype,
-                enabled=True,
+                enabled=not training_precision,
             ):
                 video = self.video_vae.decode_latent(video_latent)
         video = video[..., :height, :width].contiguous()
@@ -5237,12 +5238,18 @@ class MiniMaxH3Pipeline(
         if len(request.prompts) != 1:
             raise OmniClientError("MiniMax H3 supports one request at a time")
         check_request_cancellation()
-        context = self._prepare_request_inputs(
-            request.prompts[0],
-            request.sampling_params,
-        )
-        check_request_cancellation()
         extra = getattr(request.sampling_params, "extra_args", None) or {}
+        preview = extra.get("adaptive_sr") and (self.od_config.additional_config or {}).get(
+            "adaptive_sr_pika_checkpoint"
+        )
+        scope = nullcontext()
+        if preview:
+            from vllm_omni.diffusion.layers.indexed_modulation import training_math
+
+            scope = training_math()
+        with scope:
+            context = self._prepare_request_inputs(request.prompts[0], request.sampling_params)
+        check_request_cancellation()
         adaptive, lr_steps = None, None
         if extra.get("adaptive_sr") is not None and extra["adaptive_sr"] is not False:
             adaptive, lr_steps = self._adaptive_request(request.sampling_params, context)
@@ -5351,6 +5358,11 @@ class MiniMaxH3Pipeline(
                         audio_latent,
                         height=height + 2 * crop_top,
                         width=width,
+                        **(
+                            {"training_precision": True}
+                            if preview and adaptive.low is None and self.device.type == "npu"
+                            else {}
+                        ),
                     )
                     if crop_top:
                         video = video[..., crop_top : crop_top + height, :]

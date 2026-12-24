@@ -908,6 +908,46 @@ class MiniMaxH3Qwen3VLTextMLP(nn.Module):
         return self.down_proj(x)
 
 
+def _pika_text_layer(layer, x, position_embeddings):
+    """Match the four BF16 projection shards and FP32 reduction used to build Pika conditions."""
+    import torch_npu
+
+    def project(parts, weight):
+        outputs = (F.linear(part.contiguous(), w.contiguous()).float() for part, w in zip(parts, weight.chunk(4, 1)))
+        return sum(outputs).to(x.dtype)
+
+    def norm(value, module):
+        return torch_npu.npu_rms_norm(value, module.weight, module.variance_epsilon)[0]
+
+    attn = layer.self_attn
+    h = norm(x, layer.input_layernorm)
+    proj = attn.qkv_proj
+    dim = attn.head_dim
+    q, k, v = proj.weight.split(
+        [proj.local_num_heads * dim, proj.local_num_kv_heads * dim, proj.local_num_kv_heads * dim]
+    )
+    cos, sin = (t.unsqueeze(1) for t in position_embeddings)
+
+    def rotate(weight, module):
+        states = F.linear(h, weight).view(*h.shape[:-1], -1, dim)
+        return torch_npu.npu_rotary_mul(norm(states, module).transpose(1, 2), cos, sin)
+
+    heads = []
+    for qw, kw, vw in zip(q.chunk(4), k.chunk(4), v.chunk(4)):
+        value = F.linear(h, vw).view(*h.shape[:-1], -1, dim).transpose(1, 2)
+        out = F.scaled_dot_product_attention(
+            rotate(qw, attn.q_norm), rotate(kw, attn.k_norm), value, is_causal=True, enable_gqa=True
+        )
+        heads.append(out.transpose(1, 2).flatten(-2))
+    post = layer.post_attention_layernorm
+    h, _, residual = torch_npu.npu_add_rms_norm(
+        project(heads, attn.o_proj.weight), x, post.weight, post.variance_epsilon
+    )
+    gate, up = layer.mlp.gate_up_proj.weight.chunk(2)
+    parts = (torch_npu.npu_swiglu(F.linear(h, torch.cat(pair)), dim=-1) for pair in zip(gate.chunk(4), up.chunk(4)))
+    return residual + project(parts, layer.mlp.down_proj.weight)
+
+
 class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -943,6 +983,11 @@ class MiniMaxH3Qwen3VLTextDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
+        if hidden_states.device.type == "npu" and self.self_attn.o_proj._tp_size == 1:
+            from vllm_omni.diffusion.layers.indexed_modulation import _training_math
+
+            if _training_math.get() and not _is_quantized_linear(self.self_attn.qkv_proj):
+                return _pika_text_layer(self, hidden_states, position_embeddings)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(hidden_states, position_embeddings=position_embeddings)

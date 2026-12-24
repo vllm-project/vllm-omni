@@ -241,3 +241,21 @@ def test_encode_video_falls_back_when_preparation_unsupported(monkeypatch):
     frames = _video(10)
     vae.encode_video(frames)
     assert vae.model.received is frames
+
+
+def test_video_vae_loads_in_fp32(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import vae
+
+    class LoadedError(Exception):
+        pass
+
+    def load(*args, **kwargs):
+        assert torch.get_default_dtype() == torch.float32
+        raise LoadedError
+
+    monkeypatch.setattr(vae, "_load_component_config", lambda _: {"auto_map": {"AutoModel": "model.VAE"}})
+    monkeypatch.setattr(vae, "_load_remote_component", load)
+    with vae.set_default_torch_dtype(torch.bfloat16):
+        with pytest.raises(LoadedError):
+            MiniMaxH3VideoVAE("vae", device=torch.device("cpu"), trust_remote_code=True)
+        assert torch.get_default_dtype() == torch.bfloat16

@@ -212,7 +212,7 @@ def _load_video_vae_encoder(
     }
     source_cls = source_classes[source_class_name]
     source_config = source_cls.load_config(str(source_path))
-    with set_default_torch_dtype(torch.float32), torch.device("cpu"):
+    with torch.device("cpu"):
         model, _unused = source_cls.from_config(source_config, return_unused_kwargs=True, **load_kwargs)
     _remove_modules(model, ("decoder", "post_quant_conv"))
     _load_selected_state_dict(model, weights_path, ("encoder.", "quant_conv."))
@@ -239,7 +239,7 @@ def _load_audio_vae_encoder(
     metadata_path = component_dir / str(config["source_metadata_path"])
     metadata_doc = json.loads(metadata_path.read_text(encoding="utf-8"))
     metadata = metadata_doc["metadata"]["kwargs"]
-    with set_default_torch_dtype(torch.float32), torch.device("cpu"):
+    with torch.device("cpu"):
         model = model_cls(
             encoder_rates=metadata["encoder_rates"],
             decoder_rates=metadata["decoder_rates"],
@@ -416,7 +416,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if self.encode_only:
             self.remote = _load_video_vae_encoder(component_path, self.config_dict)
         else:
-            self.remote = _load_remote_component(component_path, self.config_dict, trust_remote_code=trust_remote_code)
+            with set_default_torch_dtype(torch.float32):
+                self.remote = _load_remote_component(
+                    component_path, self.config_dict, trust_remote_code=trust_remote_code
+                )
             if self.decode_only:
                 _remove_modules(self.remote.model, ("encoder", "quant_conv"))
             if lightvae_decoder_path is not None:
