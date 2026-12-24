@@ -2617,7 +2617,7 @@ def test_scheduler_speculative_payload_gate(
     runner._omni_data_plane = object() if data_plane else None
     runner.model_config = SimpleNamespace(
         async_chunk=async_chunk,
-        supports_native_mrv2_data_plane=data_plane,
+        supports_native_data_plane=data_plane,
         supports_resumable_speech=True,
         session_mode=session_mode,
     )
@@ -2631,7 +2631,7 @@ def test_scheduler_speculative_payload_gate(
 def test_native_resumable_requires_declared_speech_support():
     config = SimpleNamespace(
         async_chunk=True,
-        supports_native_mrv2_data_plane=True,
+        supports_native_data_plane=True,
         session_mode="turn",
         hf_config=SimpleNamespace(model_type="qwen3_omni_moe"),
     )

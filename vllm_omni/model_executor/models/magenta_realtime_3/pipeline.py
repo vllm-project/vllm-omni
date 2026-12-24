@@ -25,11 +25,11 @@ MAGENTA_REALTIME_3_PIPELINE = PipelineConfig(
             final_output_type="audio",
             engine_output_type="audio",
             owns_tokenizer=True,
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             recompute_preemption="fail",
             sampling_constraints={"detokenize": False},
-            mrv2_unsupported_sampling_params=(
+            unsupported_sampling_params=(
                 "presence_penalty",
                 "frequency_penalty",
                 "repetition_penalty",

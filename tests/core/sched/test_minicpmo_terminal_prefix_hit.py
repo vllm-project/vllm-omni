@@ -88,7 +88,7 @@ def _scheduler(prefix_caching, num_spec=NUM_SPEC):
         session_mode="turn",
         use_v2_model_runner=True,
         async_chunk=False,
-        supports_native_mrv2_data_plane=True,
+        supports_native_data_plane=True,
         stage_id=0,
     )
     config.scheduler_config = SchedulerConfig(

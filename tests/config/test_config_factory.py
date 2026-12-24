@@ -995,6 +995,23 @@ class TestCosmos3OmniDeployPipeline:
 
 
 class TestStagePipelineConfig:
+    def test_legacy_capability_keywords_are_normalized_before_projection(self):
+        legacy = StagePipelineConfig(
+            stage_id=0,
+            model_stage="ar",
+            supports_native_mrv2_data_plane=True,
+            supports_duplex_mrv2=True,
+            mrv2_unsupported_sampling_params=("logprobs",),
+        )
+        assert legacy == StagePipelineConfig(
+            stage_id=0,
+            model_stage="ar",
+            supports_native_data_plane=True,
+            supports_duplex=True,
+            unsupported_sampling_params=("logprobs",),
+        )
+        assert all("mrv2" not in f.name for f in fields(legacy))
+
     def test_frozen(self):
         s = StagePipelineConfig(stage_id=0, model_stage="a")
         with pytest.raises(AttributeError):
@@ -2197,9 +2214,9 @@ stages:
         assert stages[0].yaml_engine_args["tensor_parallel_size"] == 2
         assert stages[0].yaml_engine_args["max_num_seqs"] == 1
         assert stages[0].yaml_engine_args["use_v2_model_runner"] is True
-        assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is True
+        assert stages[0].yaml_engine_args["supports_native_data_plane"] is True
         assert stages[1].yaml_engine_args["use_v2_model_runner"] is False
-        assert stages[1].yaml_engine_args["supports_native_mrv2_data_plane"] is False
+        assert stages[1].yaml_engine_args["supports_native_data_plane"] is False
         assert stages[0].yaml_engine_args["hf_overrides"]["minimax_h3_encoder_components"] == {
             "text_encoder": {"parallel_mode": "tp"},
             "video_vae": {"parallel_mode": "patch"},
@@ -2250,12 +2267,12 @@ stages:
         stages = merge_pipeline_deploy(OMNI_PIPELINES[pipeline_key], deploy)
         encoder = next(stage for stage in stages if stage.model_stage == "encoder")
         assert encoder.yaml_engine_args["use_v2_model_runner"] is True
-        assert encoder.yaml_engine_args["supports_native_mrv2_data_plane"] is True
+        assert encoder.yaml_engine_args["supports_native_data_plane"] is True
         for stage in stages:
             if stage is encoder:
                 continue
             assert stage.yaml_engine_args["use_v2_model_runner"] is False
-            assert stage.yaml_engine_args["supports_native_mrv2_data_plane"] is False
+            assert stage.yaml_engine_args["supports_native_data_plane"] is False
 
     @pytest.mark.parametrize(
         "deploy_name",
@@ -3997,7 +4014,7 @@ class TestPlatformOverrides:
 
         if pipeline.stages and deploy.async_chunk:
             # v2 only engages the native plane on stages declaring support.
-            assert all(ps.supports_native_mrv2_data_plane for ps in pipeline.stages)
+            assert all(ps.supports_native_data_plane for ps in pipeline.stages)
 
     def test_moss_local_cuda_default_uses_one_profile_without_hardware_dispatch(self, monkeypatch):
         from vllm.platforms import current_platform
@@ -4144,10 +4161,8 @@ class TestPlatformOverrides:
         assert compilation["cudagraph_mode"] == "FULL"
         assert max(compilation["cudagraph_capture_sizes"]) == 128
         assert "inductor_compile_config" not in compilation
-        assert all(stage.supports_native_mrv2_data_plane for stage in resolve_pipeline_config("moss_tts_delay").stages)
-        assert all(
-            stage.supports_native_mrv2_data_plane for stage in resolve_pipeline_config("moss_tts_realtime").stages
-        )
+        assert all(stage.supports_native_data_plane for stage in resolve_pipeline_config("moss_tts_delay").stages)
+        assert all(stage.supports_native_data_plane for stage in resolve_pipeline_config("moss_tts_realtime").stages)
 
     @pytest.mark.parametrize(
         "pipeline_key,filename,native_stages",
@@ -4164,7 +4179,7 @@ class TestPlatformOverrides:
         stages = merge_pipeline_deploy(pipeline, deploy)
         for stage in stages:
             if stage.stage_id in native_stages:
-                assert stage.yaml_engine_args["supports_native_mrv2_data_plane"]
+                assert stage.yaml_engine_args["supports_native_data_plane"]
 
     def test_platform_mps_rejects_non_boolean(self):
         deploy = load_deploy_config(get_deploy_config_path("moss_tts_local.yaml"))
@@ -4178,19 +4193,19 @@ class TestPlatformOverrides:
         from vllm_omni.config.stage_config import resolve_stage_runner_args
 
         stage = StagePipelineConfig(
-            stage_id=0, model_stage="custom_ar", final_output=True, supports_native_mrv2_data_plane=native
+            stage_id=0, model_stage="custom_ar", final_output=True, supports_native_data_plane=native
         )
         args = resolve_stage_runner_args(DeployConfig(async_chunk=async_chunk), stage)
-        assert args["supports_native_mrv2_data_plane"] is (async_chunk or native)
+        assert args["supports_native_data_plane"] is (async_chunk or native)
 
     @pytest.mark.parametrize("model_type", ["miso_tts", "qwen3_omni_moe_resumable"])
     def test_streaming_pipeline_uses_runner_transport_on_all_stages(self, model_type):
         pipeline = resolve_pipeline_config(model_type)
         deploy = DeployConfig(async_chunk=True)
         stages = merge_pipeline_deploy(pipeline, deploy)
-        assert all(stage.yaml_engine_args["supports_native_mrv2_data_plane"] for stage in stages)
+        assert all(stage.yaml_engine_args["supports_native_data_plane"] for stage in stages)
         config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
-        assert all(stage.model_config.supports_native_mrv2_data_plane for stage in config.stage_configs)
+        assert all(stage.model_config.supports_native_data_plane for stage in config.stage_configs)
 
     def test_non_streaming_mrv2_connected_stage_without_native_data_plane_is_rejected(self):
         miso = resolve_pipeline_config("miso_tts")
@@ -4204,10 +4219,18 @@ class TestPlatformOverrides:
         thinker_only = resolve_pipeline_config("qwen2_5_omni_thinker_only")
         stages = merge_pipeline_deploy(thinker_only, non_streaming)
         assert len(stages) == 1
-        assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is False
+        assert stages[0].yaml_engine_args["supports_native_data_plane"] is False
 
     @pytest.mark.parametrize(
-        "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
+        "reserved",
+        [
+            "use_v2_model_runner",
+            "supports_native_data_plane",
+            "supports_duplex",
+            "supports_native_mrv2_data_plane",
+            "supports_duplex_mrv2",
+            "supports_resumable_speech",
+        ],
     )
     def test_runner_selection_rejects_engine_extras_override(self, reserved):
         pipeline = resolve_pipeline_config("higgs_multimodal_qwen3")
@@ -4218,7 +4241,15 @@ class TestPlatformOverrides:
             VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
 
     @pytest.mark.parametrize(
-        "reserved", ["use_v2_model_runner", "supports_native_mrv2_data_plane", "supports_resumable_speech"]
+        "reserved",
+        [
+            "use_v2_model_runner",
+            "supports_native_data_plane",
+            "supports_duplex",
+            "supports_native_mrv2_data_plane",
+            "supports_duplex_mrv2",
+            "supports_resumable_speech",
+        ],
     )
     def test_runner_selection_rejects_stage_cli_override(self, reserved):
         pipeline = resolve_pipeline_config("higgs_multimodal_qwen3")
@@ -4439,13 +4470,13 @@ class TestAuraOmniDeploy:
     @pytest.mark.parametrize("deploy_name", ["aura_omni_v2.yaml", "aura_omni_v2_2gpu.yaml"])
     def test_aura_omni_v2_deploy_selects_mrv2_on_cuda(self, deploy_name):
         pipeline = resolve_pipeline_config("aura_omni")
-        assert [stage.supports_native_mrv2_data_plane for stage in pipeline.stages] == [
+        assert [stage.supports_native_data_plane for stage in pipeline.stages] == [
             True,
             True,
             True,
             True,
         ]
-        assert [stage.supports_duplex_mrv2 for stage in pipeline.stages] == [
+        assert [stage.supports_duplex for stage in pipeline.stages] == [
             False,
             True,
             True,
@@ -4464,7 +4495,7 @@ class TestAuraOmniDeploy:
             True,
             True,
         ]
-        assert all(stage.yaml_engine_args["supports_native_mrv2_data_plane"] for stage in stages)
+        assert all(stage.yaml_engine_args["supports_native_data_plane"] for stage in stages)
         assert stages[1].yaml_engine_args["logits_processors"] == [
             "vllm_omni.model_executor.models.aura_omni.two_token_logits:AuraTwoTokenLogitsProcessor"
         ]

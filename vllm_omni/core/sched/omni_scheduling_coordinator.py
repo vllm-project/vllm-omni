@@ -22,13 +22,12 @@ from vllm_omni.outputs import SchedulingMetadataUpdate
 logger = init_logger(__name__)
 
 
-def uses_native_mrv2_data_plane(
-    model_config: Any,
-) -> bool:
+def uses_native_data_plane(model_config: Any) -> bool:
+    """Streaming selects runner transport automatically on LLM stages."""
     if not getattr(model_config, "use_v2_model_runner", True):
         return False
     return bool(
-        getattr(model_config, "async_chunk", False) or getattr(model_config, "supports_native_mrv2_data_plane", False)
+        getattr(model_config, "async_chunk", False) or getattr(model_config, "supports_native_data_plane", False)
     )
 
 

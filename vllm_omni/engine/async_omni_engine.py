@@ -20,7 +20,7 @@ from vllm.multimodal.cache import ShmObjectStoreSenderCache
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
 
-from vllm_omni.config.stage_config import STREAMING_UPDATE_TRANSFORM_ATTR, get_unsupported_mrv2_sampling_params
+from vllm_omni.config.stage_config import STREAMING_UPDATE_TRANSFORM_ATTR, get_unsupported_sampling_params
 from vllm_omni.data_entry_keys import REQUEST_ARTIFACT_DIRS_KEY, TRANSFORM_OWNED_META_KEYS
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.engine.async_engine_utils import (
@@ -89,13 +89,13 @@ class AsyncOmniEngine(OmniEngineBase):
         *,
         entry_stage_id: int,
     ) -> None:
-        """Reject active MRV2-incompatible sampling before queue admission."""
+        """Reject unsupported sampling parameters before queue admission."""
         if entry_stage_id != 0 or not getattr(self, "stage_metadata", None):
             return
-        unsupported = tuple(getattr(self.stage_metadata[0], "mrv2_unsupported_sampling_params", ()))
+        unsupported = tuple(getattr(self.stage_metadata[0], "unsupported_sampling_params", ()))
         if not unsupported:
             return
-        bad = get_unsupported_mrv2_sampling_params(params, unsupported)
+        bad = get_unsupported_sampling_params(params, unsupported)
         if bad:
             raise ValueError(
                 "the sampler supports temperature/top-k/top-p/seed sampling only; "

@@ -266,7 +266,7 @@ def test_mrv2_abort_and_publish_output_with_indextts_full_payload():
     2. aborting before first output and after partial output raises no exception, sends no partial
        synthesis payload, emits one terminal marker, cleans up request state, and ignores late output;
     3. Both default indextts2.yaml and indextts2_5.yaml deploy configs declare MRv2 on Stage 0 and
-       Stage 1 with supports_native_mrv2_data_plane=True, unchunked prefill on Stage 0, and
+       Stage 1 with supports_native_data_plane=True, unchunked prefill on Stage 0, and
        opt-in s2mel_allow_tf32=False by default.
     """
     plane, sent_packets, cleaned_reqs = _make_mrv2_data_plane_with_indextts()
@@ -394,9 +394,9 @@ def test_mrv2_abort_and_publish_output_with_indextts_full_payload():
 
     # 3. Verify both IndexTTS pipelines and default MRv2 deploy configs
     for pipeline in (INDEXTTS2_PIPELINE, INDEXTTS25_PIPELINE):
-        assert pipeline.stages[0].supports_native_mrv2_data_plane is True
+        assert pipeline.stages[0].supports_native_data_plane is True
         assert pipeline.stages[0].custom_process_next_stage_input_func.endswith("talker2s2mel_full_payload")
-        assert pipeline.stages[1].supports_native_mrv2_data_plane is True
+        assert pipeline.stages[1].supports_native_data_plane is True
         assert pipeline.stages[1].sync_process_input_func.endswith("talker2s2mel_token_only")
 
     deploy_dir = Path(__file__).parents[4] / "vllm_omni" / "deploy"

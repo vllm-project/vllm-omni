@@ -543,7 +543,7 @@ async def test_streaming_input_to_mrv2_downstream_stage_fails_with_client_error(
     stage1 = FakeStageClient(stage_type="llm", final_output=True)
     v1 = SimpleNamespace(model_config=SimpleNamespace(max_model_len=64))
     mrv2 = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=64, use_v2_model_runner=True, supports_native_mrv2_data_plane=True)
+        model_config=SimpleNamespace(max_model_len=64, use_v2_model_runner=True, supports_native_data_plane=True)
     )
     fixture = orchestrator_factory([stage0, stage1], stage_vllm_configs=[v1, mrv2], async_chunk=True)
     artifact_dir = tmp_path / "request-artifacts"

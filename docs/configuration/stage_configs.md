@@ -370,7 +370,7 @@ source or another backend's CI lane does not establish support for a retired
 workflow.
 
 MRv2 native downstream receivers accept turn-based requests. A pipeline that
-sets `supports_duplex_mrv2` also accepts duplex sessions on those stages;
+sets `supports_duplex` also accepts duplex sessions on those stages;
 Qwen3-Omni and MiniCPM-o 4.5 set that flag. Resumable streaming input without
 a model-owned V2 implementation is unsupported. Pipeline parallelism and
 prefill context parallelism greater than one remain unsupported by the Omni

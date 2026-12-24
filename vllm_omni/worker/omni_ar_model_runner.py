@@ -45,7 +45,7 @@ from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
 )
 from vllm_omni.distributed.omni_connectors.utils.config import stage_sends_async_output
-from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDecode
+from vllm_omni.model_executor.models.interfaces import SupportsKStepDecode
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
@@ -730,7 +730,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if self._kstep_frames > 1:
             # The placeholders reserve query positions for the next Talker
             # step. Only rows with confirmed codec state may enter that loop.
-            model = cast(SupportsMRv2MultiFrameDecode, self.model)
+            model = cast(SupportsKStepDecode, self.model)
             ready = not any(is_warmup_request(req_id) for req_id in input_batch.req_ids) and (
                 model.kstep_rows_ready(input_batch.req_ids)
             )

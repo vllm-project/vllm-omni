@@ -44,7 +44,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.stats import IterationStats
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
-    uses_native_mrv2_data_plane,
+    uses_native_data_plane,
     uses_native_resumable_speech,
 )
 from vllm_omni.data_entry_keys import (
@@ -4510,16 +4510,12 @@ class Orchestrator(OrchestratorBase):
             operation="next_stage_input",
         )
 
-    def _native_mrv2_receiver_stage(self, final_stage_id: int) -> int | None:
-        """First downstream stage without native streaming-session support on MRv2.
-
-        A stage whose pipeline declares ``supports_duplex_mrv2`` owns a V2
-        streaming-prompt implementation, so resumable prompts may cross it.
-        """
+    def _first_turn_only_receiver(self, final_stage_id: int) -> int | None:
+        """First native downstream receiver that cannot accept resumable prompts."""
         for stage_id in range(1, min(final_stage_id, len(self.stage_pools) - 1) + 1):
             vllm_config = getattr(self.stage_pools[stage_id], "stage_vllm_config", None)
             model_config = getattr(vllm_config, "model_config", None)
-            if uses_native_mrv2_data_plane(model_config) and not getattr(model_config, "supports_duplex_mrv2", False):
+            if uses_native_data_plane(model_config) and not getattr(model_config, "supports_duplex", False):
                 return stage_id
         return None
 
@@ -4617,13 +4613,13 @@ class Orchestrator(OrchestratorBase):
                         "and an async chunk receiver",
                     )
                     return
-            mrv2_stage_id = self._native_mrv2_receiver_stage(final_stage_id)
-            if mrv2_stage_id is not None and not native_resume:
+            turn_only_stage_id = self._first_turn_only_receiver(final_stage_id)
+            if turn_only_stage_id is not None and not native_resume:
                 cleanup_request_artifact_dirs(artifact_dirs)
                 await self._fail_request_client_error(
                     request_id,
                     stage_id,
-                    f"streaming (resumable) input is not supported: stage {mrv2_stage_id} supports turn-based "
+                    f"streaming (resumable) input is not supported: stage {turn_only_stage_id} supports turn-based "
                     "requests only. Select a deployment with duplex support for that stage.",
                 )
                 return

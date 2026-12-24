@@ -97,8 +97,8 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
             scheduler_window_policy=_SCHEDULER_WINDOW_POLICY,
             requires_multimodal_data=True,
             engine_output_type="latent",
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             sampling_constraints={
                 "detokenize": True,
                 # The llm2tts bridge discards this boundary and every row
@@ -118,8 +118,8 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
             custom_process_input_func=f"{_PROC}.llm2tts",
             custom_process_next_stage_input_func=f"{_PROC}.tts2code2wav_full_payload",
             async_chunk_process_next_stage_input_func=f"{_PROC}.tts2code2wav_async_chunk",
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             sampling_constraints={
                 "detokenize": False,
                 # The stop id has to be one the vLLM-level head can actually
@@ -138,8 +138,8 @@ MINICPMO_4_5_PIPELINE = PipelineConfig(
             engine_output_type="audio",
             model_arch="MiniCPMO45Code2Wav",
             retains_state_across_chunks=True,
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             sync_process_input_func=f"{_PROC}.tts2code2wav_token_only",
             # Sends the reference audio with the async-chunk placeholder so
             # Code2Wav can prepare it while it waits for chunk 0.
@@ -169,8 +169,8 @@ MINICPMO_4_5_THINKER_ONLY_PIPELINE = PipelineConfig(
             scheduler_window_policy=_SCHEDULER_WINDOW_POLICY,
             requires_multimodal_data=True,
             engine_output_type="latent",
-            supports_native_mrv2_data_plane=True,
-            supports_duplex_mrv2=True,
+            supports_native_data_plane=True,
+            supports_duplex=True,
             sampling_constraints={
                 "detokenize": True,
                 # The native duplex decoder continues through the checkpoint's EOS tokens.

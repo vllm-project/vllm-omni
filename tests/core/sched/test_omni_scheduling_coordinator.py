@@ -20,7 +20,7 @@ import vllm_omni.core.sched.omni_scheduling_coordinator as coord_mod
 from vllm_omni.core.sched.duplex_stage_work import request_perf_chunk
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
     OmniSchedulingCoordinator,
-    uses_native_mrv2_data_plane,
+    uses_native_data_plane,
 )
 from vllm_omni.core.sched.output import OmniChunkRecvHandle
 from vllm_omni.engine.orchestrator import build_engine_core_request_from_tokens
@@ -104,16 +104,16 @@ class MockQueue:
 
 class TestNativeMRV2DataPlaneSelection(unittest.TestCase):
     def test_native_plane_requires_async_chunk_capability(self):
-        native = SimpleNamespace(async_chunk=True, supports_native_mrv2_data_plane=True)
-        non_mrv2 = SimpleNamespace(
+        native = SimpleNamespace(async_chunk=True, supports_native_data_plane=True)
+        diffusion = SimpleNamespace(
             use_v2_model_runner=False,
             async_chunk=True,
-            supports_native_mrv2_data_plane=True,
+            supports_native_data_plane=True,
         )
 
-        self.assertTrue(uses_native_mrv2_data_plane(native))
-        self.assertFalse(uses_native_mrv2_data_plane(non_mrv2))
-        self.assertFalse(uses_native_mrv2_data_plane(SimpleNamespace(async_chunk=False)))
+        self.assertTrue(uses_native_data_plane(native))
+        self.assertFalse(uses_native_data_plane(diffusion))
+        self.assertFalse(uses_native_data_plane(SimpleNamespace(async_chunk=False)))
 
 
 @pytest.mark.parametrize("stage_id", [0, 1, 2])

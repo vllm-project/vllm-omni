@@ -261,7 +261,7 @@ def test_unsupported_mrv2_sampling_is_rejected_before_queue_and_does_not_poison_
             final_output=False,
             final_output_type=None,
             stage_type="llm",
-            mrv2_unsupported_sampling_params=("repetition_penalty",),
+            unsupported_sampling_params=("repetition_penalty",),
         )
     ]
     engine.request_queue = mocker.Mock()

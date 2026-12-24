@@ -209,7 +209,7 @@ def test_hunyuan_ar_platform_runner_defaults(platform, deploy_name, pipeline_key
     deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / deploy_name), platform=platform)
     stages = merge_pipeline_deploy(pipeline, deploy)
     assert stages[0].yaml_engine_args["use_v2_model_runner"] is True
-    assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is True
+    assert stages[0].yaml_engine_args["supports_native_data_plane"] is True
 
 
 @pytest.mark.parametrize("platform", ["npu", "cuda", "xpu"])
@@ -250,7 +250,7 @@ def test_hunyuan_ar_a2_graph_profile(platform, monkeypatch, tmp_path):
     pipeline = _resolve_pipeline_or_skip("hunyuan_image3_ar")
     base_args = merge_pipeline_deploy(pipeline, base)[0].yaml_engine_args
     graph_args = merge_pipeline_deploy(pipeline, graph)[0].yaml_engine_args
-    for key in ("use_v2_model_runner", "supports_native_mrv2_data_plane", "hf_overrides"):
+    for key in ("use_v2_model_runner", "supports_native_data_plane", "hf_overrides"):
         assert graph_args[key] == base_args[key]
     stage = graph.stages[0]
     assert stage.enforce_eager is False
@@ -1764,7 +1764,7 @@ def _qwen3_omni_pipeline() -> PipelineConfig:
     from dataclasses import replace
 
     pipeline = _resolve_pipeline_or_skip("qwen3_omni_moe", Qwen3OmniMoeConfig())
-    return replace(pipeline, stages=tuple(replace(s, supports_native_mrv2_data_plane=True) for s in pipeline.stages))
+    return replace(pipeline, stages=tuple(replace(s, supports_native_data_plane=True) for s in pipeline.stages))
 
 
 @pytest.mark.parametrize("inherited", [False, True], ids=["default", "inherited"])
@@ -2492,8 +2492,8 @@ def test_sub_config_fields_match_structured_scopes():
         "custom_voice_dir",
         "task_type",
         "codec_frame_rate_hz",
-        "supports_native_mrv2_data_plane",
-        "supports_duplex_mrv2",
+        "supports_native_data_plane",
+        "supports_duplex",
         "supports_resumable_speech",
         "supports_live_sessions",
         "enforce_eager",
@@ -3949,23 +3949,23 @@ def test_async_chunk_auto_disabled_without_processor():
 
 
 def test_duplex_session_validation():
-    from vllm_omni.config.stage_config import validate_native_mrv2_session
+    from vllm_omni.config.stage_config import validate_native_session
 
     ps = StagePipelineConfig(
         stage_id=1,
         model_stage="tts",
         input_sources=(0,),
-        supports_native_mrv2_data_plane=True,
-        supports_duplex_mrv2=True,
+        supports_native_data_plane=True,
+        supports_duplex=True,
     )
-    # Allowed when supports_duplex_mrv2 is True
+    # Allowed when supports_duplex is True
     deploy_duplex = DeployConfig(session_mode="duplex")
-    validate_native_mrv2_session(deploy_duplex, ps)
+    validate_native_session(deploy_duplex, ps)
 
-    # Rejected when supports_duplex_mrv2 is False
-    ps_no_duplex = replace(ps, supports_duplex_mrv2=False)
+    # Rejected when supports_duplex is False
+    ps_no_duplex = replace(ps, supports_duplex=False)
     with pytest.raises(ValueError, match="supports session_mode 'turn' only"):
-        validate_native_mrv2_session(deploy_duplex, ps_no_duplex)
+        validate_native_session(deploy_duplex, ps_no_duplex)
 
 
 @pytest.mark.parametrize("execution_type", list(StageExecutionType))
