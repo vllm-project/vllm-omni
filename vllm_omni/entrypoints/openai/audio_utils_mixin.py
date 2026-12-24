@@ -1,6 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Audio serving utility mixin.
 
+PUT HERE:
+  - AudioMixin helpers that convert audio tensors/bytes/formats for speech
+    and audio serving classes (shared by multiple serving paths).
+
+DO NOT PUT HERE:
+  - FastAPI route / form / job orchestration peeled from ``api_server.py``.
+    Put those under an audio package ``helpers.py`` (or audio serving modules)
+    when extracted.
+
+LONGEVITY:
+  - This root mixin is a **temporary shared home**.
+  - TODO(#5227, P1.1): tidy up / move with the audio/speech family split
+    in the Phase 1 audio PR; do not treat this file as the long-term owner.
+  - Endpoint-family helpers under an audio package are the longer home for
+    route-adjacent logic.
+
+See ``openai/README.md`` (utils vs helpers, no overlap).
+"""
+
+import struct
 from io import BytesIO
 
 import numpy as np
@@ -8,7 +29,22 @@ import torch
 import torchaudio
 from vllm.logger import init_logger
 
-from vllm_omni.entrypoints.openai.protocol.audio import DEFAULT_AUDIO_FORMAT, AudioResponse, CreateAudio
+try:
+    import pybase64 as base64
+except ImportError:
+    import base64
+
+from vllm_omni.entrypoints.openai.protocol.audio import (
+    DEFAULT_AUDIO_FORMAT,
+    AudioChunkMetadata,
+    AudioResponse,
+    CreateAudio,
+)
+from vllm_omni.utils.audio import float32_to_pcm16_bytes as _float32_to_pcm16_bytes
+
+# Re-exported: serving_speech and the audio tests import it from here.
+from vllm_omni.utils.audio_resample import StreamingAudioResampler  # noqa: F401
+from vllm_omni.utils.pcm_wave import mono_pcm16_header
 
 try:
     import soundfile
@@ -18,93 +54,52 @@ except ImportError:
 logger = init_logger(__name__)
 
 
-class StreamingAudioResampler:
-    """Stateful resampler for streaming mono audio.
+def create_wav_header(sample_rate: int, num_channels: int = 1, bits_per_sample: int = 16) -> bytes:
+    """Create a WAV header with placeholder size values for streaming.
 
-    Only integer downsampling ratios are supported so every input chunk can
-    produce output without buffering the complete stream.
+    Uses 0xFFFFFFFF as placeholder for data size fields, which is accepted
+    by most audio clients and matches OpenAI's streaming WAV implementation.
+
+    Args:
+        sample_rate: Audio sample rate in Hz
+        num_channels: Number of audio channels (1 for mono, 2 for stereo)
+        bits_per_sample: Bits per sample (typically 16)
+
+    Returns:
+        44-byte WAV header as bytes
     """
+    byte_rate = sample_rate * num_channels * bits_per_sample // 8
+    block_align = num_channels * bits_per_sample // 8
 
-    def __init__(self, source_rate: int, target_rate: int):
-        if source_rate <= 0 or target_rate <= 0:
-            raise ValueError("Audio sample rates must be positive")
-        self.source_rate = source_rate
-        self.target_rate = target_rate
-        if source_rate < target_rate or source_rate % target_rate != 0:
-            raise ValueError(
-                "Streaming audio resampling requires an integer downsampling ratio, "
-                f"got {source_rate} Hz to {target_rate} Hz"
-            )
+    # Use 0xFFFFFFFF as placeholder for unknown size (streaming)
+    placeholder_size = 0xFFFFFFFF
 
-        self._ratio = source_rate // target_rate
-        self._buffer = np.empty((0,), dtype=np.float32)
-        self._buffer_start = 0
-        self._total_samples = 0
-        self._next_center = 0
+    # ref https://docs.fileformat.com/audio/wav/
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",  # ChunkID
+        placeholder_size,  # ChunkSize (placeholder)
+        b"WAVE",  # Format
+        b"fmt ",  # Subchunk1ID
+        16,  # Subchunk1Size (16 for PCM)
+        1,  # AudioFormat (1 for PCM)
+        num_channels,  # NumChannels
+        sample_rate,  # SampleRate
+        byte_rate,  # ByteRate
+        block_align,  # BlockAlign
+        bits_per_sample,  # BitsPerSample
+        b"data",  # Subchunk2ID
+        placeholder_size,  # Subchunk2Size (placeholder)
+    )
 
-        if self._ratio == 1:
-            self._taps = np.ones((1,), dtype=np.float32)
-        else:
-            # Use a Kaiser-windowed sinc and leave a small transition band
-            # below the target Nyquist frequency.
-            num_taps = 20 * self._ratio + 1
-            half = num_taps // 2
-            offsets = np.arange(num_taps, dtype=np.float64) - half
-            cutoff = 0.95 / self._ratio
-            taps = cutoff * np.sinc(cutoff * offsets) * np.kaiser(num_taps, 5.0)
-            self._taps = (taps / taps.sum()).astype(np.float32)
-
-    def process(self, audio: np.ndarray, *, final: bool = False) -> np.ndarray:
-        chunk = np.asarray(audio, dtype=np.float32)
-        if chunk.ndim != 1:
-            raise ValueError(f"Streaming audio resampling only supports mono audio, got shape {chunk.shape}")
-
-        if self._ratio == 1:
-            return chunk
-
-        if chunk.size:
-            self._buffer = np.concatenate((self._buffer, chunk))
-            self._total_samples += int(chunk.size)
-
-        half = self._taps.size // 2
-        max_center = self._total_samples - 1 if final else self._total_samples - 1 - half
-        if self._next_center > max_center:
-            return np.empty((0,), dtype=np.float32)
-
-        centers = np.arange(self._next_center, max_center + 1, self._ratio, dtype=np.int64)
-        first_center = int(centers[0])
-        last_center = int(centers[-1])
-        window_start = first_center - half
-        window_end = last_center + half
-        segment = np.zeros((window_end - window_start + 1,), dtype=np.float32)
-
-        copy_start = max(window_start, self._buffer_start, 0)
-        copy_end = min(window_end + 1, self._buffer_start + self._buffer.size)
-        if copy_end > copy_start:
-            dst_start = copy_start - window_start
-            src_start = copy_start - self._buffer_start
-            segment[dst_start : dst_start + copy_end - copy_start] = self._buffer[
-                src_start : src_start + copy_end - copy_start
-            ]
-
-        windows = np.lib.stride_tricks.sliding_window_view(segment, self._taps.size)[:: self._ratio]
-        output = windows @ self._taps[::-1]
-        self._next_center = last_center + self._ratio
-
-        keep_from = max(0, self._next_center - half)
-        drop = min(max(keep_from - self._buffer_start, 0), self._buffer.size)
-        if drop:
-            self._buffer = self._buffer[drop:]
-            self._buffer_start += int(drop)
-
-        return np.asarray(output, dtype=np.float32)
+    return header
 
 
 class AudioMixin:
     """Mixin class to add audio-related utilities."""
 
     def create_audio(self, audio_obj: CreateAudio) -> AudioResponse:
-        """Convert audio tensor to bytes in the specified format."""
+        """Encode audio after normalizing its explicit or legacy channel layout."""
 
         audio_tensor = audio_obj.audio_tensor
         sample_rate = audio_obj.sample_rate
@@ -123,11 +118,14 @@ class AudioMixin:
                 "Only mono (1D) and stereo (2D) are supported."
             )
 
-        if audio_tensor.ndim == 2 and audio_tensor.shape[0] == 2:
+        if audio_tensor.ndim == 2 and (
+            audio_obj.audio_layout == "channels_first"
+            or (audio_obj.audio_layout is None and audio_tensor.shape[0] == 2)
+        ):
             # Convert from [channels, samples] to [samples, channels]
             audio_tensor = audio_tensor.T
 
-        audio_tensor, sample_rate = self._apply_speed_adjustment(audio_tensor, speed, sample_rate)
+        audio_tensor = self.apply_speed_adjustment(audio_tensor, speed)
 
         if audio_obj.output_sample_rate is not None and audio_obj.output_sample_rate != sample_rate:
             audio_tensor = self._resample_audio(audio_tensor, sample_rate, audio_obj.output_sample_rate)
@@ -147,16 +145,40 @@ class AudioMixin:
 
         soundfile_format, media_type, kwargs = supported_formats[response_format]
 
-        with BytesIO() as buffer:
-            soundfile.write(buffer, audio_tensor, sample_rate, format=soundfile_format, **kwargs)
-            audio_data = buffer.getvalue()
+        audio_data: bytes | str
+        if (
+            response_format == "wav"
+            and isinstance(audio_tensor, np.ndarray)
+            and audio_tensor.dtype == np.float32
+            and audio_tensor.ndim == 1
+            and 0 < audio_tensor.size * 2 <= 0xFFFFFFFF - 36
+            and isinstance(sample_rate, int)
+            and 0 < sample_rate <= 0x7FFFFFFF
+        ):
+            pcm = _float32_to_pcm16_bytes(audio_tensor)
+            audio_data = mono_pcm16_header(sample_rate, len(pcm)) + pcm
+        elif response_format == "pcm" and isinstance(audio_tensor, np.ndarray) and audio_tensor.dtype == np.float32:
+            # Through BytesIO, soundfile makes a Python callback per block;
+            # streamed chunks made that the API workers' largest cost.
+            audio_data = _float32_to_pcm16_bytes(audio_tensor)
+        else:
+            with BytesIO() as buffer:
+                soundfile.write(buffer, audio_tensor, sample_rate, format=soundfile_format, **kwargs)
+                audio_data = buffer.getvalue()
 
         if base64_encode:
-            import base64
+            audio_data = base64.b64encode(audio_data).decode("ascii")
 
-            audio_data = base64.b64encode(audio_data).decode("utf-8")
-
-        return AudioResponse(audio_data=audio_data, media_type=media_type)
+        return AudioResponse(
+            audio_data=audio_data,
+            media_type=media_type,
+            audio_metadata=AudioChunkMetadata(
+                format=response_format,
+                sample_rate_hz=int(sample_rate),
+                frame_count=int(audio_tensor.shape[0]),
+                channels=1 if audio_tensor.ndim == 1 else int(audio_tensor.shape[1]),
+            ),
+        )
 
     @staticmethod
     def _resample_audio(audio_tensor: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
@@ -171,7 +193,8 @@ class AudioMixin:
         resampled = torchaudio.functional.resample(waveform, source_rate, target_rate).cpu().numpy()
         return resampled.T if audio_array.ndim == 2 else resampled
 
-    def _apply_speed_adjustment(self, audio_tensor: np.ndarray, speed: float, sample_rate: int):
+    @staticmethod
+    def apply_speed_adjustment(audio_tensor: np.ndarray, speed: float) -> np.ndarray:
         """Apply speed adjustment to the audio tensor while preserving pitch.
 
         Uses torchaudio's phase vocoder (Spectrogram → TimeStretch →
@@ -179,7 +202,7 @@ class AudioMixin:
         changing pitch.
         """
         if speed == 1.0:
-            return audio_tensor, sample_rate
+            return audio_tensor
 
         try:
             if not np.issubdtype(audio_tensor.dtype, np.floating):
@@ -223,7 +246,7 @@ class AudioMixin:
             result = result.squeeze(0).numpy()
             if channels_last:
                 result = result.T
-            return result, sample_rate
+            return result
         except Exception as e:
             logger.error(f"An error occurred during speed adjustment: {e}")
             raise ValueError("Failed to apply speed adjustment.") from e

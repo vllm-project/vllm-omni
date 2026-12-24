@@ -13,8 +13,9 @@ import os
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 import pytest
+from vllm.platforms import current_platform
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks, hardware_test
 from tests.helpers.media import get_asset_path
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 
@@ -57,7 +58,13 @@ tts_server_params = [
     pytest.param(
         (MODEL, get_cuda_graph_config()),
         id="no_cuda_graph",
-    )
+        marks=hardware_marks(res={"rocm": "MI325"}, num_cards=1),
+    ),
+    pytest.param(
+        (MODEL, get_deploy_config_path("qwen3_tts.yaml")),
+        id="async_chunk",
+        marks=pytest.mark.skipif(not current_platform.is_cuda(), reason="This async chunk profile is tested on CUDA"),
+    ),
 ]
 
 

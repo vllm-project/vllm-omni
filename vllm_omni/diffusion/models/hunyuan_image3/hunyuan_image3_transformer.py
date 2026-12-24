@@ -4,6 +4,7 @@
 import inspect
 import logging
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, cast
@@ -59,7 +60,7 @@ from vllm.v1.attention.backend import AttentionType
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionMetadata,
 )
-from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_allgather_parallel_world_size,
@@ -75,7 +76,15 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelOutput,
 )
 from vllm_omni.diffusion.distributed.utils import get_local_device
-from vllm_omni.diffusion.forward_context import set_forward_context_denoise_step_idx
+from vllm_omni.diffusion.forward_context import (
+    begin_scheduled_denoise,
+    check_scheduler_sigmas,
+    get_forward_context,
+    get_paged_kv_computed_tokens,
+    is_forward_context_available,
+    paged_kv_prefill,
+    set_forward_context_denoise_step_idx,
+)
 from vllm_omni.diffusion.layers.fused_moe import FusedMoE
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
@@ -630,6 +639,7 @@ class ImageInfo:
 
         self.add_timestep_token = kwargs.get("add_timestep_token", True)
         self.add_guidance_token = kwargs.get("add_guidance_token", False)
+        self.add_timestep_r_token = kwargs.get("add_timestep_r_token", False)
         self.use_front_boi_token = kwargs.get("use_front_boi_token", True)
         self.add_image_shape_token = kwargs.get("add_image_shape_token", True)
 
@@ -667,6 +677,7 @@ class ImageInfo:
                 token_length=self.image_token_length,
                 add_timestep_token=self.add_timestep_token,
                 add_guidance_token=self.add_guidance_token,
+                add_timestep_r_token=self.add_timestep_r_token,
                 use_front_boi_token=self.use_front_boi_token,
                 add_image_shape_token=self.add_image_shape_token,
                 base_size=self.base_size,
@@ -875,11 +886,32 @@ class HunYuanRotary2DEmbedder:
         q = self.rope(q.to(torch.float32), cos, sin)
         k = self.rope(k.to(torch.float32), cos, sin)
 
-        # 5. Restore original shape + convert to bfloat16
-        q = q.reshape(hidden_states.shape[0], self.num_heads * self.head_dim).to(torch.bfloat16)
-        k = k.reshape(hidden_states.shape[0], self.num_kv_heads * self.head_dim).to(torch.bfloat16)
+        q = q.reshape(hidden_states.shape[0], self.num_heads * self.head_dim)
+        k = k.reshape(hidden_states.shape[0], self.num_kv_heads * self.head_dim)
         hidden_states = hidden_states.reshape(hidden_states_shape)
         return q, k
+
+
+def _require_attention_mask_support(record: ScheduleCandidate) -> str | None:
+    """Schedule candidate check for ImageKVCacheManager.attn (see Attention.add_schedule_candidate_check).
+
+    The dense path sends a 4D attention mask with ``full_attn_spans`` on every forward. A backend that honors
+    the spans or declares dense 4D mask support runs it only if it also takes the mask. Any other backend
+    raises at the first dense forward that selects the profile if the profile names it; if the role uses the
+    platform default, that forward falls back to SDPA as outside a schedule, so the check accepts it. The
+    paged path sends no mask; there, startup validation already requires every candidate to match the
+    baseline paged backend.
+    """
+    backend_cls = record.backend_cls
+    if backend_cls.supports_piecewise_spans or backend_cls.supports_dense_4d_mask(record.spec):
+        if backend_cls.supports_attention_mask(record.spec):
+            return None
+    elif record.spec is None:
+        return None
+    return (
+        "HunyuanImage3 image attention sends a 4D attention mask with full_attn_spans on every dense "
+        "forward, so the backend must take the mask and either honor full_attn_spans or consume a dense 4D mask"
+    )
 
 
 class ImageKVCacheManager(nn.Module):
@@ -924,10 +956,11 @@ class ImageKVCacheManager(nn.Module):
             num_kv_heads=self.num_kv_heads,
             prefix=f"{prefix}.attn" if prefix else "",
             paged_kv_cache_role="primary",
-            # Hunyuan image RoPE produces bfloat16 K and denoising runs under
-            # bfloat16 autocast, independent of the weight-loading dtype.
             paged_kv_cache_dtype=torch.bfloat16,
         )
+        # The dense image attention path always sends a 4D mask together with full_attn_spans.
+        # Startup validation runs this check only with a schedule.
+        self.attn.add_schedule_candidate_check(_require_attention_mask_support)
 
     @staticmethod
     def _get_current_starts(
@@ -1095,8 +1128,6 @@ class ImageKVCacheManager(nn.Module):
         layer resolves the actual CUDA or Ascend paged kernel.
         """
 
-        if uncond_cfg_prefill:
-            raise RuntimeError("Hunyuan negative-CFG prefill must run before paged row activation")
         if self._injected_ar_kv is not None:
             raise NotImplementedError("Hunyuan Scheduler-paged KV does not support imported AR KV")
         if not query_lens or len(seq_lens) != len(query_lens):
@@ -1107,7 +1138,6 @@ class ImageKVCacheManager(nn.Module):
         self.clear_legacy_prompt_kv_cache()
         bs = len(query_lens)
         q_len = query_lens[0]
-        seq_len = seq_lens[0]
         assert query.shape[0] == bs * q_len, f"{query.shape[0]} != {bs * q_len}"
 
         head_num_per_rank = query.shape[1]
@@ -1119,22 +1149,19 @@ class ImageKVCacheManager(nn.Module):
         value = value.reshape(bs, q_len, kv_head_num_per_rank, head_dim)
 
         joint_text_query = joint_text_key = joint_text_value = None
-        if self.sp_size > 1 and first_step:
+        if self.sp_size > 1 and uncond_cfg_prefill:
+            joint_text_query, joint_text_key, joint_text_value = query, key, value
+            query, key, value = query[:, :0], key[:, :0], value[:, :0]
+        elif self.sp_size > 1 and first_step:
             if shard_image_size is None or shard_image_size <= 0:
                 raise ValueError("Hunyuan paged Ulysses requires a positive local image shard size")
-            local_prompt_len = seq_len - shard_image_size
             joint_query_len = query.shape[1] - shard_image_size
-            if local_prompt_len != joint_query_len:
-                raise ValueError(
-                    "Hunyuan paged Ulysses prompt layout mismatch: "
-                    f"key_prompt={local_prompt_len}, query_prompt={joint_query_len}"
-                )
             joint_text_query = query[:, :joint_query_len]
-            joint_text_key = key[:, :local_prompt_len]
-            joint_text_value = value[:, :local_prompt_len]
+            joint_text_key = key[:, :joint_query_len]
+            joint_text_value = value[:, :joint_query_len]
             query = query[:, joint_query_len:]
-            key = key[:, local_prompt_len:]
-            value = value[:, local_prompt_len:]
+            key = key[:, joint_query_len:]
+            value = value[:, joint_query_len:]
 
         if joint_text_query is None:
             attn_metadata = AttentionMetadata(full_attn_spans=full_attn_spans)
@@ -1252,6 +1279,8 @@ class ImageKVCacheManager(nn.Module):
     ) -> torch.Tensor:
         self.image_token_len = kwargs.get("num_image_tokens")
         if self.attn.is_paged_kv_active():
+            # A native connector fills the same Scheduler-owned pages as
+            # local prefill. Imported prefixes need no dense reconstruction.
             full_attn_spans = kwargs.get("full_attn_spans")
             if full_attn_spans is None:
                 raise ValueError("Hunyuan Scheduler-paged KV requires full_attn_spans metadata")
@@ -1442,6 +1471,9 @@ class HunyuanImage3Config(PretrainedConfig):
         vit=None,
         vit_processor=None,
         vit_aligner=None,
+        # Distillation flags
+        cfg_distilled: bool = False,
+        use_meanflow: bool = False,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -1521,6 +1553,10 @@ class HunyuanImage3Config(PretrainedConfig):
         self.patch_embed_hidden_dim = patch_embed_hidden_dim
         self.image_base_size = image_base_size
 
+        # Distillation flags
+        self.cfg_distilled = cfg_distilled
+        self.use_meanflow = use_meanflow
+
         # token id
         self.eod_token_id = eod_token_id
         self.im_start_id = im_start_id
@@ -1555,7 +1591,7 @@ class HunyuanImage3ImageProcessor:
         )
         self.vision_encoder_processor = Siglip2ImageProcessorFast.from_dict(config.vit_processor)
 
-    def build_image_info(self, image_size):
+    def build_image_info(self, image_size, add_guidance_token=False, add_timestep_r_token=False):
         # parse image size (HxW, H:W, or <img_ratio_i>)
         if isinstance(image_size, str):
             if image_size.startswith("<img_ratio_"):
@@ -1592,6 +1628,8 @@ class HunyuanImage3ImageProcessor:
             token_height=token_height,
             base_size=base_size,
             ratio_index=ratio_idx,
+            add_guidance_token=add_guidance_token,
+            add_timestep_r_token=add_timestep_r_token,
         )
         return image_info
 
@@ -1642,6 +1680,7 @@ class HunYuanSparseMoeBlock(nn.Module):
         layer_id: int = -1,
         prefix: str = "",
         enable_eplb: bool = False,
+        shared_router_dtype: torch.dtype = torch.float32,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -1673,11 +1712,19 @@ class HunYuanSparseMoeBlock(nn.Module):
         self.n_logical_experts = self.n_routed_experts
         self.n_redundant_experts = 0
 
+        gate_quant_config = None
+        if quant_config is not None and current_omni_platform.is_npu():
+            from vllm_omni.platforms.npu.platform import get_modelslim_layer_quant_type
+
+            if get_modelslim_layer_quant_type(quant_config, f"{prefix}.gate") == "W8A8_MXFP8":
+                gate_quant_config = quant_config
+        self._shared_router_dtype = None if gate_quant_config is not None else shared_router_dtype
         self.gate = ReplicatedLinear(
             config.hidden_size,
             config.num_experts,
             bias=False,
-            quant_config=quant_config,
+            quant_config=gate_quant_config,
+            params_dtype=self._shared_router_dtype,
             prefix=f"{prefix}.gate",
         )
         if config.use_mixed_mlp_moe > 0:
@@ -1709,22 +1756,31 @@ class HunYuanSparseMoeBlock(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=top_k > 1,
-            quant_config=quant_config,
+            quant_config=current_omni_platform.resolve_expert_quant_config(quant_config, f"{prefix}.experts"),
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
             pcp_size=None if enable_expert_parallel else 1,
         )
+        self.make_token_layout = getattr(self.experts, "make_token_layout", None)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, *, layout: object | None = None) -> torch.Tensor:
         # NOTE: hidden_states can have either 1D or 2D shape.
         orig_shape = hidden_states.shape
         hidden_dim = hidden_states.shape[-1]
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        # router_logits: (num_tokens, n_experts)
-        router_logits, _ = self.gate(hidden_states)
-        final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits)
+        # MoE routing runs in FP32 by default, matching the official Hunyuan
+        # implementation. ``None`` opts a caller back into the model dtype.
+        if self._shared_router_dtype is not None:
+            with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+                router_logits, _ = self.gate(hidden_states.to(dtype=self._shared_router_dtype))
+        else:
+            router_logits, _ = self.gate(hidden_states)
+        if layout is not None and self.make_token_layout is not None:
+            final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits, layout=layout)
+        else:
+            final_hidden_states = self.experts(hidden_states=hidden_states, router_logits=router_logits)
 
         return final_hidden_states.view(orig_shape)
 
@@ -1744,6 +1800,7 @@ class HunYuanAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         prefix: str = "",
         layer_id: int = -1,
+        rope_device: torch.device | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -1800,12 +1857,19 @@ class HunYuanAttention(nn.Module):
         if rope_scaling is not None:
             # for t2t, fallback rotary_emb type from 'custom' to default.
             rope_scaling["rope_type"] = "default"
-        self.rotary_emb = get_rope(
-            head_size=self.head_dim,
-            max_position=max_position_embeddings,
-            rope_parameters=rope_scaling,
-            is_neox_style=True,
-        )
+        # Shared weights stay on meta until attach; private RoPE caches need real data.
+        with rope_device if rope_device is not None else nullcontext():
+            self.rotary_emb = get_rope(
+                head_size=self.head_dim,
+                max_position=max_position_embeddings,
+                rope_parameters=rope_scaling,
+                is_neox_style=True,
+            )
+        # get_rope may return a cached module without observing rope_device.
+        if rope_device is not None and self.rotary_emb.cos_sin_cache.is_meta:
+            raise ValueError(
+                "Shared-backbone loading received a cached meta RoPE; a materialized RoPE cache is required."
+            )
         # which attention, from vllm or omni?
         # try use Atten from diffusion
         self.attn = Attention(
@@ -1826,7 +1890,9 @@ class HunYuanAttention(nn.Module):
             num_kv_heads=self.num_kv_heads,
             scaling=self.scaling,
             image_token_len=4097,
-            prefix=f"{prefix}.image_attn",
+            # Native Mooncake pairs this canonical KV layer name with the AR
+            # HunYuanAttention: model.layers.N.self_attn.attn. Keep both in sync.
+            prefix=f"model.{prefix}",
         )
         self.image_rope2d_emb = HunYuanRotary2DEmbedder(
             num_heads=self.num_heads,
@@ -1860,17 +1926,26 @@ class HunYuanAttention(nn.Module):
             value_states = v.reshape(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
             cache_kwargs = {"cache_position": position_ids}
             key_states, value_states = past_key_value.update(key_states, value_states, self.layer_id, cache_kwargs)
-        # for image_generation
-        if kwargs.get("mode", "gen_text") == "gen_image":
-            # assert positions is None, "positions should be None for image attention"
+        is_image = kwargs.get("mode", "gen_text") == "gen_image"
+        fp32_image_qk_norm = (
+            is_image
+            and self.use_qk_norm
+            and v.dtype == torch.bfloat16
+            and v.is_cuda
+            and current_omni_platform.is_cuda()
+        )
+        if is_image:
             q, k = self.image_rope2d_emb(q, k, hidden_states, custom_pos_emb, **kwargs)
+            if not fp32_image_qk_norm:
+                q, k = q.bfloat16(), k.bfloat16()
         else:
             q, k = self.rotary_emb(positions, q, k)
         if self.use_qk_norm:
             q = self.query_layernorm(q.view(-1, self.num_heads, self.head_dim).contiguous())
             k = self.key_layernorm(k.view(-1, self.num_kv_heads, self.head_dim).contiguous())
-        # for image_generation
-        if kwargs.get("mode", "gen_text") == "gen_image":
+        if is_image:
+            if fp32_image_qk_norm:
+                q, k = q.to(v.dtype), k.to(v.dtype)
             attn_output = self.image_attn(q, k, v, attention_mask=attention_mask, **kwargs)
         else:
             attn_output = self.attn(q, k, v)
@@ -1884,7 +1959,13 @@ class HunYuanAttention(nn.Module):
 
 class HunyuanImage3DecoderLayer(nn.Module):
     def __init__(
-        self, config: HunyuanImage3Config, quant_config: QuantizationConfig | None, layer_idx: int, prefix: str = ""
+        self,
+        config: HunyuanImage3Config,
+        quant_config: QuantizationConfig | None,
+        layer_idx: int,
+        prefix: str = "",
+        shared_router_dtype: torch.dtype = torch.float32,
+        rope_device: torch.device | None = None,
     ):
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -1919,6 +2000,7 @@ class HunyuanImage3DecoderLayer(nn.Module):
                 cache_config=None,
                 prefix=f"{prefix}.self_attn",
                 layer_id=layer_idx,
+                rope_device=rope_device,
             )
         else:
             raise RuntimeError(f"Unsupported attention type: {attention_type}")
@@ -1928,7 +2010,11 @@ class HunyuanImage3DecoderLayer(nn.Module):
             or (isinstance(config.num_experts, list) and max(config.num_experts) > 1)
         ) and layer_idx >= config.moe_layer_num_skipped:
             self.mlp = HunYuanSparseMoeBlock(
-                config, quant_config=quant_config, layer_id=layer_idx, prefix=f"{prefix}.mlp"
+                config,
+                quant_config=quant_config,
+                layer_id=layer_idx,
+                prefix=f"{prefix}.mlp",
+                shared_router_dtype=shared_router_dtype,
             )
         else:
             self.mlp = HunYuanMLP(
@@ -1991,7 +2077,25 @@ class HunyuanImage3DecoderLayer(nn.Module):
         # Fully Connected
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        if (
+            isinstance(self.mlp, HunYuanSparseMoeBlock)
+            and self.mlp.make_token_layout is not None
+            and (sp_world_size := get_sequence_parallel_world_size()) > 1
+        ):
+            shard_image_size = kwargs.get("shard_image_size", 0)
+            padded_tokens = hidden_states.shape[1]
+            prefix_tokens = padded_tokens - shard_image_size
+            image_rows = shard_image_size * sp_world_size - kwargs.get("shard_padding_size", 0)
+            shard_start = get_sequence_parallel_rank() * shard_image_size
+            valid_image_rows = max(0, min(shard_image_size, image_rows - shard_start))
+            layout = self.mlp.make_token_layout(
+                prefix_tokens=prefix_tokens,
+                valid_tokens=prefix_tokens + valid_image_rows,
+                padded_tokens=padded_tokens,
+            )
+            hidden_states = self.mlp(hidden_states, layout=layout)
+        else:
+            hidden_states = self.mlp(hidden_states)
 
         hidden_states = residual + hidden_states
 
@@ -2116,7 +2220,14 @@ class HunyuanImage3Model(nn.Module):
         "post_processor": SequenceParallelOutput(gather_dim=1, expected_dims=3),
     }
 
-    def __init__(self, config: HunyuanImage3Config, quant_config=None, prefix: str = ""):
+    def __init__(
+        self,
+        config: HunyuanImage3Config,
+        quant_config=None,
+        prefix: str = "",
+        shared_router_dtype: torch.dtype = torch.float32,
+        rope_device: torch.device | None = None,
+    ):
         super().__init__()
         lora_config = None
         self.num_redundant_experts = 0
@@ -2146,6 +2257,8 @@ class HunyuanImage3Model(nn.Module):
                 quant_config=quant_config,
                 layer_idx=int(prefix.split(".")[-1]),
                 prefix=prefix,
+                shared_router_dtype=shared_router_dtype,
+                rope_device=rope_device,
             ),
             prefix=f"{prefix}.layers" if prefix else "layers",
         )
@@ -2154,6 +2267,10 @@ class HunyuanImage3Model(nn.Module):
         else:
             self.norm = PPMissingLayer()
 
+        self.has_native_moe = any(
+            isinstance(module, HunYuanSparseMoeBlock) and module.make_token_layout is None
+            for module in self.layers.modules()
+        )
         self.pre_processor = HunyuanImagePreprocessor()
         self.unifiled_cat = UnifiledCat()
         self.post_processor = HunyuanImagePostprocessor()
@@ -2179,24 +2296,28 @@ class HunyuanImage3Model(nn.Module):
         return torch.concat((q, k, v))
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
-        if _is_moe(self.config):
-            # Params for weights, fp8 weight scales, fp8 activation scales
-            # (param_name, weight_name, expert_id, shard_id)
-            fused_moe_expert_mapping = FusedMoE.make_expert_params_mapping(
-                self,
-                ckpt_gate_proj_name="gate_proj",
-                ckpt_down_proj_name="down_proj",
-                ckpt_up_proj_name="up_proj",
-                num_experts=self.config.num_experts,
-                num_redundant_experts=self.num_redundant_experts,
-            )
-            expert_weights_remapping = {
-                "gate_proj": ("gate_and_up_proj", 1, 2),
-                "up_proj": ("gate_and_up_proj", 0, 2),
-            }
-            return fused_moe_expert_mapping, expert_weights_remapping
-        else:
-            return [], {}
+        if not _is_moe(self.config):
+            return []
+
+        # Params for weights, fp8 weight scales, fp8 activation scales
+        # (param_name, weight_name, expert_id, shard_id)
+        return FusedMoE.make_expert_params_mapping(
+            self,
+            ckpt_gate_proj_name="gate_proj",
+            ckpt_down_proj_name="down_proj",
+            ckpt_up_proj_name="up_proj",
+            num_experts=self.config.num_experts,
+            num_redundant_experts=self.num_redundant_experts,
+        )
+
+    def _get_expert_weights_remapping(self) -> dict[str, tuple[str, int, int]]:
+        """Return the vLLM-Omni-local remapping for Hunyuan checkpoint weights."""
+        if not _is_moe(self.config):
+            return {}
+        return {
+            "gate_proj": ("gate_and_up_proj", 1, 2),
+            "up_proj": ("gate_and_up_proj", 0, 2),
+        }
 
     # rename for delay load
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
@@ -2232,7 +2353,8 @@ class HunyuanImage3Model(nn.Module):
 
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
-        expert_params_mapping, expert_weights_remapping = self.get_expert_mapping()
+        expert_params_mapping = self.get_expert_mapping()
+        expert_weights_remapping = self._get_expert_weights_remapping()
 
         # List of unexpected keywords in weight names
         unexpected_keywords = [
@@ -2244,6 +2366,8 @@ class HunyuanImage3Model(nn.Module):
             "timestep_emb",
             "time_embed",
             "time_embed_2",
+            # These embeddings belong to the outer pipeline model rather than
+            # this transformer core and are loaded by the outer weight loader.
             "guidance_emb",
             "timestep_r_emb",
         ]
@@ -2461,9 +2585,11 @@ class HunyuanImage3Model(nn.Module):
         gen_timestep_scatter_index: torch.Tensor | None = None,
         uncond_cfg_prefill: bool = False,
         ar_kv_reuse_len: int = 0,
+        paged_kv_cached_prefix_len: int = 0,
         full_attn_spans: list[list[tuple[int, int]]] | None = None,
     ) -> tuple | BaseModelOutputWithPast:
-        current_omni_platform.reset_diffusion_fused_moe_forward_context()
+        if self.has_native_moe:
+            current_omni_platform.reset_diffusion_fused_moe_forward_context()
 
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
@@ -2519,12 +2645,13 @@ class HunyuanImage3Model(nn.Module):
             else:
                 shard_padding_size = shard_image_size * sp_world_size - num_image_tokens
             if first_step:
-                seq_lens = [prompt_size + shard_image_size + ar_kv_reuse_len for _ in seq_lens]
+                seq_lens = [
+                    prompt_size + shard_image_size + ar_kv_reuse_len + paged_kv_cached_prefix_len for _ in seq_lens
+                ]
             else:
                 seq_lens = [x - y for x, y in zip(seq_lens, query_lens)]
                 seq_lens = [seq_len + shard_image_size for seq_len in seq_lens]
             query_lens = [prompt_size + shard_image_size for _ in query_lens]
-
             if prompt_size > 0:
                 hidden_states = self.unifiled_cat(text_hidden_states, image_hidden_states, dim=1)
                 position_ids = self.unifiled_cat(text_position_ids, image_position_ids, dim=1)
@@ -2631,6 +2758,25 @@ class ClassifierFreeGuidance:
 @dataclass
 class HunyuanImage3Text2ImagePipelineOutput(BaseOutput):
     samples: list[Any] | np.ndarray
+
+
+@contextmanager
+def _clear_denoise_progress_on_exit():
+    """Clear the published denoise step on any exit and restore the timestep, total and sigma seen on entry.
+
+    The denoise loop publishes a timestep, total and sigma only when a schedule is bound; without one,
+    the restore assigns the values those fields already hold. Wan2.2 uses
+    ``clear_scheduled_denoise_step_on_exit`` instead, which clears the step, total and sigma only
+    for scheduled runs.
+    """
+    ctx = get_forward_context() if is_forward_context_available() else None
+    previous = (ctx.denoise_timestep, ctx.total_denoise_steps, ctx.denoise_sigma) if ctx is not None else (None,) * 3
+    try:
+        yield
+    finally:
+        set_forward_context_denoise_step_idx(None)
+        if ctx is not None:
+            ctx.denoise_timestep, ctx.total_denoise_steps, ctx.denoise_sigma = previous
 
 
 class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
@@ -2802,6 +2948,8 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             "position_ids",
             "image_mask",
             "gen_timestep_scatter_index",
+            "guidance_scatter_index",
+            "timesteps_r_scatter_index",
             "cond_vae_image_mask",
             "cond_vit_image_mask",
             "cond_timestep_scatter_index",
@@ -2944,7 +3092,10 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             seq_lens=[prefill_seq_len],
             num_image_tokens=0,
             ar_kv_reuse_len=negative_reuse_len,
-            full_attn_spans=model_kwargs["full_attn_spans"][batch_slice]
+            full_attn_spans=[
+                [(start, min(end, prefill_seq_len)) for start, end in spans if start < prefill_seq_len]
+                for spans in model_kwargs["full_attn_spans"][batch_slice]
+            ]
             if model_kwargs.get("full_attn_spans")
             else None,
         )
@@ -2971,9 +3122,12 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
         model_kwargs["attention_mask"] = model_kwargs["attention_mask"][:, :, positive_reuse_len:, :]
         model_kwargs["position_ids"] = model_kwargs["position_ids"][:, positive_reuse_len:]
 
-        # Shift image_mask and gen_timestep_scatter_index to match truncated sequence
+        # Shift generated-image placeholder indices to match the truncated sequence.
         model_kwargs["image_mask"] = model_kwargs["image_mask"][:, positive_reuse_len:]
         model_kwargs["gen_timestep_scatter_index"] = model_kwargs["gen_timestep_scatter_index"] - positive_reuse_len
+        for key in ("guidance_scatter_index", "timesteps_r_scatter_index"):
+            if model_kwargs.get(key) is not None:
+                model_kwargs[key] = model_kwargs[key] - positive_reuse_len
         model_kwargs["ar_kv_reuse_offset"] = positive_reuse_len
 
         # cond-image have computed in ar, we may skip it by index in the future.
@@ -2995,7 +3149,33 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
         cfg_rank,
         device,
     ):
+        if is_forward_context_available() and get_forward_context().paged_kv_cached_prefix_len:
+            # Local hits are sliced after conditional-image embeddings are
+            # prepared in forward_call; the AR path must not truncate them.
+            return input_ids, 0
         ar_kv_data = model_kwargs.pop("ar_kv_data", None)
+        computed_tokens = get_paged_kv_computed_tokens()
+        if computed_tokens and computed_tokens[0] > 0:
+            positive_reuse_len = computed_tokens[0]
+            if (
+                len(computed_tokens) > 1
+                and computed_tokens[1] < positive_reuse_len
+                and (not cfg_parallel_ready or cfg_rank == 1)
+            ):
+                prefill_inputs = self._build_negative_cfg_prefill_inputs(
+                    input_ids,
+                    model_kwargs,
+                    batch_size,
+                    computed_tokens[1],
+                    positive_reuse_len,
+                    cfg_parallel_ready,
+                )
+                with (
+                    paged_kv_prefill(1, positive_reuse_len),
+                    torch.autocast(device_type=device.type, dtype=torch.bfloat16),
+                ):
+                    self.model.forward_call(**prefill_inputs)
+            return self._truncate_reused_prefix(input_ids, model_kwargs, positive_reuse_len), positive_reuse_len
         if ar_kv_data is None:
             logger.debug(
                 "[AR KV Reuse] cfg_rank=%s: no AR KV received, fallback to full recompute (reuse_len=0)",
@@ -3005,18 +3185,42 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
 
         # 1. positive prefix len
         positive_reuse_len, negative_reuse_len = self._get_kv_reuse_len(model_kwargs, batch_size)
+        if positive_reuse_len <= 0:
+            return input_ids, 0
+
+        # Sampled tokens can extend beyond the prefix actually computed by
+        # AR. Every decoder layer must have KV for the prefix we remove.
+        for layer in self.model.model.layers:
+            layer_kv = ar_kv_data.get(layer.layer_idx)
+            if layer_kv is None or layer_kv.get("key") is None or layer_kv.get("value") is None:
+                raise ValueError(f"AR KV cache is missing key/value tensors for layer {layer.layer_idx}")
+            positive_reuse_len = min(positive_reuse_len, layer_kv["key"].shape[0], layer_kv["value"].shape[0])
+        if positive_reuse_len <= 0:
+            raise ValueError("AR KV cache does not contain a computed prefix")
+        if any(
+            image_slice.stop > positive_reuse_len
+            for image_slices in model_kwargs["tokenizer_output"].joint_image_slices or []
+            for image_slice in image_slices
+        ):
+            raise ValueError("AR KV cache does not cover the conditional images")
+        if (
+            self.do_classifier_free_guidance
+            and not getattr(self.model.config, "cfg_distilled", False)
+            and negative_reuse_len is not None
+            and positive_reuse_len <= negative_reuse_len
+        ):
+            raise ValueError("AR KV cache does not cover the negative CFG prefill boundary")
         logger.info(
             f"Handling AR KV reuse with positive_reuse_len={positive_reuse_len}, "
             f"negative_reuse_len={negative_reuse_len}"
         )
-        if positive_reuse_len <= 0:
-            return input_ids, 0
 
         # 2. inject positive kv
         self.model.inject_ar_kv_into_layers(ar_kv_data, positive_reuse_len)
 
         # 3. negative cfg prefill
-        if self.do_classifier_free_guidance:
+        # For CFG distilled models, skip negative CFG prefill (cfg_factor=1, no negative prompt)
+        if self.do_classifier_free_guidance and not getattr(self.model.config, "cfg_distilled", False):
             self._maybe_run_negative_cfg_prefill(
                 input_ids=input_ids,
                 model_kwargs=model_kwargs,
@@ -3124,7 +3328,12 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
         self._guidance_rescale = guidance_rescale
 
         # Detect CFG parallel configuration (only 2-branch layout is supported)
-        cfg_parallel_ready = self.do_classifier_free_guidance and get_classifier_free_guidance_world_size() == 2
+        # For CFG distilled models, skip CFG parallel (cfg_factor=1, no negative branch)
+        cfg_parallel_ready = (
+            self.do_classifier_free_guidance
+            and not getattr(self.model.config, "cfg_distilled", False)
+            and get_classifier_free_guidance_world_size() == 2
+        )
 
         # Define call parameters
         device = self._execution_device
@@ -3137,6 +3346,11 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             timesteps,
             sigmas,
         )
+        # Check a bound schedule against the sequence this call runs, before any forward below, including
+        # the AR-reuse prefill. None when no schedule is bound, which keeps the step-only publish.
+        scheduled_total = begin_scheduled_denoise(len(timesteps))
+        # Bound sigma windows read these scheduler sigmas at every step; reject unusable ones here too.
+        check_scheduler_sigmas(self.scheduler.sigmas)
 
         # Prepare latent variables
         latents = self.prepare_latents(
@@ -3177,7 +3391,11 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             attention_mask = attention_mask[s]
             self._split_model_kwargs_for_cfg_parallel(model_kwargs, batch_size, cfg_rank)
         else:
-            cfg_factor = 1 + self.do_classifier_free_guidance
+            # For CFG distilled models, cfg_factor is always 1 (CFG embedded in model)
+            if getattr(self.model.config, "cfg_distilled", False):
+                cfg_factor = 1
+            else:
+                cfg_factor = 1 + self.do_classifier_free_guidance
             cfg_rank = None
 
         b, _, q_len1, seq_len = attention_mask.shape
@@ -3209,15 +3427,25 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
             tc_prev_pred = None
             tc_cnt = 0
 
-        with self.progress_bar(total=num_inference_steps) as progress_bar:
+        with self.progress_bar(total=num_inference_steps) as progress_bar, _clear_denoise_progress_on_exit():
             for i, t in enumerate(timesteps):
-                set_forward_context_denoise_step_idx(i)
+                if scheduled_total is None:
+                    set_forward_context_denoise_step_idx(i)
+                else:
+                    self.model.record_denoise_step(i, t, scheduler=self.scheduler, total_steps=scheduled_total)
                 if cfg_parallel_ready:
                     # CFG parallel: each rank forwards its own branch (no batch doubling)
                     latent_model_input = latents
                 else:
                     # Sequential CFG: double the batch
                     latent_model_input = torch.cat([latents] * cfg_factor)
+
+                if getattr(self.model.config, "use_meanflow", False):
+                    r = self.scheduler.get_timestep_r(t)
+                    r_expand = r.repeat(latent_model_input.shape[0])
+                else:
+                    r_expand = None
+                model_kwargs["timesteps_r"] = r_expand
 
                 t_expand = t.repeat(latent_model_input.shape[0])
 
@@ -3240,6 +3468,13 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
                     tc_prev_mod = cur_mod.detach()
 
                 if should_compute:
+                    # Handle guidance for CFG distilled models
+                    if getattr(self.model.config, "cfg_distilled", False):
+                        model_kwargs["guidance"] = torch.tensor(
+                            [1000.0 * self._guidance_scale],
+                            device=self.device,
+                            dtype=torch.bfloat16,
+                        ).repeat(latent_model_input.shape[0])
                     model_inputs = self.model.prepare_inputs_for_generation(
                         input_ids,
                         images=latent_model_input,
@@ -3247,6 +3482,7 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
                         **model_kwargs,
                     )
 
+                    # Later steps reuse the prompt K/V computed at step 0 under whatever profile step 0 selected.
                     with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=True):
                         model_output = self.model.forward_call(**model_inputs, first_step=(i == 0))
                         pred = model_output["diffusion_prediction"]
@@ -3259,7 +3495,12 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
                     pred = tc_prev_pred
 
                 # Perform guidance
-                if cfg_parallel_ready:
+                # For CFG distilled models, guidance is already embedded in the model,
+                # so we skip the explicit CFG computation
+                if getattr(self.model.config, "cfg_distilled", False):
+                    # CFG distilled: guidance is handled internally via guidance_emb
+                    pass
+                elif cfg_parallel_ready:
                     # CFG parallel: all_gather → all ranks combine locally (no broadcast needed)
                     gathered = cfg_group.all_gather(pred, separate_tensors=True)
                     pred = self.cfg_operator(gathered[0], gathered[1], self.guidance_scale, step=i)
@@ -3295,8 +3536,6 @@ class HunyuanImage3Text2ImagePipeline(DiffusionPipeline):
                 # call the callback, if provided
                 if i == len(timesteps) - 1 or ((i + 1) > num_warmup_steps and (i + 1) % self.scheduler.order == 0):
                     progress_bar.update()
-
-        set_forward_context_denoise_step_idx(None)
 
         if hasattr(self.vae.config, "scaling_factor") and self.vae.config.scaling_factor:
             latents = latents / self.vae.config.scaling_factor

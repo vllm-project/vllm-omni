@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import os
+import sys
+from collections.abc import Callable, Sequence
 
 import torch
 from vllm.config import VllmConfig
@@ -10,16 +11,12 @@ from vllm.logger import init_logger
 from vllm.platforms.xpu import XPUPlatform
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
-from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
+from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum, RingKVComm, pause_gc_during_capture
+from vllm_omni.platforms.xpu import utils as xpu_utils
+from vllm_omni.platforms.xpu.patch import apply_patches
+from vllm_omni.platforms.xpu.utils import supports_xpu_graph
 
 logger = init_logger(__name__)
-
-
-# Use the native query; vLLM's XPU custom op reports free=0 in spawned workers.
-torch.accelerator.get_memory_info = lambda device=None: torch.xpu.mem_get_info(device)
-
-# The XPU sampler kernel is broken for omni on the current vLLM; use the native path.
-os.environ.setdefault("VLLM_XPU_USE_SAMPLER_KERNEL", "0")
 
 
 class XPUOmniPlatform(OmniPlatform, XPUPlatform):
@@ -30,6 +27,16 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     """
 
     _omni_enum = OmniPlatformEnum.XPU
+
+    def __init__(self):
+        super().__init__()
+        apply_patches()
+
+    @classmethod
+    def get_vae_tile_backend_cls(cls) -> type:
+        from vllm_omni.platforms.xpu.vae_tile_backend import XpuVaeTileBackend
+
+        return XpuVaeTileBackend
 
     @classmethod
     def get_omni_ar_worker_cls(cls) -> str:
@@ -77,6 +84,57 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     def supports_torch_inductor(cls) -> bool:
         return True
 
+    # Backend names served by the Intel XPU kernels in vllm_omni/platforms/xpu/attention (deepklox on
+    # Xe3P; the SAGE_ATTN class falls back to auto-round-lib elsewhere).
+    _ATTN_BACKEND_IMPLS = {
+        "SAGE_ATTN": "vllm_omni.platforms.xpu.attention.sage_attn.XPUSageAttentionBackend",
+        "SAGE_ATTN_3": "vllm_omni.platforms.xpu.attention.sage_attn3.XPUSageAttention3Backend",
+    }
+
+    @classmethod
+    def get_attn_backend_impl_path(cls, backend_name: str) -> str | None:
+        return cls._ATTN_BACKEND_IMPLS.get(backend_name)
+
+    @classmethod
+    def supports_ring_attention_backend(cls, backend_name: str) -> bool:
+        # The DeepSymm / deepklox ring kernels serve the Sage preferences, on Xe3P only; Xe2 (BMG)
+        # and older keep the generic rule (SDPA ring).
+        return backend_name in ("sage_attn", "sage_attn_3") and xpu_utils.is_xe3p()
+
+    @classmethod
+    def get_ring_attention_impl(cls, key, attn_metadata, sp_group, layer_idx=None):
+        from vllm_omni.platforms.xpu.attention.ring.select import get_xpu_ring_attention_impl
+
+        return get_xpu_ring_attention_impl(key, attn_metadata, sp_group, layer_idx)
+
+    @classmethod
+    def supports_padded_ring_attention(cls) -> bool:
+        # The DeepSymm IPC ring takes per-rank valid K/V lengths (Xe3P only).
+        from vllm_omni.platforms.xpu.attention.ring.probes import HAS_DEEPSYMM_RING_ATTN
+
+        return HAS_DEEPSYMM_RING_ATTN and xpu_utils.is_xe3p()
+
+    @classmethod
+    def get_ring_kv_comm(cls, group: torch.distributed.ProcessGroup | None) -> RingKVComm | None:
+        # DeepSymm's copy-engine relay, selected by VLLM_OMNI_RING_COMM_TRANSPORT (default xccl: None).
+        from vllm_omni.platforms.xpu.distributed.ring_pull_comm import get_ring_pull_comm
+
+        return get_ring_pull_comm(group)
+
+    @classmethod
+    def release_ring_kv_comms(cls) -> None:
+        # Only if a relay could exist: never import deep_symm at teardown.
+        ring_pull_comm = sys.modules.get("vllm_omni.platforms.xpu.distributed.ring_pull_comm")
+        if ring_pull_comm is not None:
+            ring_pull_comm.release_all()
+
+    @classmethod
+    def eager_device_communicator_init(cls) -> bool:
+        # ProcessGroupXCCL builds a group's oneCCL communicator at its first collective. With CFG
+        # parallel that is mid-request, after the DeepSymm IPC rings exist, and has hung in oneCCL's
+        # coll_init with every GPU idle (see warmup_device_communicators), so create them at startup.
+        return True
+
     @classmethod
     def get_default_stage_config_path(cls) -> str:
         return "vllm_omni/platforms/xpu/stage_configs"
@@ -100,27 +158,30 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     def synchronize(cls) -> None:
         torch.xpu.synchronize()
 
-    @classmethod
-    def record_device_event(cls) -> torch.Event | None:
-        """Record an XPU event on the current stream to mark tensor readiness.
-
-        Deliberately a device-agnostic ``torch.Event`` rather than a
-        ``torch.xpu.Event``. The consumer (the async diffusion output thread)
-        waits with ``torch.Stream.wait_event`` on a generic ``torch.Stream``,
-        and that C-level binding silently no-ops for a ``torch.xpu.Event``
-        instead of enqueuing the dependency — the side stream then starts its
-        D2H copy while the compute stream is still writing the tensor, so the
-        host reads a partially-written image (garbage rows at the bottom of the
-        output). ``torch.Event`` dispatches through the accelerator hooks and
-        the wait is honored, which is the actual fix.
-        """
-        try:
-            event = torch.Event()
-            event.record()
-            return event
-        except Exception:
-            logger.warning("Failed to record XPU device event for cross-stream sync")
+    def capture_graph(
+        self, capture: Callable[[], None], generators: Sequence[torch.Generator] = ()
+    ) -> torch.xpu.XPUGraph | None:
+        # torch.xpu.graph has no capture_error_mode. Each graph also gets a
+        # private pool: on torch 2.14+xpu, capturing into a shared pool after
+        # another graph in it was freed hits an XPUCachingAllocator assert.
+        if not supports_xpu_graph():
             return None
+        graph = torch.xpu.XPUGraph()
+        for generator in generators:
+            graph.register_generator_state(generator)
+        with pause_gc_during_capture(), torch.xpu.graph(graph):
+            capture()
+        return graph
+
+    @classmethod
+    def is_graph_capturing(cls) -> bool:
+        return supports_xpu_graph() and torch.xpu.is_current_stream_capturing()
+
+    @classmethod
+    def get_graphed_forward_cls(cls) -> type:
+        from vllm_omni.diffusion.xpu_graph import XPUGraphedForward
+
+        return XPUGraphedForward
 
     @classmethod
     def get_free_memory(cls, device: torch.device | None = None) -> int:
@@ -131,6 +192,10 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     def get_device_memory(cls, device: torch.device | None = None) -> tuple[int, int]:
         free, total = torch.xpu.mem_get_info(device)
         return free, total
+
+    @classmethod
+    def memory_reserved(cls, device: torch.device | int | None = None) -> int:
+        return int(torch.xpu.memory_reserved(device))
 
     @classmethod
     def get_profiler_cls(cls) -> str:
@@ -150,4 +215,7 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         using_inductor = cc.backend == "inductor" and cc.mode != CompilationMode.NONE
         default = ["native"] if using_inductor else ["vllm_c", "native"]
 
-        return IrOpPriorityConfig.with_default(default)
+        # Mirrors upstream XPUPlatform defaults: `gelu_and_mul_sparse` has no XPU
+        # provider, so it must not fall back to `default` (which contains
+        # `vllm_c`) via IrOpPriorityConfig.with_default.
+        return IrOpPriorityConfig.with_default(default, gelu_and_mul_sparse=["native"])

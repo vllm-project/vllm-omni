@@ -11,15 +11,38 @@ import asyncio
 import json
 import os
 import time
-from collections import OrderedDict, defaultdict
+from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.entrypoints.openai.tts_adapters.base import SpeechServingContext
+from vllm_omni.entrypoints.openai.tts_adapters.higgs_audio_v3 import HiggsAudioV3Adapter
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_external_decode_enters_backbone_compile_boundary():
+    from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_talker import (
+        HiggsAudioV3TalkerForConditionalGeneration,
+    )
+
+    class Backbone(torch.nn.Module):
+        def forward(self, input_ids, positions, inputs_embeds):
+            assert input_ids is None
+            return inputs_embeds + positions[:, None]
+
+        @property
+        def layers(self):
+            pytest.fail("External decode bypassed the Qwen3Model compilation boundary")
+
+    talker = SimpleNamespace(_use_external_decode_cudagraph=True, model=Backbone())
+    hidden = torch.randn(2, 4)
+    positions = torch.tensor([11, 27])
+    actual = HiggsAudioV3TalkerForConditionalGeneration._run_qwen3_layers_eager(talker, positions, hidden)
+    torch.testing.assert_close(actual, hidden + positions[:, None])
 
 
 # ---- AC-1: Configuration ----
@@ -40,6 +63,49 @@ class TestHiggsAudioV3Config:
         assert config.frame_rate == 25
         assert config.num_real_codes == 1024
         assert config.tie_modality_embeddings is True
+
+    def test_mrv2_flags_default_to_enabled(self):
+        from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (
+            HiggsAudioV3Config,
+        )
+
+        config = HiggsAudioV3Config()
+        v2 = config.resolve_audio_options()
+        assert all(
+            getattr(v2, name) is True
+            for name in (
+                "audio_async_prompt_mode",
+                "audio_async_payload",
+                "audio_static_inputs",
+                "audio_slot_parameters",
+                "audio_direct_payload",
+                "audio_sample_graph_buckets",
+                "audio_async_state_indices",
+                "audio_fused_state",
+            )
+        )
+
+    def test_mrv2_structural_flags_cannot_be_disabled_under_v2(self):
+        from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (
+            HiggsAudioV3Config,
+        )
+
+        for name in ("audio_async_payload", "audio_async_prompt_mode"):
+            config = HiggsAudioV3Config(**{name: False})
+            with pytest.raises(ValueError, match=name):
+                config.resolve_audio_options()
+
+    def test_mrv2_non_structural_flags_overridable(self):
+        from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (
+            HiggsAudioV3Config,
+        )
+
+        config = HiggsAudioV3Config(audio_mrv2_static_inputs=False)
+        v2 = config.resolve_audio_options()
+        assert v2.audio_static_inputs is False
+        assert v2.audio_async_payload is True
+        canonical = HiggsAudioV3Config(audio_static_inputs=False).resolve_audio_options()
+        assert canonical.audio_static_inputs is False
 
     def test_custom_audio_encoder_config(self):
         from vllm_omni.transformers_utils.configs.higgs_audio_v3 import (
@@ -282,7 +348,7 @@ class TestSamplerMethods:
         """Create a minimal talker-like object with sampler/masking methods."""
         from vllm_omni.model_executor.models.higgs_audio_v3 import higgs_audio_v3_talker as mod
 
-        class FakeTalker:
+        class FakeTalker(SimpleNamespace):
             num_codebooks = 8
             codebook_size = 1026
 
@@ -295,9 +361,10 @@ class TestSamplerMethods:
         """Create a fake talker with GPU-resident sampler state helpers."""
         from vllm_omni.model_executor.models.higgs_audio_v3 import higgs_audio_v3_talker as mod
 
-        class FakeTalker:
+        class FakeTalker(SimpleNamespace):
             num_codebooks = 8
             codebook_size = 1026
+            config = type("Config", (), {"audio_full_sample_graph": False})()
 
         t = FakeTalker()
         t._decode_last_codes = torch.arange(num_rows * t.num_codebooks, dtype=torch.long).view(
@@ -335,6 +402,7 @@ class TestSamplerMethods:
             "_get_audio_host_staging_buffer",
             "_apply_delay_pattern_masking_batched",
             "_update_delay_state_batched",
+            "_finish_audio_staging",
             "_prefill_row_mask",
             "_audio_seed_mask_from_step_input",
         ):
@@ -360,17 +428,15 @@ class TestSamplerMethods:
 
     @staticmethod
     def _sampling_metadata(temperature=1.0, top_k=50, top_p=0.95, generators=None):
-        return type(
-            "SamplingMetadata",
-            (),
-            {
-                "temperature": temperature,
-                "top_k": top_k,
-                "top_p": top_p,
-                "all_greedy": temperature is None,
-                "generators": generators or {},
-            },
-        )()
+        from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_talker import HiggsAudioSamplingParams
+
+        return HiggsAudioSamplingParams(
+            temperature=None if temperature is None else torch.as_tensor(temperature),
+            top_k=None if top_k is None else torch.as_tensor(top_k),
+            top_p=None if top_p is None else torch.as_tensor(top_p),
+            all_greedy=temperature is None,
+            generators=generators or {},
+        )
 
     @staticmethod
     def _seeded_generator(seed):
@@ -424,9 +490,12 @@ class TestSamplerMethods:
     def test_sampling_metadata_invalid_temperature_is_sanitized(self, monkeypatch):
         t = self._make_minimal_talker()
         seen = []
-        monkeypatch.setattr(
-            torch, "multinomial", lambda probs, num_samples: seen.append(probs) or probs.argmax(-1, True)
-        )
+
+        def sample(probs, num_samples):
+            seen.append(probs)
+            return probs.argmax(-1, True)
+
+        monkeypatch.setattr(torch, "multinomial", sample)
         logits = torch.tensor([[0.0, 2.0], [3.0, 0.0]])
 
         result = t._sample_audio_codes(
@@ -442,9 +511,12 @@ class TestSamplerMethods:
     def test_sampling_metadata_is_expanded_per_request_and_vq(self, monkeypatch):
         t = self._make_minimal_talker()
         seen = []
-        monkeypatch.setattr(
-            torch, "multinomial", lambda probs, num_samples: seen.append(probs) or probs.argmax(-1, True)
-        )
+
+        def sample(probs, num_samples):
+            seen.append(probs)
+            return probs.argmax(-1, True)
+
+        monkeypatch.setattr(torch, "multinomial", sample)
         cb_logits = torch.tensor([[[4.0, 3.0, 2.0, 1.0]] * 2] * 2)  # [2 requests, 2 VQs, 4 vocab]
         logits = cb_logits.reshape(-1, cb_logits.shape[-1])
         metadata = self._sampling_metadata(
@@ -662,10 +734,7 @@ class TestSamplerMethods:
 
         sampler_output = t.sample(torch.zeros(2, 200000), sampling_metadata=object())
 
-        assert not getattr(
-            mod.HiggsAudioV3TalkerForConditionalGeneration, "supports_sampled_token_ids_cpu_override", False
-        )
-        assert sampler_output.sampled_token_ids.tolist() == [[99999], [151671]]
+        assert sampler_output.tolist() == [[99999], [151671]]
 
     def test_direct_audio_sampler_uses_gpu_tokens_for_active_rows(self):
         """Direct audio sampling leaves scheduler-visible tokens to the GPU tensor."""
@@ -695,7 +764,60 @@ class TestSamplerMethods:
 
         sampler_output = t.sample(torch.zeros(2, 200000), sampling_metadata=object())
 
-        assert sampler_output.sampled_token_ids.tolist() == [[99999], [99999]]
+        assert sampler_output.tolist() == [[99999], [99999]]
+
+    def test_text_sampling_uses_current_sampler_callback(self, mocker):
+        from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_talker import (
+            HiggsAudioV3TalkerForConditionalGeneration as C,
+        )
+
+        t = SimpleNamespace(
+            _resolve_token_ids=lambda: None,
+            _audio_continuation_id=5,
+            _last_logits_hidden=None,
+            _clear_last_audio_outputs=mocker.Mock(),
+        )
+        logits = torch.randn(2, 7)
+        tokens = torch.tensor([[2], [3]], dtype=torch.int32)
+        current_sampler = mocker.Mock(return_value=tokens)
+
+        result = C.sample(t, logits, self._sampling_metadata(), sample_text=current_sampler)
+
+        assert result is tokens
+        current_sampler.assert_called_once_with(logits)
+        t._clear_last_audio_outputs.assert_called_once_with()
+
+    def test_mixed_sampling_keeps_text_row_and_updates_only_audio_row(self):
+        from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_talker import (
+            HiggsAudioV3TalkerForConditionalGeneration as C,
+        )
+
+        t = self._make_batched_sampler_talker(num_rows=2)
+        t._resolve_token_ids = lambda: None
+        t._audio_continuation_id, t._eos_token_id = 5, 6
+        t._last_logits_hidden = torch.zeros(2, 16)
+        t._last_step_input_ids = torch.tensor([5, 2])
+        t._last_step_query_start_loc = None
+        t._fast_audio_direct_rows = 0
+        t._fast_audio_sampler_gpu_fallback_reason = C._fast_audio_sampler_gpu_fallback_reason.__get__(t)
+        t._apply_audio_mode_bias_batched = C._apply_audio_mode_bias_batched.__get__(t)
+        t._audio_codebook_logits_from_rows = lambda hidden, rows, all_rows=False: torch.zeros(2, 8, 1026)
+        t._sample_audio_codes = lambda logits, *args, noise=None: torch.zeros(logits.shape[0], dtype=torch.long)
+        logits = torch.zeros(2, 7)
+        logits[:, 2] = 2
+        seen = []
+
+        def sample_text(biased_logits):
+            seen.append(biased_logits.clone())
+            return biased_logits.argmax(-1, keepdim=True).to(torch.int32)
+
+        tokens = C.sample(t, logits, self._sampling_metadata(), sample_text=sample_text)
+
+        assert tokens.tolist() == [[5], [2]]
+        assert len(seen) == 1 and torch.isneginf(seen[0][0, 2])
+        assert seen[0][1, 2] == 2
+        assert t._decode_has_codes.tolist() == [True, False]
+        assert t._last_audio_host_staging[:, 8].tolist() == [1, 0]
 
     def test_terminal_rampdown_frame_is_emitted_before_done(self):
         """The final ramp-down frame must be emitted, not replaced by a done marker."""
@@ -838,7 +960,7 @@ class TestFeedbackMethods:
         """postprocess() should return codes from _last_audio_codes."""
         from vllm_omni.model_executor.models.higgs_audio_v3 import higgs_audio_v3_talker as mod
 
-        class FakeTalker:
+        class FakeTalker(SimpleNamespace):
             _last_audio_codes = torch.tensor([[100, 200, 300, 400, 500, 600, 700, 800]])
             _last_audio_code_valid = [True]
             _last_audio_host_staging = None
@@ -857,7 +979,7 @@ class TestFeedbackMethods:
         """postprocess() should skip rows with -1 (no audio)."""
         from vllm_omni.model_executor.models.higgs_audio_v3 import higgs_audio_v3_talker as mod
 
-        class FakeTalker:
+        class FakeTalker(SimpleNamespace):
             _last_audio_codes = torch.tensor([[-1, -1, -1, -1, -1, -1, -1, -1]])
             _last_audio_code_valid = [False]
             _last_audio_host_staging = None
@@ -874,7 +996,7 @@ class TestFeedbackMethods:
         """postprocess() should advance cursor by 1 per call."""
         from vllm_omni.model_executor.models.higgs_audio_v3 import higgs_audio_v3_talker as mod
 
-        class FakeTalker:
+        class FakeTalker(SimpleNamespace):
             _last_audio_codes = torch.tensor(
                 [[100, 200, 300, 400, 500, 600, 700, 800], [-1, -1, -1, -1, -1, -1, -1, -1]]
             )
@@ -892,6 +1014,81 @@ class TestFeedbackMethods:
         assert r2 == {}  # Second row is all -1
 
 
+# ---- AC-3: Reference Audio Substitution Tests ----
+
+
+class TestReferenceAudioSubstitution:
+    def _make_talker(self, query_start_loc):
+        from vllm_omni.model_executor.models.higgs_audio_v3 import higgs_audio_v3_talker as mod
+
+        class FakeTalker(SimpleNamespace):
+            _last_step_query_start_loc = query_start_loc
+            _apply_ref_audio_substitution = mod.HiggsAudioV3TalkerForConditionalGeneration._apply_ref_audio_substitution
+
+            @staticmethod
+            def multimodal_embedding(codes):
+                return codes.to(torch.float32)
+
+        return FakeTalker()
+
+    @staticmethod
+    def _reference_info():
+        return [
+            {
+                "audio_input_ids": torch.tensor([[5], [7]], dtype=torch.long),
+                "audio_input_ids_mask": torch.tensor([True, True]),
+                "audio_placeholder_positions": torch.tensor([1, 2]),
+            }
+        ]
+
+    def test_valid_placeholder_tokens_are_replaced_from_explicit_positions(self):
+        talker = self._make_talker(torch.tensor([0, 4]))
+        hidden_states = torch.zeros(4, 1)
+        input_ids = torch.tensor([1, 151702, 151702, 2])
+        positions = torch.arange(4)
+
+        result = talker._apply_ref_audio_substitution(
+            hidden_states,
+            input_ids,
+            positions,
+            self._reference_info(),
+        )
+
+        assert result[:, 0].tolist() == [0.0, 5.0, 7.0, 0.0]
+
+    def test_chunked_prefill_selects_code_by_absolute_prompt_position(self):
+        talker = self._make_talker(torch.tensor([0, 1]))
+        hidden_states = torch.zeros(1, 1)
+        input_ids = torch.tensor([151702])
+        positions = torch.tensor([2])
+
+        result = talker._apply_ref_audio_substitution(
+            hidden_states,
+            input_ids,
+            positions,
+            self._reference_info(),
+        )
+
+        assert result[:, 0].tolist() == [7.0]
+
+    def test_legacy_negative_placeholder_tokens_remain_supported(self):
+        talker = self._make_talker(torch.tensor([0, 4]))
+        hidden_states = torch.zeros(4, 1)
+        input_ids = torch.tensor([1, -100, -100, 2])
+        positions = torch.arange(4)
+        reference_info = self._reference_info()
+        reference_info[0].pop("audio_placeholder_positions")
+
+        result = talker._apply_ref_audio_substitution(
+            hidden_states,
+            input_ids,
+            positions,
+            reference_info,
+        )
+
+        assert result[:, 0].tolist() == [0.0, 5.0, 7.0, 0.0]
+
+
 # ---- AC-6: Audio Feedback Method Tests ----
 
 
@@ -904,7 +1101,7 @@ class TestAudioFeedback:
         embed = mod.HiggsFusedMultiTextEmbedding(num_codebooks=8, vocab_size=1026, hidden_size=16)
         torch.nn.init.ones_(embed.weight)
 
-        class FakeTalker:
+        class FakeTalker(SimpleNamespace):
             num_codebooks = 8
             codebook_size = 1026
             _audio_continuation_id = 99999  # fake audio token
@@ -1375,9 +1572,9 @@ class TestStageInputProcessor:
         assert len(result) == 1
         assert result[0]["prompt_token_ids"] == []
 
-    def test_filter_real_code_frames(self):
+    def test_valid_code_prefix(self):
         from vllm_omni.model_executor.stage_input_processors.higgs_audio_v3 import (
-            _filter_real_code_frames,
+            _valid_code_prefix,
         )
 
         # 8 codebooks, 4 frames
@@ -1393,12 +1590,11 @@ class TestStageInputProcessor:
                 [107, 207, 1024, 307],
             ]
         )
-        result = _filter_real_code_frames(codes)
-        # Frame 2 (column 2) has BOC in all codebooks -> filtered out
-        assert result.shape == (8, 3)
+        result = _valid_code_prefix(codes)
+        # Stop at the first invalid frame; do not compact the timeline.
+        assert result.shape == (8, 2)
         assert result[0, 0].item() == 100
         assert result[0, 1].item() == 200
-        assert result[0, 2].item() == 300
 
     def test_async_chunk_accepts_multimodal_output_keyword(self):
         from vllm_omni.model_executor.stage_input_processors.higgs_audio_v3 import (
@@ -1449,8 +1645,9 @@ class TestRegistry:
     def test_deploy_yaml_uses_native_flashinfer(self):
         from vllm_omni.config.stage_config import load_deploy_config
 
+        # The explicit V2 profiles keep the FLASHINFER shape; the default yaml
+        # flipped to MRV2 (FLASH_ATTN) and is anchored separately below.
         for name in (
-            "higgs_multimodal_qwen3.yaml",
             "higgs_multimodal_qwen3_high_throughput.yaml",
             "higgs_multimodal_qwen3_low_latency.yaml",
         ):
@@ -1458,8 +1655,33 @@ class TestRegistry:
             assert os.path.isfile(yaml_path), f"Deploy YAML not found at {yaml_path}"
             deploy_config = load_deploy_config(yaml_path)
             stage_0 = next(stage for stage in deploy_config.stages if stage.stage_id == 0)
-            assert stage_0.engine_extras["attention_backend"] == "FLASHINFER"
+            assert stage_0.attention_backend == "FLASHINFER"
             assert stage_0.engine_extras["attention_config"] == {"use_trtllm_attention": False}
+
+    def test_deploy_yaml_flipped_default_shape(self):
+        """The flipped default yaml anchors the validated MRV2 shape."""
+        from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+
+        yaml_path = get_deploy_config_path("higgs_multimodal_qwen3.yaml")
+        deploy = _apply_platform_overrides(load_deploy_config(yaml_path), platform="cuda")
+        assert deploy.async_chunk is True
+        stage0, stage1 = deploy.stages
+        assert stage0.attention_backend == "FLASH_ATTN"
+        assert stage0.enforce_eager is False
+        assert stage0.async_scheduling is True
+        assert stage0.engine_extras["enable_prefix_caching"] is False
+        # Connector geometry matches the codec graph windows (25 + 8 = 33);
+        # first chunk is one 8-frame graph window.
+        extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+        assert extra["codec_chunk_frames"] == 25
+        assert extra["codec_left_context_frames"] == 8
+        assert extra["codec_right_holdback_frames"] == 0
+        assert extra["initial_codec_chunk_frames"] == 8
+        # Stage-1 codec CUDA graph windows follow the connector geometry.
+        hf_overrides = stage1.engine_extras["hf_overrides"]
+        assert hf_overrides["codec_graph_single_max_frames"] == 33
+        assert hf_overrides["codec_graph_frame_sizes"] == [8, 33]
+        assert hf_overrides["codec_graph_batch_sizes"] == list(range(1, 17))
 
 
 # ---- AC-3: Prompt Builder ----
@@ -1545,6 +1767,23 @@ class TestPromptBuilder:
         assert 151703 not in ids  # <|ref_audio|>
         assert 151704 not in ids  # <|ref_text|>
 
+    def test_voice_clone_prompt_is_vocab_valid_for_engine(self):
+        from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_tokenizer import (
+            HiggsAudioV3TokenizerAdapter,
+        )
+
+        adapter = HiggsAudioV3TokenizerAdapter(self._make_mock_tokenizer())
+        prompt_ids = adapter.build_prompt("Hello", num_ref_tokens=2)
+
+        engine_prompt_ids, placeholder_positions = adapter.prepare_prompt_for_engine(prompt_ids)
+
+        assert min(prompt_ids) < 0
+        assert min(engine_prompt_ids) >= 0
+        assert placeholder_positions.tolist() == [2, 3]
+        filler_ids = [engine_prompt_ids[index] for index in placeholder_positions.tolist()]
+        assert filler_ids == [adapter.tts_id] * 2
+        assert adapter.audio_id not in filler_ids
+
 
 class TestVoiceCloneReferenceCache:
     def test_audio_tokenizer_dir_env_accepts_parent_or_subdir(self, tmp_path, monkeypatch):
@@ -1591,31 +1830,21 @@ class TestVoiceCloneReferenceCache:
         assert tok._resolve_audio_tokenizer_dir() is None
 
     def test_higgs_v3_ref_code_cache_returns_clone(self):
-        from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
-
-        serving = object.__new__(OmniOpenAIServingSpeech)
-        serving._higgs_audio_v3_ref_code_cache = OrderedDict()
-        serving._higgs_audio_v3_ref_code_cache_bytes = 0
-        serving._higgs_audio_v3_ref_code_inflight = {}
+        adapter = HiggsAudioV3Adapter(SpeechServingContext(server=SimpleNamespace()))
 
         codes = torch.arange(16, dtype=torch.long).reshape(2, 8)
-        serving._put_higgs_audio_v3_ref_codes("ref-a", codes)
+        adapter._put_higgs_audio_v3_ref_codes("ref-a", codes)
 
-        cached = serving._get_higgs_audio_v3_ref_codes("ref-a")
+        cached = adapter._get_higgs_audio_v3_ref_codes("ref-a")
         assert cached is not None
         cached.fill_(0)
 
-        cached_again = serving._get_higgs_audio_v3_ref_codes("ref-a")
+        cached_again = adapter._get_higgs_audio_v3_ref_codes("ref-a")
         assert cached_again is not None
         assert torch.equal(cached_again, codes)
 
     def test_higgs_v3_ref_code_inflight_deduplicates_concurrent_encode(self):
-        from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
-
-        serving = object.__new__(OmniOpenAIServingSpeech)
-        serving._higgs_audio_v3_ref_code_cache = OrderedDict()
-        serving._higgs_audio_v3_ref_code_cache_bytes = 0
-        serving._higgs_audio_v3_ref_code_inflight = {}
+        adapter = HiggsAudioV3Adapter(SpeechServingContext(server=SimpleNamespace()))
         calls = 0
 
         def encode_reference_audio(_wav, _sr):
@@ -1630,7 +1859,7 @@ class TestVoiceCloneReferenceCache:
         async def run():
             return await asyncio.gather(
                 *[
-                    serving._resolve_higgs_audio_v3_ref_codes(
+                    adapter._resolve_higgs_audio_v3_ref_codes(
                         "ref-a",
                         object(),
                         24000,
@@ -1649,7 +1878,7 @@ class TestVoiceCloneReferenceCache:
             assert torch.equal(codes, torch.arange(16, dtype=torch.long).reshape(2, 8) + 1)
 
         cached, cache_hit, inflight_wait = asyncio.run(
-            serving._resolve_higgs_audio_v3_ref_codes(
+            adapter._resolve_higgs_audio_v3_ref_codes(
                 "ref-a",
                 object(),
                 24000,
@@ -1661,3 +1890,30 @@ class TestVoiceCloneReferenceCache:
         assert cache_hit is True
         assert inflight_wait is False
         assert torch.equal(cached, torch.arange(16, dtype=torch.long).reshape(2, 8) + 1)
+
+
+def test_released_sample_graphs_are_captured_again():
+    """The worker captures the sampler graphs once while profiling to measure
+    them, releases them, and warmup captures them for real."""
+    import vllm_omni.model_executor.models.higgs_audio_v3.full_sample_graph as full_sample_graph
+    from vllm_omni.model_executor.models.higgs_audio_v3.higgs_audio_v3_talker import (
+        HiggsAudioV3TalkerForConditionalGeneration,
+    )
+
+    model = SimpleNamespace(
+        _sample_graph_enabled=True,
+        _sample_graphs_ready=True,
+        _dense_sample_graphs={"key": object()},
+        _dense_sample_metadata_sources={"key": object()},
+    )
+    # Ready graphs are kept: capture returns before touching the model.
+    full_sample_graph.capture_sample_graphs(model, max_num_reqs=1)
+
+    HiggsAudioV3TalkerForConditionalGeneration.release_auxiliary_graphs(model)
+
+    assert model._dense_sample_graphs == {}
+    assert model._dense_sample_metadata_sources == {}
+    assert model._sample_graphs_ready is False
+    # Released graphs are captured again: capture now reads the model.
+    with pytest.raises(AttributeError, match="model"):
+        full_sample_graph.capture_sample_graphs(model, max_num_reqs=1)

@@ -7,7 +7,9 @@ on CUDA and NPU platforms.
 """
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Optional
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch.nn import Module
@@ -16,6 +18,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import (
     init_int8_linear_kernel,
 )
+from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -62,6 +65,32 @@ NPU_QUANT_MATMUL_MAX_OUT_FEATURES = 65535
 
 logger = init_logger(__name__)
 
+# Set by the diffusion loader while it constructs a model whose weights will be
+# offloaded back to host memory after online quantization (DLO). Over-wide
+# layers that npu_quant_matmul cannot run then load straight into host memory
+# instead of being built on the accelerator and moved off at the end of
+# loading; on MiniMax H3 the 50 fallback adaln layers are ~24 GiB of bf16,
+# which is the dominant startup memory peak.
+_LOAD_UNQUANTIZABLE_FALLBACK_ON_CPU: ContextVar[bool] = ContextVar(
+    "int8_load_unquantizable_fallback_on_cpu", default=False
+)
+
+
+@contextmanager
+def load_unquantizable_fallback_on_cpu():
+    """Create npu_quant_matmul-incompatible fallback weights on meta and load
+    them straight into host memory.
+
+    Only valid when the whole model returns to the host after loading (the
+    loader's offload-after-quant path); otherwise the fallback weights would
+    stay on CPU while the rest of the model runs on the accelerator.
+    """
+    token = _LOAD_UNQUANTIZABLE_FALLBACK_ON_CPU.set(True)
+    try:
+        yield
+    finally:
+        _LOAD_UNQUANTIZABLE_FALLBACK_ON_CPU.reset(token)
+
 
 def _fell_back_to_unquantized_npu(
     layer: torch.nn.Module,
@@ -90,7 +119,15 @@ def _fell_back_to_unquantized_npu(
         output_size_per_partition,
         NPU_QUANT_MATMUL_MAX_OUT_FEATURES,
     )
-    fallback = UnquantizedLinearMethod()
+    if _LOAD_UNQUANTIZABLE_FALLBACK_ON_CPU.get():
+        logger.info_once(
+            "Loading over-wide unquantized fallback weights straight into host memory "
+            "(offload-after-quant is active); they only reach the accelerator via "
+            "the offload backend's runtime prefetch."
+        )
+        fallback: LinearMethodBase = UnquantizedHostLinearMethod()
+    else:
+        fallback = UnquantizedLinearMethod()
     layer.quant_method = fallback
     fallback.create_weights(
         layer,
@@ -138,10 +175,13 @@ class DiffusionInt8Config(QuantizationConfig):
         is_checkpoint_int8_serialized: bool = False,
         activation_scheme: str = "dynamic",
         ignored_layers: list[str] | None = None,
+        *,
+        quantize_experts: bool = False,
     ) -> None:
         super().__init__()
 
         self.is_checkpoint_int8_serialized = is_checkpoint_int8_serialized
+        self.quantize_experts = quantize_experts
 
         if activation_scheme not in ACTIVATION_SCHEMES:
             raise ValueError(f"Unsupported activation scheme {activation_scheme}")
@@ -154,6 +194,8 @@ class DiffusionInt8Config(QuantizationConfig):
 
     @classmethod
     def get_supported_act_dtypes(cls) -> list[torch.dtype]:
+        if _is_npu_310p():
+            return [torch.float16]
         return [torch.bfloat16, torch.float16]
 
     @classmethod
@@ -182,13 +224,14 @@ class DiffusionInt8Config(QuantizationConfig):
             is_checkpoint_int8_serialized=is_checkpoint_int8_serialized,
             activation_scheme=activation_scheme,
             ignored_layers=ignored_layers,
+            quantize_experts=config.get("quantize_experts", False),
         )
 
     def get_quant_method(
         self,
         layer: torch.nn.Module,
         prefix: str,
-    ) -> Optional["QuantizeMethodBase"]:
+    ) -> "QuantizeMethodBase | None":
         if isinstance(layer, LinearBase):
             if is_layer_skipped(
                 prefix=prefix,
@@ -197,7 +240,7 @@ class DiffusionInt8Config(QuantizationConfig):
             ):
                 return UnquantizedLinearMethod()
             if not self.is_checkpoint_int8_serialized:
-                if current_omni_platform.is_cuda():
+                if current_omni_platform.is_cuda() or current_omni_platform.is_rocm():
                     online_method = Int8OnlineLinearMethod(self)
                 elif current_omni_platform.is_npu():
                     online_method = NPUInt8OnlineLinearMethod(self)
@@ -205,13 +248,28 @@ class DiffusionInt8Config(QuantizationConfig):
                     raise NotImplementedError("The current platform is not supported int8 online quant.")
                 return online_method
             else:
-                if current_omni_platform.is_cuda():
+                if current_omni_platform.is_cuda() or current_omni_platform.is_rocm():
                     offline_method = Int8LinearMethod(self)
                 elif current_omni_platform.is_npu():
                     offline_method = NPUInt8LinearMethod(self)
                 else:
                     raise NotImplementedError("The current platform is not supported int8 offline quant.")
                 return offline_method
+        if (
+            self.quantize_experts
+            and isinstance(layer, RoutedExperts)
+            and current_omni_platform.is_npu()
+            and not self.is_checkpoint_int8_serialized
+        ):
+            from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
+
+            return AscendOnlineMoEMethod("int8", layer.moe_config)
+        if self.quantize_experts:
+            create_expert_quant_method = getattr(layer, "create_expert_quant_method", None)
+            if create_expert_quant_method is not None:
+                if self.activation_scheme != "dynamic":
+                    raise ValueError(f"{prefix}: INT8 expert quantization requires dynamic activations")
+                return create_expert_quant_method("int8", prefix, offline=self.is_checkpoint_int8_serialized)
         return None
 
 
@@ -297,6 +355,14 @@ class LazyWeightMixin:
         """
         self._offload_after_quant = True
 
+    def _lazy_load_device(self) -> torch.device:
+        """Device the meta weight materializes on at first load.
+
+        Subclasses that never want the accelerator involved (e.g. the
+        over-wide host fallback) override this to return host memory.
+        """
+        return torch.get_default_device()
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -347,7 +413,7 @@ class LazyWeightMixin:
             # process_weights_after_loading
             target_loaded_numel = layer.weight.numel()
             if layer._loaded_numel == target_loaded_numel:
-                self.process_weights_after_loading(layer)
+                self.process_weights_after_loading(layer)  # type: ignore[attr-defined]
 
                 # Prevent the usual `process_weights_after_loading` call from doing
                 # anything
@@ -378,8 +444,44 @@ class LazyWeightMixin:
             weight_loader=patched_weight_loader,
         )
         # stash the correct device for `patched_weight_loader`
-        layer._load_device = torch.get_default_device()
+        layer._load_device = self._lazy_load_device()
         layer.register_parameter("weight", weight)
+
+
+class UnquantizedHostLinearMethod(LazyWeightMixin, UnquantizedLinearMethod):
+    """Unquantized linear method whose weight loads straight into host memory.
+
+    Layers wider than ``NPU_QUANT_MATMUL_MAX_OUT_FEATURES`` cannot be quantized,
+    so under the ordinary path their bf16 weights materialize on the accelerator
+    at construction time and stay there until the whole model is moved off after
+    loading. When the loader has entered ``load_unquantizable_fallback_on_cpu()``
+    (offload-after-quant, i.e. DLO), that round trip is pure startup peak; the
+    weights end up pinned on the host either way and only visit the accelerator
+    through the offload backend's runtime prefetch.
+
+    This method reuses ``LazyWeightMixin``'s meta + just-in-time materialization
+    wholesale (the weight really is deferred on meta until loading, like the
+    online quant methods, so the loader's meta-aware bookkeeping treats the
+    layer correctly) and only overrides the materialization target to host
+    memory: checkpoint chunks are CPU tensors, so loading stays CPU->CPU with
+    no accelerator round trip.
+    """
+
+    # Offload-after-quant marking is deliberately not advertised even though
+    # the mixin provides the hook: the weight never visits the accelerator,
+    # so there is nothing to return to host.
+    supports_offload_after_quant: bool = False
+
+    def _lazy_load_device(self) -> torch.device:
+        return torch.device("cpu")
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Unquantized weights need no post-load transform.
+
+        The mixin calls this when the weight is fully loaded, right before it
+        flags the layer, and the flag is what keeps the loader's post-load
+        sweep from bouncing the host tensor to the accelerator and back.
+        """
 
 
 class Int8LinearMethod(BaseInt8LinearMethod):
@@ -410,7 +512,15 @@ class Int8LinearMethod(BaseInt8LinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.int8_linear.apply_weights(layer, x, bias)
+        # ROCm INT8 kernels accept matrices; diffusion also passes batched states.
+        output = self.int8_linear.apply_weights(layer, x.reshape(-1, x.shape[-1]).contiguous(), bias)
+        return output.reshape(*x.shape[:-1], output.shape[-1])
+
+
+def _is_npu_310p() -> bool:
+    from vllm_omni.platforms.npu._310p import is_310p
+
+    return is_310p()
 
 
 class NPUInt8LinearMethod(BaseInt8LinearMethod):
@@ -424,6 +534,15 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
 
     def __init__(self, quant_config: DiffusionInt8Config):
         super().__init__(quant_config)
+        self._is_310p: bool = _is_npu_310p()
+
+    @staticmethod
+    def _validate_310p_fp16(dtype: torch.dtype | None) -> None:
+        if dtype is not None and dtype != torch.float16:
+            raise NotImplementedError(
+                "Ascend 310P INT8 linear (npu_quant_matmul_dequant) only supports "
+                f"torch.float16 activations, got {dtype}."
+            )
 
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs) -> None:
         if _fell_back_to_unquantized_npu(layer, *args, **kwargs):
@@ -431,8 +550,14 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         super().create_weights(layer, *args, **kwargs)
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        layer.weight.data = layer.weight.data.t().contiguous()
-        layer.weight_scale.data = layer.weight_scale.data.squeeze()
+        if self._is_310p:
+            self._validate_310p_fp16(getattr(layer, "orig_dtype", None))
+            layer.weight.data = layer.weight.data.contiguous()
+            layer.weight_scale.data = layer.weight_scale.data.flatten().to(torch.float32).contiguous()
+        else:
+            layer.weight.data = layer.weight.data.t().contiguous()
+            layer.weight_scale.data = layer.weight_scale.data.squeeze()
+        layer.register_buffer("weight_scale_fp32", layer.weight_scale.data.float(), persistent=False)
 
     def apply(
         self,
@@ -444,6 +569,19 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
         ori_dtype = x.dtype
 
         x = x.reshape(-1, ori_shape[-1])
+        if self._is_310p:
+            self._validate_310p_fp16(ori_dtype)
+            output = torch_npu.npu_quant_matmul_dequant(
+                x.contiguous(),
+                layer.weight,
+                layer.weight_scale,
+                bias=None,
+                quant_mode="pertoken",
+            )
+            if bias is not None:
+                output = output + bias.to(ori_dtype)
+            return output.to(ori_dtype).reshape(*ori_shape[:-1], -1)
+
         quantized_x, pertoken_scale = torch_npu.npu_dynamic_quant(x)
 
         output = torch_npu.npu_quant_matmul(
@@ -511,6 +649,9 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         if getattr(layer, "_already_called_process_weights_after_loading", False):
             return
 
+        if self._is_310p:
+            self._validate_310p_fp16(getattr(layer, "orig_dtype", None))
+
         if layer.weight.device == torch.device("meta"):
             weight = ModelWeightParameter(
                 data=torch.empty_like(layer.weight, device=layer._load_device),
@@ -525,11 +666,16 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         weight = layer.weight
         qweight, weight_scale = torch_npu.npu_dynamic_quant(weight)
 
-        qweight = qweight.t().contiguous()
+        if self._is_310p:
+            qweight = qweight.contiguous()
+            weight_scale = weight_scale.flatten().to(torch.float32).contiguous()
+        else:
+            qweight = qweight.t().contiguous()
 
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)
         replace_parameter(layer, "weight_scale", weight_scale)
+        layer.register_buffer("weight_scale_fp32", weight_scale.float(), persistent=False)
 
         # Prevent duplicate processing (e.g., during weight reload)
         layer._already_called_process_weights_after_loading = True

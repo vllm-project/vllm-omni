@@ -30,7 +30,6 @@ curl -s -D >(grep -i x-request-id >&2) \
   -F "output_format=png"
 ```
 
-
 **Using OpenAI SDK:**
 
 ```python
@@ -72,7 +71,7 @@ with open("edit_out_http.jpeg", "wb") as f:
 
 ### Endpoint
 
-```
+```text
 POST /v1/images/edits
 Content-Type: multipart/form-data
 ```
@@ -82,7 +81,7 @@ Content-Type: multipart/form-data
 #### OpenAI Standard Parameters
 
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
+| ----------- | ------ | --------- | ------------- |
 | `prompt` | string | **required** | A text description of the desired image |
 | `model` | string | server's model | Model to use (optional, should match server if specified) |
 | `image` | string or array | **required** | The image(s) to edit. |
@@ -98,15 +97,28 @@ Content-Type: multipart/form-data
 #### vllm-omni Extension Parameters
 
 | Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
+| ----------- | ------ | --------- | ------------- |
 | `url` | string or array | None | The image(s) to edit. |
 | `negative_prompt` | string | null | Text describing what to avoid in the image |
-| `num_inference_steps` | integer | model defaults | Number of diffusion steps |
-| `guidance_scale` | float | model defaults | Classifier-free guidance scale (typically 0.0-20.0) |
-| `true_cfg_scale` | float | model defaults | True CFG scale (model-specific parameter, may be ignored if not supported) |
-| `seed` | integer | null | Random seed for reproducibility |
+| `num_inference_steps` | integer | model defaults | Number of diffusion steps (1-200) |
+| `guidance_scale` | float | model defaults | Classifier-free guidance scale (0.0-20.0) |
+| `guidance_scale_2` | float | model defaults | Secondary guidance scale, such as image guidance (0.0-20.0; model-specific parameter, may be ignored if not supported) |
+| `true_cfg_scale` | float | model defaults | True CFG scale (0.0-20.0; model-specific parameter, may be ignored if not supported) |
+| `seed` | integer | null | Random seed for reproducibility (signed 64-bit integer) |
 | `reference_image` | string or array | null | Reference image for inpainting |
 | `mask_image` | string or array | null | Mask for inpainting (white areas will be inpainted) |
+
+Numeric ranges in these tables are inclusive. A value outside its range is
+rejected with HTTP 400.
+
+URL and base64 data-URL inputs are bounded before image decoding. Image inputs
+use vLLM's `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB` limit, which defaults to 256 MiB;
+set that environment variable before starting the server to change it. A
+non-positive value disables this general image limit.
+Oversized or continuously streamed HTTP responses are rejected with a client
+error. Remote URLs must resolve to a public IP address and are fetched directly
+with a 60-second total time limit. For private media, use an upload or a data
+URL. Responses with non-identity `Content-Encoding` are rejected before decoding.
 
 ### Response Format
 
@@ -212,7 +224,6 @@ Use the `ar_delta` events for progressive display of the AR-generated
 recaption. Decode the `b64_json` field from the final `image` event to get the
 edited image.
 
-
 ## Parameter Handling
 
 The API passes parameters directly to the diffusion pipeline without model-specific transformation:
@@ -266,6 +277,7 @@ curl http://localhost:8000/v1/images/edits \
 ### Out of Memory
 
 If you encounter OOM errors:
+
 1. Reduce image size: `"size": "512x512"`
 2. Reduce inference steps: `"num_inference_steps": 25`
 

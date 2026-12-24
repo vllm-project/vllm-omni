@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Golden shape test for the NemotronVoiceChat frame-locked timeline contract.
 
 Pins the exact prefill/off-by-one arithmetic against values verified with the
@@ -190,6 +190,29 @@ def test_postprocess_skips_intermediate_prefill_chunks(monkeypatch: pytest.Monke
     assert update["nvc_function_tokens"].numel() == 1
 
 
+def test_thinker_uses_native_buffer_identity_for_preprocess_and_feedback() -> None:
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+
+    buffer = OmniIntermediateBuffer(1)
+    buffer.add_request(0, SimpleNamespace(req_id="req", mm_features=[], additional_information=None))
+    info = buffer.buffers[0]
+    assert "request_id" not in info
+    thinker = _bare_thinker()
+    prefill = torch.arange(24, dtype=torch.float32).reshape(3, 8)
+    session = {"prefill_embeds": prefill, "func_token": -1}
+    thinker._sessions = {"req": session}
+    ids = torch.zeros(3, dtype=torch.long)
+
+    _, embeds, _ = thinker.preprocess(ids, None, **info)
+    torch.testing.assert_close(embeds, prefill)
+    update = thinker.postprocess(prefill, **info)
+    assert session["func_token"] == int(update["nvc_prev_function_token"])
+
+
 def test_prefill_contract_arithmetic() -> None:
     # vllm_prefill_len = logical_prompt_token_len + 1 (the +1 is acoustic
     # frame 0); decode steps == acoustic_frame_count; NeMo timeline
@@ -239,7 +262,7 @@ def test_code2wav_reuses_and_clears_per_request_streaming_cache() -> None:
         def __init__(self) -> None:
             super().__init__()
             self.anchor = nn.Parameter(torch.zeros(()))
-            self.caches = []
+            self.caches: list[object] = []
 
         def decode(self, codes, lengths, *, cache):
             self.caches.append(cache)
@@ -249,7 +272,7 @@ def test_code2wav_reuses_and_clears_per_request_streaming_cache() -> None:
     model = NemotronVoiceChatCode2Wav.__new__(NemotronVoiceChatCode2Wav)
     nn.Module.__init__(model)
     model._sample_rate, model._num_quantizers, model._codebook_size, model._wav_per_frame = 22050, 31, 1024, 1764
-    model._duplex_codec_caches = {}
+    model._stream_caches = {}
     model.audio_codec = Codec()
 
     def info(codes):
@@ -258,6 +281,6 @@ def test_code2wav_reuses_and_clears_per_request_streaming_cache() -> None:
     model.forward(runtime_additional_information=info(torch.zeros((1, 31), dtype=torch.long)))
     model.forward(runtime_additional_information=info(torch.zeros((2, 31), dtype=torch.long)))
     assert model.audio_codec.caches[0] is model.audio_codec.caches[1]
-    assert "req" in model._duplex_codec_caches
+    assert "req" in model._stream_caches
     model.on_requests_finished({"req"})
-    assert "req" not in model._duplex_codec_caches
+    assert "req" not in model._stream_caches

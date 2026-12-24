@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Adapted from LingBot-Video (https://github.com/Robbyant/lingbot-video).
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from PIL import Image
 from torch import nn
 from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -35,7 +36,15 @@ from vllm_omni.diffusion.models.lingbot_video.request_utils import (
     normalize_lingbot_request,
 )
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
-from vllm_omni.diffusion.models.schedulers import FlowUniPCMultistepScheduler
+from vllm_omni.diffusion.models.schedulers import DMDStudentScheduler, FlowUniPCMultistepScheduler
+from vllm_omni.diffusion.offloader import OffloadPlan
+from vllm_omni.diffusion.offloader.config import (
+    TEXT_ENCODER_COMPONENT,
+    OffloadStrategy,
+    offload_enabled,
+    resolve_offload_strategy,
+)
+from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -122,9 +131,9 @@ def _transformer_timestep(timestep: torch.Tensor, transformer_dtype: torch.dtype
 
 
 def _transformer_autocast(device: torch.device, transformer_dtype: torch.dtype):
-    if device.type != "cuda" or transformer_dtype not in {torch.bfloat16, torch.float16}:
+    if device.type == "cpu" or transformer_dtype not in {torch.bfloat16, torch.float16}:
         return nullcontext()
-    return torch.autocast(device_type="cuda", dtype=transformer_dtype)
+    return torch.autocast(device_type=device.type, dtype=transformer_dtype)
 
 
 def _group_global_rank(group: Any | None, group_rank: int) -> int:
@@ -287,13 +296,13 @@ def get_lingbot_video_post_process_func(od_config: OmniDiffusionConfig):
             output_key = output_keys[0]
             frames = frames[output_key]
         output_type = getattr(sampling_params, "output_type", None) or "pt"
-        # The image serving path currently accepts PIL images or NumPy arrays,
-        # while LingBot decodes T2I outputs to tensors. Keep that compatibility
-        # conversion without discarding the model's image/video payload key.
+        # Decoded LingBot pixels are already in [0, 1]. The video API treats
+        # floating tensors as [-1, 1], so use its NumPy path to avoid normalizing
+        # twice. Images also need NumPy for serving; keep latent tensors intact.
         if (
             isinstance(frames, torch.Tensor)
             and output_type != "latent"
-            and (output_type == "np" or output_key == "image")
+            and (output_type == "np" or output_key in {"image", "video"})
         ):
             frames = frames.float().cpu().numpy()
         return {output_key: frames} if output_key is not None else frames
@@ -301,11 +310,76 @@ def get_lingbot_video_post_process_func(od_config: OmniDiffusionConfig):
     return post_process_func
 
 
+def _select_lingbot_scheduler(
+    model: str,
+    model_config: dict[str, object],
+    *,
+    scheduler_subfolder: str,
+    local_files_only: bool,
+):
+    """Pick the LingBot-Video sampling scheduler (#11260).
+
+    A DMD-distilled student must be sampled with the geometry it was distilled
+    on (DDIM eta-ancestral above the warped-sigma threshold, Euler below).
+    Checkpoint declarations name FlowUniPC, which queries the student off its
+    training distribution, so the scheduler is selectable: ``"dmd_student"``
+    (the distilled recipe), ``"flow_unipc"`` (explicit legacy), or the default
+    ``"auto"`` that keeps the checkpoint declaration.
+    """
+    scheduler_kind = str(model_config.get("scheduler", "auto")).strip().lower()
+    if scheduler_kind == "dmd_student":
+        return DMDStudentScheduler(
+            num_train_timesteps=int(model_config.get("dmd_num_train_timesteps", 1000)),
+            flow_shift=float(model_config.get("dmd_flow_shift", 3.0)),
+            high_noise_threshold=float(model_config.get("dmd_high_noise_threshold", 0.5)),
+            ddim_eta=float(model_config.get("dmd_ddim_eta", 1.0)),
+        )
+    if scheduler_kind not in ("auto", "flow_unipc"):
+        raise ValueError(
+            f"Unknown LingBot-Video scheduler {scheduler_kind!r}; expected 'auto', 'dmd_student' or 'flow_unipc'."
+        )
+    return FlowUniPCMultistepScheduler.from_pretrained(
+        model,
+        subfolder=scheduler_subfolder,
+        local_files_only=local_files_only,
+    )
+
+
+def _lingbot_recipe_defaults(scheduler) -> tuple[int, float]:
+    """Unspecified-step/-guidance defaults for the selected scheduler (#11260).
+
+    The DMD student recipe is 8 steps at guidance 1.0 (teacher CFG is
+    distilled in; extra guidance double-applies it). FlowUniPC keeps the
+    historical 40 / 6.0 defaults.
+    """
+    if isinstance(scheduler, DMDStudentScheduler):
+        return 8, 1.0
+    return 40, 6.0
+
+
+def _lingbot_omitted_shift(scheduler) -> float:
+    """The grid warp an omitted request shift resolves to (#11260 review).
+
+    One source of truth for the DMD student: its sigma grid is built from the
+    configured ``dmd_flow_shift``, so an omitted request shift must keep
+    using it rather than the generic FlowUniPC default. An explicit
+    request-level ``shift`` still overrides. FlowUniPC keeps the historical
+    3.0 for direct calls (the request path adds ``od_config.flow_shift``).
+    """
+    if isinstance(scheduler, DMDStudentScheduler):
+        return float(scheduler.config.flow_shift)
+    return 3.0
+
+
+logger = init_logger(__name__)
+
+
 class LingBotVideoPipeline(
     nn.Module,
     SupportImageInput,
     ProgressBarMixin,
     SupportsComponentDiscovery,
+    DiffusionPipelineProfilerMixin,
 ):
     """Native vLLM-Omni entry for LingBot-Video checkpoints.
 
@@ -320,12 +394,28 @@ class LingBotVideoPipeline(
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+    _offload_plan: ClassVar[OffloadPlan] = OffloadPlan(
+        encoder_component_types={"text_encoder": TEXT_ENCODER_COMPONENT},
+        encoder_block_attrs={"text_encoder": ("model.visual.blocks", "model.language_model.layers")},
+    )
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
         super().__init__()
         del prefix
+        if resolve_offload_strategy(od_config) is OffloadStrategy.DISTRIBUTED_LAYER_WISE:
+            raise ValueError(
+                "LingBot-Video does not support distributed layerwise offload (weight_transfer='allgather', "
+                "resident_layers, or --enable-distributed-layerwise-offload). Use "
+                "diffusion_offload_config mode='layer' with rank-local transfer, or --enable-layerwise-offload."
+            )
+        if getattr(od_config, "quantization_config", None) is not None:
+            raise NotImplementedError(
+                "LingBot-Video does not support quantization: its projections are plain nn.Linear layers."
+            )
         self.od_config = od_config
         self.device = get_local_device()
+        # Build on host under offload so the offload backend decides what goes to the device.
+        load_device = torch.device("cpu") if offload_enabled(od_config) else self.device
         self.vae_scale_factor_temporal = 4
         self.vae_scale_factor_spatial = 8
         self.token_length = TOKEN_LENGTH
@@ -353,7 +443,7 @@ class LingBotVideoPipeline(
             subfolder=transformer_subfolder,
             torch_dtype=transformer_dtype,
             local_files_only=local_files_only,
-        ).to(self.device)
+        ).to(load_device)
         text_encoder_kwargs: dict[str, Any] = {
             "dtype": text_encoder_dtype,
             "local_files_only": local_files_only,
@@ -362,7 +452,7 @@ class LingBotVideoPipeline(
             model,
             subfolder=text_encoder_subfolder,
             **text_encoder_kwargs,
-        ).to(self.device)
+        ).to(load_device)
         self.processor = Qwen3VLProcessor.from_pretrained(
             model,
             subfolder=processor_subfolder,
@@ -373,25 +463,41 @@ class LingBotVideoPipeline(
             subfolder=vae_subfolder,
             torch_dtype=vae_dtype,
             local_files_only=local_files_only,
-        ).to(self.device)
-        self.scheduler = FlowUniPCMultistepScheduler.from_pretrained(
+        ).to(load_device)
+        self.scheduler = _select_lingbot_scheduler(
             model,
-            subfolder=scheduler_subfolder,
+            model_config,
+            scheduler_subfolder=scheduler_subfolder,
             local_files_only=local_files_only,
         )
+        if isinstance(self.scheduler, DMDStudentScheduler) and getattr(self.od_config, "flow_shift", None):
+            # od_config.flow_shift is the generic FlowUniPC knob this pipeline
+            # honored unconditionally before the DMD student existed; with the
+            # student selected it is inert (the student runs its own distilled
+            # warp), so surface the ignored knob at deploy time instead of
+            # letting it show up only as quality drift.
+            logger.warning(
+                "LingBot-Video: od_config flow_shift=%s is ignored by the DMD student scheduler; "
+                "set model_config dmd_flow_shift (or a per-request shift) to change the grid.",
+                self.od_config.flow_shift,
+            )
         self.set_progress_bar_config(disable=bool(model_config.get("quiet_progress", True)))
         self.default_negative_prompt = DEFAULT_NEGATIVE_PROMPT
         self.default_image_negative_prompt = DEFAULT_NEGATIVE_PROMPT_IMAGE
+        self.setup_diffusion_pipeline_profiler(
+            profiler_targets=["text_encoder.forward", "transformer.forward", "vae.encode", "vae.decode"],
+            enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler,
+        )
 
     def to(self, *args, **kwargs):
         device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
-        super().to(*args, **kwargs)
         if device is not None:
-            self.device = torch.device(device)
-            self.transformer.to(device=self.device, non_blocking=non_blocking)
-            self.text_encoder.to(device=self.device, non_blocking=non_blocking)
-            self.vae.to(device=self.device, non_blocking=non_blocking)
+            super().to(device=device, non_blocking=non_blocking)
+            # Under offload, to("cpu") parks weights on host; execution stays on the accelerator.
+            if not offload_enabled(self.od_config):
+                self.device = torch.device(device)
         if dtype is not None:
+            # Only the transformer follows a dtype cast; the text encoder and VAE keep their load dtypes.
             self.transformer.to(dtype=dtype, non_blocking=non_blocking)
         return self
 
@@ -543,12 +649,16 @@ class LingBotVideoPipeline(
         vae_device = _module_device(self.vae)
         vae_dtype = _module_dtype(self.vae)
         vae_latents = self._dit_latent_to_vae(latents).to(device=vae_device, dtype=torch.float32)
-        if vae_latents.ndim == 5:
+        if vae_latents.ndim == 5 and vae_device.type == "cuda":
             vae_latents = vae_latents.contiguous(memory_format=torch.channels_last_3d)
         autocast_dtype = (
-            vae_dtype if vae_device.type == "cuda" and vae_dtype in {torch.bfloat16, torch.float16} else None
+            vae_dtype if vae_device.type != "cpu" and vae_dtype in {torch.bfloat16, torch.float16} else None
         )
-        with torch.autocast("cuda", dtype=autocast_dtype or torch.bfloat16, enabled=autocast_dtype is not None):
+        with torch.autocast(
+            device_type=vae_device.type,
+            dtype=autocast_dtype or torch.bfloat16,
+            enabled=autocast_dtype is not None,
+        ):
             decoded = self.vae.decode(vae_latents)
         frames = decoded[0] if isinstance(decoded, tuple) else decoded.sample
         frames = frames.float().clamp_(-1, 1)
@@ -567,9 +677,9 @@ class LingBotVideoPipeline(
         height: int = 480,
         width: int = 480,
         num_frames: int = 81,
-        num_inference_steps: int = 40,
-        guidance_scale: float = 6.0,
-        shift: float = 3.0,
+        num_inference_steps: int | None = None,
+        guidance_scale: float | None = None,
+        shift: float | None = None,
         generator: torch.Generator | None = None,
         latents: torch.Tensor | None = None,
         prompt_embeds: torch.Tensor | None = None,
@@ -586,6 +696,12 @@ class LingBotVideoPipeline(
         **extra_args,
     ) -> torch.Tensor:
         del extra_args
+        if num_inference_steps is None or guidance_scale is None:
+            default_steps, default_guidance = _lingbot_recipe_defaults(self.scheduler)
+            num_inference_steps = num_inference_steps if num_inference_steps is not None else default_steps
+            guidance_scale = guidance_scale if guidance_scale is not None else default_guidance
+        if shift is None:
+            shift = _lingbot_omitted_shift(self.scheduler)
         self.check_inputs(height, width, num_frames)
         device = self.device
         do_cfg = guidance_scale > 1.0
@@ -811,10 +927,29 @@ class LingBotVideoPipeline(
         sampling = request.sampling_params
         extra_args = dict(sampling.extra_args or {})
 
-        default_shift = getattr(self.od_config, "flow_shift", None) or 3.0
+        # Bare-pipeline unit tests construct the object without a scheduler;
+        # the DMD-specific branches below must not require one.
+        scheduler = getattr(self, "scheduler", None)
+        if isinstance(scheduler, DMDStudentScheduler):
+            # The refiner custom-sigma schedule rides a custom sigmas grid the
+            # student rejects by contract; fail fast with a 4xx instead of the
+            # raw ValueError set_timesteps would raise deep inside _generate.
+            if extra_args.get("t_thresh") is not None:
+                raise OmniClientError(
+                    "t_thresh is not supported with model_config scheduler='dmd_student': "
+                    "the student runs its own distilled sigma grid."
+                )
+            # #11260 review: the configured dmd_flow_shift is the one source of
+            # truth for an omitted request shift; od_config.flow_shift is the
+            # generic FlowUniPC knob and must not silently re-warp the
+            # distilled grid. An explicit request-level shift still overrides.
+            default_shift = _lingbot_omitted_shift(scheduler)
+        else:
+            default_shift = getattr(self.od_config, "flow_shift", None) or 3.0
         default_output_type = getattr(self.od_config, "output_type", None) or "pt"
         if default_output_type not in {"pt", "np", "latent"}:
             default_output_type = "pt"
+        default_num_inference_steps, default_guidance_scale = _lingbot_recipe_defaults(scheduler)
         try:
             if sampling.num_outputs_per_prompt != 1:
                 raise ValueError(
@@ -826,6 +961,8 @@ class LingBotVideoPipeline(
                 default_image_negative_prompt=self.default_image_negative_prompt,
                 default_shift=default_shift,
                 default_output_type=default_output_type,
+                default_num_inference_steps=default_num_inference_steps,
+                default_guidance_scale=default_guidance_scale,
             )
         except (TypeError, ValueError) as exc:
             raise OmniClientError(str(exc)) from exc
@@ -871,4 +1008,7 @@ class LingBotVideoPipeline(
             ),
         )
         output_key = "image" if request_config.mode is LingBotGenerationMode.T2I else "video"
-        return DiffusionOutput(output={output_key: frames})
+        return DiffusionOutput(
+            output={output_key: frames},
+            stage_durations=self.stage_durations if self.enable_diffusion_pipeline_profiler else {},
+        )

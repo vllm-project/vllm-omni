@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Stage transfer processors for the NemotronVoiceChat 3-stage pipeline.
 
 thinker (0) -> talker (1): token path only. The thinker's frame-locked text
@@ -19,6 +19,7 @@ so the streaming producer must delta it before feeding code2wav's causal cache.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import torch
@@ -75,10 +76,40 @@ def _request_info(request: Any) -> dict[str, Any]:
     return {}
 
 
+def _request_info_sources(request: Any) -> Iterator[dict[str, Any]]:
+    """Yield request-info sources in the full-payload prompt lookup order.
+
+    Unlike ``_request_info``, this does not stop at the first dict: an earlier
+    source can contain unrelated fields while a later source carries the key a
+    caller needs.  The order also deliberately preserves the full-payload
+    producer's original ``additional_information`` before
+    ``additional_information_cpu`` lookup; ``model_intermediate_buffer`` is
+    checked last so widening the source list does not change which of the two
+    legacy fields wins.
+    """
+    for name in (
+        "additional_information",
+        "additional_information_cpu",
+        "model_intermediate_buffer",
+    ):
+        info = getattr(request, name, None)
+        if isinstance(info, dict):
+            yield info
+        elif info is not None and hasattr(info, "entries"):
+            from vllm_omni.engine.serialization import (
+                deserialize_additional_information,
+            )
+
+            decoded = deserialize_additional_information(info)
+            if isinstance(decoded, dict):
+                yield decoded
+
+
 def thinker2talker_token_only(
     source_outputs: list,
     prompt: Any = None,
     _requires_multimodal_data: bool = False,
+    next_stage_hf_config: Any = None,
 ) -> list:
     """Build the talker's engine inputs from the thinker's finished outputs.
 
@@ -91,6 +122,16 @@ def thinker2talker_token_only(
     from vllm_omni.inputs.data import OmniTokensPrompt
 
     del prompt, _requires_multimodal_data
+    # Default: one placeholder token (timeline position 0; the NeMo TTS loop
+    # starts at t=1) — the vendored talker paths ignore the vLLM positions.
+    # The NATIVE talker (hf_overrides.use_native_talker) instead maps vLLM
+    # positions onto real PagedAttention KV: its prompt must be exactly the
+    # speaker-prompt length (hf_overrides.talker_init_len; 37 for the shipped
+    # "Aria" speaker) so the prefill covers the speaker-init embeddings — the
+    # talker validates the value and reports the right one on mismatch.
+    talker_prompt_len = 1
+    if next_stage_hf_config is not None and bool(getattr(next_stage_hf_config, "use_native_talker", False)):
+        talker_prompt_len = max(int(getattr(next_stage_hf_config, "talker_init_len", 37)), 1)
     inputs: list = []
     for thinker_output in source_outputs:
         if not getattr(thinker_output, "finished", False):
@@ -107,11 +148,10 @@ def thinker2talker_token_only(
         timeline = [pad_id] * logical_prompt_len + [int(t) for t in generated]
         inputs.append(
             OmniTokensPrompt(
-                # The vLLM-side prompt is one placeholder (timeline position 0;
-                # the NeMo TTS loop starts at t=1). Each decode step consumes
-                # one timeline position from additional_information, so the
-                # talker needs len(timeline) - 1 decode steps.
-                prompt_token_ids=[0],
+                # Each decode step consumes one timeline position from
+                # additional_information, so the talker needs
+                # len(timeline) - 1 decode steps.
+                prompt_token_ids=[0] * talker_prompt_len,
                 additional_information={
                     "nvc_text_timeline": timeline,
                     "nvc_logical_prompt_len": logical_prompt_len,
@@ -154,11 +194,14 @@ def thinker2talker_async_chunk(
     generated_now = [int(token_id) for token_id in (getattr(request, "output_token_ids", None) or [])]
     prompt_ids = list(getattr(request, "prompt_token_ids", None) or [])
     if is_duplex:
-        runtime_config = duplex_info.get("runtime_config")
-        runtime_prompt = runtime_config.get("nvc_prompt_token_ids") if isinstance(runtime_config, dict) else None
-        if not isinstance(runtime_prompt, list | tuple) or not runtime_prompt:
-            raise ValueError("Nemotron VoiceChat duplex stage transfer lacks nvc_prompt_token_ids")
-        logical_prompt_len = len(runtime_prompt)
+        # NeMo's realtime pipeline never feeds the system prompt to the TTS
+        # model — the prompt conditions the thinker's KV only, and the talker
+        # sees just the speaker prefill plus the per-frame text tokens. A
+        # single leading PAD anchors timeline position 0 (the NeMo per-frame
+        # loop reads timeline[t-1] as the previous subword at t=1). The
+        # OFFLINE pipelines keep the full PAD prompt region for bit parity
+        # with NeMo's offline recipe.
+        logical_prompt_len = 1
         previous = list(state.get("nvc_duplex_text_tokens", ())) if isinstance(state, dict) else []
         if has_step_snapshot:
             generated = previous + generated_delta
@@ -178,26 +221,77 @@ def thinker2talker_async_chunk(
         pad_id = int(reported_pad)
     timeline = [pad_id] * logical_prompt_len + generated
 
+    # The NATIVE talker (connector extra ``native_talker: true``, matching the
+    # stage's hf_overrides.use_native_talker) maps engine positions 1:1 onto
+    # timeline steps and consumes them strictly sequentially (per-frame code
+    # feedback), so a chunk must never make more than ONE new timeline step
+    # schedulable at once when the stage batches prompt tokens
+    # (max_num_batched_tokens > 1 lets the speaker prefill run as one chunked
+    # prefill). The vendored talker drains chunks model-side instead.
+    connector = getattr(transfer_manager, "connector", None)
+    raw_cfg = getattr(connector, "config", {}) or {}
+    cfg = raw_cfg.get("extra", raw_cfg) if isinstance(raw_cfg, dict) else {}
+    native_talker = bool(cfg.get("native_talker", False))
+
     # Skip no-progress wakeups (same length as the last emitted chunk).
     last_len = int(state.get("nvc_timeline_len", -1)) if isinstance(state, dict) else -1
-    if len(timeline) <= last_len and not is_finished:
+    if is_duplex and native_talker:
+        # Drip: ship at most one NEW timeline token per producer invocation.
+        # The producer fires on every thinker step (one per 80 ms frame, and
+        # the duplex thinker never stops emitting), so a save-thread burst
+        # that coalesced K thinker steps drains within K subsequent wakes —
+        # audio trails text by at most one frame per coalesced token.
+        ship_len = min(len(timeline), max(last_len, logical_prompt_len) + 1)
+        if ship_len <= last_len and not is_finished:
+            return None
+        timeline = timeline[:ship_len]
+    elif len(timeline) <= last_len and not is_finished:
         return None
     transfer_manager.request_payload[request_id] = {
         "nvc_timeline_len": len(timeline),
         "nvc_duplex_text_tokens": generated if is_duplex else (),
     }
 
+    # Offline timelines are frame-locked: the thinker emits exactly max_tokens
+    # tokens (ignore_eos), so the FINAL timeline length is known up front.
+    # Shipping it lets the talker's CUDA-graph fast path pick the smallest
+    # fitting StaticCache bucket (per-step attention cost scales with the
+    # bucket size) instead of assuming an unbounded session. Duplex sessions
+    # really are unbounded — no expectation is shipped for them.
+    expected_total = None
+    if not is_duplex:
+        max_tokens = getattr(getattr(request, "sampling_params", None), "max_tokens", None)
+        if max_tokens is not None:
+            expected_total = logical_prompt_len + int(max_tokens)
+
+    new_positions = 1
+    if native_talker:
+        # A timeline of length L needs L-1 engine positions (the NeMo loop
+        # starts at t=1), so grow by new_len - previous_len against a baseline
+        # of logical_prompt_len for the first chunk. Under the duplex drip
+        # above this is exactly 1 per chunk.
+        new_positions = max(len(timeline) - max(last_len, logical_prompt_len), 1)
+
     return OmniPayloadStruct(
         ids=IdsStruct(all=timeline, prompt=[0]),
         meta=MetaStruct(
+            # Every chunk (including EOF) carries the full text timeline.
+            override_keys=[("ids", "all")],
             finished=torch.tensor(bool(is_finished and not is_duplex), dtype=torch.bool),
             num_processed_tokens=logical_prompt_len,
-            # The talker's vLLM prompt stays a single placeholder token.
-            next_stage_prompt_len=1,
+            # Vendored talker: one placeholder position per chunk (it drains
+            # all new timeline tokens model-side). Native talker: one position
+            # PER NEW TOKEN (see native_talker above).
+            next_stage_prompt_len=new_positions,
             codec_streaming=is_duplex,
             request_id=request_id if is_duplex else None,
+            expected_total_tokens=expected_total,
         ),
     )
+
+
+# Turn-based streaming sends the cumulative text timeline to the talker.
+setattr(thinker2talker_async_chunk, "_requires_full_token_history", True)
 
 
 def talker2code2wav_async_chunk(
@@ -238,13 +332,14 @@ def talker2code2wav_async_chunk(
         codes = nested.get("audio") if isinstance(nested, dict) else None
         if codes is None:
             codes = multimodal_output.get("codes.audio")
+    pending_prompt_len = None
+    if (not isinstance(codes, torch.Tensor) or codes.numel() == 0) and stream_finished and isinstance(state, dict):
+        # Native MRv2 delivers EOF separately from the last model output.
+        # Recover the held prefix and its matching prompt trim for the tail.
+        codes = state.get("nvc_pending_codes")
+        pending_prompt_len = state.get("nvc_prompt_len")
     if not isinstance(codes, torch.Tensor) or codes.numel() == 0:
         if not stream_finished:
-            # Returning ``None`` at a resumable segment boundary makes the
-            # generic chunk adapter synthesize ``is_segment_finished=True``.
-            # Stage 2 then stops polling after the first 80 ms wake.  An
-            # explicit non-terminal empty payload consumes this connector
-            # sequence number without closing the long-lived codec stream.
             if codec_streaming:
                 return _empty_streaming_payload(request_id=request_id)
             return None
@@ -260,7 +355,11 @@ def talker2code2wav_async_chunk(
     # request-level additional_information is overwritten both by arriving
     # thinker chunks and by talker info updates, so it races. Cache the first
     # sighting in the transfer-manager state as a fallback.
-    prompt_len = _info_get(multimodal_output if isinstance(multimodal_output, dict) else None, "nvc_logical_prompt_len")
+    prompt_len = pending_prompt_len
+    if prompt_len is None:
+        prompt_len = _info_get(
+            multimodal_output if isinstance(multimodal_output, dict) else None, "nvc_logical_prompt_len"
+        )
     if prompt_len is None and isinstance(multimodal_output, dict):
         prompt_len = multimodal_output.get("meta.nvc_logical_prompt_len")
     if prompt_len is None:
@@ -326,6 +425,13 @@ def talker2code2wav_async_chunk(
                 "nvc_pending_codes": trimmed,
             }
             return _empty_streaming_payload(request_id=request_id)
+        # Prefix decoding needs the whole timeline, including its prompt
+        # region. Retain only the latest unsent prefix until emission/cleanup.
+        transfer_manager.request_payload[request_id] = {
+            "nvc_frames_sent": frames_sent,
+            "nvc_prompt_len": int(prompt_len),
+            "nvc_pending_codes": codes.detach(),
+        }
         return None
     if new_frames <= 0 and stream_finished and frames_sent > 0:
         # Everything already shipped; emit a terminal empty chunk so the
@@ -392,10 +498,11 @@ def talker2code2wav_full_payload(
 ) -> OmniPayloadStruct | None:
     """Producer: ship the talker's prompt-trimmed ``[frames, 31]`` code stack.
 
-    Codes accumulate per frame under ``("codes","audio")`` in the request's
-    additional_information; the prompt-region rows were never emitted by the
-    talker (it only stores codes for generated positions), so no extra trim is
-    needed here. Ships once, at request finish, with replace semantics.
+    Codes accumulate per frame under ``("codes","audio")`` in the request info
+    or output payload. Prompt-region rows are trimmed here using the talker's
+    logical prompt length, resolved from any request-info source (dict or
+    serialized) or the talker output meta. Ships once, at request finish, with
+    replace semantics.
     """
     # NOTE: no is_finished gating — in sync full-payload mode the producer only
     # runs at flush time (request already finished), and the flush-time request
@@ -439,22 +546,33 @@ def talker2code2wav_full_payload(
     # region: NeMo keeps gen_codes rows t = P..T-1 (P = logical prompt len),
     # i.e. row indices P-1 onward here. P >= 1 always (a system prompt is
     # required), so this never drops acoustic frames.
-    prompt_len = _info_get(getattr(request, "additional_information", None), "nvc_logical_prompt_len")
-    if prompt_len is None:
-        prompt_len = _info_get(getattr(request, "additional_information_cpu", None), "nvc_logical_prompt_len")
+    # Preserve the base two-step request lookup: an earlier dict can hold
+    # unrelated fields while additional_information_cpu carries the prompt
+    # length. Also decode serialized request payloads and accept both the
+    # nested and flattened output-meta key forms.
+    prompt_len = None
+    for source in (
+        *_request_info_sources(request),
+        pooling_output,
+        kwargs.get("multimodal_output"),
+    ):
+        prompt_len = _info_get(source, "nvc_logical_prompt_len")
+        if prompt_len is None:
+            prompt_len = _info_get(source, "meta.nvc_logical_prompt_len")
+        if prompt_len is not None:
+            break
     if prompt_len is None:
         # Explicit failure, never a silent trim=0 (untrimmed prompt-region codes
         # would ship to the codec). The connector layer logs producer errors.
         raise ValueError(
-            "NemotronVoiceChat talker request is missing 'nvc_logical_prompt_len' in its "
-            "additional_information; cannot trim the prompt-region codes for code2wav."
+            "NemotronVoiceChat talker request is missing 'nvc_logical_prompt_len' in any "
+            "request-info source (additional_information, additional_information_cpu, "
+            "model_intermediate_buffer — dict or serialized) or in the talker output meta; "
+            "cannot trim the prompt-region codes for code2wav."
         )
     audio = audio[max(int(prompt_len) - 1, 0) :]
     if audio.shape[0] == 0:
         return _empty_finished_payload()
-    # 2-D [frames, Q] payload: the chunk/full-payload transfer adapters route
-    # >=2-D tensors through the payload channel (1-D would be coerced into
-    # prompt token ids and dropped from the info merge).
     return OmniPayloadStruct(
         codes=CodesStruct(audio=audio.detach().to(dtype=torch.long, device="cpu")),
         meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)),

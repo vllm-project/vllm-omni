@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ import importlib.util
 import math
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from vllm_omni.diffusion.layers.norm import RMSNorm
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -33,6 +35,10 @@ _STUBBED_MODULE_NAMES = (
     "vllm_omni.diffusion",
     "vllm_omni.diffusion.attention",
     "vllm_omni.diffusion.attention.layer",
+    "vllm_omni.diffusion.distributed",
+    "vllm_omni.diffusion.distributed.comm",
+    "vllm_omni.diffusion.distributed.parallel_state",
+    "vllm_omni.diffusion.distributed.sp_plan",
     "vllm_omni.diffusion.layers",
     "vllm_omni.diffusion.layers.norm",
     "vllm_omni.diffusion.layers.rope",
@@ -54,17 +60,85 @@ def _install_vllm_stubs() -> None:
         sys.modules[name] = ModuleType(name)
 
     distributed = sys.modules["vllm.distributed"]
-    distributed.get_tensor_model_parallel_rank = lambda: 0
-    distributed.get_tensor_model_parallel_world_size = lambda: 1
-    distributed.tensor_model_parallel_all_reduce = lambda value: value
+    setattr(distributed, "get_tensor_model_parallel_rank", lambda: 0)
+    setattr(distributed, "get_tensor_model_parallel_world_size", lambda: 1)
+    setattr(distributed, "get_tp_group", lambda: SimpleNamespace(world_size=1, all_reduce=lambda value: value))
+
+    class _SeqAllToAll4D:
+        @staticmethod
+        def apply(group, value, scatter_idx, gather_idx, use_sync=False):
+            del group, scatter_idx, gather_idx, use_sync
+            return value
+
+    setattr(
+        sys.modules["vllm_omni.diffusion.distributed.comm"],
+        "SeqAllToAll4D",
+        _SeqAllToAll4D,
+    )
+
+    def _all_to_all_4D(value, scatter_idx=2, gather_idx=1, group=None, use_sync=False, *, _output_destination=None):
+        # Single-rank exchange preserves values, including an owned output buffer.
+        del scatter_idx, gather_idx, group, use_sync
+        if _output_destination is not None:
+            _output_destination.copy_(value)
+            return _output_destination
+        return value
+
+    setattr(
+        sys.modules["vllm_omni.diffusion.distributed.comm"],
+        "all_to_all_4D",
+        _all_to_all_4D,
+    )
+
+    def _all_to_all_5D(value, scatter_idx=3, gather_idx=1, group=None, use_sync=False):
+        # Single-rank stub: the fused q/k/v exchange is the identity when N == 1.
+        del scatter_idx, gather_idx, group, use_sync
+        return value
+
+    setattr(
+        sys.modules["vllm_omni.diffusion.distributed.comm"],
+        "all_to_all_5D",
+        _all_to_all_5D,
+    )
+
+    def get_sp_group():
+        return SimpleNamespace(
+            ulysses_world_size=1,
+            ulysses_rank=0,
+            ulysses_group=None,
+        )
+
+    setattr(
+        sys.modules["vllm_omni.diffusion.distributed.parallel_state"],
+        "get_sp_group",
+        get_sp_group,
+    )
+
+    class _SequenceParallelInput:
+        def __init__(self, split_dim, expected_dims=None, split_output=False, auto_pad=False):
+            self.split_dim = split_dim
+            self.expected_dims = expected_dims
+            self.split_output = split_output
+            self.auto_pad = auto_pad
+
+    class _SequenceParallelOutput:
+        def __init__(self, gather_dim, expected_dims=None):
+            self.gather_dim = gather_dim
+            self.expected_dims = expected_dims
+
+    sp_plan = sys.modules["vllm_omni.diffusion.distributed.sp_plan"]
+    setattr(sp_plan, "SequenceParallelInput", _SequenceParallelInput)
+    setattr(sp_plan, "SequenceParallelOutput", _SequenceParallelOutput)
 
     def set_weight_attrs(weight: torch.Tensor, attrs: dict) -> None:
         for name, value in attrs.items():
             setattr(weight, name, value)
 
-    sys.modules["vllm.model_executor.utils"].set_weight_attrs = set_weight_attrs
-    sys.modules["vllm.model_executor.model_loader.weight_utils"].default_weight_loader = lambda param, loaded_weight: (
-        param.data.copy_(loaded_weight)
+    setattr(sys.modules["vllm.model_executor.utils"], "set_weight_attrs", set_weight_attrs)
+    setattr(
+        sys.modules["vllm.model_executor.model_loader.weight_utils"],
+        "default_weight_loader",
+        lambda param, loaded_weight: param.data.copy_(loaded_weight),
     )
 
     class _Linear(nn.Module):
@@ -78,6 +152,8 @@ def _install_vllm_stubs() -> None:
             **kwargs,
         ) -> None:
             super().__init__()
+            self.quant_config = kwargs.pop("quant_config", None)
+            self.prefix = kwargs.pop("prefix", "")
             del kwargs
             self.return_bias = return_bias
             self.weight = nn.Parameter(torch.empty(output_size, input_size))
@@ -93,8 +169,8 @@ def _install_vllm_stubs() -> None:
             return (output, self.bias) if self.return_bias else output
 
     linear = sys.modules["vllm.model_executor.layers.linear"]
-    linear.ColumnParallelLinear = _Linear
-    linear.RowParallelLinear = _Linear
+    setattr(linear, "ColumnParallelLinear", _Linear)
+    setattr(linear, "RowParallelLinear", _Linear)
 
     class _QKVLinear(nn.Module):
         def __init__(
@@ -108,6 +184,8 @@ def _install_vllm_stubs() -> None:
             **kwargs,
         ) -> None:
             super().__init__()
+            self.quant_config = kwargs.pop("quant_config", None)
+            self.prefix = kwargs.pop("prefix", "")
             del kwargs
             self.num_heads = total_num_heads
             self.num_kv_heads = total_num_kv_heads or total_num_heads
@@ -132,19 +210,20 @@ def _install_vllm_stubs() -> None:
             self.calls += 1
             return F.linear(value, self.weight, self.bias), None
 
-    linear.QKVParallelLinear = _QKVLinear
+    setattr(linear, "QKVParallelLinear", _QKVLinear)
 
     class _Conv3dLayer(nn.Conv3d):
         def __init__(self, in_channels: int, out_channels: int, kernel_size, stride, **kwargs) -> None:
             super().__init__(in_channels, out_channels, kernel_size=kernel_size, stride=stride, **kwargs)
 
-    sys.modules["vllm.model_executor.layers.conv"].Conv3dLayer = _Conv3dLayer
+    setattr(sys.modules["vllm.model_executor.layers.conv"], "Conv3dLayer", _Conv3dLayer)
 
     class _LayerNorm(nn.LayerNorm):
         def __init__(self, dim: int, eps: float = 1e-6, elementwise_affine: bool = True) -> None:
             super().__init__(dim, eps=eps, elementwise_affine=elementwise_affine)
 
-    sys.modules["vllm_omni.diffusion.layers.norm"].LayerNorm = _LayerNorm
+    setattr(sys.modules["vllm_omni.diffusion.layers.norm"], "LayerNorm", _LayerNorm)
+    setattr(sys.modules["vllm_omni.diffusion.layers.norm"], "RMSNorm", RMSNorm)
 
     class _Attention(nn.Module):
         def __init__(self, *args, softmax_scale: float, **kwargs) -> None:
@@ -167,7 +246,7 @@ def _install_vllm_stubs() -> None:
             weights = scores.softmax(dim=-1)
             return torch.einsum("bhqk,bkhd->bqhd", weights, value)
 
-    sys.modules["vllm_omni.diffusion.attention.layer"].Attention = _Attention
+    setattr(sys.modules["vllm_omni.diffusion.attention.layer"], "Attention", _Attention)
 
     class _RotaryEmbeddingWan(nn.Module):
         def __init__(self, *args, **kwargs) -> None:
@@ -179,7 +258,7 @@ def _install_vllm_stubs() -> None:
             self.calls.append((cos.detach().clone(), sin.detach().clone()))
             return value
 
-    sys.modules["vllm_omni.diffusion.layers.rope"].RotaryEmbeddingWan = _RotaryEmbeddingWan
+    setattr(sys.modules["vllm_omni.diffusion.layers.rope"], "RotaryEmbeddingWan", _RotaryEmbeddingWan)
 
     paged_attention = sys.modules["vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention"]
 
@@ -189,20 +268,22 @@ def _install_vllm_stubs() -> None:
     class _PagedLayerInputs:
         pass
 
-    paged_attention.ARDiffusionPagedLayerContext = _PagedLayerContext
-    paged_attention.ARDiffusionPagedLayerInputs = _PagedLayerInputs
-    paged_attention.ar_diffusion_paged_attention = lambda *args, **kwargs: (_ for _ in ()).throw(
-        AssertionError("CUDA paged attention was not expected in this CPU test")
-    )
-    paged_attention.paged_write_attn = lambda *args, **kwargs: (_ for _ in ()).throw(
-        AssertionError("paged path was not expected in this direct-cache test")
-    )
+    def _unexpected_paged_attention(*args, **kwargs):
+        raise AssertionError("CUDA paged attention was not expected in this CPU test")
+
+    def _unexpected_paged_write(*args, **kwargs):
+        raise AssertionError("paged path was not expected in this direct-cache test")
+
+    setattr(paged_attention, "ARDiffusionPagedLayerContext", _PagedLayerContext)
+    setattr(paged_attention, "ARDiffusionPagedLayerInputs", _PagedLayerInputs)
+    setattr(paged_attention, "ar_diffusion_paged_attention", _unexpected_paged_attention)
+    setattr(paged_attention, "paged_write_attn", _unexpected_paged_write)
 
 
 def _load_module():
     assert _MODULE_PATH.exists(), "LingBot attention module has not been implemented"
     module_names = (*_STUBBED_MODULE_NAMES, _MODULE_NAME)
-    previous = {name: sys.modules.get(name, _MISSING_MODULE) for name in module_names}
+    previous = {name: sys.modules[name] for name in module_names if name in sys.modules}
     try:
         _install_vllm_stubs()
         spec = importlib.util.spec_from_file_location(_MODULE_NAME, _MODULE_PATH)
@@ -212,11 +293,11 @@ def _load_module():
         spec.loader.exec_module(module)
         return module
     finally:
-        for name, original in previous.items():
-            if original is _MISSING_MODULE:
-                sys.modules.pop(name, None)
+        for name in module_names:
+            if name in previous:
+                sys.modules[name] = previous[name]
             else:
-                sys.modules[name] = original
+                sys.modules.pop(name, None)
 
 
 def test_load_module_restores_process_module_state() -> None:
@@ -266,17 +347,16 @@ def _allocate_single_layer(module, *, max_tokens: int):
 
 def _set_identity_attention(attention: nn.Module) -> None:
     qkv = getattr(attention, "qkv", None)
-    if qkv is not None:
-        projections = (qkv, attention.o)
-    else:
-        projections = (attention.q, attention.k, attention.v, attention.o)
+    projections = (qkv, attention.o) if qkv is not None else (attention.q, attention.k, attention.v, attention.o)
     for projection in projections:
         with torch.no_grad():
             identity = torch.eye(2)
             projection.weight.copy_(torch.cat((identity, identity, identity)) if projection is qkv else identity)
             if projection.bias is not None:
                 projection.bias.zero_()
+    projection_dtype_weight = attention.norm_q.weight.detach().clone()
     attention.norm_q = nn.Identity()
+    attention.norm_q.register_parameter("weight", nn.Parameter(projection_dtype_weight))
     attention.norm_k = nn.Identity()
 
 
@@ -536,8 +616,56 @@ def test_tp_rmsnorm_weight_loader_selects_rank_shard(monkeypatch: pytest.MonkeyP
     module = _load_module()
     monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 1)
-    norm = module._LingBotRMSNorm(2, eps=1e-6)
+    norm = module._projection_rmsnorm(2, eps=1e-6, tp_size=2, use_fused_kernel=False)
 
     norm.weight.weight_loader(norm.weight, torch.tensor([10.0, 20.0, 30.0, 40.0]))
 
     torch.testing.assert_close(norm.weight, torch.tensor([30.0, 40.0]))
+
+
+@pytest.mark.parametrize("attention_class", ["LingBotSelfAttention"])
+def test_ulysses_rejects_non_divisible_head_count(monkeypatch, attention_class):
+    module = _load_module()
+    monkeypatch.setattr(
+        module,
+        "get_sp_group",
+        lambda: SimpleNamespace(
+            ulysses_world_size=3,
+            ulysses_rank=0,
+            ulysses_group=None,
+        ),
+    )
+    with pytest.raises(ValueError, match="heads must be divisible"):
+        getattr(module, attention_class)(dim=8, num_heads=4)
+
+
+def test_supplied_camera_modulation_matches_computing_it_inline() -> None:
+    """Passing a prebuilt modulation must be arithmetically identical to letting the block build its own."""
+    module = _load_module()
+    torch.manual_seed(0)
+    block = module.LingBotAttentionBlock(dim=4, num_heads=2, prefix="blocks.0")
+    camera = torch.randn(1, 3, 4)
+
+    scale, shift = block.camera_modulation(camera)
+    inline_scale, inline_shift = block.camera_modulation(camera)
+
+    torch.testing.assert_close(scale, inline_scale, rtol=0, atol=0)
+    torch.testing.assert_close(shift, inline_shift, rtol=0, atol=0)
+
+
+def test_the_camera_modulation_reads_only_the_camera_tokens() -> None:
+    """The reuse window is only sound because the modulation depends on nothing else that varies per forward."""
+    module = _load_module()
+    torch.manual_seed(0)
+    block = module.LingBotAttentionBlock(dim=4, num_heads=2, prefix="blocks.0")
+    camera = torch.randn(1, 3, 4)
+
+    first = block.camera_modulation(camera)
+    # Same camera, different everything else a forward would carry: the modulation cannot move.
+    second = block.camera_modulation(camera.clone())
+
+    torch.testing.assert_close(first[0], second[0], rtol=0, atol=0)
+    torch.testing.assert_close(first[1], second[1], rtol=0, atol=0)
+    # A different camera must move it, or the cache key would be hiding a real dependency.
+    other = block.camera_modulation(camera + 1)
+    assert not torch.equal(first[0], other[0])

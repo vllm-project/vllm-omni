@@ -1,10 +1,11 @@
 # Distributed Layerwise Offload
 
 This document describes distributed layerwise offload (DLO) for diffusion
-models. DLO keeps only a small number of DiT blocks on the accelerator and
-streams the remaining blocks from host memory. The distributed backend can
-either shard those host-side weights across an existing parallel group or keep
-complete rank-local block sources and avoid an additional collective.
+models. DLO keeps only a small number of selected DiT or text-encoder blocks
+on the accelerator and streams the remaining blocks from host memory. The
+distributed backend can either shard those host-side weights across an
+existing parallel group or keep complete rank-local block sources and avoid
+an additional collective.
 
 For user-facing commands, see the
 [distributed layerwise offloading guide](../../../user_guide/diffusion/offloader/distributed_layerwise_offload.md)
@@ -28,6 +29,7 @@ Legend: ✅ supported, ⚠️ compatibility path or limited validation, ❌ unsu
 | **Per-tensor online FP8 linears** | ✅ Ordinary loader finalizes weights and scales before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Online INT8 linears** | ✅ Ordinary loader finalizes the int8 weight (contiguous or transposed view) and fp32 scale before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Online MXFP8 linears** | ✅ Ordinary loader finalizes the fp8 weight (contiguous) and e8m0 block scale (contiguous or transposed view) before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
+| **Online MXFP4 linears (vLLM XPU kernel)** | ✅ Ordinary loader finalizes the packed fp4 weight and e8m0 block scale before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Other online quantization methods** | ❌ Rejected until runtime packing and scale layouts are validated. | ⚠️ Allowed through the ordinary loader; validation is method-specific. |
 | **Model-level or standard layerwise CPU offload** | ❌ Disabled because DLO takes priority. | ❌ Disabled because DLO takes priority. |
 | **Resident leading layers** | ❌ Rejected. | ✅ Requires eligible resident paths in the model's `OffloadPlan`. |
@@ -38,10 +40,11 @@ detailed contracts and validation boundaries.
 
 ## Status
 
-DLO is implemented for multi-device diffusion execution. The default
-AllGather path is the primary path for DP and SP deployments. The
-`--dlo-no-use-allgather` path streams complete blocks independently and adds no
-DLO weight collective.
+DLO is implemented for multi-device diffusion execution. The default public
+transfer is `rank-local`; setting a selected component's
+`layer_options.NAME.weight_transfer` to `allgather` enables weight sharding across a
+compatible DP or SP group. Transfers are configured independently for `dit`
+and `text_encoder`.
 
 Host storage is selected separately from the transfer protocol. The loader can
 produce a direct-checkpoint mmap plan for a proven-compatible runtime layout;
@@ -60,6 +63,21 @@ unit-level guards are covered, but not every parallelism combination has a
 full model-and-hardware end-to-end test.
 
 ## Design
+
+### CUDA pinned-memory allocator defaults
+
+When host pinning is enabled on CUDA, DLO adds missing allocator settings for
+`pinned_max_round_threshold_mb:64`, `pinned_use_cuda_host_register:True`, and
+`pinned_num_register_threads:8` before preparing host shards. These settings
+affect subsequent pinned allocations throughout the worker process.
+
+The backend reads PyTorch's current allocator configuration and preserves its
+options when appending defaults, including runtime settings and bracketed
+`roundup_power2_divisions` values. Replacing the configuration with only the
+pinned defaults would reset unrelated device-allocator options. Existing
+pinned settings take precedence, including `pinned_use_hip_host_register`,
+which PyTorch treats as an alias of `pinned_use_cuda_host_register`. Non-CUDA
+platforms are unchanged.
 
 ### DLO consumes the existing parallel topology
 
@@ -85,7 +103,9 @@ accepted only when preflight proves all of the following:
 
 - every required DiT parameter and persistent buffer has exactly one source;
 - runtime names, checkpoint keys, shapes, and dtypes match;
-- the runtime topology is TP1 without HSDP or online quantization; and
+- the runtime topology is TP1 without HSDP or online quantization;
+- the model does not require a load-time weight transformation (for example,
+  fused LoRA adapters such as VDN-H3); and
 - every custom loader operation is represented by a loader-owned checkpoint
   adapter.
 
@@ -109,11 +129,23 @@ checkpoint adapter beside the ordinary loader.
 
 ### AllGather path
 
-With the default `dlo_use_allgather=True`, each rank stores approximately
+For a component configured with `weight_transfer="allgather"`, each rank stores approximately
 `1 / group_size` of each streamable block in pinned host memory. The next
 block's shard is copied to a device buffer and reconstructed with
 `all_gather_into_tensor` on a communication stream while the current block is
 executing.
+
+Weights are packed into chunk-major rank shards. `dlo_chunk_size_mb` (default
+64 MiB) bounds each collective, allowing the next chunk's host-to-device copy
+to overlap the current chunk's AllGather on separate streams. Two chunk-input
+buffers are reused only after their prior collective completes. The shared
+full-block buffers retain the existing compute-readiness and prefetch ordering.
+Chunk packing applies only when the effective weight-sharding group has more
+than one rank; rank-local mmap retains its bounded staging path.
+
+Packing preserves each parameter and buffer's physical layout, including
+strides. Loader-provided transforms may change strides but must preserve dtype
+and shape; invalid transforms raise before the source weights are released.
 
 ```text
 Compute:    [Block N]             [Block N+1]          [Block N+2]
@@ -132,9 +164,8 @@ source used to prepare each rank's persistent shard. They can be closed after
 shard preparation. Across the AllGather group, those private shards total
 approximately one runtime model copy.
 
-An effective DLO group size of one performs no collective, even when
-`dlo_use_allgather=True`; it follows the rank-local transfer path described
-below.
+An effective DLO group size of one performs no collective; it follows the
+rank-local transfer path described below.
 
 When DP is greater than one, the engine can process one request per DP rank in
 the same denoising wave. Because AllGather is a collective, all participating
@@ -142,9 +173,17 @@ requests must take the same execution path at every denoising step.
 
 ### Rank-local path without DLO AllGather
 
-With `--dlo-no-use-allgather`, DLO forces its internal offload shard size to
-one and streams complete blocks using H2D copies only. The host backing may be
-either a loader-approved checkpoint mapping or ordinary runtime tensors.
+With `weight_transfer="rank-local"`, DLO forces the affected component's internal
+offload shard size to one and streams complete blocks using H2D copies only.
+The host backing may be either a loader-approved checkpoint mapping or
+ordinary runtime tensors.
+
+For ordinary-loader DiT weights, a pipeline can request lossless BF16 packing
+on pinned rank-local CUDA DLO. Each packed shard replaces its raw CPU shard and
+shares one device staging buffer with the other packs on the copy stream.
+Decoding writes into the normal device slot before the ready event is
+recorded. Disable restores the original bits and tensor layout on the host.
+Incompressible BF16 shards and other dtypes keep their regular storage path.
 
 For direct mmap, each process retains immutable safetensors views and uses two
 bounded pinned host staging slots. Processes on the same node that map the same
@@ -170,6 +209,64 @@ This mode means:
   mmap is selected; the ordinary-loader fallback keeps one private runtime
   copy per rank.
 - The scheduler does not require a synchronized DP request wave for DLO.
+
+### Independently staged CPU projections
+
+A pipeline may declare `OffloadPlan.independently_managed_submodules` for CPU
+weights that already have model-owned staging. The resolver builds one tensor
+inventory before DLO mutates storage. Hooks, non-block placement, and resident
+groups use that inventory so they do not move, shard, pin, or clear those
+weights. Registered parameter names remain intact for checkpoint loading.
+
+Independent roots must contain materialized CPU weights and must not overlap
+or alias another owner, including through shared storage. Their enclosing DiT
+must have a streamable block stack. A root cannot overlap a stackless
+on-demand component whose lifecycle DLO does not control. Unsupported topology,
+AllGather, HSDP, and loader-owned host plans fail before placement. Startup
+failure still releases any host lease already owned by the backend.
+
+Native MiniMax-H3-Image uses this boundary to compose its existing exact AdaLN
+cache with rank-local CUDA TP1 or TP2 DLO. AdaLN projection masters stay on CPU
+and stage on cache misses. DLO owns the remaining block tensors. The image path
+requires USP1, DP1, unquantized weights, exact caching, and disabled Host
+Weight Runtime. The loader uses ordinary CPU weights for independent roots.
+
+At TP1, the image pipeline derives all timestep groups from its denoise
+schedule and prefills the bounded exact cache. A projection stages its weights
+once for the missing groups that fit in the cache and restores CPU bindings
+before storing results. The denoise loop reuses each prepared timestep embedding
+and its exact cache digest. Prefill copies the embeddings to the host together
+and hashes each group with its original dtype and shape.
+The prefill preserves each group's projection shape and uses the existing cache
+checks for effective weights and numerical settings. Uncached outputs can still
+use the original projection path. The TP2 path stages on demand.
+
+### Resident-core device storage
+
+Resident layers normally release their device backing at denoise-stage exit.
+`OffloadPlan.retain_resident_storage` is an explicit exception for a pipeline
+with independent CPU staging and a positive resident-layer count. Its default
+is false. On scope exit, DLO restores placeholder parameter bindings while
+keeping the backing allocations. The next scope rebinds those allocations
+without another H2D copy.
+
+Retained backing stays allocated during subsequent encoder and VAE stages.
+The request-time allocations sit outside the sleep allocator's pools, so
+H3-Image rejects retention when sleep mode is enabled. A failed load drains pending transfers, restores placeholders,
+and discards partial backing. TP ranks agree on the load result on their CPU
+group before denoising. If any rank fails, its peers release their loaded
+backing so the next request can retry. If local rollback fails,
+disable restores ordinary CPU tensors, releases the backing, and clears the
+failure state. Base weights must stay immutable
+until this disable, update, and re-enable cycle completes.
+
+The H3-Image recipe validates this opt-in policy on two RTX 3090 GPUs. That
+measurement does not establish memory headroom for another workload, device,
+or resident-layer count. See the
+[user guide](../../../user_guide/diffusion/offloader/distributed_layerwise_offload.md#minimax-h3-image-exact-adaln-staging)
+for configuration and the
+[recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3-Image-RTX3090.md)
+for its validation limits.
 
 ### Component allocator-cache retention
 
@@ -204,7 +301,7 @@ adopt it.
 > optimizations without changing AllGather behavior.
 
 Final-layout Host Weight Runtime (HWR) backing is opt-in and currently applies
-only to no-AllGather DLO. Enable it with
+only to a selected rank-local DiT. Enable it with
 `--host-weight-runtime-mode preferred` (or `required`) and
 `--host-weight-runtime-root <node-local-root>`.
 
@@ -422,8 +519,8 @@ failure.
   collective. When the model declares the final-layout contract, HWR keys the
   reusable artifact by TP rank/size and SP layout.
 - **HSDP + SP:** the general parallel configuration permits HSDP over SP, but
-  DLO must use `--dlo-no-use-allgather`. HSDP remains responsible for weight
-  materialization and synchronization.
+  each selected component must use `weight_transfer="rank-local"`. HSDP remains
+  responsible for weight materialization and synchronization.
 - **HSDP + DP or TP:** rejected independently by the diffusion parallel
   configuration.
 
@@ -447,8 +544,9 @@ recorded layouts (they all keep plain 1-byte dtypes over ordinary strided
 views: online INT8 has an int8 weight plus fp32 scale, online MXFP8 has an
 fp8 weight plus e8m0 block scale, each with a contiguous or transposed-view
 finalized tensor, all covered by the same physical-order packing as online
-FP8). Other online methods must use `--dlo-no-use-allgather` or disable
-online quantization until their runtime layouts are validated.
+FP8). Other online methods must set
+`layer_options.dit.weight_transfer="rank-local"` or disable online quantization
+until their runtime layouts are validated.
 
 The Host Weight Runtime representation, publication, and no-AllGather consumer
 contracts are merged; see
