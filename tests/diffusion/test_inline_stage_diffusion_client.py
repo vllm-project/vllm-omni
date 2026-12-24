@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -278,13 +279,18 @@ async def test_inline_shutdown_before_first_task_step(client, mock_engine):
 
 @pytest.mark.asyncio
 async def test_inline_dispatch_creation_failure(client, monkeypatch):
+    rejected = []
+
     def reject(coro):
+        rejected.append(coro)
         raise RuntimeError("creation failed")
 
     with monkeypatch.context() as scoped:
         scoped.setattr(asyncio, "create_task", reject)
         with pytest.raises(RuntimeError, match="creation failed"):
             await client.add_request_async("x", "old", OmniDiffusionSamplingParams())
+    assert len(rejected) == 1
+    assert inspect.getcoroutinestate(rejected[0]) == inspect.CORO_CLOSED
     assert not client._tasks
 
 
