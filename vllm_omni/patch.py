@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 from functools import cached_property
+from typing import Any
 
 import torch
 from aenum import extend_enum
@@ -604,7 +605,31 @@ _patch_inductor_factorable_divisibility()
 # its empty-chunk-list path).
 #
 # FRAGILITY: Relies on ``_python_free_callback`` being a regular method and on
-# ``use_memory_pool()`` resolving ``unmap_and_release`` from the module globals.
+# the unmap helper being reachable through ``CuMemAllocator._unmap_and_release``
+# (a module global before upstream #66518; the staticmethod the pool sweep
+# ``_trim`` and the sleep path call on ``self`` afterwards).
+
+
+def _cumem_allocator_helpers(cumem_module):
+    """Resolve the CuMemAllocator helper trio.
+
+    Upstream #66518 moved the module-level helpers to ``CuMemAllocator``
+    staticmethods; module globals win when present.
+    """
+    from vllm.device_allocator.cumem import CuMemAllocator
+
+    unmap_and_release = getattr(cumem_module, "unmap_and_release", None)
+    create_and_map = getattr(cumem_module, "create_and_map", None)
+    release_backup = getattr(cumem_module, "release_cpu_backup", None)
+    if unmap_and_release is None:
+        unmap_and_release = CuMemAllocator._unmap_and_release
+    if create_and_map is None:
+        create_and_map = CuMemAllocator._create_and_map
+    if release_backup is None:
+        release_backup = getattr(CuMemAllocator, "_release_cpu_backup", None)
+    return unmap_and_release, create_and_map, release_backup
+
+
 def _cumem_platform_is_rocm() -> bool:
     from vllm.platforms import current_platform
 
@@ -632,7 +657,7 @@ def release_cumem_allocations_for_shutdown(allocator) -> int:
     # create_cpu_backup() and must be unregistered (release_cpu_backup, the
     # pin's own release-then-null order) before the last reference is dropped;
     # a stale registration poisons later host mappings in this process.
-    release_backup = getattr(cumem_module, "release_cpu_backup", None)
+    unmap_and_release, _, release_backup = _cumem_allocator_helpers(cumem_module)
     if release_backup is None:
         _PATCH_LOGGER.debug("[cumem-cuda] release_cpu_backup unavailable; backup drop keeps legacy semantics")
 
@@ -642,7 +667,7 @@ def release_cumem_allocations_for_shutdown(allocator) -> int:
         if not data.is_asleep:
             # Keep the entry visible until the physical unmap succeeds. If it
             # fails, get_current_usage() must continue to report the leak.
-            cumem_module.unmap_and_release(data.handle)
+            unmap_and_release(data.handle)
         if data.cpu_backup_tensor is not None and release_backup is not None:
             release_backup(data.cpu_backup_tensor)
         data.cpu_backup_tensor = None
@@ -668,12 +693,14 @@ def _patch_cumem_free_callback_cuda() -> None:
     if getattr(CuMemAllocator._python_free_callback, "_omni_cumem_cuda_patched", False):
         return
 
-    original_unmap_and_release = cumem_module.unmap_and_release
+    # Resolve before overwriting anything: the tracking closure must wrap the
+    # pristine helper, never itself. At the #66518+ pins the class staticmethod
+    # is the binding the pool sweep (_trim) and the sleep path actually call.
+    original_unmap_and_release, create_and_map, release_backup = _cumem_allocator_helpers(cumem_module)
 
     # v0.34-pin backups are cudaHostRegister'd; unregister them exactly like
     # the pin's own _python_free_callback does (release, then null) instead of
     # dropping the last reference to a still-registered mmap.
-    release_backup = getattr(cumem_module, "release_cpu_backup", None)
     if release_backup is None:
         _PATCH_LOGGER.debug("[cumem-cuda] release_cpu_backup unavailable; backup drop keeps legacy semantics")
 
@@ -690,7 +717,7 @@ def _patch_cumem_free_callback_cuda() -> None:
         if _cumem_platform_is_rocm():
             device, size, d_mem, _ = allocation_handle
             return (device, size, d_mem, [])
-        cumem_module.create_and_map(allocation_handle)
+        create_and_map(allocation_handle)
         return allocation_handle
 
     def _patched_free_callback(self, ptr: int) -> tuple:
@@ -712,7 +739,12 @@ def _patch_cumem_free_callback_cuda() -> None:
 
     setattr(_patched_free_callback, "_omni_cumem_cuda_patched", True)
     CuMemAllocator._python_free_callback = _patched_free_callback
-    cumem_module.unmap_and_release = _tracking_unmap_and_release
+    if hasattr(cumem_module, "unmap_and_release"):
+        cumem_module.unmap_and_release = _tracking_unmap_and_release
+    else:
+        # #66518 pins resolve the sweep through the class staticmethod; patch
+        # that binding instead of the (removed) module global.
+        CuMemAllocator._unmap_and_release = staticmethod(_tracking_unmap_and_release)
     _PATCH_LOGGER.info("[cumem-cuda] CuMemAllocator free path patched: swept and asleep blocks are released safely.")
 
 
@@ -830,7 +862,7 @@ _patch_mrv2_stop_token_capacity()
 
 def _patch_ascend_ngram() -> None:
     # Runner selection happens here. Both speculator factory bindings are
-    # handled in platforms/npu/worker/npu_omni_v2_model_runner.py.
+    # handled in platforms/npu/worker/npu_omni_model_runner.py.
     from vllm_omni.worker_v2.ngram_adapter import allow_ascend_scheduler_ngram
 
     allow_ascend_scheduler_ngram()
@@ -887,3 +919,197 @@ def _patch_weak_ref_tensors_dict_payloads() -> None:
 
 
 _patch_weak_ref_tensors_dict_payloads()
+
+
+_STREAMING_PARSER_ENGINE_MODULE = "vllm.parser.engine.streaming_parser_engine"
+
+
+def _apply_streaming_parser_drop_info_cache(spe: Any) -> None:
+    """Wrap ``spe._build_drop_info`` with a bounded LRU cache (idempotent).
+
+    vLLM's ``_build_drop_info`` compiles one pattern per unused special token
+    every time a streaming parser is instantiated. For vocabularies with
+    thousands of audio special tokens, repeated per-request compilation stalls
+    request handling. Cache the compiled ``_DropInfo`` in a bounded LRU keyed
+    by immutable snapshots of the tokenizer's special tokens/IDs and the
+    parser's full terminal/preserve configuration so mutations invalidate
+    automatically without retaining tokenizer references.
+    """
+    original = getattr(spe, "_build_drop_info", None)
+    if not callable(original) or getattr(original, "_omni_drop_info_cached", False):
+        return
+
+    import threading
+    from functools import lru_cache
+
+    cache_maxsize = 64
+    call_ctx = threading.local()
+
+    def _terminal_key(terminal: Any) -> tuple[Any, ...]:
+        pat = getattr(terminal, "pattern", None)
+        return (
+            getattr(terminal, "name", None),
+            getattr(pat, "pattern", pat),
+            getattr(pat, "flags", None),
+            getattr(terminal, "is_literal", None),
+            getattr(terminal, "literal", None),
+            getattr(terminal, "priority", None),
+        )
+
+    def _config_key(config: Any) -> tuple[Any, ...]:
+        return (
+            tuple(_terminal_key(t) for t in getattr(config, "terminal_defs", ())),
+            frozenset(getattr(config, "token_id_terminals", {}).items()),
+            frozenset(getattr(config, "terminal_literals", ())),
+            frozenset(getattr(config, "preserve_tokens", ())),
+        )
+
+    @lru_cache(maxsize=cache_maxsize)
+    def _cached_compile(cache_key: tuple[Any, ...]) -> Any:
+        del cache_key
+        return original(call_ctx.config, call_ctx.tokenizer)
+
+    def _cached_build_drop_info(config: Any, tokenizer: Any) -> Any:
+        try:
+            special_tokens = tuple(tokenizer.all_special_tokens)
+            special_ids = tuple(tokenizer.all_special_ids)
+        except (AttributeError, NotImplementedError):
+            return original(config, tokenizer)
+        key = (special_tokens, special_ids, _config_key(config))
+        prev_cfg = getattr(call_ctx, "config", None)
+        prev_tok = getattr(call_ctx, "tokenizer", None)
+        call_ctx.config = config
+        call_ctx.tokenizer = tokenizer
+        try:
+            return _cached_compile(key)
+        finally:
+            call_ctx.config = prev_cfg
+            call_ctx.tokenizer = prev_tok
+
+    _cached_build_drop_info._omni_drop_info_cached = True  # type: ignore[attr-defined]
+    _cached_build_drop_info.__wrapped__ = original  # type: ignore[attr-defined]
+    _cached_build_drop_info.cache_info = _cached_compile.cache_info  # type: ignore[attr-defined]
+    _cached_build_drop_info.cache_clear = _cached_compile.cache_clear  # type: ignore[attr-defined]
+    spe._build_drop_info = _cached_build_drop_info
+
+
+class _StreamingParserPatchLoader:
+    """Loader wrapper that applies the drop-info cache right after module exec."""
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    def create_module(self, spec: Any) -> Any:
+        create = getattr(self._wrapped, "create_module", None)
+        return create(spec) if callable(create) else None
+
+    def exec_module(self, module: Any) -> None:
+        self._wrapped.exec_module(module)
+        _apply_streaming_parser_drop_info_cache(module)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+class _StreamingParserPatchFinder:
+    """Defer patching ``streaming_parser_engine`` until it is actually imported.
+
+    Importing ``vllm.parser`` eagerly from ``vllm_omni.patch`` pulls in
+    ``openai_harmony`` (a Rust cdylib with a PT_TLS segment) on every
+    ``import vllm_omni``, which can push unrelated CUDA/cuDNN test processes
+    over glibc's dynamic TLS slotinfo limit.
+    """
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if fullname != _STREAMING_PARSER_ENGINE_MODULE:
+            return None
+        try:
+            sys.meta_path.remove(self)
+        except ValueError:
+            pass
+        for finder in list(sys.meta_path):
+            find_spec = getattr(finder, "find_spec", None)
+            if not callable(find_spec):
+                continue
+            spec = find_spec(fullname, path, target)
+            if spec is not None:
+                if spec.loader is not None and not isinstance(spec.loader, _StreamingParserPatchLoader):
+                    spec.loader = _StreamingParserPatchLoader(spec.loader)
+                return spec
+        return None
+
+
+def _patch_streaming_parser_drop_info_cache() -> None:
+    """Cache vLLM's streaming parser special-token drop-info compilation lazily."""
+    spe = sys.modules.get(_STREAMING_PARSER_ENGINE_MODULE)
+    if spe is not None:
+        _apply_streaming_parser_drop_info_cache(spe)
+        return
+    if not any(isinstance(f, _StreamingParserPatchFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _StreamingParserPatchFinder())  # type: ignore[arg-type]
+
+
+_patch_streaming_parser_drop_info_cache()
+
+
+_ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE: Any = None
+
+
+def _patched_speculative_hf_config_override(
+    hf_config: Any,
+    transformers_mtp_overrides: dict[str, Any] | None = None,
+) -> Any:
+    """Module-level override (picklable across EngineCore multiprocessing spawn)."""
+    if (
+        transformers_mtp_overrides is None
+        and getattr(hf_config, "model_type", None) == "fish_omni"
+        and getattr(hf_config, "audio_decoder_config", None) is None
+    ):
+        archs = getattr(hf_config, "architectures", None) or []
+        if not archs or "FishOmniModel" in archs:
+            text_cfg = getattr(hf_config, "text_config", None)
+            if isinstance(text_cfg, dict):
+                n_predict = text_cfg.get("mtp_num_hidden_layers")
+            else:
+                n_predict = getattr(text_cfg, "mtp_num_hidden_layers", None)
+            if n_predict is None:
+                n_predict = getattr(hf_config, "mtp_num_hidden_layers", None)
+            if n_predict is not None and int(n_predict) > 0:
+                hf_config.model_type = "qwen3_5_mtp"
+                hf_config.update(
+                    {
+                        "n_predict": int(n_predict),
+                        "architectures": ["FishRealtimeThinkerMTP"],
+                    }
+                )
+                return hf_config
+    assert _ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE is not None
+    return _ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE(hf_config, transformers_mtp_overrides)
+
+
+def _patch_fish_realtime_mtp_config_override() -> None:
+    """Map Fish Audio Realtime1-Mini-Thinker (``fish_omni``) MTP configs to ``FishRealtimeThinkerMTP``.
+
+    vLLM's ``SpeculativeConfig.hf_config_override`` only rewrites built-in model
+    types; without this mapping, enabling MTP on ``FishOmniModel`` leaves the
+    draft architecture as ``FishOmniModel`` and fails with duplicate layer names.
+    Drama 3 checkpoints (``audio_decoder_config is not None``) and non-MTP
+    configs are left untouched.
+    """
+    global _ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE
+    try:
+        from vllm.config.speculative import SpeculativeConfig
+    except ImportError:
+        return
+
+    original = getattr(SpeculativeConfig, "hf_config_override", None)
+    if not callable(original) or getattr(original, "_omni_fish_realtime_mtp", False):
+        return
+
+    _ORIGINAL_SPECULATIVE_HF_CONFIG_OVERRIDE = original
+    _patched_speculative_hf_config_override._omni_fish_realtime_mtp = True  # type: ignore[attr-defined]
+    _patched_speculative_hf_config_override.__wrapped__ = original  # type: ignore[attr-defined]
+    SpeculativeConfig.hf_config_override = staticmethod(_patched_speculative_hf_config_override)  # type: ignore[method-assign]
+
+
+_patch_fish_realtime_mtp_config_override()

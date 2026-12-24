@@ -24,6 +24,27 @@ tiles that `QK^T` shows to be unimportant. The two modes therefore compose:
 SAGE makes every tile cheaper, and Skip-Softmax reduces the number of tiles
 that reach the second half of the kernel.
 
+## Selected-block attention
+
+On datacenter Blackwell, `TRTLLM_ATTN` can execute the
+[shared block selection](../../../design/feature/fa4_subblock_poc.md) through
+FlashInfer's `BlockSparseTSWrapper`. This path requires MHA, equal Q/K/V head
+dimensions, and `implementation: auto`. For example, to select it for the
+MiniMax H3 DiT while keeping token refinement dense, pass this JSON to
+`--diffusion-attention-config`:
+
+```json
+{
+  "default": {"backend": "FLASH_ATTN"},
+  "per_role": {
+    "minimax_h3.dit": {
+      "name": "block_sparse",
+      "config": {"backend": {"require": "TRTLLM_ATTN", "implementation": "auto"}}
+    }
+  }
+}
+```
+
 ## Requirements
 
 `TRTLLM_ATTN` requires all of the following:

@@ -31,6 +31,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_omni.diffusion.layers.custom_op import CustomOp
+from vllm_omni.model_executor.models.common.qwen3_config import parse_bool_config, stage_options
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.torch_compile import log_torch_compile_stats
 
@@ -1034,28 +1035,11 @@ class CodePredictorWrapper(nn.Module):
     @staticmethod
     def _stage_connector_extra_config(vllm_config: VllmConfig) -> dict:
         model_cfg = getattr(vllm_config, "model_config", None)
-        connector_cfg = getattr(model_cfg, "stage_connector_config", None)
-        if isinstance(connector_cfg, dict):
-            extra_cfg = connector_cfg.get("extra", connector_cfg)
-        else:
-            extra_cfg = getattr(connector_cfg, "extra", None)
-        extra_cfg = extra_cfg if isinstance(extra_cfg, dict) else {}
-        # A single-stage deployment has no connector edge to carry model
-        # options; it sets them in the stage's ``additional_config``.
-        additional = getattr(vllm_config, "additional_config", None)
-        if isinstance(additional, dict) and additional:
-            return {**additional, **extra_cfg}
-        return extra_cfg
+        return stage_options(
+            getattr(model_cfg, "stage_connector_config", None), getattr(vllm_config, "additional_config", None)
+        )
 
-    @staticmethod
-    def _parse_bool_config(value: object) -> bool:
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, str):
-            return value.strip().lower() in ("1", "true", "yes", "on")
-        if isinstance(value, int):
-            return bool(value)
-        return False
+    _parse_bool_config = staticmethod(parse_bool_config)
 
     @staticmethod
     def _parse_positive_int_set(value: object) -> set[int]:

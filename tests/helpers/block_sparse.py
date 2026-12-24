@@ -5,8 +5,12 @@
 import math
 
 import torch
+from torch._dynamo.testing import CompileCounterWithBackend
 
 from vllm_omni.diffusion.attention.block_selection.abstract import BlockSelection
+from vllm_omni.diffusion.attention.block_sparse import BlockSparseAttention
+from vllm_omni.diffusion.compile import regionally_compile
+from vllm_omni.diffusion.data import BlockSparseAttentionSpec
 
 
 def make_attention_inputs(
@@ -80,3 +84,77 @@ def pinned_subblock_reference(q, k, scale, sparsity, prefix, block_size):
     return scores, BlockSelection(
         indices, torch.full(indices.shape[:-1], indices.shape[-1], device=q.device, dtype=torch.int32)
     )
+
+
+@torch.inference_mode()
+def check_dynamic_selected_execution(
+    adapter_cls, implementation, kv_heads, shapes=((129, 321), (257, 449), (385, 577))
+):
+    """Check real provider execution with dynamic lengths and mutable selections."""
+    heads, head_size = 4, 128
+    adapter = adapter_cls()
+    adapter.prepare(implementation, head_size, heads, kv_heads, torch.device("cuda"), (64, 64))
+
+    def execute(q, k, v, selection):
+        return adapter.execute(q, k, v, selection, 0.125, (64, 64))
+
+    counter = CompileCounterWithBackend("inductor")
+    compiled = torch.compile(execute, backend=counter, fullgraph=True, dynamic=True)
+    for q_len, kv_len in (*shapes, shapes[0]):
+        q, k, v = make_attention_inputs(heads=heads, head_size=head_size, kv_heads=kv_heads, q_len=q_len, kv_len=kv_len)
+        rows = (q.shape[0], q.shape[2], math.ceil(q_len / 64))
+        first = (torch.arange(math.prod(rows), device=q.device).reshape(rows) % 2).int()
+        counts = first + 1
+        last = torch.where(counts == 2, math.ceil(kv_len / 64) - 1, -999).int()
+        results = []
+        for active_first in (first, 1 - first, first):
+            selection = BlockSelection(torch.stack((active_first, last), dim=-1), counts)
+            expected = selected_attention_reference(q, k, v, selection, 0.125, (64, 64))
+            eager = execute(q, k, v, selection)
+            actual = compiled(q, k, v, selection)
+            torch.testing.assert_close(actual.float(), expected, atol=0.004, rtol=0.02)
+            torch.testing.assert_close(actual, eager, atol=0, rtol=0)
+            assert actual.is_contiguous() and actual.dtype == q.dtype and actual.device == q.device
+            results.append(actual.clone())
+        assert not torch.equal(results[0], results[1])
+        torch.testing.assert_close(results[0], results[2], atol=0, rtol=0)
+    assert counter.frame_count == 1
+
+
+@torch.inference_mode()
+def check_dynamic_sparse_owners(adapter_cls, implementation, kv_heads, shapes=((65, 1089), (193, 1217))):
+    """Exercise regional compilation across owners and changing block counts."""
+    heads, head_size = 4, 128
+
+    class SparseBlock(torch.nn.Module):
+        def __init__(self, index):
+            super().__init__()
+            spec = BlockSparseAttentionSpec(
+                name="block_sparse",
+                config={"backend": {"require": adapter_cls.provider, "implementation": implementation}},
+            )
+            self.attention = BlockSparseAttention(
+                heads, kv_heads, head_size, 0.125 * (1 + index / 10), False, "BSHD", spec, adapter=adapter_cls()
+            )
+
+        def forward(self, q, k, v):
+            return self.attention.forward(q, k, v)
+
+    model = torch.nn.Module()
+    model._repeated_blocks = ["SparseBlock"]
+    model.blocks = torch.nn.ModuleList(SparseBlock(index) for index in range(10))
+    counter = CompileCounterWithBackend("inductor")
+    regionally_compile(model, backend=counter, fullgraph=True, dynamic=True)
+    for q_len, kv_len in (*shapes, shapes[0]):
+        q, k, v = make_attention_inputs(heads=heads, head_size=head_size, kv_heads=kv_heads, q_len=q_len, kv_len=kv_len)
+        outputs = []
+        for block in model.blocks:
+            impl = block.attention
+            selection = impl.selector.select(q, k, impl.scale, 0)
+            expected = selected_attention_reference(q, k, v, selection, impl.scale, impl.block_size)
+            actual = block(q, k, v)
+            torch.testing.assert_close(actual.float(), expected, atol=0.004, rtol=0.02)
+            torch.testing.assert_close(actual, impl.forward(q, k, v), atol=0, rtol=0)
+            outputs.append(actual.clone())
+        assert not torch.equal(outputs[0], outputs[-1])
+    assert counter.frame_count == 1

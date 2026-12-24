@@ -11,6 +11,7 @@ buffer and lifecycle hooks.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
@@ -213,7 +214,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
     def _handle_async_chunk_updates(self, scheduler_output: SchedulerOutput) -> None:
         """In-place update cached requests whose prompt_token_ids changed.
 
-        In async_chunk mode, the ``ChunkTransferAdapter`` replaces
+        In async_chunk mode, the ``OmniSchedulingCoordinator`` replaces
         ``Request.prompt_token_ids`` with new codec frames for each
         chunk and resets ``num_computed_tokens`` to 0.  The scheduler
         propagates the new ``prompt_token_ids`` via
@@ -393,6 +394,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
             if self.aux_output_connector is not None:
                 self.aux_output_connector.begin_step(scheduler_output.aux_output_connector_metadata)
             if scheduler_output.total_num_scheduled_tokens == 0:
+                self._update_pending_generation_recv_hold(
+                    getattr(scheduler_output, "num_scheduled_tokens", ()),
+                    set(),
+                )
                 if prev_step_idle:
                     self._call_optional_model_hook("run_idle_prefetch")
                 empty_output = self.kv_connector.no_forward(scheduler_output)
@@ -420,6 +425,10 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         )
 
         if batch_desc.num_tokens == 0:
+            self._update_pending_generation_recv_hold(
+                getattr(scheduler_output, "num_scheduled_tokens", ()),
+                set(),
+            )
             empty_output = self.kv_connector.no_forward(scheduler_output)
             return self._attach_native_data_plane_signals(
                 self._merge_ec_connector_no_forward(scheduler_output, empty_output)
@@ -548,6 +557,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         # next scheduler step, so output metadata must not alias the batch.
         req_ids = list(input_batch.req_ids)
         pending = self._pending_generation_req_ids(req_ids)
+        self._update_pending_generation_recv_hold(req_ids, pending)
 
         # Mark all scheduled tokens as computed so the scheduler does
         # not re-schedule them.  Unlike AR stages we do NOT call
@@ -565,11 +575,6 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         self.req_states.num_computed_tokens.apply_write()
         kv_connector_output = self.kv_connector.post_forward(execute_model_state.finished_req_ids)
 
-        # Generation models don't do token sampling.  Return one empty
-        # list per request so the scheduler does NOT trigger check_stop
-        # (which would prematurely finish the request).  The request
-        # stays RUNNING until the orchestrator marks it done via
-        # chunk_transfer_adapter.finished_requests.
         sampled_token_ids: list[list[int]] = [[] for _ in range(len(req_ids))]
         output = OmniModelRunnerOutput(
             req_ids=req_ids,
@@ -622,6 +627,16 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _update_pending_generation_recv_hold(
+        self,
+        req_ids: Iterable[str],
+        pending_req_ids: set[str],
+    ) -> None:
+        plane = getattr(self, "_omni_data_plane", None)
+        update = getattr(plane, "update_pending_generation_recv_hold", None)
+        if callable(update):
+            update(req_ids, pending_req_ids)
+
     def _apply_block_table_staged_writes_if_available(self) -> None:
         """Flush block-table writes only when this stage has a writer.
 
@@ -670,6 +685,30 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         """Build per-request payloads after an async whole-batch D2H copy."""
         if not isinstance(multimodal_outputs, dict):
             return [None] * num_reqs
+
+        if multimodal_outputs and num_reqs > 1:
+            columns = []
+            for value in multimodal_outputs.values():
+                if isinstance(value, torch.Tensor) and value.ndim and value.shape[0] == num_reqs:
+                    if value.device.type != "cpu" or not value.is_contiguous() or value.requires_grad:
+                        break
+                    columns.append(value.unbind())
+                elif (
+                    isinstance(value, list)
+                    and len(value) == num_reqs
+                    and all(
+                        isinstance(t, torch.Tensor)
+                        and t.device.type == "cpu"
+                        and t.is_contiguous()
+                        and not t.requires_grad
+                        for t in value
+                    )
+                ):
+                    columns.append(value)
+                else:
+                    break
+            else:
+                return [dict(zip(multimodal_outputs, row, strict=True)) for row in zip(*columns, strict=True)]
 
         pooler: list[dict[str, Any] | None] = []
         for i in range(num_reqs):

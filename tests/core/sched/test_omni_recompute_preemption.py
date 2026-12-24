@@ -14,56 +14,87 @@ import torch
 from vllm.config import CacheConfig, SchedulerConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.sampling_params import SamplingParams
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.engine import FinishReason
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
+from vllm_omni.core.sched import omni_ar_scheduler
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+from vllm_omni.core.sched.preemption_reserve import PreemptionReserve
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _scheduler(mode="fail", requires_kv_delivery=False, auxiliary=False, block_size=16, num_blocks=2):
-    config = VllmConfig()
+def _scheduler(
+    mode="fail",
+    requires_kv_delivery=False,
+    auxiliary=False,
+    block_size=16,
+    num_blocks=2,
+    max_model_len=64,
+    max_num_seqs=2,
+    max_num_batched_tokens=64,
+    enable_prefix_caching=False,
+    sliding_window=None,
+    policy="fcfs",
+    async_scheduling=None,
+    model_overrides=None,
+    additional_config=None,
+):
+    config = VllmConfig(additional_config=additional_config or {})
     # Avoid downloading model weights/config; all scheduler/cache objects are real.
     config.model_config = SimpleNamespace(
         multimodal_config=None,
         uses_mrope=False,
         is_encoder_decoder=False,
-        max_model_len=64,
+        max_model_len=max_model_len,
         runner_type="generate",
         is_diffusion=False,
         supports_multimodal_inputs=False,
         return_sampling_mask=False,
         recompute_preemption=mode,
+        **(model_overrides or {}),
     )
     config.scheduler_config = SchedulerConfig(
-        max_model_len=64,
-        max_num_seqs=2,
-        max_num_batched_tokens=64,
+        max_model_len=max_model_len,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
         is_encoder_decoder=False,
+        policy=policy,
+        async_scheduling=async_scheduling,
     )
     config.aux_output_config.enable_return_routed_experts = auxiliary
-    config.cache_config = CacheConfig(block_size=block_size, enable_prefix_caching=False)
+    config.cache_config = CacheConfig(block_size=block_size, enable_prefix_caching=enable_prefix_caching)
     # By default: one null block and one usable block, enough only for prefill.
     config.cache_config.num_gpu_blocks = num_blocks
-    # Match EngineCore initialization before constructing the scheduler. Custom
-    # specs registered during test collection can suppress lazy built-in registration.
-    register_all_kvcache_specs(config)
+    # Upstream #61452 retired spec-registry manager selection: the group now
+    # carries its manager via FullAttentionManager.layer_config, so nothing
+    # needs to be pre-registered before constructing the scheduler.
+    spec = AttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    layer = (
+        FullAttentionManager.layer_config(spec)
+        if sliding_window is None
+        else SlidingWindowManager.layer_config(spec, sliding_window=sliding_window)
+    )
     kv_config = KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"],
-                FullAttentionSpec(block_size=block_size, num_kv_heads=1, head_size=8, dtype=torch.float16),
+            KVCacheGroup(
+                dict.fromkeys(["layer"], layer.spec),
+                layer.manager_config,
+                layer.spec.block_size,
+                layer.spec.dcp_sharded,
             )
         ],
     )
-    scheduler = OmniARScheduler(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
+    scheduler_cls = omni_ar_scheduler.OmniARAsyncScheduler if async_scheduling else OmniARScheduler
+    scheduler = scheduler_cls(config, kv_config, Mock(spec=StructuredOutputManager), block_size)
     if requires_kv_delivery:
         connector = Mock(spec=KVConnectorBase_V1)
         connector.requires_kv_delivery = True
@@ -177,3 +208,445 @@ def test_prefix_cache_reset_scope_is_cleared_on_error(monkeypatch):
     with pytest.raises(RuntimeError, match="Failed to reset KV cache"):
         scheduler.reset_prefix_cache(reset_running_requests=True)
     assert not scheduler._resetting_prefix_cache
+
+
+def _reserve_scheduler(monkeypatch, reserve=True, **kwargs):
+    if not reserve:
+        monkeypatch.setattr(omni_ar_scheduler, "install_preemption_reserve", lambda *args: None)
+    kwargs.setdefault("max_model_len", 256)
+    kwargs.setdefault("max_num_seqs", 8)
+    kwargs.setdefault("max_num_batched_tokens", 256)
+    return _scheduler(**kwargs)
+
+
+def _request(rid, prompt_len, max_tokens, block_hasher=None, first_token=2):
+    request = Request(
+        rid,
+        list(range(first_token, first_token + prompt_len)),
+        SamplingParams(max_tokens=max_tokens, ignore_eos=True),
+        None,
+        block_hasher=block_hasher,
+    )
+    request.additional_information = None
+    return request
+
+
+def _run(scheduler, requests, steps=200):
+    """Drive schedule / update_from_output, sampling one token once a request's prompt is computed."""
+    for request in requests:
+        scheduler.add_request(request)
+    for _ in range(steps):
+        _step(scheduler, scheduler.schedule())
+        if not scheduler.requests:
+            return
+    raise AssertionError("requests did not finish")
+
+
+def _step(scheduler, scheduled):
+    """Apply one step's output: one sampled token per request whose prompt is computed."""
+    ids = list(scheduled.num_scheduled_tokens)
+    sampled = [
+        [1] if scheduler.requests[rid].num_computed_tokens >= scheduler.requests[rid].num_tokens else [] for rid in ids
+    ]
+    scheduler.update_from_output(
+        scheduled,
+        ModelRunnerOutput(
+            req_ids=ids,
+            sampled_token_ids=sampled,
+            logprobs=None,
+            prompt_logprobs_dict={},
+            pooler_output=[],
+        ),
+    )
+
+
+@pytest.mark.parametrize("reserve", [True, False])
+def test_reserve_queues_requests_that_would_be_preempted(monkeypatch, reserve):
+    scheduler = _reserve_scheduler(monkeypatch, reserve, num_blocks=6)
+    requests = [_request(f"r{i}", 16, 32) for i in range(3)]
+    for request in requests:
+        scheduler.add_request(request)
+    first = scheduler.schedule()
+    if reserve:
+        assert set(first.num_scheduled_tokens) == {"r0"}
+        assert all(r.status == RequestStatus.WAITING for r in requests[1:])
+    else:
+        assert set(first.num_scheduled_tokens) == {"r0", "r1", "r2"}
+    _step(scheduler, first)
+    _run(scheduler, [])
+    statuses = [r.status for r in requests]
+    if reserve:
+        assert statuses == [RequestStatus.FINISHED_LENGTH_CAPPED] * 3
+        assert not scheduler._preemption_reserve.admitted
+    else:
+        assert RequestStatus.FINISHED_ERROR in statuses
+
+
+@pytest.mark.parametrize("reserve", [True, False])
+def test_reserve_covers_the_rest_of_a_chunked_prompt(monkeypatch, reserve):
+    scheduler = _reserve_scheduler(monkeypatch, reserve, num_blocks=7, max_num_batched_tokens=32)
+    requests = [_request("a", 48, 16), _request("b", 48, 16)]
+    _run(scheduler, requests)
+    statuses = [r.status for r in requests]
+    if reserve:
+        assert statuses == [RequestStatus.FINISHED_LENGTH_CAPPED] * 2
+    else:
+        assert RequestStatus.FINISHED_ERROR in statuses
+
+
+def test_reserve_admits_requests_that_fit_together_in_one_step(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=11)
+    for request in (_request("a", 64, 16), _request("b", 64, 16)):
+        scheduler.add_request(request)
+    assert set(scheduler.schedule().num_scheduled_tokens) == {"a", "b"}
+
+
+def test_reset_releases_admission_before_higher_priority_work(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=5, policy="priority")
+    old, urgent = _request("old", 16, 32), _request("urgent", 16, 16)
+    urgent.priority = -1
+    scheduler.add_request(old)
+    _step(scheduler, scheduler.schedule())
+    scheduler.add_request(urgent)
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert old.status == RequestStatus.PREEMPTED
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 4
+    scheduled = scheduler.schedule()
+    assert scheduled.num_scheduled_tokens == {"urgent": 16}
+    _step(scheduler, scheduled)
+    _run(scheduler, [])
+    assert [old.status, urgent.status] == [RequestStatus.FINISHED_LENGTH_CAPPED] * 2
+    assert scheduler._preemption_reserve.max_growth == 32
+
+
+@pytest.mark.parametrize("num_blocks, first_batch", [(5, {"a"}), (6, {"a"}), (7, {"a", "b"})])
+def test_reserve_covers_decode_lookahead_at_block_boundary(monkeypatch, num_blocks, first_batch):
+    monkeypatch.setattr(VllmConfig, "num_lookahead_tokens", property(lambda _: 4))
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks)
+    requests = [_request(rid, 16, 16) for rid in ("a", "b")]
+    for request in requests:
+        scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert set(first.num_scheduled_tokens) == first_batch
+    _step(scheduler, first)
+    _run(scheduler, [])
+    assert [r.status for r in requests] == [RequestStatus.FINISHED_LENGTH_CAPPED] * 2
+
+
+@pytest.mark.parametrize("num_blocks, scheduled", [(6, {"a", "b"}), (7, {"a", "b", "c"})])
+def test_reserve_counts_earlier_admissions_of_the_same_step(monkeypatch, num_blocks, scheduled):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks)
+    for rid in ("a", "b", "c"):
+        scheduler.add_request(_request(rid, 16, 16))
+    assert set(scheduler.schedule().num_scheduled_tokens) == scheduled
+
+
+def test_reserve_total_follows_a_later_allocation_of_an_admitted_request(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=101, max_model_len=512, max_num_batched_tokens=512)
+    manager, reserve = scheduler.kv_cache_manager, scheduler._preemption_reserve
+    a = _request("a", 320, 160)
+    assert manager.allocate_slots(a, 160) is not None
+    assert reserve.reserved_blocks() == 20
+    a.num_computed_tokens = 160
+    assert manager.allocate_slots(a, 160) is not None
+    assert reserve.reserved_blocks() == 10
+
+
+def test_reserve_total_is_recomputed_after_a_free_and_at_a_new_step(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=101, max_model_len=512, max_num_batched_tokens=512)
+    manager, reserve = scheduler.kv_cache_manager, scheduler._preemption_reserve
+    a, b = _request("a", 160, 160), _request("b", 160, 160)
+    assert manager.allocate_slots(a, 160) is not None
+    assert manager.allocate_slots(b, 160) is not None
+    assert reserve.reserved_blocks() == 20
+    a.status = RequestStatus.FINISHED_ABORTED
+    reserve.on_free(a)
+    assert reserve.reserved_blocks() == 10
+    b.append_output_token_ids([1] * 200)
+    reserve.begin_step()
+    assert reserve.reserved_blocks() == 13
+
+
+def test_reserve_cached_total_matches_a_full_scan(monkeypatch):
+    original = PreemptionReserve.reserved_blocks
+    checked = 0
+
+    def reserved_blocks(self, caller_reserved=0):
+        nonlocal checked
+        result = original(self, caller_reserved)
+        if not caller_reserved:
+            assert result == sum(self._need(entry) for entry in self.admitted.values())
+            checked += 1
+        return result
+
+    monkeypatch.setattr(PreemptionReserve, "reserved_blocks", reserved_blocks)
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=24, max_num_batched_tokens=64)
+    lengths = [(16 + 7 * i % 60, 4 + 11 * i % 44) for i in range(24)]
+    _run(scheduler, [_request(f"r{i}", prompt, out) for i, (prompt, out) in enumerate(lengths)], steps=2000)
+    assert checked > 50
+
+
+def test_reserve_counts_held_blocks_and_adds_the_callers_reservation(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=101, max_model_len=512, max_num_batched_tokens=512)
+    manager, reserve = scheduler.kv_cache_manager, scheduler._preemption_reserve
+    a = _request("a", 160, 320)
+    assert manager.allocate_slots(a, 160) is not None
+    assert reserve.reserved_blocks() == 20
+    assert manager.block_pool.get_num_free_blocks() == 90
+    assert manager.allocate_slots(_request("b", 160, 320), 160, reserved_blocks=41) is None
+    assert manager.allocate_slots(_request("b", 160, 320), 160, reserved_blocks=40) is not None
+
+
+def test_reserve_learns_growth_from_normal_finishes_and_clears_on_abort(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=12)
+    reserve = scheduler._preemption_reserve
+    a, b = _request("a", 16, 32), _request("b", 16, 32)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    scheduler.schedule()
+    assert set(reserve.admitted) == {"a", "b"}
+    scheduler.finish_requests(["a", "b"], RequestStatus.FINISHED_ABORTED)
+    assert not reserve.admitted and reserve.max_growth is None
+    _run(scheduler, [_request("c", 16, 8)])
+    assert reserve.max_growth == 8
+    assert reserve.growth(_request("d", 16, 4)) == 4
+
+
+def test_reserve_growth_beyond_the_estimate_can_still_be_preempted(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=6)
+    reserve = scheduler._preemption_reserve
+    _run(scheduler, [_request("short", 16, 2)])
+    assert reserve.max_growth == 2
+    requests = [_request(f"l{i}", 16, 48) for i in range(3)]
+    _run(scheduler, requests)
+    assert RequestStatus.FINISHED_ERROR in [r.status for r in requests]
+    assert not reserve.admitted
+
+
+def test_first_short_completion_preserves_the_running_request_budget(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=6)
+    long = _request("long", 16, 48)
+    short = _request("short", 8, 1)
+    for request in (long, short):
+        scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {"long": 16, "short": 8}
+    _step(scheduler, first)
+    assert scheduler._preemption_reserve.max_growth == 1
+
+    later = _request("later", 16, 32)
+    scheduler.add_request(later)
+    second = scheduler.schedule()
+    assert set(second.num_scheduled_tokens) == {"long"}
+    assert later.status == RequestStatus.WAITING
+    _step(scheduler, second)
+    _run(scheduler, [])
+    assert all(r.status == RequestStatus.FINISHED_LENGTH_CAPPED for r in (long, short, later))
+
+
+def test_longer_completion_can_raise_a_running_request_budget(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=8)
+    reserve = scheduler._preemption_reserve
+    _run(scheduler, [_request("warm", 8, 1)])
+    scheduler.add_request(_request("long", 16, 17))
+    for _ in range(16):
+        _step(scheduler, scheduler.schedule())
+
+    scheduler.add_request(_request("new", 16, 48))
+    scheduled = scheduler.schedule()
+    assert scheduled.num_scheduled_tokens == {"long": 1, "new": 16}
+    assert reserve.max_growth == 1
+    _step(scheduler, scheduled)
+    assert reserve.max_growth == 17
+    assert reserve.reserved_blocks() == 2
+    _run(scheduler, [])
+
+
+@pytest.mark.parametrize("num_blocks, first_batch", [(7, {"a": 16, "b": 16}), (6, {"a": 16})])
+def test_reserve_counts_prefix_cache_hits_as_covered(monkeypatch, num_blocks, first_batch):
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks, enable_prefix_caching=True)
+    reserve = scheduler._preemption_reserve
+    _run(scheduler, [_request("warm", 48, 1, hasher)])
+    requests = [_request("a", 48, 16, hasher), _request("b", 48, 16, hasher)]
+    for request in requests:
+        scheduler.add_request(request)
+    scheduled = scheduler.schedule()
+    assert scheduled.num_scheduled_tokens == first_batch
+    _step(scheduler, scheduled)
+    _run(scheduler, [])
+    assert [r.status for r in requests] == [RequestStatus.FINISHED_LENGTH_CAPPED] * 2
+    assert not reserve.admitted
+
+
+def test_reserve_passes_resumable_sessions_through_untracked(monkeypatch):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=101, max_model_len=512, max_num_batched_tokens=512)
+    manager, reserve = scheduler.kv_cache_manager, scheduler._preemption_reserve
+    manager.allocate_slots(_request("a", 160, 320), 160)
+    session = _request("s", 160, 1)
+    session.resumable = True
+    assert manager.allocate_slots(session, 160, reserved_blocks=80) is not None
+    assert "s" not in reserve.admitted
+
+
+def _end_input(scheduler, rid):
+    """Deliver the end-of-input marker for a resumable session through the connector-output consumer.
+
+    The input coordinator is a stub that receives chunks: only the consumer's handling of the marker
+    (which clears ``resumable``) is exercised, not chunk delivery.
+    """
+    from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+
+    coordinator, native = scheduler.input_coordinator, scheduler._native_resumable
+    scheduler.input_coordinator = Mock(receives_chunks=True)
+    scheduler._native_resumable = True
+    scheduler._latest_omni_connector_output = OmniConnectorOutput(
+        request_metadata={rid: SchedulingMetadataUpdate(input_terminal=True)}
+    )
+    try:
+        scheduler._consume_pending_connector_output("ar")
+    finally:
+        scheduler.input_coordinator, scheduler._native_resumable = coordinator, native
+    assert not scheduler.requests[rid].resumable
+
+
+@pytest.mark.parametrize("reserve", [True, False])
+def test_reserve_keeps_a_running_session_exempt_after_its_input_ends(monkeypatch, reserve):
+    scheduler = _reserve_scheduler(monkeypatch, reserve=reserve, num_blocks=7, max_model_len=64)
+    a, b = _request("a", 16, 32), _request("b", 16, 32, first_token=1000)
+    for request in (a, b):
+        request.resumable = True
+        scheduler.add_request(request)
+    _step(scheduler, scheduler.schedule())
+    _end_input(scheduler, "a")
+    _step(scheduler, scheduler.schedule())
+    if reserve:
+        assert "a" not in scheduler._preemption_reserve.admitted
+    _end_input(scheduler, "b")
+    _run(scheduler, [])
+    assert [a.status, b.status] == [RequestStatus.FINISHED_LENGTH_CAPPED] * 2
+    if reserve:
+        assert scheduler._preemption_reserve.max_growth is None
+        assert not scheduler._preemption_reserve.sessions
+        assert not scheduler._preemption_reserve.admitted
+
+
+@pytest.mark.parametrize("num_blocks, admitted", [(25, True), (24, False)])
+def test_reserve_counts_an_in_flight_prefill_once_with_an_async_kv_load(monkeypatch, num_blocks, admitted):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks, max_model_len=512, max_num_seqs=4)
+    scheduler.scheduler_config.long_prefill_token_threshold = 16
+    lookups = []
+
+    def matched_tokens(request, _):
+        if request.request_id != "b":
+            return 0, False
+        lookups.append(request.request_id)
+        return (None, False) if len(lookups) == 1 else (32, True)
+
+    scheduler.connector = _async_load_connector(matched_tokens)
+    a, b = _request("a", 160, 160), _request("b", 48, 16, first_token=1000)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    _step(scheduler, scheduler.schedule())
+    assert a.num_computed_tokens < a.num_prompt_tokens and b.status == RequestStatus.WAITING
+    scheduler.schedule()
+    assert b.status == (RequestStatus.WAITING_FOR_REMOTE_KVS if admitted else RequestStatus.WAITING)
+
+
+def _async_load_connector(matched_tokens):
+    connector = Mock(spec=KVConnectorBase_V1)
+    connector.requires_kv_delivery = False
+    connector.has_pending_block_frees.return_value = False
+    connector.get_num_new_matched_tokens.side_effect = matched_tokens
+    connector.get_loaded_kv_cache_group_ids.return_value = ()
+    connector.request_finished.return_value = (False, None)
+    connector.build_connector_meta.return_value = None
+    connector.take_events.return_value = ()
+    connector.get_kv_connector_stats.return_value = None
+    return connector
+
+
+@pytest.mark.parametrize("num_blocks, admitted", [(8, False), (9, True)])
+def test_reserve_counts_async_speculative_headroom_once(monkeypatch, num_blocks, admitted):
+    monkeypatch.setattr(VllmConfig, "num_scheduled_spec_tokens", property(lambda _: 2))
+    monkeypatch.setattr(VllmConfig, "num_lookahead_tokens", property(lambda _: 4))
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks)
+    scheduler.connector = _async_load_connector(lambda request, _: (16, True))
+    a, b = _request("a", 32, 12), _request("b", 32, 12, first_token=1000)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    scheduler.schedule()
+    assert scheduler._spec_decode_step_blocks == 1
+    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert b.status == (RequestStatus.WAITING_FOR_REMOTE_KVS if admitted else RequestStatus.WAITING)
+
+
+@pytest.mark.parametrize("mode", ["fail", "allow"])
+@pytest.mark.parametrize("received_before_abort", [True, False])
+@pytest.mark.parametrize("load_limit", [None, 1])
+def test_aborting_parked_load_releases_reservation_for_next_load(mode, received_before_abort, load_limit):
+    scheduler = _scheduler(mode=mode, num_blocks=8, max_model_len=128)
+    scheduler.connector = _async_load_connector(lambda request, _: (16 if request.request_id == "a" else 32, True))
+    scheduler.scheduler_config.max_num_inflight_kv_loads = load_limit
+    scheduler._kv_fetch_stages = {}
+    a, b = _request("a", 112, 1), _request("b", 48, 16, first_token=1000)
+    scheduler.add_request(a)
+    scheduler.schedule()
+    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert scheduler._parked_reserved_blocks == 6
+    received = KVConnectorOutput(finished_recving={a.request_id})
+    if received_before_abort:
+        scheduler._update_from_kv_xfer_finished(received)
+    scheduler.finish_requests([a.request_id], RequestStatus.FINISHED_ABORTED)
+    pool = scheduler.kv_cache_manager.block_pool
+    assert pool.get_num_free_blocks() == (7 if received_before_abort else 6)
+    scheduler.add_request(b)
+    scheduler.schedule()
+    if load_limit == 1 and not received_before_abort:
+        assert b.status == RequestStatus.WAITING
+        scheduler._update_from_kv_xfer_finished(received)
+        scheduler.schedule()
+    assert b.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert a not in scheduler._parked_reservations
+    assert a not in scheduler._kv_fetch_stages
+    assert scheduler._parked_reserved_blocks == 1
+    if load_limit is None and not received_before_abort:
+        scheduler._update_from_kv_xfer_finished(received)
+    assert a.request_id not in scheduler.requests
+    assert pool.get_num_free_blocks() == 5
+
+
+@pytest.mark.parametrize("num_blocks, admitted", [(25, True), (24, False)])
+def test_reserve_counts_a_parked_async_kv_load_once(monkeypatch, num_blocks, admitted):
+    scheduler = _reserve_scheduler(monkeypatch, num_blocks=num_blocks, max_model_len=512, max_num_seqs=4)
+    loaded = {"a": 32, "b": 32}
+    scheduler.connector = _async_load_connector(lambda request, _: (loaded[request.request_id], True))
+    a, b = _request("a", 160, 160), _request("b", 48, 16, first_token=1000)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    scheduler.schedule()
+    assert a.status == RequestStatus.WAITING_FOR_REMOTE_KVS and scheduler._parked_reservations[a] == 8
+    assert b.status == (RequestStatus.WAITING_FOR_REMOTE_KVS if admitted else RequestStatus.WAITING)
+
+
+@pytest.mark.parametrize(
+    "scheduler_blocks, caller_blocks, added",
+    [
+        (8, 9, 10),
+        (20, 21, 0),
+        (8, 3, 15),
+        (0, 5, 18),
+    ],
+)
+def test_reserve_adds_only_what_the_callers_reservation_does_not_cover(scheduler_blocks, caller_blocks, added):
+    reserve = PreemptionReserve(16, 512, {"a": [None, None]}, lambda request: scheduler_blocks)
+    reserve.record(_request("a", 160, 160), allocated=True, held=0)
+    assert reserve.reserved_blocks(caller_blocks) == added
+    assert reserve.reserved_blocks() == 18
+
+
+@pytest.mark.parametrize("mode, sliding_window", [("allow", None), ("fail", 32)])
+def test_reserve_is_installed_only_for_fail_mode_full_attention(mode, sliding_window):
+    scheduler = _scheduler(mode, num_blocks=6, sliding_window=sliding_window)
+    assert scheduler._preemption_reserve is None

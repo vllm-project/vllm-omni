@@ -36,6 +36,21 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
 
     model_runner_cls = OmniARModelRunner
 
+    def extend_kv_cache(self, num_blocks: int) -> None:
+        from vllm_omni.distributed.kv_transfer.mooncake.config import is_omni_mooncake_connector
+
+        mooncake = is_omni_mooncake_connector(self.vllm_config.kv_transfer_config)
+        cache = self.model_runner.omni_prefix_cache
+        if mooncake and cache is not None and num_blocks > cache.num_blocks:
+            raise ValueError(
+                f"extensible KV cache has {num_blocks} blocks; the Mooncake local prefix pool has {cache.num_blocks}"
+            )
+        super().extend_kv_cache(num_blocks)
+        if mooncake and self.model_runner.omni_prefix_cache is not None:
+            from vllm_omni.worker_v2.mooncake_capture import bind_mooncake_prefix_cache
+
+            bind_mooncake_prefix_cache(self.model_runner)
+
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
 
@@ -117,6 +132,11 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
 
             # take current memory snapshot
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
+            if self.cache_config.enable_extensible_kv_cache:
+                # Upstream GPUWorker reads this back in
+                # _compile_or_warm_up_model's extensible-KV-cache sizing; take it
+                # here so the attribute always exists when the cache is enabled.
+                self.init_free_memory = current_platform.free_device_memory(self.device)
             self.requested_memory = sharing_memory_request(
                 sharing_budget,
                 role="provider",

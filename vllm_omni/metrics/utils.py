@@ -218,8 +218,11 @@ def extract_diffusion_vae_decode_ms(output: Any) -> float | None:
     # Profiler keys are "<Class>.<target path>". Count decode and decode_latent
     # on a module named "vae" or ending in "_vae": the default "vae.decode",
     # MammothModa2 "gen_vae.decode" and MiniMax-H3 "video_vae.decode_latent".
+    # MiniMax-H3's chunked MP4 path records "video_vae.decode_chunks", the
+    # decode-only part of its "_decode_video_to_mp4" span (MP4 writer excluded).
     return sum_diffusion_stage_durations_ms(
-        output, (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent")
+        output,
+        (".vae.decode", "_vae.decode", ".vae.decode_latent", "_vae.decode_latent", "_vae.decode_chunks"),
     )
 
 
@@ -418,8 +421,11 @@ def count_audio_chunk_frames(audio_chunk: object) -> int:
 
     Returns:
         Frame count for this chunk. Uses ``shape[-1]`` when shaped; otherwise
-        ``len(...)``; scalars / unlenable values count as ``1``.
+        ``len(...)``; scalars / unlenable values count as ``1``; ``None`` (an
+        output slot without audio, e.g. audio already muxed into a video) as ``0``.
     """
+    if audio_chunk is None:
+        return 0
     shape = getattr(audio_chunk, "shape", None)
     if shape is not None and len(shape) > 0:
         return int(shape[-1])

@@ -33,7 +33,6 @@ rejected. Do not write new configs in that shape.
 | `pipeline` | – | Override the pipeline registry key (e.g. a thinker-only variant) |
 | `async_chunk` | resolved from pipeline | Streaming hand-off between stages |
 | `session_mode` | `turn` | `turn` (HTTP request/response) or `duplex` |
-| `model_runner` | `v1` | `v2` enables MRv2 runners (`vllm_omni/worker_v2/`) |
 | `connectors` | – | Named connector specs: `{name: ConnectorClass, extra: {...}}` |
 | `stages` | `[]` | Per-stage settings, matched by `stage_id` |
 | `platforms` | – | `cuda` / `rocm` / `npu` / `xpu` / `musa` → nested `stages:` overrides |
@@ -51,7 +50,6 @@ rejected. Do not write new configs in that shape.
 | `max_num_seqs`, `max_num_batched_tokens`, `max_model_len` | Usual vLLM limits |
 | `enforce_eager` | Disable CUDA graphs for this stage |
 | `tensor_parallel_size` | TP within the stage |
-| `model_runner` | Per-stage v1/v2 override |
 | `async_chunk` | `false` opts a stage out |
 | `input_connectors` / `output_connectors` | Connector names |
 | `default_sampling_params` | Stage sampling defaults |
@@ -92,7 +90,7 @@ stages:
     num_replicas: 2
 ```
 
-Single-GPU co-location is possible (see `qwen3_omni_moe_mrv2_h200.yaml`) when the
+Single-GPU co-location is possible (see `qwen3_omni_moe_h200.yaml`) when the
 utilization values sum to at most 1.0.
 
 ## Rules of thumb
@@ -102,14 +100,14 @@ utilization values sum to at most 1.0.
   usually share.
 - When the talker saturates under concurrency, add talker replicas before raising
   thinker batch limits.
-- Default `qwen3_omni_moe.yaml` uses MRv2 on CUDA with Thinker prefix caching
-  on; Talker and Code2Wav keep it off. The specialized
-  `qwen3_omni_moe_mrv2.yaml` overlay and non-CUDA platform sections disable
-  Thinker caching. Talker first-frame and fused MTP fast paths require caching
-  off on the Talker only. MiniCPM-o's default duplex deploy keeps caching off;
-  its CUDA turn profile enables it for `llm` (stage 0), while the turn MRv2
-  overlay disables it again. Resolve the stage, profile, and platform overrides
-  before changing this setting.
+- Default `qwen3_omni_moe.yaml` uses MRv2 with the Thinker prefix cache on for
+  CUDA only and prefix caching off on Talker and Code2Wav; duplex and H200 keep
+  the Thinker cache off.
+  Talker first-frame and fused MTP fast paths require caching
+  off on the Talker only. MiniCPM-o's default duplex and turn profiles both
+  keep prefix caching off for `llm` (stage 0). On CUDA, both use ngram speculation,
+  which requires caching to stay off. Resolve the stage, profile, and platform
+  overrides before changing this setting.
 - Prefer a new YAML with `base_config` over copying a whole file.
 - `tools/configure_stage_memory.py` still parses the legacy `stage_args` layout;
   verify it against the current schema before relying on it.

@@ -40,10 +40,12 @@ from vllm_omni.diffusion.data import (
     AttentionConfig,
     AttentionScheduleConfig,
     AttentionSpec,
+    BlockSparseSpec,
     OmniDiffusionConfig,
     build_attention_config,
     parse_attention_config,
     parse_attention_schedule_config,
+    validate_kv_cache_dtype_vs_attention_specs,
 )
 from vllm_omni.diffusion.forward_context import (
     bind_attention_schedule,
@@ -63,6 +65,23 @@ def _clear_inherited_attention_backend(monkeypatch):
 
 
 class TestAttentionSpec:
+    @pytest.mark.parametrize(
+        "sparse_type,precision,backend",
+        [
+            ("rf_v2", "mix", "eagle"),
+            ("rf_v2", "mxfp8", "cann"),
+            ("rf_v3", "mxfp8", "eagle"),
+            ("rf_v3", "bf16", "cann"),
+            ("rf_v3", "fp8", "eagle"),
+        ],
+    )
+    def test_mindie_parallel_rejects_routes_outside_the_four_path_contract(self, sparse_type, precision, backend):
+        with pytest.raises(ValueError):
+            AttentionSpec(
+                backend="RAINFUSION_ATTN",
+                block_sparse=dict(sparse_type=sparse_type, precision=precision, bsa_backend=backend, parallel={}),
+            )
+
     def test_construct_no_skip_softmax(self):
         spec = AttentionSpec(backend="FLASH_ATTN")
         assert spec.skip_softmax is None
@@ -106,6 +125,56 @@ class TestAttentionSpec:
         assert spec.quant.enabled is True
         assert spec.backend_kwargs() == {"quant": {"flashinfer_backend": "fa2"}}
 
+    @pytest.mark.parametrize(
+        "quant",
+        [
+            {"precision": "fp8"},
+            {"precision": "mxfp8"},
+            {"precision": "mxfp4"},
+            {"fp8_fa_mode": "HIGH_PRECISION"},
+            {"fp8_fa_mode": "C8V16_TILING512"},
+            {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"},
+            {"mxfp4_scale_alg": 0},
+            {"mxfp4_dst_type_max": 0.0},
+            {"fp8_fa_mode": "C8V16_TILING512", "mxfp4_scale_alg": 1, "mxfp4_dst_type_max": 6.0},
+        ],
+    )
+    def test_mindie_quant_serialized_without_dtype(self, quant):
+        spec = AttentionSpec(backend="FLASH_ATTN", quant=quant)
+        assert spec.quant.enabled is True
+        assert spec.backend_kwargs() == {"quant": quant}
+
+    def test_mindie_quant_null_options_are_omitted(self):
+        spec = AttentionSpec(
+            backend="FLASH_ATTN",
+            quant={"precision": None, "fp8_fa_mode": None, "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": None},
+        )
+        assert spec.backend_kwargs() == {"quant": {"mxfp4_scale_alg": 0}}
+        empty = AttentionSpec(backend="FLASH_ATTN", quant={})
+        assert empty.quant.enabled is False
+        assert empty.backend_kwargs() is None
+
+    @pytest.mark.parametrize(
+        "quant",
+        [
+            {"dtype_qk": "int8"},
+            {"dtype_vo": "fp8_e4m3"},
+            {"flashinfer_backend": "fa2"},
+        ],
+    )
+    def test_flash_attention_rejects_other_backend_quant_options(self, quant):
+        with pytest.raises(ValueError, match="FLASH_ATTN quant supports only MindIE precision and execution options"):
+            AttentionSpec(backend="FLASH_ATTN", quant=quant)
+
+    @pytest.mark.parametrize("backend", ["TRTLLM_ATTN", "FLASHINFER_ATTN"])
+    @pytest.mark.parametrize(
+        "quant",
+        [{"precision": "fp8"}, {"fp8_fa_mode": "C8V16_TILING512"}, {"mxfp4_scale_alg": 0}, {"mxfp4_dst_type_max": 6.0}],
+    )
+    def test_mindie_quant_rejected_for_other_quant_backends(self, backend, quant):
+        with pytest.raises(ValueError, match="MindIE quant options require the FLASH_ATTN"):
+            AttentionSpec(backend=backend, quant=quant)
+
     def test_quant_and_skip_softmax_coexist(self):
         bk = AttentionSpec(
             backend="TRTLLM_ATTN", quant={"dtype_qk": "int8"}, skip_softmax={"target_sparsity": 0.5}
@@ -118,6 +187,10 @@ class TestAttentionSpec:
             ({"backend": "TORCH_SDPA", "quant": {"dtype_qk": "int8"}}, "only supported by the TRTLLM_ATTN"),
             ({"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int4"}}, "quant.dtype_qk"),
             ({"backend": "TRTLLM_ATTN", "quant": {"dtype_qk": "int8", "k_block_size": 8}}, "quant.k_block_size"),
+            ({"backend": "FLASH_ATTN", "quant": {"fp8_fa_mode": "C8V16"}}, "quant.fp8_fa_mode"),
+            ({"backend": "FLASH_ATTN", "quant": {"precision": "fp8_e4m3"}}, "quant.precision"),
+            ({"backend": "TORCH_SDPA", "quant": {"fp8_fa_mode": "C8V16_TILING512"}}, "only supported by"),
+            ({"backend": "TORCH_SDPA", "quant": {"precision": "fp8"}}, "only supported by"),
         ],
     )
     def test_quant_validation_rejects(self, spec, match):
@@ -128,7 +201,7 @@ class TestAttentionSpec:
         spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_topk=96)
         assert spec.backend_kwargs() == {"topk": 96}
 
-    @pytest.mark.parametrize("provider", ["auto", "fastvideo", "flashinfer"])
+    @pytest.mark.parametrize("provider", ["auto", "fastvideo", "flashinfer", "xpu"])
     def test_vsa_provider_round_trip_preserves_explicit_selection(self, provider):
         spec = AttentionSpec(backend="FASTVIDEO_VSA", fastvideo_vsa_provider=provider)
         assert spec.backend_kwargs() == (None if provider == "auto" else {"provider": provider})
@@ -194,12 +267,59 @@ class TestAttentionSpec:
     def test_block_sparse_defaults_applied_when_backend_selected(self):
         spec = AttentionSpec(backend="RAINFUSION_ATTN")
         assert spec.block_sparse.sparsity == 0.8
+        assert AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"sparsity": None}).block_sparse.sparsity == 0.0
         assert spec.backend_kwargs() == {
             "sparsity": 0.8,
             "start_step": 0,
             "end_step": 0,
             "precision": "bf16",
         }
+
+    @pytest.mark.parametrize(
+        "options", [{}, {"sparsity": 0.8, "precision": "bf16"}, {"sparsity": 0.0, "skip_layers": [0, 1]}]
+    )
+    def test_fasth3_block_sparse_options(self, options):
+        typed = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=BlockSparseSpec(sparse_type="vsa", **options))
+        mapped = AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=options)
+        kwargs = mapped.backend_kwargs()
+        assert mapped.block_sparse.sparsity == options.get("sparsity")
+        assert mapped.block_sparse.precision == options.get("precision", "mix")
+        assert kwargs["block_sparse"].get("skip_layers") == options.get("skip_layers")
+        assert "sparse_type" not in kwargs["block_sparse"]
+        assert typed.backend_kwargs() == kwargs == AttentionSpec(**asdict(mapped)).backend_kwargs()
+
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"sparsity": 1.0},
+            {"start_step": 1.5},
+            {"end_step": 1.5},
+            {"start_step": True},
+            {"end_step": False},
+            {"sparsity": False},
+            {"image_sparsity": False},
+            {"skip_layers": [True]},
+            {"skip_layers": [False]},
+            {"skip_layers": [1, True]},
+            {"sparse_type": "bsa", "sparsity": 0.8},
+            {"sparse_type": "dense"},
+            {"sparse_type": "rf_v2"},
+            {"precision": "fp8"},
+            {"image_sparsity": 0.9},
+            {"parallel": {}},
+        ],
+    )
+    def test_fasth3_invalid_block_sparse(self, options):
+        with pytest.raises(ValueError, match="block_sparse"):
+            AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=options)
+
+    def test_block_sparse_backend_mismatch(self):
+        with pytest.raises(ValueError, match="rf_v2"):
+            AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=BlockSparseSpec())
+        with pytest.raises(ValueError, match="block_sparse"):
+            AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"sparse_type": "vsa"})
+        with pytest.raises(ValueError, match="block_sparse"):
+            AttentionSpec(backend="FASTVIDEO_VSA", block_sparse={}, fastvideo_vsa_topk=8)
 
     def test_block_sparse_skip_layers_selector_expanded(self):
         spec = AttentionSpec(
@@ -214,6 +334,15 @@ class TestAttentionSpec:
             "precision": "bf16",
             "skip_layers": [0, 1, 2, 38],
         }
+
+    def test_rainfusion_image_sparsity(self):
+        from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionConfig
+
+        spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"image_sparsity": 0.9})
+        assert RainFusionConfig.from_backend_kwargs(spec.backend_kwargs()).image_sparsity == 0.9
+        assert "image_sparsity" not in AttentionSpec(backend="RAINFUSION_ATTN").backend_kwargs()
+        with pytest.raises(ValueError, match="image_sparsity"):
+            AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"image_sparsity": 1.1})
 
     def test_block_sparse_rejected_on_dense_backend(self):
         with pytest.raises(ValueError, match="block_sparse is only supported by"):
@@ -238,6 +367,23 @@ class TestAttentionSpec:
             "end_step": 3,
             "precision": "fp8",
         }
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_block_sparse_parallel_config_forwarded(self, enabled):
+        parallel = {
+            "overlap_comm": enabled,
+            "rainfusion_reorder_hoist": enabled,
+            "optimize_attention_pipeline": enabled,
+            "quantized_comm": not enabled,
+        }
+        spec = AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"sparse_type": "rf_v3", "parallel": parallel})
+        assert spec.backend_kwargs()["parallel"] == parallel
+        assert spec.backend_kwargs()["sparse_type"] == "rf_v3"
+
+    @pytest.mark.parametrize("invalid", [1, "true"])
+    def test_block_sparse_parallel_rejects_ambiguous_booleans(self, invalid):
+        with pytest.raises(ValueError, match="must be a boolean"):
+            AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"parallel": {"overlap_comm": invalid}})
 
     def test_block_sparse_precision_enum_input_normalized(self):
         """RainFusionPrecision enum members must normalize to their string value.
@@ -400,6 +546,34 @@ class TestAttentionConfig:
         )
         assert config.per_role["ltx2.audio_self"].backend == "FLASH_ATTN"
         assert config.per_role["ltx2.audio_to_video"].backend == "SAGE_ATTN"
+
+    @pytest.mark.parametrize("json_roundtrip", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_mindie_quant_config_roundtrip(self, json_roundtrip, nested):
+        default_quant = {"precision": "fp8", "fp8_fa_mode": "C8V16_TILING512"}
+        role_quant = {"precision": "mxfp4", "mxfp4_scale_alg": 0, "mxfp4_dst_type_max": 6.0}
+        role_spec = {"backend": "FLASH_ATTN", "quant": role_quant}
+        roles: dict[str, Any] = {"minimax_h3": {"self": role_spec}} if nested else {"minimax_h3.self": role_spec}
+        raw = {"default": {"backend": "FLASH_ATTN", "quant": default_quant}, "per_role": roles}
+        config = parse_attention_config(json.loads(json.dumps(raw)) if json_roundtrip else raw)
+        assert config.default.backend_kwargs() == {"quant": default_quant}
+        assert config.per_role["minimax_h3.self"].backend_kwargs() == {"quant": role_quant}
+
+    @pytest.mark.parametrize("dtype", ["fp8", "mxfp8", "mxfp4"])
+    @pytest.mark.parametrize("per_role", [False, True])
+    @pytest.mark.parametrize("scheduled", [False, True])
+    def test_mindie_precision_conflicts_with_global_dtype(self, dtype, per_role, scheduled):
+        spec = {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}
+        payload: dict[str, Any] = {"per_role": {"self": spec}} if per_role else {"default": spec}
+        config = parse_attention_config(payload)
+        schedule = AttentionScheduleConfig(profiles={"quantized": config}) if scheduled else None
+        with pytest.raises(ValueError, match="diffusion_kv_cache_dtype conflicts"):
+            validate_kv_cache_dtype_vs_attention_specs(dtype, None if scheduled else config, schedule)
+
+    @pytest.mark.parametrize("dtype", [None, "auto", "float"])
+    def test_mindie_precision_allows_unquantized_global_dtype(self, dtype):
+        config = parse_attention_config({"default": {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}})
+        validate_kv_cache_dtype_vs_attention_specs(dtype, config)
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_vsa_provider_precision_in_per_role_mapping(self, nested):
@@ -1114,6 +1288,7 @@ class TestAttentionInitUsesCurrentDiffusionConfig:
             return sentinel
 
         fake_attention = SimpleNamespace(
+            attention_execution=layer_mod.DEFAULT_ATTENTION_EXECUTION,
             allow_fp32_fallback=False,
             attention=SimpleNamespace(
                 forward=_selected_forward,
@@ -1202,6 +1377,9 @@ class TestOptInFloat32Fallback:
                 return _SelectedImpl
 
         class _Strategy:
+            name = "none"
+            enabled = False
+
             def pre_attention(self, query, key, value, metadata):
                 events.append("pre")
                 state["prepared"] = (
@@ -1577,6 +1755,51 @@ class TestDense4DMaskRouting:
         backend_forward.assert_called_once()
         sdpa_forward.assert_not_called()
 
+    def test_dense_4d_mask_skips_a_fallback_backend_that_cannot_consume_it(self, monkeypatch):
+        attention, backend_forward, sdpa_forward = self._make_attention(monkeypatch)
+        fallback_forward = Mock(return_value=torch.full((1,), 2.0))
+        attention.mask_fallback = SimpleNamespace(forward=fallback_forward)
+        attention.mask_fallback_backend = self._backend(supports_4d_mask=False)
+        query, key, value = self._tensors()
+        metadata = AttentionMetadata(attn_mask=self._dense_4d_mask())
+
+        output = attention._run_local_attention(query, key, value, metadata)
+
+        assert output is sdpa_forward.return_value
+        sdpa_forward.assert_called_once()
+        fallback_forward.assert_not_called()
+        backend_forward.assert_not_called()
+
+    def test_explicit_backend_with_incompatible_mask_fallback_fails_closed(self, monkeypatch):
+        attention, backend_forward, sdpa_forward = self._make_attention(monkeypatch, backend_explicit=True)
+        fallback_forward = Mock(return_value=torch.full((1,), 2.0))
+        attention.mask_fallback = SimpleNamespace(forward=fallback_forward)
+        attention.mask_fallback_backend = self._backend(supports_4d_mask=False)
+        query, key, value = self._tensors()
+        metadata = AttentionMetadata(attn_mask=self._dense_4d_mask())
+
+        with pytest.raises(NotImplementedError, match="does not support a dense 4D attn_mask"):
+            attention._run_local_attention(query, key, value, metadata)
+
+        fallback_forward.assert_not_called()
+        backend_forward.assert_not_called()
+        sdpa_forward.assert_not_called()
+
+    def test_2d_mask_still_uses_a_fallback_backend_without_4d_support(self, monkeypatch):
+        attention, backend_forward, sdpa_forward = self._make_attention(monkeypatch)
+        fallback_forward = Mock(return_value=torch.full((1,), 2.0))
+        attention.mask_fallback = SimpleNamespace(forward=fallback_forward)
+        attention.mask_fallback_backend = self._backend(supports_4d_mask=False)
+        query, key, value = self._tensors()
+        metadata = AttentionMetadata(attn_mask=torch.tensor([[True, False, True, False]]))
+
+        output = attention._run_local_attention(query, key, value, metadata)
+
+        assert output is fallback_forward.return_value
+        fallback_forward.assert_called_once()
+        backend_forward.assert_not_called()
+        sdpa_forward.assert_not_called()
+
     def test_dense_4d_mask_capable_backend_is_not_diverted(self, monkeypatch):
         attention, backend_forward, sdpa_forward = self._make_attention(monkeypatch, supports_4d_mask=True)
         query, key, value = self._tensors()
@@ -1942,3 +2165,89 @@ class TestScheduledDense4DMaskRouting:
             self._assert_routed(attention, forwards, metadata, "candidate")
         with self._step(0), pytest.raises(ValueError, match="'BASELINE' does not support attn_mask"):
             self._call(attention, metadata)
+
+
+class TestMaskFallbackDispatch:
+    """A mask-free backend may name a backend for its masked / piecewise calls (get_mask_fallback_backend)."""
+
+    @staticmethod
+    def _make_attention(monkeypatch, *, declare_fallback: bool):
+        calls = []
+
+        class _SelectedImpl:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+            def forward(self, query, key, value, attn_metadata=None):
+                calls.append(("selected", attn_metadata))
+                return query
+
+        class _FallbackImpl(_SelectedImpl):
+            def forward(self, query, key, value, attn_metadata=None):
+                calls.append(("fallback", attn_metadata))
+                return query
+
+        class _MaskFreeBackend:
+            supports_paged_kv = False
+            supports_piecewise_spans = declare_fallback
+
+            @staticmethod
+            def get_name() -> str:
+                return "SAGE_ATTN_3"
+
+            @staticmethod
+            def get_impl_cls():
+                return _SelectedImpl
+
+            @classmethod
+            def supports_attention_mask(cls, attention_spec=None) -> bool:
+                return declare_fallback
+
+            if declare_fallback:
+
+                @classmethod
+                def get_mask_fallback_backend(cls, attention_spec=None):
+                    return "TORCH_SDPA"
+
+        monkeypatch.setattr(layer_mod, "get_attn_backend_for_role", lambda *args, **kwargs: (_MaskFreeBackend, None))
+        # TORCH_SDPA resolves through the real registry to SDPABackend; its implementation is the stub.
+        monkeypatch.setattr(layer_mod.SDPABackend, "get_impl_cls", staticmethod(lambda: _FallbackImpl))
+        monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kwargs: object())
+        monkeypatch.setattr(layer_mod, "is_forward_context_available", lambda: False)
+        od_config = SimpleNamespace(
+            diffusion_attention_config=AttentionConfig(),
+            diffusion_kv_mode=layer_mod.DiffusionKVCacheMode.DENSE_LEGACY,
+            parallel_config=SimpleNamespace(ring_degree=1),
+            diffusion_kv_cache_dtype=None,
+            diffusion_kv_cache_skip_step_indices=None,
+            diffusion_kv_cache_skip_layer_indices=None,
+        )
+        with set_current_diffusion_config(od_config):
+            attention = Attention(num_heads=2, head_size=8, causal=False, softmax_scale=8**-0.5)
+        return attention, calls
+
+    def test_masked_and_piecewise_calls_go_to_the_declared_fallback(self, monkeypatch):
+        attention, calls = self._make_attention(monkeypatch, declare_fallback=True)
+        assert attention.mask_fallback is not None
+        q = torch.zeros(1, 4, 2, 8)
+        piecewise = AttentionMetadata(full_attn_spans=[[(1, 4)]])
+        padding = AttentionMetadata(attn_mask=torch.tensor([[True, True, True, False]]))
+        unmasked = AttentionMetadata(extra={"cached_prefix_kv": True})
+
+        attention._run_local_attention(q, q, q, piecewise)
+        attention._run_local_attention(q, q, q, padding)
+        attention._run_local_attention(q, q, q, unmasked)
+        attention._run_local_attention(q, q, q, None)
+
+        assert calls == [("fallback", piecewise), ("fallback", padding), ("selected", unmasked), ("selected", None)]
+
+    def test_backend_without_a_fallback_still_rejects_masks(self, monkeypatch):
+        attention, calls = self._make_attention(monkeypatch, declare_fallback=False)
+        assert attention.mask_fallback is None
+        q = torch.zeros(1, 4, 2, 8)
+
+        with pytest.raises(ValueError, match="does not support attn_mask"):
+            attention._run_local_attention(
+                q, q, q, AttentionMetadata(attn_mask=torch.tensor([[True, True, True, False]]))
+            )
+        assert calls == []

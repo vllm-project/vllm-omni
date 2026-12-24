@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Settled-frame and codec-input kernels equal the torch indexing they replace."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -9,6 +11,52 @@ from tests.helpers.device import DEVICE_MODULE, DEVICE_TYPE
 from tests.helpers.mark import hardware_test
 
 pytestmark = pytest.mark.core_model
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+def test_settled_decode_reuses_startup_kernel(monkeypatch):
+    from vllm_omni.worker_v2.model_states.eager_mtp_kernels import _settled_kernel
+    from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
+
+    launches = []
+    run = _settled_kernel.run
+
+    def record_launch(*args, **kwargs):
+        kernel = run(*args, **kwargs)
+        launches.append(kernel)
+        return kernel
+
+    monkeypatch.setattr(_settled_kernel, "run", record_launch)
+    device = torch.device(DEVICE_TYPE, 0)
+    model = SimpleNamespace(
+        has_talker_mtp=True,
+        mtp=lambda: None,
+        mtp_output_key="audio",
+    )
+    model.eager_settled_text_step = lambda: model.pad
+    owner = SimpleNamespace(
+        model=model,
+        device=device,
+        dtype=torch.bfloat16,
+        _embed_dim=1024,
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
+        vllm_config=SimpleNamespace(compilation_config=None),
+    )
+    MTPState(owner)
+    assert not launches
+
+    model.eager_decode_settled = lambda info: True
+    state = MTPState(owner)
+    (warmed,) = launches
+    assert warmed is not None
+    assert not state.ready and state.settled is None
+
+    model.pad = torch.ones((1, owner._embed_dim), device=device, dtype=owner.dtype)
+    state.ready.update({0: "a", 1: "b"})
+    output = torch.empty_like(state.embeds)
+    state._apply_settled_frames([(0, 0, 0, "a"), (1, 1, 1, "b")], output)
+    assert len(launches) == 2 and launches[1] is warmed
+    torch.testing.assert_close(output, model.pad.expand_as(output))
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
@@ -243,7 +291,7 @@ def test_batched_history_recording_preserves_ragged_reordered_requests():
         torch.testing.assert_close(history.embeds[: history.length], want, rtol=0, atol=0)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_eager_mtp_kernels_compile_once_for_every_batch_size(monkeypatch):
     # Batches of one or of a multiple of 16 rows, and a first_audio view that
     # starts n bytes into a shared buffer, must reuse the kernels compiled for
