@@ -546,7 +546,6 @@ def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
         assert step is not None
         container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
         env = {item["name"]: item for item in container["env"]}
-        commands = step["commands"]
         if name.startswith("b200_"):
             assert "VLLM_CI_HF_TOKEN" not in env
             assert env["HF_TOKEN"]["valueFrom"]["secretKeyRef"] == {
@@ -557,9 +556,8 @@ def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
         else:
             assert "VLLM_CI_HF_TOKEN" in env
             assert "HF_TOKEN" not in env
-            assert commands[0] == CUDA_HF_TOKEN_EXPORT
-            commands = commands[1:]
-        assert commands == [
+        assert step["commands"][0] == CUDA_HF_TOKEN_EXPORT
+        assert step["commands"][1:] == [
             ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
             "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
             "pytest -sv tests/example",
