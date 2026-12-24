@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CPU checks for the action shape advertised by π0 deployments."""
+"""CPU checks for the OpenPI handshake advertised by π0 deployments."""
 
 import pytest
+from omegaconf import OmegaConf
 
 from vllm_omni.diffusion.models.pi.pi0.config import Pi0Config
 
@@ -18,9 +19,12 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
         {"action_horizon": 8},
         {"action_dim": 14},
         {"action_horizon": 8, "action_dim": 14},
+        {"action_horizon": None, "action_dim": None, "image_resolution": None, "max_cameras": None},
+        {"image_resolution": [224, 224], "max_cameras": 3},
+        {"image_resolution": (224, 224)},
     ],
 )
-def test_pi0_optional_action_shape(policy):
+def test_pi0_optional_handshake_fields(policy):
     raw = {"chunk_size": 8, "max_action_dim": 14, "policy_server_config": policy}
     config = Pi0Config.from_model_config(raw)
     assert (config.chunk_size, config.max_action_dim) == (8, 14)
@@ -34,8 +38,31 @@ def test_pi0_optional_action_shape(policy):
         ({}, {"action_dim": 14}, r"action_dim=14.*max_action_dim=32"),
         ({"chunk_size": 8}, {"action_horizon": 50}, r"action_horizon=50.*chunk_size=8"),
         ({"max_action_dim": 14}, {"action_dim": 32}, r"action_dim=32.*max_action_dim=14"),
+        ({"max_cameras": 2}, {"max_cameras": 3}, r"max_cameras=3.*max_cameras=2"),
+        (
+            {"image_resolution": [256, 256]},
+            {"image_resolution": [224, 224]},
+            r"image_resolution=\[224, 224\].*image_resolution=\[256, 256\]",
+        ),
+        ({}, {"image_resolution": 224}, r"policy_server_config\.image_resolution=224"),
     ],
 )
-def test_pi0_rejects_mismatched_action_shape(overrides, policy, error):
+def test_pi0_rejects_mismatched_handshake_fields(overrides, policy, error):
     with pytest.raises(ValueError, match=error):
         Pi0Config.from_model_config({**overrides, "policy_server_config": policy})
+
+
+def test_pi0_omegaconf_handshake():
+    raw = OmegaConf.create(
+        {
+            "chunk_size": 8,
+            "image_resolution": [256, 256],
+            "max_cameras": 2,
+            "policy_server_config": {"action_horizon": 8, "image_resolution": [256, 256], "max_cameras": 2},
+        }
+    )
+    config = Pi0Config.from_model_config(dict(raw))
+    assert config.image_resolution == (256, 256)
+    raw.policy_server_config.action_horizon = 50
+    with pytest.raises(ValueError, match=r"action_horizon=50.*chunk_size=8"):
+        Pi0Config.from_model_config(dict(raw))
