@@ -28,6 +28,15 @@ split-domain Atlas 150 host, see
 [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md). This page remains the
 Atlas 800I A2 / A3 route.
 
+## Resident W8A8 sequence parallelism on A3
+
+On Ascend910_9392, MiniMax-H3 enables pre-QKV INT8 input exchange by default
+for single video requests with 4,096–37,760 packed tokens, a resident W8A8 DiT,
+eager dense attention and strict Ulysses (TP1/SP2, TP1/SP4 or TP2/SP2).
+Layerwise text encoder offload is supported.
+
+To disable it, set `--additional-config '{"minimax_h3_sp_input_exchange":false}'`.
+
 ## Prerequisites
 
 ### Checkpoint

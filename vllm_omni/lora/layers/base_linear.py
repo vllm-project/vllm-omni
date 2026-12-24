@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import vllm.envs as envs
 from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
@@ -26,6 +28,8 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
 
     lora_a_stacked: tuple[torch.Tensor, ...]
     lora_b_stacked: tuple[torch.Tensor, ...]
+
+    _omni_lora_expand: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], None] | None = None
 
     # Mask saved while the adapter is suspended; None means "not suspended".
     _diffusion_lora_suspended_slices: tuple[bool, ...] | None = None
@@ -60,6 +64,7 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
         modules = object.__getattribute__(self, "_modules")
         base_layer = modules.get("base_layer") or object.__getattribute__(self, "__dict__").get("base_layer")
         object.__setattr__(self, "_diffusion_base_layer_ref", base_layer)
+        self._omni_lora_expand = vars(base_layer).get("_omni_lora_expand") if base_layer is not None else None
         n_slices = getattr(self, "n_slices", 1)
         self._diffusion_lora_active_slices = (False,) * int(n_slices)
         self._diffusion_lora_suspended_slices = None
@@ -209,6 +214,8 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
                         addmm_out_batch_invariant(y_slice, buffer, B.t(), out=y_slice)
                     else:
                         addmm_out_batch_invariant(y_slice, buffer, B.t(), alpha=epilogue_scale, out=y_slice)
+                elif epilogue_scale is None and self._omni_lora_expand is not None:
+                    self._omni_lora_expand(y_slice, buffer, B)
                 elif epilogue_scale is None:
                     torch.addmm(y_slice, buffer, B.t(), out=y_slice)
                 else:
