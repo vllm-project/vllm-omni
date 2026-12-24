@@ -43,7 +43,7 @@ Pass these options through `--additional-config`:
 | `npu_deterministic` | `true` | Enable deterministic PyTorch algorithms during each forward; restore caller settings afterward. |
 | `npu_disable_internal_format` | `false` | Disable NPU internal formats even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
 | `npu_disable_jit_compile` | `false` | Disable NPU JIT compilation even with VAE graphs off, for matched integration controls. Scoped to forward, including the DiT. |
-| `npu_vae_tile_graph` | `true` | Replay VAE tile kernels using NPU graphs. Set false for native VAE execution. |
+| `npu_vae_tile_graph` | `true` | Replay VAE tile kernels using NPU graphs. Set false to disable replay. |
 | `npu_vae_tile_streams` | `1` | Independent decoder graph streams, from 1 to 8. |
 | `npu_vae_tile_batch` | `1` | Decode tiles in batches of 1, 2, 4, 8, 16 or 32. |
 | `npu_vae_encoder_precision` | `fp32` | Encoder graph autocast: `fp16` or `bf16`; `fp32` retains the native encoder. |
@@ -54,11 +54,25 @@ Decoder batching and multiple decoder streams cannot be enabled together.
 `npu_vae_tile_streams=4` selects single-tile multi-stream decoding. Explicitly requesting both a batch
 greater than one and multiple streams is an error. Explicitly requesting a larger FP32 encoder batch
 is an error.
-Single-tile graph replay retains the eager kernels. Tile batching and reduced
+Single-tile graph replay retains the eager kernels. Graph tile batching and reduced
 encoder precision are **approximate and opt-in**: outputs can differ
 from the previous native VAE defaults. Validate final images for your workload,
 including editing references. Component parity
 alone is insufficient to establish final-image quality.
+
+For eager serving, append these options to group up to 32 tiles per decoder call:
+
+```bash
+--enforce-eager --additional-config '{"npu_vae_tile_batch":32}'
+```
+
+Eager batching keeps linear projections at single-tile shape to avoid BF16
+rounding changes when the matrix shape changes. The remaining operations
+process matching tiles together. The encoder stays in its native precision.
+Use one decoder stream and allow extra memory for the batch. Check image
+agreement on your workload. Set the batch to 1 to restore single-tile eager
+execution. Disabling graph decode alone or falling back after graph admission
+fails does not enable eager batching.
 
 To use four decoder streams with the native FP32 encoder:
 

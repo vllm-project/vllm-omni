@@ -195,6 +195,70 @@ class _NpuTensor(torch.Tensor):
         return SimpleNamespace(type="npu")
 
 
+def test_eager_tile_batches_keep_projection_shapes_and_tile_order(monkeypatch):
+    model = _model()
+    vae = model.vae
+    config = _config(npu_vae_tile_batch=4)
+    config.enforce_eager = True
+    monkeypatch.setattr(adapter, "NPUExactGraphRunner", None)
+    calls = []
+    projection = vae.decoder.forward
+
+    def record(x):
+        calls.append(x.shape)
+        return projection(x)
+
+    monkeypatch.setattr(vae.decoder, "forward", record)
+    original_prepare = vae.prepare_decoder_weights
+    original_encoder = vae._encode_moments
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    original_forward = model.forward
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.forward is original_forward
+    assert vae.prepare_decoder_weights == original_prepare
+    assert vae._encode_moments == original_encoder
+
+    tiles = [torch.full((1, 3, 2), float(i)).as_subclass(_NpuTensor) for i in range(10)]
+    decode = vae._decode_tile
+    assert decode.map([]) == []
+    results = decode.map(tiles)
+    assert vae.decode_batches == [4, 4, 2]
+    assert all(torch.equal(out, tile * 2) for out, tile in zip(results, tiles, strict=True))
+    packed = torch.cat(tiles[:4])
+    assert torch.equal(vae.decoder(packed), torch.cat([projection(tile) for tile in tiles[:4]]))
+    assert calls == [(1, 3, 2)] * 4
+
+    # A non-NPU input, mixed tile shapes and pre-batched inputs use the native path.
+    decode.map([torch.ones(1, 2)] * 2)
+    decode.map([tiles[0], tiles[1][:, :1]])
+    decode.map([packed, tiles[1]])
+    assert vae.decode_batches[3:] == [1, 1, 1, 1, 4, 1]
+    config.additional_config["npu_vae_tile_batch"] = 8
+    with pytest.raises(ValueError, match="new pipeline"):
+        adapter.apply_minimax_h3_image_graphs(model, config)
+
+
+@pytest.mark.parametrize("batch,streams", [(True, 1), (3, 1), (4, 2)])
+def test_invalid_eager_batch_rejected_before_install(batch, streams):
+    model = _model()
+    config = _config(npu_vae_tile_batch=batch, npu_vae_tile_streams=streams)
+    config.enforce_eager = True
+    original_forward = model.forward
+    original_decoder = model.vae._decode_tile
+    with pytest.raises(ValueError, match="npu_vae_tile_batch|multiple streams"):
+        adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.forward == original_forward
+    assert model.vae._decode_tile == original_decoder
+
+
+def test_implicit_graph_fallback_does_not_enable_eager_batching(monkeypatch):
+    model = _model()
+    monkeypatch.setattr(adapter.NPUExactGraphRunner, "is_supported", staticmethod(lambda: False))
+    original_decoder = model.vae._decode_tile
+    adapter.apply_minimax_h3_image_graphs(model, _config(npu_vae_tile_batch=4))
+    assert model.vae._decode_tile == original_decoder
+
+
 @pytest.fixture
 def graph_runtime(monkeypatch, mocker):
     class Runner:

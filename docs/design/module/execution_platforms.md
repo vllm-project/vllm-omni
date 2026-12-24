@@ -102,10 +102,14 @@ checks enable later replay. See the [Ascend deployment recipe](gh-file:recipes/O
 ## MiniMax H3 image NPU adapter
 
 The NPU model-patch hook defaults the image pipeline to single-tile VAE decoder
-graphs and the native FP32 encoder. Reduced encoder precision and tile batching
-are approximate and require explicit configuration. Multiple decoder streams
-remain an alternative to batching. Graph disable/eager overrides retain native
-VAE execution, and explicit batching/stream or FP32/batching conflicts are rejected.
+graphs and the native FP32 encoder. Reduced encoder precision and graph tile
+batching are approximate and require explicit configuration. Multiple decoder
+streams remain an alternative to batching. With `--enforce-eager`, an explicit
+`npu_vae_tile_batch` above one groups matching decoder tiles without graphs.
+The NPU adapter keeps each decoder linear projection at single-tile shape to
+avoid BF16 rounding changes from larger matrix multiplications. Graph disable
+alone retains native VAE execution. Batching conflicts with multiple decoder
+streams, and graph encoder batching requires reduced precision.
 Implicit graphs fall back to native VAE execution with a warning when NPUGraph
 APIs are unavailable, `TASK_QUEUE_ENABLE=2`, or `ASCEND_LAUNCH_BLOCKING=1`.
 Explicit graph enablement rejects these conditions before installing wrappers.

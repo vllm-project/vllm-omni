@@ -24,6 +24,19 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _preserve_tile_linear_shape(linear: nn.Linear) -> None:
+    """Keep the decoder's GEMM shapes stable across full and partial tile batches."""
+    original = linear.forward
+
+    def forward(module: nn.Linear, input: torch.Tensor) -> torch.Tensor:
+        if input.device.type != "npu" or input.ndim != 3 or input.shape[0] <= 1:
+            return original(input)
+        # Flattening tiles into the GEMM row dimension can change BF16 rounding.
+        return torch.cat([original(tile) for tile in input.split(1, dim=0)], dim=0)
+
+    linear.forward = MethodType(forward, linear)
+
+
 def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
     """Validate H3 graph admission and install forward-scoped runtime controls.
 
@@ -75,12 +88,24 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             raise ValueError("npu_vae_encoder_batch must be 1, 2, 4, 8, or 16")
         if encoder_batch > 1 and encoder_precision == "fp32":
             raise ValueError("Batched VAE encoder currently requires reduced precision")
-        if type(stream_count) is not int or not 1 <= stream_count <= 8:
-            raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
+    if enabled or od_config.enforce_eager:
         if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32):
             raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, or 32")
+    # A failed graph admission must still fall back to native single-tile execution.
+    eager_batch = od_config.enforce_eager and batch_size > 1
+    if enabled or eager_batch:
+        if type(stream_count) is not int or not 1 <= stream_count <= 8:
+            raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
         if batch_size > 1 and stream_count > 1:
             raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
+    vae = model.vae
+    installed_batch = getattr(vae, "_h3_npu_eager_tile_batch", None)
+    if installed_batch is not None:
+        if not eager_batch or installed_batch != batch_size:
+            raise ValueError("Changing eager VAE tile batching requires a new pipeline")
+        return
+    if eager_batch and getattr(vae, "_h3_npu_tile_graph_installed", False):
+        raise ValueError("Switching from graph to eager VAE tile batching requires a new pipeline")
 
     if deterministic or enabled or disable_internal_format or disable_jit_compile:
         original_forward = model.forward
@@ -101,12 +126,11 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                     return original_forward(request)
 
         model.forward = MethodType(runtime_forward, model)
-    if not enabled:
+    if not enabled and not eager_batch:
         return
-    vae = model.vae
     if getattr(vae, "_h3_npu_tile_graph_installed", False):
         return
-    if encoder_precision != "fp32":
+    if enabled and encoder_precision != "fp32":
         encoder_dtype = torch.float16 if encoder_precision == "fp16" else torch.bfloat16
         encoder_runner = None
         encoder_signature = None
@@ -166,7 +190,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
 
     def decode_tile(module, z):
         nonlocal runner
-        if z.device.type != "npu":
+        if not enabled or z.device.type != "npu":
             return original_tile(z)
         if runner is None:
             runner = NPUExactGraphRunner(
@@ -185,7 +209,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if batch_size > 1:
             if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
                 return [original_tile(tile) for tile in tiles]
-            if runner is None:
+            if enabled and runner is None:
                 runner = NPUExactGraphRunner(
                     max_graphs=8,
                     component_name="MiniMax H3 batched VAE tiles",
@@ -194,7 +218,10 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             outputs = []
             for start in range(0, len(tiles), batch_size):
                 packed = torch.cat(tiles[start : start + batch_size], dim=0)
-                decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
+                if eager_batch:
+                    decoded = original_tile(packed)
+                else:
+                    decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
                 outputs.extend(decoded.split(1, dim=0))
             return outputs
         if streams_runner is None:
@@ -204,9 +231,16 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
 
     if stream_count > 1 or batch_size > 1:
         setattr(decode_tile, "map", map_tiles)
-    vae.prepare_decoder_weights = MethodType(prepare, vae)
     vae._decode_tile = MethodType(decode_tile, vae)
-    vae._h3_npu_tile_graph_installed = True
+    if eager_batch:
+        for layer in vae.decoder.modules():
+            if isinstance(layer, nn.Linear):
+                _preserve_tile_linear_shape(layer)
+        vae._h3_npu_eager_tile_batch = batch_size
+        logger.info("MiniMax H3 image eager VAE tile batch size: %d (single-tile linears)", batch_size)
+    else:
+        vae.prepare_decoder_weights = MethodType(prepare, vae)
+        vae._h3_npu_tile_graph_installed = True
 
 
 class _NPUTileGraphs:
