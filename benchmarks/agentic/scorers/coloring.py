@@ -98,7 +98,11 @@ def score_coloring_page(
     complexity: str = "medium",
     thresholds: ColoringThresholds | None = None,
 ) -> ColoringScore:
-    """Score one image. ``target_aspect`` is width / height as requested."""
+    """Score one image. ``target_aspect`` is width / height as requested.
+
+    Keyword-only and free of ``Instance`` so it can be exercised from a drawn
+    image in a unit test; ``score()`` below adapts it for the runner.
+    """
     t = thresholds or ColoringThresholds()
     rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
     h, w = rgb.shape[:2]
@@ -130,4 +134,13 @@ def score_coloring_page(
         closed_regions=regions,
         aspect_error=round(aspect_error, 4),
         checks=checks,
+    )
+
+
+def score(image: Image.Image, instance) -> ColoringScore:
+    """Registry entry point: the signature every scorer presents to the runner."""
+    return score_coloring_page(
+        image,
+        target_aspect=instance.target_aspect,
+        complexity=instance.meta.get("complexity", "medium"),
     )

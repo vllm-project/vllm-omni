@@ -13,8 +13,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from benchmarks.agentic.bench import image_digest, prompt_sensitivity, summarize  # noqa: E402
+from benchmarks.agentic.bench import breakdowns, image_digest, prompt_sensitivity, summarize  # noqa: E402
 from benchmarks.agentic.instances import PAGE_FORMATS, coloring_page_instances  # noqa: E402
+from benchmarks.agentic.scorers import coloring  # noqa: E402
 from benchmarks.agentic.scorers.coloring import score_coloring_page  # noqa: E402
 
 W, H = 896, 1152
@@ -129,6 +130,18 @@ def test_instances_are_deterministic_and_agent_shaped():
         assert abs(inst.width / inst.height - inst.target_aspect) / inst.target_aspect <= 0.03
     assert {i.meta["audience"] for i in a} == {"toddler", "kids", "adult"}
     assert {i.meta["format"] for i in a} == set(PAGE_FORMATS)
+    # Category-specific knobs live in meta, so Instance stays general.
+    assert {i.meta["complexity"] for i in a} == {"simple", "medium", "detailed"}
+    assert not hasattr(a[0], "complexity")
+
+
+def test_registry_scorer_reads_everything_from_the_instance():
+    inst = coloring_page_instances(n=3, seed=0)[0]
+    img, _ = line_art(size=(inst.width, inst.height))
+    s = coloring.score(img, inst)
+    assert s.checks["aspect_ratio"]  # it picked up target_aspect
+    # and the complexity bar, from meta rather than a field
+    assert s.closed_regions >= 1
 
 
 def test_digest_groups_lookalikes_and_separates_different_images():
@@ -188,13 +201,43 @@ def test_summarize_goodput_and_cost():
             "score": {"checks": {"no_color": False, "aspect_ratio": True}},
             "meta": {"audience": "adult", "format": "square"},
         },
-        {"id": "c", "subtype": "coloring_page", "ok": False, "latency_s": 1.0, "passed": False, "error": "500"},
+        {
+            "id": "c",
+            "subtype": "coloring_page",
+            "ok": True,
+            "latency_s": 5.0,
+            "passed": True,
+            "score": {"checks": {"no_color": True, "aspect_ratio": True}},
+            "meta": {"audience": "adult", "format": "square"},
+        },
+        {"id": "d", "subtype": "coloring_page", "ok": False, "latency_s": 1.0, "passed": False, "error": "500"},
     ]
     s = summarize(results, wall_s=3600.0, args=Args)
     sub = s["subtypes"]["coloring_page"]
-    assert sub["pass_rate"] == pytest.approx(1 / 3, abs=1e-3)
+    assert sub["pass_rate"] == pytest.approx(2 / 4, abs=1e-3)
     assert sub["request_errors"] == 1
-    assert sub["check_rates"] == {"aspect_ratio": 1.0, "no_color": 0.5}
-    assert sub["pass_rate_by"]["audience"] == {"adult": 0.0, "kids": 1.0}
-    assert s["goodput_images_per_hour"] == 1.0
-    assert s["cost_per_acceptable_image_usd"] == 2.0
+    assert sub["check_rates"] == {"aspect_ratio": 1.0, "no_color": pytest.approx(2 / 3, abs=1e-3)}
+    assert sub["pass_rate_by"]["audience"] == {"adult": 0.5, "kids": 1.0}
+    # A single value across every row is not a split worth reporting.
+    assert "format" not in sub["pass_rate_by"]
+    assert s["goodput_images_per_hour"] == 2.0
+    assert s["cost_per_acceptable_image_usd"] == 1.0
+
+
+def test_breakdowns_follow_the_instances_not_a_hardcoded_list():
+    # A category with entirely different meta keys gets its own breakdowns,
+    # with nothing in bench.py naming them.
+    rows = [
+        {"passed": True, "meta": {"paper": "matte", "ref": "a-001"}},
+        {"passed": False, "meta": {"paper": "gloss", "ref": "a-002"}},
+        {"passed": True, "meta": {"paper": "gloss", "ref": "a-003"}},
+    ]
+    b = breakdowns(rows)
+    assert b["paper"] == {"gloss": 0.5, "matte": 1.0}
+    # A key whose every value is distinct is an identifier, not a dimension.
+    assert "ref" not in b
+
+
+def test_breakdowns_ignore_non_string_meta():
+    rows = [{"passed": True, "meta": {"size": 1024, "tag": "x"}}, {"passed": False, "meta": {"size": 512, "tag": "y"}}]
+    assert "size" not in breakdowns(rows)

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import statistics
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,13 +28,12 @@ from PIL import Image
 
 from benchmarks.accuracy.common import VllmOmniImageClient, ensure_dir, save_image, write_json
 from benchmarks.agentic.instances import SUBTYPES, Instance
-from benchmarks.agentic.scorers.coloring import score_coloring_page
+from benchmarks.agentic.scorers import coloring
 
-SCORERS = {
-    "coloring_page": lambda img, inst: score_coloring_page(
-        img, target_aspect=inst.target_aspect, complexity=inst.complexity
-    ),
-}
+# category -> (image, Instance) -> a score exposing .passed, .checks and the
+# measurements behind them. Adding a category is one module plus one entry here
+# and one in SUBTYPES; nothing else in this file names a category.
+SCORERS = {"coloring_page": coloring.score}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -141,6 +139,30 @@ def prompt_sensitivity(ok_results: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def breakdowns(ok: list[dict[str, Any]], max_values: int = 8) -> dict[str, dict[str, float]]:
+    """Pass rate split by each dimension the instances actually carry.
+
+    Read from ``meta`` rather than named here, so a new category gets its own
+    breakdowns for free and none of them has to be a field on ``Instance``. A
+    key needs at least two values to be a split at all, and at least one value
+    has to repeat: a key with a distinct value on every row identifies the row
+    rather than grouping it, which is how an id in ``meta`` stays out of the
+    report.
+    """
+    out: dict[str, dict[str, float]] = {}
+    keys = {k for r in ok for k, v in r["meta"].items() if isinstance(v, str)}
+    for key in sorted(keys):
+        rows = [r for r in ok if isinstance(r["meta"].get(key), str)]
+        values = sorted({r["meta"][key] for r in rows})
+        if not 2 <= len(values) <= min(max_values, len(rows) - 1):
+            continue
+        out[key] = {
+            v: round(sum(r["passed"] for r in rows if r["meta"][key] == v) / sum(r["meta"][key] == v for r in rows), 4)
+            for v in values
+        }
+    return out
+
+
 def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Namespace) -> dict[str, Any]:
     by_sub: dict[str, Any] = {}
     for sub in sorted({r["subtype"] for r in results}):
@@ -156,19 +178,7 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
             "pass_rate": round(passed / len(rs), 4),
             "prompt_sensitivity": prompt_sensitivity(ok),
             "check_rates": {k: round(v / max(len(ok), 1), 4) for k, v in sorted(checks.items())},
-            "pass_rate_by": {
-                key: {
-                    val: round(
-                        sum(r["passed"] for r in ok if r["meta"][key] == val)
-                        / max(sum(r["meta"][key] == val for r in ok), 1),
-                        4,
-                    )
-                    for val in sorted({r["meta"][key] for r in ok})
-                }
-                for key in ("audience", "format")
-            }
-            if ok
-            else {},
+            "pass_rate_by": breakdowns(ok),
         }
     lat = [r["latency_s"] for r in results if r["ok"]]
     passed = sum(r["passed"] for r in results)
@@ -185,7 +195,7 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
             "p50": pctl(lat, 0.5),
             "p90": pctl(lat, 0.9),
             "p99": pctl(lat, 0.99),
-            "mean": round(statistics.mean(lat), 2) if lat else None,
+            "mean": round(float(np.mean(lat)), 2) if lat else None,
         },
         "wall_s": round(wall_s, 1),
         "goodput_images_per_hour": round(passed / hours, 1) if hours else None,

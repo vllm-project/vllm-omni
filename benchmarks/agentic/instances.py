@@ -89,14 +89,21 @@ AUDIENCE_LABELS = {"toddler": "toddlers (ages 2-4)", "kids": "children (ages 5-9
 
 @dataclass
 class Instance:
+    """One image request, and everything needed to score what comes back.
+
+    Only fields every category needs are named here; anything one category
+    cares about goes in ``meta``, which the scorer reads and the report groups
+    by. ``target_aspect`` is separate from ``width``/``height`` on purpose: a
+    model serves sizes that are multiples of 64, a request asks for a page
+    format, and the check has to be against what was asked for.
+    """
+
     id: str
     subtype: str
-    mode: str
     prompt: str
     width: int
     height: int
     target_aspect: float
-    complexity: str
     meta: dict
 
     def to_dict(self) -> dict:
@@ -127,13 +134,11 @@ def coloring_page_instances(n: int = 100, seed: int = 0) -> list[Instance]:
             Instance(
                 id=f"coloring_page-{i:03d}",
                 subtype="coloring_page",
-                mode="generate",
                 prompt=prompt,
                 width=f["size"][0],
                 height=f["size"][1],
                 target_aspect=f["aspect"],
-                complexity=a["complexity"],
-                meta={"category": cat, "audience": audience, "format": fmt},
+                meta={"subject": cat, "audience": audience, "format": fmt, "complexity": a["complexity"]},
             )
         )
     return out
