@@ -5,12 +5,13 @@ import pytest
 import torch
 from vllm.platforms import current_platform
 
+from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.models.lance import wan_vae
 from vllm_omni.diffusion.models.lance.vae_output import write_unpatchified
 
 pytestmark = [
     pytest.mark.core_model,
-    pytest.mark.cuda,
+    *hardware_marks(res={"cuda": "L4"}, num_cards=1),
     pytest.mark.diffusion,
     pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required"),
 ]
@@ -34,13 +35,14 @@ def test_chunk_writes_match_unpatchify_and_clamp(dtype):
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize(("latent_frames", "clamp"), [(1, False), (3, True)])
-def test_decode_writes_all_frames_and_clears_cache(monkeypatch, latent_frames, clamp):
+@pytest.mark.parametrize(
+    ("latent_frames", "clamp", "flags"),
+    [(1, False, (True, True)), (3, True, (True, True)), (3, False, (True, True, True))],
+)
+def test_decode_writes_all_frames_and_clears_cache(monkeypatch, latent_frames, clamp, flags):
     # Use the real decoder with small channels. No weights or model download is needed.
     model = (
-        wan_vae.WanVAE_(
-            dim=4, dec_dim=4, z_dim=2, dim_mult=(1, 1, 1), num_res_blocks=0, temperal_downsample=(True, True)
-        )
+        wan_vae.WanVAE_(dim=4, dec_dim=4, z_dim=2, dim_mult=(1, 1, 1), num_res_blocks=0, temperal_downsample=flags)
         .to("cuda")
         .eval()
     )
@@ -58,6 +60,14 @@ def test_decode_writes_all_frames_and_clears_cache(monkeypatch, latent_frames, c
     monkeypatch.setattr(wan_vae, "can_use_fused_output", lambda _: False)
     expected = model.decode(z, [0.0, 1.0], clamp_output=clamp)
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+@torch.inference_mode()
+def test_compilation_uses_native_output(monkeypatch):
+    chunk = torch.empty(1, 12, 1, 2, 3, device="cuda")
+    assert wan_vae.can_use_fused_output(chunk)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert not wan_vae.can_use_fused_output(chunk)
 
 
 def test_grad_enabled_decode_uses_native_output(monkeypatch):

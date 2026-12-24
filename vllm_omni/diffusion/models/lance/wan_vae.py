@@ -606,7 +606,7 @@ class WanVAE_(nn.Module):
                 fused_output = can_use_fused_output(chunk)
                 if fused_output:
                     batch, channels, frames, height, width = chunk.shape
-                    temporal_factor = 2 ** sum(self.temporal_upsample[: len(self.dim_mult)])
+                    temporal_factor = 2 ** sum(self.temporal_upsample[: len(self.dim_mult) - 1])
                     total_frames = frames + (iter_ - 1) * temporal_factor
                     out = chunk.new_empty((batch, channels // 4, total_frames, height * 2, width * 2))
                 else:
