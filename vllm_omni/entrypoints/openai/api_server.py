@@ -161,8 +161,10 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
 )
 from vllm_omni.entrypoints.openai.video.generation.helpers import _parse_video_form as _parse_video_form
 from vllm_omni.entrypoints.openai.video.proxy_ingress import live_proxy_spec
-from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
+from vllm_omni.entrypoints.openpi.api_router import realtime_robot_openpi as realtime_robot_openpi
+from vllm_omni.entrypoints.openpi.api_router import router as openpi_router
 from vllm_omni.entrypoints.positronic import router as positronic_router
+from vllm_omni.entrypoints.robot.serving import RobotPolicyServing as ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.serve import weight_transfer_api
 from vllm_omni.entrypoints.serve.omni_control.api_router import (
     omni_sleep as omni_sleep,
@@ -1559,34 +1561,7 @@ async def live_sessions_websocket(websocket: WebSocket):
     await serve_live_session(websocket)
 
 
-@router.websocket("/v1/realtime/robot/openpi")
-async def realtime_robot_openpi(websocket: WebSocket):
-    """WebSocket endpoint for robot policy inference via OpenPI messages."""
-    from vllm_omni.entrypoints.openpi.connection import (
-        RobotRealtimeConnection,
-    )
-
-    serving = getattr(websocket.app.state, "openai_serving_realtime_robot", None)
-    if serving is None:
-        logger.warning(
-            "Rejecting robot OpenPI WebSocket: policy serving is disabled. "
-            "The diffusion stage must provide model_config.policy_server_config."
-        )
-        await websocket.accept()
-        await websocket.send_json(
-            {
-                "type": "error",
-                "error": "Robot policy not available",
-                "code": "unsupported",
-            }
-        )
-        await websocket.close()
-        return
-    state_args = getattr(websocket.app.state, "args", None)
-    configured_timeout = getattr(state_args, "robot_openpi_idle_timeout", 30.0)
-    idle_timeout = None if configured_timeout == 0 else configured_timeout
-    connection = RobotRealtimeConnection(websocket, serving, idle_timeout=idle_timeout)
-    await connection.handle_connection()
+router.include_router(openpi_router)
 
 
 @router.post("/v1/run", dependencies=[Depends(validate_json_request)])
