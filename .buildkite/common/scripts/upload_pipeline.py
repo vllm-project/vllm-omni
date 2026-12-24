@@ -60,7 +60,9 @@ import subprocess
 import sys
 from functools import lru_cache
 from pathlib import Path
+from time import sleep
 from typing import Any, Literal
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 try:
@@ -1004,6 +1006,29 @@ def _ready_declaration(body: str, platform: str, head: str) -> str | None:
     return None
 
 
+def _fetch_comment_page(request: Request) -> list[dict[str, Any]]:
+    retries = 0
+    while True:
+        try:
+            with urlopen(request, timeout=15) as response:
+                return json.load(response)
+        except OSError as exc:
+            if retries >= 2:
+                raise
+            delay = 2**retries
+            if isinstance(exc, HTTPError):
+                if exc.code not in (408, 429) and not 500 <= exc.code < 600:
+                    raise
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                if retry_after:
+                    if not retry_after.isdecimal() or int(retry_after) > 15:
+                        raise
+                    delay = max(delay, int(retry_after))
+            retries += 1
+            _log(f"GitHub comment lookup failed ({exc}), retry {retries}/2 in {delay}s")
+            sleep(delay)
+
+
 def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: set[str]) -> str | None:
     """Find the latest Ready declaration by an allowed GitHub user for this platform and commit."""
     if not allowed_ids:
@@ -1030,8 +1055,7 @@ def _declared_ready_jobs(platform: str, payload: dict[str, Any], allowed_ids: se
     page = 1
     while True:
         request = Request(f"{url}?per_page=100&page={page}", headers=headers)
-        with urlopen(request, timeout=15) as response:
-            comments = json.load(response)
+        comments = _fetch_comment_page(request)
         for comment in comments:
             if str((comment.get("user") or {}).get("id")) not in allowed_ids:
                 continue
@@ -1201,10 +1225,12 @@ def main() -> int:
             platform = _get_bootstrap_platform(path)
             payload = _github_webhook_payload()
             selector = _comment_job_selector(platform, payload)
-            declared = _declared_ready_jobs(platform, payload, allowed_ids)
-            if declared is None:
+            if selector:
                 rendered = _render_selected_comment_jobs(selector, path)
             else:
+                declared = _declared_ready_jobs(platform, payload, allowed_ids)
+                if declared is None:
+                    raise ValueError(f"/ci-{platform} requires a matching Ready declaration or explicit job names")
                 rendered = _render_selected_comment_jobs(declared, path, required_tier="ready")
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))

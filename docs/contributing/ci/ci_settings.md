@@ -73,17 +73,21 @@ hardware label triggered the build.
 Each uploader uses the latest declaration from a listed GitHub user for its
 own platform and the PR head SHA. Job selectors are restricted
 to the platform's Ready YAML, including selectors with the optional `ready/`
-prefix. A matching declaration takes precedence over the platform's slash command
-job selection and over the Ready label trigger. Without a matching declaration,
-the Ready label uses the normal changed-file filter, explicit job commands run
-the named jobs, and bare `/ci-cuda` and `/ci-npu` commands are rejected.
-A declaration with an invalid
-job selector fails the build. A new commit requires a declaration with its SHA.
+prefix. Slash commands naming one or more jobs run those jobs directly and skip
+the declaration lookup, even when a declaration exists. Without a matching
+declaration, the Ready label uses the normal changed-file filter and bare `/ci-cuda` and `/ci-npu` commands are rejected.
+A declaration with an invalid job selector fails the build. A new commit requires a declaration with its SHA.
 A build triggered by the Ready label combination reports the normal platform commit status,
 so the declared jobs are its merge gate. A slash comment build reports the
 comment status. When declarations are enabled, the bootstrap queue needs
 access to `api.github.com`. An optional `GITHUB_TOKEN` with permission
 to read PR comments can be supplied to avoid the anonymous rate limit.
+
+The uploader reads comments in pages of 100. It retries a failed page up to
+twice for network errors, HTTP 408, 429 and 5xx. The delays are one and two
+seconds, extended for numeric `Retry-After` values up to 15 seconds. Longer or
+non-numeric retry instructions stop the lookup. If a page cannot be read,
+the build fails without uploading a partial selection or the default pipeline.
 
 In each existing pipeline's GitHub settings, use Code trigger mode and enable
 **Build on new pull request comment** with **contains** matching. Set the CUDA
