@@ -1341,7 +1341,7 @@ async def test_realtime_route_defaults_to_configured_duplex_handler(
     calls: list[str] = []
 
     class _DuplexHandler:
-        async def handle_realtime_session(self, _websocket) -> None:
+        async def handle_websocket(self, _websocket) -> None:
             calls.append("duplex")
 
     class _TurnBasedHandler:
@@ -1378,7 +1378,7 @@ def test_multi_api_duplex_reconnect_rejected_on_each_worker(
     path: str, replica_policy: str, resume_supported: bool | None, reason: str
 ) -> None:
     class SessionHandler:
-        async def handle_realtime_session(self, _websocket) -> None:
+        async def handle_websocket(self, _websocket) -> None:
             pytest.fail("Multi-API requests must not access process-local sessions")
 
     class PendingWarmup:
@@ -1410,7 +1410,7 @@ def test_multi_api_duplex_reconnect_rejected_on_each_worker(
 @pytest.mark.parametrize("path", ["/v1/realtime", "/v1/realtime?duplex=1"])
 def test_multi_api_duplex_nonresumable_least_sessions_reaches_each_worker(path: str) -> None:
     class SessionHandler:
-        async def handle_realtime_session(self, websocket) -> None:
+        async def handle_websocket(self, websocket) -> None:
             await websocket.accept()
             await websocket.send_json({"type": "session.created"})
             await websocket.close()
@@ -1461,9 +1461,9 @@ async def test_multi_api_nonduplex_realtime_bypasses_duplex_guard(monkeypatch, d
         fail: Callable[[str], NoReturn] = pytest.fail
         fail("Non-duplex requests must not use the duplex topology guard")
 
-    from vllm_omni.entrypoints.openai.realtime import api_router
+    from vllm_omni.entrypoints.openai.realtime import serving as realtime_serving
 
-    monkeypatch.setattr(api_router, "_reject_multi_api_duplex", unexpected_guard)
+    monkeypatch.setattr(realtime_serving, "_reject_multi_api_duplex", unexpected_guard)
     websocket = SimpleNamespace(
         app=SimpleNamespace(
             state=SimpleNamespace(
@@ -1485,7 +1485,7 @@ def test_single_api_duplex_session_still_reaches_handler(
     path: str, replica_policy: str, resume_supported: bool
 ) -> None:
     class SessionHandler:
-        async def handle_realtime_session(self, websocket) -> None:
+        async def handle_websocket(self, websocket) -> None:
             await websocket.accept()
             await websocket.send_json({"type": "session.created"})
             await websocket.close()

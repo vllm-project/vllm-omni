@@ -463,7 +463,7 @@ class _RecordingHandler:
     def __init__(self) -> None:
         self.queries: list[dict[str, str]] = []
 
-    async def handle_realtime_session(self, websocket) -> None:
+    async def handle_websocket(self, websocket) -> None:
         await websocket.accept()
         self.queries.append(dict(websocket.query_params))
         await websocket.send_json({"type": "session.created", "session": {"id": "duplex-test"}})

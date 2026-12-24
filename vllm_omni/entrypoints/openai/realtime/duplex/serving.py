@@ -181,7 +181,7 @@ class OmniDuplexSessionHandler:
     # Entry point                                                         #
     # ------------------------------------------------------------------ #
 
-    async def handle_realtime_session(self, websocket: WebSocket) -> None:
+    async def handle_websocket(self, websocket: WebSocket) -> None:
         await websocket.accept()
         # Complete the transport handshake before holding session admission;
         # cold warmup can exceed the client's WebSocket opening timeout.
@@ -232,6 +232,8 @@ class OmniDuplexSessionHandler:
                     await attachment.handle.close(reason="transport_error")
             with suppress(Exception):
                 await send_json(envelope.error_payload("realtime_input_failed", str(exc)))
+
+    handle_realtime_session = handle_websocket
 
     async def _receive_first_message(
         self, websocket: WebSocketTransport, envelope: RealtimeEnvelope, send_json: SendJson

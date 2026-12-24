@@ -186,7 +186,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
 from vllm_omni.entrypoints.openai.realtime.api_router import realtime_websocket as realtime_websocket
 from vllm_omni.entrypoints.openai.realtime.api_router import router as realtime_router
 from vllm_omni.entrypoints.openai.realtime.duplex.serving import OmniDuplexSessionHandler
-from vllm_omni.entrypoints.openai.realtime.turn.serving import OpenAIRealtimeHandler
+from vllm_omni.entrypoints.openai.realtime.turn.serving import TurnRealtimeHandler
 from vllm_omni.entrypoints.openai.rollout_session import (
     RolloutSessionCapacityError,
     RolloutSessionClosedError,
@@ -1153,7 +1153,7 @@ async def omni_init_app_state(
         request_logger = None
 
     base_model_paths = [BaseModelPath(name=name, model_path=args.model) for name in served_model_names]
-    state.openai_realtime_handler = OpenAIRealtimeHandler.from_engine_client(engine_client)
+    state.openai_realtime_handler = TurnRealtimeHandler.from_engine_client(engine_client)
     state.engine_client = engine_client
     state.log_stats = not args.disable_log_stats
     state.args = args
@@ -1452,7 +1452,7 @@ async def omni_init_app_state(
         default_chat_template_kwargs=default_chat_template_kwargs,
         trust_request_chat_template=args.trust_request_chat_template,
     )
-    from vllm_omni.entrypoints.openai.hy_simulmt_realtime import is_hy_simulmt_model
+    from vllm_omni.entrypoints.openai.realtime.adapters.hy_simulmt import is_hy_simulmt_model
 
     state.openai_serving_transcription = (
         OpenAIServingTranscription(
