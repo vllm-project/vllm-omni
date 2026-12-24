@@ -3,6 +3,7 @@
 
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -15,8 +16,16 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.agentic import dataset  # noqa: E402
-from benchmarks.agentic.bench import breakdowns, image_digest, prompt_sensitivity, summarize  # noqa: E402
-from benchmarks.agentic.instances import PAGE_FORMATS, coloring_page_instances  # noqa: E402
+from benchmarks.agentic.bench import (  # noqa: E402
+    breakdowns,
+    fit_to_budget,
+    image_digest,
+    main,
+    parse_budget,
+    prompt_sensitivity,
+    summarize,
+)
+from benchmarks.agentic.instances import PAGE_FORMATS, Instance, coloring_page_instances  # noqa: E402
 from benchmarks.agentic.scorers import coloring  # noqa: E402
 from benchmarks.agentic.scorers.coloring import score_coloring_page  # noqa: E402
 
@@ -283,6 +292,88 @@ def test_shape_comes_from_the_request_not_our_rounding(tmp_path):
     assert by_id["odd"].target_aspect == pytest.approx(8.5 / 11)
     assert by_id["odd"].width % 64 == 0 and by_id["odd"].height % 64 == 0
     assert (by_id["none"].width, by_id["none"].height) == (1024, 1024)
+
+
+def skewed(n_common=80, n_rare=20):
+    """A dataset like a real one: one plan dominates, another is a minority."""
+    mk = lambda i, tier: Instance(  # noqa: E731
+        id=f"{tier}-{i}",
+        subtype="coloring_page",
+        prompt="x",
+        width=1024,
+        height=1024,
+        target_aspect=1.0,
+        meta={"tier": tier},
+    )
+    return [mk(i, "eco") for i in range(n_common)] + [mk(i, "auto") for i in range(n_rare)]
+
+
+def test_sample_keeps_the_minority_stratum():
+    picked = dataset.sample(skewed(), 20, seed=0)
+    assert len(picked) == 20
+    tiers = Counter(i.meta["tier"] for i in picked)
+    # Taking the first 20 would have been all eco. Balanced sampling must not
+    # let the common plan crowd the rare one out.
+    assert tiers["auto"] >= 8, tiers
+
+
+def test_a_budget_truncated_run_is_still_balanced():
+    # The shuffle is what makes this true: a prefix of a balanced, shuffled
+    # sample is itself roughly balanced, so stopping at a deadline does not
+    # silently report one stratum.
+    picked = dataset.sample(skewed(), 40, seed=0)
+    prefix = Counter(i.meta["tier"] for i in picked[:12])
+    assert prefix["auto"] >= 3 and prefix["eco"] >= 3, prefix
+
+
+def test_sample_is_deterministic_and_bounded():
+    a = dataset.sample(skewed(), 30, seed=0)
+    b = dataset.sample(skewed(), 30, seed=0)
+    assert [i.id for i in a] == [i.id for i in b]
+    assert [i.id for i in dataset.sample(skewed(), 30, seed=1)] != [i.id for i in a]
+    everything = dataset.sample(skewed(), 999, seed=0)
+    assert len(everything) == 100  # never invents instances
+
+
+def test_budget_parsing():
+    assert parse_budget("90s") == 90
+    assert parse_budget("20m") == 1200
+    assert parse_budget("1h") == 3600
+    assert parse_budget("45") == 45  # bare number is seconds
+    assert parse_budget(None) is None
+    for bad in ("", "0m", "-5s", "soon"):
+        if bad == "":
+            assert parse_budget(bad) is None
+        else:
+            with pytest.raises(ValueError):
+                parse_budget(bad)
+
+
+def test_fit_to_budget_leaves_headroom():
+    insts = skewed()
+    # 10 images/minute for 6 minutes is 60, minus 10% headroom.
+    fitted = fit_to_budget(insts, budget_s=360, rate_per_s=10 / 60, seed=0)
+    assert len(fitted) == 54
+    # A budget bigger than the dataset takes all of it, not more.
+    assert len(fit_to_budget(insts, budget_s=36000, rate_per_s=10 / 60, seed=0)) == 100
+
+
+def test_check_dataset_reports_without_touching_an_endpoint(tmp_path, capsys):
+    p = write_jsonl(
+        tmp_path,
+        [
+            {"id": "a", "category": "coloring_page", "prompt": "x", "tier": "free"},
+            {"id": "b", "category": "coloring_page", "prompt": "y", "aspect_ratio": "3:4", "tier": "paid"},
+            {"id": "c", "category": "nope", "prompt": "z"},
+        ],
+    )
+    # base-url is deliberately unreachable: checking a dataset must not need a server.
+    code = main(["--base-url", "http://127.0.0.1:1", "--model", "m", "--dataset", str(p), "--check-dataset"])
+    assert code == 0
+    out = capsys.readouterr()
+    assert "2 requests" in out.err and "no scorer for category 'nope'" in out.err
+    assert "tier" in out.out  # the team's own field, named back to them
+    assert "ready: 2 requests" in out.out
 
 
 def test_every_ratio_gets_a_size_its_own_aspect_check_accepts():

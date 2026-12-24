@@ -32,6 +32,7 @@ score an image against the wrong contract.
 from __future__ import annotations
 
 import json
+import random
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -55,6 +56,50 @@ class Dataset:
         if self.skipped:
             out += "; skipped " + ", ".join(f"{n} {why}" for why, n in sorted(self.skipped.items()))
         return out
+
+
+def sample(instances: list[Instance], n: int, seed: int = 0) -> list[Instance]:
+    """At most ``n`` instances, balanced across the dataset's own dimensions.
+
+    Two properties, both of which a budget depends on:
+
+    * **Balanced.** Strata are the combinations of whatever string fields the
+      instances carry, so a dataset that is 80% one plan and 20% another is not
+      sampled down to only the common one. Taking the first n instead would
+      measure whatever happens to sort first.
+    * **Shuffled afterwards, deterministically.** A run that stops at a deadline
+      keeps a prefix of this order, and a prefix of a shuffled balanced sample
+      is still balanced. Without the shuffle, a truncated run would report
+      whichever stratum came first.
+
+    Same instances and seed give the same sample, so two models are compared on
+    the same requests.
+    """
+    if n >= len(instances):
+        picked = list(instances)
+    else:
+        strata: dict[tuple, list[Instance]] = {}
+        for inst in instances:
+            key = (inst.subtype, *(v for _, v in sorted(inst.meta.items()) if isinstance(v, str)))
+            strata.setdefault(key, []).append(inst)
+        rng = random.Random(seed)
+        for group in strata.values():
+            rng.shuffle(group)
+        # Round-robin, so every stratum contributes before any contributes twice.
+        picked = []
+        order = sorted(strata, key=lambda k: (-len(strata[k]), k))
+        while len(picked) < n:
+            took = False
+            for key in order:
+                if strata[key]:
+                    picked.append(strata[key].pop())
+                    took = True
+                    if len(picked) == n:
+                        break
+            if not took:
+                break
+    random.Random(seed).shuffle(picked)
+    return picked
 
 
 def load(spec: str, n: int = 100, seed: int = 0) -> Dataset:

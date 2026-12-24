@@ -53,6 +53,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--num-instances", type=int, default=100, help="Per sub-type (default 100).")
     p.add_argument("--smoke", action="store_true", help="10 instances per sub-type, for CI.")
+    p.add_argument(
+        "--budget",
+        default=None,
+        metavar="20m",
+        help="Wall-clock limit, e.g. 90s, 20m, 1h. The dataset is sampled down to what should "
+        "fit, balanced across its own dimensions with a fixed seed; whatever is still running "
+        "when the budget expires is finished and the rest is dropped. The report says how much "
+        "of the dataset was covered.",
+    )
+    p.add_argument(
+        "--check-dataset",
+        action="store_true",
+        help="Load the dataset, report what is usable and what was skipped, then stop. "
+        "Run this on your own export before spending GPU time on it.",
+    )
     p.add_argument("--seed", type=int, default=0, help="Instance set seed; keep 0 for comparable results.")
     p.add_argument("--image-seed", type=int, default=42, help="Generation seed sent with each request.")
     p.add_argument("--num-inference-steps", type=int, default=20)
@@ -148,6 +163,32 @@ def prompt_sensitivity(ok_results: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def parse_budget(text: str | None) -> float | None:
+    """Seconds from "90s", "20m", "1h", or a bare number."""
+    if not text:
+        return None
+    units = {"s": 1, "m": 60, "h": 3600}
+    value, unit = (text[:-1], text[-1].lower()) if text[-1].lower() in units else (text, "s")
+    try:
+        seconds = float(value) * units[unit]
+    except ValueError:
+        raise ValueError(f"cannot read budget {text!r}; use 90s, 20m or 1h") from None
+    if seconds <= 0:
+        raise ValueError("budget must be positive")
+    return seconds
+
+
+def fit_to_budget(instances: list[Instance], budget_s: float, rate_per_s: float, seed: int) -> list[Instance]:
+    """Sample down to what the budget should hold, keeping a little headroom.
+
+    The rate is an estimate, so the budget is also enforced as a deadline while
+    running. Sampling first is what makes a short run representative instead of
+    a prefix of whatever order the dataset happened to be in.
+    """
+    affordable = max(1, int(budget_s * rate_per_s * 0.9))
+    return dataset.sample(instances, affordable, seed=seed)
+
+
 def breakdowns(ok: list[dict[str, Any]], max_values: int = 8) -> dict[str, dict[str, float]]:
     """Pass rate split by each dimension the instances actually carry.
 
@@ -209,6 +250,14 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
         "wall_s": round(wall_s, 1),
         "goodput_images_per_hour": round(passed / hours, 1) if hours else None,
     }
+    if getattr(args, "dataset_size", None):
+        # How much of the dataset this run actually covered, so a budgeted run
+        # is never read as if it had measured everything.
+        summary["dataset_coverage"] = {
+            "scored": len(results),
+            "available": args.dataset_size,
+            "fraction": round(len(results) / args.dataset_size, 4),
+        }
     if args.gpu_hour_price is not None and passed:
         summary["cost_per_acceptable_image_usd"] = round(args.gpu_hour_price * args.num_gpus * hours / passed, 5)
     return summary
@@ -216,6 +265,11 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    try:
+        budget_s = parse_budget(args.budget)
+    except ValueError as e:
+        print(f"[agentic] {e}", file=sys.stderr)
+        return 2
     n = 10 if args.smoke else args.num_instances
     instances = []
     for spec in args.dataset:
@@ -225,6 +279,16 @@ def main(argv: list[str] | None = None) -> int:
     if not instances:
         print("[agentic] nothing scorable in the dataset", file=sys.stderr)
         return 2
+    if args.check_dataset:
+        # Everything a team needs to see before committing GPU time: what the
+        # requests resolved to, and which dimensions their own fields will
+        # produce in the report.
+        shapes = Counter(f"{i.width}x{i.height}" for i in instances)
+        dims = sorted({k for i in instances for k, v in i.meta.items() if isinstance(v, str)})
+        print(f"[agentic] shapes: {dict(shapes.most_common(6))}")
+        print(f"[agentic] your fields that can become report dimensions: {dims or 'none'}")
+        print(f"[agentic] ready: {len(instances)} requests would run")
+        return 0
     out = ensure_dir(
         Path(args.output_dir) / f"{args.model.replace('/', '_')}_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
     )
@@ -232,13 +296,42 @@ def main(argv: list[str] | None = None) -> int:
     client = VllmOmniImageClient(args.base_url, api_key=args.api_key, timeout=args.timeout)
 
     results: list[dict[str, Any]] = []
+    asked = args.dataset_size = len(instances)
     t0 = time.perf_counter()
+    deadline = t0 + budget_s if budget_s else None
+
+    if deadline:
+        # Measure the rate rather than assume one: it depends on the model, the
+        # step count, the hardware and the concurrency, none of which this tool
+        # can know in advance. One concurrency-sized batch is enough to size the
+        # rest, and its results count towards the run.
+        probe = instances[: args.concurrency]
+        instances = instances[args.concurrency :]
+        with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
+            results = list(ex.map(lambda i: run_one(client, args, i, out), probe))
+        elapsed = time.perf_counter() - t0
+        rate = len(probe) / elapsed if elapsed > 0 else 0.0
+        remaining = max(0.0, deadline - time.perf_counter())
+        instances = fit_to_budget(instances, remaining, rate, args.seed)
+        print(
+            f"[agentic] {rate * 60:.0f} images/min measured; {len(instances) + len(probe)} of "
+            f"{asked} fit the {budget_s / 60:.0f} min budget",
+            file=sys.stderr,
+        )
+
     with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
         futures = [ex.submit(run_one, client, args, inst, out) for inst in instances]
         for i, f in enumerate(as_completed(futures), 1):
             results.append(f.result())
             if i % 10 == 0 or i == len(futures):
                 print(f"[agentic] {i}/{len(futures)} done, {sum(r['passed'] for r in results)} passed")
+            if deadline and time.perf_counter() > deadline:
+                # Stop issuing work; whatever is already running is let finish,
+                # because cancelling it would waste GPU time already spent.
+                dropped = sum(fut.cancel() for fut in futures)
+                if dropped:
+                    print(f"[agentic] budget reached, dropped {dropped} not yet started", file=sys.stderr)
+                break
     wall = time.perf_counter() - t0
 
     results.sort(key=lambda r: r["id"])

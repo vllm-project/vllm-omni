@@ -28,6 +28,42 @@ python benchmarks/agentic/run_agentic_bench.py \
 Writes `instances.json`, `results.json` (per image: latency, every check, pass/fail),
 `summary.json` and the images under `outputs/agentic_bench/<model>_<timestamp>/`.
 
+## Fitting a time budget
+
+```bash
+--budget 20m
+```
+
+The dataset is sampled down to what should fit, balanced across its own
+dimensions with a fixed seed, and the run stops at the deadline whatever
+happens. The report carries `dataset_coverage`, so a budgeted run is never read
+as having measured everything.
+
+Balanced sampling is what makes a short run worth reading. On a real export
+where one plan was 105 of 120 requests, a 2-minute budget kept **all 15** of
+the minority plan and sampled the common one down to 48 — taking the first 63
+instead would have left about 8, doubling that plan's interval. The sample is
+shuffled afterwards with the same seed, so even a run cut short at the deadline
+holds a balanced prefix rather than whichever stratum sorted first.
+
+The rate is measured, not assumed: one concurrency-sized batch runs first, and
+its results count toward the run.
+
+Measured on 2×H100 serving MiniMax-H3-Image at 6 steps, so adjust for your own
+hardware:
+
+| Concurrency | Throughput | p50 latency |
+| --- | --- | --- |
+| 2 | 1,945/h | 2.9s |
+| **4** | **2,495/h** | **4.8s** |
+| 8 | 2,520/h | 9.5s |
+| 16 | 2,501/h | 17.2s |
+
+Four requests already saturate the GPU here. Beyond that, throughput is flat
+and latency grows in step, so raising concurrency buys queueing rather than
+images. Acceptance was 91.7% at every level — quality is independent of load,
+but the latency that gates goodput is not.
+
 ## Datasets: bring your own
 
 This benchmark owns a format and a loader, not a corpus. The built-in sets are
@@ -60,6 +96,52 @@ empty prompts are reported the same way.
 
 The file is read where it is and never copied into this repository, a report,
 or anywhere but the endpoint you named.
+
+### Importing your own requests
+
+Export whatever your system already records. A conversion is usually a few
+lines — the only work is mapping your category names onto ones that have a
+scorer here:
+
+```python
+import json
+
+CATEGORY = {"coloring": "coloring_page", "colouring_book": "coloring_page"}
+
+with open("my_requests.jsonl", "w") as out:
+    for row in your_export():                       # however you read it
+        category = CATEGORY.get(row["kind"])
+        if category is None:
+            continue                                 # no scorer for it yet
+        out.write(json.dumps({
+            "id": row["request_id"],
+            "category": category,
+            "prompt": row["prompt"],
+            "aspect_ratio": row.get("aspect_ratio"),  # or "size": "896x1152"
+            # anything else you keep becomes a report dimension:
+            "tier": row["plan"],
+            "surface": row["product_area"],
+        }) + "\n")
+```
+
+Check it before spending GPU time. This needs no endpoint:
+
+```bash
+python benchmarks/agentic/run_agentic_bench.py \
+  --base-url http://unused --model x \
+  --dataset ./my_requests.jsonl --check-dataset
+```
+
+```
+[agentic] 120 requests from ./my_requests.jsonl, categories: coloring_page
+[agentic] shapes: {'1024x1024': 69, '960x1280': 47, '1024x576': 2}
+[agentic] your fields that can become report dimensions: ['surface', 'tier']
+[agentic] ready: 120 requests would run
+```
+
+It names your own fields back to you, so you can see which splits the report
+will carry before committing to a run. Anything unusable is listed with the
+reason rather than dropped silently.
 
 ## Built-in samples
 
