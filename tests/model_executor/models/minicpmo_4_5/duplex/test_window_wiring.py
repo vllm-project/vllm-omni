@@ -16,6 +16,7 @@ Covers:
 
 from __future__ import annotations
 
+from copy import deepcopy
 from types import SimpleNamespace
 
 import numpy as np
@@ -1369,6 +1370,53 @@ def test_mrv2_reanchor_uses_request_slot_without_persistent_input_batch(explicit
     assert "stage0_reanchor" not in info["duplex"]
 
 
+@pytest.mark.parametrize(
+    ("invalid", "dtype"),
+    [(None, torch.int32), (None, torch.int64), ("mrope", torch.int32), ("short_table", torch.int32)],
+)
+def test_worker_dual_span_reanchor(monkeypatch, invalid, dtype):
+    from vllm_omni.model_executor.models.minicpmo_4_5.ops import relocate_kv
+
+    gaps = [(4, 9), (15, 18), (31, 38)]
+    command = {"span_gaps": gaps, "old_computed_tokens": 46, "delta": 15, "moved_from": 38, "sink_blocks": 0}
+    info = {"duplex": {"stage0_reanchor": command}}
+    counts = torch.tensor([12, 46])
+    runner = SimpleNamespace(
+        req_states=SimpleNamespace(req_id_to_index={"r": 1}, num_computed_tokens=SimpleNamespace(gpu=counts)),
+        model_state=SimpleNamespace(intermediate_buffer=SimpleNamespace(buffers=[{}, info])),
+        requests={"r": SimpleNamespace(mrope_positions=torch.zeros(3, 46) if invalid == "mrope" else None)},
+        block_tables=SimpleNamespace(
+            num_blocks=SimpleNamespace(np=np.array([[0, 2 if invalid == "short_table" else 3]])),
+            block_tables=[SimpleNamespace(gpu=torch.tensor([[0, 0, 0], [3, 0, 2]], dtype=dtype))],
+        ),
+        device=torch.device("cpu"),
+        cache_config=SimpleNamespace(block_size=16),
+        kv_caches=[torch.empty(4, 1, 16, 32)],
+        _duplex_inv_freq=_get_inv_freq(head_dim=16),
+    )
+    moves = []
+
+    def record_move(caches, table, source, target, count, head_dim, inv_freq):
+        assert table.dtype == torch.int64
+        if dtype == torch.int64:
+            assert table.data_ptr() == runner.block_tables.block_tables[0].gpu[1].data_ptr()
+        assert table.tolist() == [3, 0, 2]
+        moves.append((source, target, count))
+
+    monkeypatch.setattr(relocate_kv, "relocate_packed_kv", record_move)
+    scheduler = SimpleNamespace(num_scheduled_tokens={"r": 1})
+    if invalid:
+        with pytest.raises(RuntimeError, match="Invalid dual-span KV table or position encoding"):
+            MiniCPMO45DuplexWorkerHelper.maybe_apply_reanchor(runner, scheduler_output=scheduler)
+        assert not moves
+        assert counts.tolist() == [12, 46]
+        return
+
+    MiniCPMO45DuplexWorkerHelper.maybe_apply_reanchor(runner, scheduler_output=scheduler)
+    assert moves == [(9, 4, 6), (18, 10, 13), (38, 23, 8)]
+    assert counts.tolist() == [12, 31]
+
+
 def test_mrv2_reanchor_reads_each_group_block_table_once(monkeypatch):
     pools = [torch.randn(8, 1, 16, 16) for _ in range(3)]
     originals = [pool.clone() for pool in pools]
@@ -1599,6 +1647,279 @@ def test_flattened_layout_preflight_preserves_storage():
     torch.testing.assert_close(storage, before)
 
 
+def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch, mocker, rollback_runtime):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import window_kv
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexWindowConfig
+
+    platform = SimpleNamespace(is_cuda=lambda: True)
+    monkeypatch.setattr(window_kv, "current_platform", platform)
+    cfg = MiniCPMO45DuplexWindowConfig.from_mapping({"basic_dual_span": True}).as_dict()
+    units = [{"length": 100, "input_seq": i, "score": float(i in (5, 6, 7, 15, 16, 17))} for i in range(80)]
+    for seq, unit in enumerate(units, 1):
+        unit.update(seq=seq, input_length=98)
+    prefix = 16
+    size = prefix + 8000
+    pages = [SimpleNamespace(ref_cnt=1) for _ in range(size // BLOCK_SIZE)]
+    manager = SimpleNamespace(req_to_blocks={"r": pages})
+    policy = MiniCPMO45SchedulerWindowPolicy
+    monkeypatch.setattr(policy, "find_duplex_window_manager", lambda scheduler: manager)
+    scheduler = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[manager])),
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=SimpleNamespace(name="FLASH_ATTN"))),
+    )
+    session = SimpleNamespace(
+        request_id="r",
+        num_computed_tokens=size - 2,
+        num_prompt_tokens=size - 2,
+        prompt_token_ids=list(range(size - 2)),
+        _all_token_ids=list(range(size - 2)),
+        _minicpmo45_window_units=units[:-1],
+        _minicpmo45_window_open_start=size - 100,
+    )
+    runtime = {
+        "duplex_window_config": cfg,
+        "duplex_first_append_context_tokens": prefix,
+        "duplex_window_prefix_tokens": prefix,
+    }
+    duplex = {"seq": 81, "data_plane": True, "runtime_config": runtime}
+    update = SimpleNamespace(prompt_token_ids=[0] * 50, model_intermediate_buffer={"duplex": duplex})
+    manager.compact_request_blocks = lambda *args, **kwargs: 0
+    scheduler.cache_config = SimpleNamespace(block_size=BLOCK_SIZE, cache_dtype="fp8")
+    assert policy.apply_session_window(scheduler, session, update) is None
+    scheduler.cache_config.cache_dtype = "auto"
+    pages[0].ref_cnt = 2
+    assert policy.apply_session_window(scheduler, session, update) is None
+    assert "stage0_reanchor" not in duplex
+    assert session.num_computed_tokens == size - 2
+    pages[0].ref_cnt = 1
+    platform.is_cuda = lambda: False
+    assert policy.apply_session_window(scheduler, session, update) is None
+    assert "stage0_reanchor" not in duplex
+    platform.is_cuda = lambda: True
+    # A missing prefix can balance if the ledger counted the prefix in unit 1.
+    manager.compact_request_blocks = mocker.Mock(return_value=0)
+    del runtime["duplex_first_append_context_tokens"]
+    units[0]["length"] += prefix
+    assert policy.apply_session_window(scheduler, session, update) is None
+    manager.compact_request_blocks.assert_called_once()
+    assert "stage0_reanchor" not in duplex
+    runtime["duplex_first_append_context_tokens"] = prefix
+    units[0]["length"] -= prefix
+    with monkeypatch.context() as patch:
+        patch.setitem(cfg, "basic_window_low_tokens", 1000)
+        assert policy.apply_session_window(scheduler, session, update) is None
+        assert manager.compact_request_blocks.call_count == 2
+        assert "stage0_reanchor" not in duplex
+    session._minicpmo45_window_units[10]["tool_lengths"] = (2,)
+    protected, append = deepcopy((session, update))
+    duplex.update(playback_rollback_floor_seq=19, playback_rollback_idle_ranges=[(22, 23)])
+    plan = policy.apply_session_window(scheduler, session, update)
+    assert plan is not None
+    command = duplex["stage0_reanchor"]
+    assert isinstance(command, dict)
+    assert len(command["span_gaps"]) == 3
+    # The tail starts on the whole-unit boundary nearest the basic plan's
+    # moved_from, not on the later unit the raw span planner would pick.
+    assert command["span_gaps"][-1][1] == 2416
+    assert session.num_computed_tokens + 50 <= 6600
+    assert session.prompt_token_ids == session._all_token_ids
+    assert session.prompt_token_ids[:prefix] == list(range(prefix))
+    rt = rollback_runtime
+
+    def make_unit(seq, start, length, input_len):
+        return _MiniCPMO45WindowUnit(
+            [torch.zeros(length, 8)],
+            list(range(start, start + length)),
+            seq=seq,
+            input_len=input_len,
+            history_before=[seq - 1],
+        )
+
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="r",
+        window_enabled=True,
+        context_token_ids=list(range(prefix)),
+        context_embeds=[torch.zeros(prefix, 8)],
+        window_units=[make_unit(seq, i, 100, 98) for seq, i in enumerate(range(prefix, size, 100), 1)],
+    )
+    tool_start = prefix + 1000
+    assert any(a <= tool_start and tool_start + 100 <= b for a, b in command["span_gaps"])
+    guarded = append.model_intermediate_buffer["duplex"]
+    guarded["runtime_config"]["duplex_preserve_tool_frames"] = True
+    assert policy.apply_session_window(scheduler, protected, append) is None
+    assert "stage0_reanchor" not in guarded
+    assert prepare_stage0_window(protected, append, segment_output_ids=[])
+    worker = deepcopy(state)
+    frame = worker.window_units[10].token_ids[96:98]
+    worker.window_units[10].tool_frames = [frame]
+    worker.pending_window_unit = make_unit(81, size, 48, 48)
+    _, rebuilt = rt._window_replacement_parts(worker, guarded["stage0_window"])
+    assert len(rebuilt) == len(append.prompt_token_ids)
+    assert rebuilt[prefix : prefix + 2] == frame
+    assert all(rebuilt.count(token) == 1 for token in frame)
+
+    rt._evict_window_units_for_reanchor(state, command)
+    ids = [token for u in state.window_units for token in u.token_ids]
+    assert ids[:-2] == session.prompt_token_ids[prefix:]
+    assert len(state.window_units) == len(session._minicpmo45_window_units)
+    assert all(prefix + i * 100 in ids for i in (5, 6, 7, 15, 16, 17, 79))
+    tail_start = command["span_gaps"][-1][1]
+    assert sum(i < tail_start for i in ids) == 800
+    assert ids[800:] == list(range(tail_start, size))
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import choose_gaps
+
+    raw = choose_gaps(units, prefix, size - 2, size - 2 + 50, 6000)
+
+    def moved_rows(gaps):
+        return size - 2 - gaps[0][0] - sum(b - a for a, b in gaps)
+
+    assert moved_rows(raw) == 5898
+    assert moved_rows(command["span_gaps"]) == 6398
+
+    # Playback stopped at 19. Units 20-24 are gone, so unit 25's history is too late.
+    assert list(session._minicpmo45_evicted_previous) == list(state.evicted_sampling_history) == [20, 21, 23, 24]
+    session.num_prompt_tokens += len(update.prompt_token_ids)
+    session.model_intermediate_buffer = update.model_intermediate_buffer
+    # The first two appended rows close unit 80.
+    pending = len(update.prompt_token_ids) - 2
+    state.pending_window_unit = make_unit(81, size, pending, pending)
+    ctrl = _rollback_update(runtime)
+    control = ctrl.model_intermediate_buffer["duplex"]
+    control["seq"] = 82
+    control["payload"]["rollback_after_seq"] = 19
+    policy().prepare_append(
+        _rollback_scheduler(None), session, ctrl, segment_output_ids=[], completed_terminator=rt.listen_token_id
+    )
+    rollback = control["stage0_window"]["tail_rollback"]
+    assert rollback["first_rolled_evicted_seq"] == 20
+    rt._build_tail_rollback_prefill(state, rollback, seq=82, append_identity=(0, 82), start_time=0.0)
+    assert state.generated_tokens == [19]
+
+
+def test_opening_budget_includes_the_entire_selected_run():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import _aligned_span_gaps
+
+    units = [{"length": 128, "input_seq": i, "score": float(i in (2, 3, 7))} for i in range(1, 65)]
+    gaps = _aligned_span_gaps(None, units, prefix=16, computed=8206, projected=8334, low=8000, high=8210, block_size=16)
+    # Extending units 2-7 with unit 1 would cost 896 tokens.
+    assert gaps == [(16, 144)]
+
+
+def test_dual_span_is_opt_in_and_respects_media_discontinuities():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import choose_gaps
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexWindowConfig as Config
+
+    assert "basic_dual_span" not in Config().as_dict()
+    for invalid in ({"basic_dual_span": "false"}, {"basic_dual_span": True, "sliding_window_mode": "context"}):
+        with pytest.raises(ValueError, match="basic_dual_span"):
+            Config.from_mapping(invalid)
+    units = [{"length": 100, "input_seq": i * 2, "score": 1.0} for i in range(81)]
+    gaps = choose_gaps(units, 0, 8000, 8100, 6000)
+    assert gaps and gaps[0][0] == 100
+    assert choose_gaps(units, 0, 8000, 8100, 1000) == []
+
+
+def test_dual_span_prefers_sustained_evidence_over_two_isolated_peaks():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import choose_gaps
+
+    # Two old units survive a previous trim. The next three score 2.4/3
+    # versus 2/3 for the older fragment. Both runs cannot fit together.
+    units = [{"length": 260, "input_seq": i, "score": 1.0} for i in (1, 2)]
+    units += [{"length": 260, "input_seq": i, "score": 0.8 if i < 13 else 0.0} for i in range(10, 38)]
+    gaps = choose_gaps(units, prefix=0, computed=7800, projected=8050, low=6000)
+    assert gaps[0] == (0, 520)
+    assert gaps[1][0] == 1300
+
+
+def test_score_unit_stamps_scores_and_consumes_each_observation_once():
+    """Pin the salience engine the whole option rests on.
+
+    ``score_unit`` is the only producer of the scores ``choose_gaps`` ranks by,
+    and it reads the observation off the *session* buffer, not the update. A
+    session without one must be a no-op rather than an exception, a repeated
+    ``seq`` must not consume the observation twice, and a new ``seq`` must
+    re-observe against the history built so far.
+    """
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import score_unit
+
+    # No observation on the session: the guard returns before touching the unit.
+    bare = SimpleNamespace()
+    untouched: dict = {}
+    score_unit(bare, untouched)
+    assert untouched == {}
+
+    session = SimpleNamespace(model_intermediate_buffer={"duplex": {"seq": 1, "span_observation": (bytes(16), 1.0)}})
+    unit: dict = {}
+    score_unit(session, unit)
+    assert unit["input_seq"] == 1
+    first = unit["score"]
+    # An empty history cannot rank a positive value, so the first look is 0.0.
+    assert first == 0.0
+
+    # Same seq: the observation is already consumed, so the stamp is unchanged.
+    score_unit(session, unit)
+    assert unit["score"] == first
+    assert unit["input_seq"] == 1
+
+    # New seq: the audio energy outranks the single earlier observation.
+    session.model_intermediate_buffer["duplex"] = {"seq": 2, "span_observation": (bytes(16), 2.0)}
+    score_unit(session, unit)
+    assert unit["input_seq"] == 2
+    assert unit["score"] == 1.0
+    assert unit["score"] != first
+
+
+@pytest.mark.parametrize("first_trim", [True, False])
+def test_dual_span_extends_opening_only_before_any_units_are_removed(monkeypatch, first_trim):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import dual_span
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import _aligned_span_gaps
+
+    units = [{"length": 100, "input_seq": i + 1} for i in range(80)]
+    if not first_trim:
+        for unit in units[5:]:
+            unit["input_seq"] += 10
+    # Two 400-token runs. Extending the first makes the second exceed the budget.
+    monkeypatch.setattr(dual_span, "choose_gaps", lambda *args: [(0, 100), (500, 900), (1300, 2900)])
+    gaps = _aligned_span_gaps(None, units, prefix=0, computed=8000, projected=8100, low=6000, high=8000, block_size=1)
+    expected = [(500, 2900)] if first_trim else [(0, 100), (500, 900), (1300, 2100)]
+    assert gaps == expected
+
+
+def test_span_observation_preserves_the_other_modality_on_decode_failure():
+    from base64 import b64encode
+    from io import BytesIO
+    from struct import pack
+
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _span_observation
+
+    payload = {"format": "pcm_f32le", "sample_rate_hz": 16000}
+    audio = b64encode(pack("<f", 0.5) * 320).decode()
+    assert _span_observation({**payload, "video_frames": ["!"], "audio": audio}) == (b"", 0.25)
+
+    image = BytesIO()
+    Image.new("RGB", (16, 16), "red").save(image, format="PNG")
+    frame = b64encode(image.getvalue()).decode()
+    observed, energy = _span_observation({**payload, "video_frames": [frame], "audio": "!"})
+    assert observed == bytes([255, 0, 0]) * 256
+    assert energy == 0.0
+
+
+def test_dual_span_falls_back_when_aligned_tail_exceeds_high_watermark():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import _aligned_span_gaps
+
+    units = [{"length": 128, "input_seq": i + 2, "score": float(1 <= i <= 3)} for i in range(64)]
+    units[0]["input_seq"] = 1  # Unit 2 was evicted on a previous trim.
+    basic = PositionReanchor(delta=384, moved_from=400, sink_blocks=1)
+    gaps = _aligned_span_gaps(
+        basic, units, prefix=16, computed=8208, projected=8336, low=8000, high=8100, block_size=16
+    )
+    # Aligning at 400 drops only [16, 144), leaving 8208 tokens.
+    assert gaps == [(16, 144), (528, 784)]
+    assert 8336 - sum(b - a for a, b in gaps) <= 8100
+
+
 def _make_duplex_mgr(
     req_id: str,
     blocks: list[int],
@@ -1687,6 +2008,64 @@ def rollback_runtime():
     runtime.chunk_tts_eos_token_id = 151721
     runtime._embed_token = lambda tok: torch.full((1, 8), float(tok % 97))
     return runtime
+
+
+@pytest.mark.parametrize("idle", [True, False])
+def test_dual_span_late_eviction_respects_playback(rollback_runtime, idle):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import record_window_eviction
+
+    rt = rollback_runtime
+    session = SimpleNamespace(
+        request_id="duplex-s.dGVzdA.e.0.r.stage0",
+        num_prompt_tokens=6,
+        _minicpmo45_window_open_start=5,
+        _minicpmo45_window_units=[{"seq": 27, "length": 4, "input_length": 1, "generated_token_ids": [27]}],
+        model_intermediate_buffer={"duplex": {"seq": 28}},
+    )
+
+    def unit(seq, ids):
+        return _MiniCPMO45WindowUnit(
+            [rt._embed_token(t) for t in ids], ids, seq=seq, input_len=1, history_before=[seq - 1]
+        )
+
+    worker = _MiniCPMO45Stage0SessionState(
+        session_id="test",
+        window_enabled=True,
+        context_embeds=[rt._embed_token(8)],
+        context_token_ids=[8],
+        window_units=[unit(27, [11, 27, rt.chunk_eos_token_id, rt.unit_end_token_id])],
+        pending_window_unit=unit(28, [12]),
+    )
+
+    def evict(seqs, floor, gaps):
+        record_window_eviction(session, [{"seq": seq} for seq in seqs], floor, gaps)
+        rt._retain_evicted_history(
+            worker,
+            [unit(seq, [seq]) for seq in seqs],
+            {"playback_rollback_floor_seq": floor, "playback_rollback_idle_ranges": gaps},
+        )
+
+    # Unit 18 survives the first trim. Idle decisions are delivered only once.
+    evict(range(19, 25), 17, [(18, 19)] if idle else [])
+    evict([18, 25, 26], 17, [])
+    if not idle:
+        assert 18 in session._minicpmo45_evicted_previous and 18 in worker.evicted_sampling_history
+        evict([], 18, [])
+    assert list(session._minicpmo45_evicted_previous) == list(worker.evicted_sampling_history) == list(range(19, 27))
+
+    ctrl = _rollback_update(
+        {"duplex_window_config": {"sliding_window_mode": "basic"}, "duplex_first_append_context_tokens": 1}
+    )
+    control = ctrl.model_intermediate_buffer["duplex"]
+    control["seq"] = 29
+    control["payload"]["rollback_after_seq"] = 17 if idle else 18
+    MiniCPMO45SchedulerWindowPolicy().prepare_append(
+        _rollback_scheduler(None), session, ctrl, segment_output_ids=[28], completed_terminator=rt.chunk_eos_token_id
+    )
+    rollback = control["stage0_window"]["tail_rollback"]
+    assert rollback["first_rolled_evicted_seq"] == 19
+    rt._build_tail_rollback_prefill(worker, rollback, seq=29, append_identity=(0, 29), start_time=0.0)
+    assert worker.generated_tokens == [18]
 
 
 def test_long_passive_listen_releases_evicted_scheduler_and_worker_checkpoints():

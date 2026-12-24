@@ -340,11 +340,6 @@ def talker2code2wav_async_chunk(
         pending_prompt_len = state.get("nvc_prompt_len")
     if not isinstance(codes, torch.Tensor) or codes.numel() == 0:
         if not stream_finished:
-            # Returning ``None`` at a resumable segment boundary makes the
-            # generic chunk adapter synthesize ``is_segment_finished=True``.
-            # Stage 2 then stops polling after the first 80 ms wake.  An
-            # explicit non-terminal empty payload consumes this connector
-            # sequence number without closing the long-lived codec stream.
             if codec_streaming:
                 return _empty_streaming_payload(request_id=request_id)
             return None
@@ -578,9 +573,6 @@ def talker2code2wav_full_payload(
     audio = audio[max(int(prompt_len) - 1, 0) :]
     if audio.shape[0] == 0:
         return _empty_finished_payload()
-    # 2-D [frames, Q] payload: the chunk/full-payload transfer adapters route
-    # >=2-D tensors through the payload channel (1-D would be coerced into
-    # prompt token ids and dropped from the info merge).
     return OmniPayloadStruct(
         codes=CodesStruct(audio=audio.detach().to(dtype=torch.long, device="cpu")),
         meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)),

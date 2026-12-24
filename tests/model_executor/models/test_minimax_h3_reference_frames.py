@@ -54,7 +54,9 @@ def _x264(pix_fmt: str = "yuv420p", preset: str = "ultrafast") -> list[str]:
 def encoders() -> str:
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         pytest.skip("ffmpeg and ffprobe are required")
-    encoders = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    encoders = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True, stdin=subprocess.DEVNULL
+    ).stdout
     if "libx264rgb" not in encoders or not reference_video.direct_reference_decode_supported():
         pytest.skip("requires ffmpeg with libx264rgb on a release with direct reference decoding")
     return encoders
