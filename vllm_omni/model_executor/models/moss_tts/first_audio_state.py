@@ -21,9 +21,6 @@ class MossEarlyFirstAudioState:
 
     @property
     def owner(self):
-        return self._owner_ref()
-
-    def _require_owner(self):
         owner = self._owner_ref()
         if owner is None:
             raise RuntimeError("MossLocalModelState has been collected")
@@ -32,7 +29,7 @@ class MossEarlyFirstAudioState:
     def set_sink(self, sink):
         from vllm_omni.worker_v2.first_audio_sender import FirstAudioSender
 
-        self._require_owner()._first_audio_sender = FirstAudioSender(sink)
+        self.owner._first_audio_sender = FirstAudioSender(sink)
 
     def remove(self, request_id):
         self.waiting.discard(request_id)
@@ -41,7 +38,7 @@ class MossEarlyFirstAudioState:
         self.updates.discard(request_id)
 
     def record_prefill(self, request_id, sampling_params: SamplingParams | None, *, prompt_len: int):
-        owner = self._require_owner()
+        owner = self.owner
         if owner._first_audio_sender is None or request_id in self.seen or sampling_params is None:
             return
         config = owner.vllm_config.model_config
@@ -71,7 +68,7 @@ class MossEarlyFirstAudioState:
         self.waiting.add(request_id)
 
     def _publish(self, ids, codes, valid):
-        owner = self._require_owner()
+        owner = self.owner
         if self.stream is None:
             _, greatest = torch.cuda.Stream.priority_range()
             self.stream = torch.cuda.Stream(device=codes.device, priority=greatest)
@@ -88,7 +85,7 @@ class MossEarlyFirstAudioState:
         selected = [(i, rid) for i, rid in enumerate(request_ids) if rid in self.waiting]
         if not selected:
             return
-        owner = self._require_owner()
+        owner = self.owner
         ids = [rid for _, rid in selected]
         rows = torch.tensor([i for i, _ in selected], dtype=torch.long, pin_memory=codes.is_cuda).to(
             codes.device, non_blocking=True
