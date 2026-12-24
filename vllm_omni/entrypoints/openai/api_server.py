@@ -988,7 +988,6 @@ class _UnsupportedAnthropicMessages:
 
 
 async def _supported_tasks(engine_client: EngineClient) -> tuple[str, ...]:
-    # An explicit empty result is meaningful for some speech deployments.
     if hasattr(engine_client, "get_supported_tasks"):
         return tuple(await engine_client.get_supported_tasks())
     return ("generate",)
@@ -1152,7 +1151,6 @@ async def omni_init_app_state(
         await _init_duplex_app_state(engine_client, state, args, base_model_paths, vllm_config, request_logger)
         return
 
-    # This includes pipelines that split text encoding and denoising across diffusion stages.
     if state.stage_configs and all(get_stage_type(sc) == "diffusion" for sc in state.stage_configs):
         _init_diffusion_app_state(
             engine_client, state, args, base_model_paths, served_model_names, request_logger, speech_cache_config

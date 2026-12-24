@@ -779,14 +779,6 @@ async def stream_chat_completion(
                     yield f"data: {data}\n\n"
 
             elif final_output_type == "audio":
-                # Observe audio_ttfp_s on first audio packet for this request_id
-                # (once-per-request guard via first_audio_ts). The same hook
-                # also captures (stage, replica) for the streaming-continuity
-                # emit at request finalize. serving.engine_client.request_states
-                # is keyed by the internal UUID-suffixed id (set by
-                # AsyncOmni.generate via _get_unique_request_id), but the
-                # `request_id` we have here is the external (user-visible) id,
-                # so resolve via the external_request_id field.
                 req_state = next(
                     (s for s in serving.engine_client.request_states.values() if s.external_request_id == request_id),
                     None,
@@ -897,7 +889,6 @@ async def stream_chat_completion(
                 logger.warning(f"Unsupported streaming final output type: {final_output_type}")
                 continue
 
-        # The engine may omit a requested modality.
         for i, state in enumerate(progress):
             if reason := state.fallback():
                 stop_choice = ChatCompletionResponseStreamChoice(

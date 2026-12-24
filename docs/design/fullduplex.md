@@ -1193,6 +1193,7 @@ vllm_omni/
 │   ├── duplex_omni_engine.py        DuplexOmniEngine (session message surface, creates DuplexOrchestrator)
 │   ├── orchestrator.py              OrchestratorBase + Orchestrator
 │   ├── duplex_orchestrator.py       DuplexOrchestrator (+ DuplexOrchestratorRequestState; implements DuplexStagePort)
+│   ├── realtime/                    shared turn detection, VAD and Smart Turn for turn and duplex sessions
 │   └── duplex/
 │       ├── commands.py              mailbox half: DuplexCommand.payload() + the mailbox `type`,
 │       │                            paired with each protocol command; command_from_realtime
@@ -1206,9 +1207,10 @@ vllm_omni/
 │       ├── config.py                DuplexSessionConfig, DuplexCapabilities, ResponseCreateOptions
 │       ├── contracts.py             DuplexFence (session_id, epoch, turn_id), stage request records, DuplexStagePort
 │       ├── plugin.py                DuplexModelPlugin, DuplexModelSessionState, DuplexDataPlane, PcmAppendBuffer ABCs
-│       ├── turn_detection.py        server-side VAD turn detector used by the session
+│       ├── turn_detection.py        compatibility import from engine/realtime
 │       ├── audio.py                 compatibility re-export, via protocol/duplex
-│       ├── vad.py / intermediate.py
+│       ├── vad.py / smart_turn.py   compatibility imports from engine/realtime
+│       ├── intermediate.py          duplex append prompts
 │       ├── response_judge.py        post-ASR judge: does a committed turn need a reply
 │       └── session/                 one engine-resident session and everything that runs it
 │           ├── engine_session.py    DuplexEngineSession: ledgers, lease, fence, stage resources, append sequencing
