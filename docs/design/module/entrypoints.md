@@ -88,20 +88,11 @@ vLLM `EngineClient` versions (`checkpoint_prepare`, `checkpoint_restore`, and
 checkpoint support. All three raise `NotImplementedError` before accessing or
 changing stage state; sleep and weight-transfer APIs retain their own contracts.
 
-Standalone model services live under `entrypoints/joyvl` (HTTP orchestration
-over an external OpenAI backend) and `entrypoints/mage_vl` (WebSocket sessions
-over Transformers). Mage-VL owns the scaffold runtime and protocol required by
-its adapter; these are separate from the engine-resident duplex plugin contract.
-JoyAI's native pipeline uses the engine-resident contract. Its action parser and
-prompts live in the JoyAI model package and are shared with the HTTP service.
-See [standalone services](../../serving/standalone_servers.md) for their routes.
-
-`entrypoints/mage_vl/core` is intentionally internal to Mage-VL, its only
-production consumer. Its `DuplexRuntime`, `DuplexAdapter`, `DuplexSession`, and
-protocol helpers are not a shared model-integration API. The scaffold cases in
-`tests/e2e/features/fullduplex/test_runtime.py` and `test_core_contracts.py`
-retain coverage for this service's lifecycle behavior. Shared native duplex
-integrations use `engine/duplex`.
+Duplex models use the shared Realtime transport in `entrypoints/duplex` and
+the session runtime in `engine/duplex`. Model-specific decisions, prompts and
+output parsing belong to the model plugin, as in
+`model_executor/models/joyai_vl_interaction/duplex`. See the
+[full-duplex design](../fullduplex.md) for the plugin contract.
 
 ## Contract status
 
@@ -112,6 +103,14 @@ PR [#5453](https://github.com/vllm-project/vllm-omni/pull/5453). In-flight
 helper locations are not treated as current paths.
 
 ## Ownership boundary
+
+Hy-SimulMT Realtime serving uses a negotiated replacement-hypothesis extension
+on `/v1/realtime`, selected only for `HYV3SpeechForCausalLM`. The transport owns
+PCM validation, acknowledgements and serialized WebSocket delivery; the
+streaming controller owns admission and lifecycle. The model-serving adapter
+uses the existing speech prompt interface, renderer and engine abort API.
+See [the wire guide](../../serving/hy_simulmt_realtime.md) for configuration,
+revision events and a client example.
 
 This document owns offline API semantics, CLI and serve composition,
 supported OpenAI-compatible routes, request validation and normalization,
