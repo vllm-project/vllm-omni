@@ -12,9 +12,8 @@ from vllm.utils.async_utils import make_async
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
-    ARTTSAdapter,
+    MaxNewTokensAdapter,
     PreparedRequest,
-    apply_max_new_tokens,
     conditioning_cache_salt,
 )
 
@@ -23,7 +22,7 @@ if TYPE_CHECKING:
 
 
 @register_tts_adapter
-class FishSpeechAdapter(ARTTSAdapter):
+class FishSpeechAdapter(MaxNewTokensAdapter):
     stage_keys = frozenset({"fish_speech_slow_ar"})
     name = "fish_tts"
 
@@ -142,12 +141,3 @@ class FishSpeechAdapter(ARTTSAdapter):
         prompt = await self._build_prompt_async(request, ref_audio_data, has_inline_ref_audio)
         prompt["cache_salt"] = conditioning_cache_salt(request, tts_params)
         return PreparedRequest(prompt=prompt, tts_params=tts_params, model_type="fish_speech")
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: "OpenAICreateSpeechRequest",
-        prompt: dict[str, Any] | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)

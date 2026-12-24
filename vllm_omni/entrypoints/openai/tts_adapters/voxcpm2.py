@@ -11,7 +11,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
-from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, apply_max_new_tokens
+from vllm_omni.entrypoints.openai.tts_adapters.base import MaxNewTokensAdapter, PreparedRequest
 from vllm_omni.entrypoints.openai.tts_adapters.capabilities import load_precomputed_speakers
 from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2_digits import (
     normalize_voxcpm2_text,
@@ -38,7 +38,7 @@ def _text_normalizer():
 
 
 @register_tts_adapter
-class VoxCPM2Adapter(ARTTSAdapter):
+class VoxCPM2Adapter(MaxNewTokensAdapter):
     """VoxCPM2 shares ``latent_generator`` with VoxCPM; selected when no ``vae``
     stage is present (and/or via ``model_arch``)."""
 
@@ -211,12 +211,3 @@ class VoxCPM2Adapter(ARTTSAdapter):
 
     def _load_supported_speakers(self) -> list[str]:
         return ["default"]
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: "OpenAICreateSpeechRequest",
-        prompt: dict[str, Any] | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)

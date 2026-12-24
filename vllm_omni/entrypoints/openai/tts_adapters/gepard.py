@@ -15,10 +15,9 @@ from vllm.utils.async_utils import make_async
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
-    ARTTSAdapter,
+    MaxNewTokensAdapter,
     OutputPolicy,
     PreparedRequest,
-    apply_max_new_tokens,
     conditioning_cache_salt,
 )
 
@@ -49,7 +48,7 @@ _UNSUPPORTED_OPTIONAL_FIELDS: tuple[tuple[str, str], ...] = (
 
 
 @register_tts_adapter
-class GepardAdapter(ARTTSAdapter):
+class GepardAdapter(MaxNewTokensAdapter):
     name = "gepard"
     # Sampling is fixed inside the model, independent of stage SamplingParams.
     supports_temperature = False
@@ -106,15 +105,6 @@ class GepardAdapter(ARTTSAdapter):
                 return f"Gepard does not support '{field}'"
 
         return None
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: OpenAICreateSpeechRequest,
-        prompt: dict | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)
 
     async def build(
         self,

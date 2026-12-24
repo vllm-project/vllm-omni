@@ -7,10 +7,9 @@ from typing import TYPE_CHECKING
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
-    ARTTSAdapter,
+    MaxNewTokensAdapter,
     OutputPolicy,
     PreparedRequest,
-    apply_max_new_tokens,
     conditioning_cache_salt,
 )
 
@@ -19,7 +18,7 @@ if TYPE_CHECKING:
 
 
 @register_tts_adapter
-class PhononAdapter(ARTTSAdapter):
+class PhononAdapter(MaxNewTokensAdapter):
     name = "phonon"
     stage_keys = frozenset({"phonon"})
     model_archs = frozenset({"PhononTalkerForConditionalGeneration"})
@@ -43,9 +42,6 @@ class PhononAdapter(ARTTSAdapter):
             return "Phonon initial release supports precomputed speaker conditioning"
         return self._validate_max_new_tokens(request)
 
-    def apply_sampling_overrides(self, sampling_params_list, request, prompt=None, request_id=None):
-        return apply_max_new_tokens(sampling_params_list, request)
-
     async def build(
         self,
         request: OpenAICreateSpeechRequest,
@@ -61,7 +57,7 @@ class PhononAdapter(ARTTSAdapter):
         from safetensors import safe_open
         from transformers.utils.hub import cached_file
 
-        if self.ctx is None:
+        if self.ctx is None or self.ctx.engine_client is None:
             raise RuntimeError("Phonon adapter must be bound before building requests")
         config = self.ctx.engine_client.model_config
         revision = getattr(config, "revision", None)

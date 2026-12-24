@@ -5,14 +5,14 @@
 from typing import TYPE_CHECKING, Any
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
-from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, apply_max_new_tokens
+from vllm_omni.entrypoints.openai.tts_adapters.base import MaxNewTokensAdapter, PreparedRequest
 
 if TYPE_CHECKING:
     from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 
 
 @register_tts_adapter
-class StepAudio2Adapter(ARTTSAdapter):
+class StepAudio2Adapter(MaxNewTokensAdapter):
     """Adapter for Step-Audio2 (AR ``engine_client`` backend).
 
     Step-Audio2 runs a single thinker stage that emits audio tokens after a
@@ -68,12 +68,3 @@ class StepAudio2Adapter(ARTTSAdapter):
             )
         }
         return PreparedRequest(prompt=prompt, tts_params={}, model_type="step_audio2")
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: "OpenAICreateSpeechRequest",
-        prompt: dict[str, Any] | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)
