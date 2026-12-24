@@ -42,7 +42,7 @@ document it in the docstring:
   codec exposes no streaming decode.
 
 If you choose delta, audit the full chain: `forward()` returns the new chunk →
-`_consolidate_multimodal_tensors()` in `vllm_omni/engine/output_processor.py`
+`_consolidate_multimodal_tensors()` in `vllm_omni/outputs/output_processor.py`
 concatenates the audio key into a single tensor at finish → streaming consumers
 receive per-step chunks, offline consumers receive the concatenated tensor. A
 mismatch (consolidator skips the key with `continue`, or consumers expect a list
@@ -559,7 +559,7 @@ def ar2decoder(
 ### Streaming mode (async_chunk)
 
 Buffers Stage 0 outputs and forwards a chunk to Stage 1 once `chunk_size` frames
-have accumulated. The function signature follows the `OmniChunkTransferAdapter` protocol:
+have accumulated. The function signature follows the `OmniRunnerDataPlane` protocol:
 
 ```python
 def ar2decoder_async_chunk(
@@ -611,7 +611,7 @@ def ar2decoder_async_chunk(
 
 Key points:
 
-- `transfer_manager` is the `OmniChunkTransferAdapter` that owns the chunk lifecycle
+- `transfer_manager` is the `OmniRunnerDataPlane` that owns the chunk lifecycle
 - Each call appends one AR decode step's output; a chunk is emitted every `chunk_size` steps
 - The final (possibly partial) chunk is flushed when `is_finished` is true
 - `left_context_size` frames of overlap are included for smooth audio boundaries

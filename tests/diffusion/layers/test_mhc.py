@@ -115,7 +115,6 @@ def test_meta_shapes_and_empty():
 
 @pytest.mark.cpu
 def test_sinkhorn_alias_and_rectangular_native_contract():
-    assert model_layers.sinkhorn_knopp is mhc.sinkhorn_knopp
     logits = torch.randn(2, 3, 4)
     expected = torch.exp(logits - logits.amax((-2, -1), keepdim=True))
     torch.testing.assert_close(mhc.sinkhorn_knopp(logits, 0, 1e-12), expected, rtol=0, atol=0)
@@ -134,7 +133,9 @@ def test_model_wiring_uses_fused_eager_path(monkeypatch):
             calls.append("native")
             return reference(args, **kwargs)
 
-    monkeypatch.setattr(model_layers, "_mhc_post_residual", Prepare())
+    from vllm_omni.diffusion.models.magi2.layers.native import mhc as model_mhc
+
+    monkeypatch.setattr(model_mhc, "_mhc_post_residual", Prepare())
     handler = model_layers.MHCHandler(4, 16)
     post, residual, ap, bp, ar, br = coefficients()
     handler.compute_post_residual((ap, bp, post), (ar, br, residual), out_dtype=torch.float32)
@@ -160,7 +161,7 @@ def test_compile_keeps_native_graph():
 
 
 DEVICES = [
-    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
+    pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)),
     pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
 ]
 
@@ -200,6 +201,7 @@ def test_coefficients_gpu(monkeypatch, device_name, dtype, tokens, iterations):
     actual = mhc.MHCPostResidual()(*args, scale=0.125, iterations=iterations, out_dtype=dtype)
     getattr(torch, device_name).synchronize()
     assert len(launches) == bool(tokens)
+    assert not mhc._FAILED_MHC_KERNELS
     tolerance = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1.6e-2}[dtype]
     for a, b in zip(actual, reference(args, iterations=iterations, out_dtype=dtype)):
         torch.testing.assert_close(a, b, rtol=tolerance, atol=1e-6)
@@ -245,6 +247,7 @@ def test_mix_gpu(monkeypatch, device_name, dtype, tokens, hidden):
     actual = mhc.MHCMix()(*args)
     getattr(torch, device_name).synchronize()
     assert len(launches) == bool(tokens)
+    assert not mhc._FAILED_MHC_KERNELS
     tolerance = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1.6e-2}[dtype]
     torch.testing.assert_close(actual, mix_reference(args), rtol=tolerance, atol=1e-5)
 

@@ -42,7 +42,12 @@ base_server_params = [
         OmniServerParams(
             model=MODEL_BASE,
             stage_config_path=get_deploy_config_path("qwen3_tts.yaml"),
-            server_args=["--trust-remote-code", "--enforce-eager", "--disable-log-stats"],
+            server_args=[
+                "--trust-remote-code",
+                "--stage-overrides",
+                '{"0": {"enforce_eager": true}, "1": {"enforce_eager": true}}',
+                "--disable-log-stats",
+            ],
         ),
         id="qwen3-tts-0.6b-base",
     )
@@ -53,7 +58,12 @@ base_1_7b_server_params = [
         OmniServerParams(
             model=MODEL_BASE_1_7B,
             stage_config_path=get_deploy_config_path("qwen3_tts.yaml"),
-            server_args=["--trust-remote-code", "--enforce-eager", "--disable-log-stats"],
+            server_args=[
+                "--trust-remote-code",
+                "--stage-overrides",
+                '{"0": {"enforce_eager": true}, "1": {"enforce_eager": true}}',
+                "--disable-log-stats",
+            ],
         ),
         id="qwen3-tts-1.7b-base",
     )
@@ -109,7 +119,7 @@ class TestSpeakerEmbeddingBase:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     def test_speaker_embedding_produces_audio(self, omni_server) -> None:
         """speaker_embedding with Base task produces valid WAV audio."""
         url = f"http://{omni_server.host}:{omni_server.port}/v1/audio/speech"
@@ -130,7 +140,7 @@ class TestSpeakerEmbeddingBase:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     def test_speaker_embedding_pcm_not_silence(self, omni_server) -> None:
         """speaker_embedding PCM output contains real audio, not all-silence."""
         url = f"http://{omni_server.host}:{omni_server.port}/v1/audio/speech"
@@ -150,7 +160,7 @@ class TestSpeakerEmbeddingBase:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     def test_speaker_embedding_streaming(self, omni_server) -> None:
         """speaker_embedding works with streaming PCM output."""
         url = f"http://{omni_server.host}:{omni_server.port}/v1/audio/speech"
@@ -182,7 +192,7 @@ class TestSpeakerEmbedding1_7B:
 
     @pytest.mark.advanced_model
     @pytest.mark.tts
-    @hardware_test(res={"cuda": "L4"}, num_cards=1)
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
     def test_2048_dim_embedding_produces_audio(self, omni_server) -> None:
         """2048-dim speaker_embedding with 1.7B-Base model produces valid WAV audio."""
         url = f"http://{omni_server.host}:{omni_server.port}/v1/audio/speech"

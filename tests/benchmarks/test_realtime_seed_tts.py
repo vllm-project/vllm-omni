@@ -9,7 +9,6 @@ import wave
 from types import SimpleNamespace
 
 import pytest
-from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
 
 from vllm_omni.benchmarks import realtime_seed_tts as realtime
 
@@ -158,7 +157,9 @@ def client(monkeypatch):
 def _request(trigger, *, content_ms: int = _CONTENT_MS):
     """Build the real RequestFuncInput the backend receives, extras attached
     the same way ``_attach_seed_tts_to_request_func_input`` attaches them."""
-    request = RequestFuncInput(
+    from vllm_omni.benchmarks.patch.patch import MixRequestFuncInput
+
+    request = MixRequestFuncInput(
         prompt="target text",
         api_url="http://localhost/v1/realtime",
         prompt_len=3,

@@ -9,9 +9,11 @@ import uuid
 from types import SimpleNamespace
 
 import pytest
+from vllm.config.multimodal import MultiModalConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.cache import LruKeyReplicatedReceiverCache, LruKeyReplicatedSenderCache
 from vllm.multimodal.cache.shm import ShmObjectStoreReceiverCache, ShmObjectStoreSenderCache
+from vllm.multimodal.processing import InputProcessingContext
 from vllm.utils.cache import LRUCache
 
 from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexStageRequestContext, DuplexStageSubmission
@@ -39,7 +41,10 @@ def cache_pipeline():
     prompt = {"prompt": "describe", "multi_modal_data": {"image": ["frame"]}}
     downstream = FakeStageClient(final_output=True, next_inputs=[prompt])
     orch, queues = _build_bare_orchestrator(_build_stage_pools([[FakeStageClient()], [downstream]]))
-    model = SimpleNamespace(get_multimodal_config=lambda: SimpleNamespace(mm_processor_cache_gb=0.001))
+    # The pin's receiver cache also reads allow_missing_mm_embeddings, so use
+    # one real config (upstream defaults) shared by the sender and receiver.
+    mm_config = MultiModalConfig(mm_processor_cache_gb=0.001)
+    model = SimpleNamespace(get_multimodal_config=lambda: mm_config)
     sender = LruKeyReplicatedSenderCache(model)
     receiver = LruKeyReplicatedReceiverCache(model)
     media = {"frame-hash": {"pixel_values": [1, 2, 3]}}
@@ -184,12 +189,17 @@ async def test_unsent_cached_item_does_not_desynchronize_lru_eviction(cache_pipe
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [ValueError, asyncio.CancelledError])
 async def test_rollback_preserves_outstanding_shm_media(cache_pipeline, monkeypatch, failure):
-    monkeypatch.setenv("VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME", f"pr8031-{uuid.uuid4().hex}")
+    # Upstream #68900 deprecated VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: the
+    # buffer name now lives on the multimodal config itself, and it must be
+    # ONE stable name shared by the sender and the receiver.
+    buffer_name = f"pr8031-{uuid.uuid4().hex}"
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(world_size=1),
         model_config=SimpleNamespace(
             get_multimodal_config=lambda: SimpleNamespace(
-                mm_processor_cache_gb=0.001, mm_shm_cache_max_object_size_mb=1
+                mm_processor_cache_gb=0.001,
+                mm_shm_cache_max_object_size_mb=1,
+                mm_shm_cache_buffer_name=buffer_name,
             )
         ),
     )
@@ -214,13 +224,19 @@ async def test_rollback_preserves_outstanding_shm_media(cache_pipeline, monkeypa
 @pytest.fixture
 def shm_pipeline(cache_pipeline, monkeypatch, request):
     p = cache_pipeline
-    monkeypatch.setenv("VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME", f"pr8031-{uuid.uuid4().hex}")
     readers = request.param
+    # Upstream #68900 deprecated VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME: the
+    # buffer name now lives on the multimodal config itself. Capture it ONCE:
+    # the sender and the receiver must get the same name (the lambda runs for
+    # both), and it must stay stable across calls.
+    buffer_name = f"pr8031-{uuid.uuid4().hex}"
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(world_size=readers),
         model_config=SimpleNamespace(
             get_multimodal_config=lambda: SimpleNamespace(
-                mm_processor_cache_gb=0.001, mm_shm_cache_max_object_size_mb=1
+                mm_processor_cache_gb=0.001,
+                mm_shm_cache_max_object_size_mb=1,
+                mm_shm_cache_buffer_name=buffer_name,
             )
         ),
     )
@@ -246,7 +262,9 @@ def shm_pipeline(cache_pipeline, monkeypatch, request):
     async def receive(request_id, state, result, **kwargs):
         feature = result.mm_features[0]
         for _ in range(readers):
-            received = SimpleNamespace(mm_hash=feature.mm_hash, identifier=feature.identifier, data=feature.data)
+            received = SimpleNamespace(
+                mm_hash=feature.mm_hash, identifier=feature.identifier, data=feature.data, skip_mm_cache=False
+            )
             p.receiver.get_and_update_features([received])
             assert received.data == {"pixel_values": bytes(400 * 1024)}
         p.received.append(request_id)
@@ -297,7 +315,7 @@ async def test_shm_failed_retries_preserve_unread_older_media(shm_pipeline, path
     await p.submit("retry", path)
     assert "address" in p.processed[-1][1]
     for _ in range(storage.n_readers):
-        feature = SimpleNamespace(mm_hash="older", identifier="older", data=outstanding)
+        feature = SimpleNamespace(mm_hash="older", identifier="older", data=outstanding, skip_mm_cache=False)
         p.receiver.get_and_update_features([feature])
         assert feature.data == original
     for i in range(5):
@@ -346,8 +364,16 @@ async def test_malformed_video_options_fail_only_the_request(cache_pipeline, mon
     processor = p.orch._stage_input_processors[1]
     renderer = processor.renderer
     renderer.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen3_vl"))
+    ctx = InputProcessingContext(SimpleNamespace(get_multimodal_config=lambda: MultiModalConfig()), tokenizer=None)
     renderer.get_mm_processor = mocker.Mock(
-        return_value=SimpleNamespace(info=SimpleNamespace(ctx=SimpleNamespace(get_merged_mm_kwargs=lambda kw, **_: kw)))
+        return_value=mocker.Mock(
+            info=SimpleNamespace(
+                ctx=ctx,
+                _merge_and_resolve_mm_processor_kwargs=lambda kw: ctx.get_merged_mm_kwargs(
+                    kw, supported_mm_processor_kwargs={"videos_kwargs": {"size", "fps", "num_frames"}}
+                ),
+            )
+        )
     )
     original = processor.process_inputs
 

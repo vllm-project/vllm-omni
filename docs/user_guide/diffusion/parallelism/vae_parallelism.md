@@ -7,6 +7,8 @@
 - [Example Script](#example-script)
 - [Configuration Parameters](#configuration-parameters)
 - [Batch Parallel Decode](#batch-parallel-decode)
+- [Spatially-Sharded Decode (Wan and Qwen-Image)](#spatially-sharded-decode-wan-and-qwen-image)
+- [Distributed Encode Split (Wan)](#distributed-encode-split-wan)
 - [Best Practices](#best-practices)
 - [Troubleshooting](#troubleshooting)
 - [Summary](#summary)
@@ -109,10 +111,10 @@ vllm serve Tongyi-MAI/Z-Image-Turbo --omni --port 8091 \
 
 In `DiffusionParallelConfig`:
 
-| Parameter                 | Type   | Default   | Description                                                                                                                                                       |
-| ------------------------- | ------ | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `vae_patch_parallel_size` | int    | 1         | Number of ranks requested for VAE parallelism, including batch mode. Set to 2 or higher to enable. Batch mode caps this degree at the existing worker group size. |
-| `vae_parallel_mode`       | str    | `"tile"`  | `"tile"` for tile/patch decode, `"batch"` for complete-image batch decode, or `"spatial_shard_height"` / `"spatial_shard_width"` for Wan spatial-shard decode.    |
+| Parameter                 | Type   | Default   | Description                                                                                                                                                                                                                                                 |
+| ------------------------- | ------ | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vae_patch_parallel_size` | int    | 1         | Number of ranks requested for VAE parallelism, including batch mode. Set to 2 or higher to enable. Batch mode caps this degree at the existing worker group size.                                                                                           |
+| `vae_parallel_mode`       | str    | `"tile"`  | `"tile"` for tile/patch decode, `"batch"` for complete-image batch decode, or `"spatial_shard_height"` / `"spatial_shard_width"` for Wan and Qwen-Image spatial-shard decode. See [Spatially-Sharded Decode](#spatially-sharded-decode-wan-and-qwen-image). |
 
 Additional requirements:
 
@@ -121,7 +123,7 @@ Additional requirements:
 | `vae_use_tiling` | bool   | False     | Must be set to `True` when using VAE patch parallelism. |
 
 !!! note "Automatic VAE Tiling"
-    When `vae_patch_parallel_size > 1` and the model has a distributed VAE (`DistributedVaeMixin`), tile and spatial-shard modes automatically enable `vae_use_tiling`. Batch mode preserves the requested tiling setting.
+    When `vae_patch_parallel_size > 1` and the model has a distributed VAE (`DistributedVaeMixin`), tile mode automatically enables `vae_use_tiling`. Spatial-shard and batch modes preserve the requested tiling setting: spatial-shard decode is full-frame and does not need tiling. On the Wan VAE, which supports the distributed encode split, the **encode** in spatial-shard modes is distributed only through the tiled path, so set `vae_use_tiling=True` (`--vae-use-tiling`) explicitly if you also want a multi-rank encode; the decode stays spatially sharded either way. Qwen-Image spatial-shard mode has no distributed encode path: encoding stays local regardless of this flag.
 
 ---
 
@@ -186,9 +188,9 @@ outputs when selecting a deployment configuration.
 
 ---
 
-## Spatially-Sharded Decode (Wan)
+## Spatially-Sharded Decode (Wan and Qwen-Image)
 
-The default `vae_parallel_mode="tile"` distributes whole tiles across ranks. For the **Wan** VAE there is an alternative decode strategy, **spatially-sharded decode**, selected via `vae_parallel_mode="spatial_shard_height"` or `vae_parallel_mode="spatial_shard_width"`.
+The default `vae_parallel_mode="tile"` distributes whole tiles across ranks. For **Wan** and **Qwen-Image** VAEs there is an alternative decode strategy, **spatially-sharded decode**, selected via `vae_parallel_mode="spatial_shard_height"` or `vae_parallel_mode="spatial_shard_width"`.
 
 Instead of assigning independent tiles to ranks, spatial-shard decode shards the decoder feature maps along the height (`spatial_shard_height`) or width (`spatial_shard_width`) dimension and exchanges halo rows/columns between neighboring ranks around the spatial convolutions. This keeps the receptive field correct across shard boundaries, so the result matches the single-GPU decode within numerical tolerance.
 
@@ -217,9 +219,12 @@ vllm serve Wan-AI/Wan2.1-T2V-1.3B-Diffusers --omni \
 
 **Constraints and behavior:**
 
-- Spatial-shard decode is **decode-only** and currently implemented for the **Wan** VAE. Other models ignore `spatial_shard_*` modes.
-- It requires `vae_patch_parallel_size` to **match the DiT process group size**. If it does not, the VAE logs a warning and **falls back to tile-parallel decode** at runtime.
-- `spatial_shard_height` and `spatial_shard_width` are mutually exclusive for a given VAE instance (the decoder is patched in place for a single split dimension).
+- Spatial-shard decode is **decode-only**, implemented for **Wan** and **Qwen-Image** (`DistributedAutoencoderKLQwenImage`) VAEs. Other distributed VAE classes (for example `DistributedAutoencoderKLQwenImage21`, `DistributedAutoencoderKL`, and `DistributedAutoencoderKLFlux2`) do not dispatch on `spatial_shard_*` modes and silently run tile-parallel decode when selected.
+- **Wan:** `vae_patch_parallel_size` must match the DiT process group size; a mismatch logs a warning and falls back to tile-parallel decode for latents larger than one tile, whether or not `vae_use_tiling` is set. Chunked (streaming) decode has no tile-parallel path: there it decodes locally on every rank, or raises if `vae_use_tiling` is set.
+- **Qwen-Image:** the size must match the VAE executor process-group size. A mismatch raises `ValueError`; there is no tile fallback. Multiple ranks require initialized distributed execution and an explicit executor group. Single-rank execution without distributed initialization runs full, non-tiled decode.
+- Qwen multi-rank spatial decoding requires all ranks to serve the same request. Combining it with rank-local DP concurrency, such as DiT layer offload with AllGather across DP ranks, raises `ValueError` during model initialization.
+- After Qwen multi-rank spatial decoding patches the decoder, its direction, process group, and parallel size are bound to that instance. Use a fresh VAE to change them or return to tile mode. Wan also binds its patched decoder to one split direction.
+- Qwen support is shared by all pipelines using `DistributedAutoencoderKLQwenImage`, including Ming-Image, Qwen-Image, Krea2, and Anima. Cross-model activation is intentional when the mode is explicitly selected, but the checkpoint validation in this change covers Ming-Image only; the sibling pipelines remain unvalidated on this path. See the [Ming-Image recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/inclusionAI/Ming-Image.md) for deployment configurations and measurement scope.
 
 For end-to-end latency/throughput, launch serving with the desired `vae_parallel_mode` and use the existing diffusion serving benchmark:
 
@@ -228,6 +233,71 @@ python3 benchmarks/diffusion/diffusion_benchmark_serving.py \
     --endpoint /v1/videos --dataset random --task t2v --num-prompts 1 \
     --height 480 --width 832 --num-frames 17 --max-concurrency 1
 ```
+
+---
+
+## Distributed Encode Split (Wan)
+
+When the Wan VAE **encodes** across ranks, `VLLM_OMNI_WAN_VAE_ENCODE_SPLIT`
+selects how the frame is divided:
+
+| Value | Split | Pixels encoded | Seams |
+| ----- | ----- | -------------- | ----- |
+| `tile` (default) | diffusers' overlapping 256/192 tiles, distributed across ranks (28 tiles at 1280x720) | ~1.65x the frame (each overlap is encoded twice) | blended |
+| `rank` | one latent-aligned piece per rank, on the most nearly square grid for the rank count (2x4 for 8 ranks at 720p) | ~1x the frame, plus a context margin on inner edges | margin cropped off, pieces concatenated |
+
+`VLLM_OMNI_WAN_VAE_ENCODE_MARGIN` (latent pixels, default `2`, must be `>= 0`)
+sets the context each `rank` piece reads beyond its edges. A latent pixel is
+8 sample pixels for the Wan2.1-style VAE.
+
+**When it applies.** The split runs only when all of the following hold:
+
+- The pipeline uses the Wan VAE and encodes an input image or video, as Wan2.2
+  I2V, TI2V, S2V and VACE do. Text-to-video does not encode and is unaffected.
+- `vae_patch_parallel_size > 1` with `vae_parallel_mode="tile"` or
+  `"spatial_shard_*"`. `batch` mode encodes locally, and spatial-shard modes
+  shard only the decode.
+- VAE tiling is enabled and the input is larger than one tile (256 sample px
+  in height or width). Smaller inputs use the local encode. Pass
+  `--vae-use-tiling` (`vae_use_tiling=True`) explicitly: with `spatial_shard_*`
+  modes, tiling is not guaranteed to be enabled automatically, and without it
+  the encode runs locally and the split has no effect.
+
+Both variables are read at each encode. Set them in the environment of the
+process that starts vLLM-Omni; spawned diffusion workers inherit it:
+
+```bash
+VLLM_OMNI_WAN_VAE_ENCODE_SPLIT=rank \
+vllm serve Wan-AI/Wan2.2-I2V-A14B-Diffusers --omni \
+    --tensor-parallel-size 2 \
+    --vae-patch-parallel-size 2 \
+    --vae-parallel-mode spatial_shard_height \
+    --vae-use-tiling
+```
+
+**Quality and approximation limits.** Neither split reproduces a single-GPU
+un-tiled encode exactly:
+
+- `tile` blends overlapping tiles.
+- A `rank` piece sees only `margin` latent pixels of context beyond its edges,
+  which is less than the encoder's receptive field. Smaller margins are faster
+  but less accurate.
+- With `margin=0`, pieces get no context at all, and the result is **less
+  accurate than the default `tile` split**. Keep the margin at `1` or more.
+
+Measured on Intel Arc Pro B70 with the Wan2.1-style VAE (as used by
+Wan2.2-I2V-A14B), 1280x720, 81 frames, bf16, against a single-GPU un-tiled
+encode. Time is the slowest rank; rel_l2 covers all latent frames:
+
+| Ranks | `tile` | `rank`, margin 0 | `rank`, margin 1 | `rank`, margin 2 (default) | `rank`, margin 4 |
+| ----- | ------ | ---------------- | ---------------- | -------------------------- | ---------------- |
+| 2 | 8.58 s, rel_l2 9.5e-3 | 5.43 s, 2.4e-2 | 5.76 s, 4.1e-3 | 5.89 s, 2.2e-3 | 5.92 s, 1.6e-3 |
+| 3 | 5.83 s, rel_l2 9.5e-3 | 3.88 s, 3.4e-2 | 3.96 s, 5.7e-3 | 4.08 s, 2.8e-3 | 4.34 s, 2.0e-3 |
+| 4 | 4.46 s, rel_l2 9.5e-3 | 2.76 s, 4.2e-2 | 3.01 s, 5.9e-3 | 3.16 s, 3.0e-3 | 3.25 s, 2.1e-3 |
+
+The error grows slightly with the rank count, because more pieces means more
+inner edges. Validate generated outputs for your model and resolution before
+changing the default.
 
 ---
 
@@ -259,12 +329,13 @@ python3 benchmarks/diffusion/diffusion_benchmark_serving.py \
 WARNING: vae_patch_parallel_size=2 is set but VAE patch parallelism is NOT enabled for xxxPipeline; ignoring.
 ```
 
-**Root Cause**: VAE Patch Parallelism requires the model's VAE to implement `DistributedVaeMixin`. At startup, `vllm_omni/diffusion/registry.py` checks whether the instantiated pipeline has a `.vae` attribute that is an instance of `DistributedVaeMixin`. If it does not, the setting is silently ignored:
+**Root Cause**: VAE Patch Parallelism requires the model's VAE to implement `DistributedVaeMixin`. At startup, `vllm_omni/diffusion/registry.py` checks whether the instantiated pipeline has a `.vae` attribute that is an instance of `DistributedVaeMixin`. If it does not, and the pipeline does not set `handles_vae_patch_parallel = True` to declare that it wires the knob into its own codec, the setting is ignored with this warning:
 
 ```python
 vae_pp_size = od_config.parallel_config.vae_patch_parallel_size
 is_distributed_vae = hasattr(model, "vae") and isinstance(model.vae, DistributedVaeMixin)
-if vae_pp_size > 1 and not is_distributed_vae:
+handles_vae_pp = getattr(model, "handles_vae_patch_parallel", False)
+if vae_pp_size > 1 and not is_distributed_vae and not handles_vae_pp:
     logger.warning(
         "vae_patch_parallel_size=%d is set but VAE patch parallelism is NOT enabled for %s; ignoring.",
         vae_pp_size,
