@@ -1,0 +1,8 @@
+base_config: qwen2_5_omni.yaml
+
+stages:
+  - stage_id: 0
+    speculative_config:
+      method: eagle3
+      model: thoughtworks/Qwen2.5-7B-Instruct-Eagle3
+      num_speculative_tokens: 3

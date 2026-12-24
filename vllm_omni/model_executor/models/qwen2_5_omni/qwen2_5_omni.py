@@ -40,6 +40,7 @@ from vllm_omni.model_executor.layers.rotary_embedding.mrope import (
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni_thinker import (
+    Qwen2_5OmniEagle3Mixin,
     Qwen2_5OmniThinkerDummyInputsBuilder,
     Qwen2_5OmniThinkerMultiModalProcessor,
     Qwen2_5OmniThinkerProcessingInfo,
@@ -87,12 +88,20 @@ def resolve_speaker(requested: object) -> str:
     dummy_inputs=Qwen2_5OmniThinkerDummyInputsBuilder,
 )
 class Qwen2_5OmniForConditionalGeneration(
-    nn.Module, SupportsMultiModal, SupportsPP, SupportsMRoPE, Qwen2_5OmniConditionalGenerationMixin, CustomProcessMixin
+    nn.Module,
+    SupportsMultiModal,
+    SupportsPP,
+    SupportsMRoPE,
+    Qwen2_5OmniEagle3Mixin,
+    Qwen2_5OmniConditionalGenerationMixin,
+    CustomProcessMixin,
 ):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.has_preprocess = False
         self.have_multimodal_outputs = True
+        self._returns_aux_hidden_states = False
+        self._num_aux_hidden_states = 0
         config: Qwen2_5OmniConfig = vllm_config.model_config.hf_config
         if not hasattr(config, "thinker_config"):
             # Upstream get_config unwraps the checkpoint to the bare thinker config;
@@ -125,8 +134,6 @@ class Qwen2_5OmniForConditionalGeneration(
         # else-branch below, so an unset stage would otherwise build no submodule
         # at all and fail later at self.thinker.
         self.model_stage = getattr(vllm_config.model_config, "model_stage", None) or "thinker"
-        # AR forwards return tensors; only Code2Wav returns OmniOutput.
-        self.mrv2_forward_returns_tensor = self.model_stage in ("thinker", "talker")
         if self.model_stage == "thinker":
             # Initialize thinker model (multimodal processing)
             self.thinker = init_vllm_registered_model(
@@ -288,7 +295,7 @@ class Qwen2_5OmniForConditionalGeneration(
         sampler=None,
         additional_information: dict[str, object] | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors | OmniOutput:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors | OmniOutput:
         """
         Workflow:
         1) Thinker: multimodal understanding → text hidden states.
@@ -361,13 +368,26 @@ class Qwen2_5OmniForConditionalGeneration(
                 **kwargs,
             )
 
-            if isinstance(thinker_output, tuple):
+            aux_hidden_states = None
+            if self._returns_aux_hidden_states:
+                text_hidden_states, aux_hidden_states = thinker_output
+                if not isinstance(aux_hidden_states, (list, tuple)) or len(aux_hidden_states) != (
+                    self._num_aux_hidden_states
+                ):
+                    raise RuntimeError(
+                        f"Qwen2.5-Omni Thinker returned {type(aux_hidden_states).__name__} for the drafter's "
+                        f"{self._num_aux_hidden_states} target layers"
+                    )
+            elif isinstance(thinker_output, tuple):
                 embeds, text_hidden_states = thinker_output
             else:
                 text_hidden_states = thinker_output
 
             # AR stages expose tensors to native CUDA graph capture/replay.
-            return text_hidden_states.reshape(-1, text_hidden_states.shape[-1])
+            text_hidden_states = text_hidden_states.reshape(-1, text_hidden_states.shape[-1])
+            if aux_hidden_states is not None:
+                return text_hidden_states, aux_hidden_states
+            return text_hidden_states
 
         # 2) Talker (if codec not provided)
         if self.model_stage == "talker":
