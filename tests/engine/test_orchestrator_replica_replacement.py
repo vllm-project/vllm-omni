@@ -111,3 +111,37 @@ async def test_current_reader_error_still_propagates(stage_type: str) -> None:
     with pytest.raises(RuntimeError, match="current reader failed"):
         await asyncio.wait_for(orch._orchestration_loop_event_driven(), timeout=3)
     assert pool.membership_listener is None
+
+
+@pytest.mark.asyncio
+async def test_replaced_client_cannot_restore_waiting_count(mocker) -> None:
+    pool = StagePool(0, [])
+    pool.add_client("old", mocker.Mock(stage_type="llm"), replica_id=0)
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.stage_pools = [pool]
+    orch._stat_logger = None
+    orch._prom_metrics = mocker.Mock()
+    orch._stage_replica_waiting = {}
+    orch._engines_waiting_counter = None
+    orch._stage_replica_to_engine_idx = {}
+    orch._route_upstream_first_audio = mocker.AsyncMock()
+    orch._handle_kv_ready_raw_outputs = mocker.AsyncMock()
+    orch._stamp_poll_segment_finished = mocker.Mock()
+
+    async def replace_during_processing(*args, **kwargs):
+        pool.remove_client("old")
+        orch._remove_stage_replica_metrics(0, 0)
+        pool.add_client("new", mocker.Mock(stage_type="llm"), replica_id=0)
+        return []
+
+    orch._update_stage_replica_waiting(0, 0, 2)
+    pool.process_llm_raw_outputs = mocker.AsyncMock(side_effect=replace_during_processing)
+    batch = EngineCoreOutputs(scheduler_stats=mocker.Mock(num_waiting_reqs=7))
+    await orch._process_llm_stage_outputs(0, 0, batch, set())
+    assert orch._stage_replica_waiting == {}
+    orch._prom_metrics.set_stage_waiting_requests.assert_called_with(0, 0)
+
+    pool.process_llm_raw_outputs = mocker.AsyncMock(return_value=[])
+    fresh = EngineCoreOutputs(scheduler_stats=mocker.Mock(num_waiting_reqs=3))
+    await orch._process_llm_stage_outputs(0, 0, fresh, set())
+    orch._prom_metrics.set_stage_waiting_requests.assert_called_with(0, 3)
