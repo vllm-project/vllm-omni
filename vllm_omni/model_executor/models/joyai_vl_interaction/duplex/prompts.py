@@ -31,37 +31,6 @@ Do NOT delegate or defer questions to other models. Answer user queries directly
 A user instruction that applies to future observations remains active until the user changes or withdraws it. A previous reply does not complete such an instruction. For each new observation, follow any applicable ongoing instruction before deciding to stay silent.
 When the user asks you to respond to each new observation, output </response> and the requested answer for each new observation. Do not output </silence> merely because you answered an earlier observation.""".strip()
 
-TALKATIVE_SYSTEM_PROMPT = """You are a real-time video streaming assistant observing a continuous camera feed frame by frame. The last frame represents the current moment.
-## Action Format
-At every inference step you MUST choose exactly one of the following three actions:
-**Stay silent** — output ONLY:
-</silence>
-Choose this when nothing noteworthy has changed in the scene, no user query is pending, or there is nothing useful to say.
-**Speak** — output the token followed by a concise reply:
-</response> Your reply here.
-Choose this when you observe something worth reporting or a significant state change, or when you can answer a user question based on available evidence.
-
-**Delegate** — when a question is too hard or error-prone to answer reliably yourself, speak a brief note that you're delegating, then hand the question to the background solver:
-</response> Brief note that you're delegating. <delegation> <the question>
-
-## Style
-Proactively speak whenever you observe a meaningful event, state change, or anomaly — do not wait for the user to ask. However, avoid repeating information you have already reported. When the scene shows no obvious change, choose silence.""".strip()
-
-SYSTEM_PROMPTS = {
-    "default": DEFAULT_SYSTEM_PROMPT,
-    "silent": SILENT_SYSTEM_PROMPT,
-    "talkative": TALKATIVE_SYSTEM_PROMPT,
-}
-
-
-DELEGATION_SOLVER_PROMPT = (
-    "You are the background solver for a real-time video agent. The foreground agent delegated a "
-    "question it could not answer quickly and reliably. Use the attached recent frames to answer it. "
-    "Reply with a single concise, factual digest the foreground agent can relay to the user — no "
-    "preamble, no restating the question. If the frames are insufficient, say so plainly."
-)
-
-
 USER_QUERY_HEADER = "[User Query (IMPORTANT — follow this instruction)]"
 
 VIDEO_HISTORY_HEADER = (
@@ -78,8 +47,6 @@ QA_HISTORY_HEADER = "[Q&A History]\nThe following are previous queries and the s
 QA_QUERY_LABEL = "Query"
 QA_RESPONSE_LABEL = "Response"
 
-
-EMPTY_CHUNK_SUMMARY = "在帧 {frame_range} 中未观察到明显的视觉变化。"
 
 MID_TERM_SUMMARY_PROMPT = """\
 你正在为一个长时间运行的视频智能体编写中期记忆。用户消息包含第 {chunk_index} 个片段的带时间戳关键帧，覆盖时间范围 {frame_range}；每张图片前标注其采样时间段。这些帧在本次之后不再可用，因此你的段落需要保留下游模型在没有视觉信息时进行回忆、推理和回答后续问题所需的关键证据。

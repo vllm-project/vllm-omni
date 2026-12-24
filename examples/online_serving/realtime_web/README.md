@@ -11,6 +11,8 @@ This implements [RFC #7222](https://github.com/vllm-project/vllm-omni/issues/722
 | `qwen3-turn --vad` | Server detects trailing silence; speech interrupts replies | Sampled frames with each spoken turn | Yes |
 | `qwen3-turn --semantic-vad` | Silero detects pauses; Smart Turn checks completion; speech interrupts replies | Sampled frames with each spoken turn | Yes |
 | `aura-ptt` | Hold **Hold to talk**; release commits. Hold also stops local playback | Sticky frames with speech; vision-follow every 2 frames only while unlocked (locked from PTT release until text-final / listen) | Yes |
+| `aura-ptt --vad` | Server detects trailing silence; speech interrupts replies | Sticky frames with speech; vision-follow is video-only between utterances | Yes |
+| `aura-ptt --semantic-vad` | Silero detects pauses; Smart Turn checks completion; speech interrupts replies | Sticky frames with speech; vision-follow is video-only between utterances | Yes |
 | `joyai-turn` | Latest observation once per second while idle, or **Send observation**; waits for response completion and playback | Camera frames without audio input | Yes |
 | `joyai-turn --speech-input` | Hold to talk; release commits speech, then camera observations resume while idle | Latest frame with speech and camera-only observations | Yes |
 | `joyai-turn --speech-input --vad` | Server detects trailing silence; speech interrupts replies | Latest frame with each utterance; no automatic camera-only commits | Yes |
@@ -68,9 +70,13 @@ speak. **Unmute** resumes combined microphone/video input. Turning the camera
 off while muted stops input uploads. This requires a backend with MiniCPM
 video-only input support.
 
-## AURA: push-to-talk duplex
+## AURA: duplex Realtime
 
-AURA has no client VAD. Start the duplex serve, then the thin wrapper:
+Turn control is either **push-to-talk** (default) or engine VAD
+(`--vad` / `--semantic-vad`). Start the duplex serve (see
+[`aura_omni`](../aura_omni/README.md)), then the thin wrapper or the shared host
+with `--profile aura-ptt`. Keep **Camera** on so sticky frames travel with audio.
+MiniCPM / Qwen profiles do not set `pushToTalk`, so the PTT control stays hidden.
 
 ```bash
 bash examples/online_serving/aura_omni/run_duplex_smoke_serve.sh
@@ -79,26 +85,59 @@ python -m examples.online_serving.aura_omni.realtime_web \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
 ```
 
-Or select the profile on the shared host:
+Or:
 
 ```bash
 python -m examples.online_serving.realtime_web --profile aura-ptt \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
 ```
 
-Open the UI, start a session, optionally enable **Camera**, then **hold**
-**Hold to talk** to stream `is_speech=true` PCM (with sticky camera frames).
-**Release** to `input_audio_buffer.commit`. Holding the button stops playback
+Add `--vad` or `--semantic-vad` to either UI command. Open the UI, start a
+session, and enable **Camera**. Frames are captured at 2 fps.
+
+### Push-to-talk (default)
+
+**Hold to talk** streams `is_speech=true` PCM (with sticky camera frames).
+**Release** sends `input_audio_buffer.commit`. Holding the button stops playback
 in the browser only; the in-flight response is not cancelled on the server.
-With the camera on, frames are still captured at 2 fps. While the button is
-up they are committed once per two frames (`is_speech=false` + silent PCM).
-Both frames of that commit are sent and packed as one video (`<|video_pad|>`).
-Turns still open from this client commit, not from a server-side auto trigger.
-but only after the prior spoken turn unlocks (text-final or `response.listen`).
-Release itself locks vision immediately so a follow-up frame cannot abort the
-just-committed speech turn on Stage0/1 (`max_num_seqs=1`). Audio still playing
-does not hold the next vision turn once text is done.
-MiniCPM / Qwen profiles do not set `pushToTalk`, so the PTT control stays hidden.
+
+While the button is up, idle frames are committed once per two frames: a
+frame-only `input_audio_buffer.append` (`video_frames`, `is_speech: false`, no
+PCM) followed by an explicit `input_audio_buffer.commit`. Both frames of that
+commit are packed as one video (`<|video_pad|>`). Turns still open from this
+client commit, not from a server-side auto trigger, and only after the prior
+spoken turn unlocks (text-final or `response.listen`). Release itself locks
+vision immediately so a follow-up frame cannot abort the just-committed speech
+turn on Stage0/1 (`max_num_seqs=1`). Audio still playing does not hold the next
+vision turn once text is done.
+
+### Server VAD (`--vad` and `--semantic-vad`)
+
+These flags replace push-to-talk: the mic stays open, the Hold control is
+hidden, and the engine commits after a pause. Speech can interrupt generation
+and playback. Idle camera observations stay on, but they are video-only (no
+silent PCM pad) so they do not look like speech to Silero.
+
+`--vad` uses Silero `server_vad` (~500 ms of trailing silence).
+`--semantic-vad` uses the same mic path plus Smart Turn (`eagerness: auto`:
+about 1.2 s before a complete-turn check, up to 4 s if incomplete). See
+[Semantic VAD](#semantic-vad-silero--smart-turn) for the artifact and eagerness
+details.
+
+The engine loads Silero / Smart Turn from the Hugging Face cache (it does not
+download while serving). Optional `duplex_session.server_vad_model_path` and
+`semantic_vad_model_path` pin local ONNX files; they are not required when the
+pinned artifacts are already cached.
+
+```bash
+python -m examples.online_serving.realtime_web --profile aura-ptt --vad \
+    --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
+```
+
+```bash
+python -m examples.online_serving.realtime_web --profile aura-ptt --semantic-vad \
+    --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
+```
 
 ## JoyAI: camera observations and spoken replies
 
@@ -377,9 +416,10 @@ This Qwen3 UI profile requires the server-VAD deployment above.
 
 - `--backend` / `--ws-backend`: backend WebSocket origin (not the full `/v1/realtime` URL).
 - `--model`: override the wrapper's model name.
-- `--manual` / `--vad` / `--semantic-vad`: Qwen turn control; manual turns are
-  the default. `--vad` uses Silero only; `--semantic-vad` requires `qwen3-turn`
-  and both Silero and Smart Turn artifacts (see [Semantic VAD](#semantic-vad-silero--smart-turn)).
+- `--manual` / `--vad` / `--semantic-vad`: turn control; manual turns are
+  the default. `--vad` uses Silero only; `--semantic-vad` is for `qwen3-turn`
+  or `aura-ptt` and needs both Silero and Smart Turn artifacts (see
+  [Semantic VAD](#semantic-vad-silero--smart-turn)).
 - `--public-realtime-url`: optional browser-visible WebSocket URL; otherwise the
   static host proxies `/v1/realtime` on the same origin.
 - `--host`, `--port`: UI bind address and port (default port 7862).

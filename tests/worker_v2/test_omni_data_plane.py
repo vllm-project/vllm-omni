@@ -16,6 +16,7 @@ from vllm import SamplingParams
 
 from vllm_omni.core.sched.output import OmniChunkRecvHandle
 from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker_v2.delivery import DeliveryCancelledError, DeliveryState, OmniDeliveryManager
 from vllm_omni.worker_v2.native_output_worker import NativeOutputWorker
@@ -53,6 +54,7 @@ def _bare_plane(*, delivery_timeout_s=1.0, shutdown_timeout_s=1.0):
         _native_output_closed=False,
         _native_outputs_in_flight=defaultdict(int),
         _native_terminal_pending=set(),
+        _local_stage_payload_cache={},
         _native_resumable=False,
         _uncommitted_payloads={},
         _paused_chunk_receivers=set(),
@@ -94,6 +96,67 @@ def plane():
     yield p
     if getattr(p, "_native_output_worker", None) is not None:
         p._stop_output_worker()
+
+
+@pytest.mark.parametrize("skip", [True, False])
+def test_skip_flag_is_control_only(raw_plane, skip):
+    raw_plane._model_mode = "ar"
+    payload = {"meta": {"skip_generation": skip}}
+    assert not raw_plane._payload_is_consumable(payload)
+    assert raw_plane._extract_scheduling_metadata_update(payload) is None
+    payload["meta"]["finished"] = torch.tensor(True)
+    assert not raw_plane._payload_is_consumable(payload)
+    update = raw_plane._extract_scheduling_metadata_update(payload)
+    assert update.input_terminal and update.skip_generation is skip
+
+
+@pytest.mark.parametrize("can_send, connected", [(True, True), (False, True), (True, False)])
+def test_terminal_skip_relays_without_a_model_slot(monkeypatch, can_send, connected):
+    marker = {"meta": {"finished": torch.tensor(True), "skip_generation": True}}
+    packets = []
+    sent = []
+
+    def broadcast(packet, src):
+        if packet is not None:
+            packets.append(packet)
+        return packets[0]
+
+    for rank in (0, 1):
+        plane = _bare_plane()
+        plane.init_omni_connectors(SimpleNamespace(stage_id=1, async_chunk=True), SimpleNamespace(), synchronous=True)
+        plane._omni_connector = object() if connected else None
+        plane._can_send = can_send
+        group = SimpleNamespace(world_size=2, rank_in_group=rank, broadcast_object=broadcast)
+        monkeypatch.setattr(plane, "_get_local_tp_group", lambda group=group: group)
+        plane._request_ids_mapping["internal"] = "external"
+        plane._chunk_receiver_handles["internal"] = OmniChunkRecvHandle("internal", "external")
+        if rank == 0:
+            plane._local_stage_payload_cache["internal"] = {**marker, "ids": {"output": [42]}}
+            plane._chunk_finished_req_ids.add("internal")
+            plane._local_request_metadata["internal"] = plane._extract_scheduling_metadata_update(marker)
+
+        def enqueue(request, payload, **kwargs):
+            sent.append((plane._resolve_external_req_id(request, request.req_id), payload))
+            return True, None
+
+        monkeypatch.setattr(plane, "_enqueue_chunk_payload", enqueue)
+        update = plane.get_omni_connector_output().request_metadata["internal"]
+        assert update.input_terminal and update.skip_generation
+        assert plane.get_local_stage_payload("internal") is not None
+        assert plane.request_terminal({"internal"}) == int(can_send and connected and rank == 0)
+        assert "internal" not in plane._local_stage_payload_cache
+        assert "internal" not in plane._chunk_receiver_handles
+        assert "internal" not in plane._request_ids_mapping
+        assert plane.request_terminal({"internal"}) == 0
+    assert sent == ([("external", marker)] if can_send and connected else [])
+
+
+@pytest.mark.parametrize("payload", [torch.ones(2), {"meta": None}, {"meta": {"skip_generation": True}}])
+def test_terminal_ignores_incomplete_skip_marker(raw_plane, payload):
+    raw_plane._can_send = False
+    raw_plane._local_stage_payload_cache["internal"] = payload
+    assert raw_plane.request_terminal({"internal"}) == 0
+    assert not raw_plane.record.cleaned
 
 
 def test_deferred_frame_keeps_other_requests_and_terminal_flush(plane):
@@ -307,6 +370,36 @@ def test_native_resumable_publishes_only_scheduler_commits(plane, reserve_output
     assert terminal_payload is None
 
 
+def test_native_resumable_stage_final_skips_send_and_still_cleans_up(plane):
+    from vllm_omni.core.sched.output import OmniChunkCommit
+
+    plane._native_resumable = True
+    plane._code_prompt_token_ids = {"asr-ext": [torch.tensor([[10]])]}
+    plane._ramp_chunk_count["asr-ext"] = 1
+    request = _final_stage_request("asr", "asr-ext", final_stage_id=0)
+    request.resumable = True
+    plane.register_request(request)
+
+    plane.reserve_outputs(["asr"])
+    output = OmniModelRunnerOutput(
+        req_ids=["asr"],
+        sampled_token_ids=[[21]],
+        prompt_logprobs_dict={},
+        inter_stage_outputs=[{"codes.audio": torch.tensor([[21]])}],
+    )
+    plane.publish_output(output)
+    assert output.inter_stage_outputs is None
+    assert plane.record.batches == []
+
+    plane.commit_resumable_outputs([OmniChunkCommit("asr", [21], segment_finished=True, request_finished=True)])
+    assert plane.record.batches == []
+    assert "asr-ext" not in plane._code_prompt_token_ids
+    assert "asr-ext" not in plane._ramp_chunk_count
+    assert "asr" not in plane._native_outputs_in_flight
+    assert plane.record.cleaned == ["asr"]
+    assert "asr" not in plane._native_requests
+
+
 def test_tp_follower_does_not_hold_resumable_outputs(raw_plane):
     from vllm_omni.core.sched.output import OmniChunkCommit
 
@@ -459,6 +552,175 @@ def test_emit_cohort_one_batch_and_trims_non_resumable_history(plane):
     )
     request, _ = plane.record.batches[1][0]
     assert request.output_token_count == 1025 and request.all_token_ids == []
+
+
+def _final_stage_request(
+    req_id: str,
+    external_req_id: str,
+    *,
+    final_stage_id: int,
+    return_stage_payload: bool = False,
+) -> SimpleNamespace:
+    info = {"omni_final_stage_id": final_stage_id, "omni_return_stage_payload": return_stage_payload}
+    request = _new_request(req_id, external_req_id)
+    request.resumable = False
+    request.additional_information = serialize_additional_information(info)
+    return request
+
+
+def test_stage_final_request_skips_downstream_chunks_and_still_cleans_up(plane):
+    request = _final_stage_request("asr", "asr-ext", final_stage_id=0)
+    plane.register_request(request)
+    emitted = plane.emit_chunks(
+        req_ids=["asr"],
+        inter_stage_outputs=[{"codes.audio": "should-not-send"}],
+        sampled_token_ids=[[21]],
+        terminal_req_ids=set(),
+    )
+    assert emitted == 0 and plane.record.batches == []
+    assert "asr" in plane._native_requests
+    assert plane.request_terminal({"asr"}) == 0
+    assert plane.record.batches == []
+    assert plane.record.cleaned == ["asr"]
+    assert "asr" not in plane._native_requests
+
+
+def test_stage_final_mixed_batch_sends_only_non_final(plane):
+    plane.register_request(_final_stage_request("asr", "asr-ext", final_stage_id=0))
+    plane.register_request(_final_stage_request("tts", "tts-ext", final_stage_id=1))
+    emitted = plane.emit_chunks(
+        req_ids=["asr", "tts"],
+        inter_stage_outputs=[{"codes.audio": "asr"}, {"codes.audio": "tts"}],
+        sampled_token_ids=[[21], [22]],
+        terminal_req_ids={"asr", "tts"},
+    )
+    assert emitted == 1
+    [(snapshot, payload)] = plane.record.batches[0]
+    assert snapshot.external_req_id == "tts-ext"
+    assert payload == {"codes": {"audio": "tts"}}
+    assert plane.record.cleaned == ["asr", "tts"]
+
+
+@pytest.mark.parametrize(
+    "additional_information,stage_id",
+    [
+        (None, 0),
+        ({}, 0),
+        ({"omni_final_stage_id": "nope"}, 0),
+        ({"omni_final_stage_id": True}, 0),
+        ({"omni_final_stage_id": False}, 0),
+        (serialize_additional_information({"omni_final_stage_id": False}), 0),
+        (object(), 0),
+        ({"omni_final_stage_id": True}, 1),
+    ],
+    ids=[
+        "missing",
+        "empty",
+        "malformed",
+        "bool_true",
+        "bool_false",
+        "serialized_bool_false",
+        "non_mapping",
+        "bool_true_stage1",
+    ],
+)
+def test_missing_or_malformed_final_stage_metadata_keeps_sending(plane, additional_information: object, stage_id: int):
+    plane._stage_id = stage_id
+    request = _new_request()
+    request.resumable = False
+    request.additional_information = additional_information
+    plane.register_request(request)
+    assert (
+        plane.emit_chunks(
+            req_ids=["internal"],
+            inter_stage_outputs=[{"codes.audio": 1}],
+            sampled_token_ids=[[21]],
+            terminal_req_ids=set(),
+        )
+        == 1
+    )
+    assert len(plane.record.batches) == 1
+
+
+def test_stage_final_skip_matches_nonzero_stage_id(plane):
+    plane._stage_id = 1
+    request = _final_stage_request("tts", "tts-ext", final_stage_id=1)
+    plane.register_request(request)
+    emitted = plane.emit_chunks(
+        req_ids=["tts"],
+        inter_stage_outputs=[{"codes.audio": "should-not-send"}],
+        sampled_token_ids=[[21]],
+        terminal_req_ids={"tts"},
+    )
+    assert emitted == 0 and plane.record.batches == []
+    assert plane.record.cleaned == ["tts"]
+
+
+def test_return_stage_payload_still_sends_at_final_stage(plane):
+    request = _final_stage_request("dbg", "dbg-ext", final_stage_id=0, return_stage_payload=True)
+    plane.register_request(request)
+    assert (
+        plane.emit_chunks(
+            req_ids=["dbg"],
+            inter_stage_outputs=[{"codes.audio": 1}],
+            sampled_token_ids=[[21]],
+            terminal_req_ids=set(),
+        )
+        == 1
+    )
+    assert plane.record.batches[0][0][0].external_req_id == "dbg-ext"
+
+
+def test_full_payload_stage_final_skip_and_return_stage_payload(plane):
+    plane._async_chunk = False
+    plane.register_request(_final_stage_request("asr", "asr-ext", final_stage_id=0))
+    plane.register_request(_final_stage_request("dbg", "dbg-ext", final_stage_id=0, return_stage_payload=True))
+    audio = torch.tensor([[1, 2]])
+    emitted = plane.emit_chunks(
+        req_ids=["asr", "dbg"],
+        inter_stage_outputs=[{"codes.audio": audio}, {"codes.audio": audio}],
+        sampled_token_ids=[[21], [22]],
+        terminal_req_ids={"asr", "dbg"},
+    )
+    assert emitted == 1
+    [(snapshot, payload)] = plane.record.batches[0]
+    assert snapshot.external_req_id == "dbg-ext"
+    torch.testing.assert_close(payload["codes.audio"], audio)
+    assert plane.record.cleaned == ["asr", "dbg"]
+
+
+def test_audex_zero_codec_terminal_does_not_kill_native_send(plane):
+    from vllm_omni.model_executor.stage_input_processors.audex import thinker2code2wav_async_chunk
+
+    plane._custom_process_func = thinker2code2wav_async_chunk
+    plane._omni_connector = SharedMemoryConnector({"extra": {"codec_chunk_frames": 2}})
+    plane.request_payload = {}
+    payloads = []
+
+    def send_chunks(entries, **_kw):
+        for snapshot, model_output in entries:
+            payloads.append(
+                plane._build_custom_process_payload(
+                    snapshot.external_req_id, snapshot, model_output, propagate_errors=True
+                )
+            )
+        return len(entries)
+
+    plane.send_chunks = send_chunks
+    request = _new_request()
+    request.resumable = False
+    plane.register_request(request)
+    plane.emit_chunks(
+        req_ids=["internal"],
+        inter_stage_outputs=None,
+        sampled_token_ids=[[1, 2, 3]],
+        terminal_req_ids=set(),
+    )
+    plane.request_terminal({"internal"})
+    assert len(payloads) == 2 and payloads[0] is None
+    assert payloads[-1] is not None
+    assert payloads[-1].codes.audio.shape == (0, 1)
+    assert bool(payloads[-1].meta.finished)
 
 
 @pytest.mark.parametrize("model_type", ["ming3", "cosyvoice3", "audex", "step_audio2", "nemotron_voicechat"])
