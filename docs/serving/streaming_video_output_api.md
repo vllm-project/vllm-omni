@@ -320,6 +320,35 @@ ABot-World 0.5 Iris also takes prompt switches, a `skill` modality and text
 action keys; see
 [ABot-World 0.5 Iris](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACVLab/ABot-World.md#abot-world-05-iris).
 
+Models that register the reference modality (such as Vidu S3 Avatar) accept
+reference-image updates on `event.multi_modal_data.reference` at chunk
+boundaries, using either local `reference_image_paths` (validated against
+`--allowed-local-media-path`) or inline `image_references` entries shaped as
+`[{"image_url": "data:image/png;base64,..."}]` (remote HTTP/HTTPS URLs are
+rejected to keep the control loop non-blocking; passing an empty list clears
+active references). Control messages are capped at 128 KiB by default, rising
+to 4 MiB only for `session.interaction` payloads that carry inline
+`image_references`. Initial references can also be passed in `session.start`
+via `extra_params.reference_image_paths`,
+`extra_params.reference_image_references`, or `extra_params.reference_timeline`.
+
+```json
+{
+  "type": "session.interaction",
+  "interaction": {
+    "event_id": "swap-outfit-1",
+    "event": {
+      "prompt": "The speaker wears the red jacket on the sunset beach.",
+      "multi_modal_data": {
+        "reference": {
+          "reference_image_paths": ["/media/jacket.png", "/media/beach.png"]
+        }
+      }
+    }
+  }
+}
+```
+
 The example client's `--prompt-updates` and `--camera-updates` schedules assign
 a distinct `event_id` to each entry within the session, including entries with
 equal timestamps or timestamps less than a millisecond apart. These IDs are

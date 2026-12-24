@@ -447,3 +447,327 @@ def test_vidu_realtime_prepare_encode_error_leaves_active_session_unset(tmp_path
     with pytest.raises(OmniClientError, match="non-empty text prompt"):
         pipe.prepare_encode(bad_state)
     assert pipe._active_session is None
+
+
+def test_vidu_avatar_reference_interaction_and_composite_events(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
+    from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3ReferenceInteractionHandler
+
+    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(vidu.current_omni_platform, "synchronize", lambda: None)
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(vidu, "get_world_group", lambda: group)
+    monkeypatch.setattr(
+        vidu, "resolve_checkpoint", lambda *_: ({"num_attention_heads": 32, "hidden_size": 128, "num_layers": 2}, None)
+    )
+    monkeypatch.setitem(vidu.RESOLUTION_PRESETS, "384", 16)
+    monkeypatch.setattr(vidu, "build_avatar_audio", lambda *_a, **_kw: torch.zeros(1, 65, HEAD_AUDIO + 3 * BODY_AUDIO))
+
+    config = _config_for(tmp_path, "avatar-mini")
+    config.step_execution = True
+    config.streaming_output = True
+    config.engine_backend = vidu.AR_ENGINE
+    config.model_config["stage_residency"] = "resident"
+    config.model_config["ar_diffusion_max_grid_tokens"] = 1
+    pipe = vidu.ViduS3Pipeline(od_config=config)
+
+    monkeypatch.setattr(
+        pipe,
+        "_encode_text",
+        lambda texts, _: (
+            [torch.ones(1, len(text.split()), 4) for text in texts],
+            [torch.ones(1, len(text.split()), dtype=torch.bool) for text in texts],
+        ),
+    )
+    encode_calls = []
+
+    class _TrackingCodec(_Codec):
+        def encode(self, pixels, *, image=False):
+            encode_calls.append(tuple(pixels.shape[-2:]))
+            return torch.full((1, 48, 1, pixels.size(-2) // 16, pixels.size(-1) // 16), float(len(encode_calls)))
+
+    pipe.vae = _TrackingCodec()
+    pipe.refiner = SimpleNamespace(
+        reset=lambda: None,
+        infer=lambda req: req.video_latent.repeat_interleave(2, dim=-1).repeat_interleave(2, dim=-2),
+    )
+
+    seen_requests = []
+
+    def infer(req, *, ar_kv):
+        first = req.mode == "prefill"
+        frames = 1 if first else BODY_FRAMES
+        audio = HEAD_AUDIO if first else BODY_AUDIO
+        paged = ViduS3PagedHistory(ar_kv, frames, audio)
+        seen_requests.append(req)
+        rows = [torch.full((frames, 32, 4), float(len(seen_requests))) for _ in range(2)]
+        layers = [(row, -row, row[:1].expand(audio, -1, -1), -row[:1].expand(audio, -1, -1)) for row in rows]
+        paged.append(layers, sink_chunks=2, window_chunks=5)
+        return torch.zeros(1, 48, frames, 1, 1)
+
+    pipe.backbone = SimpleNamespace(infer=infer, reset=lambda: None)
+
+    ref0 = tmp_path / "ref0.png"
+    ref1 = tmp_path / "ref1.png"
+    ref2 = tmp_path / "ref2.png"
+    for idx, path in enumerate((ref0, ref1, ref2)):
+        Image.new("RGB", (16, 16), (idx * 50, 0, 0)).save(path)
+
+    coordinator = InteractionCoordinator.build(pipe, config)
+    assert coordinator.has_modality("prompt")
+    assert coordinator.has_modality("reference")
+
+    state = StepRequestState(
+        request_id="req-1",
+        prompt={
+            "prompt": "hello",
+            "multi_modal_data": {"image": Image.new("RGB", (16, 16)), "audio": (torch.ones(72_000), 48_000)},
+        },
+        sampling=OmniDiffusionSamplingParams(
+            num_frames=37,
+            extra_args={"backbone_resolution": "384", "reference_image_paths": [str(ref0)]},
+        ),
+    )
+    runner = make_runner(pipe, step_execution=True)
+
+    def execute(self, _scheduled):
+        if not state.chunk_index:
+            pipe.prepare_encode(state)
+            self.state_cache[state.request_id] = state
+        pipe.prepare_next_chunk(state)
+        pipe.denoise_step(InputBatch.make_batch([state]), states=[state])
+        result = pipe.post_decode(state)
+        return BatchRunnerOutput.from_list(
+            [RunnerOutput(request_id=state.request_id, finished=result.finished, result=result)]
+        )
+
+    monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
+
+    runner.execute_stepwise(scheduler_output())
+    assert len(seen_requests) == 2
+    assert seen_requests[0].cache_references is True
+    assert seen_requests[1].cache_references is True
+    assert len(seen_requests[0].references) == 1
+    assert seen_requests[1].references is seen_requests[0].references
+
+    with pytest.raises(ValueError, match="at most 3"):
+        coordinator.enqueue_parts(
+            state,
+            parts=[
+                ("prompt", {"prompt": "should not enqueue"}),
+                ("reference", {"reference_image_paths": [str(ref0)] * 4}),
+            ],
+            event_id="bad-composite",
+            received_at=1.0,
+            transition_chunks=0,
+        )
+    assert "prompt" not in state.interaction_sessions
+    assert "reference" not in state.interaction_sessions
+
+    wide_img = Image.new("RGB", (64, 16))
+    encode_before = len(encode_calls)
+    with pytest.raises(ValueError, match="ar_diffusion_max_grid_tokens"):
+        coordinator.enqueue_parts(
+            state,
+            parts=[("reference", {"images": [wide_img]})],
+            event_id="too-wide",
+            received_at=1.1,
+            transition_chunks=0,
+        )
+    assert len(encode_calls) == encode_before
+
+    coordinator.enqueue_parts(
+        state,
+        parts=[("reference", {"reference_image_paths": [str(ref1)]})],
+        event_id="ref-old",
+        received_at=1.2,
+        transition_chunks=0,
+    )
+    coordinator.enqueue_parts(
+        state,
+        parts=[
+            ("prompt", {"prompt": "hold red mug"}),
+            ("reference", {"reference_image_paths": [str(ref1), str(ref2)]}),
+        ],
+        event_id="ref-new",
+        received_at=1.3,
+        transition_chunks=2,
+    )
+    meta = coordinator.apply_at_chunk_boundary(state, boundary_at=2.0)
+    assert meta.started_event_ids == ["ref-new"]
+    assert meta.completed_event_ids == ["ref-new"]
+    assert meta.coalesced_event_ids == ["ref-old"]
+
+    runner.execute_stepwise(scheduler_output())
+    assert len(seen_requests) == 3
+    assert seen_requests[2].prompt.size(-2) == 3
+    assert len(seen_requests[2].references) == 2
+    assert seen_requests[2].cache_references is True
+
+    encode_before_clear = len(encode_calls)
+    coordinator.enqueue_parts(
+        state,
+        parts=[("reference", {"images": []})],
+        event_id="ref-clear",
+        received_at=2.5,
+        transition_chunks=0,
+    )
+    assert len(encode_calls) == encode_before_clear
+    coordinator.apply_at_chunk_boundary(state, boundary_at=3.0)
+    last = runner.execute_stepwise(scheduler_output()).get_request_output(state.request_id).result
+    assert last.finished
+    assert seen_requests[3].references == ()
+    assert seen_requests[3].cache_references is True
+
+    edit_dir = tmp_path / "edit"
+    edit_dir.mkdir()
+    edit_config = _config_for(edit_dir, "editing-mini")
+    edit_config.step_execution = True
+    edit_config.streaming_output = True
+    edit_config.engine_backend = vidu.AR_ENGINE
+    edit_pipe = vidu.ViduS3Pipeline(od_config=edit_config)
+    edit_handler = ViduS3ReferenceInteractionHandler.from_pipeline(edit_pipe)
+    with pytest.raises(ValueError, match="Editing does not support"):
+        edit_handler.enqueue(
+            state,
+            event_id="edit-ref",
+            received_at=1.0,
+            payload={"images": []},
+            transition_chunks=0,
+        )
+
+
+def test_vidu_avatar_realtime_reference_timeline_lazy_startup_and_live_override(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.interaction.coordinator import InteractionCoordinator
+
+    monkeypatch.setattr(vidu, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(vidu.current_omni_platform, "synchronize", lambda: None)
+    group = SimpleNamespace(world_size=1, rank_in_group=0)
+    monkeypatch.setattr(vidu, "get_world_group", lambda: group)
+    monkeypatch.setattr(
+        vidu, "resolve_checkpoint", lambda *_: ({"num_attention_heads": 32, "hidden_size": 128, "num_layers": 2}, None)
+    )
+    monkeypatch.setitem(vidu.RESOLUTION_PRESETS, "384", 16)
+    monkeypatch.setattr(vidu, "build_avatar_audio", lambda *_a, **_kw: torch.zeros(1, 65, HEAD_AUDIO + 4 * BODY_AUDIO))
+
+    config = _config_for(tmp_path, "avatar-mini")
+    config.step_execution = True
+    config.streaming_output = True
+    config.engine_backend = vidu.AR_ENGINE
+    config.model_config["stage_residency"] = "resident"
+    config.model_config["ar_diffusion_max_grid_tokens"] = 1
+    pipe = vidu.ViduS3Pipeline(od_config=config)
+
+    monkeypatch.setattr(
+        pipe,
+        "_encode_text",
+        lambda texts, _: (
+            [torch.ones(1, len(text.split()), 4) for text in texts],
+            [torch.ones(1, len(text.split()), dtype=torch.bool) for text in texts],
+        ),
+    )
+    encode_calls: list[tuple[int, int]] = []
+
+    class _TrackingCodec(_Codec):
+        def encode(self, pixels, *, image=False):
+            encode_calls.append(tuple(pixels.shape[-2:]))
+            return torch.full((1, 48, 1, pixels.size(-2) // 16, pixels.size(-1) // 16), float(len(encode_calls)))
+
+    pipe.vae = _TrackingCodec()
+    pipe.refiner = SimpleNamespace(
+        reset=lambda: None,
+        infer=lambda req: req.video_latent.repeat_interleave(2, dim=-1).repeat_interleave(2, dim=-2),
+    )
+
+    seen_requests = []
+    peak_live_refs = 0
+
+    def infer(req, *, ar_kv):
+        nonlocal peak_live_refs
+        first = req.mode == "prefill"
+        frames = 1 if first else BODY_FRAMES
+        audio = HEAD_AUDIO if first else BODY_AUDIO
+        paged = ViduS3PagedHistory(ar_kv, frames, audio)
+        seen_requests.append(req)
+        rollout = state.extra["vidu_s3"]
+        live_now = len(rollout.ref_latents) + sum(len(entry) for entry in rollout.ref_timeline_latents)
+        peak_live_refs = max(peak_live_refs, live_now)
+        rows = [torch.full((frames, 32, 4), float(len(seen_requests))) for _ in range(2)]
+        layers = [(row, -row, row[:1].expand(audio, -1, -1), -row[:1].expand(audio, -1, -1)) for row in rows]
+        paged.append(layers, sink_chunks=2, window_chunks=5)
+        return torch.zeros(1, 48, frames, 1, 1)
+
+    pipe.backbone = SimpleNamespace(infer=infer, reset=lambda: None)
+
+    refs = []
+    for idx in range(6):
+        path = tmp_path / f"rt_ref_{idx}.png"
+        Image.new("RGB", (16, 16), (idx * 40, 10, 0)).save(path)
+        refs.append(path)
+
+    coordinator = InteractionCoordinator.build(pipe, config)
+    state = StepRequestState(
+        request_id="req-1",
+        prompt={
+            "prompt": "hello",
+            "multi_modal_data": {"image": Image.new("RGB", (16, 16)), "audio": (torch.ones(96_000), 48_000)},
+        },
+        sampling=OmniDiffusionSamplingParams(
+            num_frames=49,
+            extra_args={
+                "backbone_resolution": "384",
+                "reference_timeline": [
+                    {"start": 0.0, "images": [str(refs[0]), str(refs[1])]},
+                    {"start": 0.5, "images": [str(refs[2])]},
+                    {"start": 1.0, "images": [str(refs[3]), str(refs[4]), str(refs[5])]},
+                    {"start": 1.5, "images": []},
+                ],
+            },
+        ),
+    )
+    runner = make_runner(pipe, step_execution=True)
+
+    startup_encodes: list[int] = []
+
+    def execute(self, _scheduled):
+        if not state.chunk_index:
+            pipe.prepare_encode(state)
+            startup_encodes.append(len(encode_calls))
+            rollout = state.extra["vidu_s3"]
+            assert rollout.ref_latents == ()
+            assert rollout.ref_timeline_latents == []
+            self.state_cache[state.request_id] = state
+        pipe.prepare_next_chunk(state)
+        pipe.denoise_step(InputBatch.make_batch([state]), states=[state])
+        result = pipe.post_decode(state)
+        return BatchRunnerOutput.from_list(
+            [RunnerOutput(request_id=state.request_id, finished=result.finished, result=result)]
+        )
+
+    monkeypatch.setattr(DiffusionModelRunner, "execute_stepwise", execute)
+
+    runner.execute_stepwise(scheduler_output())
+    assert startup_encodes == [2]
+    assert len(encode_calls) == 5
+    assert [len(req.references) for req in seen_requests] == [2, 2]
+    assert seen_requests[1].references is seen_requests[0].references
+
+    runner.execute_stepwise(scheduler_output())
+    assert len(encode_calls) == 7
+    assert len(seen_requests[2].references) == 1
+
+    coordinator.enqueue_parts(
+        state,
+        parts=[("reference", {"reference_image_paths": [str(refs[3]), str(refs[4])]})],
+        event_id="live-override",
+        received_at=1.0,
+        transition_chunks=0,
+    )
+    coordinator.apply_at_chunk_boundary(state, boundary_at=1.0)
+    runner.execute_stepwise(scheduler_output())
+    rollout = state.extra["vidu_s3"]
+    assert len(seen_requests[3].references) == 2
+    assert rollout.ref_timeline_starts == []
+    assert rollout.ref_timeline_specs == []
+    assert rollout.ref_timeline_latents == []
+    assert peak_live_refs == 2
