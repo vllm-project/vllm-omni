@@ -530,6 +530,18 @@ _TTS_PERCENTILE_METRICS = ["ttft", "e2el", "audio_rtf", "audio_ttfp", "audio_dur
 def test_tts_benchmark_omits_ttft(capsys):
     """Pure-TTS run (total_output == 0) must not print a Time to First Token section."""
     outputs = [_make_tts_output(100), _make_tts_output(120)]
+    for output in outputs:
+        output.stage_metrics = {
+            "0": {
+                "stage_name": "latent_generator",
+                "final_output_type": "audio",
+                "output_unit_type": "audio",
+                "stage_gen_time_ms": 100.0,
+                "serving_time_to_first_output_ms": 250.0,
+                "audio_frames": 120000,
+                "audio_duration_s": 5.0,
+            }
+        }
 
     calculate_metrics(
         input_requests=[],
@@ -543,13 +555,17 @@ def test_tts_benchmark_omits_ttft(capsys):
         max_concurrency=None,
         request_rate=float("inf"),
         benchmark_duration=10.0,
+        print_stage=True,
     )
 
     out = capsys.readouterr().out
     assert "Time to First Token" not in out, "TTS bench must not surface a meaningless TTFT"
     assert "Time to First Packet" in out, "audio TTFP must still be reported"
     assert "(delivery-side)" not in out, "the shared field spans backends; the header must not claim one scope"
-    assert "Serving Time to First Packet" not in out, "serving-side TTFP needs stage metrics, absent in pure bench"
+    bench_section, stage_section = out.split("Stage Benchmark Result", 1)
+    assert "Time to First Packet" in bench_section, "the bench header stays scope-neutral"
+    assert "Serving Time to First Packet" not in bench_section, "serving-side TTFP belongs to stage metrics only"
+    assert "Serving Time to First Packet" in stage_section, "stage audio metrics keep the serving-side label"
     assert "End-to-end Latency" in out, "e2el must still be reported"
 
 
