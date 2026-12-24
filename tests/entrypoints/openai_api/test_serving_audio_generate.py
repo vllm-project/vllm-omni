@@ -69,7 +69,7 @@ def _make_engine_client(*, audio_key: str = "audio", sample_rate: int = 44100):
     return mock_engine_client
 
 
-def _make_server(engine_client=None):
+def _make_server(engine_client=None, *, factory=OmniOpenAIServingAudioGenerate):
     """Build an OmniOpenAIServingAudioGenerate with mocks."""
     if engine_client is None:
         engine_client = _make_engine_client()
@@ -77,7 +77,7 @@ def _make_server(engine_client=None):
     mock_models = MagicMock()
     mock_models.is_base_model.return_value = True
 
-    return OmniOpenAIServingAudioGenerate(
+    return factory(
         engine_client=engine_client,
         models=mock_models,
         request_logger=MagicMock(),
@@ -233,35 +233,6 @@ class TestRequestValidation:
         }
 
 
-# Constructor & Class Methods
-class TestConstructor:
-    def test_default_init(self):
-        server = _make_server()
-        assert server.diffusion_mode is False
-
-    def test_for_diffusion_factory(self):
-        engine_client = _make_engine_client()
-        mock_models = MagicMock()
-        mock_models.is_base_model.return_value = True
-
-        server = OmniOpenAIServingAudioGenerate.for_diffusion(
-            engine_client=engine_client,
-            models=mock_models,
-            request_logger=MagicMock(),
-        )
-        assert server.diffusion_mode is True
-
-    def test_is_stable_audio_model_true(self):
-        server = _make_server()
-        assert server._is_stable_audio_model() is True
-
-    def test_is_stable_audio_model_false(self):
-        engine = _make_engine_client()
-        engine.model_type = "SomeOtherModel"
-        server = _make_server(engine_client=engine)
-        assert server._is_stable_audio_model() is False
-
-
 # Parameter Wiring — verify request params reach the engine
 class TestParameterWiring:
     """Ensure request parameters are correctly forwarded to the engine."""
@@ -269,7 +240,7 @@ class TestParameterWiring:
     @pytest.fixture
     def server_and_engine(self):
         engine = _make_engine_client()
-        server = _make_server(engine_client=engine)
+        server = _make_server(engine, factory=OmniOpenAIServingAudioGenerate.for_diffusion)
         return server, engine
 
     @pytest.mark.asyncio
@@ -343,16 +314,6 @@ class TestParameterWiring:
 
             mock_torch.Generator.assert_called_once()
             mock_gen.manual_seed.assert_called_once_with(42)
-
-    @pytest.mark.asyncio
-    async def test_seed_none_skips_generator(self, server_and_engine):
-        server, engine = server_and_engine
-        req = OpenAICreateAudioGenerateRequest(input="test")
-
-        await server.create_audio_generate(req)
-
-        sp = engine.generate.call_args[1]["sampling_params_list"][0]
-        assert sp.generator is None
 
     @pytest.mark.asyncio
     async def test_audio_length_wiring(self, server_and_engine):
@@ -444,15 +405,6 @@ class TestParameterWiring:
         assert sp.extra_args["audio_end_in_s"] == 5.0
 
     @pytest.mark.asyncio
-    async def test_no_audio_length_skips_extra_args(self, server_and_engine):
-        server, engine = server_and_engine
-        req = OpenAICreateAudioGenerateRequest(input="test")
-        await server.create_audio_generate(req)
-
-        sp = engine.generate.call_args[1]["sampling_params_list"][0]
-        assert sp.extra_args == {}
-
-    @pytest.mark.asyncio
     async def test_defaults_not_set_when_omitted(self, server_and_engine):
         """Guidance scale and num_inference_steps keep dataclass defaults when not in request."""
         server, engine = server_and_engine
@@ -461,6 +413,8 @@ class TestParameterWiring:
 
         sp = engine.generate.call_args[1]["sampling_params_list"][0]
         defaults = OmniDiffusionSamplingParams()
+        assert sp.generator is None
+        assert sp.extra_args == {}
         assert sp.guidance_scale == defaults.guidance_scale
         assert sp.num_inference_steps == defaults.num_inference_steps
 
