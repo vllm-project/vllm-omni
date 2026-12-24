@@ -208,38 +208,47 @@ def test_anchor_cache_key_discriminates_transcripts():
 
 
 @pytest.mark.asyncio
-async def test_warmup_cycles_once_through_the_pool(monkeypatch, tmp_path):
+async def test_warmup_primes_untagged_then_prewarms_each_pool_member(monkeypatch, tmp_path):
     for name in ("a.wav", "b.wav", "c.wav"):
         _write_wav(tmp_path / name)
     monkeypatch.setenv("VLLM_OMNI_SPEECH_ANCHOR_POOL", str(tmp_path))
-    calls: list[str] = []
+    calls: list[tuple[str | None, bool]] = []
 
     class _FakeServer:
         model_name = "test-model"
 
         async def _generate_audio_bytes(self, request, request_id=None):
-            calls.append(request_id)
+            calls.append((request_id, getattr(adapter, "_anchor_cache_untagged", False)))
             return b"", "audio/wav"
 
     adapter = object.__new__(VoxCPM2Adapter)
     adapter.ctx = SimpleNamespace(server=_FakeServer())
     await adapter.warmup()
-    assert calls == ["speech-warmup-0", "speech-warmup-1", "speech-warmup-2"]
+    assert calls == [
+        ("speech-warmup-prime", True),
+        ("speech-warmup-0", False),
+        ("speech-warmup-1", False),
+        ("speech-warmup-2", False),
+    ]
+    assert adapter._anchor_cache_untagged is False
+    # Warmup resets rotation so the first live request starts at the first sorted clip.
+    _ref_audio, _ref_sr, _ref_text, anchor_speaker = resolve_ref_with_anchor_pool(None, None, None, None)
+    assert anchor_speaker == "default_ref_anchor_0_a.wav"
 
 
 @pytest.mark.asyncio
 async def test_warmup_runs_once_without_a_pool(monkeypatch):
     monkeypatch.delenv("VLLM_OMNI_SPEECH_ANCHOR_POOL", raising=False)
-    calls: list[str] = []
+    calls: list[tuple[str | None, bool]] = []
 
     class _FakeServer:
         model_name = "test-model"
 
         async def _generate_audio_bytes(self, request, request_id=None):
-            calls.append(request_id)
+            calls.append((request_id, getattr(adapter, "_anchor_cache_untagged", False)))
             return b"", "audio/wav"
 
     adapter = object.__new__(VoxCPM2Adapter)
     adapter.ctx = SimpleNamespace(server=_FakeServer())
     await adapter.warmup()
-    assert calls == ["speech-warmup"]
+    assert calls == [("speech-warmup", False)]

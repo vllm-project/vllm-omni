@@ -120,6 +120,12 @@ def _next_anchor_pool_clip() -> tuple[int, str, bytes, int] | None:
     return idx, name, clip_bytes, clip_sr
 
 
+def _reset_anchor_pool_cursor() -> None:
+    """Restart round-robin rotation at the first sorted pool clip."""
+    global _ANCHOR_POOL_CURSOR
+    _ANCHOR_POOL_CURSOR = itertools.count()
+
+
 def anchor_cache_created_at(ref_text: str | None) -> int:
     """Cache-key discriminator for anchored prompts.
 
@@ -246,7 +252,7 @@ class VoxCPM2Adapter(ARTTSAdapter):
             ref_text=ref_text,
             voice_profile=voice_profile,
         )
-        if anchor_speaker is not None:
+        if anchor_speaker is not None and not getattr(self, "_anchor_cache_untagged", False):
             additional = prompt.setdefault("additional_information", {})
             additional["voice_name"] = anchor_speaker
             additional["voice_created_at"] = anchor_cache_created_at(ref_text)
@@ -327,16 +333,29 @@ class VoxCPM2Adapter(ARTTSAdapter):
             model=server.model_name,
         )
         pool = _anchor_pool()
-        warmup_rounds = len(pool) if pool is not None else 1
-        if warmup_rounds > 1:
-            logger.info("Anchor pool active: pre-warming %d clip(s)", warmup_rounds)
+        pool_size = len(pool) if pool is not None else 0
+        if pool_size:
+            logger.info("Anchor pool active: pre-warming %d clip(s)", pool_size)
         try:
-            for i in range(warmup_rounds):
-                request_id = "speech-warmup" if warmup_rounds == 1 else f"speech-warmup-{i}"
-                _audio_bytes, _media_type = await server._generate_audio_bytes(warmup_req, request_id=request_id)
+            if pool_size:
+                # The first generation after startup can encode a reference
+                # differently from steady-state calls (one-time kernel/compile
+                # warmup). Prime the model with an untagged anchored call so
+                # that transient result cannot seed a pool member's speaker
+                # cache entry, then run one tagged warmup per member.
+                self._anchor_cache_untagged = True
+                await server._generate_audio_bytes(warmup_req, request_id="speech-warmup-prime")
+                self._anchor_cache_untagged = False
+                for i in range(pool_size):
+                    await server._generate_audio_bytes(warmup_req, request_id=f"speech-warmup-{i}")
+                _reset_anchor_pool_cursor()
+            else:
+                await server._generate_audio_bytes(warmup_req, request_id="speech-warmup")
         except Exception as exc:
             logger.warning("Speech warmup failed (non-fatal): %s", exc)
             return
+        finally:
+            self._anchor_cache_untagged = False
 
         elapsed = time.time() - t0
         logger.info("Speech warmup complete in %.1fs", elapsed)
