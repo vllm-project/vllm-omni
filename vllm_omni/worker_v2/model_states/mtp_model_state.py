@@ -184,6 +184,11 @@ class MTPState:
             self._mtp_runner = self._init_mtp_runner(model)
             if getattr(model, "has_talker_mtp", False):
                 self.embeds = torch.zeros((max_bs, self.owner._embed_dim), dtype=self.owner.dtype, device=device)
+                if self.embeds.is_cuda and callable(getattr(model, "eager_decode_settled", None)):
+                    from vllm_omni.worker_v2.model_states.eager_mtp_kernels import settled_frames
+
+                    warmup_meta = self._stage_settled(np.zeros((2, 1), dtype=np.int64), device)
+                    settled_frames(warmup_meta, 1, self.embeds, self._mtp_text_step[:1], self._mtp_input_embeds[:1])
 
     def mark_settled(self, slot: int, req_id: str) -> None:
         if self.settled is None:

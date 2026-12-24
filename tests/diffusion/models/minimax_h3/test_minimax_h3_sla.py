@@ -107,8 +107,10 @@ def test_missing_projection_fails():
         dit.load_weights([(name, torch.zeros_like(param))])
 
 
-def test_zero_init_explicitly_allows_base_checkpoint():
+@pytest.mark.parametrize("strict_offline", [False, True])
+def test_zero_init_explicitly_allows_base_checkpoint(strict_offline):
     dit = model(zero_init=True)
+    dit._strict_offline_loading = strict_offline
     with torch.no_grad():
         for param in dit.parameters():
             param.fill_(10)

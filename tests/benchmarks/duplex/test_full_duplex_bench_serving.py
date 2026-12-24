@@ -8,7 +8,6 @@ import wave
 from pathlib import Path
 
 import pytest
-from vllm.benchmarks.lib.endpoint_request_func import RequestFuncInput
 
 from vllm_omni.benchmarks.duplex import full_duplex_bench_serving as adapter
 from vllm_omni.benchmarks.duplex import omni_duplex_eval_runner as runner
@@ -182,7 +181,7 @@ async def test_native_replay_maps_metrics_and_publishes_artifacts(tmp_path: Path
     args = _args(tmp_path, "--fdb-subsets", "talking_to_other")
     preprocess_serve_args(args)
     sample = patch.get_samples(args, None)[0]
-    request = RequestFuncInput(
+    request = patch.MixRequestFuncInput(
         model="mock",
         model_name="served-model",
         prompt="",
@@ -246,3 +245,100 @@ def test_failed_session_without_result_is_counted(tmp_path: Path):
     assert summary["failed_without_result"] == summary["sessions"] == 2
     assert summary["published"] == summary["failed_diagnostics"] == 0
     assert not summary["artifact_errors"]
+
+
+@pytest.mark.parametrize(
+    ("version", "subset", "expected_sessions"),
+    [
+        ("1.5", "user_interruption", 6),
+        ("1.0", "synthetic_pause_handling", 3),
+    ],
+)
+def test_explicit_sample_ids_without_num_prompts_are_not_truncated(
+    tmp_path: Path, version: str, subset: str, expected_sessions: int
+):
+    for name in ("1", "2", "3"):
+        if version == "1.5":
+            _v15_sample(tmp_path / "dataset", subset, name)
+        else:
+            _v10_sample(tmp_path / "dataset", subset, name)
+    ids = [f"{subset}/{name}" for name in ("1", "2", "3")]
+    args = _args(tmp_path, "--fdb-version", version, "--fdb-sample-ids", *ids)
+    preprocess_serve_args(args)
+    assert args.num_prompts == 0
+    requests = patch.get_samples(args, None)
+    assert len(requests) == args.num_prompts == expected_sessions
+    assert sorted({request.source_id for request in requests}) == ids
+
+
+@pytest.mark.parametrize("has_result", [True, False])
+def test_failed_input_clock_units_and_rtf_coverage_survive_export(tmp_path: Path, has_result: bool):
+    from vllm_omni.benchmarks.duplex_session_metrics import failed_unit_metrics
+
+    _v15_sample(tmp_path / "dataset", "user_interruption", "1")
+    args = _args(tmp_path, "--fdb-subsets", "user_interruption")
+    preprocess_serve_args(args)
+    samples = patch.get_samples(args, None)
+
+    good_metrics = {
+        "units_expected": 4,
+        "units_missed": 0,
+        "unit_lags_s": [0.25] * 4,
+        "real_time_factor_coverage": {
+            "replies": 1,
+            "zero_pcm": 0,
+            "one_packet": 0,
+            "measured": 1,
+            "excluded_failed_session": 0,
+            "interrupted": 0,
+            "unfinished": 0,
+        },
+    }
+    good = patch.MixRequestFuncOutput(success=True, duplex_session_metrics=good_metrics)
+    good.duplex_eval_result = runner.GenerateSampleResult(
+        output=samples[0].response_root / samples[0].sample.split / f"{samples[0].sample.id}.json",
+        request_metrics=[{"stage0_tokens": {"output_token_count": 2, "itls_ms": [10.0]}}],
+        session_metrics=good_metrics,
+        timed_sentences=[{"sentence": "Hello", "start": 0.1, "end": 0.2}],
+        metadata={"response_done": True},
+        output_tokens=2,
+        audio_bytes=48_000,
+    )
+
+    failed_metrics = {
+        **failed_unit_metrics(4),
+        "split": samples[1].sample.split,
+        "sample_id": samples[1].sample.id,
+        "real_time_factor_coverage": {
+            "replies": 1,
+            "zero_pcm": 0,
+            "one_packet": 0,
+            "measured": 0,
+            "excluded_failed_session": 1,
+            "interrupted": 0,
+            "unfinished": 0,
+        },
+    }
+    failed = patch.MixRequestFuncOutput(success=False, error="timeout", duplex_session_metrics=failed_metrics)
+    if has_result:
+        failed.duplex_eval_result = runner.GenerateSampleResult(
+            output=samples[1].response_root / samples[1].sample.split / f"{samples[1].sample.id}.json",
+            request_metrics=[],
+            session_metrics=failed_metrics,
+            timed_sentences=[],
+            metadata={"response_done": False},
+            error="timeout",
+        )
+
+    summary = adapter.finalize_full_duplex_bench(samples, [good, failed])
+    assert summary is not None
+    assert summary["published"] == 1
+    assert summary["failed_diagnostics"] == int(has_result)
+    assert summary["failed_without_result"] == int(not has_result)
+    report = json.loads((samples[0].response_root / "duplex_metrics.json").read_text(encoding="utf-8"))
+    assert report["sessions_failed"] == 1
+    assert report["units_expected"] == 8
+    assert report["unit_miss_rate"] == 0.5
+    assert report["real_time_factor_coverage"]["sessions_attempted"] == 2
+    assert report["real_time_factor_coverage"]["sessions_successful"] == 1
+    assert report["real_time_factor_coverage"]["excluded_failed_session"] == int(has_result)

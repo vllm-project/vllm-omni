@@ -185,7 +185,7 @@ def test_turn_prefix_hit_restores_latent_ledger_before_talker(mocker, monkeypatc
 
     # Exercise the real cache manager and MRv2 save/rewrite path on CPU.
     # Only device streams and distributed rank discovery are replaced.
-    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+    monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     mocker.patch("vllm.distributed.parallel_state.get_pp_group", return_value=SimpleNamespace(is_last_rank=True))
     mocker.patch("vllm.distributed.parallel_state.get_tp_group", return_value=SimpleNamespace(is_first_rank=True))
     model = _model(mocker, async_chunk=async_chunk)

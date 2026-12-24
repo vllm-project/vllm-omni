@@ -191,6 +191,30 @@ async def test_frame_buffering_prefill_and_resumable_append(harness):
 
 
 @pytest.mark.asyncio
+async def test_nemotron_codec_drain_budget_is_larger_but_still_finishes_incomplete(monkeypatch):
+    async with open_nemotron_harness(monkeypatch, extra_body={"silence_continuation": False}) as h:
+        await h.run(append_audio(samples=1280))
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=1764, text="answer"), stage_id=2, segment_finished=False
+        )
+        rid = h.session.active_response_id
+        assert rid is not None
+        state = h.runner.model_state
+        state.continuation_owner_id = f"response:{rid}"
+        for count in (64, 127):
+            state.continuation_units = count
+            assert h.runner.model.response_continuations_remaining(rid)
+        state.continuation_units = 128
+        assert not h.runner.model.response_continuations_remaining(rid)
+        assert h.runner.model._response_continuation_limit(auto_response=False) == 8
+        events = await deliver(h)
+        done = next(event for event in events if event.type == "response.done")
+        assert done.status == "incomplete"
+        assert done.response["status_details"] == {"type": "incomplete", "reason": "continuation_limit"}
+        assert h.session.active_response_id is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("request_ids", [("active",), ("other", "active"), ("active", "other")])
 async def test_tool_batches_reach_worker_and_drain_before_ninth_result(harness, request_ids):
     h = harness
@@ -754,7 +778,8 @@ def test_retirement_names_the_generation_even_when_no_batch_is_left_to_drop():
     )
 
 
-def test_a_client_cannot_inject_the_runtime_owned_function_response_floor():
+@pytest.mark.parametrize("key", ["nvc_function_response_floor_generation", "nvc_function_response_token_count"])
+def test_a_client_cannot_inject_runtime_owned_function_response_accounting(key):
     """The floor is the server's checkpoint, not a client knob.
 
     A client that could raise its own floor could excuse a batch the runtime
@@ -762,15 +787,13 @@ def test_a_client_cannot_inject_the_runtime_owned_function_response_floor():
     that names it before it can reach a live session.
     """
     plugin = load_duplex_plugin(NEMOTRON_VOICECHAT_PIPELINE.duplex_plugin, _fake_encode_audio)
-    assert "nvc_function_response_floor_generation" in plugin.private_runtime_config_keys
+    assert key in plugin.private_runtime_config_keys
     config = DuplexSessionConfig(
         model="nemotron",
         instructions="hi",
-        extra_body={"auto_response": True, "nvc_function_response_floor_generation": 9},
+        extra_body={"auto_response": True, key: 9},
     )
-    with pytest.raises(
-        plugin_module.NemotronVoiceChatClientRuntimeConfigError, match="nvc_function_response_floor_generation"
-    ):
+    with pytest.raises(plugin_module.NemotronVoiceChatClientRuntimeConfigError, match=key):
         plugin.runtime_config_for_update(config, {"nvc_function_response_generation": 1})
 
 

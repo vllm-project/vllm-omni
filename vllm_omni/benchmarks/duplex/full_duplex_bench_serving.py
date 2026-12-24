@@ -163,7 +163,11 @@ def finalize_full_duplex_bench(
     ]
     if not rows:
         return None
-    summary, _ = publish_duplex_results(rows[0][0].response_root, [output for _, output in rows])
+    summary, _ = publish_duplex_results(
+        rows[0][0].response_root,
+        [sample for sample, _ in rows],
+        [output for _, output in rows],
+    )
     if summary["published_with_unfinished_responses"]:
         logger.warning(
             "Published Full-Duplex-Bench sessions with unfinished responses: %d/%d",

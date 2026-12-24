@@ -22,7 +22,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks, hardware_test
 from tests.helpers.runtime import get_open_port
 from vllm_omni.diffusion.attention.backends import ring_flash_attn
 from vllm_omni.diffusion.attention.backends.ring import ce_transport
@@ -170,10 +170,17 @@ def test_ce_transport_matches_ring_comm_8_ranks():
     _spawn(_run_ce_matches_ring_comm, 8, needs_peer_access=True)
 
 
-@hardware_test(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2)
+# check-mark allows one of L4 / H100 per test item, so each SKU gets its own parameter.
+@pytest.mark.parametrize(
+    "sku",
+    [
+        pytest.param("L4", marks=hardware_marks(res={"cuda": "L4"}, num_cards=2)),
+        pytest.param("H100", marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2)),
+    ],
+)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the copy-engine transport requires CUDA")
 @pytest.mark.core_model
-def test_ce_transport_falls_back_when_peer_mapping_fails():
+def test_ce_transport_falls_back_when_peer_mapping_fails(sku):
     _spawn(_run_ce_falls_back, 2)
 
 
@@ -288,6 +295,7 @@ def _run_rank_local_setup_failure(rank: int, rendezvous_path: str) -> None:
             patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
             patch.setattr(torch.cuda, "Event", event)
             patch.setattr(torch.accelerator, "synchronize", lambda _device: None)
+            patch.setattr(torch.accelerator, "empty_cache", lambda: None)
             patch.setattr(ce_transport, "_copy_stream", lambda _device: stream)
             patch.setattr(
                 ce_transport.symm_mem,
