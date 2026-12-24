@@ -77,9 +77,9 @@ class TurnRealtimeHandler:
 
         await wait_for_duplex_warmup(websocket)
 
-        from vllm_omni.entrypoints.openai.realtime.connection import OpenAIFullDuplexConnection
+        from vllm_omni.entrypoints.openai.realtime.connection import TurnRealtimeConnection
 
-        connection = OpenAIFullDuplexConnection(
+        connection = TurnRealtimeConnection(
             websocket=websocket,
             engine=state.engine_client,
             model_name=model_name,

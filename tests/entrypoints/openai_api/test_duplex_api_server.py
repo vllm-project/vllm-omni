@@ -173,7 +173,7 @@ async def test_realtime_handler_passes_both_vad_providers(monkeypatch) -> None:
     async def _no_warmup(_websocket) -> None:
         return None
 
-    monkeypatch.setattr(realtime_connection, "OpenAIFullDuplexConnection", _RecordingConnection)
+    monkeypatch.setattr(realtime_connection, "TurnRealtimeConnection", _RecordingConnection)
     monkeypatch.setattr(turn_serving, "wait_for_duplex_warmup", _no_warmup)
     config = DuplexSessionRuntimeConfig(
         server_vad_model_path="/silero.onnx",
