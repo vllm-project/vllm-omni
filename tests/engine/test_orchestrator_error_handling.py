@@ -1041,6 +1041,7 @@ async def test_joyai_asr_invalid_context_fails_only_its_request(orchestrator_fac
         else:
             await _wait_for(lambda: bool(stage1.add_request_calls) or fixture.result_future.done())
             assert not fixture.result_future.done()
+            assert last_bridge_output is not None
             assert "Hello." in last_bridge_output[0]["prompt"]
             proc1.request_outputs = [_build_request_output(request_id, text="Completed.")]
             stage1.push_engine_core_outputs(_engine_core_outputs(f"{request_id}-joyai", float(index)))
@@ -1127,6 +1128,7 @@ async def test_joyai_tts_request_validation_keeps_orchestrator_running(
             await _wait_for(lambda: len(stage1.add_request_calls) == talker_submissions or fixture.result_future.done())
             assert not fixture.result_future.done()
             assert stage1.add_request_calls[-1][0].request_id == request_id
+            assert last_bridge_output is not None
             metadata = last_bridge_output[0]["additional_information"]
             assert metadata["task_type"] == ["CustomVoice"]
             assert metadata["speaker"] == [first_speaker if request_id == "first" else "Vivian"]
@@ -1378,7 +1380,7 @@ async def test_diffusion_client_error_output_propagates_non_400_status(
 
 
 @pytest.mark.asyncio
-async def test_control_rpc_failure_is_reported_to_the_caller_not_fatal() -> None:
+async def test_control_rpc_failure_is_reported_to_the_caller_not_fatal(monkeypatch) -> None:
     """A control RPC that fails on one replica must come back as that
     replica's error result instead of raising out of _request_handler.
     """
@@ -1388,7 +1390,7 @@ async def test_control_rpc_failure_is_reported_to_the_caller_not_fatal() -> None
             raise TimeoutError("outputs did not drain")
 
     ok = FakeStageClient(stage_type="diffusion")
-    ok.collective_rpc_async = AsyncMock(return_value=None)
+    monkeypatch.setattr(ok, "collective_rpc_async", AsyncMock(return_value=None))
     orchestrator, queues = _build_bare_orchestrator(
         _build_stage_pools([[ok], [_FailingClient(stage_type="diffusion")]])
     )

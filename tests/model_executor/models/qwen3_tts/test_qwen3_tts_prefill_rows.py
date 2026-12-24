@@ -21,7 +21,6 @@ from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import (
 
 pytestmark = [
     pytest.mark.core_model,
-    *hardware_marks(res={"cuda": ["L4", "H100", "H200"]}),
     pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA"),
     pytest.mark.nvidia_only,
 ]
@@ -105,10 +104,17 @@ def _assert_same(actual: Any, expected: Any) -> None:
         assert actual == expected
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param("cuda", id="l4", marks=hardware_marks(res={"cuda": "L4"})),
+        pytest.param("cuda", id="h100-h200", marks=hardware_marks(res={"cuda": ["H100", "H200"]})),
+    ],
+)
 @torch.inference_mode()
-def test_batched_prefill_rows_match_per_request_preprocess():
+def test_batched_prefill_rows_match_per_request_preprocess(device):
     model = _talker()
-    dev = torch.device("cuda")
+    dev = torch.device(device)
     # The first request of a speaker takes the full path and caches its prompt pieces.
     warm = _request("warm", list(range(100, 112)))
     model.preprocess(torch.zeros(30, dtype=torch.int32, device=dev), torch.zeros(30, HIDDEN, device=dev), **warm)

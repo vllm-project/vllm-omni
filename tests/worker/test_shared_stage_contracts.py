@@ -55,9 +55,9 @@ def test_sampler_hook_prefers_canonical_attribute_even_when_disabled(monkeypatch
     state.model = ExternalModel()
     sampler = object()
     assert state.custom_sampler(sampler) == (sampler, "legacy")
-    state.model.create_custom_sampler = lambda original: (original, "canonical")
+    monkeypatch.setattr(state.model, "create_custom_sampler", lambda original: (original, "canonical"), raising=False)
     assert state.custom_sampler(sampler) == (sampler, "canonical")
-    state.model.create_custom_sampler = None
+    monkeypatch.setattr(state.model, "create_custom_sampler", None)
     monkeypatch.setattr(DefaultModelState, "custom_sampler", lambda self, original: (original, "parent"))
     assert state.custom_sampler(sampler) == (sampler, "parent")
 
