@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import sys
 import time
 from collections import Counter
@@ -30,12 +31,12 @@ from PIL import Image
 from benchmarks.accuracy.common import VllmOmniImageClient, ensure_dir, save_image, write_json
 from benchmarks.agentic import dataset
 from benchmarks.agentic.instances import SUBTYPES, Instance
-from benchmarks.agentic.scorers import coloring
+from benchmarks.agentic.scorers import coloring, photo_edit
 
 # category -> (image, Instance) -> a score exposing .passed, .checks and the
 # measurements behind them. Adding a category is one module plus one entry here
 # and one in SUBTYPES; nothing else in this file names a category.
-SCORERS = {"coloring_page": coloring.score}
+SCORERS = {"coloring_page": coloring.score, "photo_edit": photo_edit.score}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -80,18 +81,76 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _step_id(inst: Instance, step: int) -> str:
+    """The id of another step of the same trajectory, by this export's naming."""
+    return f"{inst.id.rsplit('-', 1)[0]}-{step}"
+
+
+def chains(instances: list[Instance]) -> tuple[list[list[Instance]], list[Instance]]:
+    """Split into trajectories that must run in order, and calls that need not.
+
+    A step editing an earlier step's output cannot start until that output
+    exists, so its whole trajectory is a sequence. Everything else stays
+    independent, and the runner parallelises across trajectories rather than
+    within one.
+    """
+    sequential: dict[str, list[Instance]] = {}
+    free: list[Instance] = []
+    linked = {str(i.meta.get("task")) for i in instances if i.meta.get("source_from_step")}
+    for inst in instances:
+        task = str(inst.meta.get("task"))
+        if task in linked:
+            sequential.setdefault(task, []).append(inst)
+        else:
+            free.append(inst)
+    ordered = [sorted(v, key=lambda i: i.meta.get("step", 0)) for v in sequential.values()]
+    return ordered, free
+
+
 def run_one(client: VllmOmniImageClient, args: argparse.Namespace, inst: Instance, out: Path) -> dict[str, Any]:
     t0 = time.perf_counter()
+    # An instance carrying a source image is an edit: it goes to the edit API
+    # and its scorer compares against that image.
+    src_path = inst.meta.get("source_image")
+    if not src_path and inst.meta.get("source_from_step"):
+        # This step edits what an earlier step in the same trajectory produced.
+        prior = out / "images" / f"{_step_id(inst, inst.meta['source_from_step'])}.png"
+        if not prior.exists():
+            return {
+                "id": inst.id,
+                "subtype": inst.subtype,
+                "ok": False,
+                # The earlier step failed, so this one never had an input. That
+                # is a trajectory outcome, not a model failure.
+                "error": f"source step {inst.meta['source_from_step']} produced nothing",
+                "latency_s": 0.0,
+                "passed": False,
+                "meta": inst.meta,
+            }
+        src_path = str(prior)
+    source = Image.open(src_path).convert("RGB") if src_path else None
     try:
-        image = client.generate_text_to_image(
-            model=args.model,
-            prompt=inst.prompt,
-            width=inst.width,
-            height=inst.height,
-            num_inference_steps=args.num_inference_steps,
-            guidance_scale=args.guidance_scale,
-            seed=args.image_seed,
-        )
+        if source is not None:
+            image = client.generate_image_edit(
+                model=args.model,
+                prompt=inst.prompt,
+                images=source,
+                width=inst.width,
+                height=inst.height,
+                num_inference_steps=args.num_inference_steps,
+                guidance_scale=args.guidance_scale,
+                seed=args.image_seed,
+            )
+        else:
+            image = client.generate_text_to_image(
+                model=args.model,
+                prompt=inst.prompt,
+                width=inst.width,
+                height=inst.height,
+                num_inference_steps=args.num_inference_steps,
+                guidance_scale=args.guidance_scale,
+                seed=args.image_seed,
+            )
     except Exception as e:  # noqa: BLE001 -- a failed request is a scored outcome, not a crash
         return {
             "id": inst.id,
@@ -103,6 +162,11 @@ def run_one(client: VllmOmniImageClient, args: argparse.Namespace, inst: Instanc
         }
     latency = time.perf_counter() - t0
     save_image(out / "images" / f"{inst.id}.png", image)
+    if src_path and not inst.meta.get("source_image"):
+        # Resolved above from an earlier step's output. Record it so the scorer
+        # compares against the image this edit was actually given, and so the
+        # result says which one that was.
+        inst.meta = {**inst.meta, "source_image": src_path}
     score = SCORERS[inst.subtype](image, inst)
     return {
         "id": inst.id,
@@ -189,6 +253,141 @@ def fit_to_budget(instances: list[Instance], budget_s: float, rate_per_s: float,
     return dataset.sample(instances, affordable, seed=seed)
 
 
+def format_report(summary: dict[str, Any], out: Path) -> str:
+    """The report, in the terminal.
+
+    Someone who just spent twenty-five minutes should not have to open a JSON
+    file to learn the answer. Trajectories lead where the dataset has them,
+    because that is the unit a deliverable succeeds or fails in; image
+    acceptance sits under it as the diagnostic that explains why.
+    """
+    lines: list[str] = []
+    w = lines.append
+    at = summary.get("agent_tasks")
+    bar = "─" * 62
+    w(bar)
+    w(f"  {summary['model']}  ·  {summary['num_inference_steps']} steps  ·  concurrency {summary['concurrency']}")
+    w(bar)
+
+    if at:
+        lo, hi = at["task_success_95ci"]
+        rate, n = at["task_success_rate"], at["tasks"]
+        per = at["images_per_task"]
+        w(f"  AGENT TASKS   {rate:>6.1%} delivered   [{lo:.0%}–{hi:.0%}]   {n} trajectories")
+        w(f"                median {per['median']} images each, longest {per['max']}")
+        if at.get("partial_tasks"):
+            # Dropped because some step had no scorer; neither delivered nor failed.
+            w(f"                {at['partial_tasks']} more only partly scorable, left out")
+        w("")
+    verdict = "images" if at else "IMAGES"
+    w(f"  {verdict:<13} {summary['pass_rate']:>6.1%} accepted")
+    lat = summary["latency_s"]
+    w(f"  latency       p50 {lat['p50']}s   p90 {lat['p90']}s   p99 {lat['p99']}s")
+    if summary.get("cost_per_acceptable_image_usd") is not None:
+        w(f"  cost          ${summary['cost_per_acceptable_image_usd']} per accepted image")
+    cov = summary.get("dataset_coverage")
+    if cov:
+        w(f"  coverage      {cov['scored']}/{cov['available']} of the dataset ({cov['fraction']:.0%})")
+
+    for sub, s in summary["subtypes"].items():
+        weak = [(k, v) for k, v in sorted(s["check_rates"].items(), key=lambda kv: kv[1]) if v < 1]
+        if weak:
+            w("")
+            w(f"  what failed   ({sub})")
+            for name, rate in weak[:4]:
+                w(f"      {name:<18} {rate:>5.0%}")
+        for dim, vals in list(s.get("pass_rate_by", {}).items())[:2]:
+            if dim == "task":
+                continue
+            w("")
+            w(f"  by {dim}")
+            for val, rate in sorted(vals.items(), key=lambda kv: kv[1]):
+                w(f"      {val:<18} {rate:>5.0%}")
+
+    if at and at["first_failing_step"]:
+        w("")
+        w("  tasks broke first at")
+        w("      " + "   ".join(f"step {k}: {v}" for k, v in list(at["first_failing_step"].items())[:6]))
+
+    for sub, s in summary["subtypes"].items():
+        ps = s["prompt_sensitivity"]
+        if ps.get("degenerate"):
+            w("")
+            w(f"  !! {sub}: {ps['distinct_images']} distinct images for {ps['images']} prompts.")
+            w("     The model is not answering the prompt; this rate means nothing.")
+    if summary.get("judge_model") is None:
+        w("")
+        w("  note          structural checks only — no judge, so this is an upper bound")
+    w("")
+    w(f"  {out}")
+    w(bar)
+    return "\n".join(lines)
+
+
+def tasks(results: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Did the agent's whole task succeed, not how many of its images scored well.
+
+    An agent run makes several image calls toward one deliverable: a coloring
+    book, a deck, a set of pages. Those images only mean something together. A
+    book whose third page failed is not 95% delivered; it is a book the agent
+    has to redo, and the user who sees it gets a broken one.
+
+    So a task counts as succeeded only when every image it asked for was
+    accepted. Image acceptance stays in the report as the diagnostic that says
+    *why* a task failed, but it is not the headline.
+
+    Returns None when the dataset carries no task links, in which case every
+    call stands alone and the image rate already is the answer.
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for r in results:
+        task = r.get("meta", {}).get("task")
+        if task:
+            grouped.setdefault(str(task), []).append(r)
+    if not grouped:
+        return None
+    # A trajectory whose steps were not all scored cannot be called delivered
+    # or failed: the unscored step might be the one that broke it. Those are
+    # reported as partial rather than counted either way.
+    expected = {t: int(n) for t, n in ((k, v[0]["meta"].get("task_steps") or 0) for k, v in grouped.items()) if n}
+    partial = {t for t, n in expected.items() if len(grouped[t]) < n}
+    for t in partial:
+        grouped.pop(t, None)
+    if not grouped:
+        return {"tasks": 0, "partial_tasks": len(partial), "task_success_rate": None}
+    sizes = sorted(len(v) for v in grouped.values())
+    done = [t for t in grouped.values() if all(r["passed"] for r in t)]
+    # Where a task broke: the first failing step matters, because an agent
+    # usually cannot carry on past it.
+    first_fail = Counter()
+    for calls in grouped.values():
+        ordered = sorted(calls, key=lambda r: r.get("meta", {}).get("step", 0))
+        for i, r in enumerate(ordered, 1):
+            if not r["passed"]:
+                first_fail[min(i, 10)] += 1
+                break
+    return {
+        "tasks": len(grouped),
+        # Trajectories dropped because some step had no scorer for its kind.
+        "partial_tasks": len(partial),
+        "task_success_rate": round(len(done) / len(grouped), 4),
+        "task_success_95ci": wilson(len(done), len(grouped)),
+        "images_per_task": {"median": sizes[len(sizes) // 2], "max": sizes[-1]},
+        "first_failing_step": dict(sorted(first_fail.items())),
+    }
+
+
+def wilson(k: int, n: int, z: float = 1.96) -> list[float] | None:
+    """95% Wilson interval for k of n, kept inside [0, 1] at the extremes."""
+    if n <= 0:
+        return None
+    p = k / n
+    d = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / d
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return [round(max(0.0, centre - half), 4), round(min(1.0, centre + half), 4)]
+
+
 def breakdowns(ok: list[dict[str, Any]], max_values: int = 8) -> dict[str, dict[str, float]]:
     """Pass rate split by each dimension the instances actually carry.
 
@@ -240,6 +439,9 @@ def summarize(results: list[dict[str, Any]], wall_s: float, args: argparse.Names
         "num_inference_steps": args.num_inference_steps,
         "concurrency": args.concurrency,
         "subtypes": by_sub,
+        # The headline when the dataset carries trajectories; image acceptance
+        # below it is the diagnostic, not the verdict.
+        "agent_tasks": tasks(results),
         "pass_rate": round(passed / max(len(results), 1), 4),
         "latency_s": {
             "p50": pctl(lat, 0.5),
@@ -315,16 +517,29 @@ def main(argv: list[str] | None = None) -> int:
         instances = fit_to_budget(instances, remaining, rate, args.seed)
         print(
             f"[agentic] {rate * 60:.0f} images/min measured; {len(instances) + len(probe)} of "
-            f"{asked} fit the {budget_s / 60:.0f} min budget",
+            f"{asked} fit the {args.budget} budget",
             file=sys.stderr,
         )
 
+    sequential, free = chains(instances)
+    if sequential:
+        print(
+            f"[agentic] {len(sequential)} trajectories run their steps in order "
+            f"(each edits the previous step's output); {len(free)} independent calls",
+            file=sys.stderr,
+        )
+
+    def run_chain(calls: list[Instance]) -> list[dict[str, Any]]:
+        return [run_one(client, args, inst, out) for inst in calls]
+
     with ThreadPoolExecutor(max_workers=args.concurrency) as ex:
-        futures = [ex.submit(run_one, client, args, inst, out) for inst in instances]
+        futures = [ex.submit(run_chain, c) for c in sequential]
+        futures += [ex.submit(lambda i=inst: [run_one(client, args, i, out)]) for inst in free]
         for i, f in enumerate(as_completed(futures), 1):
-            results.append(f.result())
+            results.extend(f.result())
             if i % 10 == 0 or i == len(futures):
-                print(f"[agentic] {i}/{len(futures)} done, {sum(r['passed'] for r in results)} passed")
+                unit = "trajectories" if sequential else "calls"
+                print(f"[agentic] {i}/{len(futures)} {unit}, {sum(r['passed'] for r in results)} images passed")
             if deadline and time.perf_counter() > deadline:
                 # Stop issuing work; whatever is already running is let finish,
                 # because cancelling it would waste GPU time already spent.
@@ -338,16 +553,5 @@ def main(argv: list[str] | None = None) -> int:
     write_json(out / "results.json", {"results": results})
     summary = summarize(results, wall, args)
     write_json(out / "summary.json", summary)
-    print(
-        f"[agentic] pass rate {summary['pass_rate']:.1%}, p50 {summary['latency_s']['p50']}s, "
-        f"goodput {summary['goodput_images_per_hour']}/h -> {out}"
-    )
-    for sub, s in summary["subtypes"].items():
-        ps = s["prompt_sensitivity"]
-        if ps.get("degenerate"):
-            print(
-                f"[agentic] WARNING {sub}: {ps['distinct_images']} distinct images for {ps['images']} "
-                f"prompts (largest cluster {ps['largest_cluster_share']:.0%}). The model is not "
-                f"answering the prompt; its pass rate does not support a migration decision."
-            )
+    print(format_report(summary, out))
     return 0

@@ -18,11 +18,13 @@ if str(REPO_ROOT) not in sys.path:
 from benchmarks.agentic import dataset  # noqa: E402
 from benchmarks.agentic.bench import (  # noqa: E402
     breakdowns,
+    chains,
     fit_to_budget,
     image_digest,
     main,
     parse_budget,
     prompt_sensitivity,
+    run_one,
     summarize,
 )
 from benchmarks.agentic.instances import PAGE_FORMATS, Instance, coloring_page_instances  # noqa: E402
@@ -356,6 +358,44 @@ def test_fit_to_budget_leaves_headroom():
     assert len(fitted) == 54
     # A budget bigger than the dataset takes all of it, not more.
     assert len(fit_to_budget(insts, budget_s=36000, rate_per_s=10 / 60, seed=0)) == 100
+
+
+def test_sequential_chains_run_in_order_others_do_not(tmp_path):
+    p = write_jsonl(
+        tmp_path,
+        [
+            # A chain: step 2 edits what step 1 produced.
+            {"id": "c-1", "category": "coloring_page", "prompt": "x", "task": "c", "step": 1},
+            {"id": "c-2", "category": "coloring_page", "prompt": "y", "task": "c", "step": 2, "source_from_step": 1},
+            # An independent call, same dataset.
+            {"id": "solo", "category": "coloring_page", "prompt": "z", "task": "s", "step": 1},
+        ],
+    )
+    insts = dataset.load(str(p)).instances
+    sequential, free = chains(insts)
+    assert [[i.id for i in c] for c in sequential] == [["c-1", "c-2"]]  # ordered by step
+    assert [i.id for i in free] == ["solo"]
+
+
+def test_a_step_whose_source_never_arrived_is_a_trajectory_outcome(tmp_path):
+    # The earlier step failed, so this one had no input. That is the chain
+    # breaking, not the model refusing: it must be recorded, not raised.
+    inst = Instance(
+        id="c-2",
+        subtype="coloring_page",
+        prompt="x",
+        width=1024,
+        height=1024,
+        target_aspect=1.0,
+        meta={"task": "c", "step": 2, "source_from_step": 1},
+    )
+
+    class Args:
+        model, image_seed, num_inference_steps, guidance_scale = "m", 1, 6, None
+
+    row = run_one(client=None, args=Args, inst=inst, out=tmp_path)
+    assert row["ok"] is False and row["passed"] is False
+    assert "source step 1" in row["error"]
 
 
 def test_check_dataset_reports_without_touching_an_endpoint(tmp_path, capsys):

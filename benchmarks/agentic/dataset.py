@@ -36,12 +36,23 @@ import random
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from benchmarks.agentic.instances import SUBTYPES, Instance
+from benchmarks.agentic.instances import SUBTYPES, Instance  # noqa: F401  (SUBTYPES: built-in sample names)
 
 DEFAULT_SIZE = (1024, 1024)
 MEGAPIXELS = 1.05  # what diffusion models are generally tuned for
 MULTIPLE = 64  # most of them require it, and all of them tolerate it
-RESERVED = {"id", "category", "prompt", "size", "aspect_ratio"}
+RESERVED = {
+    "id",
+    "category",
+    "prompt",
+    "size",
+    "aspect_ratio",
+    "task",
+    "step",
+    "task_steps",
+    "source_image",
+    "source_from_step",
+}
 
 
 @dataclass
@@ -78,28 +89,45 @@ def sample(instances: list[Instance], n: int, seed: int = 0) -> list[Instance]:
     if n >= len(instances):
         picked = list(instances)
     else:
-        strata: dict[tuple, list[Instance]] = {}
+        # The unit is the task, not the call. Half a coloring book scores
+        # nothing: its pages only mean something together, so a trajectory is
+        # taken whole or not at all.
+        units: dict[str, list[Instance]] = {}
         for inst in instances:
-            key = (inst.subtype, *(v for _, v in sorted(inst.meta.items()) if isinstance(v, str)))
-            strata.setdefault(key, []).append(inst)
+            units.setdefault(str(inst.meta.get("task") or inst.id), []).append(inst)
+        strata: dict[tuple, list[list[Instance]]] = {}
+        for calls in units.values():
+            head = calls[0]
+            key = (head.subtype, *(v for k, v in sorted(head.meta.items()) if isinstance(v, str) and k != "task"))
+            strata.setdefault(key, []).append(calls)
         rng = random.Random(seed)
         for group in strata.values():
             rng.shuffle(group)
-        # Round-robin, so every stratum contributes before any contributes twice.
-        picked = []
+        picked, taken = [], 0
         order = sorted(strata, key=lambda k: (-len(strata[k]), k))
-        while len(picked) < n:
+        while taken < n:
             took = False
             for key in order:
-                if strata[key]:
-                    picked.append(strata[key].pop())
-                    took = True
-                    if len(picked) == n:
-                        break
+                if not strata[key]:
+                    continue
+                calls = strata[key].pop()
+                # Overshooting by part of a task is better than splitting it.
+                picked.extend(calls)
+                taken += len(calls)
+                took = True
+                if taken >= n:
+                    break
             if not took:
                 break
-    random.Random(seed).shuffle(picked)
-    return picked
+    # Shuffle whole tasks, keeping each task's calls in order and together, so
+    # a run cut short at a deadline loses whole tasks rather than page 14 of a
+    # book whose first thirteen pages it already paid for.
+    units_out: dict[str, list[Instance]] = {}
+    for inst in picked:
+        units_out.setdefault(str(inst.meta.get("task") or inst.id), []).append(inst)
+    keys = list(units_out)
+    random.Random(seed).shuffle(keys)
+    return [inst for k in keys for inst in sorted(units_out[k], key=lambda i: i.meta.get("step", 0))]
 
 
 def load(spec: str, n: int = 100, seed: int = 0) -> Dataset:
@@ -164,8 +192,17 @@ def size_for_ratio(target: float, megapixels: float = MEGAPIXELS) -> tuple[int, 
 
 
 def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
-    """Read a team's exported requests. Unusable lines are counted, never guessed at."""
-    known = SUBTYPES.keys() if known is None else known
+    """Read a team's exported requests. Unusable lines are counted, never guessed at.
+
+    What can be imported is decided by what can be scored, which the caller
+    passes in. Deriving it from the built-in samples instead would refuse any
+    category that has a scorer but no sample of ours — exactly the case for a
+    team importing their own workload.
+    """
+    if known is None:
+        from benchmarks.agentic.bench import SCORERS
+
+        known = set(SCORERS)
     skipped: dict[str, int] = {}
     instances: list[Instance] = []
     seen: set[str] = set()
@@ -201,6 +238,30 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                 continue
             seen.add(rid)
             w, h, aspect = shape_of(rec)
+            meta = {k: v for k, v in rec.items() if k not in RESERVED}
+            # An agent making several calls toward one deliverable is one task.
+            # Keeping that link is what lets the report say whether the book was
+            # finished, not just how many of its pages scored well.
+            if rec.get("task"):
+                meta["task"] = str(rec["task"])
+                meta["step"] = int(rec.get("step") or 0)
+                # How many calls the trajectory made in all, including any this
+                # run cannot score. Without it a task that lost a step to a
+                # missing scorer would be reported as if it had been measured
+                # whole, which is the one way trajectory results can flatter a
+                # model: the dropped step might be the one that broke it.
+                if rec.get("task_steps"):
+                    meta["task_steps"] = int(rec["task_steps"])
+            # An edit needs the image it edits. The path is resolved relative to
+            # the dataset file, so an export and its images move together and
+            # neither is copied into this repository.
+            if rec.get("source_image"):
+                src = Path(rec["source_image"])
+                meta["source_image"] = str(src if src.is_absolute() else (path.parent / src))
+            elif rec.get("source_from_step"):
+                # An agent refining its own output: the source does not exist
+                # until the earlier step has run, so the runner resolves it.
+                meta["source_from_step"] = int(rec["source_from_step"])
             instances.append(
                 Instance(
                     id=rid,
@@ -211,7 +272,7 @@ def from_jsonl(path: Path, known: set[str] | None = None) -> Dataset:
                     target_aspect=aspect,
                     # Everything the team added travels with the request: a
                     # scorer can read it, and the report groups by it.
-                    meta={k: v for k, v in rec.items() if k not in RESERVED},
+                    meta=meta,
                 )
             )
     return Dataset(instances=instances, source=str(path), skipped=skipped)
