@@ -120,6 +120,32 @@ turn_test_params = [
     ),
 ]
 
+turn_chunked_params = [
+    pytest.param(
+        OmniServerParams(
+            model=_MODEL,
+            stage_config_path=modify_stage_config(
+                get_deploy_config_path("minicpmo_4_5_turn_chunked.yaml"),
+                updates={
+                    "stages": {
+                        0: {"default_sampling_params.max_tokens": 64},
+                        1: {"default_sampling_params.max_tokens": 1024, "default_sampling_params.temperature": 0.0},
+                    },
+                },
+            ),
+            use_stage_cli=False,
+            server_args=[
+                "--trust-remote-code",
+                "--chat-template",
+                str(_NATIVE_CHAT_TEMPLATE),
+                "--chat-template-content-format",
+                "openai",
+            ],
+        ),
+        id="turn_chunked",
+    ),
+]
+
 
 # Talker DSpark draft, a test checkpoint only (its model card states no license).
 # It keeps the DSpark fields under ``dflash_config`` and ships no codec embedding
@@ -286,11 +312,12 @@ def _read_prompt_selection_log(offset: int) -> str:
 @pytest.mark.full_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", test_params + turn_test_params, indirect=True)
+@pytest.mark.parametrize("omni_server", test_params + turn_test_params + turn_chunked_params, indirect=True)
 def test_text_to_audio_001(omni_server, openai_client) -> None:
     """
     Test text-only input generating text + audio output via OpenAI API.
     This exercises Talker TTS region detection and the Code2Wav stage.
+    With ``turn_chunked`` the answer reaches the Talker in several blocks.
     Deploy Setting: default single GPU
     Input Modal: text
     Output Modal: text + audio

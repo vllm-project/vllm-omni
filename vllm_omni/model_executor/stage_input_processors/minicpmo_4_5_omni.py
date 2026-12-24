@@ -1827,8 +1827,6 @@ def _next_turn_chunk(
     meta["streaming_condition_seq"] = condition_seq
     if not finished:
         meta["turn_chunk_max_codes"] = open_codes
-    if condition_seq == 0:
-        meta["replace_streaming_prompt"] = True
     multi_modal_data = None
     if requires_multimodal_data:
         multi_modal_data = (

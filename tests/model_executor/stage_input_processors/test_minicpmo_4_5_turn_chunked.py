@@ -113,13 +113,33 @@ def test_reply_goes_out_in_ten_token_blocks_and_closes_on_finish() -> None:
         assert hidden[:, 1].tolist() == ids
     assert [meta["streaming_condition_seq"] for _, _, meta in blocks] == [0, 1, 2]
     assert [meta["turn_chunk_close"] for _, _, meta in blocks] == [False, False, True]
-    assert [meta.get("replace_streaming_prompt", False) for _, _, meta in blocks] == [True, False, False]
     assert all(meta["turn_chunk"] is True for _, _, meta in blocks)
     assert [meta["next_stage_prompt_len"] for _, _, meta in blocks] == [11, 11, 7]
     assert [len(tts_input["prompt_token_ids"]) for tts_input in emitted] == [11, 11, 7]
 
     terminal = llm2tts_chunked([final], None, False, context)
     assert len(terminal) == 1 and terminal[0] is emitted[-1]
+
+
+def test_every_block_carries_the_reference_voice() -> None:
+    """Each block replaces the Talker's buffer, and Code2Wav reads the reference from it with its first chunk."""
+    thinker = _Thinker([TTS_BOS])
+    context = _context()
+    voice = torch.linspace(-0.5, 0.5, 160)
+    prompt = {"prompt_token_ids": [TTS_BOS], "multi_modal_data": {"audio": (voice, 16000)}}
+    reply = list(range(100, 125))
+    emitted = [
+        tts_input
+        for token_id in reply
+        for tts_input in llm2tts_chunked([thinker.step([token_id])], prompt, False, context)
+    ]
+    emitted += llm2tts_chunked([thinker.step([TTS_EOS], finished=True)], prompt, False, context)
+
+    assert len(emitted) == 3
+    for tts_input in emitted:
+        buffer = tts_input["model_intermediate_buffer"]
+        assert buffer["meta"]["ref_audio_sr"] == 16000
+        torch.testing.assert_close(torch.as_tensor(unpack_handoff_tensor(buffer["codes"]["ref"])), voice)
 
 
 def test_block_waits_for_the_row_of_its_last_token() -> None:
