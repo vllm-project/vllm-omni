@@ -67,7 +67,7 @@ async def service(unused_tcp_port):
         "poll_status": 200,
         "content_delay": 0,
         "content_status": 200,
-        "delete_delay": 0,
+        "release_delete": None,
         "fields": [],
     }
 
@@ -94,7 +94,8 @@ async def service(unused_tcp_port):
 
     async def delete(request):
         state["deleted"] = True
-        await asyncio.sleep(state["delete_delay"])
+        if state["release_delete"] is not None:
+            await state["release_delete"].wait()
         return web.json_response({"deleted": True}, status=state["delete_status"])
 
     app = web.Application()
@@ -233,12 +234,15 @@ async def test_slow_poll_or_download_is_bounded(service, phase):
 
 async def test_unresponsive_cleanup_does_not_block_timeout(service):
     client, state = service
-    client.timeout = aiohttp.ClientTimeout(total=0.02)
+    client.timeout = aiohttp.ClientTimeout(total=0.5)
     client.max_poll_duration = 0.02
     state["poll"] = [{"status": "in_progress"}]
-    state["delete_delay"] = 1
-    with pytest.raises(RuntimeError, match="Timed out waiting for video job"):
-        await asyncio.wait_for(_restore(client), timeout=0.5)
+    release_delete = state["release_delete"] = asyncio.Event()
+    try:
+        with pytest.raises(RuntimeError, match="Timed out waiting for video job restore-1"):
+            await asyncio.wait_for(_restore(client), timeout=2)
+    finally:
+        release_delete.set()
     assert state["deleted"]
 
 
