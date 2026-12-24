@@ -549,7 +549,7 @@ mirror_hardwares:
                     value: mlx5_0:1,eth0,lo
                   - name: HF_HOME
                     value: /raid/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
+                  - name: HF_TOKEN
                     valueFrom:
                       secretKeyRef:
                         name: hf-readonly-token
@@ -611,7 +611,7 @@ mirror_hardwares:
                     value: mlx5_0:1,eth0,lo
                   - name: HF_HOME
                     value: /raid/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
+                  - name: HF_TOKEN
                     valueFrom:
                       secretKeyRef:
                         name: hf-readonly-token
@@ -673,7 +673,7 @@ mirror_hardwares:
                     value: mlx5_0:1,eth0,lo
                   - name: HF_HOME
                     value: /raid/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
+                  - name: HF_TOKEN
                     valueFrom:
                       secretKeyRef:
                         name: hf-readonly-token
@@ -735,7 +735,7 @@ mirror_hardwares:
                     value: mlx5_0:1,eth0,lo
                   - name: HF_HOME
                     value: /raid/hf_cache
-                  - name: VLLM_CI_HF_TOKEN
+                  - name: HF_TOKEN
                     valueFrom:
                       secretKeyRef:
                         name: hf-readonly-token
