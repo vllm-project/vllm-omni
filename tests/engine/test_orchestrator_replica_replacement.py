@@ -3,7 +3,6 @@
 """A reused replica slot must not inherit the previous client's events."""
 
 import asyncio
-from unittest.mock import AsyncMock, Mock
 
 import pytest
 from vllm.v1.engine import EngineCoreOutputs
@@ -21,22 +20,22 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
     ("when", "event"),
     [("queued", "output"), ("queued", "death"), ("queued", "error"), ("processing", "output"), ("processing", "death")],
 )
-async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, event: str) -> None:
+async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, event: str, mocker) -> None:
     """Swap before dispatch or during processing, without relying on sleep ordering."""
     pool = StagePool(0, [])
-    old = Mock(stage_type=stage_type)
-    new = Mock(stage_type=stage_type)
+    old = mocker.Mock(stage_type=stage_type)
+    new = mocker.Mock(stage_type=stage_type)
     pool.add_client("old", old, replica_id=0)
     pool.bind_request_to_replica("old-request", 0)
     orch = Orchestrator.__new__(Orchestrator)
     orch.stage_pools = [pool]
     orch.num_stages = 1
     orch._shutdown_event = asyncio.Event()
-    orch._orch_monitor = Mock()
-    orch._record_dispatch_residence = Mock()
-    orch._finish_raw_terminal_requests = AsyncMock()
-    orch._absorb_diffusion_metrics = Mock(return_value=False)
-    orch._handle_dead_replica = AsyncMock(side_effect=lambda *_: orch._shutdown_event.set())
+    orch._orch_monitor = mocker.Mock()
+    orch._record_dispatch_residence = mocker.Mock()
+    orch._finish_raw_terminal_requests = mocker.AsyncMock()
+    orch._absorb_diffusion_metrics = mocker.Mock(return_value=False)
+    orch._handle_dead_replica = mocker.AsyncMock(side_effect=lambda *_: orch._shutdown_event.set())
     stale = EngineCoreOutputs(finished_requests={"old-request"})
     fresh = EngineCoreOutputs(finished_requests={"new-request"})
     routed = []
@@ -83,7 +82,7 @@ async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, e
             orch._shutdown_event.set()
 
     pool.process_diffusion_output = process
-    pool.record_output_timestamps = Mock()
+    pool.record_output_timestamps = mocker.Mock()
     orch._process_llm_stage_outputs = process_llm
     orch._handle_processed_outputs = route
     await asyncio.wait_for(orch._orchestration_loop_event_driven(), timeout=3)
@@ -96,17 +95,17 @@ async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, e
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
-async def test_current_reader_error_still_propagates(stage_type: str) -> None:
+async def test_current_reader_error_still_propagates(stage_type: str, mocker) -> None:
     pool = StagePool(0, [])
-    client = Mock(stage_type=stage_type)
-    client.get_output_async = AsyncMock(side_effect=RuntimeError("current reader failed"))
+    client = mocker.Mock(stage_type=stage_type)
+    client.get_output_async = mocker.AsyncMock(side_effect=RuntimeError("current reader failed"))
     client.get_diffusion_output_nowait.side_effect = RuntimeError("current reader failed")
     pool.add_client("current", client, replica_id=0)
     orch = Orchestrator.__new__(Orchestrator)
     orch.stage_pools = [pool]
     orch.num_stages = 1
     orch._shutdown_event = asyncio.Event()
-    orch._orch_monitor = Mock()
+    orch._orch_monitor = mocker.Mock()
 
     with pytest.raises(RuntimeError, match="current reader failed"):
         await asyncio.wait_for(orch._orchestration_loop_event_driven(), timeout=3)
