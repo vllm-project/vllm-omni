@@ -398,20 +398,18 @@ def test_mix_to_text_audio_001(omni_server, openai_client) -> None:
     openai_client.send_omni_request(request_config, request_num=get_max_batch_size())
 
 
+text_to_text_params = [
+    pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model]) for p in test_params
+] + [
+    p if current_platform.is_cuda() else pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model])
+    for p in turn_test_params
+]
+
+
 @pytest.mark.core_model
 @pytest.mark.omni
 @hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize(
-    "omni_server",
-    [pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model]) for p in test_params]
-    + [
-        p
-        if current_platform.is_cuda()
-        else pytest.param(*p.values, id=p.id, marks=[*p.marks, pytest.mark.advanced_model])
-        for p in turn_test_params
-    ],
-    indirect=True,
-)
+@pytest.mark.parametrize("omni_server", text_to_text_params, indirect=True)
 def test_text_to_text_001(omni_server, openai_client) -> None:
     _check_text_to_text(omni_server, openai_client)
 
