@@ -36,8 +36,11 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_state import (
 
 #: Room for finished tool calls and results in full_history and recent prompts, as JSON text.
 MAX_FINISHED_TOOL_CHARS = 8192
-#: A longer finished result is cut there, so one result can't push the other calls out.
-MAX_FINISHED_RESULT_CHARS = 64
+#: Finished results up to this length stay whole, such as an order confirmation.
+MAX_WHOLE_RESULT_CHARS = 256
+#: What stays of a longer one. It is short on purpose: shown 256 characters of a long report,
+#: the model said it can't tell what the rest was, instead of looking it up again.
+CUT_RESULT_CHARS = 64
 
 
 def tool_turns(config: Mapping[str, object], key: str | None = None) -> list[dict]:
@@ -69,9 +72,9 @@ def tool_messages(exchange: DuplexToolExchange) -> list[dict]:
 def finished_tool_messages(exchange: DuplexToolExchange) -> list[dict]:
     """Show a pair whose result has been answered, with a long result cut and marked."""
     call, result = tool_messages(exchange)
-    left_out = len(exchange.output) - MAX_FINISHED_RESULT_CHARS
-    if left_out > 0:
-        result["content"] = f"{exchange.output[:MAX_FINISHED_RESULT_CHARS]} [{left_out} more characters left out]"
+    if len(exchange.output) > MAX_WHOLE_RESULT_CHARS:
+        left_out = len(exchange.output) - CUT_RESULT_CHARS
+        result["content"] = f"{exchange.output[:CUT_RESULT_CHARS]} [{left_out} more characters left out]"
     return [call, result]
 
 

@@ -18,8 +18,9 @@ from tests.model_executor.models.qwen3_omni.test_history_camera_progress import 
 from tests.model_executor.models.qwen3_omni.test_history_policy import runtime
 from vllm_omni.engine.duplex.commands import CancelResponse, CreateResponse, DeleteItem
 from vllm_omni.model_executor.models.qwen3_omni.duplex.history_prompt import (
-    MAX_FINISHED_RESULT_CHARS,
+    CUT_RESULT_CHARS,
     MAX_FINISHED_TOOL_CHARS,
+    MAX_WHOLE_RESULT_CHARS,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -135,12 +136,13 @@ async def test_recent_clips_a_finished_call_with_its_turn():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("policy", POLICIES)
-@pytest.mark.parametrize("left_out", [0, 1, 9000])
-async def test_long_result_is_shown_whole_once_and_then_cut(policy, left_out):
+@pytest.mark.parametrize("extra", [0, 1, 9000])
+async def test_long_result_is_shown_whole_once_and_then_cut(policy, extra):
     h = await open_session(policy)
     try:
         await buy(h, "milk")
-        kept = "." * (MAX_FINISHED_RESULT_CHARS - len("result-eggs"))
+        kept = "." * (CUT_RESULT_CHARS - len("result-eggs"))
+        left_out = MAX_WHOLE_RESULT_CHARS - CUT_RESULT_CHARS + extra
         whole = kept + "z" * left_out
         await ask_and_return_result(h, "eggs", details=whole)
         assert last_details(h, "eggs") == whole
@@ -149,7 +151,7 @@ async def test_long_result_is_shown_whole_once_and_then_cut(policy, left_out):
         await h.run(user_message(QUESTION))
         await h.run(CreateResponse())
         cut = f"{kept} [{left_out} more characters left out]"
-        assert last_details(h, "eggs") == (cut if left_out and policy != "incremental" else whole)
+        assert last_details(h, "eggs") == (cut if extra and policy != "incremental" else whole)
         assert last_prompt(h) == [*finished("milk"), *finished("eggs"), QUESTION]
     finally:
         await h.manager.shutdown()

@@ -2962,12 +2962,13 @@ answer. Once the summary commits, later prompts use the summary, which can
 omit exact values. `incremental` has no separate count limit for completed
 tool results. The Session retains source records, so their memory use can grow
 with the conversation. `full_history` and `recent` show each result whole until
-it has been answered. After that they cut it to 64 characters and note how many
-were left out, so the model can still see that the call was made. They show the
-newest finished pairs, up to 8,192 characters of JSON text. Older pairs leave the
-prompt and their questions and answers stay. The pairs behind one answer stay or
-leave together. The newest answer with calls keeps them even if they exceed the
-limit, and arguments are never cut.
+it has been answered. After that, results up to 256 characters stay whole, such
+as an order confirmation. Longer ones are cut to 64 characters, with a note of
+how many were left out, so the model can still see that the call was made. Both
+policies show the newest finished pairs, up to 8,192 characters of JSON text.
+Older pairs leave the prompt and their questions and answers stay. The pairs
+behind one answer stay or leave together. The newest answer with calls keeps
+them even if they exceed the limit, and arguments are never cut.
 `recent` also drops a pair when its window clips the answer that used it. Both
 start a new group at a system message, so a pair whose question comes before
 one is shown next to its answer.
