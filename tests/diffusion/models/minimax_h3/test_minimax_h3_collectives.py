@@ -193,7 +193,6 @@ def _check_rank_local_dp(rank, world, model_path, device):
     from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3
     from vllm_omni.diffusion.request import OmniDiffusionRequest
     from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
-    from vllm_omni.errors import OmniClientError
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderMediaInput
     from vllm_omni.model_executor.models.minimax_h3.encoder_processing import PreparedEncoderInputs
@@ -235,8 +234,6 @@ def _check_rank_local_dp(rank, world, model_path, device):
             return ids.reshape(-1, 1).to(torch.bfloat16).repeat(1, 5120)
 
     def prepare_inputs(prompt, sampling, *, task, **kwargs):
-        if not prompt["prompt"]:
-            raise OmniClientError("missing prompt")
         media = MiniMaxH3EncoderMediaInput(
             task=task,
             height=32,
@@ -266,6 +263,7 @@ def _check_rank_local_dp(rank, world, model_path, device):
             lambda tokenizer, *, prompt, **kwargs: (torch.tensor([int(prompt)]), torch.tensor([0])),
         )
         model = h3.MiniMaxH3Pipeline(od_config=config)
+        assert any(source.prefix == "text_encoder." for source in model.weights_sources)
         model._component_on_device = nullcontext
         model.decode = lambda *args, **kwargs: (torch.zeros(1, 3, 1, 32, 32), torch.zeros(2, 1))
         model.progress_bar = lambda **kwargs: nullcontext(SimpleNamespace(update=lambda: None))
@@ -285,27 +283,50 @@ def _check_rank_local_dp(rank, world, model_path, device):
         runner.od_config = config
         runner.vllm_config = runner.kv_transfer_manager = runner.cache_backend = None
 
-        def run(name, text=prompt["prompt"], **extra):
-            params = OmniDiffusionSamplingParams(seed=0, num_inference_steps=4, extra_args={"task": "ref2va", **extra})
+        def run(name, text=prompt["prompt"], outputs=1, **extra):
+            params = OmniDiffusionSamplingParams(
+                seed=0, num_inference_steps=4, num_outputs_per_prompt=outputs, extra_args={"task": "ref2va", **extra}
+            )
             return runner.execute_model(OmniDiffusionRequest({**prompt, "prompt": text}, params, f"{name}-{rank}"))
 
         invalid = run("invalid", text="" if rank else "1")
         assert invalid.error_status_code == (400 if rank else None)
-        assert ("missing prompt" if rank else "Retry this request") in invalid.error
+        assert ("non-empty prompt" if rank else "Retry this request") in invalid.error, invalid.error
+        if rank == 1:
+            prompt["additional_information"] = {
+                "encoder_output": {
+                    "hidden_states": torch.full((1, 5120), float("nan"), dtype=torch.bfloat16),
+                    "token_tags": torch.zeros(1, dtype=torch.long),
+                }
+            }
+        supplied = run("bad-text")
+        assert ("text conditioning must be finite" if rank else "Retry this request") in supplied.error, supplied.error
+        prompt.pop("additional_information", None)
+        assert "incompatible plans" in run("outputs", outputs=rank + 1).error
         assert "incompatible plans" in run("mismatch", flow_shift=12 + rank).error
         assert model.transformer.calls == 0
 
-        # Heun would issue a second model evaluation on the healthy peer.
         model.transformer.fail = rank == 1
         failed = run("nonfinite", sampler="heun")
-        assert ("v must be finite" if rank else "Retry this request") in failed.error
+        assert ("v must be finite" if rank else "Retry this request") in failed.error, failed.error
         assert model.transformer.calls == 1
 
         model.transformer.fail = False
-        recovered = run("valid")
-        assert recovered.error is None
-        assert recovered.output is not None
+
+        def fail_decode(*args, **kwargs):
+            raise ValueError("cannot decode")
+
+        with patch.context() as decode_patch:
+            if rank == 1:
+                decode_patch.setattr(model, "decode", fail_decode)
+            decoded = run("decode")
+            assert ("cannot decode" if rank else "Retry this request") in decoded.error, decoded.error
         assert model.transformer.calls == 5
+
+        recovered = run("valid", outputs=2)
+        assert recovered.error is None
+        assert recovered.output[0].shape[0] == 2
+        assert model.transformer.calls == 13
 
 
 def _run_collectives(tmp_path, backend):

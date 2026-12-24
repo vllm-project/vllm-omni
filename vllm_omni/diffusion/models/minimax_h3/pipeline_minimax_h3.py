@@ -114,6 +114,7 @@ from vllm_omni.model_executor.models.minimax_h3.encoder_processing import (
     encode_media,
     prepare_encoder_inputs,
     reference_order,
+    resolve_minimax_h3_task,
 )
 from vllm_omni.model_executor.models.minimax_h3.long_video import (
     check_continuation_conditions,
@@ -167,6 +168,15 @@ from .denoise_loop import (
     minimax_h3_denoise_loop,
     minimax_h3_prepare_denoise_rows,
 )
+from .dlo import (
+    _continuation_wave_plan,
+    _dit_partition,
+    _dlo_conditioning_layout,
+)
+from .dlo import (
+    get_minimax_h3_pre_process_func as get_minimax_h3_pre_process_func,
+)
+from .dlo_wave import DLOWave, DLOWaveError
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
 from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
@@ -637,14 +647,14 @@ def _minimax_h3_output_seeds(seed: int, num_outputs: int) -> list[int]:
     return [int(seed) + output_index for output_index in range(int(num_outputs))]
 
 
-def _dit_rank_world() -> tuple[Any, int, int]:
-    if not dist.is_initialized():
+def _dit_rank_world(*, local: bool = False) -> tuple[Any, int, int]:
+    if local or not dist.is_initialized():
         return None, 0, 1
     group = get_world_group().device_group
     return group, dist.get_rank(group), dist.get_world_size(group)
 
 
-def _dit_cpu_rank_world() -> tuple[Any, int, int]:
+def _dit_cpu_rank_world(*, local: bool = False) -> tuple[Any, int, int]:
     """Return the CPU (gloo) group with the DiT ranks' view of rank and world size.
 
     ``broadcast_object_list`` serializes Python objects and runs two
@@ -657,17 +667,13 @@ def _dit_cpu_rank_world() -> tuple[Any, int, int]:
     The ranks and the world size are the same as the device group's; only the
     backend differs, so the two views stay consistent.
     """
-    if not dist.is_initialized():
-        # A single process has no gloo group at all, and the callers take their
-        # world_size == 1 path, which is the same outcome a single-rank boot
-        # reaches. The device view degrades the same way, so the two views
-        # stay symmetric here.
+    if local or not dist.is_initialized():
         return None, 0, 1
     group = get_world_group().cpu_group
     return group, dist.get_rank(group), dist.get_world_size(group)
 
 
-def _broadcast_rank0_result(result: _Rank0Result, exc: Exception | None) -> _Rank0Result:
+def _broadcast_rank0_result(result: _Rank0Result, exc: Exception | None, *, local: bool = False) -> _Rank0Result:
     """Share rank-0 metadata or raise its exception on every DiT rank.
 
     H3 reference-video preparation runs only on rank 0; the other DiT ranks
@@ -678,7 +684,7 @@ def _broadcast_rank0_result(result: _Rank0Result, exc: Exception | None) -> _Ran
     rank-0-only work, before any subsequent collective, so all ranks either
     raise the same error together or all continue.
     """
-    group, rank, world_size = _dit_cpu_rank_world()
+    group, rank, world_size = _dit_cpu_rank_world(local=local)
     if world_size == 1:
         if exc is not None:
             raise exc
@@ -785,8 +791,9 @@ def _broadcast_tensor(
     *,
     dtype: torch.dtype,
     device: torch.device,
+    local: bool = False,
 ) -> torch.Tensor:
-    group, rank, world_size = _dit_rank_world()
+    group, rank, world_size = _dit_rank_world(local=local)
     if world_size == 1:
         if tensor is None:
             raise ValueError("source tensor is required for single-rank execution")
@@ -881,6 +888,7 @@ class MiniMaxH3Pipeline(
     denoise_step_updates_state: ClassVar[bool] = True
     manages_prompt_embed_cache: ClassVar[bool] = True
     _prompt_embed_cache: PromptEmbedCache | None = None
+    _rank_local_conditioning: bool = False
     # DiT implementation constructed for the primary ``transformer``.
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
@@ -1359,6 +1367,8 @@ class MiniMaxH3Pipeline(
                 "attention_sigma_schedule and latent_refine would be rejected. Remove the default ranges or the "
                 "latent_refine default."
             )
+        layout = _dlo_conditioning_layout(od_config) if type(self) is MiniMaxH3Pipeline else None
+        self._rank_local_conditioning = layout == "rank_local"
         latent_directory = latent_cache_dir(additional_config)
         if latent_directory is not None and uses_rank_local_dp_concurrency(od_config):
             raise ValueError(
@@ -1366,7 +1376,10 @@ class MiniMaxH3Pipeline(
                 "with hsdp_data_parallel or an allgather layerwise offload): each DP rank runs its own request and "
                 "only global rank 0 writes latents."
             )
-        self._latent_clip_cache = LatentClipCache(latent_cache_clips(additional_config), directory=latent_directory)
+        clip_capacity = latent_cache_clips(additional_config)
+        self._latent_clip_cache = LatentClipCache(
+            0 if self._rank_local_conditioning else clip_capacity, directory=latent_directory
+        )
         self.device = get_local_device()
         if file_backed:
             if (
@@ -1810,7 +1823,7 @@ class MiniMaxH3Pipeline(
             self.tokenizer = None
             self.processor = None
 
-        _, rank, dit_world = _dit_rank_world()
+        _, rank, dit_world = _dit_rank_world(local=self._rank_local_conditioning)
         self._dit_rank = rank
         if self.load_text_encoder:
             text_encoder_tp_size = int(self.parallel_config.text_encoder_tp_size)
@@ -2336,8 +2349,7 @@ class MiniMaxH3Pipeline(
 
     def _base_schedule_for_task(self, task: str) -> DMD2SigmaSchedule | None:
         """Return the distilled schedule of the partition that serves ``task``."""
-        partition = "ref2va" if task == "ref2va" else "fl2va"
-        return self._base_schedule_by_partition.get(partition)
+        return self._base_schedule_by_partition.get(_dit_partition(task))
 
     def _resolve_task(
         self,
@@ -2348,21 +2360,9 @@ class MiniMaxH3Pipeline(
         turbo_spec: TurboSpec | None = None,
         native_spec: NativeDistilledLoRASpec | None = None,
     ) -> str:
-        multi_modal_data = multi_modal_data or {}
-        if requested is None:
-            # A Ref2VA-only startup has no FL2VA transformer; preserve its
-            # historical implicit default even for image-only references.
-            if self.partition == "ref2va":
-                requested = "ref2va"
-            elif multi_modal_data.get("video") is not None or (
-                multi_modal_data.get("audio") is not None and audio_mode != "lock_source"
-            ):
-                requested = "ref2va"
-            elif multi_modal_data.get("image") is not None:
-                requested = "fl2va"
-            else:
-                requested = "t2va"
-        task = str(requested).lower()
+        task = resolve_minimax_h3_task(
+            requested, multi_modal_data or {}, partition=self.partition, audio_mode=audio_mode
+        )
         if task not in self.supported_tasks:
             raise OmniClientError(
                 f"checkpoint partition {self.partition!r} supports {sorted(self.supported_tasks)}, got task={task!r}"
@@ -2642,7 +2642,7 @@ class MiniMaxH3Pipeline(
     ) -> tuple[torch.Tensor | None, list[tuple[int, int, int]]]:
         rows: list[torch.Tensor] = []
         shapes: list[tuple[int, int, int]] = []
-        _, rank, _ = _dit_rank_world()
+        _, rank, _ = _dit_rank_world(local=self._rank_local_conditioning)
         # encode_image retains parallel tiling when there are enough tiles.
         # Every VAE rank must finish its codec collectives before the latent
         # broadcast, including when refinement enlarges the keyframe images.
@@ -2663,6 +2663,7 @@ class MiniMaxH3Pipeline(
                 rows.append(
                     _broadcast_tensor(
                         image_rows if rank == 0 else None,
+                        local=self._rank_local_conditioning,
                         dtype=torch.float32,
                         device=self.device,
                     )
@@ -3068,6 +3069,8 @@ class MiniMaxH3Pipeline(
                 raise OmniClientError(f"MiniMax H3 driving audio rows must have shape {expected}")
             branch.locked_audio_rows = locked_audio_rows.to(device=self.device, dtype=torch.float32)
             initial_audio = branch.locked_audio_rows.cpu().clone()
+            if self._rank_local_conditioning and not torch.isfinite(initial_audio).all():
+                raise OmniClientError("MiniMax H3 driving audio rows must be finite")
 
         audio_anchor = audio_condition
         if audio_anchor is not None:
@@ -3231,6 +3234,7 @@ class MiniMaxH3Pipeline(
         init_latents: tuple[torch.Tensor, torch.Tensor] | None = None,
         refine: MiniMaxH3LatentRefineSpec | None = None,
         request_context: dict[str, Any] | None = None,
+        wave: DLOWave | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Consume request-owned noise here so caller keyword dictionaries cannot
         # keep the host buffers alive throughout denoising.
@@ -3284,6 +3288,15 @@ class MiniMaxH3Pipeline(
         )
         branch = inputs["branch"]
         transformer = self._transformer_for_task(task)
+        if wave is not None:
+            wave.check(
+                "denoise preparation",
+                transformer is self.transformer,
+                inputs["sampler"],
+                tuple(inputs["sigmas_video"]),
+                tuple(inputs["sigmas_audio"]),
+                inputs.get("keep_steps"),
+            )
         # Each pass (including each output and hi-res refine) owns its cache.
         # Refine can change both the packed shape and the schedule length.
         registry = getattr(transformer, "_hook_registry", None)
@@ -3320,6 +3333,7 @@ class MiniMaxH3Pipeline(
                     keep_steps=inputs.get("keep_steps"),
                     base_cond_rows=inputs.get("base_cond_rows"),
                     begin_step=begin_step,
+                    before_forward=wave.check if wave is not None else None,
                     update_progress=lambda step, video, audio: progress.update(),
                 )
             if workspaces is not None and offloader.cache is not None:
@@ -3687,6 +3701,7 @@ class MiniMaxH3Pipeline(
         *,
         context: dict[str, Any],
         seed: int,
+        wave: DLOWave | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Re-denoise finished latents at their current size.
 
@@ -3699,6 +3714,8 @@ class MiniMaxH3Pipeline(
         target = context["latent_upscale"]
         kwargs = dict(self._denoise_kwargs(context))
         kwargs["seed"] = seed
+        if wave is not None:
+            kwargs["wave"] = wave
         if target is not None:
             kwargs["latent_h"] = target.latent_height
             kwargs["latent_w"] = target.latent_width
@@ -3791,7 +3808,7 @@ class MiniMaxH3Pipeline(
         )
 
     def encode_prompt(self, prepared: PreparedEncoderInputs | None) -> tuple[torch.Tensor, torch.Tensor]:
-        _, rank, _ = _dit_cpu_rank_world()
+        _, rank, _ = _dit_cpu_rank_world(local=self._rank_local_conditioning)
         cache = self._prompt_embed_cache
         if cache is not None and not cache.enabled:
             cache = None
@@ -3841,7 +3858,7 @@ class MiniMaxH3Pipeline(
                     hidden, tags = cached
             except Exception as exc:
                 error = exc
-        hit = _broadcast_rank0_result(cached is not None, error)
+        hit = _broadcast_rank0_result(cached is not None, error, local=self._rank_local_conditioning)
         if not hit:
             encode_error = None
             if rank < self.text_encoder_tp_size:
@@ -3887,10 +3904,10 @@ class MiniMaxH3Pipeline(
                 # failure of a non-zero encoder rank.
                 _publish_any_rank_exception(encode_error)
             else:
-                _broadcast_rank0_result(None, encode_error)
+                _broadcast_rank0_result(None, encode_error, local=self._rank_local_conditioning)
         result = (
-            _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device),
-            _broadcast_tensor(tags, dtype=torch.long, device=self.device),
+            _broadcast_tensor(hidden, dtype=torch.bfloat16, device=self.device, local=self._rank_local_conditioning),
+            _broadcast_tensor(tags, dtype=torch.long, device=self.device, local=self._rank_local_conditioning),
         )
         if cache is not None and cache_key is not None and not hit:
             cache.put(cache_key, result)
@@ -3965,7 +3982,7 @@ class MiniMaxH3Pipeline(
         # The error-status gather moves Python objects, so it has to travel
         # host-side over the gloo group like every other object collective
         # here (issue #10645). The tensor broadcasts keep the device group.
-        group, rank, world_size = _dit_cpu_rank_world()
+        group, rank, world_size = _dit_cpu_rank_world(local=self._rank_local_conditioning)
         distributed_video = self.video_vae.is_distributed_enabled()
         if distributed_video:
             media = self._distribute_media_inputs(media)
@@ -3999,6 +4016,9 @@ class MiniMaxH3Pipeline(
                     raise OmniClientError(message) if is_client_error else RuntimeError(message)
         elif error is not None:
             raise error
+        if self._rank_local_conditioning:
+            assert conditioning is not None
+            return conditioning
         return self._broadcast_media_conditioning(conditioning)
 
     def _predict_visual_condition_shapes(
@@ -4136,7 +4156,7 @@ class MiniMaxH3Pipeline(
         Returns initial conditioning and optional request-owned window embeddings.
         Invalid continuation prompts are broadcast before any encoder collective.
         """
-        _, rank, _ = _dit_cpu_rank_world()
+        _, rank, _ = _dit_cpu_rank_world(local=self._rank_local_conditioning)
         prompts = (sampling.extra_args or {}).get("continuation_prompts")
         prepared = text_conditioning = reference_audio = None
         initial_noise_params = None
@@ -4172,6 +4192,8 @@ class MiniMaxH3Pipeline(
                 if self._vdn is not None:
                     self._vdn.check_request(sampling, task)
                 text_conditioning = self._extract_text_conditioning(raw_prompt)
+                if self._rank_local_conditioning and text_conditioning is not None:
+                    self._validate_dlo_conditioning(text=text_conditioning.hidden_states)
                 if require_external_text and text_conditioning is None:
                     raise OmniClientError(
                         "MiniMax H3 diffusion stage requires text encoder conditioning when text_encoder is not loaded"
@@ -4300,7 +4322,7 @@ class MiniMaxH3Pipeline(
             text_only_windows,
         )
         reuse_text, initial_noise_params, visual_noise_params, base_encode_needed, text_only_windows = (
-            _broadcast_rank0_result(header, error)
+            _broadcast_rank0_result(header, error, local=self._rank_local_conditioning)
         )
         executor = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="minimax_h3_initial_noise")
@@ -4327,11 +4349,15 @@ class MiniMaxH3Pipeline(
             if reuse_text:
                 hidden = _broadcast_tensor(
                     text_conditioning.hidden_states if rank == 0 else None,
+                    local=self._rank_local_conditioning,
                     dtype=torch.bfloat16,
                     device=self.device,
                 )
                 tags = _broadcast_tensor(
-                    text_conditioning.token_tags if rank == 0 else None, dtype=torch.long, device=self.device
+                    text_conditioning.token_tags if rank == 0 else None,
+                    local=self._rank_local_conditioning,
+                    dtype=torch.long,
+                    device=self.device,
                 )
             else:
                 hidden, tags = self.encode_prompt(prepared)
@@ -4392,6 +4418,12 @@ class MiniMaxH3Pipeline(
             if executor is not None:
                 executor.shutdown(wait=True, cancel_futures=True)
 
+    @staticmethod
+    def _validate_dlo_conditioning(**tensors: torch.Tensor | None) -> None:
+        for name, tensor in tensors.items():
+            if tensor is not None and not torch.isfinite(tensor).all():
+                raise OmniClientError(f"MiniMax H3 {name} conditioning must be finite")
+
     def _prepare_request_inputs(self, raw_prompt: Any, sampling: Any) -> dict[str, Any]:
         if (getattr(sampling, "extra_args", None) or {}).get(
             "continuation_prompts"
@@ -4408,6 +4440,12 @@ class MiniMaxH3Pipeline(
             )
         else:
             conditioning = self._extract_encoder_conditioning(raw_prompt)
+            if self._rank_local_conditioning:
+                self._validate_dlo_conditioning(
+                    text=conditioning.hidden_states,
+                    visual=conditioning.visual_condition,
+                    audio=conditioning.audio_condition,
+                )
         prompt_media = raw_prompt.get("multi_modal_data") if isinstance(raw_prompt, Mapping) else None
         control_media = prompt_media.get(MINIMAX_H3_CONTROL_MEDIA_KEY) if isinstance(prompt_media, Mapping) else None
         context.update(self._prepare_encoder_conditioning_inputs(conditioning, sampling, control_media=control_media))
@@ -5312,6 +5350,16 @@ class MiniMaxH3Pipeline(
 
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        if not self._rank_local_conditioning:
+            return self._forward_request(request)
+        wave = DLOWave()
+        try:
+            with wave.run():
+                return self._forward_request(request, wave)
+        except DLOWaveError as exc:
+            return DiffusionOutput(error=str(exc))
+
+    def _forward_request(self, request: DiffusionRequestBatch, wave: DLOWave | None = None) -> DiffusionOutput:
         if len(request.prompts) != 1:
             raise OmniClientError("MiniMax H3 supports one request at a time")
         check_request_cancellation()
@@ -5319,8 +5367,19 @@ class MiniMaxH3Pipeline(
             request.prompts[0],
             request.sampling_params,
         )
-        check_request_cancellation()
         denoise_kwargs = self._denoise_kwargs(context)
+        if wave is not None:
+            continuation = context.get("continuation")
+            wave.check(
+                "request preparation",
+                context["num_outputs"],
+                _continuation_wave_plan(context["num_frames"], continuation) if continuation else None,
+                context.get("regenerate_source") is not None,
+                context.get("latent_refine") is not None,
+            )
+            denoise_kwargs["wave"] = wave
+        else:
+            check_request_cancellation()
         num_outputs = context["num_outputs"]
         upscale_target = context.get("latent_upscale")
         latent_refine = context.get("latent_refine")
@@ -5340,7 +5399,8 @@ class MiniMaxH3Pipeline(
             # upscale it once; only the refine pass below depends on the seed.
             regenerate_source = (self._upscaled_latent(regenerate_source[0], upscale_target), regenerate_source[1])
         for output_index, output_seed in enumerate(_minimax_h3_output_seeds(context["seed"], num_outputs)):
-            check_request_cancellation()
+            if wave is None:
+                check_request_cancellation()
             output_kwargs = {**denoise_kwargs, "seed": output_seed}
             if regenerate_source is not None:
                 # Open-H3-Regenerate starts from the encoded draft, not noise.
@@ -5368,7 +5428,10 @@ class MiniMaxH3Pipeline(
                     timeline_guides=continuation_uses_timeline_guides(context["task"]),
                     pin=context.get("continuation_pin", "none"),
                 )
-            check_request_cancellation()
+            if wave is not None:
+                wave.check("denoise output")
+            else:
+                check_request_cancellation()
             # Continuations stay on the base canvas, so an upscaled clip is cached
             # before the upscale; otherwise cache what the client receives.
             cache_clip = output_index == 0 and context.get("latent_cache_key") is not None
@@ -5382,6 +5445,7 @@ class MiniMaxH3Pipeline(
                     audio_latent,
                     context=context,
                     seed=output_seed,
+                    wave=wave,
                 )
             if cache_clip and upscale_target is None:
                 self._cache_clip_latents(context, video_latent, audio_latent)

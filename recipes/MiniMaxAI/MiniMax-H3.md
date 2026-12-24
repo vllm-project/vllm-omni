@@ -199,6 +199,26 @@ To use whole-component behavior, change the config to
 offload swaps the complete encoder and DiT and therefore has a higher
 encode-phase peak than encoder blockwise offload.
 
+### Two GPUs serving independent requests
+
+To serve two compatible requests at once, give each GPU its own text encoder
+and VAE. The DiT gathers weights across the two replicas. Use the single-GPU
+command above with both GPUs visible and replace the GPU and offload options
+with the following flags.
+
+```bash
+--num-gpus 2 --tensor-parallel-size 1 --usp 1 --ring 1 \
+--text-encoder-tp-size 1 --vae-patch-parallel-size 1 \
+--request-batch-max-wait-ms 500 \
+--diffusion-offload-config \
+'{"mode":"layer","components":["dit","text_encoder"],"layer_options":{"dit":{"weight_transfer":"allgather"},"text_encoder":{"weight_transfer":"rank-local"}}}'
+```
+
+The scheduler waits up to 500 ms for a compatible second request. Send the
+same explicit `num_inference_steps` and sampling options with both prompts.
+Use `quality=lossless` and keep any continuation within a single request.
+Each GPU needs enough memory for its own conditioning and decoding work.
+
 ### Two 24/32 GB GPUs: TP2 distributed layerwise offload
 
 For two PCIe consumer GPUs, combine TP2 with distributed layerwise offload

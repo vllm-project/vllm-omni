@@ -585,6 +585,9 @@ curl -s http://localhost:8091/v1/videos \
   `--additional-config '{"latent_cache_clips": N}'` to change it (`0` disables
   it). They are lost on restart and not shared across data-parallel replicas.
   A missing or evicted source returns 400; regenerate it or start a new chain.
+- MiniMax-H3 disables the clip cache and rejects `continue_from` when
+  DLO AllGather runs independent requests on separate DP ranks. Use
+  `long_video_mode="continuation"` within one request on this layout.
 - To keep sources across evictions and restarts, set an absolute
   `latent_cache_dir` in `--additional-config`. Rank 0 writes each cached clip to
   `<dir>/<job id>.pt`, and every DiT rank reloads a clip it no longer holds
