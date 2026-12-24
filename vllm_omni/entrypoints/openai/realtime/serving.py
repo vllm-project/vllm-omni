@@ -6,7 +6,6 @@ from typing import Protocol
 
 from fastapi import WebSocket
 
-from vllm_omni.entrypoints.openai.realtime.adapters.hy_simulmt import HySimulMTRealtimeHandler, is_hy_simulmt_model
 from vllm_omni.entrypoints.openai.realtime.turn.serving import _reject_unavailable_realtime_websocket
 
 
@@ -17,10 +16,12 @@ class RealtimeHandler(Protocol):
 
 
 def _turn_handler(websocket: WebSocket) -> RealtimeHandler | None:
+    from vllm_omni.entrypoints.openai.realtime.adapters.hy_simulmt import HySimulMTRealtimeHandler
+
     state = websocket.app.state
-    transcription = getattr(state, "openai_serving_transcription", None)
-    if transcription is not None and is_hy_simulmt_model(transcription.model_config):
-        return HySimulMTRealtimeHandler(transcription)
+    translation = HySimulMTRealtimeHandler.for_serving(getattr(state, "openai_serving_transcription", None))
+    if translation is not None:
+        return translation
 
     chat = getattr(state, "openai_serving_chat", None)
     if chat is not None and getattr(chat, "_ming3_speech_service", None) is not None:
