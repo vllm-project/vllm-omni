@@ -16,9 +16,11 @@ import numpy as np
 import pytest
 from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
+from PIL import Image
 from pydantic import ValidationError
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
+from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from tests.helpers.serving_chat import build_serving_chat
@@ -110,7 +112,13 @@ def _make_connection(
     hf_config: Any = None,
 ) -> tuple[OpenAIFullDuplexConnection, _FakeRenderer]:
     renderer = _FakeRenderer()
-    model_config = SimpleNamespace(max_model_len=max_model_len, multimodal_config=None, hf_config=hf_config)
+    model_config = SimpleNamespace(
+        max_model_len=max_model_len,
+        multimodal_config=None,
+        hf_config=hf_config,
+        allowed_local_media_path="",
+        allowed_media_domains=None,
+    )
 
     async def preprocess_chat(request: Any, messages: list[dict[str, Any]], **kwargs: Any):
         tok_params = request.build_tok_params(model_config)
@@ -172,6 +180,30 @@ def _assistant_item(item_id: str, text: str) -> types.RealtimeConversationItemAs
         role="assistant",
         status="completed",
         content=[{"type": "output_text", "text": text}],
+    )
+
+
+def _image_bytes(image_format: str) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 64)).save(buffer, image_format)
+    return buffer.getvalue()
+
+
+def _data_url(data: bytes, media_type: str = "image/png") -> str:
+    return f"data:{media_type};base64," + base64.b64encode(data).decode("ascii")
+
+
+def _image_create_event(*image_urls: str) -> types.ConversationItemCreateEvent:
+    return types.ConversationItemCreateEvent.model_validate(
+        {
+            "type": "conversation.item.create",
+            "event_id": "evt_create_image",
+            "item": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_image", "image_url": image_url} for image_url in image_urls],
+            },
+        }
     )
 
 
@@ -243,8 +275,8 @@ async def test_preflight_truncates_by_rendered_token_count() -> None:
 async def test_input_images_map_to_chat_multimodal_prompt() -> None:
     websocket = _FakeWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
-    png_data_url = "data:image/png;base64," + base64.b64encode(b"png-frame").decode("ascii")
-    jpeg_data_url = "data:image/jpeg;base64," + base64.b64encode(b"jpeg-frame").decode("ascii")
+    png_data_url = _data_url(_image_bytes("PNG"))
+    jpeg_data_url = _data_url(_image_bytes("JPEG"), "image/jpeg")
     event = types.ConversationItemCreateEvent.model_validate_json(
         json.dumps(
             {
@@ -291,6 +323,140 @@ def test_input_image_requires_an_image_url(image_url: str | None) -> None:
 
     with pytest.raises(ValueError, match="input_image"):
         connection._validate_input_item(item)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "image_url",
+    [
+        pytest.param(_data_url(b"not an image"), id="not-an-image"),
+        pytest.param(_data_url(_image_bytes("BMP")[:900], "image/bmp"), id="truncated"),
+        pytest.param("data:image/png;base64,!!!", id="invalid-base64"),
+        pytest.param("DATA:image/png;base64,!!!", id="uppercase-scheme"),
+        pytest.param("data:image/png,abc", id="not-base64"),
+        pytest.param("data:image/png;base64", id="missing-comma"),
+    ],
+)
+async def test_invalid_inline_image_is_rejected_without_entering_history(image_url: str) -> None:
+    websocket = _FakeWebSocket()
+    connection, renderer = _make_connection(websocket=websocket)
+
+    await connection._handle_item_create(_image_create_event(image_url))
+
+    assert connection.session.items == []
+    [event] = _websocket_events(websocket)
+    assert event["type"] == "error"
+    assert event["error"]["type"] == "invalid_request_error"
+    assert event["error"]["event_id"] == "evt_create_image"
+    assert event["error"]["message"].startswith("Invalid input_image: ")
+    assert " at 0x" not in event["error"]["message"]
+
+    connection.session.insert_item(_message_item("hello"))
+    submitted = await _create_response(connection)
+
+    assert len(submitted) == 1
+    assert _prompt_texts(renderer.conversations[-1]) == ["hello"]
+
+
+@pytest.mark.asyncio
+async def test_item_is_rejected_when_any_inline_image_is_invalid() -> None:
+    websocket = _FakeWebSocket()
+    connection, _renderer = _make_connection(websocket=websocket)
+    event = _image_create_event(_data_url(_image_bytes("PNG")), _data_url(b"not an image"))
+
+    await connection._handle_item_create(event)
+
+    assert connection.session.items == []
+    assert [event["type"] for event in _websocket_events(websocket)] == ["error"]
+
+
+@pytest.mark.asyncio
+async def test_remote_image_is_not_fetched_when_item_is_created(monkeypatch) -> None:
+    async def fail_fetch(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("remote image was fetched")
+
+    monkeypatch.setattr(MediaConnector, "fetch_image_async", fail_fetch)
+    connection, _renderer = _make_connection(websocket=_FakeWebSocket())
+
+    await connection._handle_item_create(_image_create_event("https://example.com/camera.png"))
+
+    assert len(connection.session.items) == 1
+
+
+@pytest.mark.asyncio
+async def test_inline_image_is_decoded_with_configured_media_connector(monkeypatch) -> None:
+    media_io_kwargs = {"image": {"rgba_background_color": [0, 0, 0]}}
+    settings = []
+
+    class SvgConnector(MediaConnector):
+        def __init__(
+            self,
+            *,
+            media_io_kwargs,
+            allowed_local_media_path,
+            allowed_media_domains,
+            decoded_budget,
+            download_budget,
+        ) -> None:
+            super().__init__(
+                media_io_kwargs=media_io_kwargs,
+                allowed_local_media_path=allowed_local_media_path,
+                allowed_media_domains=allowed_media_domains,
+                decoded_budget=decoded_budget,
+                download_budget=download_budget,
+            )
+            settings.append((media_io_kwargs, allowed_local_media_path, allowed_media_domains))
+
+        async def fetch_image_async(self, image_url: str, *, image_mode: str | None = "RGB") -> Image.Image:
+            if image_url.startswith("data:image/svg+xml"):
+                return Image.new("RGB", (64, 64))
+            return await super().fetch_image_async(image_url, image_mode=image_mode)
+
+    monkeypatch.setitem(MEDIA_CONNECTOR_REGISTRY.name2class, "test_svg", SvgConnector)
+    monkeypatch.setenv("VLLM_MEDIA_CONNECTOR", "test_svg")
+    model_config = SimpleNamespace(
+        multimodal_config=SimpleNamespace(media_io_kwargs=media_io_kwargs),
+        allowed_local_media_path="",
+        allowed_media_domains=["example.com"],
+    )
+    websocket = _FakeWebSocket()
+    connection, _renderer = _make_connection(websocket=websocket, engine=SimpleNamespace(model_config=model_config))
+
+    await connection._handle_item_create(_image_create_event(_data_url(b"<svg/>", "image/svg+xml")))
+    await connection._handle_item_create(_image_create_event(_data_url(b"not an image")))
+
+    assert len(connection.session.items) == 1
+    assert _websocket_events(websocket)[-1]["error"]["type"] == "invalid_request_error"
+    assert settings == [(media_io_kwargs, "", ["example.com"])] * 2
+
+
+@pytest.mark.asyncio
+async def test_item_is_rejected_when_its_images_exceed_the_decode_limit(monkeypatch) -> None:
+    monkeypatch.setenv("VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", str(64 * 64 * 4))
+    websocket = _FakeWebSocket()
+    connection, _renderer = _make_connection(websocket=websocket)
+    image_url = _data_url(_image_bytes("PNG"))
+
+    await connection._handle_item_create(_image_create_event(image_url))
+    await connection._handle_item_create(_image_create_event(image_url, image_url))
+
+    assert len(connection.session.items) == 1
+    assert _websocket_events(websocket)[-1]["error"]["type"] == "invalid_request_error"
+
+
+@pytest.mark.asyncio
+async def test_inline_image_check_does_not_use_local_media_path() -> None:
+    websocket = _FakeWebSocket()
+    connection, _renderer = _make_connection(websocket=websocket)
+    connection.engine.model_config.allowed_local_media_path = "/data/missing"
+
+    await connection._handle_item_create(_image_create_event(_data_url(_image_bytes("PNG"))))
+    await connection._handle_item_create(_image_create_event(_data_url(b"not an image")))
+
+    assert len(connection.session.items) == 1
+    error = _websocket_events(websocket)[-1]["error"]
+    assert error["type"] == "invalid_request_error"
+    assert "/data/missing" not in error["message"]
 
 
 def test_assistant_output_audio_is_rejected() -> None:
