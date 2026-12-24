@@ -27,7 +27,7 @@ PadEmbedFn = Callable[[], torch.Tensor]
 EmbedTokensFn = Callable[[torch.Tensor], torch.Tensor]
 
 
-def _parse_optional_int(value: object) -> int | None:
+def optional_int(value: object) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int):
@@ -38,26 +38,21 @@ def _parse_optional_int(value: object) -> int | None:
         return None
 
 
+def expand_pad_embed(pad_embed_fn: PadEmbedFn, rows: int) -> torch.Tensor:
+    """Expand a single 1-row pad embedding to ``(rows, hidden_size)`` without copying."""
+    pad_vec = pad_embed_fn()
+    if pad_vec.ndim == 1:
+        pad_vec = pad_vec.unsqueeze(0)
+    return pad_vec.expand(rows, -1)
+
+
 def resolve_preprocess_phase(
     kwargs: Mapping[str, Any],
 ) -> tuple[int | None, int, bool]:
-    """Resolve ``(prompt_len, token_offset, is_decode)`` from runner phase metadata.
-
-    Reads the stable MRv2 phase contract (``_omni_prompt_len``,
-    ``_omni_num_computed_tokens``) with fallback to legacy ``duplex_*`` keys for
-    direct unit-test / out-of-tree callers.
-    """
-    raw_prompt_len = kwargs.get("_omni_prompt_len")
-    if raw_prompt_len is None:
-        raw_prompt_len = kwargs.get("duplex_prompt_len")
-    prompt_len = _parse_optional_int(raw_prompt_len)
-
-    raw_offset = kwargs.get("_omni_num_computed_tokens")
-    if raw_offset is None:
-        raw_offset = kwargs.get("duplex_token_offset", 0)
-    parsed_offset = _parse_optional_int(raw_offset)
+    """Resolve ``(prompt_len, token_offset, is_decode)`` from MRv2 phase metadata."""
+    prompt_len = optional_int(kwargs.get("_omni_prompt_len"))
+    parsed_offset = optional_int(kwargs.get("_omni_num_computed_tokens"))
     token_offset = max(0, parsed_offset) if parsed_offset is not None else 0
-
     is_decode = prompt_len is not None and token_offset >= prompt_len
     return prompt_len, token_offset, is_decode
 
@@ -97,10 +92,7 @@ class VirtualPaddedPrompt:
 
         leading_pad = min(rows, pad_len - clamped_start)
         suffix_take = rows - leading_pad
-        pad_vec = pad_embed_fn()
-        if pad_vec.ndim == 1:
-            pad_vec = pad_vec.unsqueeze(0)
-        pad_block = pad_vec.expand(leading_pad, -1)
+        pad_block = expand_pad_embed(pad_embed_fn, leading_pad)
         if suffix_take == 0:
             return pad_block.contiguous(), [self.pad_token_id] * leading_pad
         embeds = torch.cat((pad_block, self.suffix_embeds[:suffix_take]), dim=0)
@@ -111,7 +103,7 @@ class VirtualPaddedPrompt:
         """Return the full ``[pad_token_id] * pad_len + suffix_token_ids`` list."""
         pad_len = self.pad_len
         if pad_len > 0:
-            return [self.pad_token_id] * pad_len + list(self.suffix_token_ids)
+            return [self.pad_token_id] * pad_len + self.suffix_token_ids
         return list(self.suffix_token_ids)
 
 
@@ -154,6 +146,8 @@ def slice_streaming_step_inputs(
 
 __all__ = [
     "VirtualPaddedPrompt",
+    "expand_pad_embed",
+    "optional_int",
     "resolve_preprocess_phase",
     "slice_streaming_step_inputs",
 ]

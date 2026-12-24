@@ -16,10 +16,9 @@ from vllm_omni.model_executor.common.streaming_slice import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_resolve_preprocess_phase_supports_mrv2_and_legacy_keys() -> None:
+def test_resolve_preprocess_phase_reads_mrv2_phase_keys() -> None:
     assert resolve_preprocess_phase({"_omni_prompt_len": 120, "_omni_num_computed_tokens": 107}) == (120, 107, False)
     assert resolve_preprocess_phase({"_omni_prompt_len": 120, "_omni_num_computed_tokens": 120}) == (120, 120, True)
-    assert resolve_preprocess_phase({"duplex_prompt_len": 30, "duplex_token_offset": 35}) == (30, 35, True)
     # Invalid / negative / boolean values are handled safely.
     assert resolve_preprocess_phase({"_omni_prompt_len": True, "_omni_num_computed_tokens": -5}) == (None, 0, False)
     assert resolve_preprocess_phase({"_omni_prompt_len": "bad", "_omni_num_computed_tokens": "bad"}) == (None, 0, False)

@@ -181,7 +181,7 @@ def try_hybrid_checkpoint_update(
             return restored, None
         if save_tag is not None:
             return None, (save_tag, enc_cursor)
-        break
+        return None, None
     return None, None
 
 
@@ -265,7 +265,7 @@ def try_native_downstream_prompt_update(
         scheduler._release_replaced_streaming_prompt_cache(session)
         scheduler._reset_streaming_session_replacement_state(session)
     else:
-        session._omni_segment_generation = int(getattr(session, "_omni_segment_generation", 0) or 0) + 1
+        _bump_segment_generation(session)
         if update.mm_features:
             # Match upstream streaming-session extension semantics using the
             # pre-append confirmed length as the MM offset base.
@@ -277,6 +277,10 @@ def try_native_downstream_prompt_update(
             session.mm_features.extend(update.mm_features)
     scheduler._finish_streaming_session_update(session, update)
     return True
+
+
+def _bump_segment_generation(session: Request) -> None:
+    session._omni_segment_generation = int(getattr(session, "_omni_segment_generation", 0) or 0) + 1
 
 
 def extend_streaming_session_upstream(
@@ -292,7 +296,7 @@ def extend_streaming_session_upstream(
     if scheduler._streaming_update_overflows(session, update):
         return False
 
-    session._omni_segment_generation = int(getattr(session, "_omni_segment_generation", 0) or 0) + 1
+    _bump_segment_generation(session)
     # The pinned upstream truncates at ``num_tokens - 1`` and asserts that
     # ``num_computed_tokens`` does not pass that index. Omni still keeps every
     # computed token: when the computed span already includes the final token,

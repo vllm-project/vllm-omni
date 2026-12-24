@@ -24,6 +24,8 @@ from vllm.multimodal.image import open_image
 
 from vllm_omni.core.sched.duplex_stage_work import DuplexInputWork, duplex_input_work
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.model_executor.common.streaming_slice import expand_pad_embed
+from vllm_omni.model_executor.common.streaming_slice import optional_int as _optional_int
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
@@ -44,13 +46,6 @@ _MINICPMO45_FRAME_POOL_LOCK = Lock()
 _MINICPMO45_FRAME_POOLS: dict[tuple[int, bool], ThreadPoolExecutor] = {}
 _MAX_EARLY_FRAME_BATCHES = 32
 _MAX_VISION_CPU_WORKERS = 8
-
-
-def _optional_int(value: Any) -> int | None:
-    try:
-        return int(value) if value is not None else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _vision_cpu_budget() -> int:
@@ -2650,26 +2645,18 @@ def align_first_stage0_header(
     if not pad_len:
         return embeds, token_ids, header_padding
 
-    pad_vec = pad_embed_fn()
-    if pad_vec.ndim == 1:
-        pad_vec = pad_vec.unsqueeze(0)
-    if header_padding < pad_len:
-        unit_padding = pad_len - header_padding
-        aligned_embeds = torch.cat(
-            (
-                pad_vec.expand(header_padding, -1),
-                embeds[:header_rows],
-                pad_vec.expand(unit_padding, -1),
-                embeds[header_rows:],
-            ),
-            dim=0,
-        )
-        aligned_ids = list(token_ids)
-        aligned_ids[header_rows:header_rows] = [pad_token_id] * unit_padding
-        aligned_ids[:0] = [pad_token_id] * header_padding
-    else:
-        aligned_embeds = torch.cat((pad_vec.expand(pad_len, -1), embeds), dim=0)
-        aligned_ids = [pad_token_id] * pad_len + list(token_ids)
+    unit_padding = pad_len - header_padding
+    parts = [expand_pad_embed(pad_embed_fn, header_padding), embeds[:header_rows]]
+    if unit_padding:
+        parts.append(expand_pad_embed(pad_embed_fn, unit_padding))
+    parts.append(embeds[header_rows:])
+    aligned_embeds = torch.cat(parts, dim=0)
+    aligned_ids = (
+        [pad_token_id] * header_padding
+        + token_ids[:header_rows]
+        + [pad_token_id] * unit_padding
+        + token_ids[header_rows:]
+    )
     state.prepared_inputs_embeds = aligned_embeds
     state.prepared_input_token_ids = aligned_ids
     return aligned_embeds, aligned_ids, header_padding
