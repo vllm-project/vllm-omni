@@ -58,6 +58,13 @@ The executor is model-agnostic and accepts three function parameters:
 
 - merge – Combine decoded tiles into the final output
 
+Adapters share four helpers in `vllm_omni/diffusion/distributed/autoencoders/spatial_tiling.py`.
+`split_spatial_tiles` creates tile views using a regular `stride` or explicit
+`starts`. Qwen-Image 2.1 passes `starts=(starts_height, starts_width)` to keep
+full tiles at the image edges. `split_tile_frames` groups frames within each tile.
+Use `merge_spatial_tiles` to blend overlapping tiles or `merge_spatial_cores`
+to trim context margins and join the remaining regions.
+
 #### Execution Flow
 
 - Call split(z) to generate a list of TileTask and a GridSpec
@@ -149,54 +156,33 @@ class TileTask:
     workload: int | float = 1 # Used for load balancing (e.g., tile area)
 ```
 
-And tiled base split/exec/merge as follow:
+Qwen-Image splits the latent into spatial tiles, decodes one frame at a time, and blends the output in pixel space.
 
 ```python
+from vllm_omni.diffusion.distributed.autoencoders.spatial_tiling import (
+    merge_spatial_tiles,
+    split_spatial_tiles,
+    split_tile_frames,
+)
+
+
 def tile_split(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
-    # mostly copy from AutoencoderKL
-    _, _, num_frames, height, width = z.shape
-    sample_height = height * self.spatial_compression_ratio
-    sample_width = width * self.spatial_compression_ratio
-
-    tile_latent_min_height = self.tile_sample_min_height // self.spatial_compression_ratio
-    tile_latent_min_width = self.tile_sample_min_width // self.spatial_compression_ratio
-    tile_latent_stride_height = self.tile_sample_stride_height // self.spatial_compression_ratio
-    tile_latent_stride_width = self.tile_sample_stride_width // self.spatial_compression_ratio
-
-    blend_height = self.tile_sample_min_height - self.tile_sample_stride_height
-    blend_width = self.tile_sample_min_width - self.tile_sample_stride_width
-
-    # Split z into overlapping tiles and decode them separately.
-    # The tiles have an overlap to avoid seams between tiles.
-    tiletask_list = []
-    for i in range(0, height, tile_latent_stride_height):
-        for j in range(0, width, tile_latent_stride_width):
-            time_list = []
-            for k in range(num_frames):
-                self._conv_idx = [0]
-                tile = z[:, :, k : k + 1, i : i + tile_latent_min_height, j : j + tile_latent_min_width]
-                time_list.append(tile)
-            tiletask_list.append(
-                TileTask(
-                    len(tiletask_list),
-                    (i // tile_latent_stride_height, j // tile_latent_stride_width),
-                    time_list,
-                    workload=time_list[0].shape[3] * time_list[0].shape[4],
-                )
-            )
-    tile_spec = {
-        "sample_height": sample_height,
-        "sample_width": sample_width,
-        "blend_height": blend_height,
-        "blend_width": blend_width,
-    }
-    grid_spec = GridSpec(
-        split_dims=(3, 4),
-        grid_shape=(tiletask_list[-1].grid_coord[0] + 1, tiletask_list[-1].grid_coord[1] + 1),
-        tile_spec=tile_spec,
+    _, _, _, height, width = z.shape
+    ratio = self.spatial_compression_ratio
+    tasks, grid_spec = split_spatial_tiles(
+        z,
+        tile_size=(self.tile_sample_min_height // ratio, self.tile_sample_min_width // ratio),
+        stride=(self.tile_sample_stride_height // ratio, self.tile_sample_stride_width // ratio),
+        tile_spec={
+            "sample_height": height * ratio,
+            "sample_width": width * ratio,
+            "blend_height": self.tile_sample_min_height - self.tile_sample_stride_height,
+            "blend_width": self.tile_sample_min_width - self.tile_sample_stride_width,
+        },
         output_dtype=self.dtype,
     )
-    return tiletask_list, grid_spec
+    split_tile_frames(tasks)
+    return tasks, grid_spec
 
 def tile_exec(self, task: TileTask) -> torch.Tensor:
     """Decode a single latent tile into RGB space."""
@@ -212,41 +198,33 @@ def tile_exec(self, task: TileTask) -> torch.Tensor:
 
 def tile_merge(self, coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec) -> torch.Tensor:
     """Merge decoded tiles into a full image."""
-    grid_h, grid_w = grid_spec.grid_shape
-    result_rows = []
     self.clear_cache()
 
-    result_rows = []
-    for i in range(grid_h):
-        result_row = []
-        for j in range(grid_w):
-            tile = coord_tensor_map[(i, j)]
-            if i > 0:
-                tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, grid_spec.tile_spec["blend_height"])
-            if j > 0:
-                tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, grid_spec.tile_spec["blend_width"])
-            result_row.append(tile[:, :, :, : self.tile_sample_stride_height, : self.tile_sample_stride_width])
-        result_rows.append(torch.cat(result_row, dim=-1))
-    dec = torch.cat(result_rows, dim=3)[
-        :, :, :, : grid_spec.tile_spec["sample_height"], : grid_spec.tile_spec["sample_width"]
-    ]
-    return dec
+    spec = grid_spec.tile_spec
+    return merge_spatial_tiles(
+        coord_tensor_map,
+        grid_spec.grid_shape,
+        blend_v=self.blend_v,
+        blend_h=self.blend_h,
+        blend_extent=(spec["blend_height"], spec["blend_width"]),
+        keep_size=(self.tile_sample_stride_height, self.tile_sample_stride_width),
+        output_size=(spec["sample_height"], spec["sample_width"]),
+    )
 ```
 
 ### Step 3: Override tiled_decode
 
-We need to override tiled_decode, the main logic is:
-
-- check distributed is enabled
-- select split/exec/merge
-- Invoke self.distributed_executor.execute to decode
+In `tiled_decode`, handle spatial sharding first and fall back to the parent
+decoder when distributed execution is disabled. Otherwise, pass the three
+tile callbacks to the executor.
 
 ```python
 def tiled_decode(self, z: torch.Tensor, return_dict: bool = True):
+    if self._spatial_decode_requested():
+        return self._spatial_decode(z, return_dict)
     if not self.is_distributed_enabled():
         return super().tiled_decode(z, return_dict=return_dict)
 
-    logger.info("Decode run with distributed executor")
     result = self.distributed_executor.execute(
         z,
         DistributedOperator(split=self.tile_split, exec=self.tile_exec, merge=self.tile_merge),
@@ -262,7 +240,7 @@ def tiled_decode(self, z: torch.Tensor, return_dict: bool = True):
 
 ### Step 4: Modify Pipeline
 
-Change vae model from AutoencoderKLQwenImage to DistributedAutoencoderKLQwenImage
+Replace the pipeline's VAE with the corresponding distributed adapter.
 
 ```diff
 class YourModelPipeline(nn.Module):
@@ -304,7 +282,7 @@ def encode_tile_split(self, x: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
     tile_sample_stride_width = self.tile_sample_stride_width
 
     if self.config.patch_size is not None:
-        # When input is patchified, scale tile parameters accordingly
+        assert encode_spatial_compression_ratio % self.config.patch_size == 0
         encode_spatial_compression_ratio = self.spatial_compression_ratio // self.config.patch_size
         tile_sample_min_height = tile_sample_min_height // self.config.patch_size
         tile_sample_min_width = tile_sample_min_width // self.config.patch_size
@@ -322,42 +300,26 @@ def encode_tile_split(self, x: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
     blend_height = tile_latent_min_height - tile_latent_stride_height
     blend_width = tile_latent_min_width - tile_latent_stride_width
 
-    tiletask_list = []
-    # Use temporal compression ratio from config instead of hardcoding
     temporal_compression = self.config.scale_factor_temporal
-
-    for i in range(0, height, tile_sample_stride_height):
-        for j in range(0, width, tile_sample_stride_width):
-            time_list = []
-            frame_range = 1 + (num_frames - 1) // temporal_compression
-            for k in range(frame_range):
-                if k == 0:
-                    tile = x[:, :, :1, i : i + tile_sample_min_height, j : j + tile_sample_min_width]
-                else:
-                    tile = x[
-                        :, :,
-                        1 + temporal_compression * (k - 1) : 1 + temporal_compression * k,
-                        i : i + tile_sample_min_height,
-                        j : j + tile_sample_min_width,
-                    ]
-                time_list.append(tile)
-            tiletask_list.append(
-                TileTask(len(tiletask_list), (i // tile_sample_stride_height, j // tile_sample_stride_width),
-                         time_list, workload=time_list[0].shape[3] * time_list[0].shape[4])
-            )
-
-    grid_spec = GridSpec(
-        split_dims=(3, 4),
-        grid_shape=(tiletask_list[-1].grid_coord[0] + 1, tiletask_list[-1].grid_coord[1] + 1),
+    full_groups, trailing_frames = divmod(num_frames - 1, temporal_compression)
+    if trailing_frames:
+        x = x[:, :, : num_frames - trailing_frames]
+    tasks, grid_spec = split_spatial_tiles(
+        x,
+        tile_size=(tile_sample_min_height, tile_sample_min_width),
+        stride=(tile_sample_stride_height, tile_sample_stride_width),
         tile_spec={
-            "latent_height": latent_height, "latent_width": latent_width,
-            "blend_height": blend_height, "blend_width": blend_width,
+            "latent_height": latent_height,
+            "latent_width": latent_width,
+            "blend_height": blend_height,
+            "blend_width": blend_width,
             "tile_latent_stride_height": tile_latent_stride_height,
             "tile_latent_stride_width": tile_latent_stride_width,
         },
         output_dtype=self.dtype,
     )
-    return tiletask_list, grid_spec
+    split_tile_frames(tasks, (1,) + (temporal_compression,) * full_groups)
+    return tasks, grid_spec
 ```
 
 ### Step 2: Implement encode_tile_exec
@@ -366,15 +328,16 @@ def encode_tile_split(self, x: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
 def encode_tile_exec(self, task: TileTask) -> torch.Tensor:
     """Encode a single sample tile into latent space."""
     self.clear_cache()
-    time = []
-    for k, tile in enumerate(task.tensor):
-        self._enc_conv_idx = [0]
-        encoded = self.encoder(tile, feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
-        encoded = self.quant_conv(encoded)
-        time.append(encoded)
-    result = torch.cat(time, dim=2)
-    self.clear_cache()
-    return result
+    try:
+        time = []
+        for tile in task.tensor:
+            self._enc_conv_idx = [0]
+            encoded = self.encoder(tile, feat_cache=self._enc_feat_map, feat_idx=self._enc_conv_idx)
+            encoded = self.quant_conv(encoded)
+            time.append(encoded)
+        return torch.cat(time, dim=2)
+    finally:
+        self.clear_cache()
 ```
 
 ### Step 3: Implement encode_tile_merge
@@ -384,25 +347,16 @@ def encode_tile_merge(
     self, coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec
 ) -> torch.Tensor:
     """Merge encoded tiles into a full latent tensor."""
-    grid_h, grid_w = grid_spec.grid_shape
-    result_rows = []
-    for i in range(grid_h):
-        result_row = []
-        for j in range(grid_w):
-            tile = coord_tensor_map[(i, j)]
-            if i > 0:
-                tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, grid_spec.tile_spec["blend_height"])
-            if j > 0:
-                tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, grid_spec.tile_spec["blend_width"])
-            result_row.append(tile[:, :, :,
-                : grid_spec.tile_spec["tile_latent_stride_height"],
-                : grid_spec.tile_spec["tile_latent_stride_width"]])
-        result_rows.append(torch.cat(result_row, dim=-1))
-
-    enc = torch.cat(result_rows, dim=3)[
-        :, :, :, : grid_spec.tile_spec["latent_height"], : grid_spec.tile_spec["latent_width"]
-    ]
-    return enc
+    spec = grid_spec.tile_spec
+    return merge_spatial_tiles(
+        coord_tensor_map,
+        grid_spec.grid_shape,
+        blend_v=self.blend_v,
+        blend_h=self.blend_h,
+        blend_extent=(spec["blend_height"], spec["blend_width"]),
+        keep_size=(spec["tile_latent_stride_height"], spec["tile_latent_stride_width"]),
+        output_size=(spec["latent_height"], spec["latent_width"]),
+    )
 ```
 
 ### Step 4: Override tiled_encode method
@@ -410,6 +364,9 @@ def encode_tile_merge(
 Override `tiled_encode` instead of `encode`. The parent's `_encode()` handles patchify before calling `tiled_encode()`, so input `x` is already patchified.
 
 ```python
+from vllm_omni.diffusion.distributed.autoencoders import wan_encode_split
+
+
 def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
     """
     Encode using distributed VAE executor.
@@ -423,6 +380,12 @@ def tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
     result = self.distributed_executor.execute(
         x,
         DistributedOperator(
+            split=lambda x: wan_encode_split.rank_split(self, x),
+            exec=self.encode_tile_exec,
+            merge=wan_encode_split.rank_merge,
+        )
+        if wan_encode_split.encode_split_mode() == "rank"
+        else DistributedOperator(
             split=self.encode_tile_split,
             exec=self.encode_tile_exec,
             merge=self.encode_tile_merge,
@@ -547,6 +510,8 @@ worker has no sleeping pools, it drains outstanding work and acknowledges
 the wake without invalidating its prepared encode and decode runners.
 
 ## Testing
+
+See `tests/diffusion/distributed/test_spatial_tiling.py` for shared split and merge tests.
 
 Verify numerical consistency between:
 
