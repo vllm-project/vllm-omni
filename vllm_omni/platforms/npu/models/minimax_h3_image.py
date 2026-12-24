@@ -31,7 +31,6 @@ def _preserve_tile_linear_shape(linear: nn.Linear) -> None:
     def forward(module: nn.Linear, input: torch.Tensor) -> torch.Tensor:
         if input.device.type != "npu" or input.ndim != 3 or input.shape[0] <= 1:
             return original(input)
-        # Flattening tiles into the GEMM row dimension can change BF16 rounding.
         return torch.cat([original(tile) for tile in input.split(1, dim=0)], dim=0)
 
     linear.forward = MethodType(forward, linear)
@@ -91,7 +90,6 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     if enabled or od_config.enforce_eager:
         if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32):
             raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, or 32")
-    # A failed graph admission must still fall back to native single-tile execution.
     eager_batch = od_config.enforce_eager and batch_size > 1
     if enabled or eager_batch:
         if type(stream_count) is not int or not 1 <= stream_count <= 8:

@@ -228,12 +228,29 @@ def test_eager_tile_batches_keep_projection_shapes_and_tile_order(monkeypatch):
     assert torch.equal(vae.decoder(packed), torch.cat([projection(tile) for tile in tiles[:4]]))
     assert calls == [(1, 3, 2)] * 4
 
-    # A non-NPU input, mixed tile shapes and pre-batched inputs use the native path.
-    decode.map([torch.ones(1, 2)] * 2)
-    decode.map([tiles[0], tiles[1][:, :1]])
-    decode.map([packed, tiles[1]])
-    assert vae.decode_batches[3:] == [1, 1, 1, 1, 4, 1]
     config.additional_config["npu_vae_tile_batch"] = 8
+    with pytest.raises(ValueError, match="new pipeline"):
+        adapter.apply_minimax_h3_image_graphs(model, config)
+
+
+def test_eager_batch_falls_back_for_cpu_mixed_shapes_and_batched_inputs():
+    model = _model()
+    config = _config(npu_vae_tile_batch=4)
+    config.enforce_eager = True
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    decode = model.vae._decode_tile
+    tile = torch.ones(1, 3, 2).as_subclass(_NpuTensor)
+    decode.map([torch.ones(1, 2)] * 2)
+    decode.map([tile, tile[:, :1]])
+    decode.map([tile.expand(4, -1, -1), tile])
+    assert model.vae.decode_batches == [1, 1, 1, 1, 4, 1]
+
+
+def test_eager_batch_cannot_replace_installed_graphs(graph_runtime):
+    model = _model()
+    adapter.apply_minimax_h3_image_graphs(model, _config())
+    config = _config(npu_vae_tile_batch=4)
+    config.enforce_eager = True
     with pytest.raises(ValueError, match="new pipeline"):
         adapter.apply_minimax_h3_image_graphs(model, config)
 
