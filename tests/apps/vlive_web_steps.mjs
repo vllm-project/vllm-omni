@@ -193,6 +193,22 @@ test('Stop cancels the plan, and nothing is applied after it', () => {
   assert.deepEqual([screen.values.Size, screen.selected], ['Small', null]);
 });
 
+test('a step waits until it is known whether it may be applied, and a no drops the rest', () => {
+  let allowed = null;
+  pair.steps.allows = () => allowed;
+  asks('order');
+  sends('order', click('Small'), click('Name'));
+  settle();
+  assert.deepEqual([results(), screen.values.Size], [[], '']);
+  allowed = true;
+  pair.steps.moved();
+  allowed = false;
+  settle();
+  assert.deepEqual([results(), screen.values.Size, screen.selected], [['hit', 'unasked'], 'Small', null]);
+  sends('order', click('City'));
+  assert.deepEqual(results(), ['hit', 'unasked', 'dropped']);
+});
+
 test('a task without plans has no rest to cancel', () => {
   screen = new squares.Screen({ onMoved: () => pair.steps.moved() });
   pair = new PretendPair(screen, squares);

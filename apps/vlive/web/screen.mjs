@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import { clicking } from './request.mjs';
+
 export const WIDTH = 640;
 export const HEIGHT = 480;
 export const HOLD_MS = 800;
@@ -86,6 +88,7 @@ export const squares = {
     'When the user asks for another square, switch to it. ' +
     'When the user asks you to stop, talks about something else, or asks for something that is not on the screen, ' +
     'call the wait tool.',
+  question: clicking,
   asksKind: true,
   hitResult: (clicked) =>
     `You clicked the ${clicked.at(-1)} square. ` +

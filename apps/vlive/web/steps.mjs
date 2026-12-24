@@ -71,6 +71,8 @@ function resultOf(outcome, { task, screen, done }, action) {
       return 'Not applied: a newer plan has started.';
     case 'spoken':
       return 'Not applied: the user spoke before this.';
+    case 'unasked':
+      return 'Not applied: the user has not asked to send the form.';
     case 'dropped':
       return `Not applied: ${screen.message || 'the plan stopped before this step.'}`;
     default:
@@ -109,8 +111,8 @@ export class Steps {
   #plan = { ...newPlan(null, null), open: false };
   #stopped = false;
 
-  constructor({ screen, task, onStep, onCut = () => {}, onEnd = () => {}, note = () => {}, refuses = () => null }) {
-    Object.assign(this, { screen, task, onStep, onCut, onEnd, note, refuses });
+  constructor({ screen, task, onStep, onCut = () => {}, onEnd = () => {}, note = () => {}, refuses = () => null, allows = () => true }) {
+    Object.assign(this, { screen, task, onStep, onCut, onEnd, note, refuses, allows });
   }
 
   get running() {
@@ -144,11 +146,18 @@ export class Steps {
 
   moved() {
     const plan = this.#plan;
-    while (plan.queue.length > 0 && (plan.cut || this.#stopped || !this.screen.moving)) this.#take(plan, plan.queue.shift());
+    while (plan.queue.length > 0 && (plan.cut || this.#stopped || !this.#waits(plan))) this.#take(plan, plan.queue.shift());
     if (plan.queue.length > 0 || !plan.ending || plan !== this.#plan) return;
     plan.ending = false;
     plan.open = false;
     this.onEnd(plan.name);
+  }
+
+  #waits({ queue: [step], seen }) {
+    if (this.screen.moving) return true;
+    if (this.refuses() || seen !== this.screen.layout) return false;
+    const input = this.#actionOf(step)?.parse(step.arguments);
+    return Boolean(input) && this.allows(input) === null;
   }
 
   speechStarted() {
@@ -197,6 +206,7 @@ export class Steps {
     else if (plan.cut) outcome = handedBack ? 'dropped' : plan.cut;
     else if (!input) outcome = 'invalid';
     else if (plan.seen !== this.screen.layout) outcome = 'stale';
+    else if (!this.allows(input)) outcome = 'unasked';
     else {
       target = action.apply(this.screen, input);
       outcome = target ? 'hit' : 'empty';
@@ -226,7 +236,8 @@ export class Steps {
       plan.seen = this.screen.layout;
       if (this.screen.turn === 'user') plan.cut = 'handed_back';
       else if (this.done.length >= this.task.maxSteps) plan.cut = 'dropped';
-    } else if (outcome === 'empty' && this.screen.already) plan.followed += 1;
+    } else if (outcome === 'unasked') plan.cut = 'handed_back';
+    else if (outcome === 'empty' && this.screen.already) plan.followed += 1;
     else if (outcome === 'stale') plan.cut = 'stale';
     else if (outcome === 'empty' || outcome === 'invalid') plan.cut = 'dropped';
   }

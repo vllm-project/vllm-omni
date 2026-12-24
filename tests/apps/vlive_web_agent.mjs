@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { beforeEach, mock, test } from 'node:test';
 
 import { Agent, errorOf } from '../../apps/vlive/web/agent.mjs';
-import { parseRequest, requestQuestion } from '../../apps/vlive/web/request.mjs';
+import { clicking, parseRequest, requestQuestion, sending } from '../../apps/vlive/web/request.mjs';
 import { HEIGHT, HOLD_MS, Screen, WIDTH } from '../../apps/vlive/web/screen.mjs';
 import { parsePoint } from '../../apps/vlive/web/steps.mjs';
 
@@ -541,16 +541,16 @@ test('a new conversation after two equal misses gets no note', () => {
 
 const reply = (name, args) => `<tool_call>\n${JSON.stringify({ name, arguments: args })}\n</tool_call>`;
 test('only one complete answer names the kind of request', () => {
-  assert.deepEqual(parseRequest(reply('request', { kind: 'no_end' })), { kind: 'no_end' });
-  assert.deepEqual(parseRequest(reply('request', { kind: 'number', times: 3 })), { kind: 'number', times: 3 });
-  assert.deepEqual(parseRequest(reply('request', { kind: 'stop', times: 3 })), { kind: 'stop' });
+  assert.deepEqual(parseRequest(clicking, reply('request', { kind: 'no_end' })), { kind: 'no_end' });
+  assert.deepEqual(parseRequest(clicking, reply('request', { kind: 'number', times: 3 })), { kind: 'number', times: 3 });
+  assert.deepEqual(parseRequest(clicking, reply('request', { kind: 'stop', times: 3 })), { kind: 'stop' });
   for (const bad of [undefined, null, '', 'no_end', '<tool_call>{</tool_call>', '<tool_call>{}</tool_call>', '<tool_call>{"name": "request", "arguments": null}</tool_call>', reply('click', { kind: 'stop' }), reply('request', { kind: 'go' }), reply('request', { kind: 'number' }), reply('request', { kind: 'number', times: 0 }), reply('request', { kind: 'number', times: '3' }), reply('request', { kind: 'stop' }) + reply('request', { kind: 'no_end' })]) {
-    assert.deepEqual(parseRequest(bad), { kind: 'unclear' }, String(bad));
+    assert.deepEqual(parseRequest(clicking, bad), { kind: 'unclear' }, String(bad));
   }
 });
 test('the question carries the recording as a WAV file', () => {
   const chunks = [new Int16Array([1, 2]).buffer, new Int16Array([3, -4]).buffer];
-  const question = requestQuestion('model', chunks, 16_000);
+  const question = requestQuestion(clicking, 'model', chunks, 16_000);
   const file = Buffer.from(question.messages[1].content[0].input_audio.data, 'base64');
   assert.equal(file.toString('latin1', 0, 4) + file.toString('latin1', 8, 16), 'RIFFWAVEfmt ');
   assert.deepEqual([4, 24, 28, 40].map((at) => file.readUInt32LE(at)), [44, 16_000, 32_000, 8]);
@@ -558,9 +558,20 @@ test('the question carries the recording as a WAV file', () => {
   assert.deepEqual([44, 46, 48, 50].map((at) => file.readInt16LE(at)), [1, 2, 3, -4]);
 });
 test('the question names its tool in the prompt, because the server refuses tools for a template it has only in the processor', () => {
-  const question = requestQuestion('model', [], 16_000);
+  const question = requestQuestion(clicking, 'model', [], 16_000);
   assert.ok(!('tools' in question) && !('tool_choice' in question));
   const { function: tool } = JSON.parse(/<tools>\n(\{"type".*\})\n<\/tools>/.exec(question.messages[0].content)[1]);
   assert.equal(tool.name, 'request'); assert.deepEqual(tool.parameters.required, ['kind']);
   assert.deepEqual(tool.parameters.properties.kind.enum, ['stop', 'number', 'a_few', 'no_end', 'unclear']);
+});
+test('the question about Send allows only its two answers, and the page reads both', () => {
+  const { messages, structured_outputs: { regex } } = requestQuestion(sending, 'model', [], 16_000);
+  const { function: tool } = JSON.parse(/<tools>\n(\{"type".*\})\n<\/tools>/.exec(messages[0].content)[1]);
+  assert.deepEqual(tool.parameters.properties.kind.enum, ['send', 'not_send']);
+  for (const kind of ['send', 'not_send']) {
+    const written = `<tool_call>\n{"name": "request", "arguments": {"kind": "${kind}"}}\n</tool_call>`;
+    assert.match(written, new RegExp(`^${regex}$`)); assert.deepEqual(parseRequest(sending, written), { kind });
+  }
+  assert.doesNotMatch(reply('request', { kind: 'stop' }), new RegExp(`^${regex}$`));
+  assert.ok(!('structured_outputs' in requestQuestion(clicking, 'model', [], 16_000)));
 });

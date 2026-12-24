@@ -8,12 +8,12 @@ import { form, SETTLE_MS } from '../../apps/vlive/web/form.mjs';
 import { HEIGHT, WIDTH } from '../../apps/vlive/web/screen.mjs';
 import { parseText } from '../../apps/vlive/web/steps.mjs';
 
-let screen, agent, sent, notes, calls;
+let screen, agent, sent, notes, calls, questions;
 
 beforeEach(() => {
   mock.timers.reset();
   mock.timers.enable({ apis: ['setTimeout'] });
-  [sent, notes, calls] = [[], [], 0];
+  [sent, notes, calls, questions] = [[], [], 0, 0];
   screen = new form.Screen({ onMoved: () => agent.screenMoved() });
   agent = new Agent({
     screen,
@@ -544,4 +544,132 @@ test('the questions change places between forms and every box is on the screen',
     for (const { x, y, width } of boxes) assert.ok(x >= 0 && x + width <= WIDTH && y >= 0 && y + 46 <= HEIGHT);
   }
   assert.equal(orders.size, 6);
+});
+
+function full() {
+  agent.question = () => (questions += 1);
+  answer(() => {
+    fill('Name', 'Ada');
+    fill('City', 'Paris');
+    click('Small');
+  });
+  userSpeaks();
+}
+const userSpeaks = () => {
+  speechStarts();
+  speechStops();
+};
+const understood = (kind) => {
+  agent.understood({ kind });
+  settle();
+};
+const unasked = 'Not applied: the user has not asked to send the form.';
+
+test('a Send of the model waits until the page knows if the user asked for it', () => {
+  full();
+  answer(() => {
+    click('Large');
+    click('Send');
+  });
+  assert.equal(questions, 1);
+  assert.deepEqual(actions().slice(5), ['hit']);
+  assert.deepEqual([screen.state.values.Size, screen.ready, waits()], ['Large', false, 1]);
+  understood('send');
+  assert.deepEqual([actions().at(-1), screen.ready, waits()], ['hit', true, 2]);
+  assert.match(outputs().at(-1), /^The form is ready, but not sent/);
+});
+
+test('a Send that the user did not ask for changes nothing, and the page waits for the user', () => {
+  full();
+  answer(() => click('Large'));
+  const asked = requests();
+  answer(() => click('Send'));
+  understood('not_send');
+  mock.timers.tick(60_000);
+  assert.deepEqual([actions().at(-1), outputs().at(-1)], ['unasked', unasked]);
+  assert.deepEqual(screen.state, { values: { Name: 'Ada', City: 'Paris', Size: 'Large' }, selected: null, ready: false, sent: false });
+  assert.deepEqual([requests(), waits(), questions], [asked, 2, 1]);
+  screen.click(...centre('Send'), 'user');
+  assert.equal(screen.sent, true);
+});
+
+test('the steps after a Send that the user did not ask for are not applied', () => {
+  full();
+  answer(() => {
+    click('Send');
+    click('Large');
+  });
+  understood('not_send');
+  assert.deepEqual(actions().slice(5), ['unasked', 'dropped']);
+  assert.equal(screen.state.values.Size, 'Small');
+});
+
+test('without an answer the page does what the model says, and the user still has to confirm', () => {
+  full();
+  answer(() => click('Send'));
+  assert.equal(screen.ready, false);
+  understood('unclear');
+  assert.deepEqual([screen.ready, screen.sent], [true, false]);
+});
+
+test('only a click on Send needs the question, once for each request', () => {
+  full();
+  answer(() => click('Large'));
+  answer(() => call('wait', {}));
+  assert.equal(questions, 0);
+  userSpeaks();
+  answer(() => click('Send'));
+  assert.equal(questions, 1);
+  settle();
+  assert.equal(questions, 1);
+  understood('send');
+  userSpeaks();
+  answer(() => click('Send'));
+  assert.equal(questions, 2);
+});
+
+test('the user can speak, press Stop or change the form while the page finds out', () => {
+  full();
+  answer(() => click('Send'));
+  speechStarts();
+  assert.equal(actions().at(-1), 'spoken');
+  speechStops();
+  answer(() => click('Send'));
+  assert.equal(questions, 2);
+  const asked = requests();
+  screen.click(...centre('Medium'), 'user');
+  settle();
+  assert.deepEqual([actions().at(-1), requests()], ['stale', asked + 1]);
+  answer(() => click('Send'));
+  agent.stop();
+  assert.equal(actions().at(-1), 'after_stop');
+  assert.equal(screen.ready, false);
+});
+
+test('what the user says last decides, also after a Send that was refused', () => {
+  agent.question = () => (questions += 1);
+  answer(() => {
+    fill('Name', 'Ada');
+    click('Large');
+    click('Send');
+  });
+  understood('send');
+  assert.match(outputs().at(-1), /^Not sent. Still empty: City/);
+  userSpeaks();
+  answer(() => {
+    fill('City', 'Paris');
+    click('Send');
+  });
+  assert.equal(questions, 2);
+  understood('not_send');
+  assert.equal(screen.ready, false);
+});
+
+test('a Send after the model has chosen to wait needs no question', () => {
+  full();
+  answer(() => {
+    call('wait', {});
+    click('Send');
+  });
+  assert.deepEqual([questions, actions().at(-1), screen.ready], [0, 'waiting', false]);
 });

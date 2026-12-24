@@ -26,6 +26,7 @@ const OUTCOMES = {
   waiting: ({ kind }) => `${NOUNS[kind]} not applied, the model had chosen to wait`,
   invalid: ({ kind }) => `${NOUNS[kind]} not applied, no valid ${kind === 'click' ? 'x and y' : 'text'}`,
   spoken: ({ kind }) => `${NOUNS[kind]} not applied, you had started to speak`,
+  unasked: ({ kind }) => `${NOUNS[kind]} not applied, you had not asked to send the form`,
   replaced: ({ kind }) => `${NOUNS[kind]} not applied, a newer plan had started`,
   dropped: ({ kind }) => `${NOUNS[kind]} not applied, the plan had stopped before it`,
   after_stop: ({ kind }) => `${NOUNS[kind]} not applied, the session had stopped`,
@@ -168,8 +169,11 @@ class Session {
         const said = this.#said;
         this.#remember(kind, fields);
         note(kind, fields);
-        if (task.asksKind && this.#said !== said) this.#askKind(this.#said);
+        if (this.#said === said) return;
+        this.#question?.abort();
+        if (task.asksKind) this.#ask();
       },
+      question: () => this.#ask(),
       restart: () => this.#restart(),
       send: (event) => this.#send(event),
       screenshot: () => canvas.toDataURL('image/jpeg', 0.9),
@@ -211,8 +215,7 @@ class Session {
     }
   }
 
-  async #askKind(said) {
-    this.#question?.abort();
+  async #ask() {
     const question = (this.#question = new AbortController());
     const asked = performance.now();
     let answer;
@@ -220,11 +223,11 @@ class Session {
       const response = await fetch(new URL('/v1/chat/completions', this.#url.href.replace(/^ws/, 'http')), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(requestQuestion(this.model, said, SAMPLE_RATE)),
+        body: JSON.stringify(requestQuestion(task.question, this.model, this.#said, SAMPLE_RATE)),
         signal: AbortSignal.any([question.signal, AbortSignal.timeout(QUESTION_TIMEOUT_MS)]),
       });
       if (!response.ok) throw new Error(`the server answered ${response.status}`);
-      answer = parseRequest((await response.json()).choices?.[0]?.message?.content);
+      answer = parseRequest(task.question, (await response.json()).choices?.[0]?.message?.content);
     } catch (error) {
       answer = { kind: 'unclear', error: error.message };
     }

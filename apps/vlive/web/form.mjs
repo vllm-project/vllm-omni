@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import { sending } from './request.mjs';
 import { WIDTH } from './screen.mjs';
 
 export const SETTLE_MS = 400;
@@ -40,6 +41,14 @@ export class Form {
     this.boxes.push({ name: 'Send', x: LEFT, y: TOP + this.order.length * ROW + 10, width: 170 });
   }
 
+  #boxAt(x, y) {
+    return this.boxes.find((at) => x >= at.x && x <= at.x + at.width && y >= at.y && y <= at.y + BOX.height);
+  }
+
+  sends({ x, y }) {
+    return this.#boxAt(x, y)?.name === 'Send';
+  }
+
   get state() {
     return { values: { ...this.values }, selected: this.selected, ready: this.ready, sent: this.sent };
   }
@@ -71,7 +80,7 @@ export class Form {
   click(x, y, by = 'model') {
     this.already = false;
     if (this.moving || this.sent) return null;
-    const box = this.boxes.find((at) => x >= at.x && x <= at.x + at.width && y >= at.y && y <= at.y + BOX.height);
+    const box = this.#boxAt(x, y);
     if (!box) return null;
     const { name, question } = box;
     if (name === 'Send') {
@@ -149,6 +158,7 @@ export const form = {
   Screen: Form,
   actions: ['click', 'type_text'],
   plans: true,
+  question: sending,
   maxSteps: 20,
   target: 'target',
   hint:

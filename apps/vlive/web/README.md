@@ -24,7 +24,8 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 ```
 
 `--allowed-origins` lets the page ask the server [what kind of request you made](#when-the-clicking-ends). Without it
-the page still works, but it can't count for you, and an early stop of the model stays a stop.
+the page still works, but it can't count for you, an early stop of the model stays a stop, and in the order form a
+click of the model on Send gets a complete form ready, whether you asked for it or not.
 
 Serve the page on your own computer. It is plain JavaScript, so there is nothing to build.
 
@@ -64,7 +65,8 @@ between a click call and its result.
 The model decides which colour to click and where. It is not reliable at knowing when to end: it sometimes calls `wait`
 in the middle of a request, and it loses count. So the page helps with that part.
 
-This is for the moving squares. In the order form the page sends no extra question.
+This is for the moving squares. In the order form the page asks only [whether you want to
+send](#when-the-model-clicks-send).
 
 While the model starts on your request, the page sends the recording of it once more to the same server, to
 `/v1/chat/completions`, and asks only what kind of request it is. The first click does not wait for the answer, so the
@@ -103,15 +105,32 @@ step. It sent the form too early or made up what was missing.
 - Send is refused when something is missing, or when a text field was opened and nothing was typed. The page then waits
   for you and doesn't ask the model again.
 - After an answer with only one step, or one that ends with a text field still open, the page asks for the next step.
-  Qwen3-Omni mostly answers a correction this way, and that is where it still clicks Send too early.
+  Qwen3-Omni mostly answers a correction this way. When nothing is left to do, it then often clicks Send, although
+  nobody asked for it.
+
+## When the model clicks Send
+
+Before a click of the model on Send counts, the page sends the recording of what you last said to
+`/v1/chat/completions` and asks one thing: do you want the order sent now? The server lets the model answer only with
+`send` or `not_send`.
+
+- If you do, the click counts, and the page goes on as described [below](#only-you-can-send-the-form).
+- If you don't, the click isn't applied, the steps after it are dropped, and the page waits for you.
+- The question is sent only when the model clicks Send, so all other steps are as fast as before.
+- The page goes by your last request only. If you asked to send and then say something else, such as a correction or what
+  was missing, ask again or click **Send** yourself.
+- If no answer comes, the click counts. Nothing goes out without your own click anyway.
+
+The answer comes from the model too, so it can be wrong. If it takes a wish to send for something else, click **Send**
+yourself.
 
 ## Only you can send the form
 
 When the model clicks Send, the page marks the form as ready and waits. The order goes out only when you click **Send**
 on the form yourself. The page knows your click from the model's, because the model acts through tool calls.
 
-- When you start to speak, the form is no longer ready, whatever you say. The model then makes your correction and may
-  get the form ready again. The same happens when you change the form yourself.
+- When you start to speak, the form is no longer ready, whatever you say. The model then makes your correction.
+  The same happens when you change the form yourself. To get it ready again, ask for it, or just click **Send**.
 - Your own click on **Send** sends a complete form, also when it isn't marked as ready. Only an open text field with
   nothing typed into it stops the first click. If you have just said a correction, wait until you see it in the form.
 - Saying "yes" doesn't send it. The page doesn't get a transcript of what you say, so it could only rely on the model to
@@ -151,6 +170,8 @@ A task is one object, like `squares` in `screen.mjs` or `form` in `form.mjs`:
   opens a new conversation by itself.
 - `asksKind: true`, if the page should find out [when the clicking ends](#when-the-clicking-ends). It then also needs
   `hitResult` and `goOn`, what the model is told after a hit and in a new conversation, both made from the list of hits.
+- `question`, one of the questions in `request.mjs`: `clicking` for `asksKind`, or `sending`, if the screen has a
+  `sends(point)` that is true for a click on its Send button.
 - `maxSteps`, if the task has an end. The loop pauses after that many steps, until you speak again.
 - `hint`, `label`, `changed`, `target` and `outcomes`, the texts for the page and the names in the trace.
 - `Screen`, the class that holds and draws the task.
@@ -185,8 +206,14 @@ const steps = new Steps({
   onStep: ({ plan, step, outcome, output }) => {}, // tell the planner what the step did
   onCut: ({ plan, reason }) => {}, // the rest of this plan won't be applied
   onEnd: (plan) => {}, // every step of this plan has been reported, but the screen may still be moving
+  allows: (input) => true, // optional, may this step be applied? See below
 });
 ```
+
+With `allows` your setup can check a step first, as `Agent` does [before a click on Send](#when-the-model-clicks-send).
+`false` means no: the step comes back as `unasked`, and the rest of the plan is dropped. `null` means that you don't know
+yet: the step waits until you call `steps.moved()`. Only tasks with `plans: true` can wait, in the others `null` counts as
+`false`. Without `allows`, a click on Send always gets a complete form ready.
 
 `toolsOf(task)` gives the tools to declare to your planner. Coordinates run from 0 to 1000 in both directions.
 
@@ -222,8 +249,9 @@ is up to you.
 ## Limits
 
 - Qwen3-Omni often clicks Send in the order form before you ask. When you add or change something and don't ask to send,
-  it clicked Send anyway in 5 of 7 tries in one live round and in 3 of 8 in the next. The form then says it is ready
-  although you may not be done.
+  it clicked Send anyway in 5 of 7 tries in one live round and in 3 of 8 in the next. Since then the page asks
+  [whether you want to send](#when-the-model-clicks-send). If the answer is wrong or missing, the form still says it is
+  ready although you may not be done.
 - Read the form before you confirm it. In the last live round 11 of 12 sessions were right. In the other one the model
   heard "Fill in David" as the name "Ellen David".
 - The order form needs a mouse or a touch screen for the last click.

@@ -436,7 +436,8 @@ test('a refused microphone never opens a connection', { timeout: 30_000 }, async
 });
 
 test('the model gets the form ready, the user sends it, and Start then gives an empty form', { timeout: 30_000 }, async (t) => {
-  const fake = await open(t, { speech: false, answers: 0 });
+  const request = { kind: 'send' };
+  const fake = await open(t, { speech: false, answers: 0, request });
   const { page } = fake;
   await page.getByText('Listening').waitFor();
   await page.getByRole('button', { name: 'Stop' }).click();
@@ -478,11 +479,25 @@ test('the model gets the form ready, the user sends it, and Start then gives an 
   assert.deepEqual(fake.results, [...Array(5).fill(`Done. ${form.reminder}`), `The form is ready, but not sent. Only the user can send it now. ${form.reminder}`]);
   await page.waitForTimeout(600);
   assert.ok(!fake.types.includes('response.create'));
-  assert.deepEqual(fake.questions, []);
+  assert.equal(fake.questions.length, 1);
+  assert.match(fake.questions[0].body.structured_outputs.regex, /\(send\|not_send\)/);
+  assert.ok(fake.questions[0].body.messages[1].content[0].input_audio.data.length > 1000);
   const ready = await picture();
   send({ type: 'input_audio_buffer.speech_started' });
   await page.getByText('Hearing you').waitFor();
   await page.waitForFunction((old) => document.getElementById('screen').toDataURL() !== old, ready);
+  const notReady = await picture();
+  request.kind = 'not_send';
+  send({ type: 'input_audio_buffer.speech_stopped' });
+  send({ type: 'response.created', response: {} });
+  click('Send');
+  send({ type: 'response.done', response: { status: 'completed' } });
+  await log(page, 'click not applied, you had not asked to send the form').waitFor();
+  await page.getByText('Waiting for you to speak').waitFor();
+  assert.equal(await picture(), notReady);
+  assert.ok(!fake.types.includes('response.create'));
+  request.status = 500;
+  send({ type: 'input_audio_buffer.speech_started' });
   send({ type: 'input_audio_buffer.speech_stopped' });
   send({ type: 'response.created', response: {} });
   click('Send');
@@ -510,7 +525,8 @@ test('the model gets the form ready, the user sends it, and Start then gives an 
 
   await page.getByRole('button', { name: 'Stop' }).click();
   const trace = await savedTrace(page);
-  assert.deepEqual(trace.filter((row) => row.by === 'model').map((row) => row.outcome), Array(7).fill('hit'));
+  assert.deepEqual(trace.filter((row) => row.by === 'model').map((row) => row.outcome), [...Array(6).fill('hit'), 'unasked', 'hit']);
+  assert.deepEqual(trace.filter((row) => row.kind === 'request').map((row) => row.asks), ['send', 'not_send', 'unclear']);
   assert.deepEqual(trace.filter((row) => row.kind === 'moved').map((row) => row.sent), [...Array(10).fill(false), true]);
   assert.deepEqual(trace.findLast((row) => row.kind === 'moved').values, { Name: 'Ada', City: 'Paris', Size: 'Large' });
   assert.equal(trace.find((row) => row.kind === 'session_ready').task, 'form');

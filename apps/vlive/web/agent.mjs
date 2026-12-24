@@ -64,14 +64,15 @@ export class Agent {
   #replay = null;
   #admittedLayout = null;
 
-  constructor({ screen, task = squares, send, screenshot, note, end, restart }) {
-    Object.assign(this, { screen, task, send, screenshot, note, end, restart });
+  constructor({ screen, task = squares, send, screenshot, note, end, restart, question }) {
+    Object.assign(this, { screen, task, send, screenshot, note, end, restart, question });
     this.active = true;
     this.#steps = new Steps({
       screen,
       task,
       note,
       refuses: () => (this.#finished() ? 'finished' : this.#waited && 'waiting'),
+      allows: (input) => this.#allows(input),
       onStep: (step) => this.#stepped(step),
       onEnd: () => this.active && this.#released(),
     });
@@ -105,6 +106,17 @@ export class Agent {
 
   understood(request) {
     this.#request = request;
+    this.#steps.moved();
+  }
+
+  #allows(input) {
+    if (!this.question || !this.screen.sends?.(input)) return true;
+    if (!this.#request) {
+      this.#request = { kind: 'asking' };
+      this.question();
+    }
+    const { kind } = this.#request;
+    return kind === 'asking' ? null : kind !== 'not_send';
   }
 
   screenMoved() {
