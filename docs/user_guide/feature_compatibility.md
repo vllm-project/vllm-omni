@@ -6,7 +6,7 @@ This guide explains the compatibility matrix of different diffusion features in 
 
 vLLM-Omni supports combining:
 
-- **Cache methods** (TeaCache, Cache-DiT) with **Parallelism methods** (Ulysses-SP, Ring-Attention, CFG-Parallel, Tensor Parallelism)
+- **Cache methods** (TeaCache, Cache-DiT) with **Parallelism methods** (Ulysses-SP, Ring-Attention, CFG-Parallel, Tensor Parallelism), subject to the [incompatibilities](#incompatibilities) below
 - **Multiple parallelism methods** together (e.g., Ulysses-SP + Ring-Attention, CFG-Parallel + Sequence Parallelism)
 - **LoRA adapters** with most acceleration features
 - **CPU offloading** with other memory optimization features
@@ -72,11 +72,14 @@ python examples/offline_inference/image_to_image/image_edit.py \
   --prompt "transform into autumn scene" \
   --negative-prompt "low quality" \
   --image input.png \
-  --cache-backend cache_dit \
   --cfg-parallel-size 2 \
   --ulysses-degree 2 \
   --cfg-scale 4.0
 ```
+
+Cache-DiT is intentionally omitted from this combination: it rejects CFG
+parallelism combined with sequence or tensor parallelism. See
+[Incompatibilities](#incompatibilities) for the alternatives.
 
 ### 4. Hybrid Ulysses + Ring + Vae tiling
 
@@ -141,9 +144,8 @@ vllm serve Qwen/Qwen-Image-Edit --omni --port 8091 \
 ### Multiple Parallelism Methods
 
 ```bash
-# CFG-Parallel + Ulysses-SP (4 GPUs total)
+# CFG-Parallel + Ulysses-SP (4 GPUs total; Cache-DiT is not included)
 vllm serve Qwen/Qwen-Image-Edit --omni --port 8091 \
-  --cache-backend cache_dit \
   --cfg-parallel-size 2 \
   --usp 2
 
@@ -153,6 +155,10 @@ vllm serve Qwen/Qwen-Image --omni --port 8091 \
   --usp 2 \
   --ring 2
 ```
+
+Cache-DiT is omitted from the first command because it cannot be combined with
+CFG parallelism and Ulysses-SP; see
+[Incompatibilities](#incompatibilities).
 
 ### MixFusion (Mixed-Resolution Step Batching)
 
@@ -213,6 +219,8 @@ Constraints on the packed path:
 ### Incompatibilities
 
 - **TeaCache + Cache-DiT**: These two cache methods cannot be used together. Only one cache backend can be active at a time. Attempting to enable both will result in an error.
+
+- **Cache-DiT + CFG-Parallel + Sequence/Tensor Parallelism**: The shared Cache-DiT backend rejects CFG parallelism combined with sequence or tensor parallelism for every Cache-DiT pipeline. Cache decisions are kept local to each CFG branch and are not synchronized across shards of that branch, so shards could choose different middle-block skips and leave collectives unbalanced. It raises `ValueError` when `cfg_parallel_size > 1` together with `sequence_parallel_size > 1` or `tensor_parallel_size > 1`. Disable Cache-DiT or set `sequence_parallel_size=1` and `tensor_parallel_size=1`. CFG parallelism alone and sequence or tensor parallelism alone remain supported with Cache-DiT where the model supports them.
 
 ### Partial Support
 
