@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import inspect
 import threading
-import types
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -53,7 +53,6 @@ _rope_patch_lock = threading.Lock()
 
 
 def _default_mrope_positions(
-    self_model: Any,
     input_tokens: list[int],
     mm_features: list,
 ) -> tuple[torch.Tensor, int]:
@@ -94,7 +93,7 @@ def _make_safe_get_rope(orig_get_rope):
         if not needs_mrope:
             return None
         if not hasattr(mdl, "get_mrope_input_positions"):
-            mdl.get_mrope_input_positions = types.MethodType(_default_mrope_positions, mdl)
+            mdl.get_mrope_input_positions = _default_mrope_positions
         return RopeState(num_dims=3, **kwargs)
 
     return _safe_get_rope
@@ -238,7 +237,7 @@ class OmniModelState(DefaultModelState):
                 device=device,
             )
 
-        self._mtp_state = MTPState(self)
+        self._mtp_state = MTPState(cast(OmniModelState, weakref.proxy(self)))
         # Capability flag, not an eager/deferred timing choice. Built-in MTP
         # completes frames in post_sample; preprocess consumes cached inputs.
         self._has_mtp = self._mtp_state._mtp_input_ids is not None and bool(getattr(model, "has_talker_mtp", False))

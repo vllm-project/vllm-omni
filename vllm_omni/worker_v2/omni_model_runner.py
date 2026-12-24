@@ -701,6 +701,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         # it keeps in persistent buffers and returns on replay.
         if self._model_has_structured_output:
             original_forward = self.model.forward
+            forward_was_patched = "forward" in vars(self.model)
             aux_outputs = self._full_graph_aux_outputs
 
             def _capture_forward(*args: Any, **kwargs: Any) -> Any:
@@ -719,7 +720,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             try:
                 result = super().capture_model(profile_only=profile_only)
             finally:
-                self.model.forward = original_forward  # type: ignore[assignment]
+                if forward_was_patched:
+                    self.model.forward = original_forward  # type: ignore[assignment]
+                else:
+                    del self.model.forward
                 self.use_aux_hidden_state_outputs = use_aux
         else:
             result = super().capture_model(profile_only=profile_only)

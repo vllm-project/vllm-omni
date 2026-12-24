@@ -3,6 +3,8 @@
 """OmniModelState: mixed-batch reorder, state isolation/slot reuse, MTP
 graph/eager paths with per-request seed independence, async snapshot ownership."""
 
+import gc
+import weakref
 from collections import namedtuple
 from contextlib import nullcontext
 from dataclasses import replace
@@ -522,6 +524,26 @@ def _make_encoder_state(monkeypatch, model, encoder_dim=4, mm_inputs=True):
     monkeypatch.setattr(DefaultModelState, "__init__", default_init)
     config = SimpleNamespace(model_config=SimpleNamespace(), scheduler_config=SimpleNamespace(max_num_seqs=2))
     return OmniModelState(config, model, object() if mm_inputs else None, torch.device("cpu"))
+
+
+def test_dropped_model_state_frees_model_graphs_without_gc(monkeypatch):
+    class FakeGraph:
+        pass
+
+    model = torch.nn.Module()
+    model.graph = FakeGraph()
+    state = _make_encoder_state(monkeypatch, model, mm_inputs=False)
+    dropped, graph = weakref.ref(state), weakref.ref(model.graph)
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del state, model
+        assert dropped() is None
+        assert graph() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize(
@@ -1142,6 +1164,28 @@ def test_rope_shim_propagates_type_error():
 
     with pytest.raises(TypeError, match="rope API drift"):
         _make_safe_get_rope(broken_get_rope)(SimpleNamespace(uses_mrope=False), object())
+
+
+def test_rope_shim_fallback_does_not_keep_the_model_alive(monkeypatch):
+    from vllm.v1.worker.gpu.mm.rope import RopeState
+
+    def no_rope(*_args, **_kwargs):
+        raise AssertionError
+
+    monkeypatch.setattr(RopeState, "__init__", lambda self, **_kwargs: None)
+    model = torch.nn.Module()
+    _make_safe_get_rope(no_rope)(SimpleNamespace(uses_mrope=True), model)
+    assert model.get_mrope_input_positions([11, 22], [])[1] == 0
+
+    dropped = weakref.ref(model)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del model
+        assert dropped() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def test_precomputed_rope_resume_builds_grid_from_original_prompt():
