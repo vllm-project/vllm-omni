@@ -171,16 +171,26 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
     def validate_payload(
         self, state: StepRequestState, *, event_id: str, payload: InteractionPayload, transition_chunks: int | None
     ) -> None:
-        prepared, resolution = self._validate_and_extract(
+        self._validate_and_extract(
             state,
             event_id=event_id,
             payload=payload,
             transition_chunks=transition_chunks,
         )
-        state.extra["_prepared_reference_interaction"] = (event_id, id(payload), prepared, resolution)
 
     @override
-    def enqueue(
+    def prepare_payload(
+        self, state: StepRequestState, *, event_id: str, payload: InteractionPayload, transition_chunks: int | None
+    ) -> tuple[list[tuple[str | Path | Image.Image, tuple[int, int]]], str]:
+        return self._validate_and_extract(
+            state,
+            event_id=event_id,
+            payload=payload,
+            transition_chunks=transition_chunks,
+        )
+
+    @override
+    def enqueue_prepared(
         self,
         state: StepRequestState,
         *,
@@ -188,19 +198,14 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
         received_at: float,
         payload: InteractionPayload,
         transition_chunks: int | None,
+        prepared: object,
     ) -> None:
-        stashed = state.extra.pop("_prepared_reference_interaction", None)
-        if isinstance(stashed, tuple) and len(stashed) == 4 and stashed[:2] == (event_id, id(payload)):
-            _, _, prepared, resolution = stashed
-        else:
-            prepared, resolution = self._validate_and_extract(
-                state,
-                event_id=event_id,
-                payload=payload,
-                transition_chunks=transition_chunks,
-            )
-        sources = [source for source, _ in prepared]
-        target_sizes = [size for _, size in prepared]
+        del payload, transition_chunks
+        if not isinstance(prepared, tuple) or len(prepared) != 2:
+            raise TypeError("Expected prepared Avatar reference payload tuple")
+        prepared_items, resolution = prepared
+        sources = [source for source, _ in prepared_items]
+        target_sizes = [size for _, size in prepared_items]
         target_latents = (
             self._encode_references(
                 sources,
@@ -226,6 +231,31 @@ class ViduS3ReferenceInteractionHandler(InteractionHandler):
                 transition_chunks=0,
                 target_latents=target_latents,
             )
+
+    @override
+    def enqueue(
+        self,
+        state: StepRequestState,
+        *,
+        event_id: str,
+        received_at: float,
+        payload: InteractionPayload,
+        transition_chunks: int | None,
+    ) -> None:
+        prepared = self.prepare_payload(
+            state,
+            event_id=event_id,
+            payload=payload,
+            transition_chunks=transition_chunks,
+        )
+        self.enqueue_prepared(
+            state,
+            event_id=event_id,
+            received_at=received_at,
+            payload=payload,
+            transition_chunks=transition_chunks,
+            prepared=prepared,
+        )
 
     @override
     def apply_at_chunk_boundary(

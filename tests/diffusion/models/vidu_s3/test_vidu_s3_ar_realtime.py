@@ -909,6 +909,17 @@ def test_vidu_avatar_composite_encode_failure_restores_pending_prompt_and_reuses
     assert prompt_session.coalesced_event_ids == ["p0"]
     assert "reference" not in state.interaction_sessions
 
+    extra_before_validate = dict(state.extra)
+    ref_handler = coordinator.get_handler("reference")
+    ref_handler.validate_payload(
+        state,
+        event_id="validate-only",
+        payload={"reference_image_paths": [str(ref_file)]},
+        transition_chunks=0,
+    )
+    assert state.extra == extra_before_validate
+    assert "reference" not in state.interaction_sessions
+
     fail_vae = False
     open_calls = 0
     real_open_local_image = vidu_cond.open_local_image

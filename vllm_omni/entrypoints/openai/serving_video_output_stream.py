@@ -587,11 +587,11 @@ class OmniStreamingVideoOutputHandler:
             extra_params["reference_timeline"] = self._validate_reference_timeline(timeline)
 
     def _validate_reference_timeline(self, timeline: object) -> list[dict[str, object]]:
-        from vllm_omni.diffusion.models.vidu_s3.utils import parse_avatar_reference_timeline
+        from vllm_omni.diffusion.interaction.types import parse_reference_timeline
 
         if not isinstance(timeline, (str, list)):
             raise ValueError("reference_timeline must be a list or local JSON file path.")
-        changes = parse_avatar_reference_timeline(
+        changes = parse_reference_timeline(
             timeline,
             resolve_path=self._resolve_local_media_path,
             max_file_bytes=_MAX_CONTROL_MESSAGE_SIZE,

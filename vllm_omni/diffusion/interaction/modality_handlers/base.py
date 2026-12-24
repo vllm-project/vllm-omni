@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import ClassVar
 
 from typing_extensions import Self
@@ -12,6 +13,7 @@ from typing_extensions import Self
 from vllm_omni.diffusion.interaction.types import (
     InteractionChunkMetadata,
     InteractionPayload,
+    InteractionSession,
 )
 from vllm_omni.diffusion.worker.utils import StepRequestState
 
@@ -71,6 +73,63 @@ class InteractionHandler(ABC):
         transition_chunks: int | None,
     ) -> None:
         """Validate and queue this track on request-local state."""
+
+    def prepare_payload(
+        self,
+        state: StepRequestState,
+        *,
+        event_id: str,
+        payload: InteractionPayload,
+        transition_chunks: int | None,
+    ) -> object:
+        """Validate a modality payload without mutating request state and return prepared data."""
+        self.validate_payload(
+            state,
+            event_id=event_id,
+            payload=payload,
+            transition_chunks=transition_chunks,
+        )
+        return payload
+
+    def enqueue_prepared(
+        self,
+        state: StepRequestState,
+        *,
+        event_id: str,
+        received_at: float,
+        payload: InteractionPayload,
+        transition_chunks: int | None,
+        prepared: object,
+    ) -> None:
+        """Queue a previously prepared track on request-local state."""
+        del prepared
+        self.enqueue(
+            state,
+            event_id=event_id,
+            received_at=received_at,
+            payload=payload,
+            transition_chunks=transition_chunks,
+        )
+
+    def snapshot_state(self, state: StepRequestState) -> object:
+        """Capture handler-owned request-local state before composite enqueue."""
+        session = state.interaction_sessions.get(self.modality)
+        if session is None:
+            return (False, None, None)
+        return (True, session, session.snapshot())
+
+    def restore_state(self, state: StepRequestState, snapshot: object) -> None:
+        """Restore handler-owned request-local state after a composite enqueue failure."""
+        if not isinstance(snapshot, tuple) or len(snapshot) != 3:
+            raise TypeError(f"Unexpected interaction snapshot for modality {self.modality!r}")
+        had_session, prev_session, saved_fields = snapshot
+        if not had_session:
+            state.interaction_sessions.pop(self.modality, None)
+            return
+        if not isinstance(prev_session, InteractionSession) or not isinstance(saved_fields, Mapping):
+            raise TypeError(f"Unexpected interaction session snapshot for modality {self.modality!r}")
+        prev_session.restore(saved_fields)
+        state.interaction_sessions[self.modality] = prev_session
 
     @abstractmethod
     def apply_at_chunk_boundary(

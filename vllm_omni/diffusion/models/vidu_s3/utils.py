@@ -32,6 +32,7 @@ import torch.distributed as dist
 from PIL import Image, ImageDraw, ImageFont
 from torch import Tensor
 
+from vllm_omni.diffusion.interaction.types import ReferenceTimelineChange, parse_reference_timeline
 from vllm_omni.platforms import current_omni_platform
 
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
@@ -301,6 +302,7 @@ class ViduS3EditingRefinerRequest:
 
 
 MAX_AVATAR_REFERENCES = 3
+AvatarReferenceChange = ReferenceTimelineChange
 
 
 @dataclass(frozen=True)
@@ -308,12 +310,6 @@ class PromptSegment:
     start: float
     end: float
     prompt: str
-
-
-@dataclass(frozen=True)
-class AvatarReferenceChange:
-    start: float
-    images: tuple[str, ...]
 
 
 def parse_avatar_reference_timeline(
@@ -324,93 +320,13 @@ def parse_avatar_reference_timeline(
     max_file_bytes: int | None = None,
     max_references: int | None = MAX_AVATAR_REFERENCES,
 ) -> list[AvatarReferenceChange]:
-    base_dir: Path | None = None
-    file_path: Path | None = None
-    if isinstance(timeline, Path):
-        file_path = Path(resolve_path(str(timeline))) if resolve_path is not None else timeline.resolve()
-    elif isinstance(timeline, str):
-        text = timeline.strip()
-        if not text:
-            raise ValueError("reference_timeline must be a JSON list or path to a JSON file")
-        if text.startswith("["):
-            try:
-                raw = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise ValueError("reference_timeline is not valid timeline JSON") from exc
-        else:
-            file_path = Path(resolve_path(text)) if resolve_path is not None else Path(text).resolve()
-    elif isinstance(timeline, (list, tuple)):
-        raw = timeline
-    else:
-        raise ValueError("reference_timeline must be a JSON list or path to a JSON file")
-
-    if file_path is not None:
-        if not file_path.is_file():
-            raise ValueError(f"reference_timeline file does not exist: {file_path}")
-        try:
-            if max_file_bytes is not None and file_path.stat().st_size > max_file_bytes:
-                raise ValueError(f"reference_timeline file exceeds {max_file_bytes} bytes.")
-        except OSError as exc:
-            raise ValueError(f"reference_timeline is not valid JSON: {file_path}") from exc
-        try:
-            raw = json.loads(file_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"reference_timeline is not valid JSON: {file_path}") from exc
-        base_dir = file_path.parent
-
-    if not isinstance(raw, (list, tuple)):
-        raise ValueError("reference_timeline must be a JSON list")
-
-    changes: list[AvatarReferenceChange] = []
-    previous_start: float | None = None
-    for index, item in enumerate(raw):
-        if not isinstance(item, dict) or set(item.keys()) != {"start", "images"}:
-            raise ValueError(f"reference_timeline item {index} must be an object with exact keys 'start' and 'images'")
-        raw_start = item["start"]
-        if isinstance(raw_start, bool) or not isinstance(raw_start, (int, float)):
-            raise ValueError(f"reference_timeline item {index} start must be a number")
-        start = float(raw_start)
-        if not math.isfinite(start) or start < 0.0:
-            raise ValueError(f"reference_timeline item {index} start must be finite and non-negative")
-        if previous_start is not None and start <= previous_start:
-            raise ValueError(f"reference_timeline item {index} start must be strictly increasing")
-        previous_start = start
-
-        raw_images = item["images"]
-        if not isinstance(raw_images, (list, tuple)):
-            raise ValueError(f"reference_timeline item {index} images must be a list of image paths")
-        if max_references is not None and len(raw_images) > max_references:
-            raise ValueError(f"reference_timeline item {index} accepts at most {max_references} reference images")
-        resolved_images: list[str] = []
-        for image_index, image_path in enumerate(raw_images):
-            if resolve_path is not None:
-                if not isinstance(image_path, str) or not image_path.strip():
-                    raise ValueError(
-                        f"reference_timeline item {index} image {image_index} must be a non-empty path string"
-                    )
-                candidate_str = (
-                    str(base_dir / image_path)
-                    if base_dir is not None and not Path(image_path).is_absolute()
-                    else image_path
-                )
-                resolved_images.append(resolve_path(candidate_str))
-            else:
-                if not isinstance(image_path, (str, Path)) or not str(image_path).strip():
-                    raise ValueError(
-                        f"reference_timeline item {index} image {image_index} must be a non-empty path string"
-                    )
-                candidate = Path(image_path)
-                if base_dir is not None and not candidate.is_absolute():
-                    candidate = base_dir / candidate
-                resolved_images.append(str(candidate.resolve()))
-        changes.append(AvatarReferenceChange(start=start, images=tuple(resolved_images)))
-
-    if duration is not None:
-        duration = float(duration)
-        if not math.isfinite(duration) or duration <= 0.0:
-            raise ValueError("duration must be positive")
-        changes = [change for change in changes if change.start < duration]
-    return changes
+    return parse_reference_timeline(
+        timeline,
+        duration=duration,
+        resolve_path=resolve_path,
+        max_file_bytes=max_file_bytes,
+        max_references=max_references,
+    )
 
 
 def parse_prompt_timeline(

@@ -109,51 +109,33 @@ class InteractionCoordinator:
         received_at = synchronized_monotonic_time(received_at)
 
         handlers = [(self.get_handler(modality), payload) for modality, payload in parts]
-        for handler, payload in handlers:
-            handler.validate_payload(
-                state,
-                event_id=event_id,
-                payload=payload,
-                transition_chunks=transition_chunks,
-            )
-        snapshots: dict[str, tuple[bool, object, list[str] | None]] = {}
-        for modality, _ in parts:
-            existing = state.interaction_sessions.get(modality)
-            if existing is None:
-                snapshots[modality] = (False, None, None)
-            else:
-                with existing.lock:
-                    prev_pending = getattr(existing, "pending_event", None)
-                    prev_coalesced = getattr(existing, "coalesced_event_ids", None)
-                    snapshots[modality] = (
-                        True,
-                        prev_pending,
-                        list(prev_coalesced) if isinstance(prev_coalesced, list) else None,
-                    )
-        try:
-            for (modality, payload), (handler, _) in zip(parts, handlers, strict=True):
-                del handler
-                self.enqueue(
+        prepared_parts = [
+            (
+                handler,
+                payload,
+                handler.prepare_payload(
                     state,
-                    modality=modality,
+                    event_id=event_id,
+                    payload=payload,
+                    transition_chunks=transition_chunks,
+                ),
+            )
+            for handler, payload in handlers
+        ]
+        snapshots = [(handler, handler.snapshot_state(state)) for handler, _, _ in prepared_parts]
+        try:
+            for handler, payload, prepared in prepared_parts:
+                handler.enqueue_prepared(
+                    state,
                     event_id=event_id,
                     received_at=received_at,
                     payload=payload,
                     transition_chunks=transition_chunks,
+                    prepared=prepared,
                 )
         except Exception:
-            state.extra.pop("_prepared_reference_interaction", None)
-            for modality, (had_session, prev_pending, prev_coalesced) in snapshots.items():
-                if not had_session:
-                    state.interaction_sessions.pop(modality, None)
-                    continue
-                existing = state.interaction_sessions.get(modality)
-                if existing is not None:
-                    with existing.lock:
-                        if hasattr(existing, "pending_event"):
-                            existing.pending_event = prev_pending
-                        if prev_coalesced is not None and hasattr(existing, "coalesced_event_ids"):
-                            existing.coalesced_event_ids = list(prev_coalesced)
+            for handler, snapshot in reversed(snapshots):
+                handler.restore_state(state, snapshot)
             raise
 
     def maybe_prepare_initial_session(

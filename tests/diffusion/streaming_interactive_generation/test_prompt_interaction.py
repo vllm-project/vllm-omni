@@ -275,6 +275,127 @@ class TestPromptUpdateExecution:
         assert pending.prompt == "already-queued"
         assert "camera" not in state.interaction_sessions
 
+    def test_failed_non_vidu_composite_enqueue_restores_existing_queued_sessions(self) -> None:
+        from vllm_omni.diffusion.interaction.modality_handlers.base import InteractionHandler
+        from vllm_omni.diffusion.interaction.modality_handlers.camera import (
+            CameraSession,
+            SE3DeltaCameraHandler,
+        )
+        from vllm_omni.diffusion.models.abot_world.interaction import (
+            ABotCameraInteractionHandler,
+            ABotCameraSession,
+            ABotPromptInteractionHandler,
+            ABotPromptSession,
+        )
+
+        class _FailingEnqueueHandler(InteractionHandler):
+            modality = "skill"
+
+            def validate_payload(self, state, *, event_id, payload, transition_chunks) -> None:
+                del state, event_id, payload, transition_chunks
+
+            def enqueue(self, state, *, event_id, received_at, payload, transition_chunks) -> None:
+                del state, event_id, received_at, payload, transition_chunks
+                raise RuntimeError("injected enqueue failure after validation")
+
+            def apply_at_chunk_boundary(self, state, *, boundary_at, **kwargs):
+                del state, boundary_at, kwargs
+                return None
+
+        abot_coordinator = InteractionCoordinator(
+            {
+                "prompt": ABotPromptInteractionHandler(iris=True),
+                "camera": ABotCameraInteractionHandler(iris=True),
+                "skill": _FailingEnqueueHandler(),
+            },
+            model_class_name="ABotWorldCausalPipeline",
+        )
+        abot_state = _make_diffusion_request_state(request_id="abot-1")
+        abot_coordinator.enqueue_parts(
+            abot_state,
+            parts=[("prompt", {"prompt": "first"})],
+            event_id="ap-0",
+            received_at=1.0,
+            transition_chunks=0,
+        )
+        abot_coordinator.enqueue_parts(
+            abot_state,
+            parts=[
+                ("prompt", {"prompt": "second"}),
+                ("camera", {"mode": "state", "transitions": [{"actions": ["W"]}]}),
+            ],
+            event_id="ap-1",
+            received_at=2.0,
+            transition_chunks=0,
+        )
+        abot_prompt = abot_state.interaction_sessions["prompt"]
+        abot_camera = abot_state.interaction_sessions["camera"]
+        assert isinstance(abot_prompt, ABotPromptSession)
+        assert isinstance(abot_camera, ABotCameraSession)
+        assert abot_prompt.pending is not None and abot_prompt.pending.event_id == "ap-1"
+        assert abot_prompt.coalesced == ["ap-0"]
+        assert [item.event_id for item in abot_camera.pending] == ["ap-1"]
+
+        with pytest.raises(RuntimeError, match="injected enqueue failure"):
+            abot_coordinator.enqueue_parts(
+                abot_state,
+                parts=[
+                    ("prompt", {"prompt": "third-must-rollback"}),
+                    ("camera", {"mode": "state", "transitions": [{"actions": ["S"]}]}),
+                    ("skill", {"prompt": "boom"}),
+                ],
+                event_id="ap-fail",
+                received_at=3.0,
+                transition_chunks=0,
+            )
+
+        assert abot_prompt.pending is not None
+        assert abot_prompt.pending.event_id == "ap-1"
+        assert abot_prompt.pending.text == "second"
+        assert abot_prompt.coalesced == ["ap-0"]
+        assert [item.event_id for item in abot_camera.pending] == ["ap-1"]
+        assert "skill" not in abot_state.interaction_sessions
+
+        se3_coordinator = InteractionCoordinator(
+            {
+                "camera": SE3DeltaCameraHandler(),
+                "skill": _FailingEnqueueHandler(),
+            },
+            model_class_name="LingBotWorldCausalDMDPipeline",
+        )
+        se3_state = _make_diffusion_request_state(request_id="se3-1")
+        cam_payload = {
+            "mode": "velocity",
+            "data": {"translation": [0.0, 0.0, 0.05], "rotation": [0.0, 0.0, 0.0, 1.0]},
+        }
+        se3_coordinator.enqueue_parts(
+            se3_state,
+            parts=[("camera", cam_payload)],
+            event_id="cam-0",
+            received_at=1.0,
+            transition_chunks=0,
+        )
+        cam_session = se3_state.interaction_sessions["camera"]
+        assert isinstance(cam_session, CameraSession)
+        assert [evt.event_id for evt in cam_session.pending_events] == ["cam-0"]
+        assert cam_session.has_received_input is True
+
+        with pytest.raises(RuntimeError, match="injected enqueue failure"):
+            se3_coordinator.enqueue_parts(
+                se3_state,
+                parts=[
+                    ("camera", cam_payload),
+                    ("skill", {"prompt": "boom"}),
+                ],
+                event_id="cam-fail",
+                received_at=2.0,
+                transition_chunks=0,
+            )
+
+        assert [evt.event_id for evt in cam_session.pending_events] == ["cam-0"]
+        assert cam_session.has_received_input is True
+        assert "skill" not in se3_state.interaction_sessions
+
     @pytest.mark.parametrize("model_class_name", ["HeliosPipeline", "HeliosPyramidPipeline"])
     def test_coordinator_registers_prompt_for_helios_aliases(
         self,

@@ -57,6 +57,26 @@ class InvokerProxyInteraction(InteractionHandler):
         queue: ProxyQueue = state.extra[PROXY_MODALITY]
         queue.append(queue.packet(payload))
 
+    def snapshot_state(self, state: StepRequestState) -> object:
+        queue = state.extra.get(PROXY_MODALITY)
+        if not isinstance(queue, ProxyQueue):
+            return None
+        seq = queue.sequence
+        return (deque(queue.pending), seq.next_seq, seq.accepted, seq.consumed, seq.last_capture_ms, seq.ended)
+
+    def restore_state(self, state: StepRequestState, snapshot: object) -> None:
+        queue = state.extra.get(PROXY_MODALITY)
+        if not isinstance(queue, ProxyQueue) or not isinstance(snapshot, tuple) or len(snapshot) != 6:
+            return
+        pending, next_seq, accepted, consumed, last_capture_ms, ended = snapshot
+        queue.pending = deque(pending)
+        seq = queue.sequence
+        seq.next_seq = next_seq
+        seq.accepted = accepted
+        seq.consumed = consumed
+        seq.last_capture_ms = last_capture_ms
+        seq.ended = ended
+
     def apply_at_chunk_boundary(
         self,
         state: StepRequestState,
