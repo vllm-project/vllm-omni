@@ -130,6 +130,16 @@ def test_tap_while_moving_pulses_only_the_first_frame(updates) -> None:
     assert actions == [_f("w", "w", "w"), _f("wj", "w", "w"), _f("w", "w", "w")]
 
 
+def test_turn_tapped_while_adding_a_movement_key() -> None:
+    actions, _ = _run([[_hold("w")], [_hold("wj", "wdj", "wd")], []])
+    assert actions[1:] == [_f("wdj", "wd", "wd"), _f("wd", "wd", "wd")]
+
+
+def test_turn_does_not_carry_over_when_movement_restarts() -> None:
+    actions, _ = _run([[_hold("w")], [_hold("wj", "w", "", "w")]])
+    assert actions[1] == _f("w", "w", "w")
+
+
 def test_releasing_a_previously_held_turn_does_not_pulse() -> None:
     actions, _ = _run([[_hold("wj")], [_hold("wj", "w")]])
     assert actions[1] == _f("w", "w", "w")

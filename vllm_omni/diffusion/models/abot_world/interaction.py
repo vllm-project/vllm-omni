@@ -236,13 +236,13 @@ def _advance(
         final = transitions[-1] if transitions else session.held_actions
         if final:
             pulse = final
-            previous = session.held_actions
+            held_from_start = set(session.held_actions)
             for actions in transitions:
+                held_from_start.intersection_update(actions)
                 if not all(key in actions for key in final):
                     pulse = final
-                elif any(key not in previous and key not in final for key in actions):
-                    pulse = tuple(key for key in actions if key in final or key not in previous)
-                previous = actions
+                elif taps := set(actions).difference(final, held_from_start):
+                    pulse = tuple(key for key in actions if key in final or key in taps)
         else:
             pulse = next((actions for actions in reversed(transitions) if actions), ())
         if pulse != final:
