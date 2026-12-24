@@ -870,7 +870,7 @@ def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, cas
         if case == "capture":
             envelope["action_capture"] = dict(enabled=True, seed=42, response_index=0)
         params = SimpleNamespace(seed=42, temperature=0.8, top_k=5, top_p=0.9)
-        model._mrv2_sampling_infos = {"r": dict(duplex=envelope, sampling_params=params)}
+        model._duplex_sampling_infos = {"r": dict(duplex=envelope, sampling_params=params)}
         states = SimpleNamespace(
             prompt_len=SimpleNamespace(np=[1, 4]), prefill_len=SimpleNamespace(gpu=torch.tensor([1, 4]))
         )
@@ -944,7 +944,7 @@ def test_dspark_committed_prefix_matches_seeded_native_sampling(monkeypatch, cas
     target._commit_history()
     drafts = [expected[0], expected[1] if case in ("accept", "stop") else 25]
     if case == "partial_prefill":
-        infos = policy.model._mrv2_sampling_infos
+        infos = policy.model._duplex_sampling_infos
         infos["partial"] = dict(infos["r"], duplex=dict(infos["r"]["duplex"], session_id="partial"))
         mixed = SimpleNamespace(
             req_ids=["partial", "r"],

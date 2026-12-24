@@ -48,7 +48,7 @@ from vllm.multimodal.processing import (
     PromptUpdate,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
+from vllm.v1.worker.gpu.sample.sampler import Sampler as GPUSampler
 
 from vllm_omni.inputs.mm_processor import OmniDummyInputsBuilder, OmniMultiModalProcessor
 from vllm_omni.model_executor.models.output_templates import OmniOutput
@@ -130,8 +130,8 @@ def _glm_tts_repeated_rows(
     return (repeats >= win_size * tau_r) & output_mask.any(dim=1) & (row_temperature >= eps)
 
 
-def _glm_tts_mrv2_ras_supported(
-    sampler: MRv2Sampler,
+def _glm_tts_ras_supported(
+    sampler: GPUSampler,
     idx_mapping_np: np.ndarray,
     return_logprobs: bool,
 ) -> bool:
@@ -152,7 +152,7 @@ def _glm_tts_mrv2_ras_supported(
     return True
 
 
-def _glm_tts_mrv2_cutoffs(
+def _glm_tts_cutoffs(
     states: Any,
     expanded_idx_mapping: torch.Tensor,
     idx_mapping_np: np.ndarray,
@@ -185,8 +185,8 @@ def _glm_tts_mrv2_cutoffs(
     return top_k, top_p
 
 
-def _glm_tts_mrv2_sample(
-    sampler: MRv2Sampler,
+def _glm_tts_sample(
+    sampler: GPUSampler,
     logits: torch.Tensor,
     expanded_idx_mapping: torch.Tensor,
     idx_mapping: torch.Tensor,
@@ -217,7 +217,7 @@ def _glm_tts_mrv2_sample(
         sampler._glm_tts_allowed_ids = allowed_ids
         sampler._glm_tts_allowed_key = allowed_key
 
-    if not _glm_tts_mrv2_ras_supported(sampler, idx_mapping_np, return_logprobs):
+    if not _glm_tts_ras_supported(sampler, idx_mapping_np, return_logprobs):
         allowed_logits = logits.index_select(1, allowed_ids)
         logits = torch.full_like(logits, float("-inf"))
         logits.index_copy_(1, allowed_ids, allowed_logits)
@@ -264,7 +264,7 @@ def _glm_tts_mrv2_sample(
     temperature = states.temperature.gpu
     row_temperature = temperature[rows]
     weighted_scores = allowed_logits / row_temperature.clamp_min(eps).unsqueeze(1)
-    top_k, top_p = _glm_tts_mrv2_cutoffs(
+    top_k, top_p = _glm_tts_cutoffs(
         states,
         expanded_idx_mapping,
         idx_mapping_np,
@@ -1335,14 +1335,14 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
                 recent.append(-1)
         return recent
 
-    def create_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
+    def create_custom_sampler(self, sampler: GPUSampler) -> tuple[GPUSampler, None] | None:
         """Install GLM-TTS's official audio-only RAS policy on MRv2."""
         if self.model_stage != "glm_tts":
             return None
         fallback_sample = sampler.sample
         sampler.sample = MethodType(
             partial(
-                _glm_tts_mrv2_sample,
+                _glm_tts_sample,
                 fallback_sample=fallback_sample,
                 ats=self._ats,
                 ate=self._ate,

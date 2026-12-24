@@ -415,7 +415,7 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
         num_reqs = input_batch.num_reqs
         self._tokens = None
         self._request_errors = None
-        self.llm._mrv2_next_token_ids = None
+        self.llm._next_token_ids = None
         if num_reqs == 0 or not isinstance(hidden, torch.Tensor):
             return hidden, {}
         device = hidden.device
@@ -523,7 +523,7 @@ class Ming3ModelState(OmniModelState, MambaHybridModelState):
         self._tokens = tokens
         self._request_errors = (failed_out, "Non-finite Ming3 flow-head output in decode step.")
         # The logits path (when sampler features need it) forces the same tokens.
-        llm._mrv2_next_token_ids = tokens
+        llm._next_token_ids = tokens
         if self._step_vae is not None:
             self._decode_step_audio(input_batch, rows, slots_np, latent_out, emitted_out, flush_out)
             return hidden, {"ming3_step_audio": True}

@@ -816,7 +816,7 @@ def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
     model.model = SimpleNamespace(
         speech_embedding=speech, sos=0, task_id=1, llm=SimpleNamespace(model=SimpleNamespace(embed_tokens=text))
     )
-    model._mrv2_encoded_conditioning = OrderedDict()
+    model._encoded_conditioning = OrderedDict()
     tokens = [torch.tensor([2, 3]), torch.tensor([4, 5, 6])]
     feats = [torch.full((4, 2), 1.0), torch.full((6, 2), 2.0)]
     speakers = [torch.full((1, 3), 1.0), torch.full((1, 3), 2.0)]

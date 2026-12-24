@@ -46,14 +46,14 @@ class MiniCPMO45DuplexSampler(OmniSampler):
         self._helper = DuplexSamplingHelper()
         self._histories: dict[str, tuple[tuple[int, int, int | None], list[int]]] = {}
         self._pending_history: Any = None
-        model._mrv2_duplex_sampler = self
+        model._duplex_sampler = self
 
     def forget_requests(self, request_ids) -> None:
         for request_id in request_ids:
             self.generators.pop(request_id, None)
             self._histories.pop(request_id, None)
             self._helper.active_request_ids.discard(request_id)
-            getattr(self.model, "_mrv2_sampling_infos", {}).pop(request_id, None)
+            getattr(self.model, "_duplex_sampling_infos", {}).pop(request_id, None)
 
     def _commit_history(self):
         pending, self._pending_history = self._pending_history, None
@@ -92,7 +92,7 @@ class MiniCPMO45DuplexSampler(OmniSampler):
         self._pending_history = ([(row.request_id, self._histories[row.request_id]) for row in rows], host, ready)
 
     def _sampling_rows(self, input_batch):
-        infos = getattr(self.model, "_mrv2_sampling_infos", {})
+        infos = getattr(self.model, "_duplex_sampling_infos", {})
         runner = _sampling_context(input_batch, infos)
         for request_id in input_batch.req_ids:
             self._helper.refresh_active_request(runner, request_id)

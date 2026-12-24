@@ -17,7 +17,7 @@ def _model():
     model = VoxCPM2TalkerForConditionalGeneration.__new__(VoxCPM2TalkerForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model._enable_unified_decode_graph = True
-    model._mrv2_model_state = None
+    model._model_state = None
     model._active_states = {}
     model.vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(enable_chunked_prefill=False, max_num_batched_tokens=16)
@@ -42,7 +42,7 @@ def _ready_metadata_model():
 @pytest.mark.parametrize("chunked,uses_v2,expected", [(False, True, True), (True, True, True), (False, False, False)])
 def test_mixed_graph_requires_v2_for_both_prefill_modes(chunked, uses_v2, expected):
     model = _model()
-    model._mrv2_model_state = object() if uses_v2 else None
+    model._model_state = object() if uses_v2 else None
     model.vllm_config.scheduler_config.enable_chunked_prefill = chunked
     assert model._mixed_unified_graph_enabled() is expected
 
@@ -156,7 +156,7 @@ def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patc
         owner.active_slots = torch.tensor([True, True, False], device="cuda")
         owner.latent_context = torch.zeros(3, 4, 2, device="cuda")
         owner.latent_context_lengths = torch.zeros(3, dtype=torch.long, device="cuda")
-        model._mrv2_model_state = owner
+        model._model_state = owner
         tts.audio_vae = SimpleNamespace(
             decoder=torch.nn.Identity(),
             decode_chunk_size=3,
@@ -198,7 +198,7 @@ def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patc
         entries = [(prefill, True, None, length), (decode, False, None, 1)]
         if order == "decode-first":
             entries.reverse()
-        model._mrv2_model_state = None  # Use request tensors for this layout-only test.
+        model._model_state = None  # Use request tensors for this layout-only test.
         model._active_states = {s.request_id: s for s, *_ in entries}
         model._pending_requests = [(s.request_id, *entry) for s, *entry in entries]
         model._prepare_mixed_graph_inputs(graph, 2)
@@ -224,7 +224,7 @@ def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patc
         assert graph.pcm_valid.tolist() == [True, False, False, False]
 
     if per_patch_audio:
-        model._mrv2_model_state = owner
+        model._model_state = owner
         decode_graph = model._capture_unified_decode_graph(4, patch_batch_size=patch_count)
         if decode_graph.patch_indices is not None:
             decode_graph.patch_indices.copy_(torch.tensor([1, 0][:patch_count], device="cuda"))
@@ -246,7 +246,7 @@ def test_mixed_graph_capture_replays_changed_packed_layout(monkeypatch, per_patc
 
 def test_mixed_metadata_request_uses_token_and_request_buckets():
     model = _ready_metadata_model()
-    model._mrv2_model_state = object()
+    model._model_state = object()
     request = model.get_runner_assisted_full_attention_metadata_request(
         req_ids=["prefill", "decode"],
         num_reqs=2,
@@ -293,7 +293,7 @@ def test_mixed_metadata_request_uses_token_and_request_buckets():
 def test_all_decode_keeps_uniform_metadata_when_mixed_graph_enabled():
     model = _ready_metadata_model()
     # Metadata selection needs slot readiness, not the GPU buffers themselves.
-    model._mrv2_model_state = SimpleNamespace(tensor_for=lambda *_: torch.ones(1))
+    model._model_state = SimpleNamespace(tensor_for=lambda *_: torch.ones(1))
     model._active_states = {
         req_id: VoxCPM2RequestState(request_id=req_id, prefill_completed=True) for req_id in ("a", "b")
     }
@@ -320,7 +320,7 @@ def test_all_decode_keeps_uniform_metadata_when_mixed_graph_enabled():
 
 def test_per_patch_single_decode_requests_runner_metadata():
     model = _ready_metadata_model()
-    model._mrv2_model_state = SimpleNamespace(per_patch_audio=True, tensor_for=lambda *_: torch.ones(1))
+    model._model_state = SimpleNamespace(per_patch_audio=True, tensor_for=lambda *_: torch.ones(1))
     model._select_unified_graph_bucket_size = lambda count: count
     model._active_states = {"a": VoxCPM2RequestState(request_id="a", prefill_completed=True)}
     request = model.get_runner_assisted_full_attention_metadata_request(
@@ -338,7 +338,7 @@ def test_per_patch_single_decode_requests_runner_metadata():
 def test_chunked_prefill_graph_uses_current_chunk_masks_and_conditioning():
     model = _model()
     model.vllm_config.scheduler_config.enable_chunked_prefill = True
-    model._mrv2_model_state = SimpleNamespace(per_patch_audio=True)
+    model._model_state = SimpleNamespace(per_patch_audio=True)
     assert model._mixed_unified_graph_enabled()
     state = VoxCPM2RequestState(request_id="chunk", prefill_chunk_start=2)
     state.prefill_masks = (
@@ -368,7 +368,7 @@ def test_chunked_prefill_graph_uses_current_chunk_masks_and_conditioning():
 def test_mixed_invalid_capacity_falls_through_without_decode_graph(monkeypatch, missing):
     model = _ready_metadata_model()
     model._perf = SimpleNamespace(start=lambda *_: None)
-    model._mrv2_model_state = SimpleNamespace(per_patch_audio=True)
+    model._model_state = SimpleNamespace(per_patch_audio=True)
     model._runner_assisted_unified_decode_graph_active = True
     model._active_states = {"p": VoxCPM2RequestState(request_id="p")}
     model._pending_requests = [("p", True, None, 2)]
@@ -395,7 +395,7 @@ def test_mixed_invalid_capacity_falls_through_without_decode_graph(monkeypatch, 
 def test_exact_metadata_reuses_actual_patch_variant(kind, patch_count):
     model = _ready_metadata_model()
     model._runtime_config = SimpleNamespace(enable_exact_patch_batch=True)
-    model._mrv2_model_state = SimpleNamespace(per_patch_audio=True, tensor_for=lambda *_: torch.ones(1))
+    model._model_state = SimpleNamespace(per_patch_audio=True, tensor_for=lambda *_: torch.ones(1))
     first = VoxCPM2RequestState(request_id="a", prefill_completed=kind == "decode")
     second = VoxCPM2RequestState(request_id="b", prefill_completed=kind != "zero")
     # Deliberately stale: selection must use current scheduler progress.
