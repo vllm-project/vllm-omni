@@ -4,7 +4,7 @@
 Tests for async image generation API endpoints.
 
 This module contains unit tests and integration tests (with mocking) for the
-OpenAI-compatible async text-to-image generation API endpoints in api_server.py.
+OpenAI-compatible async text-to-image generation API endpoints in images/api_router.py.
 """
 
 import base64
@@ -37,6 +37,7 @@ from vllm_omni.entrypoints.openai.image_api_utils import (
     encode_image_base64,
     parse_size,
 )
+from vllm_omni.entrypoints.openai.images import api_router as image_router
 from vllm_omni.entrypoints.openai.images import helpers as image_helpers
 from vllm_omni.entrypoints.openai.images.helpers import _check_max_generated_image_size
 from vllm_omni.entrypoints.openai.models.serving import _DiffusionServingModels
@@ -1456,7 +1457,9 @@ def test_image_file_response_preserves_encoded_png_without_base64(async_omni_tes
     def reject_base64(*args, **kwargs):
         pytest.fail("File responses should not encode image bytes as base64")
 
-    monkeypatch.setattr("vllm_omni.entrypoints.openai.api_server.encode_image_base64_with_compression", reject_base64)
+    monkeypatch.setattr(
+        "vllm_omni.entrypoints.openai.images.api_router.encode_image_base64_with_compression", reject_base64
+    )
     file_response = async_omni_test_client.post("/v1/images/generations", json={**request, "response_format": "file"})
     assert file_response.status_code == 200
     assert int(file_response.headers["content-length"]) == len(file_response.content)
@@ -1693,13 +1696,12 @@ def test_image_edit_accepts_qwen_image_21_references(async_omni_test_client, num
 def test_image_edit_rejects_eleven_qwen_image_21_references_before_loading(async_omni_test_client, monkeypatch):
     from unittest.mock import AsyncMock
 
-    import vllm_omni.entrypoints.openai.api_server as api_server_module
     from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
     engine = async_omni_test_client.app.state.engine_client
     engine.od_config = get_diffusion_model_metadata("QwenImage21Pipeline")
     load = AsyncMock(side_effect=AssertionError("Over-limit images must not be loaded"))
-    monkeypatch.setattr(api_server_module, "_load_input_images", load)
+    monkeypatch.setattr(image_router, "_load_input_images", load)
 
     response = async_omni_test_client.post(
         "/v1/images/edits",
@@ -1740,8 +1742,6 @@ def test_image_edit_rejects_too_many_images_for_qwen_image_edit_2511(async_omni_
 def test_image_edit_rejects_too_many_images_for_qwen_image_edit_2511_before_loading(
     async_omni_test_client, monkeypatch: pytest.MonkeyPatch
 ):
-    import vllm_omni.entrypoints.openai.api_server as api_server_module
-
     engine = async_omni_test_client.app.state.engine_client
     engine.get_diffusion_od_config = lambda: SimpleNamespace(
         supports_multimodal_inputs=True,
@@ -1751,7 +1751,7 @@ def test_image_edit_rejects_too_many_images_for_qwen_image_edit_2511_before_load
     def _fail_load(*args, **kwargs):
         raise AssertionError("_load_input_images should not run for over-limit requests")
 
-    monkeypatch.setattr(api_server_module, "_load_input_images", _fail_load)
+    monkeypatch.setattr(image_router, "_load_input_images", _fail_load)
 
     response = async_omni_test_client.post(
         "/v1/images/edits",
@@ -2536,7 +2536,7 @@ def test_image_edits_size_auto_preserves_bridge_size(async_omni_stage_configs_on
     strict=True,
     reason=(
         "Pre-existing gap, not introduced by this change: the /v1/images/edits route in "
-        "api_server.py never calls resolve_stop_token_ids at all (grep: api_server.py has "
+        "images/api_router.py never calls resolve_stop_token_ids (the route has "
         "no stop_token_ids reference), so the AR stage keeps SamplingParams' default empty "
         "list. The omitted-bot_task fix landed in serving_chat.py, which is the only "
         "production caller; that path is covered by "
