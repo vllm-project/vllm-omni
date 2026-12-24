@@ -27,6 +27,21 @@ def test_time_residues_match_dilated_conv1d(kernel, dilation, length):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, check_stride=True)
 
 
+@pytest.mark.parametrize("frames", range(5, 210, 17))
+def test_all_stereo_lengths_match_native_convolution(frames):
+    length = round(frames * 32000 / (24 * 800))
+    rng = torch.Generator().manual_seed(frames)
+    for stage, factor in enumerate((5, 25, 50, 100, 200, 400, 800)):
+        samples = length * factor
+        assert (2, 512 >> stage, samples) in audio_npu._INPUT_SHAPES
+        x = torch.randint(-4, 5, (2, 1, samples), generator=rng).float()
+        for dilation in (3, 5):
+            weight = torch.randint(-3, 4, (1, 1, 11), generator=rng).float()
+            expected = F.conv1d(x, weight, padding=5 * dilation, dilation=dilation)
+            actual = audio_npu._conv1d_by_residue(x, weight, None, dilation)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, check_stride=True)
+
+
 class AMPBlock1(nn.Module):
     def __init__(self, channels, kernel):
         super().__init__()
@@ -62,7 +77,7 @@ def test_native_stereo_shapes_dispatch_only_dilated_residuals(vae, monkeypatch):
         return original(x, weight, bias, dilation)
 
     monkeypatch.setattr(audio_npu, "_conv1d_by_residue", record)
-    audio_npu.install_npu_audio_vae_fast_ops(vae, torch.device("meta"), {})
+    audio_npu.install_npu_audio_vae_fast_ops(vae, torch.device("meta"), {audio_npu.AUDIO_VAE_FAST_OPS_CONFIG: True})
     expected: list[tuple[torch.Size, int, int]] = []
     for index, block in enumerate(vae.model.decoder.resblocks):
         stage = index // 3
@@ -85,12 +100,13 @@ def test_device_selection_requires_a_supported_ascend_model(monkeypatch, name):
 def test_install_requires_supported_device_and_native_decoder(vae, monkeypatch):
     device = torch.device("cpu")
     first = vae.model.decoder.resblocks[0].convs1[1]
-    audio_npu.install_npu_audio_vae_fast_ops(vae, device, {})
+    key = audio_npu.AUDIO_VAE_FAST_OPS_CONFIG
+    audio_npu.install_npu_audio_vae_fast_ops(vae, device, {key: True})
     assert "_conv_forward" not in vars(first)
     monkeypatch.setattr(audio_npu, "_supported_device", lambda device: True)
-    key = audio_npu.AUDIO_VAE_FAST_OPS_CONFIG
-    audio_npu.install_npu_audio_vae_fast_ops(vae, device, {key: False})
-    assert "_conv_forward" not in vars(first)
+    for options in (None, {}, {key: False}, {key: 0}):
+        audio_npu.install_npu_audio_vae_fast_ops(vae, device, options)
+        assert "_conv_forward" not in vars(first)
     with pytest.raises(ValueError, match=key):
         audio_npu.install_npu_audio_vae_fast_ops(vae, device, {key: "false"})
 
@@ -100,7 +116,10 @@ def test_install_requires_supported_device_and_native_decoder(vae, monkeypatch):
 
     last = vae.model.decoder.resblocks[-1]
     last.convs1[2] = weight_norm(CustomConv(8, 8, 11, dilation=5, padding=25))
-    audio_npu.install_npu_audio_vae_fast_ops(vae, device, {})
+    messages: list[str] = []
+    monkeypatch.setattr(audio_npu.logger, "debug", messages.append)
+    audio_npu.install_npu_audio_vae_fast_ops(vae, device, {key: True})
+    assert len(messages) == 1 and "native Conv1d" in messages[0]
     assert "_conv_forward" not in vars(first)
     assert last.convs1[2](torch.zeros(1)).item() == 1
 
@@ -112,7 +131,7 @@ def installed_conv(vae, monkeypatch):
     vae.model.decoder.resblocks[-1].convs1[1] = conv
     params = dict(conv.named_parameters())
     for _ in range(2):
-        audio_npu.install_npu_audio_vae_fast_ops(vae, torch.device("cpu"), {})
+        audio_npu.install_npu_audio_vae_fast_ops(vae, torch.device("cpu"), {audio_npu.AUDIO_VAE_FAST_OPS_CONFIG: 1})
     assert dict(conv.named_parameters()) == params
     assert set(conv.state_dict()) == set(params)
     return conv
@@ -174,3 +193,77 @@ def test_fast_path_does_not_hide_execution_errors(installed_conv, monkeypatch):
     monkeypatch.setattr(audio_npu, "_conv1d_by_residue", fail)
     with pytest.raises(RuntimeError, match="convolution failed"):
         installed_conv(torch.zeros(2, 8, 6400))
+
+
+def test_pipeline_npu_audio_gate(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as h3
+
+    model = h3.MiniMaxH3Pipeline.__new__(h3.MiniMaxH3Pipeline)
+    nn.Module.__init__(model)
+    model.od_config = SimpleNamespace(dtype=torch.bfloat16, lora_path=None, controlnet_model_path=None)
+    model.partition = "fl2va"
+    model.load_text_encoder = model.load_vae_encoder = True
+    model._fixed_startup_lora = model._fasth3 = model._vdn = model._regenerate = None
+    model._transformer_checkpoint = model._fasth3_checkpoint = None
+    model._base_schedule_by_partition = {"fl2va": None}
+    monkeypatch.setattr(h3, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    assert model._supports_npu_audio_decode(None)
+    assert not model._supports_npu_audio_decode(object())
+    for target, name, value in (
+        (model, "partition", "ref2va"),
+        (model, "load_text_encoder", False),
+        (model, "load_vae_encoder", False),
+        (model, "_fixed_startup_lora", object()),
+        (model, "_fasth3_checkpoint", object()),
+        (model, "_transformer_checkpoint", object()),
+        (model, "_base_schedule_by_partition", {"fl2va": object()}),
+        (model.od_config, "dtype", torch.float16),
+        (model.od_config, "controlnet_model_path", "control"),
+        (model.od_config, "lora_path", "adapter"),
+        (h3.current_omni_platform, "is_npu", lambda: False),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(target, name, value)
+            assert not model._supports_npu_audio_decode(None), name
+
+
+@pytest.mark.parametrize("case", ["default", "enabled", "disabled", "ref2va", "fp32", "fp16"])
+def test_decoder_stage_installs_only_on_opt_in(monkeypatch, vae, case):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_decoder as decoder
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+
+    remote = nn.Module()
+    remote.model = nn.Module()
+    remote.model.decoder = vae.model.decoder
+    for name in ("encoder", "pre_block", "mean_proj"):
+        setattr(remote.model, name, nn.Identity())
+    monkeypatch.setattr(remote, "to", lambda **kwargs: remote)
+    monkeypatch.setattr(
+        vae_module, "_load_component_config", lambda path: {"sample_rate": 32000, "latent_channels": 32}
+    )
+    monkeypatch.setattr(vae_module, "_load_remote_component", lambda *a, **kw: remote)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(get_device_name=lambda _: "Ascend910B2"), raising=False)
+    monkeypatch.setattr(decoder, "get_local_device", lambda: SimpleNamespace(type="npu", index=0))
+    partition = "Ref2VA" if case == "ref2va" else "FL2VA"
+    monkeypatch.setattr(decoder, "resolve_minimax_h3_decoder_model_path", lambda *a: partition)
+    monkeypatch.setattr(decoder, "MiniMaxH3VideoVAE", lambda *a, **kw: nn.Module())
+    monkeypatch.setattr(decoder.MiniMaxH3DecoderPipeline, "setup_diffusion_pipeline_profiler", lambda *a, **kw: None)
+    options = {} if case == "default" else {audio_npu.AUDIO_VAE_FAST_OPS_CONFIG: case != "disabled"}
+    config = SimpleNamespace(
+        parallel_config=None,
+        model="unused",
+        revision=None,
+        task_type=partition.lower(),
+        quantization_config=None,
+        dtype=torch.float16 if case == "fp16" else torch.bfloat16,
+        controlnet_model_path=None,
+        lora_path=None,
+        additional_config={**options, "minimax_h3_vae_build_fp32": case == "fp32"},
+        trust_remote_code=False,
+        vae_stack_tiles=False,
+        enable_diffusion_pipeline_profiler=False,
+    )
+    pipeline = decoder.MiniMaxH3DecoderPipeline(od_config=config)
+    assert pipeline.audio_vae.decode_only and not hasattr(remote.model, "encoder")
+    patched = sum("_conv_forward" in vars(m) for m in pipeline.audio_vae.model.decoder.modules())
+    assert patched == (42 if case == "enabled" else 0)

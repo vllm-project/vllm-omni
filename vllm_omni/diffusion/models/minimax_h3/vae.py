@@ -1582,6 +1582,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         trust_remote_code: bool = False,
         additional_config: dict[str, Any] | None = None,
         build_fp32: bool = False,
+        allow_npu_fast_ops: bool = False,
     ) -> None:
         super().__init__()
         self._device_target = device
@@ -1605,6 +1606,7 @@ class MiniMaxH3AudioVAE(nn.Module):
         initial_device = load_device or device
         self.remote.eval().to(device=initial_device, dtype=torch.float32)
         self.model = self.remote.model
+        self.sample_rate = int(self.config_dict["sample_rate"])
         if not self.encode_only:
             from .ops.vae.audio_fast import (
                 install_audio_vae_fast_ops,
@@ -1618,6 +1620,10 @@ class MiniMaxH3AudioVAE(nn.Module):
                     folded,
                     patched,
                 )
+            elif allow_npu_fast_ops and not build_fp32:
+                from .ops.vae.audio_npu import install_npu_audio_vae_fast_ops
+
+                install_npu_audio_vae_fast_ops(self, device, additional_config)
         self._stager = None
         if initial_device.type == "cpu" and device.type not in ("cpu", "meta"):
             self._stager = PinnedModuleStager(
@@ -1625,7 +1631,6 @@ class MiniMaxH3AudioVAE(nn.Module):
                 device,
                 pin_memory=pin_memory,
             )
-        self.sample_rate = int(self.config_dict["sample_rate"])
         self._stats_cache: dict[tuple[torch.device, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def load_to_device(self) -> None:

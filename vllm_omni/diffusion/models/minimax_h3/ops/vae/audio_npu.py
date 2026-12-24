@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+"""Opt-in BigVGAN residual convolutions for Ascend 910B1/B2; unsupported inputs use the native path."""
+
 from __future__ import annotations
 
 from functools import partial
@@ -109,11 +111,12 @@ def _residual_convs(decoder: nn.Module) -> list[nn.Conv1d]:
 
 
 def install_npu_audio_vae_fast_ops(
-    vae: MiniMaxH3AudioVAE, device: torch.device, additional_config: dict[str, object]
+    vae: MiniMaxH3AudioVAE, device: torch.device, additional_config: dict[str, object] | None
 ) -> None:
+    """Install time-residue convolutions only after validating the entire opted-in decoder."""
     if (
         not _supported_device(device)
-        or not _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG, True)
+        or not _parse_bool_option(additional_config, AUDIO_VAE_FAST_OPS_CONFIG, False)
         or vae.sample_rate != 32000
         or vae.config_dict.get("latent_channels") != 32
     ):
@@ -121,7 +124,9 @@ def install_npu_audio_vae_fast_ops(
     if device.type == "npu" and device.index is None:
         device = torch.device("npu", torch.npu.current_device())
     targets = _residual_convs(getattr(vae.model, "decoder", None))
+    if not targets:
+        logger.debug("MiniMax-H3 audio VAE: unsupported BigVGAN layout or weight normalization; using native Conv1d")
+        return
     for conv in targets:
         conv._conv_forward = partial(_residual_conv_forward, conv, device)
-    if targets:
-        logger.info("MiniMax-H3 audio VAE: enabled NPU time-residue decomposition for %d convolutions", len(targets))
+    logger.info("MiniMax-H3 audio VAE: enabled NPU time-residue decomposition for %d convolutions", len(targets))
