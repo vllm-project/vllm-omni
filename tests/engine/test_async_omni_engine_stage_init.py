@@ -255,6 +255,27 @@ def test_build_vllm_config_forwards_text_watermark_config(
     assert forwarded == ([expected] if use_v2_model_runner else [])
 
 
+def test_build_vllm_config_replaces_shm_processor_cache(mocker) -> None:
+    """Workers attach to the shm cache at startup, before any Omni input processor has created it."""
+
+    class _StopAfterEngineArgsError(Exception):
+        """Stops build_vllm_config once vLLM has received the engine args."""
+
+    create_engine_config = mocker.patch.object(
+        stage_init_utils.OmniEngineArgs, "create_engine_config", autospec=True, side_effect=_StopAfterEngineArgsError
+    )
+    warning = mocker.patch.object(stage_init_utils.logger, "warning")
+    stage = VllmOmniARStageConfig(stage_pipeline_config=StagePipelineConfig(stage_id=0, model_stage="test"))
+
+    with pytest.raises(_StopAfterEngineArgsError):
+        build_vllm_config(stage, "dummy-model", engine_args_dict={"mm_processor_cache_type": "shm"})
+
+    engine_args = create_engine_config.call_args.args[0]
+    assert engine_args.mm_processor_cache_type == "lru"
+    warning.assert_called_once()
+    assert "mm_processor_cache_type='shm' is not supported" in warning.call_args.args[0]
+
+
 def test_build_vllm_config_upgrades_inc_quant_config_in_place(monkeypatch):
     original_quant_config = object()
     upgraded_quant_config = object()
