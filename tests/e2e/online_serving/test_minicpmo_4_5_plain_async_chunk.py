@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""E2E online expansion tests for MiniCPM-o 4.5.
+"""MiniCPM-o 4.5 expansion cases for the plain async_chunk cold start.
 
-These cover modality combinations, separate Code2Wav behavior, sequential
-request isolation, longer audio output, long-form generation, and Chinese speech.
-
-Like Qwen3-Omni expansion, ``default`` exercises ``--no-async-chunk`` and
-``async_chunk`` exercises ``--async-chunk``.
+Deploy: unmodified ``minicpmo_4_5.yaml``. Server args: ``--trust-remote-code``
+and ``--async-chunk``. This is not the CI overlay used by
+``test_minicpmo_4_5_async_chunk.py``.
 """
 
 import os
@@ -26,18 +24,7 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 _MODEL = "openbmb/MiniCPM-o-4_5"
 _CI_DEPLOY = get_deploy_config_path("minicpmo_4_5.yaml")
 
-# Deploy YAML defaults to ``async_chunk: true``; keep sync and async as
-# separate parametrizations so both handoff paths are exercised.
 test_params = [
-    pytest.param(
-        OmniServerParams(
-            model=_MODEL,
-            stage_config_path=_CI_DEPLOY,
-            use_stage_cli=False,
-            server_args=["--trust-remote-code", "--no-async-chunk"],
-        ),
-        id="default",
-    ),
     pytest.param(
         OmniServerParams(
             model=_MODEL,

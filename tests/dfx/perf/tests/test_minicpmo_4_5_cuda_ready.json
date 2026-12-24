@@ -1,0 +1,64 @@
+[
+  {
+    "test_name": "test_minicpmo_4_5_cuda_ready",
+    "description": "CUDA Ready single-H100 Seed-TTS smoke: C1/2 and C32/64 requests (66 total), two request waves per point. The server admits 32 duplex sessions and caps all CUDA stages at 32 sequences. No matching C1/2 or C32/64 historical result was found in JiusiServe/omni-reviewbot archives through 2026-12-16; the available async Nightly C1/32 and C32/512 results use a different workload and capacity. Baseline remains empty until this exact single-H100 workload is calibrated; L20X, H200 and NPU results must not populate the H100 bucket.",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100"
+          },
+          "num_cards": 1
+        }
+      },
+      "core_model",
+      "omni"
+    ],
+    "server_params": {
+      "model": "openbmb/MiniCPM-o-4_5",
+      "extra_cli_args": [
+        "--deploy-config",
+        "vllm_omni/deploy/minicpmo_4_5.yaml",
+        "--trust-remote-code"
+      ],
+      "update": {
+        "duplex_session.max_sessions": 32,
+        "platforms.cuda.stages.0.max_num_seqs": 32,
+        "platforms.cuda.stages.1.max_num_seqs": 32,
+        "platforms.cuda.stages.2.max_num_seqs": 32
+      }
+    },
+    "benchmark_params": [
+      {
+        "dataset_name": "seed-tts",
+        "dataset_path": "zhaochenyang20/seed-tts-eval",
+        "backend": "openai-chat-omni",
+        "endpoint": "/v1/chat/completions",
+        "num_prompts": [
+          2,
+          64
+        ],
+        "max_concurrency": [
+          1,
+          32
+        ],
+        "no_oversample": true,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "seed_tts_locale": "en",
+        "extra_body": {
+          "modalities": [
+            "text",
+            "audio"
+          ],
+          "chat_template_kwargs": {
+            "enable_thinking": false,
+            "use_tts_template": true
+          }
+        },
+        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "baseline": {}
+      }
+    ]
+  }
+]

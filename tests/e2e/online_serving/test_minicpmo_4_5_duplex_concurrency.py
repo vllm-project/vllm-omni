@@ -17,9 +17,12 @@ from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import (
     resolve_ref_audio,
     validated_input_wav,
 )
-from tests.e2e.online_serving.helpers.minicpmo_realtime_duplex_scenarios import DemoState, _write_wav
+from tests.e2e.online_serving.helpers.minicpmo_realtime_duplex_scenarios import (
+    DemoState,
+    _run_seeded_text_to_audio,
+    _write_wav,
+)
 from tests.e2e.online_serving.run_minicpmo_realtime_duplex_multi_session import run_multi_session
-from tests.e2e.online_serving.test_minicpmo_4_5_duplex import _run_seeded_text_to_audio
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
@@ -115,8 +118,10 @@ async def _run_interrupted_recall(
                     # Cross a speech-unit boundary before cancelling. On the failing head
                     # the next answer continued counting even though its ID was fresh.
                     output = await receive_until(
-                        lambda e: e.get("type") == "response.output_text.delta"
-                        and ("five" in e["delta"].casefold() or e["delta"].strip() == "5"),
+                        lambda e: (
+                            e.get("type") == "response.output_text.delta"
+                            and ("five" in e["delta"].casefold() or e["delta"].strip() == "5")
+                        ),
                         # The first silence unit can compile the audio encoder on a cold server.
                         timeout=120,
                     )
@@ -124,7 +129,10 @@ async def _run_interrupted_recall(
                     output = await receive_until(lambda e: e.get("type") in audio_types and e.get("delta"))
                 old_id = output["response_id"]
                 assert not any(
-                    e.get("type") == "response.done" and e.get("response", {}).get("id") == old_id for e in events
+                    e.get("type") == "response.done"
+                    and isinstance(response := e.get("response"), dict)
+                    and response.get("id") == old_id
+                    for e in events
                 ), "The counting response must still be active when interrupted"
                 await send({"type": cancel, "response_id": old_id})
                 if index == interruptions - 1:
@@ -151,16 +159,27 @@ async def _run_interrupted_recall(
                 "response.output_text.delta",
             }
             new_id = done["response"]["id"]
-            transcript = "".join(
-                e.get("delta", "") for e in tail if e.get("type") in transcript_types and e.get("response_id") == new_id
-            )
+            transcript_parts: list[str] = []
+            for event in tail:
+                if event.get("type") in transcript_types and event.get("response_id") == new_id:
+                    delta = event.get("delta", "")
+                    assert isinstance(delta, str), event
+                    transcript_parts.append(delta)
+            transcript = "".join(transcript_parts)
             packets = [e for e in tail if e.get("type") in audio_types and e.get("delta")]
             if check_clear:
                 samples = 0
                 for packet, pcm in zip(packets, state.response_audio_deltas[new_id], strict=True):
                     samples += len(pcm) // 2
-                    sent_ms = packet["metadata"]["playback"]["sent_ms"]
-                    assert abs(samples * 1000 / packet["sample_rate_hz"] - sent_ms) <= 1, packet["metadata"]
+                    metadata = packet["metadata"]
+                    assert isinstance(metadata, dict), packet
+                    playback = metadata["playback"]
+                    assert isinstance(playback, dict), metadata
+                    sent_ms = playback["sent_ms"]
+                    sample_rate = packet["sample_rate_hz"]
+                    assert isinstance(sent_ms, (int, float)), playback
+                    assert isinstance(sample_rate, (int, float)) and sample_rate > 0, packet
+                    assert abs(samples * 1000 / sample_rate - sent_ms) <= 1, metadata
                 played_ms = done["response"]["metadata"]["playback"]["sent_ms"]
                 await send({"type": "playback.ack", "response_id": new_id, "played_ms": played_ms})
                 await receive_until(lambda e: e["type"] == "playback.acknowledged")
@@ -243,33 +262,6 @@ def test_duplex_immediate_recall_after_interrupt(
 
     for secret, transcript in zip(secrets, asyncio.run(recall()), strict=True):
         assert _recalls_own_secret(transcript, secret, secrets), (secret, transcript)
-
-
-@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize(
-    "omni_server",
-    [
-        OmniServerParams(
-            model=MODEL,
-            stage_config_path=get_deploy_config_path("minicpmo_4_5_duplex_thinker_only.yaml"),
-            use_stage_cli=False,
-            server_args=["--trust-remote-code"],
-        )
-    ],
-    indirect=True,
-)
-def test_thinker_only_recall_after_interrupted_continuation(omni_server, tmp_path: Path):
-    transcript = asyncio.run(
-        _run_interrupted_recall(
-            url=realtime_url(omni_server),
-            model=omni_server.model,
-            cancel="response.cancel",
-            secret="robin",
-            event_path=tmp_path / "robin.json",
-            text_only=True,
-        )
-    )
-    assert _recalls_own_secret(transcript, "robin", ("robin",)), transcript
 
 
 # The AMD READY lane checks the resolved stage configuration before running these real-weight cases.

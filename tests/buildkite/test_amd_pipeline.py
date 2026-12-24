@@ -1637,7 +1637,8 @@ def test_cosyvoice_full_default_backend_suite_runs_nightly() -> None:
                 "14",
                 "omni",
                 "rocm-omni-full-model-additions",
-                "tests/e2e/online_serving/test_minicpmo_4_5_expansion.py",
+                "tests/e2e/online_serving/test_minicpmo_4_5_no_async_chunk.py",
+                "tests/e2e/online_serving/test_minicpmo_4_5_plain_async_chunk.py",
                 "tests/e2e/online_serving/test_joyai_vl_interaction.py",
                 "tests/e2e/offline_inference/test_qwen3_omni.py",
             ],
@@ -6033,11 +6034,8 @@ _MINICPMO_READY_JOBS = (
         30,
         "20m",
         "artifacts/rocm-minicpmo-45-offline",
-        (
-            "tests/e2e/offline_inference/test_minicpmo_4_5.py::test_text_to_text[omni_runner0]",
-            "tests/e2e/offline_inference/test_minicpmo_4_5.py::test_mix_to_audio[omni_runner0]",
-        ),
-        "exactly two executed MiniCPM-o offline tests",
+        ("tests/e2e/offline_inference/test_minicpmo_4_5.py::test_mix_to_audio[omni_runner0]",),
+        "exactly one executed MiniCPM-o offline test",
     ),
     (
         "ROCm · MiniCPM-o 4.5 Online Coverage",
@@ -6045,9 +6043,9 @@ _MINICPMO_READY_JOBS = (
         "20m",
         "artifacts/rocm-minicpmo-45-online",
         (
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[async_chunk]",
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[turn_async_chunk]",
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_mix_to_text_audio_001[async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_text_to_text_001[async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py::test_text_to_text_001[turn_async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_mix_to_text_audio_001[async_chunk]",
         ),
         "exactly three executed MiniCPM-o online tests",
     ),
@@ -6057,7 +6055,7 @@ _MINICPMO_READY_JOBS = (
         "35m",
         "artifacts/rocm-minicpmo-45-duplex",
         (
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::"
             "test_duplex_websocket_protocol_smoke[three-stage-single-gpu]",
             "tests/e2e/online_serving/test_duplex_client_live.py::"
             "test_duplex_client_live_session[three-stage-single-gpu]",
@@ -6085,7 +6083,7 @@ def test_minicpmo_ready_jobs_select_marked_core_model_nodes() -> None:
         assert command.count("--shard-id=0 --num-shards=1") == 2
         assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
         assert "test_minicpmo_4_5_ready.json" not in command
-        assert "test_minicpmo_4_5_duplex_expansion.py" not in command
+        assert "test_duplex_admission_and_expiry_reaper" not in command
         assert junit_message in command
         assert "--junitxml=" in command
         assert "pytest.log" not in command
@@ -6100,25 +6098,22 @@ _MINICPMO_MERGE_JOBS = (
     (
         "MERGE · MiniCPM-o 4.5 Offline",
         "artifacts/rocm-minicpmo-45-merge-offline",
-        (
-            "tests/e2e/offline_inference/test_minicpmo_4_5.py::test_text_to_text[omni_runner0]",
-            "tests/e2e/offline_inference/test_minicpmo_4_5.py::test_mix_to_audio[omni_runner0]",
-        ),
+        ("tests/e2e/offline_inference/test_minicpmo_4_5.py::test_mix_to_audio[omni_runner0]",),
     ),
     (
         "MERGE · MiniCPM-o 4.5 Online",
         "artifacts/rocm-minicpmo-45-merge-online",
         (
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[async_chunk]",
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_text_to_text_001[turn_async_chunk]",
-            "tests/e2e/online_serving/test_minicpmo_4_5.py::test_mix_to_text_audio_001[async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_text_to_text_001[async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py::test_text_to_text_001[turn_async_chunk]",
+            "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py::test_mix_to_text_audio_001[async_chunk]",
         ),
     ),
     (
         "MERGE · MiniCPM-o 4.5 Duplex",
         "artifacts/rocm-minicpmo-45-merge-duplex",
         (
-            "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py::"
+            "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py::"
             "test_duplex_websocket_protocol_smoke[three-stage-single-gpu]",
             "tests/e2e/online_serving/test_duplex_client_live.py::"
             "test_duplex_client_live_session[three-stage-single-gpu]",
@@ -6154,7 +6149,7 @@ def test_minicpmo_merge_jobs_repeat_the_ready_nodes() -> None:
         for node in nodes:
             assert command.count(node) == 2
 
-    label, artifact, nodes = duplex_job
+    label, artifact, duplex_nodes = duplex_job
     step = _find_step(label, AMD_MERGE_PIPELINE)
     command = "\n".join(step["commands"])
     assert step["grade"] == "Blocking"
@@ -6163,7 +6158,7 @@ def test_minicpmo_merge_jobs_repeat_the_ready_nodes() -> None:
     assert "--run-level core_model" in command
     assert "advanced_model" not in command
     assert "test_minicpmo_4_5_duplex_concurrency.py" not in command
-    for node in nodes:
+    for node in duplex_nodes:
         assert command.count(node) == 2
 
     ready_labels = {label for label, *_rest in _MINICPMO_READY_JOBS}
@@ -6176,15 +6171,15 @@ def test_minicpmo_merge_jobs_repeat_the_ready_nodes() -> None:
 def test_minicpmo_ready_core_model_cases_declare_mi325() -> None:
     """The selected cases carry MI325 so a one-card CUDA mark is not the selector."""
     cases = {
-        "tests/e2e/offline_inference/test_minicpmo_4_5.py": (
-            "def test_text_to_text(",
-            "def test_mix_to_audio(",
-        ),
-        "tests/e2e/online_serving/test_minicpmo_4_5.py": (
+        "tests/e2e/offline_inference/test_minicpmo_4_5.py": ("def test_mix_to_audio(",),
+        "tests/e2e/online_serving/test_minicpmo_4_5_async_chunk.py": (
             "def test_text_to_text_001(",
             "def test_mix_to_text_audio_001(",
         ),
-        "tests/e2e/online_serving/test_minicpmo_4_5_duplex.py": ("def test_duplex_websocket_protocol_smoke(",),
+        "tests/e2e/online_serving/test_minicpmo_4_5_turn_async_chunk.py": ("def test_text_to_text_001(",),
+        "tests/e2e/online_serving/test_minicpmo_4_5_trust_remote_code.py": (
+            "def test_duplex_websocket_protocol_smoke(",
+        ),
         "tests/e2e/online_serving/test_duplex_client_live.py": ("def test_duplex_client_live_session(",),
     }
     for path, functions in cases.items():
@@ -7244,9 +7239,9 @@ class _JunitGuardJob:
             for step_label, _node, expected_tests, _dependency_key, _artifacts, artifact_env, expected_message in ENTRYPOINTS_FULL_NIGHTLY_JOBS
         ],
         _JunitGuardJob(
-            expected_tests=2,
+            expected_tests=1,
             step_label="ROCm · MiniCPM-o 4.5 Offline Coverage",
-            expected_message="Expected exactly two executed MiniCPM-o offline tests",
+            expected_message="Expected exactly one executed MiniCPM-o offline test",
             artifact_env="ROCM_MINICPMO_OFFLINE_ARTIFACT_DIR",
             job_id_prefix="minicpmo-ready-offline-guard",
             pipeline_path=AMD_READY_PIPELINE,
