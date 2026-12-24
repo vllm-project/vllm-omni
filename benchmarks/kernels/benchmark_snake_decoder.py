@@ -8,6 +8,8 @@
 Loads the baseline Python module supplied by the caller. Uses fixed synthetic
 log-mel inputs, not text-to-speech serving or perceptual audio evaluation.
 Only Snake activations differ between the two copies of the same decoder.
+Checkpoint resampling filters are compared with, then replaced by, the fixed
+filters Omni regenerates as non-persistent buffers.
 """
 
 import argparse
@@ -40,8 +42,6 @@ def main():
     checkpoint = hf_api().hf_hub_download(args.model, "bigvgan_generator.pt", revision=revision)
     model = BigVGAN(load_hparams_from_json(config))
     weights = torch.load(checkpoint, map_location="cpu", weights_only=True)["generator"]
-    # Omni regenerates these fixed filters as non-persistent buffers, and
-    # DownSample1d no longer wraps its filter in a separate lowpass module.
     buffers = dict(model.named_buffers())
     for key in list(weights):
         if key.endswith((".upsample.filter", ".downsample.lowpass.filter")):

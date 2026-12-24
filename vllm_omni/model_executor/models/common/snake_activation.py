@@ -157,8 +157,6 @@ class SnakeBeta(nn.Module):
                 packed_channels=C,
             )
             return out
-        # UpSample1d crops its output along T. Read that view directly while
-        # keeping the output contiguous; input and output channel strides differ.
         if x.stride(-1) != 1:
             x = x.contiguous()
         out = torch.empty_like(x, memory_format=torch.contiguous_format)

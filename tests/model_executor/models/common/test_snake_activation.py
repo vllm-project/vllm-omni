@@ -46,7 +46,6 @@ def test_snake_layouts(activation, dtype, shape, layout):
     expected = module._eager_forward(x)
     copied = module._triton_forward(x.contiguous())
     actual = module._triton_forward(x)
-    # The optimization changes addresses, not arithmetic or rounding.
     torch.testing.assert_close(actual, copied, atol=0, rtol=0)
     tolerance = {torch.float32: 1e-5, torch.float16: 2e-3, torch.bfloat16: 1e-2}[dtype]
     torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
@@ -61,7 +60,7 @@ def test_snake_upsample_view_does_not_copy():
     x = module.upsample(torch.randn(2, 8, 127, device="cuda"))
     assert x.stride(-1) == 1 and not x.is_contiguous()
     assert module.act._init_triton()
-    module.act(x)  # warm caches and JIT before profiling
+    module.act(x)
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
         module.act(x)
     assert module.act._triton_kernel is not False
@@ -87,13 +86,12 @@ def test_snake_preserves_packed_channels_last():
 def test_alias_free_activation_cuda_graph(dtype):
     module = AliasFreeActivation1d(SnakeBeta(8)).to(device="cuda", dtype=dtype).eval()
     x = torch.randn(2, 8, 127, device="cuda", dtype=dtype)
-    # Warm cuDNN and the Triton kernel on a side stream before capture.
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
+    warmup_stream = torch.cuda.Stream()
+    warmup_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(warmup_stream):
         for _ in range(3):
             module(x)
-    torch.cuda.current_stream().wait_stream(stream)
+    torch.cuda.current_stream().wait_stream(warmup_stream)
     assert module.act._triton_kernel is not False
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

@@ -8,7 +8,7 @@
 The copy baseline explicitly materializes the input as the old wrapper did.
 Both paths use the same kernel arithmetic. The alias_free scope runs the real
 upsample/activation/downsample module, not a full pretrained speech decoder.
-Times are CUDA Graph replay measurements; compilation/capture are excluded.
+Times are CUDA Graph replay measurements after prewarming; compilation/capture are excluded.
 """
 
 import argparse
@@ -91,7 +91,6 @@ def main():
                     implementations["compiled_native"](), reference, atol=tolerance, rtol=tolerance
                 )
             del reference
-            # Prewarm all paths, including optional compilation, before timing.
             for fn in implementations.values():
                 for _ in range(5):
                     fn()
