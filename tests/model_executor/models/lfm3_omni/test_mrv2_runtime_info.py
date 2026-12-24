@@ -202,7 +202,7 @@ def test_prompt_logits_ignore_the_decode_batch_masks():
 
 
 def test_runner_scores_prompt_chunks_with_the_stateless_logits():
-    from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+    from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
     model = make_model()
     runner = SimpleNamespace(model=model)
