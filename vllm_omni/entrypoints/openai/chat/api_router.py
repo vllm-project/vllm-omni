@@ -24,6 +24,14 @@ logger = init_logger(__name__)
 router = APIRouter()
 
 
+def _unsupported_chat(raw_request: Request):
+    message = "The model does not support Chat Completions API"
+    base_server = getattr(raw_request.app.state, "serving_tokenization", None)
+    if base_server is None:
+        raise HTTPException(status_code=HTTPStatus.NOT_FOUND.value, detail=message)
+    return base_server.create_error_response(message=message)
+
+
 def _validate_chat_completion_raw_body(raw_body: dict[str, Any]) -> None:
     """Reject values that upstream ChatCompletionRequest coerces too broadly."""
     if "modalities" in raw_body and raw_body["modalities"] is not None:
@@ -58,13 +66,7 @@ async def create_chat_completion(request: OmniChatCompletionRequest, raw_request
     metrics_header_format = raw_request.headers.get(ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL, "")
     handler = Omnichat(raw_request)
     if handler is None:
-        base_server = getattr(raw_request.app.state, "serving_tokenization", None)
-        if base_server is None:
-            raise HTTPException(
-                status_code=HTTPStatus.NOT_FOUND.value,
-                detail="The model does not support Chat Completions API",
-            )
-        return base_server.create_error_response(message="The model does not support Chat Completions API")
+        return _unsupported_chat(raw_request)
     if request.model == "auto":
         request.model = None
     try:
@@ -139,13 +141,7 @@ async def create_batch_chat_completion(request: BatchChatCompletionRequest, raw_
     _validate_chat_completion_raw_body(raw_body)
     handler = OmniBatchChat(raw_request)
     if handler is None:
-        base_server = getattr(raw_request.app.state, "serving_tokenization", None)
-        if base_server is None:
-            raise HTTPException(
-                status_code=HTTPStatus.NOT_FOUND.value,
-                detail="The model does not support Chat Completions API",
-            )
-        return base_server.create_error_response(message="The model does not support Chat Completions API")
+        return _unsupported_chat(raw_request)
     try:
         result = await handler.create_batch_chat_completion(request, raw_request)
     except (EngineGenerateError, EngineDeadError) as exc:

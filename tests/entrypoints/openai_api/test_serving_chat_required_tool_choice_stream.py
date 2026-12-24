@@ -569,13 +569,11 @@ async def test_required_tool_choice_preserves_finish_reason_with_audio_modality(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tool_choice", "finish_reason"),
-    [("required", "tool_calls"), (_NAMED_TOOL_CHOICE, "stop")],
-    ids=["required", "named"],
+    [("required", "tool_calls"), (_NAMED_TOOL_CHOICE, "stop"), ("auto", "tool_calls")],
+    ids=["required", "named", "auto"],
 )
 @pytest.mark.parametrize("single_chunk", [False, True])
-async def test_forced_tool_choice_routes_qwen3_omni_hermes_format_via_tool_parser(
-    single_chunk: bool, tool_choice, finish_reason: str
-):
+async def test_qwen3_omni_hermes_tool_call_after_reasoning(single_chunk: bool, tool_choice, finish_reason: str):
     template = jinja2.Template(_QWEN3_OMNI_THINKING_TEMPLATE.read_text(encoding="utf-8"))
     rendered_assistant = template.render(
         tools=[_tool("get_weather")],
@@ -624,7 +622,7 @@ async def test_forced_tool_choice_routes_qwen3_omni_hermes_format_via_tool_parse
         reasoning_parser=_StatefulThinkReasoningParser(MagicMock()),
         parser_cls=_HERMES_PARSER,
         tool_choice=tool_choice,
-        enable_auto_tools=False,
+        enable_auto_tools=tool_choice == "auto",
     )
 
     (call,) = _assemble_tool_calls(chunks)
