@@ -261,7 +261,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             else:
                 logger.info("MiniCPM-o Thinker duplex preparation disabled by the resolved deployment")
         # Turn-mode Thinker outputs (latent, token ids and positions) are all
-        # token-aligned, so the runner can restore them together on prefix hits.
+        # token-aligned, so MRv2 can restore them together on prefix hits.
         # Duplex uses a mutable KV window; Talker owns sampled codec outputs.
         # Opt in only when the construction path explicitly identifies turn mode.
         # The output cache refuses speculative decoding, so with a draft the
@@ -403,7 +403,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self.omni_pooler_payload_include_hidden = self._emits_downstream_latent
 
         if self.model_stage == "llm" and is_duplex:
-            # Only the duplex Thinker exposes the batched prefill hook.
             self.prepare_prefill_batch = self._prepare_prefill_batch
 
         if self.model_stage == "llm" and getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":

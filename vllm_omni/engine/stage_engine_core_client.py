@@ -43,7 +43,6 @@ if TYPE_CHECKING:
 
     from vllm_omni.inputs.data import OmniTokensPrompt
 
-    # Concrete clients supply this transport through cooperative inheritance.
     class _StageClientBase(StageClientBase, AsyncMPClient): ...
 else:
     _StageClientBase = StageClientBase

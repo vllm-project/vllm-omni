@@ -604,8 +604,6 @@ class StageMetadata:
     prompt_expand_func: Callable | None = None
     cfg_kv_collect_func: Callable | None = None
     async_chunk_prewarm_payload_func: Callable | None = None
-    # Sampling keys that the stage's sampler cannot honor. The frontend
-    # uses this declaration to reject active values before queue admission.
     unsupported_sampling_params: tuple[str, ...] = ()
     # Multi-replica: replica_id distinguishes replicas of the same stage.
     # For single-replica stages this defaults to 0.

@@ -275,6 +275,10 @@ Producer-only stages are unaffected. Pooling stages never save, so they get
 no cache. This gate is one function, `stage_prefix_cache_config`, called by
 both the GPU and the NPU model runner at kv-cache init.
 
+`ModelCachePolicy.for_stage` reads `supports_prefix_cache_outputs`. If the
+attribute is absent, it checks `supports_mrv2_prefix_cache_outputs` for
+external models. Without an opt-in the stage reuses native KV only.
+
 Which stages may set `enable_prefix_caching: true`:
 
 | Stage | `enable_prefix_caching` | Why |

@@ -379,6 +379,20 @@ validation has passed.
 
 ### Stage fields
 
+#### Pipeline capabilities
+
+Pipeline authors declare `supports_native_data_plane` and `supports_duplex`
+on `StagePipelineConfig`. Deploy YAML and CLI overrides cannot enable these
+capabilities. The stage sampler lists unsupported keys in
+`unsupported_sampling_params`. An active value fails during deployment for
+stage defaults or before queue admission for request parameters. Neutral
+values such as `repetition_penalty=1.0` pass. An explicit `logprobs=0` still
+requests a log probability and fails if the stage excludes `logprobs`.
+
+Existing pipeline constructors may still pass `supports_native_mrv2_data_plane`,
+`supports_duplex_mrv2` and `mrv2_unsupported_sampling_params`. Use one spelling
+per field. Access and serialize the resulting config with the canonical names.
+
 #### Operator backends
 
 AR stages accept `attention_backend`, `moe_backend`, and `linear_backend`.

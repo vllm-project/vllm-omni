@@ -25,6 +25,7 @@ StepId: TypeAlias = int
 # Reserved pool key for hidden states (mm keys are flat dotted names).
 # Identity only — whether a model caches it lives on ModelCachePolicy.
 HIDDEN_KEY: TensorName = "__hidden_states__"
+_MISSING = object()
 
 
 def is_hidden_key(key: TensorName) -> bool:
@@ -184,8 +185,8 @@ class ModelCachePolicy:
     @classmethod
     def for_stage(cls, model: object) -> "ModelCachePolicy":
         """Only stages with mergeable, token-aligned outputs can replay them."""
-        enabled = getattr(model, "supports_prefix_cache_outputs", None)
-        if enabled is None:
+        enabled = getattr(model, "supports_prefix_cache_outputs", _MISSING)
+        if enabled is _MISSING:
             enabled = getattr(model, "supports_mrv2_prefix_cache_outputs", False)
         if not enabled:
             return cls(needs_full_hidden_states=False, native_kv_cache_only=True)

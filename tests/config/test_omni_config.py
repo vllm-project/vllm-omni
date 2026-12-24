@@ -3958,11 +3958,9 @@ def test_duplex_session_validation():
         supports_native_data_plane=True,
         supports_duplex=True,
     )
-    # Allowed when supports_duplex is True
     deploy_duplex = DeployConfig(session_mode="duplex")
     validate_native_session(deploy_duplex, ps)
 
-    # Rejected when supports_duplex is False
     ps_no_duplex = replace(ps, supports_duplex=False)
     with pytest.raises(ValueError, match="supports session_mode 'turn' only"):
         validate_native_session(deploy_duplex, ps_no_duplex)

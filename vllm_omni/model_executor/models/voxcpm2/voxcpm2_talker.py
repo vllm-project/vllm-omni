@@ -223,7 +223,6 @@ class _ForwardContextLike(Protocol):
 
 
 class VoxCPM2PreprocessInput(TypedDict, total=False):
-    # Shared input data and payload request identity.
     additional_information: dict[str, Any]
     request_id: str
     _omni_seed: int | None
@@ -240,7 +239,6 @@ class VoxCPM2PreprocessInput(TypedDict, total=False):
     voice_name: str | list[str] | None
     voice_created_at: int | str | None
 
-    # Runner identity, slot ownership, batch position, and prepared prefill data.
     req_id: str
     slot_index: int
     batch_row: int
@@ -249,9 +247,7 @@ class VoxCPM2PreprocessInput(TypedDict, total=False):
 
 
 class VoxCPM2PostprocessInput(TypedDict, total=False):
-    # Payload identity.
     request_id: str
-    # Runner identity and slot ownership.
     req_id: str
     slot_index: int
 
@@ -3448,9 +3444,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
     def _state_tensor(self, state: _RequestState, name: str) -> torch.Tensor | None:
         model_state = getattr(self, "_model_state", None)
         if model_state is None:
-            # Standalone calls keep tensors on the request object.
             return getattr(state, name)
-        # The model state owns persistent slot buffers.
         return model_state.tensor_for(state, name)
 
     def _clear_state_tensor(self, state: _RequestState, name: str) -> None:
@@ -3954,7 +3948,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
 
         model_state = getattr(self, "_model_state", None)
         if model_state is not None and hidden_states.is_cuda:
-            # The runner decides stops via model_state directly, but a
+            # The MRV2 path decides stops via model_state directly, but a
             # pending stop-mask D2H may still carry an unresolved positive
             # decision. RESOLVE it here (synchronize + latch into
             # is_stopping) — build_stop_logits only forces the stop when
@@ -4253,7 +4247,6 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
 
     @staticmethod
     def _resolve_request_id(info: dict[str, Any], fallback: str = "default") -> str:
-        # Prefer the scheduler identity over a request ID supplied in the payload.
         return str(info.get("req_id") or info.get("request_id") or fallback)
 
     def preprocess(

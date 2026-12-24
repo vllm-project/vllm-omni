@@ -964,7 +964,6 @@ def test_mrv2_batched_decode_preprocess_and_postprocess_match_serial(use_gpt_lat
         else:
             assert "codes" not in batch_updates[i]
 
-    # Verify postprocess_batch matches serial postprocess
     hidden = torch.randn(7, HIDDEN)
     last_indices = torch.tensor([2, 4, 6], dtype=torch.long)
     if use_gpt_latent:

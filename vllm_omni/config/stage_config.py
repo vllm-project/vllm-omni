@@ -46,7 +46,6 @@ _STAGE_RUNNER_FIELDS = (
     "use_v2_model_runner",
     "supports_native_data_plane",
     "supports_duplex",
-    # Also reject deprecated topology keys in deploy and CLI overrides.
     "supports_native_mrv2_data_plane",
     "supports_duplex_mrv2",
     "supports_resumable_speech",
@@ -504,13 +503,6 @@ class StagePipelineConfig:
     supports_native_data_plane: bool = False
     supports_duplex: bool = False
     supports_resumable_speech: bool = False
-    # Sampling keys this stage's sampler does not
-    # support. Checked against ``default_sampling_params`` at deploy-merge time
-    # and request sampling at the frontend admission boundary. An unsupported
-    # default fails at startup, while an unsupported
-    # request fails before it can enter the engine queue. Keys whose
-    # engine-default value is neutral (e.g. repetition_penalty=1.0) pass; any
-    # non-neutral value fails.
     unsupported_sampling_params: tuple[str, ...] = ()
     # Rewrites the Stage-0 view of a raw prompt before vLLM input processing.
     # The callable receives ``(prompt, sampling_params_list)``; downstream
@@ -575,8 +567,6 @@ class StagePipelineConfig:
     # Set by a model whose stage cannot start on the current runner.
     unsupported_runner_reason: str | None = None
 
-    # Accept existing out-of-tree pipeline declarations without serializing
-    # two sources of truth into stage configs.
     supports_native_mrv2_data_plane: InitVar[bool | None] = field(default=None, kw_only=True)
     supports_duplex_mrv2: InitVar[bool | None] = field(default=None, kw_only=True)
     mrv2_unsupported_sampling_params: InitVar[tuple[str, ...] | None] = field(default=None, kw_only=True)
@@ -1838,6 +1828,10 @@ def validate_native_session(deploy: DeployConfig, ps: StagePipelineConfig, *, st
         return
     if deploy.session_mode != "turn":
         raise ValueError(f"stage {ps.stage_id} supports session_mode 'turn' only, got {deploy.session_mode!r}")
+
+
+get_unsupported_mrv2_sampling_params = get_unsupported_sampling_params
+validate_native_mrv2_session = validate_native_session
 
 
 def resolve_stage_async_chunk(deploy: DeployConfig, stage: StageDeployConfig | None) -> bool:

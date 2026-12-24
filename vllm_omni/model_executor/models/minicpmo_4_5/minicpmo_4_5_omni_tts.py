@@ -897,7 +897,7 @@ def _install_talker_sampler(sampler: Any, talker: MiniCPMO45OmniTTSForConditiona
         int(sampler.req_states.max_num_reqs), dtype=torch.bool, device=sampler.req_states.device
     )
     # Per request slot: silent and quiet codes in a row of the current condition.
-    talker._code_runs = torch.zeros(
+    talker._silent_quiet_runs = torch.zeros(
         (int(sampler.req_states.max_num_reqs), 2), dtype=torch.long, device=sampler.req_states.device
     )
     talker._codec_classes(sampler.req_states.device)
@@ -1446,15 +1446,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # output copy; intermediate-buffer updates carry only empty CPU
         # placeholders.
         self._init_native_talker(prefix)
-        # Model Runner V2 keeps the sampled id, codec history and EOS state on
-        # the GPU (see make_omni_output_from_batch and create_custom_sampler).
         # Per request slot: the Thinker handed over an empty condition.
         self._empty_speech: torch.Tensor | None = None
         # Rows the sampler must force to codec EOS, computed with this step's output.
         self._forced_eos: torch.Tensor | None = None
         self._masked_eos: torch.Tensor | None = None
-        # Per request slot: silent and quiet codes in a row (see _install_talker_sampler).
-        self._code_runs: torch.Tensor | None = None
+        self._silent_quiet_runs: torch.Tensor | None = None
         self._talker_sampler: MiniCPMO45TalkerSampler | None = None
         # Per codec id ``_CODEC_CLASS_*`` bits on the device (see _codec_classes).
         self._codec_class_table: torch.Tensor | None = None
@@ -2016,7 +2013,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         empty = input_embeds.new_empty((num_rows, 0))
         updates: list[dict[str, Any]] = [{} for _ in range(num_rows)]
         if int(getattr(self, "_k_step_frames", 0) or 0) <= 1:
-            # Single-frame decode: the runner already embedded last_sampled_tokens.
+            # Single-frame MRv2: the runner already embedded last_sampled_tokens.
             return input_ids, input_embeds, empty, empty, updates
 
         weight = self.emb_code[0].weight
@@ -2341,10 +2338,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         position ``seq_lens``. Runs are rebuilt up to the quiet-stop length, which
         is all the stop rule reads.
         """
-        assert self._code_runs is not None
+        assert self._silent_quiet_runs is not None
         table = self._codec_classes(last_ids.device)
         hits = self._codec_class_hits(table, last_ids) & valid[:, None]
-        runs = self._code_runs.index_select(0, slot_ids)
+        runs = self._silent_quiet_runs.index_select(0, slot_ids)
         runs = torch.where(hits, runs + 1, torch.zeros_like(runs))
         if prefilling is not None:
             assert token_ids is not None and seq_lens is not None and prompt_len is not None
@@ -2354,7 +2351,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             history_hits = self._codec_class_hits(table, history) & (positions >= prompt_len[:, None])[..., None]
             rebuilt = history_hits.flip(1).long().cumprod(1).sum(1)
             runs = torch.where(prefilling[:, None], rebuilt, runs)
-        self._code_runs.index_copy_(0, slot_ids, runs)
+        self._silent_quiet_runs.index_copy_(0, slot_ids, runs)
         return runs[:, 0], runs[:, 1]
 
     @staticmethod
@@ -3488,7 +3485,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     # the engine-side list stays untouched.
                     stop_ids = [token_id for token_id in stop_ids if token_id not in _SCHEDULER_CONTROL_STOP_IDS]
             else:
-                # Runner defaults can omit codec EOS. Use the model EOS.
+                # Native MRv2 defaults can omit codec EOS. Use the model EOS.
                 _eos_id = getattr(self, "_codec_eos_id", None)
                 stop_ids = [int(_eos_id)] if _eos_id is not None else []
             if stop_ids:

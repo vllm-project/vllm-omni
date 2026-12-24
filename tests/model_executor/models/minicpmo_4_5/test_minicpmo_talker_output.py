@@ -30,7 +30,7 @@ def _talker(max_reqs: int = 8, max_position_embeddings: int = 4096):
     talker._codec_eos_id = _EOS
     talker._tts_config = SimpleNamespace(max_position_embeddings=max_position_embeddings)
     talker._empty_speech = torch.zeros(max_reqs, dtype=torch.bool)
-    talker._code_runs = torch.zeros((max_reqs, 2), dtype=torch.long)
+    talker._silent_quiet_runs = torch.zeros((max_reqs, 2), dtype=torch.long)
     talker._num_audio_tokens = _EOS + 1
     talker._codec_classes("cpu")
     talker._forced_eos = None
@@ -377,9 +377,9 @@ def test_mrv2_turn_end_drain_new_condition_starts_from_zero():
     talker, silent = _talker(), _SILENT_CODEC_IDS[0]
     for step in (1, 2):
         _turn_end_stop_rule(talker, slot=2, span=[silent], computed=3 + step, prefill=False)
-    assert talker._code_runs[2].tolist() == [2, 2]
+    assert talker._silent_quiet_runs[2].tolist() == [2, 2]
     _turn_end_stop_rule(talker, slot=2, span=[0] * 4, computed=0, prefill=True, history=[0] * 4)
-    assert talker._code_runs[2].tolist() == [0, 0]
+    assert talker._silent_quiet_runs[2].tolist() == [0, 0]
     # One silent code of the new condition is not enough to stop.
     assert _turn_end_stop_rule(talker, slot=2, span=[silent], computed=4, prefill=False) == (False, True)
 
