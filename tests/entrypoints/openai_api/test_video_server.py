@@ -48,6 +48,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
 from vllm_omni.entrypoints.openai.serving_video import EncodedVideoResult, OmniOpenAIServingVideo, ReferenceImage
 from vllm_omni.entrypoints.openai.storage import LocalStorageManager, LocalStorageTTLManager
 from vllm_omni.entrypoints.openai.stores import AsyncDictStore, TaskRegistry
+from vllm_omni.entrypoints.openai.video.generation import api_router as video_router
 from vllm_omni.entrypoints.openai.video.generation import helpers as video_generation_helpers
 from vllm_omni.entrypoints.openai.video.generation.helpers import (
     MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES,
@@ -688,6 +689,7 @@ def isolated_video_backends(tmp_path, monkeypatch):
     monkeypatch.setattr(stores, "JOB_STORE", store)
     monkeypatch.setattr(stores, "JOB_TASKS", tasks)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_router, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
     return store, tasks, storage
 
@@ -4047,6 +4049,7 @@ def test_ttl_expiration_removes_video_from_metadata_and_content_endpoints(
         sweep_interval_seconds=3600,
     )
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_router, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
     mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"stored-video")
 
@@ -4104,7 +4107,7 @@ def test_delete_completed_job_removes_file_and_metadata(test_client, mocker: Moc
     final = _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
     file_name = final["file_name"]
     assert file_name is not None
-    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    file_path = os.path.join(video_router.STORAGE_MANAGER.storage_path, video_id)
     assert os.path.exists(file_path)
 
     delete_resp = test_client.delete(f"/v1/videos/{video_id}")
@@ -4129,7 +4132,7 @@ def test_download_completed_job_uses_storage_open_and_download_name(test_client,
     file_name = final["file_name"]
     assert file_name == f"{video_id}.mp4"
 
-    storage_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    storage_path = os.path.join(video_router.STORAGE_MANAGER.storage_path, video_id)
     assert os.path.exists(storage_path)
 
     response = test_client.get(f"/v1/videos/{video_id}/content")
@@ -4241,7 +4244,7 @@ def test_async_video_stays_queued_until_scheduler_admission(test_client):
 
 
 def test_delete_times_out_engine_abort_and_still_cancels(test_client, monkeypatch):
-    monkeypatch.setattr(api_server, "VIDEO_ABORT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(video_router, "VIDEO_ABORT_TIMEOUT_S", 0.05)
     handler = HangingAbortHandler()
     test_client.app.state.openai_serving_video = handler
 
@@ -4267,7 +4270,7 @@ def test_delete_removes_artifact_if_job_completes_during_abort(test_client):
     assert handler.started.wait(timeout=2.0)
 
     assert test_client.delete(f"/v1/videos/{video_id}").status_code == 200
-    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    file_path = os.path.join(video_router.STORAGE_MANAGER.storage_path, video_id)
     assert not os.path.exists(file_path)
     assert asyncio.run(stores.JOB_STORE.get(video_id)) is None
 
@@ -4372,7 +4375,7 @@ def test_delete_failed_job_removes_unpublished_partial_artifact(test_client):
     job = VideoResponse(model="test-model", prompt="Fail after partial save", status=VideoGenerationStatus.FAILED)
     assert job.file_name is None
     asyncio.run(stores.JOB_STORE.upsert(job.id, job))
-    file_path = api_server.STORAGE_MANAGER.get_full_file_path(job.id)
+    file_path = video_router.STORAGE_MANAGER.get_full_file_path(job.id)
     Path(file_path).write_bytes(b"partial-video")
 
     delete_resp = test_client.delete(f"/v1/videos/{job.id}")
@@ -4407,7 +4410,7 @@ async def test_cancelled_delete_does_not_interrupt_job_cancellation_cleanup():
         app=SimpleNamespace(state=SimpleNamespace(openai_serving_video=BlockingVideoHandler()))
     )
 
-    delete = asyncio.create_task(api_server.delete_video(ref.id, raw_request))
+    delete = asyncio.create_task(video_router.delete_video(ref.id, raw_request))
     await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
     # A client disconnect cancels DELETE; the job's own cleanup must still finish.
     delete.cancel()
@@ -4629,7 +4632,7 @@ async def test_sync_disconnect_cancels_generation_and_cleans_resources(test_clie
     raw = SimpleNamespace(app=test_client.app, state=SimpleNamespace(), receive=receive)
     resources = SimpleNamespace(cleanup=cleaned.set)
     ctx = (request, handler, "test", None, None, None, resources, None)
-    await asyncio.wait_for(api_server.create_video_sync(raw_request=raw, ctx=ctx), 3)
+    await asyncio.wait_for(video_router.create_video_sync(raw_request=raw, ctx=ctx), 3)
     await asyncio.wait_for(cleaned.wait(), 3)
     assert cancelled.is_set()
 
@@ -5364,6 +5367,7 @@ def test_ttl_expiration_removes_the_latents_of_expired_videos(
     _serve_latent_directory(handler._engine_client, latents)
     storage = LocalStorageTTLManager(storage_path=str(tmp_path / "ttl"), ttl_seconds=60, sweep_interval_seconds=3600)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_router, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
 
     async def start_storage():
@@ -5409,6 +5413,7 @@ def test_ttl_expiration_that_cannot_remove_the_latents_keeps_the_job_for_a_delet
     _serve_latent_directory(handler._engine_client, latents)
     storage = LocalStorageTTLManager(storage_path=str(tmp_path / "ttl"), ttl_seconds=60, sweep_interval_seconds=3600)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_router, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
 
     async def start_storage():
@@ -6385,7 +6390,7 @@ def test_h3_inpaint_timeout_releases_uploads(test_client, mocker, monkeypatch):
             raise
 
     mocker.patch.object(OmniOpenAIServingVideo, "generate_video_bytes", side_effect=block)
-    monkeypatch.setattr(api_server, "VIDEO_SYNC_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(video_router, "VIDEO_SYNC_TIMEOUT_S", 0.01)
     response = test_client.post(
         "/v1/videos/sync",
         data={"prompt": "Timeout.", "control_type": "inpaint"},
@@ -6562,8 +6567,8 @@ async def test_repeated_video_delete_allows_pending_cleanup_to_finish(monkeypatc
             cleaned.set()
             raise
 
-    monkeypatch.setattr(api_server, "VIDEO_ABORT_TIMEOUT_S", 0.01)
-    monkeypatch.setattr(api_server, "VIDEO_DELETE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(video_router, "VIDEO_ABORT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(video_router, "VIDEO_DELETE_TIMEOUT_S", 0.01)
     job = VideoResponse(model="test-model", prompt="Slow cleanup", status=VideoGenerationStatus.IN_PROGRESS)
     await stores.JOB_STORE.upsert(job.id, job)
     task = asyncio.create_task(work())
@@ -6574,7 +6579,7 @@ async def test_repeated_video_delete_allows_pending_cleanup_to_finish(monkeypatc
         # A timed-out DELETE can be retried while output cleanup is still running.
         for _ in range(2):
             with pytest.raises(HTTPException) as pending:
-                await api_server.delete_video(job.id, request)
+                await video_router.delete_video(job.id, request)
             assert pending.value.status_code == 409
             assert cleanup_started.is_set()
             assert not task.done()
@@ -6582,7 +6587,7 @@ async def test_repeated_video_delete_allows_pending_cleanup_to_finish(monkeypatc
         with pytest.raises(asyncio.CancelledError):
             await task
         assert cleaned.is_set()
-        assert (await api_server.delete_video(job.id, request)).deleted
+        assert (await video_router.delete_video(job.id, request)).deleted
     finally:
         release_cleanup.set()
         if not task.done():

@@ -18,6 +18,7 @@ from vllm.sampling_params import SamplingParams
 
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import api_server, generation_jobs, stores
+from vllm_omni.entrypoints.openai.images import api_router as image_router
 from vllm_omni.entrypoints.openai.images import jobs as image_jobs
 from vllm_omni.entrypoints.openai.protocol.jobs import ImageJobResponse
 from vllm_omni.entrypoints.openai.protocol.videos import VideoResponse
@@ -28,7 +29,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
-_generate_images = api_server._generate_images
+_generate_images = image_router._generate_images
 
 
 @pytest.fixture
@@ -48,21 +49,12 @@ def client(tmp_path, monkeypatch):
     app.state.stage_configs = [SimpleNamespace(stage_type="diffusion")]
     app.state.args = SimpleNamespace(max_generated_image_size=1024 * 1024)
     app.state.openai_serving_models = SimpleNamespace(base_model_paths=[SimpleNamespace(name="test")])
-    monkeypatch.setattr(
-        api_server,
-        "_get_engine_and_model",
-        lambda request: (
-            request.app.state.engine_client,
-            "test",
-            request.app.state.stage_configs,
-        ),
-    )
 
     async def images(request, raw_request, context):
         await asyncio.sleep(0.01)
         await context.mark_started()
-        return api_server._image_json_response(
-            api_server._build_image_generation_response(
+        return image_router._image_json_response(
+            image_router._build_image_generation_response(
                 images=[Image.new("RGB", (8, 8))] * request.n,
                 request=request,
                 stage_durations=None,
@@ -70,7 +62,7 @@ def client(tmp_path, monkeypatch):
             )
         )
 
-    monkeypatch.setattr(api_server, "_generate_images", images)
+    monkeypatch.setattr(image_router, "_generate_images", images)
     with TestClient(app) as test_client:
         yield test_client
 
@@ -177,7 +169,7 @@ def test_generation_failure_returns_job_record(client, monkeypatch):
     async def failed(*args):
         raise HTTPException(400, "Invalid model parameters")
 
-    monkeypatch.setattr(api_server, "_generate_images", failed)
+    monkeypatch.setattr(image_router, "_generate_images", failed)
     base = "/v1/images"
     submitted = client.post(base, json={"prompt": "robot"})
     job_id = submitted.json()["id"]
@@ -209,14 +201,14 @@ def test_delete_running_image_aborts_generation(client, image_engine, status):
     path = f"/v1/images/{job_id}"
     assert client.get(path).json()["status"] == status
     assert client.delete(path).json() == {"id": job_id, "object": "image.deleted", "deleted": True}
-    client.app.state.engine_client.abort.assert_awaited_once_with(job_id, timeout=api_server.VIDEO_ABORT_TIMEOUT_S)
+    client.app.state.engine_client.abort.assert_awaited_once_with(job_id, timeout=image_router.ABORT_TIMEOUT_S)
     assert cancelled.is_set()
     assert client.get(path).status_code == 404
 
 
 @pytest.fixture(params=["single", "multistage"])
 def image_engine(client, monkeypatch, request):
-    monkeypatch.setattr(api_server, "_generate_images", _generate_images)
+    monkeypatch.setattr(image_router, "_generate_images", _generate_images)
     engine = Mock(spec=AsyncOmni, get_tokenizer=None, od_config=None)
     client.app.state.engine_client = engine
     engine.stage_configs = client.app.state.stage_configs
@@ -275,7 +267,7 @@ def test_image_job_without_result_fails(client, image_engine, outcome):
 
 
 def test_synchronous_image_entrypoint_keeps_file_response(client, monkeypatch):
-    monkeypatch.setattr(api_server, "_generate_images", _generate_images)
+    monkeypatch.setattr(image_router, "_generate_images", _generate_images)
     engine = client.app.state.engine_client
     engine.default_sampling_params_list = [OmniDiffusionSamplingParams(generator_device="cpu")]
 
