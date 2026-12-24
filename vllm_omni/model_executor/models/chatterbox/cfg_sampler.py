@@ -103,7 +103,7 @@ class ChatterboxCFGSampler:
         return guided, row_pairs
 
 
-class ChatterboxMRv2Sampler(OmniSampler):
+class ChatterboxSampler(OmniSampler):
     """Keep sampled tokens and owned metadata; S3Gen consumes no T3 hidden states."""
 
     def sample_step(self, hidden_states, input_batch, req_states, grammar_output, standard_sample):
@@ -113,8 +113,8 @@ class ChatterboxMRv2Sampler(OmniSampler):
         return replace(output, include_hidden_states=False, owns_multimodal_outputs=True)
 
 
-class ChatterboxMRv2CFGSampler(ChatterboxMRv2Sampler):
-    """MRv2 adapter with upstream request lifecycle and logits processing."""
+class ChatterboxCFGSamplerAdapter(ChatterboxSampler):
+    """Apply guidance through the runner sampler and its request lifecycle."""
 
     def __init__(self, base_sampler: GpuSampler, pairs: CFGPairRegistry):
         super().__init__(base_sampler)

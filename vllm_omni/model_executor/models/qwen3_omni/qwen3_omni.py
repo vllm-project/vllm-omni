@@ -74,7 +74,7 @@ from vllm_omni.model_executor.models.qwen3_omni.speculative_payload import (
     prepare_speculative_payload,
 )
 from vllm_omni.model_executor.models.qwen3_omni.talker_rows import talker_placeholder_token_ids
-from vllm_omni.model_executor.models.qwen3_omni.talker_sampler import mrv2_talker_sampler
+from vllm_omni.model_executor.models.qwen3_omni.talker_sampler import create_talker_sampler
 from vllm_omni.model_executor.models.qwen3_omni.tool_speech import spoken_span_end
 from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights, safe_tensor_reshape
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp, ramp_decode_windows
@@ -433,7 +433,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             self.mtp_fused_seeded_uniforms = (
                 self._get_codec_connector_extra().get("code_predictor_fused_seeded_uniforms") is True
             )
-            self.create_custom_sampler = mrv2_talker_sampler
+            self.create_custom_sampler = create_talker_sampler
             self.mtp_sample_steps = max(0, int(talker_config.code_predictor_config.num_code_groups) - 1)
             self.mtp_sample_vocab_size = self._codec_codebook_size
             self.talker_mtp_accepts_per_row_generators = True

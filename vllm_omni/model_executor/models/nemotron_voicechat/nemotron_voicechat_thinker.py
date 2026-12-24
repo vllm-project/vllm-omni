@@ -57,7 +57,7 @@ from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid
 from vllm.model_executor.models.utils import init_vllm_registered_model, maybe_prefix
 from vllm.v1.outputs import SamplerOutput
 from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
-from vllm.v1.worker.gpu.sample.output import SamplerOutput as MRv2SamplerOutput
+from vllm.v1.worker.gpu.sample.output import SamplerOutput as GPUSamplerOutput
 
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
 from vllm_omni.model_executor.models.nemotron_voicechat.duplex.input import decode_pcm_f32le
@@ -245,7 +245,7 @@ class _NemotronDuplexSampler(OmniSampler):
         super().__init__(sampler)
         self.model = model
 
-    def __call__(self, logits: torch.Tensor, input_batch: Any) -> MRv2SamplerOutput:
+    def __call__(self, logits: torch.Tensor, input_batch: Any) -> GPUSamplerOutput:
         rows = tuple(
             DuplexSamplingRow(i, request_id, None, None, None, None)
             for i, request_id in enumerate(input_batch.req_ids)
@@ -264,7 +264,7 @@ class _NemotronDuplexSampler(OmniSampler):
             input_batch.idx_mapping,
             self.req_states.prefill_len.gpu,
         )
-        return MRv2SamplerOutput(
+        return GPUSamplerOutput(
             sampled_token_ids=output.sampled_token_ids.long(),
             logprobs_tensors=output.logprobs_tensors,
             num_nans=None,
@@ -407,7 +407,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         # request_id -> per-request state (audio frames, prefill embeds, counters).
         self._sessions: dict[str, dict[str, Any]] = {}
         # postprocess() owns feedback until the MRv2 duplex sampler is registered.
-        self._mrv2_duplex_sampling = False
+        self._duplex_sampling = False
         self._duplex_sampling_rows: dict[int, str] = {}
         self._duplex_previous_text_tokens: dict[str, int] = {}
         self._nvc_function_sampling_tokens: torch.Tensor | None = None
@@ -580,7 +580,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
     def create_custom_sampler(self, sampler: Any) -> tuple[Any, None] | None:
         if getattr(self.vllm_config.model_config, "session_mode", "turn") != "duplex":
             return None
-        self._mrv2_duplex_sampling = True
+        self._duplex_sampling = True
         return _NemotronDuplexSampler(sampler, self), None
 
     def prepare_duplex_sampling(
@@ -637,7 +637,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
                     active = True
                 elif function_token == int(session["nvc_function_eotc_id"]):
                     active = False
-            if forced and getattr(self, "_mrv2_duplex_sampling", False):
+            if forced and getattr(self, "_duplex_sampling", False):
                 queue = session["forced_function_tokens"]
                 if not queue or queue[0] != session["forced_function_token"]:
                     raise RuntimeError("Nemotron VoiceChat forced function-token queue lost alignment")
@@ -650,7 +650,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
             session["function_call_active"] = active
             # PAD must also reach the next frame's text fusion, not just the wire.
             self._duplex_previous_text_tokens[request_id] = int(sampled[row_idx].item())
-            if getattr(self, "_mrv2_duplex_sampling", False) and function_tokens is not None:
+            if getattr(self, "_duplex_sampling", False) and function_tokens is not None:
                 # V2 postprocess precedes sampling. Commit both feedback
                 # channels here, after this frame's function/text decision.
                 function_token = function_tokens[row_idx]
@@ -1289,11 +1289,7 @@ class NemotronVoiceChatThinkerForConditionalGeneration(nn.Module, HasInnerState,
         if request_id is None:
             request_id = kwargs.get("req_id")
         session = self._sessions.get(request_id) if isinstance(request_id, str) else None
-        if (
-            getattr(self, "_mrv2_duplex_sampling", False)
-            and session is not None
-            and "sampling_frame_eligible" in session
-        ):
+        if getattr(self, "_duplex_sampling", False) and session is not None and "sampling_frame_eligible" in session:
             # The registered sampler owns duplex feedback, including discarded
             # prefill rows. Offline requests retain the ordinary hook below.
             return {}

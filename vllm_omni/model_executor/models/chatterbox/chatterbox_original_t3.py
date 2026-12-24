@@ -10,7 +10,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.models.llama import LlamaModel
 from vllm.sampling_params import SamplingParams
 
-from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxMRv2CFGSampler
+from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxCFGSamplerAdapter
 from vllm_omni.model_executor.models.chatterbox.chatterbox_t3 import ChatterboxT3ForConditionalGeneration
 from vllm_omni.model_executor.models.chatterbox.original_heads import (
     ORIGINAL_SPEECH_POSITIONS,
@@ -128,7 +128,7 @@ class ChatterboxOriginalT3(ChatterboxT3ForConditionalGeneration):
         return self.heads.speech_head(hidden_states)
 
     def create_custom_sampler(self, sampler):
-        return ChatterboxMRv2CFGSampler(sampler, self.cfg_pairs), None
+        return ChatterboxCFGSamplerAdapter(sampler, self.cfg_pairs), None
 
     def on_requests_finished(self, req_ids: set[str]) -> None:
         for req_id in req_ids:

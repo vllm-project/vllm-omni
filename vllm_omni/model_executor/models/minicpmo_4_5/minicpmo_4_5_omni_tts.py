@@ -33,7 +33,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext, LogitsProcessor
-from vllm.v1.worker.gpu.sample.output import SamplerOutput as Mrv2SamplerOutput
+from vllm.v1.worker.gpu.sample.output import SamplerOutput as GPUSamplerOutput
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
@@ -789,7 +789,7 @@ def _apply_codec_window_penalty_gpu(
 
 
 class _CodecWindowPenaltiesState(LogitsProcessor):
-    """MRv2 sampler penalties for the MiniCPM-o Talker.
+    """Codec sampling penalties for the MiniCPM-o Talker.
 
     Replaces the sampler's presence-based repetition penalty (whole prompt and
     output) with MiniCPMTTS's frequency penalty over the last 16 codes, scored
@@ -797,7 +797,7 @@ class _CodecWindowPenaltiesState(LogitsProcessor):
     still go through the upstream state, which keeps the output bin counts.
 
     The MRv2 sampler runs the processors in ``sampler.logits_processors``, so
-    ``_install_mrv2_talker_sampler`` puts this state in the stock penalty
+    ``_install_talker_sampler`` puts this state in the stock penalty
     state's slot of that pipeline.
     """
 
@@ -872,13 +872,13 @@ class _CodecWindowPenaltiesState(LogitsProcessor):
         return self.base.apply(logits, ctx)
 
 
-def _install_mrv2_talker_sampler(sampler: Any, talker: MiniCPMO45OmniTTSForConditionalGeneration) -> Any:
-    """Wrap the runner's MRv2 sampler with codec penalties and EOS control.
+def _install_talker_sampler(sampler: Any, talker: MiniCPMO45OmniTTSForConditionalGeneration) -> Any:
+    """Wrap the runner's sampler with codec penalties and EOS control.
 
     The upstream sampler applies ``min_tokens`` (codec EOS is a stage stop
     token), temperature and top-k/top-p. The wrapper keeps that logit pipeline
     and uses per-request Torch exponential draws to preserve the model's seeded
-    codec sequence. Rows the model terminates (``_mrv2_forced_eos``) are
+    codec sequence. Rows the model terminates (``_forced_eos``) are
     overwritten with codec EOS after sampling.
     """
 
@@ -892,12 +892,12 @@ def _install_mrv2_talker_sampler(sampler: Any, talker: MiniCPMO45OmniTTSForCondi
     # ``penalties_state`` is still read by the runner for output bin counts.
     processors[slot] = window
     sampler.penalties_state = window
-    talker._mrv2_penalty_state = window
-    talker._mrv2_empty_speech = torch.zeros(
+    talker._codec_penalty_state = window
+    talker._empty_speech = torch.zeros(
         int(sampler.req_states.max_num_reqs), dtype=torch.bool, device=sampler.req_states.device
     )
     # Per request slot: silent and quiet codes in a row of the current condition.
-    talker._mrv2_code_runs = torch.zeros(
+    talker._code_runs = torch.zeros(
         (int(sampler.req_states.max_num_reqs), 2), dtype=torch.long, device=sampler.req_states.device
     )
     talker._codec_classes(sampler.req_states.device)
@@ -906,8 +906,8 @@ def _install_mrv2_talker_sampler(sampler: Any, talker: MiniCPMO45OmniTTSForCondi
         "EOS control, and the per-request seeded exponential draw",
         _CODEC_PENALTY_WINDOW,
     )
-    talker._mrv2_sampler = MiniCPMO45TalkerSampler(sampler, talker)
-    return talker._mrv2_sampler
+    talker._talker_sampler = MiniCPMO45TalkerSampler(sampler, talker)
+    return talker._talker_sampler
 
 
 class MiniCPMO45TalkerSampler(OmniSampler):
@@ -1061,7 +1061,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
         active_mask = torch.tensor(active, dtype=torch.bool, device=sampled.device)
         return rows, active_mask
 
-    def _sample_kstep_controls(self, logits: torch.Tensor, input_batch: InputBatch) -> Mrv2SamplerOutput:
+    def _sample_kstep_controls(self, logits: torch.Tensor, input_batch: InputBatch) -> GPUSamplerOutput:
         width = int(self.talker._k_step_frames)
         starts = input_batch.cu_num_logits[:-1].long()
         lengths = input_batch.cu_num_logits[1:] - input_batch.cu_num_logits[:-1]
@@ -1081,7 +1081,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             self.req_states.prefill_len.gpu,
         )
         packed = packed.masked_fill(positions[None, :] >= num_sampled[:, None], -1)
-        return Mrv2SamplerOutput(
+        return GPUSamplerOutput(
             sampled_token_ids=packed.to(torch.int32),
             logprobs_tensors=None,
             num_nans=None,
@@ -1095,16 +1095,16 @@ class MiniCPMO45TalkerSampler(OmniSampler):
         if logits.shape[-1] <= 2:
             # K-step already sampled the codecs. Only pack the control rows.
             sampled, num_sampled, num_rejected = self._control_rows_output(logits.argmax(dim=-1), input_batch)
-            return Mrv2SamplerOutput(
+            return GPUSamplerOutput(
                 sampled_token_ids=sampled,
                 logprobs_tensors=None,
                 num_nans=None,
                 num_sampled=num_sampled,
                 num_rejected=num_rejected,
             )
-        forced = self.talker.take_mrv2_forced_eos(input_batch, self.req_states, logits.shape[0])
-        masked = getattr(self.talker, "_mrv2_masked_eos", None)
-        self.talker._mrv2_masked_eos = None
+        forced = self.talker.take_forced_eos(input_batch, self.req_states, logits.shape[0])
+        masked = getattr(self.talker, "_masked_eos", None)
+        self.talker._masked_eos = None
         if masked is not None and masked.shape[0] == logits.shape[0]:
             logits[:, int(self.talker._codec_eos_id)].masked_fill_(masked, float("-inf"))
         output = self._sample_seeded(logits, input_batch)
@@ -1203,9 +1203,9 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             "num_sampled": num_sampled,
             "num_rejected": num_rejected,
         }
-        if "sampling_mask_tensors" in getattr(Mrv2SamplerOutput, "__dataclass_fields__", {}):
+        if "sampling_mask_tensors" in getattr(GPUSamplerOutput, "__dataclass_fields__", {}):
             output_kwargs["sampling_mask_tensors"] = None
-        return Mrv2SamplerOutput(**output_kwargs)
+        return GPUSamplerOutput(**output_kwargs)
 
 
 class _ForcedEosSampling:
@@ -1287,7 +1287,7 @@ class MiniCPMO45TalkerRejectionSampler(RejectionSampler):
         # DSpark e2e asserts on this exact message.
         logger.debug_once("MiniCPM-o 4.5 Talker is verifying draft codes")
         num_logits = logits.shape[0]
-        forced = self.talker.take_mrv2_forced_eos(input_batch, self.sampler.req_states, num_logits)
+        forced = self.talker.take_forced_eos(input_batch, self.sampler.req_states, num_logits)
         table = self.sampler.forced
         table.zero_()
         if forced is not None:
@@ -1449,16 +1449,16 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # Model Runner V2 keeps the sampled id, codec history and EOS state on
         # the GPU (see make_omni_output_from_batch and create_custom_sampler).
         # Per request slot: the Thinker handed over an empty condition.
-        self._mrv2_empty_speech: torch.Tensor | None = None
+        self._empty_speech: torch.Tensor | None = None
         # Rows the sampler must force to codec EOS, computed with this step's output.
-        self._mrv2_forced_eos: torch.Tensor | None = None
-        self._mrv2_masked_eos: torch.Tensor | None = None
-        # Per request slot: silent and quiet codes in a row (see _install_mrv2_talker_sampler).
-        self._mrv2_code_runs: torch.Tensor | None = None
-        self._mrv2_sampler: MiniCPMO45TalkerSampler | None = None
+        self._forced_eos: torch.Tensor | None = None
+        self._masked_eos: torch.Tensor | None = None
+        # Per request slot: silent and quiet codes in a row (see _install_talker_sampler).
+        self._code_runs: torch.Tensor | None = None
+        self._talker_sampler: MiniCPMO45TalkerSampler | None = None
         # Per codec id ``_CODEC_CLASS_*`` bits on the device (see _codec_classes).
         self._codec_class_table: torch.Tensor | None = None
-        self._mrv2_decode_rows_logged = False
+        self._decode_rows_logged = False
 
     @classmethod
     def _parse_k_step_frames(cls, vllm_config: Any = None) -> int:
@@ -2016,7 +2016,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         empty = input_embeds.new_empty((num_rows, 0))
         updates: list[dict[str, Any]] = [{} for _ in range(num_rows)]
         if int(getattr(self, "_k_step_frames", 0) or 0) <= 1:
-            # Single-frame MRv2: the runner already embedded last_sampled_tokens.
+            # Single-frame decode: the runner already embedded last_sampled_tokens.
             return input_ids, input_embeds, empty, empty, updates
 
         weight = self.emb_code[0].weight
@@ -2080,14 +2080,14 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         return True
 
     def create_custom_sampler(self, sampler: Any) -> tuple[Any, Any]:
-        talker_sampler = _install_mrv2_talker_sampler(sampler, self)
+        talker_sampler = _install_talker_sampler(sampler, self)
         spec_config = getattr(self.vllm_config, "speculative_config", None)
         if spec_config is None:
             return talker_sampler, None
-        if self._mrv2_turn_drafts():
+        if self._can_verify_turn_drafts():
             return talker_sampler, MiniCPMO45TalkerRejectionSampler(sampler, spec_config, self)
         if self._k_step_frames > 0:
-            if self._mrv2_duplex_session() or current_omni_platform.is_cuda() or current_omni_platform.is_npu():
+            if self._is_duplex_session() or current_omni_platform.is_cuda() or current_omni_platform.is_npu():
                 return talker_sampler, None
             raise NotImplementedError(
                 "MiniCPM-o 4.5 Talker K-step frames in turn sessions require CUDA or Ascend; "
@@ -2101,17 +2101,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             "duplex sessions without the K-step frame loop"
         )
 
-    def _mrv2_duplex_session(self) -> bool:
+    def _is_duplex_session(self) -> bool:
         return getattr(self.vllm_config.model_config, "session_mode", "turn") == "duplex"
 
-    def _mrv2_turn_drafts(self) -> bool:
+    def _can_verify_turn_drafts(self) -> bool:
         """Whether this Talker can verify draft codes: turn sessions without the K-step loop.
 
         ``session_mode`` is the stage model config's (set from the deploy for
         every stage), the same field the MiniCPM-o model picks its duplex path
         from.
         """
-        return not self._mrv2_duplex_session() and self._k_step_frames == 0
+        return not self._is_duplex_session() and self._k_step_frames == 0
 
     def get_language_model(self) -> Any:
         """The Talker's codec table, where drafter loading looks for a target's embedding.
@@ -2133,7 +2133,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         # Draft codes are verified per row for turn sessions only; the native
         # duplex chunk budget and turn-end drain advance one code per step.
-        if not self._mrv2_turn_drafts():
+        if not self._can_verify_turn_drafts():
             raise NotImplementedError(
                 "MiniCPM-o 4.5 Talker drafters that read its hidden layers (DSpark) need "
                 "turn sessions with the native Talker runner"
@@ -2163,9 +2163,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             return model_outputs
         hidden = model_outputs
         _flush_cuda_kstep_host_pending(self)
-        empty_speech = self._mrv2_empty_speech
+        empty_speech = self._empty_speech
         if empty_speech is None:
-            raise RuntimeError("MiniCPM-o Talker MRv2 output requires its MRv2 sampler (create_custom_sampler)")
+            raise RuntimeError("MiniCPM-o Talker batch output requires its codec sampler (create_custom_sampler)")
         num_reqs = int(input_batch.num_reqs)
         device = hidden.device
         if input_batch.has_prefill:
@@ -2181,7 +2181,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 histories.append(list(state.get("recent_codes", [])) if isinstance(state, dict) else [])
                 slots.append(int(input_batch.idx_mapping_np[row]))
             if slots:
-                penalties = getattr(self, "_mrv2_penalty_state", None)
+                penalties = getattr(self, "_codec_penalty_state", None)
                 if penalties is not None:
                     penalties.set_history_prefix(slots, histories)
                 empty_speech.index_copy_(
@@ -2225,8 +2225,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         remaining = int(self._tts_config.max_position_embeddings) - prompt_len
         if not native_duplex_batch and not live_batch:
             limit = torch.clamp(remaining, min=1, max=_OFFLINE_CODEC_MAX_NEW_TOKENS) - 1
-            self._mrv2_forced_eos = empty | eos_input | (step >= limit)
-            self._mrv2_masked_eos = None
+            self._forced_eos = empty | eos_input | (step >= limit)
+            self._masked_eos = None
         else:
             if num_rows != num_reqs:
                 raise NotImplementedError("MiniCPM-o duplex/Live Talker does not verify draft codes")
@@ -2267,7 +2267,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     if input_batch.has_prefill
                     else None
                 )
-                silent_run, quiet_run = self._mrv2_trailing_code_runs(
+                silent_run, quiet_run = self._update_slot_code_runs(
                     slot_ids,
                     last_ids,
                     valid,
@@ -2279,13 +2279,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 until_silent = drain == _DRAIN_UNTIL_SILENT
                 forced = forced | (until_silent & (quiet_run >= _TURN_END_QUIET_STOP_FRAMES))
                 masked = masked | (until_silent & (silent_run < _TURN_END_SILENT_FRAMES))
-            self._mrv2_forced_eos = forced
-            self._mrv2_masked_eos = ~forced & masked
+            self._forced_eos = forced
+            self._masked_eos = ~forced & masked
         frame_valid = torch.zeros(num_tokens, dtype=torch.bool, device=device)
         frame_valid.index_copy_(0, last_rows, valid)
-        if not self._mrv2_decode_rows_logged and not input_batch.has_prefill:
-            self._mrv2_decode_rows_logged = True
-            logger.info("MiniCPM-o Talker: MRv2 device-side codec output active (no host read of sampled ids)")
+        if not self._decode_rows_logged and not input_batch.has_prefill:
+            self._decode_rows_logged = True
+            logger.info("MiniCPM-o Talker: device-side codec output active (no host read of sampled ids)")
 
         meta_outputs: dict[str, Any] = {
             "codec_frame_valid": frame_valid,
@@ -2320,7 +2320,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             table = self._codec_class_table = index_to_device(classes, device, dtype=torch.int8)
         return table
 
-    def _mrv2_trailing_code_runs(
+    def _update_slot_code_runs(
         self,
         slot_ids: torch.Tensor,
         last_ids: torch.Tensor,
@@ -2341,10 +2341,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         position ``seq_lens``. Runs are rebuilt up to the quiet-stop length, which
         is all the stop rule reads.
         """
-        assert self._mrv2_code_runs is not None
+        assert self._code_runs is not None
         table = self._codec_classes(last_ids.device)
         hits = self._codec_class_hits(table, last_ids) & valid[:, None]
-        runs = self._mrv2_code_runs.index_select(0, slot_ids)
+        runs = self._code_runs.index_select(0, slot_ids)
         runs = torch.where(hits, runs + 1, torch.zeros_like(runs))
         if prefilling is not None:
             assert token_ids is not None and seq_lens is not None and prompt_len is not None
@@ -2354,7 +2354,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             history_hits = self._codec_class_hits(table, history) & (positions >= prompt_len[:, None])[..., None]
             rebuilt = history_hits.flip(1).long().cumprod(1).sum(1)
             runs = torch.where(prefilling[:, None], rebuilt, runs)
-        self._mrv2_code_runs.index_copy_(0, slot_ids, runs)
+        self._code_runs.index_copy_(0, slot_ids, runs)
         return runs[:, 0], runs[:, 1]
 
     @staticmethod
@@ -2363,9 +2363,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         classes = table.index_select(0, ids.long().clamp(0, table.shape[0] - 1).flatten()).view(ids.shape).long()
         return torch.stack([(classes & _CODEC_CLASS_SILENT) != 0, (classes & _CODEC_CLASS_QUIET) != 0], dim=-1)
 
-    def take_mrv2_forced_eos(self, input_batch: Any, req_states: Any, num_rows: int) -> torch.Tensor | None:
+    def take_forced_eos(self, input_batch: Any, req_states: Any, num_rows: int) -> torch.Tensor | None:
         """This step's forced-EOS rows, once; ``None`` outside a model step (warmup)."""
-        forced, self._mrv2_forced_eos = self._mrv2_forced_eos, None
+        forced, self._forced_eos = self._forced_eos, None
         if forced is None or int(forced.shape[0]) != int(num_rows):
             return None
         return forced
@@ -3488,7 +3488,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     # the engine-side list stays untouched.
                     stop_ids = [token_id for token_id in stop_ids if token_id not in _SCHEDULER_CONTROL_STOP_IDS]
             else:
-                # Native MRv2 defaults can omit codec EOS. Use the model EOS.
+                # Runner defaults can omit codec EOS. Use the model EOS.
                 _eos_id = getattr(self, "_codec_eos_id", None)
                 stop_ids = [int(_eos_id)] if _eos_id is not None else []
             if stop_ids:
@@ -4012,7 +4012,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         self._deferred_cleanup_ids.update(str(req_id) for req_id in finished_req_ids)
         # Not deferred: the runner frees the slots right after this hook, and a
         # request id resubmitted in the same step must start a fresh generator.
-        sampler = getattr(self, "_mrv2_sampler", None)
+        sampler = getattr(self, "_talker_sampler", None)
         if sampler is not None:
             sampler.forget_requests(finished_req_ids)
         if current_omni_platform.is_npu():

@@ -429,7 +429,7 @@ def test_mrv2_thinker_custom_sampler_and_lifecycle(mocker):
     base_sampler = mocker.MagicMock()
     sampler, _ = model.create_custom_sampler(base_sampler)
     assert isinstance(sampler, MiniCPMO45DuplexSampler)
-    assert model._mrv2_duplex_sampler is sampler
+    assert model._duplex_sampler is sampler
 
     state_mock = mocker.MagicMock(spec=OmniModelState)
     state_mock.model = model
@@ -443,10 +443,10 @@ def test_mrv2_thinker_custom_sampler_and_lifecycle(mocker):
         req_id="req-1",
         duplex={"data_plane": True, "session_id": "s1", "epoch": 0, "seq": 1},
     )
-    assert "req-1" in model._mrv2_sampling_infos
+    assert "req-1" in model._duplex_sampling_infos
 
     model.on_requests_finished({"req-1"})
-    assert "req-1" not in model._mrv2_sampling_infos
+    assert "req-1" not in model._duplex_sampling_infos
 
 
 def test_mrv2_cancel_before_first_prefill_completes_frees_session(mocker):

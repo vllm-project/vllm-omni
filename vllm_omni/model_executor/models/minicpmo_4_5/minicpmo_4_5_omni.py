@@ -261,7 +261,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             else:
                 logger.info("MiniCPM-o Thinker duplex preparation disabled by the resolved deployment")
         # Turn-mode Thinker outputs (latent, token ids and positions) are all
-        # token-aligned, so MRv2 can restore them together on prefix hits.
+        # token-aligned, so the runner can restore them together on prefix hits.
         # Duplex uses a mutable KV window; Talker owns sampled codec outputs.
         # Opt in only when the construction path explicitly identifies turn mode.
         # The output cache refuses speculative decoding, so with a draft the
@@ -403,7 +403,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         self.omni_pooler_payload_include_hidden = self._emits_downstream_latent
 
         if self.model_stage == "llm" and is_duplex:
-            # Only the duplex Thinker exposes the MRv2 batch-preprocess hook.
+            # Only the duplex Thinker exposes the batched prefill hook.
             self.prepare_prefill_batch = self._prepare_prefill_batch
 
         if self.model_stage == "llm" and getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
@@ -658,9 +658,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if self.model_stage == "llm":
             req_id = kwargs.get("req_id")
             if req_id is not None:
-                if not hasattr(self, "_mrv2_sampling_infos"):
-                    self._mrv2_sampling_infos = {}
-                self._mrv2_sampling_infos[str(req_id)] = kwargs
+                if not hasattr(self, "_duplex_sampling_infos"):
+                    self._duplex_sampling_infos = {}
+                self._duplex_sampling_infos[str(req_id)] = kwargs
         if isinstance(kwargs.get(LIVE_AUDIO_KEY), dict):
             # /v1/live/sessions: streaming-encoded unit audio (live/encoder.py).
             embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
@@ -951,9 +951,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             helper.stage_prefill_batch(staged)
 
     def _prepare_prefill_batch(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
-        """MRv2 ``prepare_prefill_batch`` hook (prefill rows only): ``preprocess_batch``'s cross-session batching.
+        """Prepare duplex prefill rows across sessions.
 
-        Without it MRv2 builds every duplex append in ``preprocess`` one session
+        Without this hook the runner builds each append in ``preprocess`` one session
         at a time: one batch-1 streaming-encoder pass per unit and no shared
         vision-tower call for camera frames.
         """
@@ -1278,7 +1278,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
 
     @property
     def mm_outputs_fresh_per_step(self) -> bool:
-        """MRv2 Talker outputs are allocated per step by ``make_omni_output_from_batch``."""
+        """Talker outputs are allocated per step by ``make_omni_output_from_batch``."""
         return self.model_stage == "tts"
 
     def create_custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
@@ -1440,9 +1440,9 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             finished = set(finished_req_ids)
             completed_segments = {segment for segment in forced_segments if segment[0] in finished}
             forced_segments.difference_update(completed_segments)
-        mrv2_sampler = getattr(self, "_mrv2_duplex_sampler", None)
-        if mrv2_sampler is not None and hasattr(mrv2_sampler, "forget_requests"):
-            mrv2_sampler.forget_requests(finished_req_ids)
+        duplex_sampler = getattr(self, "_duplex_sampler", None)
+        if duplex_sampler is not None and hasattr(duplex_sampler, "forget_requests"):
+            duplex_sampler.forget_requests(finished_req_ids)
         live_states = getattr(self, "_live_encoder_states", None)
         if isinstance(live_states, dict):
             for request_id in finished_req_ids:

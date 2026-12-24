@@ -29,12 +29,12 @@ def _talker(max_reqs: int = 8, max_position_embeddings: int = 4096):
     talker._k_step_frames = 0
     talker._codec_eos_id = _EOS
     talker._tts_config = SimpleNamespace(max_position_embeddings=max_position_embeddings)
-    talker._mrv2_empty_speech = torch.zeros(max_reqs, dtype=torch.bool)
-    talker._mrv2_code_runs = torch.zeros((max_reqs, 2), dtype=torch.long)
+    talker._empty_speech = torch.zeros(max_reqs, dtype=torch.bool)
+    talker._code_runs = torch.zeros((max_reqs, 2), dtype=torch.long)
     talker._num_audio_tokens = _EOS + 1
     talker._codec_classes("cpu")
-    talker._mrv2_forced_eos = None
-    talker._mrv2_decode_rows_logged = False
+    talker._forced_eos = None
+    talker._decode_rows_logged = False
     return talker
 
 
@@ -121,9 +121,9 @@ def test_mrv2_output_emits_decode_input_codes_with_validity_and_forced_eos() -> 
     assert codes.shape == (padded, 1) and valid.shape == (padded,)
     assert codes[:, 0].tolist() == batch.input_ids.tolist()
     assert valid.tolist() == [False] * 5 + [True, False] + [False]
-    assert talker.take_mrv2_forced_eos(batch, None, 3).tolist() == [False, False, True]
+    assert talker.take_forced_eos(batch, None, 3).tolist() == [False, False, True]
     # Consumed once; a warmup sampler call sees nothing.
-    assert talker.take_mrv2_forced_eos(batch, None, 3) is None
+    assert talker.take_forced_eos(batch, None, 3) is None
 
 
 def test_mrv2_output_empty_condition_and_length_cap() -> None:
@@ -137,14 +137,14 @@ def test_mrv2_output_empty_condition_and_length_cap() -> None:
         req_states=_req_states(prompt_lens),
         model_intermediate_buffer=[{"audio_state": {"finished": True}}],
     )
-    assert talker.take_mrv2_forced_eos(batch, None, 1).tolist() == [True]
+    assert talker.take_forced_eos(batch, None, 1).tolist() == [True]
     # Its later decode rows stay forced and emit nothing, whatever the input id.
     batch, _ = _batch([dict(slot=3, prompt_len=6, computed=6, span=[42], prefill=False)])
     out = talker.make_omni_output_from_batch(
         torch.zeros((1, 4)), input_batch=batch, req_states=_req_states(prompt_lens), model_intermediate_buffer=[{}]
     )
     assert out.multimodal_outputs["meta"]["codec_frame_valid"].tolist() == [False]
-    assert talker.take_mrv2_forced_eos(batch, None, 1).tolist() == [True]
+    assert talker.take_forced_eos(batch, None, 1).tolist() == [True]
 
     # Offline cap: min(2048, context - prompt) samples, the last one EOS.
     limit = min(_OFFLINE_CODEC_MAX_NEW_TOKENS, 100) - 1
@@ -156,7 +156,7 @@ def test_mrv2_output_empty_condition_and_length_cap() -> None:
             torch.zeros((1, 4)), input_batch=batch, req_states=_req_states(prompt_lens), model_intermediate_buffer=[{}]
         )
         assert out.multimodal_outputs["meta"]["codec_frame_valid"].tolist() == [True]
-        assert talker.take_mrv2_forced_eos(batch, None, 1).tolist() == [forced]
+        assert talker.take_forced_eos(batch, None, 1).tolist() == [forced]
 
 
 @pytest.mark.parametrize("forced", [None, [False, True]])
@@ -167,7 +167,7 @@ def test_sampler_adapter_keeps_upstream_counts_and_only_forces_codec_eos(mocker,
     base = mocker.Mock(return_value=output)
     base.req_states = object()
     mask = None if forced is None else torch.tensor(forced)
-    talker = SimpleNamespace(_codec_eos_id=7, take_mrv2_forced_eos=mocker.Mock(return_value=mask))
+    talker = SimpleNamespace(_codec_eos_id=7, take_forced_eos=mocker.Mock(return_value=mask))
     sampler = MiniCPMO45TalkerSampler(base, talker)
     # Isolate EOS routing from the separately tested seeded codec draw.
     mocker.patch.object(sampler, "_sample_seeded", side_effect=base)
@@ -176,7 +176,7 @@ def test_sampler_adapter_keeps_upstream_counts_and_only_forces_codec_eos(mocker,
     assert output.sampled_token_ids.tolist() == [[2], [3 if forced is None else 7]]
     assert output.num_sampled.tolist() == [1, 0]
     base.assert_called_once_with(logits, batch)
-    talker.take_mrv2_forced_eos.assert_called_once_with(batch, base.req_states, 2)
+    talker.take_forced_eos.assert_called_once_with(batch, base.req_states, 2)
 
 
 @pytest.mark.parametrize("condition_seq", [9, None])
@@ -232,7 +232,7 @@ def test_mrv2_context_with_only_eos_slot_forces_eos_at_prefill():
         req_states=_req_states({2: 4}),
         model_intermediate_buffer=[{"audio_state": {"finished": False}}],
     )
-    assert talker.take_mrv2_forced_eos(batch, None, 1).tolist() == [True]
+    assert talker.take_forced_eos(batch, None, 1).tolist() == [True]
 
 
 @pytest.mark.parametrize(
@@ -339,8 +339,8 @@ def _turn_end_stop_rule(talker, *, slot: int, span: list[int], computed: int, pr
         req_states=_req_states({slot: 4}, token_ids={slot: history} if history else None),
         model_intermediate_buffer=[_TURN_END_BUFFER],
     )
-    forced, masked = talker._mrv2_forced_eos, talker._mrv2_masked_eos
-    talker._mrv2_forced_eos = talker._mrv2_masked_eos = None
+    forced, masked = talker._forced_eos, talker._masked_eos
+    talker._forced_eos = talker._masked_eos = None
     return bool(forced[0]), bool(masked[0])
 
 
@@ -377,9 +377,9 @@ def test_mrv2_turn_end_drain_new_condition_starts_from_zero():
     talker, silent = _talker(), _SILENT_CODEC_IDS[0]
     for step in (1, 2):
         _turn_end_stop_rule(talker, slot=2, span=[silent], computed=3 + step, prefill=False)
-    assert talker._mrv2_code_runs[2].tolist() == [2, 2]
+    assert talker._code_runs[2].tolist() == [2, 2]
     _turn_end_stop_rule(talker, slot=2, span=[0] * 4, computed=0, prefill=True, history=[0] * 4)
-    assert talker._mrv2_code_runs[2].tolist() == [0, 0]
+    assert talker._code_runs[2].tolist() == [0, 0]
     # One silent code of the new condition is not enough to stop.
     assert _turn_end_stop_rule(talker, slot=2, span=[silent], computed=4, prefill=False) == (False, True)
 
@@ -437,7 +437,7 @@ def test_codec_penalty_carries_previous_segment_through_reordered_slots(device, 
 
 def test_mrv2_prefill_seeds_codec_history_for_the_actual_slot(mocker):
     talker = _talker()
-    talker._mrv2_penalty_state = mocker.Mock()
+    talker._codec_penalty_state = mocker.Mock()
     batch, _ = _batch([dict(slot=3, prompt_len=2, computed=0, span=[0, 0], prefill=True)])
     talker.make_omni_output_from_batch(
         torch.zeros(2, 4),
@@ -445,7 +445,7 @@ def test_mrv2_prefill_seeds_codec_history_for_the_actual_slot(mocker):
         req_states=_req_states({3: 2}),
         model_intermediate_buffer=[{"audio_state": {"recent_codes": [5, 7, 5]}}],
     )
-    talker._mrv2_penalty_state.set_history_prefix.assert_called_once_with([3], [[5, 7, 5]])
+    talker._codec_penalty_state.set_history_prefix.assert_called_once_with([3], [[5, 7, 5]])
 
 
 def test_turn_decode_does_not_build_duplex_limit_tensors(monkeypatch):
@@ -463,7 +463,7 @@ def test_turn_decode_does_not_build_duplex_limit_tensors(monkeypatch):
         req_states=_req_states({0: 4}),
         model_intermediate_buffer=[{}],
     )
-    assert talker._mrv2_masked_eos is None
+    assert talker._masked_eos is None
 
 
 def _control_rows_sampler(expanded: list[int], seq_lens: list[int], prompt_lens: dict[int, int]):
@@ -537,7 +537,7 @@ def test_mrv2_output_marks_each_draft_row() -> None:
     assert out.multimodal_outputs["codes"]["audio"][:, 0].tolist() == batch.input_ids.tolist()
     valid = out.multimodal_outputs["meta"]["codec_frame_valid"]
     assert valid.tolist() == [True, True, False, False, True, True, True, True]
-    forced = talker.take_mrv2_forced_eos(batch, None, 8)
+    forced = talker.take_forced_eos(batch, None, 8)
     assert forced.tolist() == [False, False, True, True, False, False, True, True]
 
 
@@ -644,9 +644,7 @@ def test_draft_verification_forces_codec_eos_after_processing(mocker, with_draft
     )
     spec_config = _spec_config(1)
     forced = torch.tensor([False, True, True])
-    talker = SimpleNamespace(
-        _codec_eos_id=7, _mrv2_masked_eos=None, take_mrv2_forced_eos=mocker.Mock(return_value=forced)
-    )
+    talker = SimpleNamespace(_codec_eos_id=7, _masked_eos=None, take_forced_eos=mocker.Mock(return_value=forced))
     rejection = MiniCPMO45TalkerRejectionSampler(sampler, spec_config, talker)
     seen = {}
 
@@ -670,7 +668,7 @@ def test_draft_verification_forces_codec_eos_after_processing(mocker, with_draft
     draft_logits = DraftLogitsCache(4, 1, 8, dtype=torch.float32, fill=0.0, device="cpu") if with_draft_logits else None
     assert rejection(torch.zeros(3, 8), batch, draft_logits) == "verified"
     assert seen["draft_logits"] is draft_logits
-    talker.take_mrv2_forced_eos.assert_called_once_with(batch, sampler.req_states, 3)
+    talker.take_forced_eos.assert_called_once_with(batch, sampler.req_states, 3)
     processed = seen["processed"]
     # An unforced row keeps the processors' result; a forced row's target is codec EOS alone.
     assert torch.isinf(processed[0, 7]) and processed[0, :7].eq(0).all()
@@ -703,13 +701,13 @@ def test_draft_verification_at_forced_rows_with_the_rejection_kernels():
         model_intermediate_buffer=[{}, {"audio_state": {"finished": True}}],
     )
     valid = out.multimodal_outputs["meta"]["codec_frame_valid"]
-    assert talker._mrv2_forced_eos.tolist() == [False, True, True, True]
+    assert talker._forced_eos.tolist() == [False, True, True, True]
 
     dev = torch.device("cuda")
     for name, value in vars(batch).items():
         if isinstance(value, torch.Tensor) and name != "seq_lens_cpu_upper_bound":
             setattr(batch, name, value.to(dev))
-    talker._mrv2_forced_eos = talker._mrv2_forced_eos.to(dev)
+    talker._forced_eos = talker._forced_eos.to(dev)
     prefill_len = torch.zeros(8, dtype=torch.int32, device=dev)
     for slot, value in prompt_lens.items():
         prefill_len[slot] = value
@@ -761,7 +759,7 @@ def test_talker_verifies_drafts_with_its_codec_sampler(mocker, monkeypatch):
     talker._k_step_frames = 0
     talker._codec_eos_id = _EOS
     talker.vllm_config = SimpleNamespace(speculative_config=None)
-    mocker.patch.object(module, "_install_mrv2_talker_sampler", return_value="talker-sampler")
+    mocker.patch.object(module, "_install_talker_sampler", return_value="talker-sampler")
     sampler = SimpleNamespace(req_states=SimpleNamespace(device="cpu", max_num_reqs=4))
     assert talker.create_custom_sampler(sampler) == ("talker-sampler", None)
     spec_config = _spec_config(7)

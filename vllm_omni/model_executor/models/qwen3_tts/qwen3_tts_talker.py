@@ -359,9 +359,9 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         # the same req_id ordering that indexes sampling_metadata.
         self._req_x_vector_only: dict[str, bool | None] = {}
         self._batch_req_ids: list[str] = []
-        self._mrv2_silence_ban_mask: torch.Tensor | None = None
+        self._silence_ban_mask: torch.Tensor | None = None
         # MRV2's per-row sampled-frame counts while sampling_context is open.
-        self._mrv2_num_output_tokens: torch.Tensor | None = None
+        self._num_output_tokens: torch.Tensor | None = None
 
         # Keys that should stay on GPU in model_intermediate_buffer to avoid
         # CPU-to-GPU round-trips on every decode step.
@@ -518,17 +518,17 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         # the codec vocabulary mask even when the fused sampler is installed.
         logits = logits.masked_fill(self._codec_disallowed_mask, float("-inf"))
         # MRV2 sampling: an input stream samples no codec EOS before it has read its text END.
-        frames = getattr(self, "_mrv2_num_output_tokens", None)
+        frames = getattr(self, "_num_output_tokens", None)
         if frames is not None and self._text_end_gate:
             logits = self._text_end_gate.forbid_early_eos(logits, self._batch_req_ids, frames, self._codec_eos_token_id)
 
         # Suppress silence-region tokens for the first N decode frames (#4966). The
         # per-request decode step is the length of its generated-token history.
         ban_n = self._silence_ban_frames
-        if ban_n > 0 and sampling_metadata is None and self._mrv2_silence_ban_mask is not None:
-            if self._mrv2_silence_ban_mask.shape[0] != logits.shape[0]:
+        if ban_n > 0 and sampling_metadata is None and self._silence_ban_mask is not None:
+            if self._silence_ban_mask.shape[0] != logits.shape[0]:
                 raise ValueError("MRV2 silence-ban batch must match the sampled logits rows")
-            return logits.masked_fill(self._mrv2_silence_ban_mask & self._silence_mask, float("-inf"))
+            return logits.masked_fill(self._silence_ban_mask & self._silence_mask, float("-inf"))
         if ban_n > 0 and sampling_metadata is not None:
             output_token_ids = getattr(sampling_metadata, "output_token_ids", None)
             if output_token_ids is None or len(output_token_ids) != logits.shape[0]:
@@ -1433,20 +1433,20 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
     def sampling_context(self, *, req_ids: list[str], num_output_tokens: torch.Tensor) -> Iterator[None]:
         """Scope the silence gate and the input-stream EOS check to sampling, never prompt-logprob computation."""
         self.set_batch_req_ids(req_ids)
-        self._mrv2_silence_ban_mask = None
-        self._mrv2_num_output_tokens = num_output_tokens
+        self._silence_ban_mask = None
+        self._num_output_tokens = num_output_tokens
         if self._silence_ban_frames > 0:
             in_scope = torch.tensor(
                 [self._req_x_vector_only.get(req_id) is True for req_id in req_ids],
                 device=num_output_tokens.device,
                 dtype=torch.bool,
             )
-            self._mrv2_silence_ban_mask = (in_scope & (num_output_tokens < self._silence_ban_frames)).unsqueeze(1)
+            self._silence_ban_mask = (in_scope & (num_output_tokens < self._silence_ban_frames)).unsqueeze(1)
         try:
             yield
         finally:
-            self._mrv2_silence_ban_mask = None
-            self._mrv2_num_output_tokens = None
+            self._silence_ban_mask = None
+            self._num_output_tokens = None
 
     def set_batch_req_ids(self, req_ids: Sequence[str]) -> None:
         """Record the current batch's req_ids, in the order that indexes logits.

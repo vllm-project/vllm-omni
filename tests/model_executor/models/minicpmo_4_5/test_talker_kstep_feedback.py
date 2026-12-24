@@ -1675,8 +1675,8 @@ def _single_frame_eos(drain: int, previous: list[int], current: list[int]) -> tu
             req_states=states,
             model_intermediate_buffer=[info],
         )
-    forced = talker.take_mrv2_forced_eos(batch, states, 1).item()
-    masked = talker._mrv2_masked_eos
+    forced = talker.take_forced_eos(batch, states, 1).item()
+    masked = talker._masked_eos
     return forced, masked is not None and masked[0].item()
 
 

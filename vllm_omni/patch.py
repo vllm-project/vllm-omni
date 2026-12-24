@@ -838,7 +838,7 @@ def _patch_batched_seeded_random_sample() -> None:
 _patch_batched_seeded_random_sample()
 
 
-def _patch_mrv2_stop_token_capacity() -> None:
+def _patch_gpu_stop_token_capacity() -> None:
     """Let Model Runner V2 enforce ``min_tokens`` over large stop sets.
 
     MRV2 keeps each request's stop token ids for ``min_tokens`` masking in a
@@ -857,7 +857,7 @@ def _patch_mrv2_stop_token_capacity() -> None:
     )
 
 
-_patch_mrv2_stop_token_capacity()
+_patch_gpu_stop_token_capacity()
 
 
 def _patch_ascend_ngram() -> None:

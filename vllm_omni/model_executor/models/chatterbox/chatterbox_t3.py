@@ -22,7 +22,7 @@ from vllm.model_executor.models.gpt2 import GPT2Model
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.sequence import IntermediateTensors
 
-from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxMRv2Sampler
+from vllm_omni.model_executor.models.chatterbox.cfg_sampler import ChatterboxSampler
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 
@@ -221,7 +221,7 @@ class ChatterboxT3ForConditionalGeneration(nn.Module):
 
     def create_custom_sampler(self, sampler):
         """Use upstream sampling without transporting unused hidden states."""
-        return ChatterboxMRv2Sampler(sampler), None
+        return ChatterboxSampler(sampler), None
 
     def preprocess(
         self,

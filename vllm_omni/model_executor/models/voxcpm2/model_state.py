@@ -184,7 +184,7 @@ class VoxCPM2ModelState(OmniModelState):
                 self.latent_context_lengths = torch.zeros(count + 1, device=device, dtype=torch.long)
             self.pcm_stream = StreamingAudioBuffer(samples_per_patch, model._audio_emit_every)
             self.suspended_patch_state: dict[str, tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]] = {}
-        model._mrv2_model_state = self
+        model._model_state = self
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         inputs = super().prepare_inputs(input_batch, req_states)

@@ -30,7 +30,7 @@ def test_duplex_kstep_returns_no_speculator(monkeypatch):
     # Duplex + K>0 is how the K-step count reaches the Talker; it must not
     # raise and must not install a draft speculator.
     fake_sampler = object()
-    monkeypatch.setattr(tts_mod, "_install_mrv2_talker_sampler", lambda s, talker: s)
+    monkeypatch.setattr(tts_mod, "_install_talker_sampler", lambda s, talker: s)
     talker = object.__new__(MiniCPMO45OmniTTSForConditionalGeneration)
     talker.vllm_config = SimpleNamespace(
         model_config=SimpleNamespace(session_mode="duplex"),

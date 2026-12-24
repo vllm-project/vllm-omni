@@ -223,7 +223,7 @@ class _ForwardContextLike(Protocol):
 
 
 class VoxCPM2PreprocessInput(TypedDict, total=False):
-    # Shared input data and MRV1 request identity.
+    # Shared input data and payload request identity.
     additional_information: dict[str, Any]
     request_id: str
     _omni_seed: int | None
@@ -240,7 +240,7 @@ class VoxCPM2PreprocessInput(TypedDict, total=False):
     voice_name: str | list[str] | None
     voice_created_at: int | str | None
 
-    # V2 runner identity, slot ownership, batch position, and prepared prefill data.
+    # Runner identity, slot ownership, batch position, and prepared prefill data.
     req_id: str
     slot_index: int
     batch_row: int
@@ -249,9 +249,9 @@ class VoxCPM2PreprocessInput(TypedDict, total=False):
 
 
 class VoxCPM2PostprocessInput(TypedDict, total=False):
-    # MRV1 identity.
+    # Payload identity.
     request_id: str
-    # V2 runner identity and slot ownership.
+    # Runner identity and slot ownership.
     req_id: str
     slot_index: int
 
@@ -1295,7 +1295,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         self._multichar_zh_split: dict[int, list[int]] | None = None
 
         self._active_states: dict[str, _RequestState] = {}
-        self._mrv2_model_state: Any | None = None
+        self._model_state: Any | None = None
         self._current_request_id: str | None = None
         self._pending_requests: list[tuple[str, bool, torch.Tensor | None, int]] = []
         self._pending_batch_rows: list[int] | None = None
@@ -1396,7 +1396,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
     def _get_or_create_state(self, request_id: str) -> _RequestState:
         state = self._active_states.get(request_id)
         if state is None:
-            if getattr(self, "_mrv2_model_state", None) is not None:
+            if getattr(self, "_model_state", None) is not None:
                 raise RuntimeError(f"VoxCPM2 MRV2 request {request_id} has no runner slot")
             state = _RequestState(request_id=request_id)
             self._active_states[request_id] = state
@@ -1417,7 +1417,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         return self._get_or_create_state(request_id)
 
     def _cleanup_request(self, request_id: str) -> None:
-        if getattr(self, "_mrv2_model_state", None) is not None:
+        if getattr(self, "_model_state", None) is not None:
             # The runner owns slot release; its index may already be assigned
             # to another request when deferred cleanup runs.
             return
@@ -1460,7 +1460,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         rate; offline usage may send a sample list or file path.
         """
         tts = self.tts
-        keep_on_device = getattr(self, "_mrv2_model_state", None) is not None
+        keep_on_device = getattr(self, "_model_state", None) is not None
         work_device = self._device if keep_on_device else torch.device("cpu")
 
         def _is_raw_audio(v: Any) -> bool:
@@ -2177,7 +2177,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         if mixed:
             g.text_mask = torch.ones(token_capacity, 1, device=dev, dtype=dtype)
             g.last_token_indices = torch.zeros(batch_size, device=dev, dtype=torch.long)
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         per_patch_audio = model_state is not None and model_state.per_patch_audio
         if patch_batch_size is not None and (not per_patch_audio or not model_state.incremental_vae):
             raise ValueError("Exact patch graphs require MRV2 incremental per-patch audio")
@@ -2346,7 +2346,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         batch_context: VoxCPM2BatchSlots | None = None,
         mixed_token_capacity: int | None = None,
     ) -> torch.Tensor:
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None and model_state.per_patch_audio and model_state._pcm_copy_event is not None:
             # The shared capture pool can alias outputs across different buckets.
             torch.cuda.current_stream(self._device).wait_event(model_state._pcm_copy_event)
@@ -2398,7 +2398,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                     state.is_stopping = True
 
         self._perf.start("unified.copy_inputs")
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None:
             slot_indices = model_state.indices_for(states, batch_context)
         if mixed_token_capacity is not None:
@@ -2499,7 +2499,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
     def _commit_graph_decode_state(self, g, states, commit_mask, slot_indices, batch_context) -> None:
         """Commit valid patches while retaining the legacy stop-logit contract."""
         num_reqs = len(states)
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         with torch.no_grad():
             all_stop_logits = (
                 g.stop_logits[:num_reqs] if g.stop_logits is not None else self._stop_fn(g.lm_hidden[:num_reqs])
@@ -2557,7 +2557,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
 
     def _queue_graph_pcm(self, graph, states, commit_mask) -> None:
         """Keep PCM alive until async copy and preserve original batch rows."""
-        model_state = self._mrv2_model_state
+        model_state = self._model_state
         num_reqs = len(states)
         # The output copy stream records this event before another replay.
         graph.audio_copy_event = torch.cuda.Event()
@@ -2650,7 +2650,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             ):
                 return None
             return RunnerAssistedFullAttentionMetadataRequest(bucket, key not in self._mixed_graphs, tokens)
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         per_patch_single = num_reqs == 1 and getattr(model_state, "per_patch_audio", False)
         if (num_reqs <= 1 and not per_patch_single) or num_reqs > self._unified_decode_graph_max_batch_size:
             return None
@@ -2740,7 +2740,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             and can_use_graph
             and num_reqs > 0
             and all(
-                mixed_request_is_ready(self._active_states[req_id], is_prefill, self._mrv2_model_state.per_patch_audio)
+                mixed_request_is_ready(self._active_states[req_id], is_prefill, self._model_state.per_patch_audio)
                 for req_id, is_prefill, _, _ in self._pending_requests
             )
         ):
@@ -3059,7 +3059,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             lm_h_batch = tts.fsq_layer(hidden_batch)
             if lm_h_batch.ndim == 1:
                 lm_h_batch = lm_h_batch.unsqueeze(0)
-            model_state = getattr(self, "_mrv2_model_state", None)
+            model_state = getattr(self, "_model_state", None)
             if model_state is not None:
                 prev_batch = model_state.gather_embeddings(states, batch_context).to(dtype=self._side_dtype)
             else:
@@ -3350,7 +3350,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         if self._enable_batched_cfm and not self._enable_cfm_cuda_graph:
             states = [state for state, _, _ in req_metas]
             lm_h = torch.cat([meta.new_lm_hidden for _, _, meta in req_metas], dim=0)
-            model_state = getattr(self, "_mrv2_model_state", None)
+            model_state = getattr(self, "_model_state", None)
             if model_state is not None:
                 indices = model_state.indices_for(states, batch_context)
                 pfc = model_state.prefix_feat.index_select(0, indices).to(self._side_dtype)
@@ -3433,7 +3433,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         next_embed: torch.Tensor,
         pred_feat: torch.Tensor,
     ) -> None:
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None:
             model_state.store_decode_state(state, stop_logits, next_embed, pred_feat)
             return
@@ -3446,15 +3446,15 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         state.last_audio_patch_gpu = pred_feat.detach()
 
     def _state_tensor(self, state: _RequestState, name: str) -> torch.Tensor | None:
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is None:
-            # MRV1 owns tensors directly on the request object.
+            # Standalone calls keep tensors on the request object.
             return getattr(state, name)
-        # MRV2 owns tensors in persistent slot buffers.
+        # The model state owns persistent slot buffers.
         return model_state.tensor_for(state, name)
 
     def _clear_state_tensor(self, state: _RequestState, name: str) -> None:
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None:
             model_state.clear_tensor(state, name)
         else:
@@ -3556,7 +3556,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         # resolves against either.
         from vllm_omni.platforms import current_omni_platform
 
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None and model_state.per_patch_audio:
             return
         if (
@@ -3585,7 +3585,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         if not pending:
             return
 
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None:
             indices = model_state.indices_for([state for state, _ in pending])
             stacked = model_state.stop_logits.index_select(0, indices)
@@ -3728,7 +3728,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         # which copy_ into fp32 pending_latents / decode_pad, and the VAE
         # decode casts to the deployment dtype itself in _run_vae_decode.
         new_latent = patch.reshape(-1, self._feat_dim).to(torch.float32)
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None and model_state.per_patch_audio:
             indices = model_state.indices_for([state])
             pcm, valid = model_state.decode_patch(
@@ -3739,7 +3739,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         vae_decode_every = getattr(self, "_vae_decode_every", 1)
         if vae_decode_every > 1:
             is_stopping = self._should_stop_from_cached_logits(state)
-            model_state = getattr(self, "_mrv2_model_state", None)
+            model_state = getattr(self, "_model_state", None)
             if model_state is not None:
                 pending = model_state.append_pending_latent(state, new_latent)
                 pending_count = state.pending_vae_count
@@ -3785,7 +3785,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         # Roll the pad buffer: keep last N latent frames as context for next step.
         with _NvtxRange("voxcpm2.vae_pad_update"):
             all_latents = vae_input  # [pad + new]
-            model_state = getattr(self, "_mrv2_model_state", None)
+            model_state = getattr(self, "_model_state", None)
             if model_state is not None:
                 model_state.store_decode_pad(state, all_latents)
             else:
@@ -3812,7 +3812,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             else:
                 merged_audio = torch.cat([chunk.reshape(-1) for chunk in state.pending_audio_chunks_gpu], dim=0)
             state.pending_audio_chunks_gpu.clear()
-            if getattr(self, "_mrv2_model_state", None) is not None:
+            if getattr(self, "_model_state", None) is not None:
                 return merged_audio
             return merged_audio.detach().cpu().float()
         if self._coalesce_audio_d2h:
@@ -3820,14 +3820,14 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             if self._vae_output_storage_may_be_reused():
                 audio_chunk = audio_chunk.clone()
             return audio_chunk
-        return new_audio if getattr(self, "_mrv2_model_state", None) is not None else new_audio.detach().cpu().float()
+        return new_audio if getattr(self, "_model_state", None) is not None else new_audio.detach().cpu().float()
 
     def _can_collect_audio_batch(
         self,
         states: list[_RequestState],
         initial_delayed_chunks_by_req: dict[str, list[torch.Tensor] | None] | None,
     ) -> bool:
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None and model_state.per_patch_audio:
             return False  # Graph path owns VAE; warmup falls back per request.
         if not getattr(self, "_enable_batched_vae_decode", False):
@@ -3856,7 +3856,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             }
 
         outputs: dict[str, torch.Tensor | None] = {state.request_id: None for state in states}
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         pending_by_shape: dict[
             tuple[torch.device, torch.dtype, int, int],
             list[tuple[_RequestState, torch.Tensor, torch.Tensor, int, int]],
@@ -3952,9 +3952,9 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         if hidden_states is None:
             return None
 
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None and hidden_states.is_cuda:
-            # The MRV2 path decides stops via model_state directly, but a
+            # The runner decides stops via model_state directly, but a
             # pending stop-mask D2H may still carry an unresolved positive
             # decision. RESOLVE it here (synchronize + latch into
             # is_stopping) — build_stop_logits only forces the stop when
@@ -4007,7 +4007,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         if isinstance(model_outputs, OmniOutput):
             return model_outputs
 
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         if model_state is not None:
             return model_state.make_audio_output(model_outputs)
 
@@ -4082,7 +4082,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
     # -------------------- preprocess / postprocess --------------------
 
     def prepare_prefill_batch(self, *, req_infos: list[dict[str, Any]], device: torch.device) -> None:
-        """MRV2 batch embeddings; each reference waveform is encoded separately."""
+        """Batch prefill embeddings; each reference waveform is encoded separately."""
         split_map = self._get_multichar_zh_split()
         candidates: list[tuple[dict[str, Any], list[int]]] = []
         for info in req_infos:
@@ -4091,7 +4091,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             slot = data.get("slot_index")
             if slot is None:
                 continue
-            state = self._mrv2_model_state.slots[slot]
+            state = self._model_state.slots[slot]
             if state.request_id != data.get("req_id") or state.prefill_embeds is not None:
                 continue
             if state.prompt_cache is not None or any(
@@ -4130,7 +4130,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             slot = data.get("slot_index")
             if slot is None or data.get("voice_profile") is not None:
                 continue
-            state = self._mrv2_model_state.slots[slot]
+            state = self._model_state.slots[slot]
             if (
                 state.request_id != data.get("req_id")
                 or state.prefill_embeds is not None
@@ -4223,7 +4223,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         input_embeds: torch.Tensor,
         req_infos: list[dict[str, Any]],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
-        model_state = self._mrv2_model_state
+        model_state = self._model_state
         states: list[_RequestState] = []
         rows = self._pending_batch_rows
         if rows is None:
@@ -4253,8 +4253,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
 
     @staticmethod
     def _resolve_request_id(info: dict[str, Any], fallback: str = "default") -> str:
-        # MRv2 stores the scheduler identity as req_id; MRv1 injects it as
-        # request_id. Prefer the scheduler-owned field if both are present.
+        # Prefer the scheduler identity over a request ID supplied in the payload.
         return str(info.get("req_id") or info.get("request_id") or fallback)
 
     def preprocess(
@@ -4273,7 +4272,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         span_len = int(input_ids.shape[0])
         dev = input_ids.device
         req_id = self._resolve_request_id(info_dict)
-        model_state = getattr(self, "_mrv2_model_state", None)
+        model_state = getattr(self, "_model_state", None)
         slot_index = info_dict.get("slot_index")
         if model_state is not None and slot_index is None:
             raise RuntimeError("VoxCPM2 MRv2 preprocess requires a runner slot")
@@ -4422,7 +4421,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                         _key,
                         {
                             "ref_audio_feat": cached_feat.clone()
-                            if getattr(self, "_mrv2_model_state", None) is not None
+                            if getattr(self, "_model_state", None) is not None
                             else cached_feat.cpu()
                         },
                     )
@@ -4489,7 +4488,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
     def postprocess(self, hidden_states: torch.Tensor, **info: Unpack[VoxCPM2PostprocessInput]) -> dict[str, Any]:
         req_id = self._resolve_request_id(info, self._current_request_id or "default")
         if self._enable_profiling:
-            model_state = getattr(self, "_mrv2_model_state", None)
+            model_state = getattr(self, "_model_state", None)
             slot_index = info.get("slot_index")
             state = (
                 model_state.slots[slot_index]
@@ -4530,7 +4529,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         else:
             all_ids = token_ids
 
-        work_device = dev if getattr(self, "_mrv2_model_state", None) is not None else torch.device("cpu")
+        work_device = dev if getattr(self, "_model_state", None) is not None else torch.device("cpu")
         use_async_h2d = work_device.type == "cuda"
         text_token = torch.tensor([*all_ids, tts.audio_start_token], dtype=torch.int32, pin_memory=use_async_h2d).to(
             work_device, non_blocking=use_async_h2d
@@ -4642,7 +4641,7 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         return min(limit, 1 << (required - 1).bit_length())
 
     def _mixed_unified_graph_enabled(self) -> bool:
-        return self._enable_unified_decode_graph and getattr(self, "_mrv2_model_state", None) is not None
+        return self._enable_unified_decode_graph and getattr(self, "_model_state", None) is not None
 
     def _prepare_mixed_graph_inputs(self, g: _CapturedUnifiedDecodeGraph, num_reqs: int) -> None:
         """Map packed token inputs to per-request patch conditions."""

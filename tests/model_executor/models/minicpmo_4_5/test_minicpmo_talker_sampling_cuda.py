@@ -28,11 +28,11 @@ def test_talker_sampler_supports_upstream_dummy_sampler_profiling():
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.states import RequestState
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import _install_mrv2_talker_sampler
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import _install_talker_sampler
 
     device, vocab = torch.device("cuda"), 6562
     reqs = RequestState(4, 64, 64, 0, vocab, device)
-    wrapped = _install_mrv2_talker_sampler(Sampler(VllmConfig(), 4, vocab, device, reqs), _talker(max_reqs=4))
+    wrapped = _install_talker_sampler(Sampler(VllmConfig(), 4, vocab, device, reqs), _talker(max_reqs=4))
     runner = GPUModelRunner.__new__(GPUModelRunner)
     runner.sampler = wrapped
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
@@ -64,14 +64,14 @@ def test_mrv2_sampler_applies_codec_window_penalty_instead_of_stock_penalty():
 
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
         _CODEC_PENALTY_WINDOW,
-        _install_mrv2_talker_sampler,
+        _install_talker_sampler,
     )
 
     device, vocab, penalty = torch.device("cuda"), 32, 1.05
     reqs = RequestState(4, 64, 64, 0, vocab, device)
     sampler = Sampler(VllmConfig(), 4, vocab, device, reqs)
     talker = _talker(max_reqs=4)
-    wrapped = _install_mrv2_talker_sampler(sampler, talker)
+    wrapped = _install_talker_sampler(sampler, talker)
 
     prompt = [0, 0, 0]
     # Code 5 only before the window, code 7 three times and code 9 once inside it.
@@ -123,7 +123,7 @@ def test_mrv2_talker_sampler_follows_v1_streams_across_preemption_without_host_s
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.states import RequestState
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import _install_mrv2_talker_sampler
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import _install_talker_sampler
 
     device, vocab = torch.device("cuda"), 64
     reqs = RequestState(4, 64, 64, 0, vocab, device)
@@ -131,7 +131,7 @@ def test_mrv2_talker_sampler_follows_v1_streams_across_preemption_without_host_s
     talker = _talker(max_reqs=4)
     talker._codec_eos_id = eos = vocab - 1
     talker._deferred_cleanup_ids = set()
-    wrapped = _install_mrv2_talker_sampler(sampler, talker)
+    wrapped = _install_talker_sampler(sampler, talker)
     seeds = {"a": 11, "b": 23}
     params = {"a": SamplingParams(seed=11), "b": SamplingParams(seed=23), "greedy": SamplingParams(temperature=0.0)}
     reference = {}
@@ -180,8 +180,8 @@ def test_mrv2_talker_sampler_follows_v1_streams_across_preemption_without_host_s
                 expected_ids[row] = int(expected[row].argmax())
             if forced[row]:
                 expected_ids[row] = eos
-        talker._mrv2_masked_eos = torch.tensor(masked, device=device)
-        talker._mrv2_forced_eos = torch.tensor(forced, device=device)
+        talker._masked_eos = torch.tensor(masked, device=device)
+        talker._forced_eos = torch.tensor(forced, device=device)
         previous = torch.cuda.get_sync_debug_mode()
         try:
             torch.cuda.set_sync_debug_mode("error")

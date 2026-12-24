@@ -202,8 +202,8 @@ def test_higgs_audio_v2_mrv2_sample_emits_request_keyed_codec_frame(mocker, nvid
     model = _model()
     model.config = _Config()
     model._audio_state_uses_request_ids = True
-    model._mrv2_req_ids = ["request-a"]
-    model._mrv2_query_start_loc = [0, 1]
+    model._batch_req_ids = ["request-a"]
+    model._batch_query_start_loc = [0, 1]
     model._last_step_input_ids = torch.tensor([4])
     model._last_step_query_start_loc = torch.tensor([0, 1])
     model._last_logits_hidden = torch.ones(1, 2)
@@ -269,7 +269,7 @@ def test_higgs_audio_v2_current_codes_keep_empty_request_rows() -> None:
 
 def test_higgs_audio_v2_mrv2_postprocess_does_not_replay_previous_codes() -> None:
     model = _model()
-    model._mrv2_active = True
+    model._uses_model_state = True
     model._last_audio_codes = torch.tensor([[1, 2]])
 
     assert model.postprocess(torch.zeros(1, 2)) == {}
@@ -282,8 +282,8 @@ def test_higgs_audio_v2_recompute_preemption_fails_closed() -> None:
 def test_higgs_audio_v2_maps_flat_token_positions_to_request_ids() -> None:
     model = _model()
     model._audio_state_uses_request_ids = True
-    model._mrv2_req_ids = ["prefill", "decode"]
-    model._mrv2_query_start_loc = [0, 3, 4]
+    model._batch_req_ids = ["prefill", "decode"]
+    model._batch_query_start_loc = [0, 3, 4]
 
     assert model._audio_state_key_for_position(0) == "prefill"
     assert model._audio_state_key_for_position(2) == "prefill"
@@ -303,8 +303,8 @@ def test_higgs_audio_v2_prepare_runner_inputs_refreshes_compacted_layout() -> No
     )
 
     assert result == (input_ids, positions)
-    assert model._mrv2_req_ids == ["second", "first"]
-    assert model._mrv2_query_start_loc == [0, 1, 5]
+    assert model._batch_req_ids == ["second", "first"]
+    assert model._batch_query_start_loc == [0, 1, 5]
     assert model._audio_state_uses_request_ids is True
 
 

@@ -16,11 +16,11 @@ from vllm_omni.model_executor.models.glm_tts.glm_tts import (
     GLMTTSForConditionalGeneration,
     GLMTTSMultiModalProcessor,
     _glm_tts_allowed_token_ids,
+    _glm_tts_cutoffs,
     _glm_tts_missing_conditioning_error,
-    _glm_tts_mrv2_cutoffs,
-    _glm_tts_mrv2_ras_supported,
-    _glm_tts_mrv2_sample,
+    _glm_tts_ras_supported,
     _glm_tts_repeated_rows,
+    _glm_tts_sample,
 )
 from vllm_omni.model_executor.models.glm_tts.text_frontend import GLMTTSTextFrontend
 from vllm_omni.utils.mm_outputs import to_payload_element
@@ -84,10 +84,10 @@ def test_glm_tts_mrv2_ras_falls_back_for_logprobs_and_explicit_penalties(mocker)
     sampler.logits_processors = []
     rows = np.array([0, 1])
 
-    assert _glm_tts_mrv2_ras_supported(sampler, rows, return_logprobs=False)
-    assert not _glm_tts_mrv2_ras_supported(sampler, rows, return_logprobs=True)
+    assert _glm_tts_ras_supported(sampler, rows, return_logprobs=False)
+    assert not _glm_tts_ras_supported(sampler, rows, return_logprobs=True)
     sampler.penalties_state.frequency_penalty.np[1] = 0.5
-    assert not _glm_tts_mrv2_ras_supported(sampler, rows, return_logprobs=False)
+    assert not _glm_tts_ras_supported(sampler, rows, return_logprobs=False)
 
 
 def test_glm_tts_mrv2_cutoffs_are_batch_composition_independent(mocker) -> None:
@@ -104,7 +104,7 @@ def test_glm_tts_mrv2_cutoffs_are_batch_composition_independent(mocker) -> None:
         ),
     ]
 
-    alone = _glm_tts_mrv2_cutoffs(
+    alone = _glm_tts_cutoffs(
         states,
         torch.tensor([0]),
         np.array([0]),
@@ -112,7 +112,7 @@ def test_glm_tts_mrv2_cutoffs_are_batch_composition_independent(mocker) -> None:
         default_top_p=0.8,
         default_top_k=3,
     )
-    co_batched = _glm_tts_mrv2_cutoffs(
+    co_batched = _glm_tts_cutoffs(
         states,
         torch.tensor([0, 1]),
         np.array([0, 1]),
@@ -153,7 +153,7 @@ def test_glm_tts_mrv2_ras_uses_generated_history_and_official_nucleus_order(mock
     )
     fallback_sample = mocker.Mock()
 
-    sampled, _ = _glm_tts_mrv2_sample(
+    sampled, _ = _glm_tts_sample(
         sampler,
         torch.zeros(1, 16),
         torch.tensor([0]),
