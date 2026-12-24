@@ -45,6 +45,19 @@ def _snapshot_runtime(value: Any) -> Any:
     return value
 
 
+def _fused_indexing_supported(tensor: torch.Tensor) -> bool:
+    """Whether the fused gather/scatter kernels run where ``tensor`` lives.
+
+    CUDA has always taken them. NPU runs them through Triton-Ascend, and the
+    torch fallback costs more there than on CUDA: it is a few dozen small
+    launches per engine step, the row metadata arrives in several H2D copies,
+    and the NPU decode loop is launch-bound, so every one of those launches is
+    paid on each frame. The kernels were checked against the torch indexing on
+    Ascend A2 before this gate was widened.
+    """
+    return tensor.is_cuda or tensor.device.type == "npu"
+
+
 class FrameBatch:
     """One row mapping shared by eager MTP and the streaming codec for a step."""
 
@@ -184,7 +197,7 @@ class MTPState:
             self._mtp_runner = self._init_mtp_runner(model)
             if getattr(model, "has_talker_mtp", False):
                 self.embeds = torch.zeros((max_bs, self.owner._embed_dim), dtype=self.owner.dtype, device=device)
-                if self.embeds.is_cuda and callable(getattr(model, "eager_decode_settled", None)):
+                if _fused_indexing_supported(self.embeds) and callable(getattr(model, "eager_decode_settled", None)):
                     from vllm_omni.worker_v2.model_states.eager_mtp_kernels import settled_frames
 
                     warmup_meta = self._stage_settled(np.zeros((2, 1), dtype=np.int64), device)
@@ -311,7 +324,7 @@ class MTPState:
         histories = self._talker_inputs
         # Packing a pointer table pays off for larger batches; small batches
         # keep foreach to avoid staging more metadata than they copy.
-        scatter = input_batch.num_reqs >= 32 and embeds.is_cuda and embeds.is_contiguous()
+        scatter = input_batch.num_reqs >= 32 and _fused_indexing_supported(embeds) and embeds.is_contiguous()
         meta = np.empty((4, input_batch.num_reqs), dtype=np.int64) if scatter else None
         for i, req_id in enumerate(input_batch.req_ids):
             start, end = input_batch.query_start_loc_np[i : i + 2]
@@ -424,7 +437,12 @@ class MTPState:
         meta = self._stage_settled(np.array((req_indices, starts), dtype=np.int64), device)
         eager = self.embeds
         text_step = self.owner.model.eager_settled_text_step()
-        if embeds.is_cuda and embeds.is_contiguous() and text_step.device == device and text_step.is_contiguous():
+        if (
+            _fused_indexing_supported(embeds)
+            and embeds.is_contiguous()
+            and text_step.device == device
+            and text_step.is_contiguous()
+        ):
             from vllm_omni.worker_v2.model_states.eager_mtp_kernels import settled_frames
 
             settled_frames(meta, len(req_indices), eager, text_step, embeds)
@@ -543,7 +561,7 @@ class MTPState:
     def _fast_path_ok(self, codes_out: torch.Tensor, text_hidden: torch.Tensor) -> bool:
         if self._fast_ok is None:
             self._fast_ok = (
-                text_hidden.is_cuda
+                _fused_indexing_supported(text_hidden)
                 and not self.owner.vllm_config.cache_config.enable_prefix_caching
                 and self._embedding_weight() is not None
                 and hasattr(self.owner.model, "_codebook_vocab_size")
