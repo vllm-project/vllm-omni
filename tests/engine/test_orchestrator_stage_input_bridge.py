@@ -375,3 +375,55 @@ async def test_streaming_segment_does_not_complete_final_output_stage() -> None:
     orchestrator._cleanup_request_ids.assert_not_awaited()
     routed = orchestrator.output_async_queue.get_nowait()
     assert routed.finished is False
+
+
+@pytest.mark.asyncio
+async def test_pd_decode_forwards_original_prompt_and_consumes_prefill_kv_once() -> None:
+    pools = [
+        StagePool(
+            stage_id,
+            [FakeStageClient(final_output=stage_id == 1)],
+            output_processor=FakeOutputProcessor(),
+            stage_vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)),
+        )
+        for stage_id in range(2)
+    ]
+    orchestrator = Orchestrator(
+        request_async_queue=janus.Queue().async_q,
+        output_async_queue=janus.Queue().async_q,
+        rpc_async_queue=janus.Queue().async_q,
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(i, pool.stage_client) for i, pool in enumerate(pools)],
+        async_chunk=False,
+        pd_config={"pd_pair": (0, 1), "bootstrap_addr": "http://localhost:25201", "prefill_engine_id": "prefill"},
+    )
+    req_id = "req-pd"
+    decode_params = SamplingParams(max_tokens=42, extra_args={"custom": 7})
+    state = OrchestratorRequestState(
+        request_id=req_id,
+        prompt={"prompt_token_ids": [31, 32]},
+        sampling_params_list=[SamplingParams(max_tokens=1), decode_params],
+        final_stage_id=1,
+    )
+    orchestrator.request_states[req_id] = state
+    orchestrator._pd_kv_params[req_id] = {"remote_request_id": "remote-id", "do_remote_decode": True}
+
+    await orchestrator._forward_to_next_stage(req_id, 0, _request_output(req_id), state)
+
+    submitted = pools[1].stage_client.add_request_calls[0][0]
+    assert list(submitted.prompt_token_ids) == [31, 32]
+    assert submitted.sampling_params.max_tokens == 42
+    assert submitted.sampling_params.extra_args == {
+        "custom": 7,
+        "kv_transfer_params": {
+            "transfer_id": "xfer-req-pd",
+            "remote_bootstrap_addr": "http://localhost:25201",
+            "remote_engine_id": "prefill",
+            "remote_request_id": "remote-id",
+            "do_remote_prefill": True,
+            "do_remote_decode": False,
+        },
+    }
+    assert decode_params.extra_args == {"custom": 7}
+    with pytest.raises(RuntimeError, match="remote_request_id"):
+        orchestrator._build_pd_decode_params(req_id, decode_params)
