@@ -23,7 +23,7 @@ def _turn_handler(websocket: WebSocket) -> RealtimeHandler | None:
         return HySimulMTRealtimeHandler(transcription)
 
     chat = getattr(state, "openai_serving_chat", None)
-    if getattr(chat, "_ming3_speech_service", None) is not None:
+    if chat is not None and getattr(chat, "_ming3_speech_service", None) is not None:
         from vllm_omni.entrypoints.openai.realtime.adapters.ming3 import Ming3RealtimeHandler
 
         return Ming3RealtimeHandler(chat)

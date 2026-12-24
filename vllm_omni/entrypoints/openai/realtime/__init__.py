@@ -3,6 +3,7 @@
 
 from vllm_omni.entrypoints.openai.realtime.connection import (
     OpenAIFullDuplexConnection,
+    TurnRealtimeConnection,
 )
 
-__all__ = ["OpenAIFullDuplexConnection"]
+__all__ = ["OpenAIFullDuplexConnection", "TurnRealtimeConnection"]
