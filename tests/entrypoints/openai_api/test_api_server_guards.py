@@ -1461,7 +1461,9 @@ async def test_multi_api_nonduplex_realtime_bypasses_duplex_guard(monkeypatch, d
         fail: Callable[[str], NoReturn] = pytest.fail
         fail("Non-duplex requests must not use the duplex topology guard")
 
-    monkeypatch.setattr(api_server, "_reject_multi_api_duplex", unexpected_guard)
+    from vllm_omni.entrypoints.openai.realtime import api_router
+
+    monkeypatch.setattr(api_router, "_reject_multi_api_duplex", unexpected_guard)
     websocket = SimpleNamespace(
         app=SimpleNamespace(
             state=SimpleNamespace(

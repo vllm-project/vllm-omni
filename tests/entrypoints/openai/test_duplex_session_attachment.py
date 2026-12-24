@@ -11,7 +11,7 @@ import pytest
 
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 from vllm_omni.engine.duplex.events import AudioDelta, ResponseDone
-from vllm_omni.entrypoints.duplex.session_attachment import (
+from vllm_omni.entrypoints.openai.realtime.duplex.session_attachment import (
     DuplexEventJournal,
     DuplexJournalGapError,
     DuplexJournalOverflowError,
@@ -75,7 +75,7 @@ def test_resume_credential_uses_256_bit_token_digest_and_redacted_repr(monkeypat
     credential = DuplexResumeCredential.from_token(token)
     calls = []
 
-    import vllm_omni.entrypoints.duplex.session_attachment as attachment_module
+    import vllm_omni.entrypoints.openai.realtime.duplex.session_attachment as attachment_module
 
     original_compare = attachment_module.hmac.compare_digest
 
