@@ -23,6 +23,7 @@ from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from tests.helpers.serving_chat import build_serving_chat
 from vllm_omni.config.stage_config import StageConfig
+from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import video_stream_base, video_stream_envs
 from vllm_omni.entrypoints.openai.serving_video_stream import (
     QwenOmniStreamingVideoHandler,
@@ -752,8 +753,12 @@ def test_extract_text_delta_isolates_cumulative_stage():
     ],
 )
 async def test_async_chunk_mode_is_read_by_engine_path_at_runtime(monkeypatch, kind, chunks, expected):
+    constraints = {"output_kind": kind} if kind == RequestOutputKind.CUMULATIVE else {}
+
     class TextEngine:
-        sampling_constraints_list = [{"output_kind": kind}] if kind == RequestOutputKind.CUMULATIVE else []
+        sampling_constraints_list = AsyncOmni._get_sampling_constraints_list(
+            [StageConfig(stage_id=0, model_stage="thinker", sampling_constraints=constraints)]
+        )
 
         def generate(self, **_kwargs):
             async def _gen():
