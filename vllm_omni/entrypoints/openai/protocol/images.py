@@ -14,17 +14,20 @@ import zipfile
 from collections.abc import AsyncIterator
 from enum import Enum
 from http import HTTPStatus
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 
 from vllm_omni.entrypoints.openai.image_api_utils import validate_layered_layers
 
 # Bound int request fields to avoid overflow issues.
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
+
+_SigmaGrid = Annotated[list[Annotated[float, Field(strict=True, allow_inf_nan=False)]], Field(min_length=1)]
+_SIGMA_GRID: TypeAdapter[list[float]] = TypeAdapter(_SigmaGrid)
 
 _FILE_RESPONSE_CHUNK_SIZE = 64 * 1024
 
@@ -174,6 +177,7 @@ class ImageGenerationRequest(BaseModel):
         le=200,
         description="Number of diffusion sampling steps (uses model defaults if not specified)",
     )
+    sigmas: _SigmaGrid | None = Field(default=None, description="Explicit diffusion sampling grid.")
     guidance_scale: float | None = Field(
         default=None,
         ge=0.0,
@@ -196,6 +200,15 @@ class ImageGenerationRequest(BaseModel):
         default=None,
         description="Optional model-specific parameters passed directly to the model's extra_args.",
     )
+
+    @field_validator("extra_params")
+    @classmethod
+    def validate_extra_sigmas(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        # Qwen-Image 2.1 also reads the grid from model-specific extras.
+        if value is not None and value.get("sigmas") is not None:
+            value["sigmas"] = _SIGMA_GRID.validate_python(value["sigmas"])
+        return value
+
     seed: int | None = Field(default=None, ge=_INT64_MIN, le=_INT64_MAX, description="Random seed for reproducibility")
     generator_device: str | None = Field(
         default=None,
@@ -259,7 +272,7 @@ class ImageGenerationResponse(BaseModel):
     created: int = Field(..., description="Unix timestamp of when the generation completed")
     data: list[ImageData] = Field(..., description="Array of generated images")
     output_format: str | None = Field(None, description="The output format of the image generation")
-    size: str = Field(None, description="The size of the image generated")
+    size: str | None = Field(None, description="The size of the image generated")
     cot_output: str | None = Field(
         None,
         description="Chain-of-thought text output from the AR stage. "

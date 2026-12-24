@@ -18,6 +18,7 @@ from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.entrypoints.openai.app_state import _get_engine_and_model
 from vllm_omni.entrypoints.openai.diffusion import MAX_UINT32_SEED, _generate_with_async_omni
+from vllm_omni.entrypoints.openai.diffusion_request_utils import apply_normalized_diffusion_request_extra_args
 from vllm_omni.entrypoints.openai.errors import _media_analysis_error
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
@@ -59,7 +60,7 @@ from vllm_omni.entrypoints.openai.stage_params import (
 from vllm_omni.entrypoints.openai.utils import get_stage_type
 from vllm_omni.entrypoints.serve.utils.errors import _create_engine_error_json_response
 from vllm_omni.errors import OmniClientError
-from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt, absorb_attention_schedule_extra_args
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 
 logger = init_logger(__name__)
 router = APIRouter()
@@ -178,14 +179,15 @@ async def generate_images(
     request_timestamp = float(getattr(raw_request.state, "request_timestamp", time.time()))
     # Get engine client (AsyncOmni) from app state
     engine_client, model_name, stage_configs = _get_engine_and_model(raw_request, request.model)
-    if request.model == "auto":
-        request.model = None
 
     try:
         width: int | None = None
         height: int | None = None
-        # Unify request construction for any multi-stage pipeline to avoid
-        # divergence between /v1/images and /v1/chat/completions.
+        # Explicit fields take precedence over nested model options on both paths.
+        model_options = request.model_dump(
+            include={"use_system_prompt", "system_prompt", "bot_task", "flow_shift"}, exclude_none=True
+        )
+        extra_args = {**(request.extra_params or {}), **model_options}
         if len(stage_configs) > 1:
             chat_handler = getattr(raw_request.app.state, "openai_serving_chat", None)
             if chat_handler is None:
@@ -195,46 +197,32 @@ async def generate_images(
                     detail="openai_serving_chat is not initialized for multi-stage image generation.",
                 )
 
-            extra_body: dict[str, Any] = {
-                **({"seed": request.seed} if request.seed is not None else {}),
-                **({"num_outputs_per_prompt": request.n} if "n" in request.model_fields_set else {}),
-            }
             if request.size is not None:
                 width, height = parse_size(request.size)
-                app_state_args = getattr(raw_request.app.state, "args", None)
-                _check_max_generated_image_size(app_state_args, width, height)
-                extra_body["size"] = request.size
-            if request.negative_prompt is not None:
-                extra_body["negative_prompt"] = request.negative_prompt
-            if request.num_inference_steps is not None:
-                extra_body["num_inference_steps"] = request.num_inference_steps
-            if request.guidance_scale is not None:
-                extra_body["guidance_scale"] = request.guidance_scale
-            if request.true_cfg_scale is not None:
-                extra_body["true_cfg_scale"] = request.true_cfg_scale
-            if request.flow_shift is not None:
-                extra_body["flow_shift"] = request.flow_shift
-            if request.layers is not None:
-                # Layered models (e.g. Qwen-Image-Layered) read the requested
-                # layer count from ``extra_body``; the single-stage and
-                # multi-stage edit paths already forward it here.
-                extra_body["layers"] = request.layers
-            if request.extra_params is not None:
-                extra_body["extra_params"] = request.extra_params
-            if request.generator_device is not None:
-                extra_body["generator_device"] = request.generator_device
-            if request.lora is not None:
-                extra_body["lora"] = request.lora
-            if request.bot_task is not None:
-                extra_body["bot_task"] = request.bot_task
-            if request.use_system_prompt is not None:
-                extra_body["use_system_prompt"] = request.use_system_prompt
-            if request.system_prompt is not None:
-                extra_body["system_prompt"] = request.system_prompt
-            if request.return_stage_metrics is not None:
-                extra_body["return_stage_metrics"] = request.return_stage_metrics
-            for extra_key, extra_value in (request.model_extra or {}).items():
-                extra_body.setdefault(extra_key, extra_value)
+                _check_max_generated_image_size(getattr(raw_request.app.state, "args", None), width, height)
+            extra_body = {**(request.model_extra or {}), **model_options}
+            extra_body.update(
+                request.model_dump(
+                    include={
+                        "seed",
+                        "size",
+                        "negative_prompt",
+                        "num_inference_steps",
+                        "sigmas",
+                        "guidance_scale",
+                        "true_cfg_scale",
+                        "layers",
+                        "generator_device",
+                        "lora",
+                        "return_stage_metrics",
+                    },
+                    exclude_none=True,
+                )
+            )
+            if "n" in request.model_fields_set:
+                extra_body["num_outputs_per_prompt"] = request.n
+            if extra_args:
+                extra_body["extra_params"] = extra_args
 
             generation_result = await chat_handler.generate_diffusion_images(
                 prompt=request.prompt,
@@ -264,23 +252,7 @@ async def generate_images(
         gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine_client))
         if "n" in request.model_fields_set:
             gen_params.num_outputs_per_prompt = request.n
-        extra_args = {**gen_params.extra_args, **(request.extra_params or {})}
-        if request.use_system_prompt is not None:
-            extra_args["use_system_prompt"] = request.use_system_prompt
-        if request.system_prompt is not None:
-            extra_args["system_prompt"] = request.system_prompt
-        if request.bot_task is not None:
-            extra_args["bot_task"] = request.bot_task
-        if request.flow_shift is not None:
-            extra_args["flow_shift"] = request.flow_shift
-        if extra_args:
-            gen_params.extra_args = extra_args
-        try:
-            # The params were built before extra_args was set, and the inline stage client's clone()
-            # does not re-run __post_init__, so move the schedule onto the typed field here.
-            absorb_attention_schedule_extra_args(gen_params, override=True)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
+        apply_normalized_diffusion_request_extra_args(gen_params, extra_args)
         apply_lora(request.lora, gen_params)
 
         # Parse and add size if provided
@@ -310,8 +282,7 @@ async def generate_images(
         _update_if_not_none(gen_params, "num_inference_steps", request.num_inference_steps)
         _update_if_not_none(gen_params, "guidance_scale", request.guidance_scale)
         _update_if_not_none(gen_params, "true_cfg_scale", request.true_cfg_scale)
-        # Whitelisted per-request sampling grid (e.g. QwenImage21Pipeline's sigmas).
-        _update_if_not_none(gen_params, "sigmas", (request.model_extra or {}).get("sigmas"))
+        _update_if_not_none(gen_params, "sigmas", request.sigmas)
         # Image modality on video pipelines (e.g. LingBot T2I) may need num_frames=1.
         _update_if_not_none(gen_params, "num_frames", (request.model_extra or {}).get("num_frames"))
         if request.seed is not None:
@@ -454,9 +425,10 @@ async def edit_images(
     try:
         # 2. Build prompt & images params
         cot_output = None
-        omni_prompt = OmniTextPrompt(prompt=prompt, modalities=["image"])
-        if negative_prompt is not None:
-            omni_prompt["negative_prompt"] = negative_prompt
+        if len(stage_configs) > 1 and (mask_image is not None or reference_image is not None):
+            raise HTTPException(
+                status_code=400, detail="Multi-stage image edits do not support mask_image or reference_image."
+            )
         input_images_list = []
         images = image or image_array
         urls = url or url_array
@@ -487,18 +459,6 @@ async def edit_images(
         # Hunyuan-aware behavior. RGBA/P uploads otherwise diverge from offline.
         normalize_edit_images_rgb = bot_task is not None or sys_type is not None
         pil_images = await _load_input_images(input_images_list, normalize_rgb=normalize_edit_images_rgb)
-        omni_prompt["multi_modal_data"] = {}
-        omni_prompt["multi_modal_data"]["image"] = pil_images
-
-        if mask_image is not None:
-            # Mask role is different (alpha channel matters); never normalize.
-            loaded = await _load_input_images([mask_image], normalize_rgb=False)
-            omni_prompt["multi_modal_data"]["mask_image"] = loaded[0]
-
-        if reference_image is not None:
-            loaded = await _load_input_images([reference_image], normalize_rgb=normalize_edit_images_rgb)
-            omni_prompt["multi_modal_data"]["reference_image"] = loaded[0]
-
         if not any(get_stage_type(cfg) == "diffusion" for cfg in stage_configs):
             raise HTTPException(
                 status_code=HTTPStatus.SERVICE_UNAVAILABLE.value,
@@ -543,17 +503,6 @@ async def edit_images(
 
         size_str = f"{width}x{height}" if width is not None and height is not None else "auto"
 
-        # Keep AR stage target grid in sync with requested output size.
-        # GLM-Image consumes target_h/target_w via mm_processor_kwargs.
-        if width is not None and height is not None:
-            omni_prompt["mm_processor_kwargs"] = {
-                "target_h": height,
-                "target_w": width,
-            }
-            # Backward-compatible fallback for processors reading top-level fields.
-            omni_prompt["height"] = height
-            omni_prompt["width"] = width
-
         # 4. Generate images
         request_id = f"img_edit-{random_uuid()}"
         raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
@@ -570,49 +519,30 @@ async def edit_images(
                     detail="openai_serving_chat is not initialized for multi-stage image editing.",
                 )
 
-            extra_body: dict[str, Any] = {
-                **({"seed": seed} if seed is not None else {}),
-                **({"num_outputs_per_prompt": n} if n is not None else {}),
+            # With size="auto" the AR stage chooses its own image ratio.
+            options = {
+                "seed": seed,
+                "num_outputs_per_prompt": n,
+                "width": None if size_was_auto else width,
+                "height": None if size_was_auto else height,
+                "negative_prompt": negative_prompt,
+                "num_inference_steps": num_inference_steps,
+                "guidance_scale": guidance_scale,
+                "guidance_scale_2": guidance_scale_2,
+                "strength": strength,
+                "true_cfg_scale": true_cfg_scale,
+                "layers": layers,
+                "resolution": resolution,
+                "generator_device": generator_device,
+                "lora": lora_dict,
+                "bot_task": bot_task,
+                "sys_type": sys_type,
+                "system_prompt": system_prompt,
+                "return_stage_metrics": return_stage_metrics,
             }
-            # size="auto" resolves width/height from input image; forwarding
-            # those would override AR-driven `<img_ratio_*>` token selection.
-            if not size_was_auto:
-                if width is not None:
-                    extra_body["width"] = width
-                if height is not None:
-                    extra_body["height"] = height
-            if negative_prompt is not None:
-                extra_body["negative_prompt"] = negative_prompt
-            if num_inference_steps is not None:
-                extra_body["num_inference_steps"] = num_inference_steps
-            if guidance_scale is not None:
-                extra_body["guidance_scale"] = guidance_scale
-            if guidance_scale_2 is not None:
-                extra_body["guidance_scale_2"] = guidance_scale_2
-            if strength is not None:
-                extra_body["strength"] = strength
-            if true_cfg_scale is not None:
-                extra_body["true_cfg_scale"] = true_cfg_scale
-            if layers is not None:
-                extra_body["layers"] = layers
-            if resolution is not None:
-                extra_body["resolution"] = resolution
-            if generator_device is not None:
-                extra_body["generator_device"] = generator_device
-            if lora_dict is not None:
-                extra_body["lora"] = lora_dict
-            if bot_task is not None:
-                extra_body["bot_task"] = bot_task
-            if sys_type is not None:
-                extra_body["sys_type"] = sys_type
-            if system_prompt is not None:
-                extra_body["system_prompt"] = system_prompt
-            if return_stage_metrics is not None:
-                extra_body["return_stage_metrics"] = return_stage_metrics
-
-            prompt_text = omni_prompt.get("prompt", "")
+            extra_body = {key: value for key, value in options.items() if value is not None}
             generation_result = await chat_handler.generate_diffusion_images(
-                prompt=prompt_text,
+                prompt=prompt,
                 extra_body=extra_body,
                 reference_images=pil_images,
                 request_id=request_id,
@@ -632,11 +562,36 @@ async def edit_images(
             if isinstance(generation_result, ErrorResponse):
                 raise HTTPException(
                     status_code=generation_result.error.code if generation_result.error else 400,
-                    detail=generation_result.message,
+                    detail=generation_result.error.message,
                 )
             images, stage_durations, peak_memory_mb, cot_output, response_metrics = generation_result
         else:
             # Single-stage diffusion: use the direct path.
+            omni_prompt = OmniTextPrompt(prompt=prompt, modalities=["image"])
+            if negative_prompt is not None:
+                omni_prompt["negative_prompt"] = negative_prompt
+            omni_prompt["multi_modal_data"] = {"image": pil_images}
+
+            if mask_image is not None:
+                # Mask role is different (alpha channel matters); never normalize.
+                loaded = await _load_input_images([mask_image], normalize_rgb=False)
+                omni_prompt["multi_modal_data"]["mask_image"] = loaded[0]
+
+            if reference_image is not None:
+                loaded = await _load_input_images([reference_image], normalize_rgb=normalize_edit_images_rgb)
+                omni_prompt["multi_modal_data"]["reference_image"] = loaded[0]
+
+            # Keep AR stage target grid in sync with requested output size.
+            # GLM-Image consumes target_h/target_w via mm_processor_kwargs.
+            if width is not None and height is not None:
+                omni_prompt["mm_processor_kwargs"] = {
+                    "target_h": height,
+                    "target_w": width,
+                }
+                # Backward-compatible fallback for processors reading top-level fields.
+                omni_prompt["height"] = height
+                omni_prompt["width"] = width
+
             gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine_client))
             _update_if_not_none(gen_params, "num_outputs_per_prompt", n)
             apply_lora(lora_dict, gen_params)

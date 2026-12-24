@@ -133,7 +133,15 @@ generation task recorded on the application state.
 | Streaming video input and output | `video/streaming.py` |
 | RL rollout sessions | `rollout_router.py` |
 
+Image generation starts with each diffusion stage's defaults, merges
+`extra_params`, then applies explicit model options. A supplied sampling
+grid must be a nonempty list of finite numbers.
+Multi-stage image edits accept ordinary input images and reject separate
+`mask_image` and `reference_image` roles before loading media.
+
 A streaming chat choice records which requested modalities have finished.
+It ignores later output from a finished modality, including repeated audio
+packets, while other choices and modalities can continue.
 The last modality supplies a single terminal reason, preserving text truncation
 and tool calls. If the engine omits a modality, the stream emits any pending
 terminal reason at exhaustion. Each choice tracks completion independently.

@@ -89,6 +89,7 @@ from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, create_wa
 from vllm_omni.entrypoints.openai.chat.diffusion import (
     build_multistage_generation_inputs,
     create_diffusion_chat_completion,
+    image_sampling_overrides,
 )
 from vllm_omni.entrypoints.openai.chat.streaming import stream_chat_completion
 from vllm_omni.entrypoints.openai.diffusion_request_utils import (
@@ -2500,7 +2501,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         height, width = self._resolve_height_width_from_extra_body(extra_body)
 
         seed = extra_body.get("seed")
-        generator_device = extra_body.get("generator_device")
         negative_prompt = extra_body.get("negative_prompt")
 
         pil_images: list[Image.Image] = []
@@ -2520,24 +2520,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             gen_params = OmniDiffusionSamplingParams()
         else:
             gen_params = resolve_diffusion_sampling_params(get_default_sampling_params_list(engine))
-        self._set_if_supported(
-            gen_params,
-            height=height,
-            width=width,
-            seed=seed,
-            num_outputs_per_prompt=extra_body.get("num_outputs_per_prompt"),
-            generator_device=generator_device,
-            quality=extra_body.get("quality"),
-            num_inference_steps=extra_body.get("num_inference_steps"),
-            guidance_scale=extra_body.get("guidance_scale"),
-            true_cfg_scale=extra_body.get("true_cfg_scale", extra_body.get("cfg_scale")),
-            num_frames=extra_body.get("num_frames"),
-            guidance_scale_2=extra_body.get("guidance_scale_2"),
-            layers=extra_body.get("layers"),
-            resolution=extra_body.get("resolution"),
-            strength=extra_body.get("strength"),
-            sigmas=extra_body.get("sigmas"),
-        )
+            self._set_if_supported(gen_params, **image_sampling_overrides(extra_body))
+        self._set_if_supported(gen_params, height=height, width=width, seed=seed)
 
         lora_reqs, lora_scales = parse_lora_requests(extra_body.get("lora"))
         if lora_reqs is not None and lora_scales is not None:

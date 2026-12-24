@@ -644,6 +644,39 @@ def test_multistage_images_async_omni_construction(async_omni_test_client):
     assert captured[1].guidance_scale == 6.5
 
 
+@pytest.mark.parametrize("client_name", ["test_client", "async_omni_test_client"])
+@pytest.mark.parametrize("sigmas", [1, [], [0.5, True], ["bad"], [None]])
+def test_image_generation_rejects_invalid_sigmas(request, client_name, sigmas):
+    client = request.getfixturevalue(client_name)
+    response = client.post("/v1/images/generations", json={"prompt": "draw", "sigmas": sigmas})
+    assert response.status_code == 422
+    assert "sigmas" in response.text
+    assert client.app.state.engine_client.captured_prompt is None
+
+
+@pytest.mark.parametrize("client_name", ["test_client", "async_omni_test_client"])
+def test_image_generation_merges_overrides(request, client_name):
+    client = request.getfixturevalue(client_name)
+    engine = client.app.state.engine_client
+    defaults = engine.default_sampling_params_list[-1]
+    defaults.extra_args = {"keep": 1, "cfg_text_scale": 4.0}
+    response = client.post(
+        "/v1/images/generations",
+        json={
+            "prompt": "draw",
+            "sigmas": [1, 0.5, 0],
+            "extra_params": {"cfg_text_scale": 2.5, "flow_shift": 5.0},
+            "flow_shift": 2.0,
+        },
+    )
+    assert response.status_code == 200
+    params = engine.captured_sampling_params_list[-1]
+    assert params.sigmas == [1.0, 0.5, 0.0]
+    assert params.extra_args == {"keep": 1, "cfg_text_scale": 2.5, "flow_shift": 2.0}
+    assert defaults.extra_args == {"keep": 1, "cfg_text_scale": 4.0}
+    assert defaults.sigmas is None
+
+
 def test_multistage_generate_forwards_layers(async_omni_test_client):
     """Regression: multi-stage /v1/images/generations must forward ``layers``.
 
@@ -1315,6 +1348,12 @@ def test_parameter_validation():
         with pytest.raises(ValueError):
             ImageGenerationRequest(prompt="test", flow_shift=flow_shift)
 
+    for invalid_grid in [[float("inf")], [float("nan")], 1, []]:
+        with pytest.raises(ValueError):
+            ImageGenerationRequest(prompt="test", sigmas=invalid_grid)
+        with pytest.raises(ValueError):
+            ImageGenerationRequest(prompt="test", extra_params={"sigmas": invalid_grid})
+
     # Invalid layers for layered models (must stay within the backend-supported range)
     with pytest.raises(ValueError):
         ImageGenerationRequest(prompt="test", layers=1)
@@ -1936,6 +1975,33 @@ def test_image_edit_resolution_and_size_conflict(async_omni_test_client):
     assert "size" in detail
 
 
+def test_single_stage_edit_preserves_image_roles(test_client):
+    response = test_client.post(
+        "/v1/images/edits",
+        files={
+            "image": make_test_image_bytes((24, 16)),
+            "mask_image": make_test_image_bytes((24, 16)),
+            "reference_image": make_test_image_bytes((32, 32)),
+        },
+        data={"prompt": "edit"},
+    )
+    assert response.status_code == 200
+    data = test_client.app.state.engine_client.captured_prompt["multi_modal_data"]
+    assert data["mask_image"].size == (24, 16)
+    assert data["reference_image"].size == (32, 32)
+
+
+@pytest.mark.parametrize("field", ["mask_image", "reference_image"])
+def test_multistage_edit_rejects_unsupported_image_roles_before_loading(async_omni_test_client, mocker, field):
+    load = mocker.patch("vllm_omni.entrypoints.openai.images.api_router._load_input_images")
+    response = async_omni_test_client.post(
+        "/v1/images/edits", files={"image": b"unread", field: b"unread"}, data={"prompt": "edit"}
+    )
+    assert response.status_code == 400
+    assert field in response.json()["detail"]
+    load.assert_not_awaited()
+
+
 def test_multistage_edit_forwards_overrides_once(async_omni_test_client, mocker):
     from vllm_omni.entrypoints.openai import utils
 
@@ -1964,6 +2030,8 @@ def test_multistage_edit_forwards_overrides_once(async_omni_test_client, mocker)
     [
         ({"name": "missing-path"}, "both name and path"),
         ({"name": "edit", "path": "/tmp/edit", "scale": {}}, "scale"),
+        ({"name": "edit", "path": "/tmp/edit", "scale": "NaN"}, "scale"),
+        ({"name": "edit", "path": "/tmp/edit", "int_id": 1.9}, "int_id"),
     ],
 )
 def test_multistage_images_reject_invalid_lora(async_omni_test_client, edit, invalid, message):

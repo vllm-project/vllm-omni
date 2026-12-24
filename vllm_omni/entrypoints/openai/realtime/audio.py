@@ -40,7 +40,7 @@ def decode_pcm16(audio: str, max_bytes: int = MAX_AUDIO_APPEND_BYTES) -> bytes:
     return decoded
 
 
-def pcm16_wav(audio: bytes) -> bytes:
+def pcm16_wav(audio: bytes | bytearray) -> bytes:
     with io.BytesIO() as buffer:
         with wave.open(buffer, "wb") as wav:
             wav.setnchannels(1)

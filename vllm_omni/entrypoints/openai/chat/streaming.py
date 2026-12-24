@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import copy
 import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -709,6 +710,13 @@ async def stream_chat_completion(
                     yield f"data: {data}\n\n"
 
             elif final_output_type == "audio":
+                # Ignore repeated terminals before encoding audio or recording PCM metrics.
+                active = [output for output in omni_res.outputs if "audio" not in progress[output.index].finished]
+                if not active:
+                    continue
+                if len(active) != len(omni_res.outputs):
+                    omni_res = copy.copy(omni_res)
+                    omni_res.outputs = active
                 req_state = next(
                     (s for s in serving.engine_client.request_states.values() if s.external_request_id == request_id),
                     None,
@@ -742,7 +750,6 @@ async def stream_chat_completion(
                         now_ts=now_ts,
                     )
 
-                role = serving.get_chat_request_role(request)
                 choices_data, header_emitted_indices = serving._create_audio_choice(
                     omni_res,
                     role,
@@ -785,9 +792,10 @@ async def stream_chat_completion(
                 yield f"data: {data}\n\n"
 
             elif final_output_type == "image":
-                role = serving.get_chat_request_role(request)
                 choices_data = []
                 for choice in serving._create_image_choice(omni_res, role, request, stream=True):
+                    if "image" in progress[choice.index].finished:
+                        continue
                     delta = DeltaMessage.model_construct(role=role)
                     object.__setattr__(delta, "content", choice.message.content)
                     if hasattr(delta, "__pydantic_fields_set__"):
@@ -800,6 +808,8 @@ async def stream_chat_completion(
                         stop_reason=choice.stop_reason,
                     )
                     choices_data.append(stream_choice)
+                if not choices_data:
+                    continue
                 chunk = OmniChatCompletionStreamResponse(
                     id=request_id,
                     object=chunk_object_type,

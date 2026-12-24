@@ -231,11 +231,23 @@ async def test_realtime_ip_mode_needs_no_reference(realtime):
     assert sent(realtime)[-1]["type"] == "session.updated"
 
 
+@pytest.mark.parametrize("extra", [b"x", b"abcd"])
+async def test_realtime_invalid_append_preserves_buffer(realtime, extra):
+    realtime._max_audio_filesize_mb = 4 / 1024**2
+    realtime._input_audio.extend(b"ab")
+    await realtime.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(extra).decode()})
+    assert sent(realtime)[-1]["type"] == "error"
+    assert realtime._input_audio == b"ab"
+
+
 async def test_realtime_audio_buffer_commit_is_a_user_turn(realtime):
     pcm = np.zeros(24000, dtype="<i2").tobytes()
     await realtime.handle_event({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode()})
     await realtime.handle_event({"type": "input_audio_buffer.commit"})
-    assert sent(realtime)[-1]["type"] == "input_audio_buffer.committed"
+    created, committed = sent(realtime)[-2:]
+    assert created["type"] == "conversation.item.created"
+    assert created["item"]["content"] == [audio_part(pcm, "pcm16")]
+    assert committed == {"type": "input_audio_buffer.committed", "item_id": created["item"]["id"]}
     assert not realtime._input_audio
     assert realtime.generation_task is None  # Official manual-turn commit waits for response.create.
     audio = realtime._messages[0]["content"][0]["input_audio"]

@@ -529,6 +529,19 @@ async def test_realtime_truncation_configurations(
 
 
 @pytest.mark.asyncio
+async def test_realtime_truncation_keeps_last_feasible_suffix() -> None:
+    connection, renderer = _make_connection(websocket=ScriptedWebSocket())
+    connection.session.config.truncation = "auto"
+    connection.session.config.max_output_tokens = "inf"
+    renderer.token_counts = {0: 10, 1: 25, 2: 45, 3: 110, 4: 120}
+    for index in range(4):
+        connection.session.insert_item(_message_item(f"item_{index}"))
+
+    assert len(await _create_response(connection)) == 1
+    assert _prompt_texts(renderer.conversations[-1]) == ["item_2", "item_3"]
+
+
+@pytest.mark.asyncio
 async def test_realtime_truncation_render_errors() -> None:
     websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket)

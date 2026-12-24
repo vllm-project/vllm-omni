@@ -28,6 +28,7 @@ from vllm.entrypoints.speech_to_text.realtime.connection import RealtimeConnecti
 from vllm_omni.entrypoints.openai.ming3_voices import resolve_stored_voice, voice_id
 from vllm_omni.entrypoints.openai.realtime.audio import (
     SAMPLE_RATE_HZ,
+    decode_pcm16,
     default_audio_config,
     encode_pcm16,
     pcm16_wav,
@@ -98,30 +99,18 @@ class Ming3RealtimeConnection(RealtimeConnection):
             if kind == "session.update":
                 await self._update_session(event)
             elif kind == "input_audio_buffer.append":
-                audio = base64.b64decode(event["audio"], validate=True)
-                if len(audio) % 2:
-                    raise ValueError("PCM16 audio must contain an even number of bytes")
-                if len(self._input_audio) + len(audio) > self._max_audio_filesize_mb * 1024**2:
-                    raise ValueError("Input audio buffer exceeds maximum size")
-                self._input_audio.extend(audio)
+                remaining = self._audio_limit_bytes - len(self._input_audio)
+                self._input_audio.extend(decode_pcm16(event["audio"], max_bytes=remaining))
             elif kind == "input_audio_buffer.clear":
                 self._input_audio.clear()
                 await self.send_json({"type": "input_audio_buffer.cleared"})
             elif kind == "input_audio_buffer.commit":
                 if not self._input_audio:
                     raise ValueError("Cannot commit an empty audio buffer")
-                item = {
-                    "type": "message",
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "input_audio",
-                            "audio": base64.b64encode(self._input_audio).decode(),
-                            "format": "pcm16",
-                        }
-                    ],
-                }
-                await self._add_item(item)
+                # Echo PCM16 to the client, but build the chat turn directly from buffered bytes.
+                content = self._wav_content(pcm16_wav(self._input_audio))
+                part = {"type": "input_audio", "audio": base64.b64encode(self._input_audio).decode(), "format": "pcm16"}
+                await self._record_item({"type": "message", "role": "user", "content": [part]}, [content])
                 self._input_audio.clear()
                 await self.send_json({"type": "input_audio_buffer.committed", "item_id": self._last_item_id})
             elif kind == "conversation.item.create":
@@ -263,6 +252,16 @@ class Ming3RealtimeConnection(RealtimeConnection):
                 await resolve_stored_voice(self.serving._ming3_speech_service, selected)
             session["audio"]["output"]["voice"] = selected
 
+    @property
+    def _audio_limit_bytes(self) -> int:
+        return int(self._max_audio_filesize_mb * 1024**2)
+
+    def _wav_content(self, audio: bytes) -> dict[str, object]:
+        # Native Chat limits the entire file, including any newly added WAV header.
+        if len(audio) > self._audio_limit_bytes:
+            raise ValueError("Conversation audio exceeds maximum size")
+        return {"type": "input_audio", "input_audio": {"data": base64.b64encode(audio).decode(), "format": "wav"}}
+
     async def _add_item(self, item):
         if not isinstance(item, dict):
             raise ValueError("item must be an object")
@@ -271,7 +270,7 @@ class Ming3RealtimeConnection(RealtimeConnection):
         parts = item.get("content", [])
         if not isinstance(parts, list) or not all(isinstance(part, dict) for part in parts):
             raise ValueError("item.content must be an array of objects")
-        content = []
+        content: list[dict[str, object]] = []
         for part in parts:
             if part.get("type") in {"input_text", "text"}:
                 if not isinstance(part.get("text"), str):
@@ -284,7 +283,7 @@ class Ming3RealtimeConnection(RealtimeConnection):
                 audio = base64.b64decode(part["audio"], validate=True)
                 if not audio:
                     raise ValueError("Conversation audio cannot be empty")
-                if len(audio) > self._max_audio_filesize_mb * 1024**2:
+                if len(audio) > self._audio_limit_bytes:
                     raise ValueError("Conversation audio exceeds maximum size")
                 if fmt == "wav":
                     try:
@@ -299,23 +298,14 @@ class Ming3RealtimeConnection(RealtimeConnection):
                     if len(audio) % 2:
                         raise ValueError("Invalid PCM16 audio")
                     audio = pcm16_wav(audio)
-                # Native Chat media loading limits the encoded file, including
-                # the WAV header added to raw PCM or a committed input buffer.
-                if len(audio) > self._max_audio_filesize_mb * 1024**2:
-                    raise ValueError("Conversation audio exceeds maximum size")
-                content.append(
-                    {
-                        "type": "input_audio",
-                        "input_audio": {
-                            "data": base64.b64encode(audio).decode(),
-                            "format": "wav",
-                        },
-                    }
-                )
+                content.append(self._wav_content(audio))
             else:
                 raise ValueError(f"Unsupported conversation content: {part.get('type')}")
         if not content:
             raise ValueError("Message content cannot be empty")
+        await self._record_item(item, content)
+
+    async def _record_item(self, item: dict[str, Any], content: list[dict[str, object]]) -> None:
         self._messages.append({"role": item["role"], "content": content})
         self._last_item_id = item.get("id") or f"item_{uuid4().hex}"
         await self.send_json({"type": "conversation.item.created", "item": {**item, "id": self._last_item_id}})

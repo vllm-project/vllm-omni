@@ -20,6 +20,7 @@ LONGEVITY:
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -123,11 +124,18 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
         scale = float(lora_scale) if lora_scale is not None else None
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("Invalid lora scale: expected a number.") from exc
-    try:
-        adapter_id = int(lora_int_id)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("Invalid lora int_id: expected an integer.") from exc
-    return LoRARequest(str(lora_name), adapter_id, str(lora_path)), scale
+    if isinstance(lora_scale, bool) or (scale is not None and not math.isfinite(scale)):
+        raise ValueError("Invalid lora scale: expected a finite number.")
+
+    # Preserve integer strings without truncating fractional IDs or accepting bools.
+    if isinstance(lora_int_id, str):
+        try:
+            lora_int_id = int(lora_int_id)
+        except ValueError as exc:
+            raise ValueError("Invalid lora int_id: expected a positive integer.") from exc
+    if isinstance(lora_int_id, bool) or not isinstance(lora_int_id, int) or lora_int_id <= 0:
+        raise ValueError("Invalid lora int_id: expected a positive integer.")
+    return LoRARequest(str(lora_name), lora_int_id, str(lora_path)), scale
 
 
 def parse_lora_requests(

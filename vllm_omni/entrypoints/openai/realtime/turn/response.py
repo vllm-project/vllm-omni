@@ -190,7 +190,7 @@ class ResponseMixin(TurnConversation):
             target = int(limit * AUTO_TRUNCATION_TARGET_RATIO)
         elif mode == "retention_ratio":
             trigger = limit
-            target = int(limit * ratio)
+            target = min(limit, int(limit * ratio))
         else:  # disabled
             trigger = limit
             target = limit
@@ -206,30 +206,23 @@ class ResponseMixin(TurnConversation):
             )
             return None
 
-        all_items = items
-        if not all_items:
-            return None if total > limit else all_items
+        if not items:
+            return None if total > limit else items
 
         low = 1
-        high = len(all_items)
-        feasible_index: int | None = None
+        high = len(items)
         while low < high:
             middle = (low + high) // 2
-            items = all_items[middle:]
-            total = await count_tokens(items)
-            if total <= target:
+            if await count_tokens(items[middle:]) <= target:
                 high = middle
-                feasible_index = middle
             else:
                 low = middle + 1
 
-        if feasible_index != low:
-            items = all_items[low:]
-            total = await count_tokens(items)
-
-        if total > limit:
+        # A nonempty suffix at convergence already met the target. Only the
+        # empty suffix can be untested (instructions alone may exceed the limit).
+        if low == len(items) and await count_tokens([]) > limit:
             return None
-        return items
+        return items[low:]
 
     async def _preflight_response(
         self, response: _ResolvedResponse, event_id: str | None
