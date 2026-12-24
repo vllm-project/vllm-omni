@@ -197,18 +197,12 @@ def test_prompt_to_cache_path_marks_producer_source_and_rebuilds_on_replacement(
         _conditioning_projection_revision=lambda: ("owner", 1),
         condition_embedder=SimpleNamespace(text_embedder=lambda value: value * 2),
         blocks=[
-            SimpleNamespace(
-                attn2=SimpleNamespace(project_kv=lambda value: (value.unsqueeze(2), value.unsqueeze(2)))
-            )
+            SimpleNamespace(attn2=SimpleNamespace(project_kv=lambda value: (value.unsqueeze(2), value.unsqueeze(2))))
         ],
     )
     with HeliosConditioningCache(immutable_accelerator_sources=True) as cache:
-        first, _ = HeliosTransformer3DModel._prepare_conditioning(
-            transformer, state.prompt_embeds, cache, "positive"
-        )
-        hit, _ = HeliosTransformer3DModel._prepare_conditioning(
-            transformer, state.prompt_embeds, cache, "positive"
-        )
+        first, _ = HeliosTransformer3DModel._prepare_conditioning(transformer, state.prompt_embeds, cache, "positive")
+        hit, _ = HeliosTransformer3DModel._prepare_conditioning(transformer, state.prompt_embeds, cache, "positive")
         assert hit is first
 
         with torch.inference_mode():

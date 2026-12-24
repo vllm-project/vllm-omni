@@ -88,9 +88,7 @@ def comparison_snapshot(
     metadata and projection revision alone, with no value comparison.
     """
     owner_guarantees_immutability = (
-        immutable_accelerator_source
-        and source.device.type != "cpu"
-        and is_request_owned_source(source)
+        immutable_accelerator_source and source.device.type != "cpu" and is_request_owned_source(source)
     )
     if version is not None or owner_guarantees_immutability:
         return None
