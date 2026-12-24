@@ -789,7 +789,7 @@ async def test_server_worker_applies_speech_only_endpoint_restrictions(
         del args, kwargs
         yield engine
 
-    async def fake_init_app_state(engine_client, state, args):
+    async def fake_init_app_state(engine_client, state, args, *, engine_tasks):
         del args
         state.engine_client = engine_client
         state.openai_serving_chat = chat_handler

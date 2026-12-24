@@ -424,7 +424,7 @@ async def omni_run_server_worker(
         # that understand the multi-stage orchestrator lifecycle.
         _register_omni_exception_handlers(app)
 
-        await omni_init_app_state(engine_client, app.state, args)
+        await omni_init_app_state(engine_client, app.state, args, engine_tasks=supported_tasks)
 
         # Complete the configured video request before serve_http can expose
         # /health or admit user traffic. Failure unwinds the engine context.
@@ -1097,6 +1097,8 @@ async def omni_init_app_state(
     engine_client: EngineClient,
     state: State,
     args: Namespace,
+    *,
+    engine_tasks: tuple[str, ...] | None = None,
 ) -> None:
     """Initialize the FastAPI application state for omni API server.
 
@@ -1108,6 +1110,7 @@ async def omni_init_app_state(
         engine_client: Engine client instance (AsyncOmni)
         state: FastAPI application state object to initialize
         args: Parsed command-line arguments
+        engine_tasks: Task selection used to build the app, if already queried.
     """
     # AsyncOmni already exposes the selected deploy path, including the model's
     # default YAML. Reuse the loader for base_config inheritance; API-only cache
@@ -1118,20 +1121,12 @@ async def omni_init_app_state(
     # Get vllm_config from engine_client (following 0.14.0 pattern)
     vllm_config = await openai_app_state._get_vllm_config(engine_client)
 
-    supported_tasks = frozenset(await _supported_tasks(engine_client))
+    supported_tasks = frozenset(engine_tasks if engine_tasks is not None else await _supported_tasks(engine_client))
     state.supported_tasks = supported_tasks
     logger.info("Supported tasks: %s", supported_tasks)
 
-    if args.served_model_name is not None:
-        served_model_names = args.served_model_name
-    else:
-        served_model_names = [args.model]
-
-    if args.enable_log_requests:
-        request_logger = RequestLogger(max_log_len=args.max_log_len)
-    else:
-        request_logger = None
-
+    served_model_names = args.served_model_name if args.served_model_name is not None else [args.model]
+    request_logger = RequestLogger(max_log_len=args.max_log_len) if args.enable_log_requests else None
     base_model_paths = [BaseModelPath(name=name, model_path=args.model) for name in served_model_names]
     state.openai_realtime_handler = TurnRealtimeHandler.from_engine_client(engine_client)
     state.engine_client = engine_client

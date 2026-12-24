@@ -755,7 +755,7 @@ async def test_server_worker_keeps_engine_alive_until_http_shutdown(monkeypatch,
         del engine_client
         return None
 
-    async def fake_init_app_state(engine_client, state, args):
+    async def fake_init_app_state(engine_client, state, args, *, engine_tasks):
         del engine_client, state, args
         events.append("init_app_state")
 
