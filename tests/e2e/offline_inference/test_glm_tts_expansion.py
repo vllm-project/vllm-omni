@@ -21,10 +21,6 @@ from vllm_omni.model_executor.models.glm_tts.glm_tts import build_glm_tts_prefil
 
 pytestmark = [pytest.mark.slow, pytest.mark.tts]
 
-_SKIP_ISSUE_10979 = pytest.mark.skip(
-    reason="https://github.com/vllm-project/vllm-omni/issues/10979",
-)
-
 MODEL = os.environ.get("GLM_TTS_MODEL_PATH", "zai-org/GLM-TTS")
 REF_TEXT = "他当时还跟线下其他的站姐吵架，然后，打架进局子了。"
 TRANSCRIPT_LANGUAGE = "zh"
@@ -87,7 +83,6 @@ def _get_deploy_config(*, async_chunk: bool) -> str:
     )
 
 
-@_SKIP_ISSUE_10979
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("async_chunk", ASYNC_CHUNK_MODES)
 def test_offline_voice_clone_zh(async_chunk: bool) -> None:
@@ -131,8 +126,17 @@ def test_offline_voice_clone_zh(async_chunk: bool) -> None:
         audio = _concat_audio(audio_mm["audio"])
         assert audio.size > 0, "Generated audio is empty"
 
+        sample_rate = _extract_sample_rate(audio_mm)
+        duration = float(audio.size) / sample_rate
+        reference_audio, reference_sr = prompt_audio
+        reference_duration = float(reference_audio.size) / reference_sr
+        assert duration < reference_duration, (
+            f"voice-clone output is {duration:.2f}s, not shorter than the {reference_duration:.2f}s "
+            "reference clip; stage 1 likely vocoded the reference prefix instead of cropping it"
+        )
+
         with tempfile.NamedTemporaryFile(suffix=".wav") as out_file:
-            sf.write(out_file.name, audio, samplerate=_extract_sample_rate(audio_mm), format="WAV")
+            sf.write(out_file.name, audio, samplerate=sample_rate, format="WAV")
             transcript = convert_audio_file_to_text(out_file.name, language=TRANSCRIPT_LANGUAGE)
             audio_bytes = open(out_file.name, "rb").read()
 

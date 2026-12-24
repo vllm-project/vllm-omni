@@ -27,6 +27,65 @@ def test_mxfp4_config_get_name():
     assert DiffusionMXFP4Config.get_name() == "mxfp4"
 
 
+def test_c7_rejects_fp16_before_weight_allocation(mocker):
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config, NPUMxfp4OnlineLinearMethod
+    from vllm_omni.quantization.mxfp8_config import _LazyWeightMixin
+
+    allocate = mocker.patch.object(_LazyWeightMixin, "create_weights")
+    method = NPUMxfp4OnlineLinearMethod(DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7"))
+    layer = torch.nn.Module()
+    with pytest.raises(ValueError, match="C7.*weight.*float16"):
+        method.create_weights(layer, 64, [64], 64, 64, torch.float16)
+    allocate.assert_not_called()
+    assert not tuple(layer.parameters())
+
+
+@pytest.mark.parametrize(
+    "recipe,dtype", [("default", torch.float16), ("default", torch.bfloat16), ("mxfp4_c7", torch.bfloat16)]
+)
+def test_online_weight_dtype_preserves_shared_loader(mocker, recipe, dtype):
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config, NPUMxfp4OnlineLinearMethod
+    from vllm_omni.quantization.mxfp8_config import _LazyWeightMixin
+
+    allocate = mocker.spy(_LazyWeightMixin, "create_weights")
+    method = NPUMxfp4OnlineLinearMethod(DiffusionMXFP4Config(mxfp4_recipe=recipe))
+    layer = torch.nn.Module()
+    method.create_weights(layer, 64, [32, 32], 64, 64, dtype)
+    allocate.assert_called_once()
+    assert layer.weight.device.type == "meta"
+    assert layer.weight.dtype == dtype
+    assert layer.logical_widths == [32, 32]
+
+
+def test_c7_rejects_fp16_activation_before_quantization(mocker):
+    from vllm_omni.quantization import mxfp4_config
+
+    quantize = mocker.patch.object(mxfp4_config, "_npu_quantize_mxfp4", return_value=(None, None))
+    method = mxfp4_config.NPUMxfp4OnlineLinearMethod(mxfp4_config.DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7"))
+    matmul = mocker.patch.object(method, "_quant_matmul")
+    with pytest.raises(ValueError, match="C7.*activation.*float16"):
+        method.apply(torch.nn.Module(), torch.ones(2, 64, dtype=torch.float16))
+    quantize.assert_not_called()
+    matmul.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "recipe,dtype", [("default", torch.float16), ("default", torch.bfloat16), ("mxfp4_c7", torch.bfloat16)]
+)
+def test_activation_dtype_reaches_selected_recipe(mocker, recipe, dtype):
+    from vllm_omni.quantization import mxfp4_config
+
+    x = torch.ones(2, 64, dtype=dtype)
+    quantize = mocker.patch.object(mxfp4_config, "_npu_quantize_mxfp4", return_value=(x, torch.ones(2, 2)))
+    method = mxfp4_config.NPUMxfp4OnlineLinearMethod(mxfp4_config.DiffusionMXFP4Config(mxfp4_recipe=recipe))
+    matmul = mocker.patch.object(method, "_quant_matmul", return_value=x)
+    torch.testing.assert_close(method.apply(torch.nn.Module(), x), x)
+    quantize.assert_called_once()
+    torch.testing.assert_close(quantize.call_args.args[0], x)
+    assert quantize.call_args.args[1:] == (0, recipe)
+    matmul.assert_called_once()
+
+
 @pytest.mark.parametrize("value", [True, False, None, "2", 2.0, 1, -1, 3])
 def test_mxfp4_scale_alg_rejects_invalid_values(value):
     from vllm_omni.quantization import build_quant_config
@@ -1214,3 +1273,54 @@ def test_xpu_online_method_keeps_vllm_weight_lifecycle():
 
     for name in ("create_weights", "process_weights_after_loading"):
         assert getattr(VllmMxfp4OnlineLinearMethod, name) is getattr(Mxfp4OnlineLinearMethod, name)
+
+
+@pytest.mark.parametrize("recipe", ["default", "mxfp4_c7"])
+@pytest.mark.parametrize("declare_recipe", [False, True])
+def test_runtime_recipe_survives_checkpoint_policy_rebuild(recipe, declare_recipe):
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    active = DiffusionMXFP4Config(mxfp4_recipe=recipe)
+    disk = {"quant_method": "mxfp4", "ignored_layers": ["proj_out"]}
+    if declare_recipe:
+        disk["mxfp4_recipe"] = recipe
+    resolved = resolve_quant_config_from_disk(active, disk)
+    assert resolved.mxfp4_recipe == recipe
+    assert resolved.ignored_layers == ["proj_out"]
+    assert active.ignored_layers == [] and active.mxfp4_recipe == recipe
+    assert ("mxfp4_recipe" in disk) == declare_recipe
+
+
+def test_runtime_c7_rejects_serialized_checkpoint_during_rebuild():
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    active = DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7")
+    with pytest.raises(ValueError, match="native C7 requires floating weights"):
+        resolve_quant_config_from_disk(active, {"quant_method": "mxfp4", "is_checkpoint_mxfp4_serialized": True})
+    assert active.mxfp4_recipe == "mxfp4_c7"
+    assert not active.is_checkpoint_mxfp4_serialized
+
+
+@pytest.mark.parametrize("runtime_recipe,disk_recipe", [("mxfp4_c7", "default"), ("default", "mxfp4_c7")])
+def test_conflicting_runtime_and_disk_recipes_fail_before_rebuild(runtime_recipe, disk_recipe):
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    active = DiffusionMXFP4Config(mxfp4_recipe=runtime_recipe)
+    with pytest.raises(ValueError, match="mxfp4_recipe"):
+        resolve_quant_config_from_disk(active, {"quant_method": "mxfp4", "mxfp4_recipe": disk_recipe})
+
+
+def test_c7_disk_detection_and_method_only_metadata_remain_supported():
+    from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+
+    disk = {"quant_method": "mxfp4", "mxfp4_recipe": "mxfp4_c7", "ignored_layers": ["proj_out"]}
+    detected = resolve_quant_config_from_disk(None, disk)
+    assert detected.mxfp4_recipe == "mxfp4_c7"
+    assert detected.ignored_layers == ["proj_out"]
+    active = DiffusionMXFP4Config(mxfp4_recipe="mxfp4_c7")
+    assert resolve_quant_config_from_disk(active, "mxfp4") is active
+    assert resolve_quant_config_from_disk(active, {"quant_method": "mxfp4"}) is active

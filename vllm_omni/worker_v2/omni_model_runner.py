@@ -882,6 +882,15 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     def _dummy_sampler_run(self, hidden_states: Any) -> Any:
         """Warm the sampler without consuming request-local model state."""
         if self._kstep_frames > 1:
+            warmup = getattr(self.model, "warmup_kstep_sampling_kernels", None)
+            if self.device.type == "cuda" and torch.version.hip is None and callable(warmup):
+                warmup(
+                    self.device,
+                    dtype=self.dtype,
+                    frames=self._kstep_frames,
+                    max_rows=min(self.max_num_reqs, 16),
+                    vocab_size=self.vocab_size,
+                )
             return None
         prompt_logits_fn = getattr(self.model, "compute_prompt_logits", None)
         if not callable(prompt_logits_fn):
@@ -1387,11 +1396,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         """Merge updated additional_information into intermediate_buffer.
 
-        In async_chunk mode, chunk_transfer_adapter attaches updated
-        additional_information (e.g. thinker_decode_embeddings) to
-        OmniCachedRequestData for cached requests every schedule step.
-        Upstream GPUModelRunner.update_requests does not handle this
-        field, so we merge it into the intermediate buffer here.
+        Apply cached request updates from the scheduler to the runner's
+        intermediate buffer. Connector payloads arrive via the data plane.
         """
         super().update_requests(scheduler_output)
 

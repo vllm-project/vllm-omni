@@ -32,6 +32,7 @@ class _AttentionScales:
     _v_scale_float: float = 1.0
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY])
 def test_full_decode_graph_matches_fa3_aot_schedule(graph_mode, tmp_path):

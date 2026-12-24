@@ -13,7 +13,11 @@ from vllm_omni.model_executor.models.common.ming.whisper_encoder import WhisperA
 from vllm_omni.model_executor.models.ming3_audio.audio_encoder_graphs import Ming3AudioEncoderGraphs
 from vllm_omni.model_executor.models.ming3_audio.ming3_audio import BailingMoeV3AudioForConditionalGeneration
 
-pytestmark = [pytest.mark.core_model, pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required"),
+    pytest.mark.nvidia_only,
+]
 
 
 @pytest.fixture(scope="module", params=[False, True])

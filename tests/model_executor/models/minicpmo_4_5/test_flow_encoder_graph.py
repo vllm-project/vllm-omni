@@ -213,6 +213,7 @@ def test_startup_precapture_admission_policy(fake_capture, mock_nvidia_platform,
     probes = []
     backend = SimpleNamespace(
         _chunk_encoder_graph=graphs,
+        _flow_cache_suffix=100,
         _chunk_encoder_token_widths=(6,),
         _chunk_encoder_steady_width=6,
         _flow_supports_graphs=lambda: True,
@@ -1105,3 +1106,119 @@ def test_capture_prompt_does_not_publish_key_when_replay_stream_fails(monkeypatc
     assert runner._prompt_replay_stream is None
     assert runner.exact_graphs == {}
     assert runner.stats["captures"] == 0
+
+
+@pytest.mark.cpu
+def test_side_stream_and_non_cuda_capture_pause_gc(monkeypatch):
+    from unittest.mock import Mock
+
+    feg, _, _ = _stub_cuda_capture(monkeypatch)
+    monkeypatch.setattr(feg.torch.cuda, "Stream", Mock)
+
+    side_stream_gc: list[bool] = []
+
+    def prompt_body(ids, **_k):
+        side_stream_gc.append(gc.isenabled())
+        return ids.float(), ids.float(), ids.float()
+
+    non_cuda_gc: list[bool] = []
+    weight = torch.randn(_HIDDEN, _HIDDEN, generator=torch.Generator().manual_seed(0))
+    graphs = FlowEncoderGraphs(
+        functools.partial(_encode, weight=weight),
+        rows=(1,),
+        token_widths=[6],
+        lookahead=_LOOKAHEAD,
+        upsample=2,
+    )
+
+    def record_non_cuda(views):
+        non_cuda_gc.append(gc.isenabled())
+        return SimpleNamespace(replay=functools.partial(graphs._body, views))
+
+    monkeypatch.setattr(graphs, "_record", record_non_cuda)
+
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        runner = FlowEncoderGraphs(prompt_body, max_graphs=1)
+        assert runner.capture_prompt(torch.zeros(2, 4, dtype=torch.long), ())
+        side_stream_gc_after = gc.isenabled()
+
+        assert (
+            graphs.capture(
+                [(1, 6, 8)],
+                cnn_shape=_CNN,
+                att_layout=(_DEPTH, _HEADS, _WIDTH),
+                hidden_dim=_HIDDEN,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+            )
+            == 1
+        )
+        non_cuda_gc_after = gc.isenabled()
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+
+    assert side_stream_gc == [True, True, False]
+    assert side_stream_gc_after
+    assert non_cuda_gc == [False]
+    assert non_cuda_gc_after
+
+
+def test_cuda_flow_attention_preserves_checkpoint_and_cpu_cross_attention():
+    attention = pytest.importorskip("cosyvoice2.transformer.attention")
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention
+
+    norm = attention.RelPositionMultiHeadedAttention(2, 16, 0, key_bias=False).eval()
+    packed = CudaFlowSelfAttention(norm)
+    assert set(packed.state_dict()) == set(norm.state_dict())
+    x, y, z = torch.randn(3, 1, 4, 16)
+    pe = torch.randn(1, 7, 16)
+    with torch.inference_mode():
+        torch.testing.assert_close(packed(x, y, z, pos_emb=pe), norm(x, y, z, pos_emb=pe), rtol=0, atol=0)
+
+
+@_requires_nvidia_capture
+@pytest.mark.parametrize("autocast", [False, True])
+def test_cuda_flow_attention_handles_cached_and_fully_masked_rows(autocast):
+    attention = pytest.importorskip("cosyvoice2.transformer.attention")
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention
+
+    dtype = torch.float32 if autocast else torch.float16
+    attention = attention.RelPositionMultiHeadedAttention(8, 512, 0).cuda().to(dtype).eval()
+    packed = CudaFlowSelfAttention(attention)
+    x = torch.randn(2, 25, 512, device="cuda", dtype=dtype)
+    cache = x.new_zeros(2, 8, 75, 128)
+    pe = x.new_empty(1, 199, 512).normal_()
+    mask = torch.ones(2, 1, 100, device="cuda", dtype=torch.bool)
+    mask[0] = False
+    mask[1, :, :13] = False
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=autocast):
+        ref, original_history = attention(x, x, x, mask, pe, cache)
+        out, history = packed(x, x, x, mask, pe, cache)
+        assert "_packed_flow_qkv" in packed.__dict__
+        torch.testing.assert_close(out, ref, rtol=0.003, atol=0.003)
+        torch.testing.assert_close(history, original_history, rtol=0.003, atol=0.003)
+        torch.testing.assert_close(out[0], ref[0], rtol=0, atol=0)
+
+
+def test_flow_attention_cpu_fallback_preserves_weights_and_cross_attention():
+    attention_module = pytest.importorskip("cosyvoice2.transformer.attention")
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention
+
+    attention = attention_module.RelPositionMultiHeadedAttention(2, 8, dropout_rate=0.0).eval()
+    packed = CudaFlowSelfAttention(attention)
+    assert dict(packed.named_parameters()).keys() == dict(attention.named_parameters()).keys()
+    for name, param in attention.named_parameters():
+        assert packed.get_parameter(name) is param
+    query = torch.randn(1, 3, 8, requires_grad=True)
+    context = torch.randn_like(query)
+    position = torch.randn_like(query)
+    reference, cache = attention(query, context, context, pos_emb=position)
+    actual, actual_cache = packed(query, context, context, pos_emb=position)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    torch.testing.assert_close(actual_cache, cache, rtol=0, atol=0)
+    grad = torch.autograd.grad(actual.sum(), query)[0]
+    torch.testing.assert_close(grad, torch.autograd.grad(reference.sum(), query)[0], rtol=0, atol=0)
+    assert "_packed_flow_qkv" not in packed.__dict__

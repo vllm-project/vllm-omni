@@ -125,6 +125,7 @@ class Ids(TypedDict, total=False):
 
 class OmniPayloadMeta(TypedDict, total=False):
     finished: torch.Tensor
+    skip_generation: bool
     is_segment_finished: torch.Tensor
     stream_finished: torch.Tensor
     request_id: str
@@ -254,6 +255,7 @@ class IdsStruct(_StructBase):
 
 class MetaStruct(_StructBase):
     finished: torch.Tensor | None = None
+    skip_generation: bool | None = None
     is_segment_finished: torch.Tensor | None = None
     stream_finished: torch.Tensor | None = None
     request_id: str | None = None
@@ -308,14 +310,13 @@ class MetaStruct(_StructBase):
     audio_seed: int | None = None
     token_role_ids: torch.Tensor | None = None
     minimax_h3_prepared_reference_videos: str | None = None
+    ace_condition_json: str | None = None
     # Assistant text-token count the request's prompt has reached when this
     # payload was produced: a running count over the request's text ids, which
     # covers every segment a resumable request has been fed so far.  A consumer
     # derives one segment's n_k as the increase between consecutive segment
     # boundaries; the value itself is not segment-local.
     request_text_tokens: int | None = None
-    # Duplex session stats (RFC #8325): [epoch, seq] of the chunk the sending
-    # request worked on, stamped by the chunk transfer adapter.
     duplex_perf_chunk: list[int] | None = None
     decode_span: bool | None = None
     committed_token_count: int | None = None

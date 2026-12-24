@@ -30,7 +30,7 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [
     pytest.mark.diffusion,
     pytest.mark.full_model,
-    *hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2),
+    *hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=2),
 ]
 
 

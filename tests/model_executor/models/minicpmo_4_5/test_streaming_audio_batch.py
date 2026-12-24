@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """The cross-session batched streaming audio encoder against the per-session path."""
 
+import contextlib
+import gc
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -322,7 +324,7 @@ def test_isolated_graph_rejects_reentry_and_fences_work_on_error(mocker):
     assert replay.call_count == stream.record_event.call_count == 2
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.inference_mode()
 def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
     if not torch.cuda.is_available():
@@ -422,3 +424,50 @@ def test_duplex_audio_graphs_capture_while_the_model_loads(monkeypatch, session_
     )
     model._capture_duplex_audio_graphs()
     assert len(calls) == captures
+
+
+@pytest.mark.cpu
+def test_streaming_audio_graph_capture_pauses_gc(monkeypatch, mocker) -> None:
+    encoder = mocker.Mock()
+    encoder.conv1.weight = SimpleNamespace(device=torch.device("cuda"), dtype=torch.float32)
+    encoder.config = SimpleNamespace(d_model=32, encoder_attention_heads=2, num_mel_bins=N_MELS)
+    encoder.embed_positions.weight = torch.empty(40, 32)
+    encoder.layers = [object()]
+    mocker.patch("torch.Event")
+    graph = StreamingAudioGraphEncoder(
+        encoder,
+        nn.Identity(),
+        nn.Identity(),
+        unit_frames=24,
+        pool_step=1,
+        batch_sizes=(1,),
+        cache_buckets=(32,),
+        isolated_pool=True,
+    )
+    graph.device = torch.device("cpu")
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "Stream", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", mocker.Mock())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *_a, **_k: contextlib.nullcontext())
+
+    gc_states: list[bool] = []
+
+    def fake_forward(*_args):
+        gc_states.append(gc.isenabled())
+        return torch.zeros(1, graph.pooled_length, 32)
+
+    monkeypatch.setattr(graph, "_forward", fake_forward)
+
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        graph.capture()
+        gc_after = gc.isenabled()
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+
+    assert gc_states == [True, True, True, False]
+    assert gc_after

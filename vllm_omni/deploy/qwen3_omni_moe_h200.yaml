@@ -25,7 +25,6 @@ stages:
     gpu_memory_utilization: 0.22
   - stage_id: 2
     devices: "0"
-    gpu_memory_utilization: 0.10
 
 platforms:
   cuda:

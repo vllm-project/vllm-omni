@@ -17,7 +17,6 @@ one private pool; a replay's results stay valid until the next replay.
 
 from __future__ import annotations
 
-import contextlib
 import math
 import weakref
 from collections import Counter, OrderedDict
@@ -31,6 +30,7 @@ from torch.nn import functional as F
 from vllm.logger import init_logger
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
 from vllm_omni.utils.cuda_stream import create_cuda_stream
 
 from ..encoder_graph import NPUEncoderGraphRunners
@@ -66,6 +66,13 @@ def _precision_state() -> tuple[object, ...]:
 
 
 def _capture_on_side_stream(device: torch.device, amp: tuple[bool, torch.dtype], fn: Callable[[], Any]):
+    """Warm up and capture ``fn`` on a side stream while pausing automatic GC.
+
+    Uses ``pause_gc_during_capture()`` to avoid a per-capture heap scan here;
+    ``FlowEncoderGraphs.capture()`` and ``_install_capture()`` keep
+    ``freeze_gc_for_cudagraph_capture()`` so explicit ``gc.collect()`` calls
+    mid-capture cannot finalize frozen stale graphs.
+    """
     caller = torch.cuda.current_stream(device)
     stream = create_cuda_stream(device)
     stream.wait_stream(caller)
@@ -74,7 +81,7 @@ def _capture_on_side_stream(device: torch.device, amp: tuple[bool, torch.dtype],
             for _ in range(2):
                 fn()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with pause_gc_during_capture(), torch.cuda.graph(graph, stream=stream):
                 outputs = fn()
     finally:
         caller.wait_stream(stream)
@@ -348,7 +355,7 @@ class FlowEncoderGraphs:
         try:
             # Cyclic GC during capture can reset a stale CUDAGraph and invalidate the capture; vLLM guards its
             # captures the same way. Wrap the batch once: the helper runs full collections and must not nest.
-            gc_guard = freeze_gc_for_cudagraph_capture() if device.type == "cuda" else contextlib.nullcontext()
+            gc_guard = freeze_gc_for_cudagraph_capture() if device.type == "cuda" else pause_gc_during_capture()
             with gc_guard:
                 for key, layout in zip(keys, layouts, strict=True):
                     with torch.inference_mode(False):

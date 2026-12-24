@@ -138,6 +138,15 @@ _BLOCK_PREFIXES = (
 )
 
 
+def check_fasth3_vsa_strategy(od_config: Any) -> None:
+    attention = getattr(od_config, "diffusion_attention_config", None)
+    if getattr(attention, "strategy", None) is not None:
+        raise ValueError(
+            "FastH3 VSA compression gates require FASTVIDEO_VSA attention in every DiT layer. "
+            "Remove the attention strategy and use --diffusion-attention-backend FASTVIDEO_VSA."
+        )
+
+
 def _resolve_dit_attention_spec(od_config: Any):
     """Resolve the same exact role and category as the DiT attention layers."""
     attention_config = getattr(od_config, "diffusion_attention_config", None)
@@ -643,6 +652,7 @@ class FastH3WeightFusion(MiniMaxH3WeightFusion):
                 f"{resolve_offload_strategy(od_config).value} offload. Serve it without offload."
             )
         if self.requires_vsa:
+            check_fasth3_vsa_strategy(od_config)
             backend = _resolve_dit_attention_backend(od_config)
             if backend != "FASTVIDEO_VSA":
                 raise ValueError(

@@ -130,6 +130,7 @@ def test_the_slow_loading_jobs_prewarm_their_models():
         "Qwen3-Omni Duplex Playback",
         "MiniCPM-o 4.5 Daily-Omni Accuracy",
         "MiniCPM-o 4.5 Seed-TTS Accuracy",
+        "Diffusion X2I · Perf · Qwen-Image-2.1 Ulysses · 4-GPU",
         "Qwen-Image Edit and Layered online · 2-GPU",
         "Boogu online · 2-GPU",
     }

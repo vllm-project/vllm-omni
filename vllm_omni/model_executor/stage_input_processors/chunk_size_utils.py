@@ -285,8 +285,7 @@ class AdaptiveChunkController:
 
         Mirrors stream_client.py's underrun model so total_gap_s is
         comparable to the client-reported AUDIO_UNDERRUN. Fires on
-        ``finished`` which is ``is_segment_finished or is_finished`` (see
-        chunk_transfer_adapter), so a resumable /v1/realtime session emits
+        ``finished`` at a segment or request boundary, so a resumable session emits
         one line per segment. INFO level so it is visible by default
         without any env var or dedicated logger. Only emits fields vLLM
         stats do NOT already report: chunk-size trajectory, per-chunk

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -66,6 +67,71 @@ def _audio_codes(payload) -> list[int]:
     assert payload.codes is not None
     assert payload.codes.audio is not None
     return payload.codes.audio.tolist()
+
+
+@pytest.mark.parametrize("decode_index,batch_size", [(0, 2), (1, 2), (1, 3)])
+@pytest.mark.parametrize("async_chunk", [False, True])
+def test_glm_tts_mixed_prefill_decode_keeps_each_reference(decode_index, batch_size, async_chunk):
+    from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
+        _OmniConnectorPayloadTransportMixin,
+    )
+    from vllm_omni.model_executor.models.glm_tts.glm_tts import GLMTTSForConditionalGeneration
+    from vllm_omni.utils.mm_outputs import to_payload_element
+    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    rows = [
+        {
+            "speech_tokens": torch.full((2, 1), -1),
+            "prompt_speech_token": torch.tensor([i, i + 1]),
+            "prompt_feat": torch.full((3, 4), float(i)),
+            "embedding": torch.full((4,), float(i)),
+        }
+        for i in range(batch_size)
+    ]
+    decoding = rows[decode_index]
+    first = model.make_omni_output(torch.zeros(2, 4), model_intermediate_buffer=[decoding])
+    initial = {key: to_payload_element(value, 0, 0, 2) for key, value in first.multimodal_outputs.items()}
+
+    decoding["speech_tokens"] = torch.tensor([[17]])
+    lengths = np.array([len(row["speech_tokens"]) for row in rows])
+    offsets = np.cumsum([0, *lengths])
+    mixed = model.make_omni_output(torch.zeros(offsets[-1], 4), model_intermediate_buffer=rows)
+    mm = mixed.multimodal_outputs
+    if async_chunk:
+        payloads, _ = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+            mm, offsets, lengths, batch_size, offsets[-1]
+        )
+    else:
+        payloads = OmniARModelRunner._build_pooler_output_from_cpu(None, mm, offsets, lengths, batch_size)
+
+    for i, row in enumerate(rows):
+        for key in ("prompt_speech_token", "prompt_feat", "embedding"):
+            assert len(mm[key]) == batch_size
+            expected = None if i == decode_index else row[key]
+            torch.testing.assert_close(to_payload_element(mm[key], i, offsets[i], offsets[i + 1]), expected)
+            torch.testing.assert_close(payloads[i][key], expected)
+
+    delta = payloads[decode_index]
+    if async_chunk:
+        transfer = _transfer_manager()
+        request = _Request()
+        assert ar_to_dit_async_chunk(transfer, initial, request) is None
+        terminal = ar_to_dit_async_chunk(transfer, delta, request, is_finished=True)
+        assert _audio_codes(terminal) == [17]
+        embed = terminal.embed
+        torch.testing.assert_close(embed.speech_token, decoding["prompt_speech_token"])
+        torch.testing.assert_close(embed.speech_feat, decoding["prompt_feat"])
+        torch.testing.assert_close(embed.embedding, decoding["embedding"])
+    else:
+        transport = _OmniConnectorPayloadTransportMixin()
+        transport._pending_full_payload_send = {}
+        transport.accumulate_full_payload_output("req", initial, None, token_range=(0, 2))
+        transport.accumulate_full_payload_output("req", delta, None, token_range=(2, 3))
+        merged, _ = transport._materialize_full_payload_entry(transport._pending_full_payload_send["req"])
+        assert merged["speech_tokens"].flatten().tolist() == [-1, -1, 17]
+        for key in ("prompt_speech_token", "prompt_feat", "embedding"):
+            torch.testing.assert_close(merged[key], decoding[key])
 
 
 def test_ar_to_dit_filters_invalid_tokens_and_preserves_conditioning() -> None:

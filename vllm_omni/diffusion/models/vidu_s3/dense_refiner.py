@@ -16,17 +16,18 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.platforms import current_omni_platform
 
+from .kernels.fused import refiner_affine
+from .kernels.gemm import prepare_quantized_weights
 from .kernels.rope import (
     RotaryPhases,
     apply_rotary,
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
+from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, precompute_adaln, vidu_attention
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
-    ascend_fast_mode,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
@@ -59,6 +60,29 @@ class ViduS3DenseRefiner(nn.Module):
             group=self.cp_group,
             name="vidu-s3-refiner",
         )
+
+    def enable_fp8_linear(self) -> None:
+        """Convert every quantized ``Int8Linear`` layer in the refiner to per-channel W8A8 FP8."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_fp8_linear()
+
+    def enable_int8_autotune(self) -> None:
+        """Opt this Pro refiner into tuning without changing Mini's shared layer defaults."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.autotune_int8 = True
+
+    def enable_sm90_int8(self) -> bool:
+        """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on refiner ``Int8Linear`` layers."""
+        from .kernels.int8_sm90 import prepare_sm90_module
+
+        if prepare_sm90_module(self.device) is None:
+            return False
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_sm90_int8()
+        return True
 
     def __init__(
         self,
@@ -138,19 +162,12 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         load_weights(self, self.path)
-        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
-        if precompute_device.type == "npu":
-            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
-        with torch.no_grad(), torch.autocast("cpu", enabled=False):
-            embeddings = tuple(
-                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
-                for time in (0.0, 0.5)
-            )
-            for block in self.vidu_blocks:
-                block.precompute_adaln(embeddings)
-            self.final_layer.precompute_adaln(embeddings)
+        prepare_quantized_weights(self, self.device)
+        precompute_device = precompute_adaln(
+            self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer), (0.0, 0.5), dtype=self.dtype
+        )
         self.timestep_embed = None
-        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
+        self.to(self.device, non_blocking=precompute_device.type != "cpu").eval().requires_grad_(False)
         self.reset()
 
     @torch.inference_mode()
@@ -291,18 +308,6 @@ class ViduS3DenseRefiner(nn.Module):
         self.next_start = 0
 
 
-def refiner_affine(x, scale, residual=None, *, selector=None):
-    values = x.float()
-    if ascend_fast_mode(x.device):
-        from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
-
-        normalized = refiner_rms_norm(values)
-    else:
-        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
-    delta = (normalized * (scale if selector is None else scale[selector])).to(x.dtype)
-    return delta if residual is None else residual + delta
-
-
 class RefinerAttention(nn.Module):
     def __init__(
         self,
@@ -366,15 +371,43 @@ class RefinerAttention(nn.Module):
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
-        q = apply_rotary(self.q_layernorm(q.float()), video_rope, output_dtype=q.dtype)
-        k = apply_rotary(self.k_layernorm(k.float()), video_rope, output_dtype=k.dtype)
+        q = apply_rotary(
+            q,
+            video_rope,
+            norm_weight=self.q_layernorm.weight,
+            apply_norm=True,
+            intermediate_cast=False,
+            output_dtype=q.dtype,
+        )
+        k = apply_rotary(
+            k,
+            video_rope,
+            norm_weight=self.k_layernorm.weight,
+            apply_norm=True,
+            intermediate_cast=False,
+            output_dtype=k.dtype,
+        )
         if audio is not None:
             band = slice(self.head_start, self.head_start + self.local_heads)
             aqkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]
             aq, ak, av = aqkv.transpose(1, 2).unbind(-2)
             audio_tokens = audio.size(1)
-            aq = apply_rotary(self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype)
-            ak = apply_rotary(self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype)
+            aq = apply_rotary(
+                aq,
+                audio_rope,
+                norm_weight=self.a_q_layernorm.weight,
+                apply_norm=True,
+                intermediate_cast=False,
+                output_dtype=aq.dtype,
+            )
+            ak = apply_rotary(
+                ak,
+                audio_rope,
+                norm_weight=self.a_k_layernorm.weight,
+                apply_norm=True,
+                intermediate_cast=False,
+                output_dtype=ak.dtype,
+            )
             q, k, v = (
                 torch.cat((q, aq), dim=2),
                 torch.cat((k, ak), dim=2),
@@ -485,7 +518,9 @@ class FinalLayer(nn.Module):
         self.adaln_modulation = None
 
     def forward(self, video: Tensor, selector: Tensor | int) -> Tensor:
-        return self.linear((self.norm(video.float()) * self.scale[selector]).to(video.dtype))
+        if isinstance(selector, int):
+            return self.linear(refiner_affine(video, self.scale[selector]))
+        return self.linear(refiner_affine(video, self.scale, selector=selector))
 
 
 class UpscaleBlock(nn.Module):
