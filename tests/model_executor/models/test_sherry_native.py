@@ -1,0 +1,642 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import os
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_native_inventory():
+    from vllm_omni.model_executor.models.sherry_omni.weights import validate_thinker
+
+    tensors = {f"model.layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight": (1250028, 128) for i in range(128)}
+    for i in range(40):
+        tensors[f"model.layers.{i}.mlp.experts.gate_up_proj"] = (256, 1024, 2048)
+        tensors[f"model.layers.{i}.mlp.experts.down_proj"] = (256, 2048, 512)
+    tensors["lm_head.weight"] = tensors["model.embed_tokens.weight"] = (248320, 2048)
+    validate_thinker(tensors)
+    for key in list(tensors):
+        with pytest.raises(ValueError, match="shape"):
+            validate_thinker({**tensors, key: (1,)})
+
+
+def test_acoustic_batch_of_independently_processed_clips():
+    from vllm_omni.model_executor.models.sherry_omni.acoustic import SherryAcousticTower
+
+    def encode(features, mask):
+        assert features.shape[:2] == mask.shape
+        assert not features[~mask].any()
+        return features, mask
+
+    tower = SimpleNamespace(encoder=encode, projector=torch.nn.Identity())
+    clips = [torch.full((length, 2), float(i + 1)) for i, length in enumerate((7, 3, 5))]
+    masks = [torch.arange(len(x)) < len(x) - 1 for x in clips]
+    for clip in clips:
+        clip[-1].zero_()
+    batched = SherryAcousticTower.forward(tower, clips, masks)
+    for clip, mask, result in zip(clips, masks, batched, strict=True):
+        (single,) = SherryAcousticTower.forward(tower, clip[None], mask[None])
+        torch.testing.assert_close(result, single)
+
+
+def test_projector_preserves_utterance_boundaries():
+    from vllm_omni.model_executor.models.sherry_omni.acoustic import SherryProjector
+
+    model = SherryProjector()
+    frames = torch.randn(5, 1280, dtype=torch.bfloat16)
+    first, second = model(frames[:3]), model(frames[3:])
+    assert first.shape == (2, 2048) and second.shape == (1, 2048)
+    torch.testing.assert_close(first[-1:], model(torch.stack([frames[2], torch.zeros_like(frames[2])])))
+    with pytest.raises(ValueError):
+        model(frames[:0])
+
+
+def test_delta_preserves_bf16_residual():
+    from vllm_omni.model_executor.models.sherry_omni.acoustic import SherryProjection
+
+    base = torch.nn.Linear(1280, 1280, dtype=torch.bfloat16)
+    layer = SherryProjection(base)
+    x = torch.randn(2, 1280, dtype=torch.bfloat16)
+    expected = base(x) + (2 * (x.float() @ layer.a.weight.T @ layer.b.weight.T)).bfloat16()
+    torch.testing.assert_close(layer(x), expected)
+
+
+def test_native_prefill_preserves_ple_ids():
+    from vllm.models.qwen4_exp import Qwen4ExpForCausalLM
+
+    from vllm_omni.model_executor.models.sherry_omni.thinker import SherryThinker
+
+    model = SherryThinker.__new__(SherryThinker)
+    torch.nn.Module.__init__(model)
+    model.model = torch.nn.Module()
+    model.model.embed_input_ids = torch.nn.Embedding(248320, 4)
+    ids = torch.tensor([123, 248076, 248076, 43, 248076])
+    mask = ids == 248076
+    expected = model.model.embed_input_ids(ids)
+    expected[mask] = torch.arange(12.0).reshape(3, 4)
+    actual = model.embed_input_ids(ids, [expected[1:3], expected[4:]], is_multimodal=mask)
+    torch.testing.assert_close(actual, expected)
+    assert ids.tolist() == [123, 248076, 248076, 43, 248076]
+    state = model.get_model_state_cls()
+    assert issubclass(state, Qwen4ExpForCausalLM.get_model_state_cls())
+    assert callable(state.run_preprocess)
+    assert callable(state.run_postprocess)
+
+
+def test_omni_buffers_do_not_reach_language_layers():
+    from vllm_omni.model_executor.models.sherry_omni.thinker import SherryThinker
+
+    class Backbone(torch.nn.Module):
+        def forward(self, ids, positions, intermediate, embeds, *, ngram_context, query_start_loc):
+            return ids, ngram_context, query_start_loc
+
+    model = SherryThinker.__new__(SherryThinker)
+    torch.nn.Module.__init__(model)
+    model.model = Backbone()
+    ids = torch.tensor([248076])
+    ctx = torch.tensor([[1, 2]])
+    starts = torch.tensor([0, 1])
+    assert model(
+        ids,
+        torch.tensor([0]),
+        ngram_context=ctx,
+        query_start_loc=starts,
+        model_intermediate_buffer=[{}],
+        runtime_additional_information=[{}],
+        seq_token_counts=[1],
+    ) == (ids, ctx, starts)
+
+
+def test_speech_handoff():
+    from vllm_omni.model_executor.models.sherry_omni.speech import SpeechPrefix
+
+    a, b = SpeechPrefix(), SpeechPrefix()
+
+    def encode(text):
+        return list(text.encode("utf-8"))
+
+    assert a.commit("<think>private", encode) == []
+    assert b.commit("Hola, Cádiz", encode) == encode("Hola,")
+    assert a.commit("<think>private</think>¿Cómo es", encode) == encode("¿Cómo")
+    assert b.commit("Hola, Cádiz", encode, final=True) == encode(" Cádiz")
+    assert a.commit("<think>private</think>¿Cómo estás?", encode, final=True) == encode(" estás?")
+    with pytest.raises(ValueError):
+        a.commit("other request", encode)
+    assert SpeechPrefix().commit("<think>unfinished", encode, final=True) == []
+
+
+def test_stream_without_spaces():
+    from vllm_omni.model_executor.models.sherry_omni.speech import SpeechPrefix
+
+    text = "你好，今天过得怎么样？很高兴见到你。"
+    prefix = SpeechPrefix()
+    before = prefix.commit(text, list)
+    assert before
+    assert before + prefix.commit(text, list, final=True) == list(text)
+
+
+def test_encoder_on_runtime_dependencies(monkeypatch):
+    from vllm_omni.model_executor.models.sherry_omni.encoder import SherryEncoder
+
+    masks = []
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def capture(*args, **kwargs):
+        masks.append(kwargs.get("attn_mask"))
+        return sdpa(*args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", capture)
+    model = SherryEncoder(
+        hidden_size=32, num_attention_heads=4, intermediate_size=48, num_hidden_layers=1, subsampling_conv_channels=4
+    ).eval()
+    x = torch.randn(2, 33, 128)
+    mask = torch.arange(33)[None] < torch.tensor([[33], [15]])
+    out, valid = model(x, mask)
+    single, _ = model(x[1:, :15], mask[1:, :15])
+    assert valid.sum(1).tolist() == [5, 2]
+    torch.testing.assert_close(out[1, :2], single[0])
+    # Cohere elides all-valid masks, which changes SDPA kernel selection on CUDA.
+    assert masks[0] is not None
+    assert masks[1] is None
+
+
+def test_sherry_rotary_phase_matches_bf16_cohere_encoder():
+    from vllm_omni.model_executor.models.sherry_omni.encoder import SherryEncoder
+
+    model = (
+        SherryEncoder(
+            hidden_size=32,
+            num_attention_heads=4,
+            intermediate_size=48,
+            num_hidden_layers=1,
+            subsampling_conv_channels=4,
+        )
+        .eval()
+        .bfloat16()
+    )
+    rotations = []
+    model.layers[0].register_forward_pre_hook(lambda module, args: rotations.extend(args[-2:]))
+    with torch.inference_mode():
+        model(torch.zeros(1, 3000, 128, dtype=torch.bfloat16), torch.ones(1, 3000, dtype=torch.bool))
+    # Cohere casts the inverse-frequency buffer with the encoder, then
+    # multiplies in FP32. At 30 seconds the last position is 374, not 375.
+    rates = torch.tensor([1, 0.1, 0.01, 0.001], dtype=torch.bfloat16)
+    phase = rates.float().repeat(2) * 374
+    for rotation, expected in zip(rotations, (phase.cos(), phase.sin()), strict=True):
+        torch.testing.assert_close(rotation[-1], expected.bfloat16(), rtol=0, atol=0)
+
+
+def test_sherry_mapping():
+    from vllm_omni.model_executor.models.sherry_omni.weights import acoustic_key
+
+    assert (
+        acoustic_key("encoder.layers.3.self_attn.linear_out.weight") == "encoder.layers.3.self_attn.o_proj.base.weight"
+    )
+    assert acoustic_key("deltas.15.b.weight") == "encoder.layers.3.self_attn.o_proj.b.weight"
+    assert acoustic_key("encoder.pre_encode.conv.0.weight") == "encoder.subsampler.layers.0.weight"
+    assert acoustic_key("project.3.weight") == "projector.project.3.weight"
+    assert acoustic_key("aux_ctc.weight") is None
+    with pytest.raises(ValueError):
+        acoustic_key("deltas.192.a.weight")
+
+
+def test_speaker_rows_are_isolated():
+    from vllm_omni.model_executor.models.sherry_omni.pack import speaker_rows
+
+    original = torch.zeros(3072, 1024, dtype=torch.bfloat16)
+    voices = {name: torch.full((1024,), i) for i, name in enumerate("Dave Alba Bruno Clara Mateo Piper".split(), 1)}
+    table, ids = speaker_rows(original, voices)
+    assert ids["dave"] == 2301
+    for name, vector in voices.items():
+        torch.testing.assert_close(table[ids[name.lower()]], vector.bfloat16())
+    assert not original.any() and not table[:2301].any() and not table[2307:].any()
+    del voices["Dave"]
+    with pytest.raises(ValueError):
+        speaker_rows(original, voices)
+
+
+def test_native_stage_selection():
+    from transformers import AutoConfig
+
+    from vllm_omni.engine.arg_utils import _register_omni_hf_configs
+    from vllm_omni.model_executor.models.sherry_omni.pipeline import SHERRY_OMNI_PIPELINE
+
+    _register_omni_hf_configs()
+    cfg = AutoConfig.for_model("sherry_omni", thinker_config={"hidden_size": 2048})
+    assert cfg.get_text_config().model_type == "qwen4_exp_text"
+    assert cfg.get_text_config().hidden_size == 2048
+    thinker, talker, decoder = SHERRY_OMNI_PIPELINE.stages
+    assert thinker.model_arch == "SherryThinker"
+    assert talker.input_sources == (0,) and decoder.input_sources == (1,)
+    assert thinker.final_output_type == "text" and decoder.final_output_type == "audio"
+    assert "sherry_omni" in thinker.async_chunk_process_next_stage_input_func
+
+
+def test_audio_placeholder_lengths():
+    import numpy as np
+
+    from vllm_omni.model_executor.models.sherry_omni.processor import extract_audio
+
+    out = extract_audio([np.zeros(16000, dtype=np.float32), np.zeros(32000, dtype=np.float32)])
+    assert out["audio_lengths"].tolist() == [7, 13]
+    with pytest.raises(ValueError):
+        extract_audio([np.zeros(480001, dtype=np.float32)])
+
+
+def test_hidden_reasoning_at_prompt_boundary():
+    from vllm_omni.model_executor.stage_input_processors.sherry_omni import answer_text, thinker2talker_async_chunk
+
+    assert getattr(thinker2talker_async_chunk, "_requires_full_token_history", False)
+    assert answer_text("assistant\n<think>", "private") == "<think>private"
+    assert answer_text("assistant\n<think></think>", "Hola<|im_end|>") == "Hola"
+    assert answer_text("assistant\n<think>", "private</think>Hola") == "<think>private</think>Hola"
+
+
+def test_spoken_tool_round_trip():
+    from jinja2 import Template
+
+    from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
+    from vllm_omni.model_executor.stage_input_processors.sherry_omni import answer_text
+
+    template = Template(CHAT_TEMPLATE)
+    tools = [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}]
+    user = {"role": "user", "content": [{"type": "input_audio"}]}
+    kwargs = dict(messages=[user], add_generation_prompt=True, reasoning_effort="low")
+    prompt = template.render(**kwargs, tools=tools)
+    assert "<tools>" in prompt and "get_weather" in prompt
+    plain = template.render(**kwargs)
+    assert plain == template.render(**kwargs, tools=[])
+    assert answer_text(plain, "private</think>Hola ") == "<think>private</think>Hola "
+    call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nMadrid\n</parameter>\n</function>\n</tool_call>"
+    generated = "private</think>Un momento. " + call
+    for i in range(len(generated)):
+        assert not answer_text(prompt, generated[:i], final=False)
+    assert not answer_text(prompt, generated, final=True)
+    assert not answer_text(prompt, generated[:-12], final=True)
+    assert answer_text(prompt, "private</think>Hola", final=True) == "<think>private</think>Hola"
+    assert answer_text(prompt, "private</think>2 < 3<|im_end|>") == "<think>private</think>2 < 3"
+    assert not answer_text(prompt, "private</think>Un momento. <too")
+
+    def reject(message):
+        raise ValueError(message)
+
+    function = {"name": "get_weather", "arguments": {"city": "Madrid"}}
+    kwargs["messages"].extend(
+        [
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "w1", "function": function}]},
+            {"role": "tool", "tool_call_id": "w1", "content": "17 C"},
+        ]
+    )
+    history = template.render(**kwargs, raise_exception=reject)
+    assert history.count("<|audio_pad|>") == 1
+    assert call + "<|im_end|>\n<|im_start|>tool\n17 C\n<|im_end|>" in history
+    assert answer_text(history, "private</think>En Madrid ", final=False) == "<think>private</think>En Madrid "
+    kwargs["messages"][-1]["tool_call_id"] = "wrong"
+    with pytest.raises(ValueError, match="tool"):
+        template.render(**kwargs, raise_exception=reject)
+
+
+def test_responses_audio_history():
+    from vllm_omni.entrypoints.openai.protocol.chat_completion import SherryResponsesRequest
+
+    audio = {"type": "input_audio", "input_audio": {"data": "YQ==", "format": "wav"}}
+    user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hola"}, audio]}
+    call = {"type": "function_call", "call_id": "w1", "name": "get_weather", "arguments": '{"city":"Madrid"}'}
+    result = {"type": "function_call_output", "call_id": "w1", "output": "17 C"}
+    request = SherryResponsesRequest(input=[user, call, result])
+    assert list(request.input[0]["content"]) == user["content"]
+    assert len(request.input) == 3
+    with pytest.raises(ValueError):
+        SherryResponsesRequest(input=[dict(user, content=[{"type": "input_audio"}])])
+
+
+def test_snapshot_index_counts_tensor_bytes_once(tmp_path):
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.model_executor.models.sherry_omni.pack import write_index
+
+    save_file({"x": torch.zeros(3), "y": torch.ones(5, dtype=torch.int64)}, tmp_path / "weights.safetensors")
+    write_index(tmp_path, {"x": "weights.safetensors", "y": "weights.safetensors"})
+    assert json.loads((tmp_path / "model.safetensors.index.json").read_text())["metadata"]["total_size"] == 52
+
+
+def test_portable_stream(tmp_path):
+    import hashlib
+    import io
+    import json
+    import tarfile
+
+    from vllm_omni.model_executor.models.sherry_omni.export import export_snapshot
+
+    root = tmp_path / "stage"
+    root.mkdir()
+    source = tmp_path / "original"
+    source.write_bytes(b"weights")
+    (root / "model.safetensors").symlink_to(source)
+    (root / "config.json").write_text('{"staging_links": true}')
+    manifest = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in root.iterdir()}
+    (root / "checksums.json").write_text(json.dumps(manifest))
+    (root / "private.log").write_text("unrelated")
+    stream = io.BytesIO()
+    export_snapshot(root, stream)
+    stream.seek(0)
+    with tarfile.open(fileobj=stream) as archive:
+        assert all(m.isfile() for m in archive)
+        assert set(archive.getnames()) == {*manifest, "checksums.json"}
+        checks = json.load(archive.extractfile("checksums.json"))
+        for name in manifest:
+            data = archive.extractfile(name).read()
+            assert hashlib.sha256(data).hexdigest() == checks[name]
+        assert not json.load(archive.extractfile("config.json"))["staging_links"]
+    source.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="checksum"):
+        export_snapshot(root, io.BytesIO())
+
+
+def test_chat_template_preserves_audio_order():
+    from jinja2 import Template
+    from vllm.renderers.hf import _detect_content_format
+
+    from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
+
+    # String mode collects audio placeholders before the text, even for text-first requests.
+    assert _detect_content_format(CHAT_TEMPLATE, default="string") == "openai"
+    text = {"type": "text", "text": "Question:\n"}
+    audio = {"type": "audio"}
+    for parts, expected in (([text, audio], "Question:\n<|audio_pad|>"), ([audio, text], "<|audio_pad|>Question:\n")):
+        rendered = Template(CHAT_TEMPLATE).render(messages=[{"role": "user", "content": parts}])
+        assert f"<|im_start|>user\n{expected}<|im_end|>" in rendered
+
+
+def test_qwen4_template_controls():
+    from jinja2 import Template
+
+    from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
+
+    def reject(message):
+        raise ValueError(message)
+
+    render = Template(CHAT_TEMPLATE).render
+    kwargs = dict(
+        messages=[
+            {"role": "developer", "content": "Brief"},
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "reasoning": "old", "content": " Hi "},
+            {"role": "user", "content": "Time?"},
+            {"role": "assistant", "reasoning_content": [{"type": "text", "text": "current"}], "content": ""},
+        ],
+        add_generation_prompt=True,
+        raise_exception=reject,
+    )
+    default = render(**kwargs)
+    assert default == render(**kwargs, enable_thinking=True, reasoning_effort="high")
+    assert "<|im_start|>system\nBrief" in default
+    assert "<think>old</think>Hi<|im_end|>" in default
+    trimmed = render(**kwargs, preserve_thinking=False, reasoning_effort="low", tools=[{"name": "clock"}])
+    assert "<think></think>Hi" in trimmed and "<think>current</think>" in trimmed
+    assert trimmed.endswith("assistant\n<think>") and "# Tools" in trimmed
+    assert render(**kwargs, enable_thinking=False) == render(**kwargs, reasoning_effort="none")
+    for options in (
+        {"enable_thinking": False, "reasoning_effort": "low"},
+        {"enable_thinking": True, "reasoning_effort": "none"},
+        {"preserve_thinking": "false"},
+        {"enable_thinking": 1},
+    ):
+        with pytest.raises(ValueError):
+            render(**kwargs, **options)
+
+
+def test_pack_chat_template(tmp_path):
+    from jinja2 import Template
+    from transformers import GenerationConfig
+
+    from vllm_omni.model_executor.models.sherry_omni.pack import write_tokenizer
+
+    write_tokenizer(tmp_path)
+    assert GenerationConfig.from_pretrained(tmp_path).eos_token_id == [248044, 248046]
+    template = Template((tmp_path / "chat_template.jinja").read_text())
+    messages = [
+        {"role": "user", "content": "Hola"},
+        {"role": "assistant", "content": "<think>secret</think>Hola"},
+        {"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "¿Qué oyes?"}]},
+    ]
+    prompt = template.render(messages=messages, add_generation_prompt=True, reasoning_effort="off")
+    assert template.render(messages=messages, add_generation_prompt=True, reasoning_effort="none") == prompt
+    assert prompt.endswith("<|im_start|>assistant\n<think></think>")
+    assert "secret" not in prompt and "<|audio_pad|>¿Qué oyes?" in prompt
+    high = template.render(messages=messages, add_generation_prompt=True, reasoning_effort="high")
+    assert high == template.render(messages=messages, add_generation_prompt=True)
+    assert "Reasoning effort is set to high." in high and high.endswith("<think>")
+    messages[1]["content"] = "<think>unfinished"
+    assert "unfinished" not in template.render(messages=messages)
+    messages[1]["content"] = [
+        {"type": "text", "text": "<think>private"},
+        {"type": "text", "text": "still private</think>Hola"},
+    ]
+    assert "private" not in template.render(messages=messages)
+
+
+def test_chat_audio_voice():
+    from vllm_omni.utils.speakers import chat_speaker
+
+    voices = {"alba", "dave"}
+    request = SimpleNamespace(audio={"voice": "Alba"})
+    assert chat_speaker(request, voices, model_type="qwen3_omni_moe") is None
+    assert chat_speaker(request, voices, model_type="sherry_omni") == "alba"
+    assert chat_speaker(request, set()) is None
+    request.audio = SimpleNamespace(voice="unknown")
+    with pytest.raises(ValueError, match="Invalid speaker"):
+        chat_speaker(request, voices, model_type="sherry_omni")
+    request.voice = "Dave"
+    assert chat_speaker(request, voices) == "dave"
+
+
+def test_native_engram_offload_reaches_only_thinker(tmp_path):
+    from vllm_omni.config.config_factory import StageConfigFactory
+    from vllm_omni.engine.arg_utils import _register_omni_hf_configs
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    _register_omni_hf_configs()
+    (tmp_path / "config.json").write_text('{"model_type":"sherry_omni","thinker_config":{"hidden_size":2048}}')
+    cfg = StageConfigFactory.create_from_model(
+        str(tmp_path), trust_remote_code=False, cli_overrides={}, deploy_config_path=None
+    )
+    args = [_project_omni_stage_engine_args(stage) for stage in cfg.stage_configs]
+    assert all(stage.get("engram_config") is None for stage in args)
+    assert args[0]["max_model_len"] == 32768
+    assert args[0]["max_num_seqs"] == 2
+    assert args[0]["kv_cache_memory_bytes"] == 1792 * 1024**2
+    # BF16 K and V for 20 layers, two KV heads of width 128.
+    talker_bytes = args[1]["max_num_seqs"] * args[1]["max_model_len"] * 4 * 20 * 2 * 128
+    assert talker_bytes <= args[1]["kv_cache_memory_bytes"] <= 384 * 1024**2
+    for downstream in args[1:]:
+        assert downstream["limit_mm_per_prompt"] == {"audio": 0, "image": 0, "video": 0}
+    assert args[2]["max_model_len"] <= args[2]["max_num_batched_tokens"]
+
+
+def test_ple_config_is_local_to_backbone():
+    from vllm.config import get_current_vllm_config
+
+    from vllm_omni.model_executor.models.sherry_omni.thinker import backbone_config
+
+    outer = SimpleNamespace(
+        engram_config=None,
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(ple_layer_ids=[2])),
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+    )
+    with backbone_config(outer) as inner:
+        assert inner.engram_config.cpu_offload
+        assert get_current_vllm_config() is inner
+        assert outer.engram_config is None
+    outer.model_config.hf_text_config.ple_layer_ids = []
+    with pytest.raises(ValueError, match="PLE"):
+        with backbone_config(outer):
+            pytest.fail("Missing PLE layers")
+
+
+@pytest.mark.skipif(not os.getenv("SHERRY_TEST_SNAPSHOT"), reason="requires local SherryOmni weights")
+def test_snapshot_processor_and_speech():
+    import numpy as np
+    from vllm.multimodal import MULTIMODAL_REGISTRY
+    from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+    from vllm.multimodal.processing.context import TimingContext
+    from vllm.multimodal.processing.inputs import ProcessorInputs
+
+    from vllm_omni.engine.arg_utils import OmniEngineArgs, register_omni_models_to_vllm
+    from vllm_omni.model_executor.stage_input_processors.sherry_omni import (
+        thinker2talker_async_chunk,
+        thinker2talker_full_payload,
+    )
+
+    register_omni_models_to_vllm()
+    model = OmniEngineArgs(
+        model=os.environ["SHERRY_TEST_SNAPSHOT"],
+        model_arch="SherryThinker",
+        model_stage="thinker",
+        hf_config_name="thinker_config",
+        max_model_len=32768,
+    ).create_model_config()
+    processor = MULTIMODAL_REGISTRY.create_processor(model)
+    tokenizer = processor.info.get_tokenizer()
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+    from vllm_omni.model_executor.models.sherry_omni.speech import reasoning_parser_for_chat
+
+    chat = ChatCompletionRequest(messages=[{"role": "user", "content": "Hola"}], reasoning_effort="high")
+    parser = reasoning_parser_for_chat(tokenizer, chat, {"reasoning_effort": "high"})
+    assert not chat.skip_special_tokens
+    assert parser.extract_reasoning("secret</think>Hola", chat) == ("secret", "Hola")
+    assert parser.extract_reasoning("unfinished", chat) == ("unfinished", None)
+    assert reasoning_parser_for_chat(tokenizer, chat, {"reasoning_effort": "none"}) is None
+    assert reasoning_parser_for_chat(tokenizer, chat, {"enable_thinking": False}) is None
+    assert reasoning_parser_for_chat(tokenizer, chat, {}) is not None
+    pad = tokenizer.convert_tokens_to_ids("<|audio_pad|>")
+    assert pad == 248076
+    short, long = np.zeros(16000, dtype=np.float32), np.zeros(32000, dtype=np.float32)
+
+    def expand(prompt, clips, cache=None):
+        items = processor.info.get_data_parser().parse_mm_data({"audio": clips})
+        result = processor.apply(ProcessorInputs(prompt, items, cache=cache), TimingContext())
+        return result["prompt_token_ids"]
+
+    prompt = [12, pad, 23, pad, 34]
+    expected = [12] + [pad] * 7 + [23] + [pad] * 13 + [34]
+    assert expand(prompt, [short, long]) == expected
+
+    # First reuse a single clip, then reuse both in a different order.
+    cache = MultiModalProcessorOnlyCache(model)
+    assert expand([12, pad], [short], cache) == [12] + [pad] * 7
+    assert expand(prompt, [short, long], cache) == expected
+    assert expand(prompt, [long, short], cache) == [12] + [pad] * 13 + [23] + [pad] * 7 + [34]
+    manager = SimpleNamespace(_get_model_config=lambda: model, request_payload={})
+    request = SimpleNamespace(
+        prompt_token_ids=tokenizer.encode("<|im_start|>user\nHola<|im_end|>\n<|im_start|>assistant\n<think>"),
+        external_req_id="example",
+    )
+    request.output_token_ids = tokenizer.encode("private")
+    assert thinker2talker_async_chunk(manager, None, request) is None
+    request.output_token_ids = tokenizer.encode("private</think>Hola, ")
+    start = thinker2talker_async_chunk(manager, None, request)
+    from vllm_omni.data_entry_keys import to_dict
+    from vllm_omni.model_executor.stage_input_processors.qwen3_omni import _compute_talker_prompt_ids_length
+
+    assert start.meta.next_stage_prompt_len == _compute_talker_prompt_ids_length(to_dict(start), device="cpu")
+    for control in (start.embed.tts_bos, start.embed.tts_eos, start.embed.tts_pad):
+        assert control.shape == (1, 1, 2048)
+    request.output_token_ids = tokenizer.encode("private</think>Hola, Cádiz<|im_end|>")
+    end = thinker2talker_async_chunk(manager, None, request, is_finished=True)
+    whole = thinker2talker_full_payload(manager, None, request)
+    assert start.embed.prefill.size(0) == len(start.ids.prompt) + 1
+    torch.testing.assert_close(
+        torch.cat([start.embed.prefill, start.embed.decode, end.embed.decode]), whole["embed"]["prefill"]
+    )
+    assert not manager.request_payload
+    request.prompt_token_ids = tokenizer.encode(
+        "<|im_start|>user\n" + " Hola" * 9000 + "<|im_end|>\n<|im_start|>assistant\n<think>"
+    )
+    start = thinker2talker_async_chunk(manager, None, request, is_finished=True)
+    assert start.meta.next_stage_prompt_len <= 8192 - 4096
+    request.output_token_ids = tokenizer.encode("private")
+    stop = thinker2talker_async_chunk(manager, None, request, is_finished=True)
+    assert stop.meta.finished and not manager.request_payload
+    assert stop.meta.no_speech and stop.meta.next_stage_prompt_len > 0
+
+    from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
+
+    request.prompt_token_ids = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "¿Qué tiempo hace en Madrid?"}],
+        chat_template=CHAT_TEMPLATE,
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        reasoning_effort="low",
+        add_generation_prompt=True,
+        return_dict=False,
+    )
+    preamble = "private</think>Un momento. "
+    request.output_token_ids = tokenizer.encode(preamble)
+    assert thinker2talker_async_chunk(manager, None, request) is None
+    request.output_token_ids = tokenizer.encode(
+        preamble + "<tool_call>\n<function=get_weather>\n<parameter=city>\nMadrid\n</parameter>\n"
+        "</function>\n</tool_call><|im_end|>"
+    )
+    terminal = thinker2talker_async_chunk(manager, None, request, is_finished=True)
+    assert terminal.meta.finished and terminal.meta.skip_generation
+    assert thinker2talker_full_payload(manager, None, request)["meta"]["skip_generation"]
+    assert not manager.request_payload
+
+
+def test_silent_talker_is_request_local():
+    from vllm_omni.model_executor.models.sherry_omni.talker import SherryTalker
+
+    model = SherryTalker.__new__(SherryTalker)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(talker_config=SimpleNamespace(codec_eos_token_id=3))
+    model.model = SimpleNamespace(compute_logits=lambda x: x.clone())
+    # Async scheduling may start a decode row before the host observes EOS.
+    # A silent request has no text queue or projected TTS controls in either phase.
+    model.talker = torch.nn.Linear(4, 4)
+    model.talker.num_code_groups = 8
+    for prefill, count in [(True, 2), (False, 1)]:
+        batch = torch.ones(count + 1, 4)
+        _, embeds, updates = model.talker_preprocess(
+            torch.zeros(count, dtype=torch.long),
+            batch[:count],
+            meta={"no_speech": True},
+            _omni_is_prefill=prefill,
+        )
+        assert updates["meta"]["no_speech"] and "mtp_inputs" not in updates
+        torch.testing.assert_close(embeds, torch.zeros(count, 4))
+        torch.testing.assert_close(batch[count], torch.ones(4))
+    logits = torch.tensor([[2.0, 1.0, 4.0, 0.0], [1.0, 2.0, 3.0, 0.0]])
+    with model.mrv2_sampling_context(
+        req_ids=["a", "b"],
+        num_output_tokens=torch.zeros(2),
+        runtime_additional_information=[{"meta": {"no_speech": True}}, {}],
+    ):
+        assert model.compute_logits(logits).argmax(-1).tolist() == [3, 2]
+    torch.testing.assert_close(model.compute_logits(logits), logits)

@@ -1069,6 +1069,12 @@ class OpenAIFullDuplexConnection:
         if response_cfg is not None:
             self._reject_mcp(response_cfg, prefix="response")
         tools, tool_choice = self._resolve_tools_and_choice(s, response_cfg)
+        config = getattr(getattr(self.engine, "model_config", None), "hf_config", None)
+        is_sherry = getattr(config, "model_type", None) == "sherry_omni"
+        if is_sherry and tool_choice == "none":
+            # Resume incremental speech after the client supplies the
+            # result. Keep the session tools for subsequent user turns.
+            tools = None
         modalities = s.config.output_modalities
         max_output_tokens = s.config.max_output_tokens
         response_input = None
@@ -1103,7 +1109,8 @@ class OpenAIFullDuplexConnection:
         reasoning_effort = s.reasoning_effort
         if response_cfg is not None and response_cfg.reasoning is not None:
             reasoning_effort = response_cfg.reasoning.effort
-        if reasoning_effort is not None and "audio" in modalities:
+        parsed_sherry = is_sherry and getattr(parser_cls, "reasoning_parser_cls", None) is not None
+        if reasoning_effort is not None and "audio" in modalities and not parsed_sherry:
             # enable_thinking=False appends an empty think block to the rendered
             # prompt, and Qwen3-Omni's audio path then prefixes the transcript
             # with prompt-template text. Keep the template default; the

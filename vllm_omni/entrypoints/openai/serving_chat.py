@@ -170,9 +170,9 @@ from vllm_omni.outputs.output_metadata import DiffusionMetadataMapping, Diffusio
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
 from vllm_omni.utils.speakers import (
+    chat_speaker,
     get_supported_speakers,
     set_prompt_speaker,
-    validate_requested_speaker,
 )
 
 logger = init_logger(__name__)
@@ -772,6 +772,16 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     tokenizer,
                     chat_template_kwargs=chat_template_kwargs,  # type: ignore[call-arg]
                 )
+                if self._chat_model_type() == "sherry_omni":
+                    # Preserve </think> even when no tool parser runs (e.g.
+                    # tool_choice="none" after a function result).
+                    reasoning_parser.adjust_request(request)
+            elif self._chat_model_type() == "sherry_omni":
+                from vllm_omni.model_executor.models.sherry_omni.speech import reasoning_parser_for_chat
+
+                reasoning_parser = reasoning_parser_for_chat(
+                    tokenizer, request, self._effective_chat_template_kwargs(request)
+                )
 
             tool_parser = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
 
@@ -805,7 +815,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         f'tool_choice="{request.tool_choice}" requires --tool-call-parser to be set'
                     )
 
-            if request.tools is None or (request.tool_choice == "none" and self.exclude_tools_when_tool_choice_none):
+            if (
+                isinstance(request.tool_choice, ChatCompletionNamedToolChoiceParam)
+                and self._chat_model_type() == "sherry_omni"
+                and not self._tool_parser_supports_required_and_named()
+            ):
+                return self.create_error_response("The configured SherryOmni parser cannot enforce named tool choices.")
+
+            if request.tools is None or (
+                request.tool_choice == "none"
+                and (self.exclude_tools_when_tool_choice_none or self._chat_model_type() == "sherry_omni")
+            ):
                 tool_dicts = None
             else:
                 tool_dicts = [tool.model_dump() for tool in request.tools]
@@ -1274,8 +1294,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         await self._attach_minicpmo45_reference_audio(engine_prompt, request)
         await self._attach_ming3_reference_audio(engine_prompt, request)
 
-        speaker = getattr(request, "voice", None) or getattr(request, "speaker", None)
-        normalized = validate_requested_speaker(speaker, self._get_supported_speakers())
+        normalized = chat_speaker(request, self._get_supported_speakers(), model_type=self._chat_model_type())
         if normalized is not None:
             set_prompt_speaker(engine_prompt, normalized)
 
@@ -1602,6 +1621,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         "presence_penalty",
         "n",
     }
+
+    def _chat_model_type(self) -> str | None:
+        config = getattr(getattr(self, "model_config", None), "hf_config", None)
+        return getattr(config, "model_type", None)
 
     def _request_sampling_overrides(self, request: ChatCompletionRequest) -> dict[str, Any]:
         """Select explicit request values without introducing protocol defaults."""
