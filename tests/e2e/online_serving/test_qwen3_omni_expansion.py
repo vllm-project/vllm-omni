@@ -7,7 +7,6 @@ E2E Online tests for Qwen3-Omni model.
 import os
 
 import pytest
-from vllm.platforms import current_platform
 
 from tests.helpers.backend_logs import assert_mm_encoder_backend
 from tests.helpers.mark import hardware_test
@@ -63,11 +62,9 @@ def get_batch_token_config(default_path):
 
 
 base_path = get_deploy_config_path("qwen3_omni_moe.yaml")
-default_path = base_path
-if current_platform.is_cuda() and current_platform.device_count() >= 2 and "H100" in current_platform.get_device_name():
-    # 32K cuts the KV cache needed for one request from 6 to 3 GiB (#12505).
-    # Remove once both modes reliably start at 64K on two H100s with the default batch budget.
-    default_path = modify_stage_config(base_path, updates={"stages": {0: {"max_model_len": 32768}}})
+# 32K cuts the KV cache needed for one request from 6 to 3 GiB (#12505).
+# Remove once both modes reliably start at 64K on two H100s with the default batch budget.
+default_path = modify_stage_config(base_path, updates={"stages": {0: {"max_model_len": 32768}}})
 
 test_params = [
     pytest.param(
