@@ -28,7 +28,7 @@ C1 = "test_qwen3_tts_base_single_card_c1"
 )
 def test_single_device_latency_job(platform, resource, key, image_key):
     bootstrap = Path(".buildkite") / platform / "bootstrap-upload-steps.yml"
-    image, job = yaml.safe_load(_render_comment_job(key, bootstrap))["steps"]
+    image, job = _render_comment_job(key, bootstrap)["steps"]
     assert image["key"] == job["depends_on"] == image_key
     (command,) = [cmd for cmd in job["commands"] if str(CONFIG) in cmd]
     args = shlex.split(command)
