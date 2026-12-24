@@ -773,8 +773,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     chat_template_kwargs=chat_template_kwargs,  # type: ignore[call-arg]
                 )
                 if self._chat_model_type() == "sherry_omni":
-                    # Preserve </think> even when no tool parser runs (e.g.
-                    # tool_choice="none" after a function result).
                     reasoning_parser.adjust_request(request)
             elif self._chat_model_type() == "sherry_omni":
                 from vllm_omni.model_executor.models.sherry_omni.speech import reasoning_parser_for_chat

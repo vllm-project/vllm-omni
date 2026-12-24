@@ -40,7 +40,6 @@ class SherryProjector(nn.Module):
     def forward(self, frames: torch.Tensor) -> torch.Tensor:
         if frames.ndim != 2 or frames.shape[1] != 1280 or not frames.shape[0]:
             raise ValueError("Expected one nonempty sequence of 1280-wide encoder states")
-        # Pair within an utterance, never across adjacent requests in a batch.
         paired = F.pad(frames.float(), (0, 0, 0, frames.shape[0] % 2)).reshape(-1, 2560)
         norm, up, mid, down, out = self.project
         gate, value = up(norm(paired)).chunk(2, dim=-1)
@@ -73,8 +72,6 @@ class SherryAcousticTower(nn.Module):
     def forward(
         self, input_features: torch.Tensor | list[torch.Tensor], attention_mask: torch.Tensor | list[torch.Tensor]
     ) -> list[torch.Tensor]:
-        # vLLM stacks equal shapes but keeps independently processed clips
-        # of different durations as lists. Pad only the time dimension.
         if isinstance(input_features, list):
             input_features = nn.utils.rnn.pad_sequence(input_features, batch_first=True)
         if isinstance(attention_mask, list):

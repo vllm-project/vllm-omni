@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Translate committed Qwen4 output to the native Omni Talker payload."""
 
+import json
 from functools import lru_cache
 from pathlib import Path
 
@@ -21,9 +22,26 @@ def _has_tools(prompt: str) -> bool:
     return "\n\n# Tools\n" in prompt.partition("<|im_end|>")[0]
 
 
+def _contains_json_call(text: str) -> bool:
+    if not text.startswith(("[", "{")):
+        return False
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError):
+        return bool(re.search(r'"(?:arguments|parameters|function|tool_calls)"\s*:', text))
+    if isinstance(payload, dict):
+        payload = payload.get("tool_calls", payload)
+    for item in payload if isinstance(payload, list) else [payload]:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function", item)
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            if isinstance(fn.get("arguments", fn.get("parameters")), (dict, str)):
+                return True
+    return False
+
+
 def answer_text(prompt: str, generated: str, *, final: bool = True) -> str:
-    # The speech stage receives raw tokens before HTTP tool parsing. Hold
-    # even a natural-language preamble until we know this is not a call.
     tools = _has_tools(prompt)
     if tools and not final:
         return ""
@@ -37,7 +55,7 @@ def answer_text(prompt: str, generated: str, *, final: bool = True) -> str:
         last_tag = visible.rfind("<")
         if last_tag >= 0 and "<tool_call>".startswith(visible[last_tag:]):
             return ""
-        if re.match(r'\s*\[?\s*\{\s*"(?:name|function|arguments|parameters|tool_calls)"\s*:', visible):
+        if _contains_json_call(visible):
             return ""
     return generated
 
@@ -86,12 +104,9 @@ def _handoff(manager, request, final, prefix, *, streaming=True):
     speaker = extract_speaker_from_request(request) or "dave"
     if not first:
         return OmniPayloadStruct(embed=EmbeddingsStruct(decode=embedding[delta]), meta=meta, speaker=speaker)
-    # Use the caller text only. Never project prior messages or reasoning into the voice prompt.
     question = prompt.rsplit("<|im_start|>user\n", 1)[-1].partition("<|im_end|>")[0]
     if "<|" in question or "<|im_start|>user\n" not in prompt:
         question = ""
-    # Leave room for 4096 codec steps, five user controls and nine
-    # assistant rows. The Thinker's original 32K context is unaffected.
     budget = getattr(config, "speech_context_length", 8192) - 4096 - 5 - 9
     if budget < 0:
         raise ValueError("Insufficient Talker context for speech controls")
@@ -108,17 +123,12 @@ def _handoff(manager, request, final, prefix, *, streaming=True):
         198,
     ]
     meta.prefill_holds_accept_hidden = True
-    # The Talker replaces the three assistant header tokens with nine rows
-    # including the selected speaker. Qwen4 prompt lengths cannot size this.
     meta.next_stage_prompt_len = len(ids) - 3 + 9
-    # Async Qwen3 consumes exactly one text row at prefill. The rest of
-    # the first BPE word belongs in the decode queue, not trailing_text.
     initial = delta[:1] if streaming else delta
     return OmniPayloadStruct(
         embed=EmbeddingsStruct(
             prefill=embedding[ids + initial],
             decode=embedding[delta[1:]] if streaming else None,
-            # Qwen3-Omni projects [batch, token, hidden] controls to [1, hidden].
             tts_bos=embedding[config.tts_bos_token_id].view(1, 1, -1),
             tts_eos=embedding[config.tts_eos_token_id].view(1, 1, -1),
             tts_pad=embedding[config.tts_pad_token_id].view(1, 1, -1),
@@ -140,8 +150,6 @@ def thinker2talker_async_chunk(transfer_manager, multimodal_output, request, is_
             transfer_manager.request_payload.pop(rid, None)
 
 
-# MRV2 must dispatch every sampled step, including steps without hidden-state
-# payloads, and keep the prompt and answer IDs after the first voice chunk.
 setattr(thinker2talker_async_chunk, "_requires_full_token_history", True)
 
 

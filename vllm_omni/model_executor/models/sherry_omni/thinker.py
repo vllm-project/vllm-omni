@@ -24,8 +24,6 @@ def backbone_config(config):
     if not getattr(config.model_config.hf_text_config, "ple_layer_ids", None):
         raise ValueError("SherryOmni requires Qwen4 PLE layers")
     nested = copy(config)
-    # SherryOmni keeps the table on the host. Don't register a new core architecture
-    # or change other stages' configuration. Qwen4 reads the ambient config.
     nested.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=False)
     nested.engram_config.verify_parallel_config(config.parallel_config)
     with set_current_vllm_config(nested):
@@ -59,8 +57,6 @@ class SherryThinker(Qwen4ExpForCausalLM, SupportsMultiModal):
         seq_token_counts=None,
         **kwargs,
     ):
-        # Consume Omni's per-request metadata here. Qwen4 needs the remaining
-        # runner inputs, including query_start_loc and ngram_context.
         return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
 
     @classmethod
@@ -98,8 +94,6 @@ class SherryThinker(Qwen4ExpForCausalLM, SupportsMultiModal):
         *,
         is_multimodal: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # Audio pads are in-vocabulary. Preserve their raw IDs for PLE even
-        # when only part of an utterance is scheduled in the current chunk.
         text = super().embed_input_ids(input_ids)
         if multimodal_embeddings is None or not len(multimodal_embeddings):
             return text

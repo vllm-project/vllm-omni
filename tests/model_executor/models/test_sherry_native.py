@@ -159,7 +159,6 @@ def test_encoder_on_runtime_dependencies(monkeypatch):
     single, _ = model(x[1:, :15], mask[1:, :15])
     assert valid.sum(1).tolist() == [5, 2]
     torch.testing.assert_close(out[1, :2], single[0])
-    # Cohere elides all-valid masks, which changes SDPA kernel selection on CUDA.
     assert masks[0] is not None
     assert masks[1] is None
 
@@ -182,8 +181,6 @@ def test_sherry_rotary_phase_matches_bf16_cohere_encoder():
     model.layers[0].register_forward_pre_hook(lambda module, args: rotations.extend(args[-2:]))
     with torch.inference_mode():
         model(torch.zeros(1, 3000, 128, dtype=torch.bfloat16), torch.ones(1, 3000, dtype=torch.bool))
-    # Cohere casts the inverse-frequency buffer with the encoder, then
-    # multiplies in FP32. At 30 seconds the last position is 374, not 375.
     rates = torch.tensor([1, 0.1, 0.01, 0.001], dtype=torch.bfloat16)
     phase = rates.float().repeat(2) * 374
     for rotation, expected in zip(rotations, (phase.cos(), phase.sin()), strict=True):
@@ -254,6 +251,31 @@ def test_hidden_reasoning_at_prompt_boundary():
     assert answer_text("assistant\n<think>", "private") == "<think>private"
     assert answer_text("assistant\n<think></think>", "Hola<|im_end|>") == "Hola"
     assert answer_text("assistant\n<think>", "private</think>Hola") == "<think>private</think>Hola"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ['{"name":"Madrid"}', '[{"name":"Madrid"}]', '{"function":"sum"}', '{"arguments":[]}', '{"tool_calls":[]}'],
+)
+def test_json_answers_remain_speakable(answer):
+    from vllm_omni.model_executor.stage_input_processors.sherry_omni import answer_text
+
+    assert answer_text("system\n\n# Tools\n", answer) == answer
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        '{"arguments":{"city":"Madrid"},"name":"weather"}',
+        '{"tool_calls":[{"function":{"name":"weather","arguments":"{}"}}]}',
+        '[{"type":"function","function":{"name":"weather","parameters":{}}}]',
+        '{"name":"weather","arguments":{"city":"Ma',
+    ],
+)
+def test_json_tool_calls_stay_silent(call):
+    from vllm_omni.model_executor.stage_input_processors.sherry_omni import answer_text
+
+    assert not answer_text("system\n\n# Tools\n", call)
 
 
 def test_spoken_tool_round_trip():
@@ -368,7 +390,6 @@ def test_chat_template_preserves_audio_order():
 
     from vllm_omni.model_executor.models.sherry_omni.pack import CHAT_TEMPLATE
 
-    # String mode collects audio placeholders before the text, even for text-first requests.
     assert _detect_content_format(CHAT_TEMPLATE, default="string") == "openai"
     text = {"type": "text", "text": "Question:\n"}
     audio = {"type": "audio"}
@@ -475,7 +496,6 @@ def test_native_engram_offload_reaches_only_thinker(tmp_path):
     assert args[0]["max_model_len"] == 32768
     assert args[0]["max_num_seqs"] == 2
     assert args[0]["kv_cache_memory_bytes"] == 1792 * 1024**2
-    # BF16 K and V for 20 layers, two KV heads of width 128.
     talker_bytes = args[1]["max_num_seqs"] * args[1]["max_model_len"] * 4 * 20 * 2 * 128
     assert talker_bytes <= args[1]["kv_cache_memory_bytes"] <= 384 * 1024**2
     for downstream in args[1:]:
@@ -552,7 +572,6 @@ def test_snapshot_processor_and_speech():
     expected = [12] + [pad] * 7 + [23] + [pad] * 13 + [34]
     assert expand(prompt, [short, long]) == expected
 
-    # First reuse a single clip, then reuse both in a different order.
     cache = MultiModalProcessorOnlyCache(model)
     assert expand([12, pad], [short], cache) == [12] + [pad] * 7
     assert expand(prompt, [short, long], cache) == expected

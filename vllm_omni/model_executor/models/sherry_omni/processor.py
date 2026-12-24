@@ -22,8 +22,6 @@ AUDIO_PAD = "<|audio_pad|>"
 
 @lru_cache(maxsize=1)
 def _mel_filters():
-    # Pre-5.26 mel_filter_bank lacks dtype. Round to FP32 before Slaney
-    # normalization, matching the training frontend without importing librosa.
     bank = mel_filter_bank(257, 128, 0, 8000, 16000, mel_scale="slaney").astype(np.float32)
     edges = mel_to_hertz(np.linspace(0, hertz_to_mel(8000, mel_scale="slaney"), 130), mel_scale="slaney")
     bank *= 2.0 / (edges[2:] - edges[:-2])
@@ -33,8 +31,6 @@ def _mel_filters():
 def extract_audio(waves):
     if not len(waves) or any(np.ndim(x) != 1 or not 320 <= len(x) <= 480000 or not np.isfinite(x).all() for x in waves):
         raise ValueError("Expected finite mono audio of 20 ms to 30 seconds at 16 kHz")
-    # The unbiased variance needs at least two valid frames. Seed dither by
-    # clip length, independently of batching and of the generation RNG.
     samples = []
     for wave in waves:
         noise = torch.randn(len(wave), generator=torch.Generator().manual_seed(len(wave)), dtype=torch.float32)
@@ -58,7 +54,6 @@ def extract_audio(waves):
     mean = ((mel * valid).sum(1) / lengths).unsqueeze(1)
     var = (((mel - mean).square() * valid).sum(1) / (lengths - 1)).unsqueeze(1)
     features = (mel - mean) / (var.sqrt() + 1e-5) * valid
-    # Three stride-2 convolutions followed by frame pairing, each rounding up.
     return BatchFeature(
         {
             "audio_features": features,
@@ -100,8 +95,6 @@ class SherryProcessor(BaseMultiModalProcessor[SherryInfo]):
         }
 
     def _get_prompt_updates(self, mm_items, hf_processor_mm_kwargs, out_mm_kwargs):
-        # vLLM requests updates only for cache misses. Cached clips already
-        # carry their placeholder spans and have no fresh audio_lengths.
         if not mm_items.get_count("audio", strict=False):
             return []
         pad = self.info.get_tokenizer().convert_tokens_to_ids(AUDIO_PAD)

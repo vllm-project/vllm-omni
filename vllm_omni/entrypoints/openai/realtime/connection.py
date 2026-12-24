@@ -1072,8 +1072,6 @@ class OpenAIFullDuplexConnection:
         config = getattr(getattr(self.engine, "model_config", None), "hf_config", None)
         is_sherry = getattr(config, "model_type", None) == "sherry_omni"
         if is_sherry and tool_choice == "none":
-            # Resume incremental speech after the client supplies the
-            # result. Keep the session tools for subsequent user turns.
             tools = None
         modalities = s.config.output_modalities
         max_output_tokens = s.config.max_output_tokens

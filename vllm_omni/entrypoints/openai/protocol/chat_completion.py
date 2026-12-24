@@ -43,8 +43,6 @@ class SherryResponsesRequest(ResponsesRequest):
                 messages[i] = _audio_message.validate_python(item)
         if not messages:
             return handler(value)
-        # The SDK's Responses union does not include input_audio. Keep all
-        # other items on the original validation path and preserve their order.
         others = iter(handler([item for i, item in enumerate(value) if i not in messages]))
         return [messages[i] if i in messages else next(others) for i in range(len(value))]
 

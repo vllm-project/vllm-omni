@@ -6,7 +6,6 @@ from collections.abc import Callable
 
 import regex as re
 
-# Give unspaced scripts deterministic BPE boundaries, also in full-payload mode.
 _SEGMENT = re.compile(r"[，。！？、；]|[\u3040-\u30ff\u3400-\u9fff\u0e00-\u0e7f]{8}")
 
 
@@ -18,7 +17,6 @@ def reasoning_parser_for_chat(tokenizer, request, template_kwargs):
 
     parser_cls = ReasoningParserManager.get_reasoning_parser("qwen3")
     parser = parser_cls(tokenizer, chat_template_kwargs=template_kwargs)
-    # The detokenizer would otherwise remove </think> before parsing.
     parser.adjust_request(request)
     return parser
 
@@ -41,7 +39,6 @@ class SpeechPrefix:
                 return []
         if "<think>" in text or "</think>" in text or "<|" in text:
             raise ValueError("Unexpected control token in speech")
-        # The last word may still be extended or merged by the speech BPE.
         normalized = " ".join(text.split())
         ids = []
         start = 0

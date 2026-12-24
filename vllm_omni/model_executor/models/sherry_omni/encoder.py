@@ -138,13 +138,9 @@ class SherryEncoder(nn.Module):
         x, valid = self.subsampler(features, mask.bool())
         dims = torch.arange(0, self.head_dim, 2, dtype=torch.float32, device=x.device)
         rates = 1.0 / (self.theta ** (dims / self.head_dim))
-        # Match Cohere's inverse-frequency buffer cast during training.
-        # Position multiplication and trigonometry still run in FP32.
         rates = rates.to(x.dtype).float()
         angles = torch.outer(torch.arange(x.size(1), device=x.device, dtype=torch.float32), rates).repeat(1, 2)
         cos, sin = angles.cos().to(x), angles.sin().to(x)
-        # Match Cohere's SDPA dispatch once per batch. Convolutions still
-        # need the frame mask even when attention can skip it.
         attention_mask = None if valid.all() else valid[:, None, None, :]
         for block in self.layers:
             x = block(x, valid, attention_mask, cos, sin)

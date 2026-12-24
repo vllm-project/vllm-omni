@@ -19,8 +19,7 @@ from .weights import acoustic_key, inspect_thinker
 VOICES = ("Dave", "Alba", "Bruno", "Clara", "Mateo", "Piper")
 
 # Adapted from Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja
-# (c93e56b88723044caa5fb44d752795e41f7a0cc8, Apache-2.0). Sherry uses
-# bare acoustic slots, a single matched call, and no assistant media.
+# (c93e56b88723044caa5fb44d752795e41f7a0cc8, Apache-2.0).
 CHAT_TEMPLATE = r"""
 {%- macro render_content(content, audio=false) -%}
     {%- if content is string -%}
@@ -136,7 +135,6 @@ CHAT_TEMPLATE = r"""
         {{- render_content(message.get('content')) -}}
         {{- '\n' -}}
     {%- elif role in ('system', 'user') -%}
-        {# Expose the content attribute to vLLM's multimodal format detector. #}
         {{- render_content(message.content | default(none), true) -}}
     {%- else -%}
         {{- raise_exception('Unsupported SherryOmni role') -}}
@@ -153,11 +151,8 @@ CHAT_TEMPLATE = r"""
 
 
 def write_tokenizer(root: Path):
-    # Transformers reloads generation settings from disk after constructing
-    # the model. The raw outer config has only speech-vocabulary control IDs.
     generation = {"bos_token_id": 248044, "eos_token_id": [248044, 248046], "pad_token_id": 248044}
     (root / "generation_config.json").write_text(json.dumps(generation, indent=2))
-    # Omni otherwise searches subfolders and picks the speech vocabulary.
     config = {
         "tokenizer_class": "PreTrainedTokenizerFast",
         "eos_token": "<|im_end|>",
@@ -173,7 +168,6 @@ def speaker_rows(table, voices):
         raise ValueError("Expected the six SherryOmni speakers and Omni codec embedding")
     result = table.clone()
     ids = {}
-    # Reserved speaker IDs are outside the 2048 acoustic codebook.
     for i, name in enumerate(VOICES, 2301):
         vector = voices[name]
         if vector.shape != (1024,) or not torch.isfinite(vector).all():
@@ -228,8 +222,6 @@ def _acoustic(cohere, alignment, projector, root):
 
 
 def write_index(root, index):
-    # Safetensors stores the header length as an unsigned little-endian u64.
-    # Count payload bytes without materializing the host n-gram table.
     total = 0
     for name in set(index.values()):
         path = root / name
@@ -247,7 +239,6 @@ def pack(args):
     index = inspect_thinker(thinker)
     if index != json.loads((thinker / "model.safetensors.index.json").read_text())["weight_map"]:
         raise ValueError("Inconsistent thinker shard index")
-    # Staging with links is only for local testing on a separate temporary filesystem.
     if args.staging_links and dst.parent.stat().st_dev == thinker.stat().st_dev:
         raise ValueError("Use hard links for same-filesystem snapshots")
     reserve = 1 if args.staging_links else 6

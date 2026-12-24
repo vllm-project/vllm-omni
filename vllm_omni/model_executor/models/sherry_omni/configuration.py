@@ -14,7 +14,6 @@ class SherryOmniConfig(Qwen3OmniMoeConfig):
         if not isinstance(self.thinker_config, Qwen4ExpTextConfig):
             self.thinker_config = Qwen4ExpTextConfig(**(self.thinker_config or {}))
         super().__post_init__(**kwargs)
-        # Speech stages parse the retokenized Omni prompt in their own vocabulary.
         for field in ("audio_token_id", "image_token_id", "video_token_id"):
             setattr(self.thinker_config, field, getattr(self.talker_config, field))
 

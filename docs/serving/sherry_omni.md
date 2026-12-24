@@ -85,6 +85,32 @@ enabled, the default parser separates `reasoning` from `content`; set
 the end of reasoning should finish without audio.
 Do not treat passing processor tests as evidence of end-to-end inference.
 
+## Implementation notes
+
+The frontend seeds dither by clip length so batching does not change it.
+It rounds the mel filters to FP32 before Slaney normalization. Three
+stride-two convolutions and frame pairing each round up. Padding applies
+only along the time axis, and frame pairs never cross clip boundaries.
+The encoder casts inverse frequencies with the BF16 weights but computes
+rotary angles in FP32. Attention omits all-valid masks to match Cohere's
+SDPA dispatch; convolutions still use the frame mask.
+
+Cached clips retain their audio spans. The Thinker keeps the original
+placeholder IDs for n-gram lookup during chunked prefill. The deployment
+profile reserves 1,792 MiB of KV cache for the Thinker and 384 MiB for
+the Talker. Code2Wav has no autoregressive cache.
+
+The speech handoff reads cumulative token IDs even on steps without hidden
+states. It waits for stable word boundaries before retokenizing the visible
+answer. The Talker replaces the three assistant header tokens with nine
+control rows. Its asynchronous prefill consumes the first text row and
+queues the remaining rows for decode. Only the current user's text can
+condition speech. A tool-enabled turn waits for the full decision before
+releasing any preamble. A result turn with `tool_choice: "none"` can
+stream immediately without changing the session's tool list.
+
+## Reasoning and tool history
+
 `enable_thinking` must agree with the requested effort. In assistant history,
 only explicit `reasoning_content` or `reasoning` fields populate think blocks.
 Omit these fields to keep prior reasoning out of the prompt. As in Qwen4,

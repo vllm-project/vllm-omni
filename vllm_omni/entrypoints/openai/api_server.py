@@ -1077,8 +1077,6 @@ class _ResponsesEngine:
     async def generate(self, *args, **kwargs):
         async with aclosing(self._engine.generate(*args, **kwargs)) as outputs:
             async for output in outputs:
-                # Responses reads metrics.last_token_ts on the first content
-                # delta. A stage dictionary contains no such timestamp.
                 if isinstance(output.metrics, dict):
                     output = copy.copy(output)
                     output.metrics = None

@@ -53,7 +53,6 @@ def export_snapshot(root: Path, output):
                 archive.addfile(info, reader)
                 if reader.digest.hexdigest() != digest:
                     raise ValueError(f"Invalid checksum: {name}")
-        # A partial export never has a final manifest.
         add_bytes("checksums.json", json.dumps(manifest, indent=2, sort_keys=True).encode())
 
 
