@@ -478,6 +478,12 @@ def prepared_segment(video_shm):
     _assert_unlinked(prepared.name)
 
 
+def test_streaming_video_shm_close_retries_after_unlink(video_shm, prepared_segment):
+    prepared_segment.close()
+    prepared_segment.unlink()
+    video_shm.close()
+
+
 @pytest.mark.parametrize("tail", ["small", "inline", "audio", "aborted", "error"])
 def test_streaming_video_shm_discards_unused_reservation(video_shm, prepared_segment, tail):
     rgb = _rgb(1)

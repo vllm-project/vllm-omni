@@ -2285,7 +2285,10 @@ class WorkerProc:
         self._running = False
 
         if self._video_shm is not None:
-            self._video_shm.close()
+            try:
+                self._video_shm.close()
+            except Exception:
+                logger.warning("Worker %d: Failed to close streaming video SHM", self.gpu_id, exc_info=True)
         if self._async_output_queue is not None:
             self._async_output_queue.put(None)
         if self._async_output_thread is not None:

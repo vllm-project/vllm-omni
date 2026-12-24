@@ -615,17 +615,25 @@ class TestWorkerProcShutdown:
         assert proc.mq is None
         assert proc.result_mq is None
 
-    def test_shutdown_releases_queues_when_worker_shutdown_fails(self):
+    @pytest.mark.parametrize("failure", ["worker", "video_shm"])
+    def test_shutdown_releases_queues_on_failure(self, failure):
         proc = _make_worker_proc(step_execution=True)
         proc.worker = MagicMock()
-        proc.worker.shutdown.side_effect = RuntimeError("shutdown failed")
+        proc._video_shm = MagicMock()
         proc.mq = MagicMock()
         broadcast_mq = proc.mq
         result_mq = proc.result_mq
 
-        with pytest.raises(RuntimeError, match="shutdown failed"):
+        if failure == "video_shm":
+            proc._video_shm.close.side_effect = OSError("close failed")
             proc.shutdown()
+        else:
+            proc.worker.shutdown.side_effect = RuntimeError("shutdown failed")
+            with pytest.raises(RuntimeError, match="shutdown failed"):
+                proc.shutdown()
 
+        proc._video_shm.close.assert_called_once_with()
+        proc.worker.shutdown.assert_called_once_with()
         broadcast_mq.shutdown.assert_called_once_with()
         result_mq.shutdown.assert_called_once_with()
         assert proc.mq is None

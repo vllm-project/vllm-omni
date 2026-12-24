@@ -17,6 +17,7 @@ import shutil
 import sys
 from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import suppress
 from multiprocessing import shared_memory
 from typing import Any, TypeGuard
 
@@ -130,7 +131,8 @@ class StreamingVideoSHM:
             self._pending = None
             return shm
         shm.close()
-        shm.unlink()
+        with suppress(FileNotFoundError):
+            shm.unlink()
         self._pending = None
         return None
 
@@ -656,13 +658,12 @@ def _pack_diffusion_fields(
             for position, value in enumerate(values)
         )
     elif output.output is not None:
-        packed_output = _pack_value_if_large(
-            output.output,
-            d2h_stream=d2h_stream,
-            created=created,
-            video_shm=video_shm if not output.finished or output.chunk_index > 0 else None,
-            finished=output.finished,
-        )
+        if video_shm is not None and (not output.finished or output.chunk_index > 0):
+            packed_output = _pack_value_if_large(
+                output.output, d2h_stream=d2h_stream, created=created, video_shm=video_shm, finished=output.finished
+            )
+        else:
+            packed_output = _pack_value_if_large(output.output, d2h_stream=d2h_stream, created=created)
     packed_media = _UNSET
     if output.media is not None:
         packed_media = _pack_diffusion_media(
@@ -798,14 +799,15 @@ def _pack_output_shm(
     enable_registered_shm: bool = False,
     video_shm: StreamingVideoSHM | None = None,
 ) -> object:
-    transport_options = {"enable_registered_shm": True} if enable_registered_shm else {}
+    transport_options: dict[str, Any] = {"enable_registered_shm": True} if enable_registered_shm else {}
+    if video_shm is not None:
+        transport_options["video_shm"] = video_shm
     for item in _iter_diffusion_outputs(output):
         _pack_diffusion_fields(
             item,
             d2h_stream=d2h_stream,
             created=created,
             pending_updates=pending_updates,
-            video_shm=video_shm,
             **transport_options,
         )
         if video_shm is not None and (item.finished or item.aborted or item.error is not None):
