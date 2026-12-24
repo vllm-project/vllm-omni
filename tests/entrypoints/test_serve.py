@@ -111,11 +111,7 @@ def test_enable_moe_lora_cli_can_override_stage_opt_in(tmp_path, stage_value, fl
 
 def test_serve_parser_accepts_nested_watermark_config() -> None:
     """Ensure the CLI parses Omni's nested watermark config."""
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(
+    args = _parse_serve_args(
         ["serve", "fake-model", "--omni", "--watermark-config", '{"modalities":{"audio":{"algorithm":"audioseal"}}}']
     )
 
@@ -205,13 +201,8 @@ def test_omni_rejects_untyped_watermark_config() -> None:
 def test_serve_parser_accepts_no_async_chunk_and_marks_it_explicit() -> None:
     """``--no-async-chunk`` should parse to ``async_chunk=False`` and mark the
     shared deploy-level dest as explicitly provided by the user."""
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    cmd = OmniServeCommand()
-    cmd.subparser_init(subparsers)
-
     argv = ["serve", "fake-model", "--omni", "--no-async-chunk"]
-    args = parser.parse_args(argv)
+    args = _parse_serve_args(argv)
     assert args.async_chunk is False
 
     explicit = args.get_explicit_kwargs_dict()
@@ -240,13 +231,18 @@ def test_serve_parser_accepts_vae_fast_path(option: str) -> None:
         parser.parse_args(["serve", "fake-model", "--omni", flag, "fast"])
 
 
-def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
-    """Parse a ``serve`` argv through the real Omni parser, returning the
-    TrackingNamespace (with ``explicit_keys``) that ``validate`` receives."""
+def _make_serve_parser() -> TrackingArgumentParser:
+    """Build a fresh parser so setup failures stay outside pytest.raises."""
     parser = TrackingArgumentParser()
     subparsers = parser.add_subparsers(dest="subcommand")
     OmniServeCommand().subparser_init(subparsers)
-    return parser.parse_args(argv)
+    return parser
+
+
+def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
+    """Parse a ``serve`` argv through the real Omni parser, returning the
+    TrackingNamespace (with ``explicit_keys``) that ``validate`` receives."""
+    return _make_serve_parser().parse_args(argv)
 
 
 def test_serve_parser_exposes_parallel_stage_init() -> None:
@@ -421,20 +417,10 @@ def test_no_guardrails_is_only_forwarded_as_model_config(mocker: MockerFixture) 
     assert "no_guardrails" not in explicit
 
 
-def test_omni_serve_requires_model_when_none_provided() -> None:
-    """Regression for https://github.com/vllm-project/vllm-omni/issues/4158:
-    ``vllm serve --omni`` with no model must fail fast instead of silently
-    falling back to vLLM's default model and crashing in the diffusion worker.
-    """
-    args = _parse_serve_args(["serve", "--omni"])
-    cmd = OmniServeCommand()
-    with pytest.raises(ValueError, match="requires an explicit model"):
-        cmd.validate(args)
-
-
 @pytest.mark.parametrize(
     "argv",
     [
+        ["serve", "--omni"],
         # A deploy YAML supplied *without* an explicit model must still trip
         # the guard. It carries per-stage engine args only -- the
         # checkpoint is always threaded in from ``args.model`` -- so its mere
@@ -449,11 +435,21 @@ def test_omni_serve_requires_model_when_none_provided() -> None:
         ["serve", "--omni", "--model", ""],  # empty --model
         ["serve", "--omni", "--model", "   "],  # whitespace-only --model
     ],
+    ids=[
+        "missing-model",
+        "deploy-without-model",
+        "empty-positional",
+        "empty-model-flag",
+        "whitespace-model",
+    ],
 )
 def test_omni_serve_rejects_missing_or_empty_model(argv: list[str]) -> None:
-    """Regression for review feedback on PR #4167: a deploy YAML is not a
-    model source, so ``--deploy-config`` alone must not bypass the
-    require-a-model guard; neither may an empty/whitespace model value."""
+    """Regression coverage for issue #4158 and PR #4167.
+
+    Omni serving requires an explicit, non-empty model name.
+    A deploy YAML alone must not bypass this validation or silently
+    select vLLM's default model and crash the diffusion worker.
+    """
     args = _parse_serve_args(argv)
     cmd = OmniServeCommand()
     with pytest.raises(ValueError, match="requires an explicit model"):
@@ -517,37 +513,22 @@ def test_serve_native_checkpoint_validation(model_class, exists, native, tmp_pat
         validate_llm.assert_called_once_with(args)
 
 
-def test_serve_parser_accepts_strategy_config() -> None:
-    """``--strategy-config`` must parse onto the ``strategy_config`` dest and be
-    forwarded as an explicit kwarg so the engine can overlay the strategy."""
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    cmd = OmniServeCommand()
-    cmd.subparser_init(subparsers)
-
-    argv = ["serve", "fake-model", "--omni", "--strategy-config", "/tmp/strategy.yaml"]
-    args = parser.parse_args(argv)
-    assert args.strategy_config == "/tmp/strategy.yaml"
-    assert args.get_explicit_kwargs_dict()["strategy_config"] == "/tmp/strategy.yaml"
-
-
-def test_serve_parser_accepts_deploy_config() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(["serve", "fake-model", "--omni", "--deploy-config", "/tmp/deploy.yaml"])
-
-    assert args.deploy_config == "/tmp/deploy.yaml"
-    assert args.get_explicit_kwargs_dict()["deploy_config"] == "/tmp/deploy.yaml"
+@pytest.mark.parametrize(
+    ("flag", "dest", "path"),
+    [
+        ("--strategy-config", "strategy_config", "/tmp/strategy.yaml"),
+        ("--deploy-config", "deploy_config", "/tmp/deploy.yaml"),
+    ],
+    ids=["strategy_config", "deploy_config"],
+)
+def test_serve_parser_accepts_config_path(flag: str, dest: str, path: str) -> None:
+    args = _parse_serve_args(["serve", "fake-model", "--omni", flag, path])
+    assert getattr(args, dest) == path
+    assert args.get_explicit_kwargs_dict()[dest] == path
 
 
 def test_serve_parser_accepts_video_output_transport() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(
+    args = _parse_serve_args(
         ["serve", "fake-model", "--omni", "--video-output-transport", '{"enable_device_postprocess": true}']
     )
 
@@ -558,19 +539,13 @@ def test_serve_parser_accepts_video_output_transport() -> None:
 
 @pytest.mark.parametrize("value", ["{not json", "[]"])
 def test_serve_parser_rejects_invalid_video_output_transport(value: str) -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
+    parser = _make_serve_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["serve", "fake-model", "--omni", "--video-output-transport", value])
 
 
 def test_tracking_namespace_is_picklable_for_spawned_api_workers() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-    args = parser.parse_args(["serve", "fake-model", "--omni", "--api-server-count", "2"])
+    args = _parse_serve_args(["serve", "fake-model", "--omni", "--api-server-count", "2"])
     args._omni_stage_client_configs = [{"stage_addresses": {0: {0: {"input_address": "ipc://input"}}}}]
 
     restored = ForkingPickler.loads(ForkingPickler.dumps(args))
@@ -818,61 +793,46 @@ def test_wait_for_multi_api_server_completion_rejects_engine_failure(
         serve_module._wait_for_multi_api_server_completion(manager, engine_launch)
 
 
-def test_serve_parser_rejects_stage_configs_path() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--stage-configs-path", "/tmp/stages.yaml"],
+        ["--ulysses-a2a-permute"],
+        ["--no-ulysses-a2a-permute"],
+    ],
+    ids=[
+        "stage-configs-path",
+        "ulysses-a2a-permute",
+        "no-ulysses-a2a-permute",
+    ],
+)
+def test_serve_parser_rejects_removed_flags(extra_args: list[str]) -> None:
+    parser = _make_serve_parser()
     with pytest.raises(SystemExit):
-        parser.parse_args(["serve", "fake-model", "--omni", "--stage-configs-path", "/tmp/stages.yaml"])
+        parser.parse_args(["serve", "fake-model", "--omni", *extra_args])
 
 
 def test_serve_parser_accepts_four_way_cfg_parallelism() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(["serve", "fake-model", "--omni", "--cfg-parallel-size", "4"])
+    args = _parse_serve_args(["serve", "fake-model", "--omni", "--cfg-parallel-size", "4"])
 
     assert args.cfg_parallel_size == 4
 
 
 def test_serve_parser_accepts_robot_openpi_idle_timeout() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(["serve", "fake-model", "--omni", "--robot-openpi-idle-timeout", "0"])
+    args = _parse_serve_args(["serve", "fake-model", "--omni", "--robot-openpi-idle-timeout", "0"])
 
     assert args.robot_openpi_idle_timeout == 0
     assert args.get_explicit_kwargs_dict()["robot_openpi_idle_timeout"] == 0
 
 
 def test_serve_parser_rejects_negative_robot_openpi_idle_timeout() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
+    parser = _make_serve_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["serve", "fake-model", "--omni", "--robot-openpi-idle-timeout", "-1"])
 
 
-@pytest.mark.parametrize("flag", ["--ulysses-a2a-permute", "--no-ulysses-a2a-permute"])
-def test_serve_parser_rejects_removed_ulysses_a2a_permute(flag: str) -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    with pytest.raises(SystemExit):
-        parser.parse_args(["serve", "fake-model", "--omni", flag])
-
-
 def test_serve_parser_accepts_ulysses_overlap_chunks() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(
+    args = _parse_serve_args(
         ["serve", "fake-model", "--omni", "--ulysses-a2a-backend", "copy_engine", "--ulysses-overlap-chunks", "4"]
     )
 
@@ -955,12 +915,9 @@ def test_serve_parser_accepts_no_enable_mixfusion() -> None:
 
 
 def test_serve_parser_accepts_diffusion_quantization_config() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
     expected = {"transformer": {"method": "torchao_float8_weight_only"}}
 
-    args = parser.parse_args(
+    args = _parse_serve_args(
         [
             "serve",
             "Boogu/Boogu-Image-0.1-Base-fp8",
@@ -999,27 +956,24 @@ def _make_headless_args(*, explicit_keys: frozenset[str] | None = None, **kwargs
     )
 
 
-def test_run_headless_requires_stage_id() -> None:
-    args = _make_headless_args(stage_id=None)
-    with pytest.raises(ValueError, match="--stage-id is required"):
-        run_headless(args)
-
-
-def test_run_headless_requires_master_address() -> None:
-    args = _make_headless_args(omni_master_address=None)
-    with pytest.raises(ValueError, match="--omni-master-address and --omni-master-port"):
-        run_headless(args)
-
-
-def test_run_headless_requires_master_port() -> None:
-    args = _make_headless_args(omni_master_port=None)
-    with pytest.raises(ValueError, match="--omni-master-address and --omni-master-port"):
-        run_headless(args)
-
-
-def test_run_headless_rejects_non_multiprocess_worker_backend() -> None:
-    args = _make_headless_args(worker_backend="ray")
-    with pytest.raises(ValueError, match="worker_backend=multi_process"):
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"stage_id": None}, "--stage-id is required"),
+        ({"omni_master_address": None}, "--omni-master-address and --omni-master-port"),
+        ({"omni_master_port": None}, "--omni-master-address and --omni-master-port"),
+        ({"worker_backend": "ray"}, "worker_backend=multi_process"),
+    ],
+    ids=[
+        "missing-stage-id",
+        "missing-master-address",
+        "missing-master-port",
+        "invalid-worker-backend",
+    ],
+)
+def test_run_headless_rejects_invalid_args(overrides: dict[str, Any], error: str) -> None:
+    args = _make_headless_args(**overrides)
+    with pytest.raises(ValueError, match=error):
         run_headless(args)
 
 
@@ -1054,11 +1008,7 @@ def test_parse_stage_overrides_valid_json() -> None:
 
 @pytest.mark.parametrize("stage_id", ["0", "00"])
 def test_serve_parser_parses_stage_overrides_before_resolution(stage_id: str) -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(
+    args = _parse_serve_args(
         [
             "serve",
             "fake-model",
@@ -1072,11 +1022,7 @@ def test_serve_parser_parses_stage_overrides_before_resolution(stage_id: str) ->
 
 
 def test_serve_parser_accepts_empty_stage_overrides_as_noop() -> None:
-    parser = TrackingArgumentParser()
-    subparsers = parser.add_subparsers(dest="subcommand")
-    OmniServeCommand().subparser_init(subparsers)
-
-    args = parser.parse_args(["serve", "fake-model", "--omni", "--stage-overrides", "{}"])
+    args = _parse_serve_args(["serve", "fake-model", "--omni", "--stage-overrides", "{}"])
 
     assert args.stage_overrides == {}
 
@@ -1844,6 +1790,7 @@ def test_serve_parser_rejects_removed_shm_threshold_bytes() -> None:
     parser must reject it instead of accepting a value that is dropped."""
     args = _parse_serve_args(["serve", "fake-model", "--omni"])
     assert not hasattr(args, "shm_threshold_bytes")
+    parser = _make_serve_parser()
 
     with pytest.raises(SystemExit):
-        _parse_serve_args(["serve", "fake-model", "--omni", "--shm-threshold-bytes", "1048576"])
+        parser.parse_args(["serve", "fake-model", "--omni", "--shm-threshold-bytes", "1048576"])
