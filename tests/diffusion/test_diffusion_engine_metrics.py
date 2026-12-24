@@ -176,7 +176,8 @@ class TestMetricKeys:
     def test_abort_keeps_output_consumers_alive_for_terminal_snapshot(self) -> None:
         inline_source = _read_source(_INLINE_CLIENT_PATH)
         abort_source = _get_function_source(inline_source, "InlineStageDiffusionClient", "abort_requests_async")
-        assert ".cancel(" not in abort_source
+        cancel_pos = abort_source.index("task.cancel()")
+        assert "if task not in self._started_tasks:" in abort_source[:cancel_pos]
 
         proc_source = _read_source(_STAGE_PROC_PATH)
         run_loop_source = _get_function_source(proc_source, "StageDiffusionProc", "_run_loop")

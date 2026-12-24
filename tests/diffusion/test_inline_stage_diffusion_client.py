@@ -319,6 +319,11 @@ async def test_inline_abort_reaches_all_dispatches_for_one_id(client, mock_engin
         await asyncio.gather(*group, return_exceptions=True)
     await asyncio.sleep(0)
     assert visits == (["first"] if started else [])
+    if started:
+        output = client.get_diffusion_output_nowait()
+        assert output is not None and output.request_id == "x"
+    else:
+        assert client.get_diffusion_output_nowait() is None
     assert not client._tasks
 
 
