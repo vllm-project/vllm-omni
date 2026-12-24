@@ -137,14 +137,16 @@ python -m examples.online_serving.aura_omni.realtime_web \
   --ws-backend ws://127.0.0.1:8091 --model aurateam/AURA_2 --port 7863
 ```
 
-Open `http://<host>:7863/` and enable the camera and microphone. By default,
-hold the button to talk and release it to commit. For hands-free use, add
-one of these flags to the web command and keep the camera on.
+Open `http://<host>:7863/` and start a session. Allow microphone and camera
+access. The demo streams audio with camera frames and uses Silero VAD by
+default. Keep the camera on during the call.
 
-- `--vad` uses Silero to commit after about 500 ms of silence.
-- `--semantic-vad` uses Silero and Smart Turn to check whether a pause ends the utterance.
+- `--vad` explicitly selects Silero, which commits after about 500 ms of silence.
+- `--semantic-vad` adds Smart Turn to check whether a pause ends the utterance.
+- `--manual` restores push-to-talk. Enable the camera, hold the button while
+  speaking and release it to commit. This mode works without Silero.
 
-Cache the [VAD models](../../examples/online_serving/realtime_web/README.md#aura-duplex-realtime)
+For hands-free use, prepare the [VAD models](../../examples/online_serving/realtime_web/README.md#aura-duplex-realtime)
 on the backend before starting a call. The smoke client below commits manually.
 To verify VAD, ask a question in the browser without pressing a talk button
 and check for `input_audio_buffer.speech_started`, `speech_stopped` and one

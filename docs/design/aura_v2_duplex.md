@@ -31,9 +31,10 @@ handoff.
 
 ## Supported scope
 
-- Push-to-talk (default), Silero `server_vad` and Smart Turn `semantic_vad`
-  for speech with video. The client can also commit frames alone for proactive
-  replies. Video is required and audio is optional.
+- The web demo defaults to Silero `server_vad` for speech with video.
+  Use `--manual` for push-to-talk or `--semantic-vad` for Smart Turn.
+  The client can also commit frames alone for proactive replies.
+  Video is required and audio is optional.
 - One ephemeral request per commit (`supports_turn_commit_only`). The next
   commit may start while the previous reply's Talker and Code2Wav still drain
   (`supports_concurrent_turn_requests`).

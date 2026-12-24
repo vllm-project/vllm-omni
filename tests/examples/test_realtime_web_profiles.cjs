@@ -985,6 +985,7 @@ test('AURA reports the backend Silero load error with the configuration key', ()
   const action = aura.mapEvent({ type: 'error', error: { code: 'server_vad_unavailable', message: 'Missing model' } });
   assert.equal(action.fatal, true);
   assert.match(action.message, /server_vad_model_path/);
+  assert.match(action.message, /--manual/);
 });
 
 test('AURA VAD vision-follow commit is non-speech and speech committed still begins', () => {
