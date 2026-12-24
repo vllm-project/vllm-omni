@@ -30,8 +30,6 @@ stages:
       use_hsdp: false
       hsdp_shard_size: -1
       hsdp_replicate_size: 1
-    default_sampling_params:
-      seed: 42
 
 platforms:
   npu:
