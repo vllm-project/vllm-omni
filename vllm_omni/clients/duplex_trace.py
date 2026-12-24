@@ -16,6 +16,7 @@ from typing import Literal
 class DuplexTrace:
     """Record client-observed wire events without retaining media or text.
 
+    Raw payloads, transcripts, instructions, media and resume tokens are never retained.
     Attach one instance to one ``DuplexClient``. Recording does no file I/O.
     Call :meth:`write_json` after recording has stopped. If offloading export
     to a worker thread, do not record concurrently: snapshots are not thread-safe.
@@ -39,9 +40,6 @@ class DuplexTrace:
             "elapsed_s": now - self._origin_s,
             "direction": direction,
         }
-        # Copy only scalar metadata. Never retain raw payloads, nested output,
-        # transcript deltas, instructions, reference audio, or resume tokens.
-        # Omit oversized identifiers rather than truncate and merge distinct IDs.
         for key in ("type", "event_id", "session_id", "response_id", "item_id"):
             value = event.get(key)
             if isinstance(value, str) and len(value) <= 256:

@@ -64,7 +64,7 @@ def test_trace_reports_partial_turns_and_cancel_without_inventing_completion(mon
     trace.record("receive", {"type": "response.output_audio.delta", "response_id": "r1"})
     trace.record("receive", {"type": "response.done", "response": {"id": "r1", "status": "cancelled"}})
     trace.record("receive", {"type": "response.created", "response": {"id": "r2"}})
-    trace.record("send", {"type": "response.cancel"})  # no response identity: do not guess
+    trace.record("send", {"type": "response.cancel"})
     responses = trace.snapshot()["responses"]
     assert responses[0] == {
         "response_id": "r1",
@@ -104,7 +104,9 @@ def test_trace_rejects_invalid_capacity(capacity):
 def test_trace_bounds_strings_and_omits_nonfinite_metadata():
     trace = DuplexTrace()
     trace.record("receive", {"type": "x" * 1000, "played_ms": float("nan"), "server_event_seq": False})
-    row = trace.snapshot()["events"][0]
+    snapshot = trace.snapshot()
+    assert snapshot["event_counts"] == {"receive:unknown": 1}
+    row = snapshot["events"][0]
     assert "type" not in row
     assert "played_ms" not in row
     assert "server_event_seq" not in row

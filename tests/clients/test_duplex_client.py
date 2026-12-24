@@ -1987,7 +1987,7 @@ async def test_trace_captures_handshake_send_receive_and_replay_without_changing
         sock.feed({"type": "response.created", "response": {"id": "r1"}, "server_event_seq": 2})
         done = {"type": "response.done", "response_id": "r1", "server_event_seq": 3}
         sock.feed(done)
-        sock.feed(done)  # wire trace retains replay even though delivery deduplicates it
+        sock.feed(done)
         sock.feed(SESSION_CLOSED)
         received = [event.type async for event in client.events()]
     assert received.count("response.done") == 1
@@ -2021,7 +2021,7 @@ async def test_trace_captures_resume_handshake_and_pending_events_once():
     assert counts["send:session.resume"] == 1
     assert counts["receive:session.resumed"] == 1
     assert counts["receive:response.created"] == 1
-    assert "receive:connection.resumed" not in counts  # synthetic, not a wire event
+    assert "receive:connection.resumed" not in counts
     assert "tok-1" not in json.dumps(trace.snapshot())
 
 
