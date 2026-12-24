@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, TypeGuard
 from opentelemetry import trace
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, Commit, CreateResponse, DuplexCommand
+from vllm_omni.engine.duplex.commands import AppendAudio, AppendText, Commit, CreateItem, CreateResponse, DuplexCommand
 from vllm_omni.engine.duplex.config import (
     DuplexConfigError,
     apply_action_capture_capability,
@@ -70,11 +70,13 @@ from vllm_omni.engine.duplex.plugin import (
     validate_duplex_plugin_sampling,
     validate_session_tools,
 )
+from vllm_omni.engine.duplex.realtime_events import realtime_session_payload
 from vllm_omni.engine.duplex.session.action_ledger import SessionActionLedger
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, DuplexFenceMismatchError
 from vllm_omni.engine.duplex.session.input_clock import check_input_clock_supported
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity, DuplexLeaseConfig, DuplexLeaseState
 from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
+from vllm_omni.engine.duplex.session.tool_input import BufferedAudioItem
 from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence
 from vllm_omni.engine.duplex.turn_detection import SileroVADBackendProvider, SmartTurnBackendProvider
 from vllm_omni.engine.duplex.vad_batcher import TurnDetectionBatcher
@@ -402,7 +404,9 @@ class DuplexSessionManager:
             # inputs that arrived before it began closing (its teardown
             # acknowledgement covers them).
             return
-        if isinstance(command, AppendAudio | AppendText | Commit | CreateResponse):
+        if isinstance(command, CreateItem):
+            command = runner.tool_input.prepare_item(command)
+        if isinstance(command, AppendAudio | AppendText | BufferedAudioItem | Commit | CreateResponse):
             refusal = self.weight_sync_fence.refusal()
             if refusal is not None:
                 self.emit(session, [self._error_event(refusal.code, str(refusal), command=command, retryable=True)])
@@ -433,14 +437,15 @@ class DuplexSessionManager:
                 )
                 runner.input_refused(command, "invalid_input_modality")
                 return
-        if isinstance(command, AppendAudio | AppendText):
+        if isinstance(command, AppendAudio | AppendText | BufferedAudioItem):
             limit = int(self.runtime_config.max_pending_input_bytes_per_session)
             try:
-                pending_bytes = (
-                    len(command.text.encode("utf-8"))
-                    if isinstance(command, AppendText)
-                    else len(command.audio) + sum(len(frame) for frame in command.video_frames)
-                )
+                if isinstance(command, BufferedAudioItem):
+                    pending_bytes = command.pending_bytes
+                elif isinstance(command, AppendText):
+                    pending_bytes = len(command.text.encode("utf-8"))
+                else:
+                    pending_bytes = len(command.audio) + sum(len(frame) for frame in command.video_frames)
             except UnicodeEncodeError:
                 self.emit(session, [self._error_event("bad_event", "Text must be valid UTF-8", command=command)])
                 return
@@ -457,8 +462,12 @@ class DuplexSessionManager:
                 )
                 runner.input_refused(command, "input_backpressure")
                 return
-        elif isinstance(command, Commit):
+        if isinstance(command, Commit | BufferedAudioItem) or (
+            isinstance(command, CreateResponse) and runner.tool_input.enabled
+        ):
             if not session.reserve_pending_turn(limit=int(self.runtime_config.max_pending_turns_per_session)):
+                if isinstance(command, BufferedAudioItem):
+                    session.release_input_bytes(command.pending_bytes, queued=True)
                 self.emit(
                     session,
                     [
@@ -593,9 +602,14 @@ class DuplexSessionManager:
         error_code, error_message, error_retryable = (
             self._control_error(error) if error is not None else (None, None, False)
         )
-        public_session = session.as_public_dict() if session is not None and ok else None
-        if public_session is not None and input_index is not None:
-            public_session["input_index"] = input_index
+        public_session = None
+        if session is not None and ok:
+            public_session = session.as_public_dict()
+            # The serving layer constructs session.resumed directly from this result.
+            if operation == "resume" and session.projector is not None:
+                public_session = realtime_session_payload(session.projector, public_session)
+            if input_index is not None:
+                public_session["input_index"] = input_index
         result = DuplexControlResultMessage(
             control_id=message.control_id,
             operation=operation,
