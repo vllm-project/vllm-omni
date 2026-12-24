@@ -15,7 +15,7 @@ from vllm_omni.platforms.npu.models import minicpmo_runner
 from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner, _minicpmo_mixed_long_prefill
 from vllm_omni.platforms.npu.worker import prefill_graph
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
-from vllm_omni.worker_v2.omni_model_runner import OmniGPUModelRunner
+from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 

@@ -20,7 +20,7 @@ from vllm_omni.model_executor.duplex_action_capture import (
     publish_action_capture,
 )
 from vllm_omni.model_executor.duplex_sampling import DuplexSamplingRow
-from vllm_omni.worker_v2.omni_sampler import OmniSamplingOutput
+from vllm_omni.worker.omni_sampler import OmniSamplingOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
