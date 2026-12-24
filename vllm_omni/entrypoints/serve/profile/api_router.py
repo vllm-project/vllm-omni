@@ -28,26 +28,7 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
         POST /start_profile
         {"stages": [0, 1]}  # Profile only stages 0 and 1
     """
-    try:
-        engine_client = raw_request.app.state.engine_client
-        stages = resolve_profile_stage_ids(
-            getattr(engine_client, "stage_configs", None), request.stages if request else None
-        )
-        logger.info("Starting profiler for stages: %s", stages if stages is not None else "all")
-        profile_kwargs = (
-            request.model_dump(include=_START_PROFILE_OVERRIDE_FIELDS, exclude_none=True) if request else {}
-        )
-        results = await engine_client.start_profile(stages=stages, **profile_kwargs)
-        raise_for_profile_rpc_failures(results)
-        logger.info("Profiler started.")
-        return JSONResponse(content={"status": "SUCCESS"})
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Failed to start profiler: %s", e)
-        raise HTTPException(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Failed to start profiler: {str(e)}"
-        )
+    return await _run_profile(raw_request, request, start=True)
 
 
 @router.post("/stop_profile")
@@ -62,20 +43,29 @@ async def stop_profile(raw_request: Request, request: ProfileRequest | None = No
         POST /stop_profile
         {"stages": [0, 1]}  # Stop profiling only stages 0 and 1
     """
+    return await _run_profile(raw_request, request, start=False)
+
+
+async def _run_profile(raw_request: Request, request: ProfileRequest | None, *, start: bool) -> JSONResponse:
+    action = "start" if start else "stop"
     try:
         engine_client = raw_request.app.state.engine_client
         stages = resolve_profile_stage_ids(
             getattr(engine_client, "stage_configs", None), request.stages if request else None
         )
-        logger.info("Stopping profiler for stages: %s", stages if stages is not None else "all")
-        results = await engine_client.stop_profile(stages=stages)
+        logger.info("Profiler %s requested for stages: %s", action, stages if stages is not None else "all")
+        if start:
+            overrides = request.model_dump(include=_START_PROFILE_OVERRIDE_FIELDS, exclude_none=True) if request else {}
+            results = await engine_client.start_profile(stages=stages, **overrides)
+        else:
+            results = await engine_client.stop_profile(stages=stages)
         raise_for_profile_rpc_failures(results)
-        logger.info("Profiler stopped.")
+        logger.info("Profiler %s succeeded.", action)
         return JSONResponse(content={"status": "SUCCESS"})
     except HTTPException:
         raise
     except Exception as e:
-        logger.exception("Failed to stop profiler: %s", e)
+        logger.exception("Failed to %s profiler: %s", action, e)
         raise HTTPException(
-            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Failed to stop profiler: {str(e)}"
-        )
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Failed to {action} profiler: {e}"
+        ) from e

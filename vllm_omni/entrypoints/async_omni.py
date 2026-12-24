@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any, NoReturn, cast
 import anyio
 import msgspec
 from vllm import TokensPrompt
-from vllm.config.profiler import validate_profile_iteration_bounds
 from vllm.engine.protocol import EngineClient, StreamingInput
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
@@ -44,7 +43,7 @@ from vllm_omni.engine.messages import (
 from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
 from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
-from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
+from vllm_omni.entrypoints.omni_base import OmniEngineDeadError, _profile_kwargs
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import OmniClientError, client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
@@ -1486,17 +1485,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             max_iterations: Optional per-session iteration cap (vLLM compat).
             profiler_kwargs: Optional per-session profiler constructor overrides.
         """
-        validate_profile_iteration_bounds(delay_iterations, max_iterations)
-        # Mirror upstream ExecutorBase.profile: forward the per-session
-        # controls as kwargs only when set, so workers without them keep
-        # working with plain (is_start, profile_prefix) args.
-        kwargs: dict[str, Any] = {}
-        if delay_iterations is not None:
-            kwargs["delay_iterations"] = delay_iterations
-        if max_iterations is not None:
-            kwargs["max_iterations"] = max_iterations
-        if profiler_kwargs is not None:
-            kwargs["profiler_kwargs"] = profiler_kwargs
+        kwargs = _profile_kwargs(delay_iterations, max_iterations, profiler_kwargs)
         return await self.collective_rpc(
             method="profile",
             args=(True, profile_prefix),

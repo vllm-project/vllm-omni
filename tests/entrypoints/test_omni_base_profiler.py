@@ -3,287 +3,78 @@
 
 """Unit tests for OmniBase and AsyncOmni profiler methods."""
 
-from types import SimpleNamespace
+import inspect
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from pytest_mock import MockerFixture
+
+from vllm_omni.entrypoints.async_omni import AsyncOmni
+from vllm_omni.entrypoints.omni_base import OmniBase
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-class TestOmniBaseProfiler:
-    """Test suite for OmniBase profiler methods (start_profile, stop_profile)."""
-
-    @pytest.fixture
-    def mock_engine(self, mocker: MockerFixture):
-        """Create a mock AsyncOmniEngine for testing."""
-        engine = mocker.MagicMock()
-        engine.num_stages = 3
-        engine.is_alive.return_value = True
-        engine.default_sampling_params_list = [mocker.MagicMock() for _ in range(3)]
-        engine.get_stage_metadata.side_effect = lambda i: SimpleNamespace(
-            final_output_type="text" if i == 0 else "audio",
-            final_output=True,
-        )
-        engine.collective_rpc.return_value = [None, None, None]
-        return engine
-
-    @pytest.fixture
-    def omni_base_instance(self, mock_engine, mocker: MockerFixture):
-        """Create an OmniBase instance with mocked dependencies."""
-        from vllm_omni.entrypoints.omni_base import OmniBase
-
-        # ``OmniBase`` builds its engine through the ``_create_engine`` seam that
-        # ``AsyncOmni`` / ``DuplexOmni`` implement; there is no module-level
-        # engine class to patch any more.
-        mocker.patch.object(OmniBase, "_create_engine", return_value=mock_engine)
-        mocker.patch(
-            "vllm_omni.entrypoints.omni_base.omni_snapshot_download",
-            side_effect=lambda model, *, revision=None: model,
-        )
-        mocker.patch("vllm_omni.entrypoints.omni_base.weakref.finalize")
-
-        instance = OmniBase(model="test-model")
-        return instance
-
-    def test_start_profile_calls_collective_rpc(self, omni_base_instance, mock_engine):
-        """Test that start_profile calls collective_rpc with correct arguments."""
-        omni_base_instance.start_profile()
-
-        mock_engine.collective_rpc.assert_called_once_with(
-            method="profile",
-            args=(True, None),
-            stage_ids=None,
-        )
-
-    def test_removed_diffusion_batch_size_fails_loudly(self, mock_engine, mocker: MockerFixture):
-        """Legacy diffusion_batch_size callers receive an actionable error."""
-        from vllm_omni.entrypoints.omni_base import OmniBase
-
-        # ``OmniBase`` builds its engine through the ``_create_engine`` seam that
-        # ``AsyncOmni`` / ``DuplexOmni`` implement; there is no module-level
-        # engine class to patch any more.
-        mocker.patch.object(OmniBase, "_create_engine", return_value=mock_engine)
-        mocker.patch(
-            "vllm_omni.entrypoints.omni_base.omni_snapshot_download",
-            side_effect=lambda model, *, revision=None: model,
-        )
-        mocker.patch("vllm_omni.entrypoints.omni_base.weakref.finalize")
-
-        with pytest.raises(TypeError, match="diffusion_batch_size.*max_num_seqs"):
-            OmniBase(model="test-model", diffusion_batch_size=8)
-
-    def test_start_profile_with_prefix(self, omni_base_instance, mock_engine):
-        """Test that start_profile passes profile_prefix to collective_rpc."""
-        omni_base_instance.start_profile(profile_prefix="test_trace")
-
-        mock_engine.collective_rpc.assert_called_once_with(
-            method="profile",
-            args=(True, "test_trace"),
-            stage_ids=None,
-        )
-
-    def test_start_profile_with_stages(self, omni_base_instance, mock_engine):
-        """Test that start_profile passes stages to collective_rpc."""
-        omni_base_instance.start_profile(stages=[0, 2])
-
-        mock_engine.collective_rpc.assert_called_once_with(
-            method="profile",
-            args=(True, None),
-            stage_ids=[0, 2],
-        )
-
-    def test_start_profile_with_prefix_and_stages(self, omni_base_instance, mock_engine):
-        """Test that start_profile passes both prefix and stages."""
-        omni_base_instance.start_profile(profile_prefix="my_prefix", stages=[1])
-
-        mock_engine.collective_rpc.assert_called_once_with(
-            method="profile",
-            args=(True, "my_prefix"),
-            stage_ids=[1],
-        )
-
-    def test_start_profile_returns_rpc_result(self, omni_base_instance, mock_engine):
-        """Test that start_profile returns the result from collective_rpc."""
-        expected_result = [{"stage_0": "started"}, {"stage_1": "started"}]
-        mock_engine.collective_rpc.return_value = expected_result
-
-        result = omni_base_instance.start_profile()
-
-        assert result == expected_result
-
-    def test_stop_profile_calls_collective_rpc(self, omni_base_instance, mock_engine):
-        """Test that stop_profile calls collective_rpc with correct arguments."""
-        omni_base_instance.stop_profile()
-
-        mock_engine.collective_rpc.assert_called_once_with(
-            method="profile",
-            args=(False, None),
-            stage_ids=None,
-        )
-
-    def test_stop_profile_with_stages(self, omni_base_instance, mock_engine):
-        """Test that stop_profile passes stages to collective_rpc."""
-        omni_base_instance.stop_profile(stages=[0])
-
-        mock_engine.collective_rpc.assert_called_once_with(
-            method="profile",
-            args=(False, None),
-            stage_ids=[0],
-        )
-
-    def test_stop_profile_returns_rpc_result(self, omni_base_instance, mock_engine):
-        """Test that stop_profile returns the result from collective_rpc."""
-        expected_result = [{"stage_0": "stopped"}, {"stage_1": "stopped"}]
-        mock_engine.collective_rpc.return_value = expected_result
-
-        result = omni_base_instance.stop_profile()
-
-        assert result == expected_result
-
-    def test_start_stop_profile_workflow(self, omni_base_instance, mock_engine):
-        """Test a typical start/stop profiling workflow."""
-        # Start profiling on specific stages
-        omni_base_instance.start_profile(profile_prefix="workflow_test", stages=[0, 1])
-
-        # Verify start was called correctly
-        mock_engine.collective_rpc.assert_called_with(
-            method="profile",
-            args=(True, "workflow_test"),
-            stage_ids=[0, 1],
-        )
-
-        # Reset mock to check stop call
-        mock_engine.collective_rpc.reset_mock()
-
-        # Stop profiling on the same stages
-        omni_base_instance.stop_profile(stages=[0, 1])
-
-        # Verify stop was called correctly
-        mock_engine.collective_rpc.assert_called_once_with(
-            method="profile",
-            args=(False, None),
-            stage_ids=[0, 1],
-        )
-
-    def test_start_profile_empty_stages_list(self, omni_base_instance, mock_engine):
-        """Test that start_profile handles empty stages list."""
-        omni_base_instance.start_profile(stages=[])
-
-        mock_engine.collective_rpc.assert_called_once_with(
-            method="profile",
-            args=(True, None),
-            stage_ids=[],
-        )
-
-    def test_stop_profile_empty_stages_list(self, omni_base_instance, mock_engine):
-        """Test that stop_profile handles empty stages list."""
-        omni_base_instance.stop_profile(stages=[])
-
-        mock_engine.collective_rpc.assert_called_once_with(
-            method="profile",
-            args=(False, None),
-            stage_ids=[],
-        )
-
-
-class TestOmniBaseProfilerSignatureConsistency:
-    """Test that profiler methods have consistent signatures with vLLM."""
-
-    def test_start_profile_signature(self):
-        """Verify start_profile has the expected signature parameters."""
-        import inspect
-
-        from vllm_omni.entrypoints.omni_base import OmniBase
-
-        sig = inspect.signature(OmniBase.start_profile)
-        params = list(sig.parameters.keys())
-
-        # Should have: self, profile_prefix, stages
-        assert "self" in params
-        assert "profile_prefix" in params
-        assert "stages" in params
-
-    def test_stop_profile_signature(self):
-        """Verify stop_profile has the expected signature parameters."""
-        import inspect
-
-        from vllm_omni.entrypoints.omni_base import OmniBase
-
-        sig = inspect.signature(OmniBase.stop_profile)
-        params = list(sig.parameters.keys())
-
-        # Should have: self, stages
-        assert "self" in params
-        assert "stages" in params
-
-    def test_start_profile_default_values(self):
-        """Verify start_profile has correct default parameter values."""
-        import inspect
-
-        from vllm_omni.entrypoints.omni_base import OmniBase
-
-        sig = inspect.signature(OmniBase.start_profile)
-
-        # profile_prefix should default to None
-        assert sig.parameters["profile_prefix"].default is None
-        # stages should default to None
-        assert sig.parameters["stages"].default is None
-
-    def test_stop_profile_default_values(self):
-        """Verify stop_profile has correct default parameter values."""
-        import inspect
-
-        from vllm_omni.entrypoints.omni_base import OmniBase
-
-        sig = inspect.signature(OmniBase.stop_profile)
-
-        # stages should default to None
-        assert sig.parameters["stages"].default is None
-
-
-class TestAsyncOmniProfilerSignatureConsistency:
-    """Test that AsyncOmni profiler methods have consistent signatures."""
-
-    def test_async_start_profile_signature(self):
-        """Verify AsyncOmni.start_profile has the expected signature parameters."""
-        import inspect
-
-        from vllm_omni.entrypoints.async_omni import AsyncOmni
-
-        sig = inspect.signature(AsyncOmni.start_profile)
-        params = list(sig.parameters.keys())
-
-        # Should have: self, profile_prefix, stages
-        assert "self" in params
-        assert "profile_prefix" in params
-        assert "stages" in params
-
-    def test_async_stop_profile_signature(self):
-        """Verify AsyncOmni.stop_profile has the expected signature parameters."""
-        import inspect
-
-        from vllm_omni.entrypoints.async_omni import AsyncOmni
-
-        sig = inspect.signature(AsyncOmni.stop_profile)
-        params = list(sig.parameters.keys())
-
-        # Should have: self, stages
-        assert "self" in params
-        assert "stages" in params
-
-    def test_async_start_profile_is_coroutine(self):
-        """Verify AsyncOmni.start_profile is an async method."""
-        import inspect
-
-        from vllm_omni.entrypoints.async_omni import AsyncOmni
-
-        assert inspect.iscoroutinefunction(AsyncOmni.start_profile)
-
-    def test_async_stop_profile_is_coroutine(self):
-        """Verify AsyncOmni.stop_profile is an async method."""
-        import inspect
-
-        from vllm_omni.entrypoints.async_omni import AsyncOmni
-
-        assert inspect.iscoroutinefunction(AsyncOmni.stop_profile)
+def test_removed_diffusion_batch_size_fails_loudly():
+    with pytest.raises(TypeError, match="diffusion_batch_size.*max_num_seqs"):
+        OmniBase(model="test-model", diffusion_batch_size=8)
+
+
+@pytest.mark.parametrize("frontend", [OmniBase, AsyncOmni])
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("start_profile", ["profile_prefix", "stages", "delay_iterations", "max_iterations", "profiler_kwargs"]),
+        ("stop_profile", ["stages"]),
+    ],
+)
+def test_profile_signature(frontend, method, args):
+    func = getattr(frontend, method)
+    assert inspect.iscoroutinefunction(func) is (frontend is AsyncOmni)
+    params = inspect.signature(func).parameters
+    assert list(params) == ["self", *args]
+    assert all(params[arg].default is None for arg in args)
+    assert all(params[arg].kind is inspect.Parameter.KEYWORD_ONLY for arg in args[2:])
+
+
+@pytest.mark.parametrize(
+    ("options", "prefix", "stages", "overrides"),
+    [
+        ({}, None, None, {}),
+        ({"profile_prefix": "trace"}, "trace", None, {}),
+        ({"stages": [0, 2]}, None, [0, 2], {}),
+        ({"profile_prefix": "workflow", "stages": [1]}, "workflow", [1], {}),
+        ({"stages": []}, None, [], {}),
+        ({"stages": [0]}, None, [0], {"delay_iterations": 0, "max_iterations": 4, "profiler_kwargs": {}}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_profile_workflow(options, prefix, stages, overrides):
+    sync_rpc = Mock(return_value=[{"stage_0": "started"}])
+    sync = Mock(spec=OmniBase, engine=Mock())
+    sync.engine.collective_rpc = sync_rpc
+    async_rpc = AsyncMock(return_value=sync_rpc.return_value)
+    frontend = Mock(spec=AsyncOmni, collective_rpc=async_rpc)
+
+    assert OmniBase.start_profile(sync, **options, **overrides) is sync_rpc.return_value
+    assert await AsyncOmni.start_profile(frontend, **options, **overrides) is async_rpc.return_value
+    start = {"method": "profile", "args": (True, prefix), "stage_ids": stages}
+    sync_rpc.assert_called_once_with(**start, **({"kwargs": overrides} if overrides else {}))
+    async_rpc.assert_awaited_once_with(**start, kwargs=overrides or None)
+
+    sync_rpc.reset_mock()
+    async_rpc.reset_mock()
+    sync_rpc.return_value = async_rpc.return_value = [{"stage_0": "stopped"}]
+    stop_options = {"stages": stages} if "stages" in options else {}
+    assert OmniBase.stop_profile(sync, **stop_options) is sync_rpc.return_value
+    assert await AsyncOmni.stop_profile(frontend, **stop_options) is async_rpc.return_value
+    sync_rpc.assert_called_once_with(method="profile", args=(False, None), stage_ids=stages)
+    async_rpc.assert_awaited_once_with(method="profile", args=(False, None), stage_ids=stages)
+
+
+@pytest.mark.parametrize("options", [{"delay_iterations": -1}, {"max_iterations": -1}])
+@pytest.mark.asyncio
+async def test_invalid_profile_bounds_fail_before_rpc(options):
+    with pytest.raises(ValueError):
+        OmniBase.start_profile(Mock(spec=OmniBase), **options)
+    with pytest.raises(ValueError):
+        await AsyncOmni.start_profile(Mock(spec=AsyncOmni), **options)

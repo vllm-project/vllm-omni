@@ -71,6 +71,18 @@ class OmniEngineDeadError(EngineDeadError):
         self.error_stage_id = error_stage_id
 
 
+def _profile_kwargs(
+    delay_iterations: int | None, max_iterations: int | None, profiler_kwargs: dict[str, Any] | None
+) -> dict[str, Any]:
+    validate_profile_iteration_bounds(delay_iterations, max_iterations)
+    options = {
+        "delay_iterations": delay_iterations,
+        "max_iterations": max_iterations,
+        "profiler_kwargs": profiler_kwargs,
+    }
+    return {key: value for key, value in options.items() if value is not None}
+
+
 def _weak_shutdown_engine(engine: OmniEngineBase) -> None:
     """Best-effort engine cleanup for GC finalization."""
     try:
@@ -837,14 +849,7 @@ class OmniBase(PDDisaggregationMixin):
         Returns:
             List of results from each stage.
         """
-        validate_profile_iteration_bounds(delay_iterations, max_iterations)
-        kwargs: dict[str, Any] = {}
-        if delay_iterations is not None:
-            kwargs["delay_iterations"] = delay_iterations
-        if max_iterations is not None:
-            kwargs["max_iterations"] = max_iterations
-        if profiler_kwargs is not None:
-            kwargs["profiler_kwargs"] = profiler_kwargs
+        kwargs = _profile_kwargs(delay_iterations, max_iterations, profiler_kwargs)
         # Omit kwargs when unset so existing profile RPC call shapes stay stable.
         if kwargs:
             return self.engine.collective_rpc(
