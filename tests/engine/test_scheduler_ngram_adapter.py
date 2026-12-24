@@ -6,7 +6,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from vllm_omni.worker_v2.ngram_adapter import (
+from vllm_omni.worker.ngram_adapter import (
     add_ngram_single_token_graphs,
     allow_ascend_scheduler_ngram,
     is_thinker_ngram,
