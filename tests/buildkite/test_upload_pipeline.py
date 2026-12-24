@@ -71,7 +71,12 @@ def _render(changed_files: list[str]) -> str:
         ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Omni · Qwen3-Omni Test", "Omni · Qwen3-Omni Test", "image-build"),
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Omni · Qwen3-Omni Test (Ready)", "Omni · Qwen3-Omni Test (Ready)", "image-build"),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda Omni · Qwen3-Omni Test (Ready)",
+            "Omni · Qwen3-Omni Test (Ready)",
+            "image-build",
+        ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test\n/ci-npu ready-platforms-test", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-npu Simple Test", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", "ready-platforms-test", "image-build-a3"),

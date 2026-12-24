@@ -216,6 +216,9 @@ def _e2e_model_findings(path: str, doc: dict[str, Any]) -> Iterator[tuple[int, s
             label = step.get("key") or step.get("identifier") or step.get("id") or step.get("label") or "<unnamed>"
             for target in _e2e_targets(step):
                 filename = target.partition("::")[0]
+                # This live client test runs MiniCPM-o 4.5 despite its model-neutral filename.
+                if filename == "tests/e2e/online_serving/test_duplex_client_live.py":
+                    continue
                 parts = Path(filename).parts
                 if (
                     not re.search(r"[*?\[\]$]", filename)
