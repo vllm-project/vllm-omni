@@ -93,8 +93,8 @@ def test_native_params_rejects_zero_num_inference_steps(sampling_params):
         SanaWmPipeline.__new__(SanaWmPipeline)._native_params(payload, sampling_params)
 
 
-@pytest.mark.parametrize("field", ["height", "width"])
-def test_native_params_rejects_zero_resolution(field):
+@pytest.mark.parametrize("field", ["height", "width", "num_frames"])
+def test_native_params_rejects_zero_geometry(field):
     payload = {
         "height": SANA_WM_DEFAULT_HEIGHT,
         "width": SANA_WM_DEFAULT_WIDTH,
@@ -104,6 +104,20 @@ def test_native_params_rejects_zero_resolution(field):
 
     with pytest.raises(ValueError, match="must be positive"):
         SanaWmPipeline.__new__(SanaWmPipeline)._native_params(payload, sampling_params)
+
+
+@pytest.mark.parametrize(("seed", "expected"), [(0, 0), (3, 3), (None, 7)])
+def test_native_params_prefers_explicit_seed(seed, expected):
+    payload = {
+        "height": SANA_WM_DEFAULT_HEIGHT,
+        "width": SANA_WM_DEFAULT_WIDTH,
+        "num_frames": SANA_WM_DEFAULT_NUM_FRAMES,
+    }
+    sampling_params = OmniDiffusionSamplingParams(seed=seed, extra_args={"seed": 7})
+
+    params = SanaWmPipeline.__new__(SanaWmPipeline)._native_params(payload, sampling_params)
+
+    assert params.seed == expected
 
 
 @pytest.mark.parametrize("resolution", [None, 256])

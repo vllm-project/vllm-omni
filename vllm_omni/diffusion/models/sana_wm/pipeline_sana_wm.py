@@ -373,14 +373,20 @@ class SanaWmPipeline(
         if width is None:
             width = payload["width"]
         width = int(width)
-        num_frames = int(getattr(sampling_params, "num_frames", None) or payload["num_frames"])
+        num_frames = getattr(sampling_params, "num_frames", None)
+        if num_frames is None:
+            num_frames = payload["num_frames"]
+        num_frames = int(num_frames)
         steps = getattr(sampling_params, "num_inference_steps", None)
         if steps is None:
             steps = extra_args.get("num_inference_steps")
         if steps is None:
             steps = SANA_WM_DEFAULT_NUM_INFERENCE_STEPS
         steps = int(steps)
-        seed = int(getattr(sampling_params, "seed", None) or extra_args.get("seed", 0))
+        seed = getattr(sampling_params, "seed", None)
+        if seed is None:
+            seed = extra_args.get("seed", 0)
+        seed = int(seed)
         if min(height, width, num_frames, steps) <= 0:
             raise ValueError("Sana-WM native height, width, num_frames, and steps must be positive.")
         cfg_scale = SANA_WM_DEFAULT_GUIDANCE_SCALE
