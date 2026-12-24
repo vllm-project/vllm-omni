@@ -114,14 +114,20 @@ def test_only_standard_dense_h3_ulysses_is_eligible(monkeypatch, tmp_path):
     assert not laser.LaserRequest.supports(config, blocks)
 
 
+@pytest.fixture
+def hidden(monkeypatch, npu):
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
+    return SimpleNamespace(
+        device=SimpleNamespace(type="npu"), shape=(9440, 7168), dtype=torch.bfloat16, new_tensor=torch.tensor
+    )
+
+
 @pytest.mark.parametrize(
     "case", ["ready", "fused", "capture", "peer_veto", "wrong_length", "wrong_shard", "wrong_verdict", "unknown_sdk"]
 )
 @torch.inference_mode()
-def test_step_agrees_before_any_exchange(monkeypatch, npu, case):
-    hidden = SimpleNamespace(
-        device=SimpleNamespace(type="npu"), shape=(9440, 7168), dtype=torch.bfloat16, new_tensor=torch.tensor
-    )
+def test_step_agrees_before_any_exchange(monkeypatch, npu, hidden, case):
     request = laser.LaserRequest(37760, 37736)
     if case == "fused":
         monkeypatch.setenv("MINDIE_SD_FA_TYPE", "fused_attn_score")
@@ -142,29 +148,20 @@ def test_step_agrees_before_any_exchange(monkeypatch, npu, case):
         if case == "peer_veto":
             out.view(4, -1)[3, 0] = 0
 
-    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
-    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
     monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
     monkeypatch.setattr(laser, "_supports_layer", lambda layer, group: True)
     monkeypatch.setattr(laser, "_resolve_laser", lambda *args: None if case == "unknown_sdk" else torch.mul)
-    args = (
-        request,
-        object(),
-        [SimpleNamespace(attn=torch.nn.Identity())],
-        hidden,
-        37760,
-        37736,
-        torch.tensor([0, 37736, 37760]),
-    )
+    blocks = [SimpleNamespace(attn=torch.nn.Identity())]
+    args = (object(), blocks, hidden, 37760, 37736, torch.tensor([0, 37736, 37760]))
     if case in ("wrong_length", "wrong_shard", "wrong_verdict"):
         with pytest.raises(RuntimeError, match="differs across ranks"):
-            laser.LaserExchange.for_step(*args)
+            request.for_step(*args)
     else:
-        assert (laser.LaserExchange.for_step(*args) is not None) == (case == "ready")
+        assert (request.for_step(*args) is not None) == (case == "ready")
 
 
 @torch.inference_mode()
-def test_dynamic_cache_blocks_veto_only_the_current_request(monkeypatch, npu, tmp_path):
+def test_dynamic_cache_blocks_veto_only_the_current_request(monkeypatch, hidden, tmp_path):
     from vllm_omni.diffusion.models.minimax_h3.quality_policy import MiniMaxH3QualityPolicy
 
     config = OmniDiffusionConfig(model=str(tmp_path), model_class_name="MiniMaxH3Pipeline")
@@ -175,17 +172,12 @@ def test_dynamic_cache_blocks_veto_only_the_current_request(monkeypatch, npu, tm
     blocks = torch.nn.ModuleList([block])
     wrapper = torch.nn.Module()
     wrapper.transformer_blocks = blocks
-    hidden = SimpleNamespace(
-        device=SimpleNamespace(type="npu"), shape=(9440, 7168), dtype=torch.bfloat16, new_tensor=torch.tensor
-    )
     votes = []
 
     def gather(out, vote, *, group):
         votes.append(vote[0].item())
         out.view(4, -1).copy_(vote)
 
-    monkeypatch.setattr(dist, "get_world_size", lambda group: 4)
-    monkeypatch.setattr(dist, "get_backend", lambda group: "hccl")
     monkeypatch.setattr(dist, "all_gather_into_tensor", gather)
     monkeypatch.setattr(laser, "_supports_layer", lambda layer, group: layer is block.attn)
     monkeypatch.setattr(laser, "_resolve_laser", lambda *args: torch.mul)
@@ -193,9 +185,7 @@ def test_dynamic_cache_blocks_veto_only_the_current_request(monkeypatch, npu, tm
         plan = policy.resolve(quality=quality, num_inference_steps=50)
         current = blocks if plan.cache_dit is None else torch.nn.ModuleList([wrapper])
         request = laser.LaserRequest(37760, 37736)
-        step = laser.LaserExchange.for_step(
-            request, group, current, hidden, 37760, 37736, torch.tensor([0, 37736, 37760])
-        )
+        step = request.for_step(group, current, hidden, 37760, 37736, torch.tensor([0, 37736, 37760]))
         assert (step is None) == (quality == "high")
     assert votes == [1, 0, 1]
 

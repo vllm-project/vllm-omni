@@ -1720,29 +1720,22 @@ class MiniMaxH3Pipeline(
             self.transformer.enable_vsa_gates()
 
         self._configure_enrc_partitions(od_config, transformer_quant_config)
-        if (
-            current_omni_platform.is_npu()
-            and type(self) is MiniMaxH3Pipeline
-            and transformer_quant_config is None
-            and self._fasth3_checkpoint is None
-            and not self.lora_is_fused
-        ):
-            from .npu.ulysses_laser import LaserRequest
-
-            self._use_ulysses_laser = LaserRequest.supports(od_config, self.transformer.blocks)
         tile_expand = additional_config.get("minimax_h3_npu_lora_expand", True)
         if type(tile_expand) is not bool:
             raise ValueError("minimax_h3_npu_lora_expand must be a boolean")
-        if (
-            tile_expand
-            and current_omni_platform.is_npu()
+        native_npu_dit = (
+            current_omni_platform.is_npu()
             and type(self) is MiniMaxH3Pipeline
-            and self.partition == "fl2va"
             and od_config.dtype == torch.bfloat16
             and transformer_quant_config is None
             and self._fasth3_checkpoint is None
             and not self.lora_is_fused
-        ):
+        )
+        if native_npu_dit:
+            from .npu.ulysses_laser import LaserRequest
+
+            self._use_ulysses_laser = LaserRequest.supports(od_config, self.transformer.blocks)
+        if tile_expand and native_npu_dit and self.partition == "fl2va":
             from .npu.lora_expand import configure
 
             configure(self.transformer, self.device, automatic="minimax_h3_npu_lora_expand" not in additional_config)

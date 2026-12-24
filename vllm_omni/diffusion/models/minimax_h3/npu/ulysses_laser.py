@@ -1,9 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Overlap H3 Ulysses transfers with Laser preparation under a rank-wide request verdict.
-
-Logical prefix lengths belong to the request; padded buffers belong to one eager step.
-"""
 
 from __future__ import annotations
 
@@ -18,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
+from vllm.utils.math_utils import round_up
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
@@ -153,7 +150,6 @@ class LaserRequest:
         return (
             config.enforce_eager
             and not config.diffusion_use_graph
-            and config.dtype == torch.bfloat16
             and config.diffusion_attention_schedule is None
             and config.cache_backend in (None, "none")
             and parallel.ulysses_degree == _WORLD
@@ -169,18 +165,8 @@ class LaserRequest:
             )
         )
 
-
-class LaserExchange:
-    def __init__(self, request: LaserRequest, group: dist.ProcessGroup):
-        self.request = request
-        self.group = group
-        self.buffers: list[torch.Tensor] = []
-        self.stream = torch.npu.current_stream()
-
-    @classmethod
     def for_step(
-        cls,
-        request: LaserRequest,
+        self,
         group: dist.ProcessGroup,
         blocks: torch.nn.ModuleList,
         hidden: torch.Tensor,
@@ -188,7 +174,7 @@ class LaserExchange:
         valid: int,
         cu_seqlens: torch.Tensor,
     ) -> LaserExchange | None:
-        if request.verified is False or torch.compiler.is_compiling() or hidden.device.type != "npu":
+        if self.verified is False or torch.compiler.is_compiling() or hidden.device.type != "npu":
             return None
         capturing = getattr(torch.npu, "is_current_stream_capturing", None)
         if capturing is not None and capturing():
@@ -198,10 +184,10 @@ class LaserExchange:
             and capturing is not None
             and torch.is_inference_mode_enabled()
             and hidden.dtype == torch.bfloat16
-            and hidden.shape[0] * _WORLD == total == request.total
-            and total - valid <= valid == request.valid <= total
+            and hidden.shape[0] * _WORLD == total == self.total
+            and total - valid <= valid == self.valid <= total
             and cu_seqlens.shape == (3,)
-            and (request.reverse is None or request.reverse.ulysses_pg is group)
+            and (self.reverse is None or self.reverse.ulysses_pg is group)
             and dist.get_world_size(group) == _WORLD
             and dist.get_backend(group) == "hccl"
             and len(blocks) > 0
@@ -210,11 +196,11 @@ class LaserExchange:
                 for block in blocks
             )
         )
-        if eligible and request.kernel is None:
-            request.kernel = _resolve_laser(total, valid)
-        ready = eligible and request.kernel is not None
+        if eligible and self.kernel is None:
+            self.kernel = _resolve_laser(total, valid)
+        ready = eligible and self.kernel is not None
         vote = hidden.new_tensor(
-            [int(ready), total, valid, hidden.shape[0], len(blocks), int(request.verified is True)], dtype=torch.int32
+            [int(ready), total, valid, hidden.shape[0], len(blocks), int(self.verified is True)], dtype=torch.int32
         )
         votes = vote.new_empty(dist.get_world_size(group) * vote.numel())
         dist.all_gather_into_tensor(votes, vote, group=group)
@@ -222,9 +208,17 @@ class LaserExchange:
         if any(peer[1:] != peers[0][1:] for peer in peers):
             raise RuntimeError(f"MiniMax-H3 Ulysses layout or verification state differs across ranks: {peers}")
         if not all(peer[0] for peer in peers):
-            request.verified = False
+            self.verified = False
             return None
-        return cls(request, group)
+        return LaserExchange(self, group)
+
+
+class LaserExchange:
+    def __init__(self, request: LaserRequest, group: dist.ProcessGroup):
+        self.request = request
+        self.group = group
+        self.buffers: list[torch.Tensor] = []
+        self.stream = torch.npu.current_stream()
 
     def run(
         self,
@@ -258,7 +252,7 @@ class LaserExchange:
                 (request.valid, key.dtype),
                 (request.valid, torch.float16),
             ):
-                pitch = (length + 255) // 256 * 256
+                pitch = round_up(length, 256)
                 self.buffers.append(query.new_zeros((1, _HEADS, pitch, _DIM), dtype=dtype))
         scale = metadata.extra["laser_input_scale"]
         _exchange_qkv(self.group, inputs, self.buffers, request.valid, scale)

@@ -2124,16 +2124,8 @@ class MiniMaxH3DiTModel(nn.Module):
         ):
             from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 
-            from .npu.ulysses_laser import LaserExchange
-
-            laser_exchange = LaserExchange.for_step(
-                laser_request,
-                get_sp_group().ulysses_group,
-                self.blocks,
-                hidden,
-                block_packed_total,
-                block_max_seqlen,
-                cu_seqlens,
+            laser_exchange = laser_request.for_step(
+                get_sp_group().ulysses_group, self.blocks, hidden, block_packed_total, block_max_seqlen, cu_seqlens
             )
         handover = {}
         for block_index, block in enumerate(self.blocks):
@@ -2155,7 +2147,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 vdn_window=vdn_window,
                 **handover,
                 **({"input_exchange": exchange} if exchange is not None else {}),
-                laser_exchange=laser_exchange,
+                **({"laser_exchange": laser_exchange} if laser_exchange is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )
