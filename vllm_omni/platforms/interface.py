@@ -598,6 +598,13 @@ class OmniPlatform(Platform):
         return True
 
     @classmethod
+    def supports_record_stream(cls) -> bool:
+        """Whether device tensors support tensor.record_stream(...) for
+        cross-stream storage lifetime tracking. Platforms that return False
+        skip record_stream in DiffusionOutput._wait_device_ready()."""
+        return True
+
+    @classmethod
     def set_device_control_env_var(cls, devices: str | int | None) -> None:
         import os
 
