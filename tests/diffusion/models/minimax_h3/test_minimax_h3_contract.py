@@ -1063,6 +1063,23 @@ def test_combined_weight_loader_routes_each_contiguous_partition():
     assert loaded == {"transformer.a", "transformer.b", "transformers_ref.a"}
 
 
+@pytest.mark.parametrize("isolate", [True, False])
+def test_unsupported_reference_kv_compaction_is_a_request_error(isolate):
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3DiTModel
+    from vllm_omni.errors import OmniClientError
+
+    attention = SimpleNamespace(
+        _get_active_parallel_strategy=lambda: SimpleNamespace(name="none"),
+        attn_backend=SimpleNamespace(get_name=lambda: "FASTVIDEO_VSA"),
+    )
+    model = SimpleNamespace(
+        blocks=[SimpleNamespace(attn=SimpleNamespace(attention=attention))],
+        od_config=SimpleNamespace(kv_isolate=isolate, kv_offload_config=None if isolate else {"mode": "on"}),
+    )
+    with pytest.raises(OmniClientError, match="FASTVIDEO_VSA"):
+        MiniMaxH3DiTModel.create_reference_kv_state(model, global_reference_rows=1, device=torch.device("cpu"))
+
+
 def test_dlo_offload_plan_includes_token_refiner():
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 

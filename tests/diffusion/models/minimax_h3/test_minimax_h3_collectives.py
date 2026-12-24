@@ -292,16 +292,22 @@ def _check_rank_local_dp(rank, world, model_path, device):
         invalid = run("invalid", text="" if rank else "1")
         assert invalid.error_status_code == (400 if rank else None)
         assert ("non-empty prompt" if rank else "Retry this request") in invalid.error, invalid.error
-        if rank == 1:
-            prompt["additional_information"] = {
-                "encoder_output": {
-                    "hidden_states": torch.full((1, 5120), float("nan"), dtype=torch.bfloat16),
-                    "token_tags": torch.zeros(1, dtype=torch.long),
+        for owner, rows, expected in (
+            (1, 1, "text conditioning must be finite"),
+            (0, 0, "at least one text token"),
+            (1, 0, "at least one text token"),
+        ):
+            if rank == owner:
+                prompt["additional_information"] = {
+                    "encoder_output": {
+                        "hidden_states": torch.full((rows, 5120), float("nan"), dtype=torch.bfloat16),
+                        "token_tags": torch.zeros(rows, dtype=torch.long),
+                    }
                 }
-            }
-        supplied = run("bad-text")
-        assert ("text conditioning must be finite" if rank else "Retry this request") in supplied.error, supplied.error
-        prompt.pop("additional_information", None)
+            supplied = run(f"bad-text-{owner}-{rows}")
+            assert supplied.error_status_code == (400 if rank == owner else None), supplied.error
+            assert (expected if rank == owner else "Retry this request") in supplied.error, supplied.error
+            prompt.pop("additional_information", None)
         assert "incompatible plans" in run("outputs", outputs=rank + 1).error
         assert "incompatible plans" in run("mismatch", flow_shift=12 + rank).error
         assert model.transformer.calls == 0
