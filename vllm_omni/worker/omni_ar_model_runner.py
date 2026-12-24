@@ -1009,6 +1009,11 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 )
                 if sliced is not _MISALIGNED_POOLER_VALUE:
                     payload[k] = sliced
+            if audio_sparse_output and "model_outputs" not in payload and "audio" not in payload:
+                # Never emit a hidden-only payload on a sparse-audio stage when
+                # the waveform field was omitted: MultimodalPayload.from_raw
+                # remaps "hidden" to "audio" when no waveform key overrides it.
+                payload.pop("hidden", None)
             pooler.append(flatten_payload(payload))
         return pooler
 
@@ -1262,6 +1267,16 @@ def _merge_payload_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[st
 _MISALIGNED_POOLER_VALUE = object()
 
 
+def _is_shared_singleton_list(
+    value: list[Any],
+    *,
+    strict_list_index: bool,
+    payload_key: str | None,
+) -> bool:
+    """Return True only for explicitly registered dense shared singleton lists."""
+    return not strict_list_index and len(value) == 1 and payload_key in SHARED_SINGLETON_PAYLOAD_KEYS
+
+
 def _filter_aligned_pooler_lists(
     value: Any,
     *,
@@ -1302,7 +1317,7 @@ def _filter_aligned_pooler_lists(
     if isinstance(value, list):
         if len(value) == expected_list_len:
             return value
-        if not strict_list_index and len(value) == 1 and payload_key in SHARED_SINGLETON_PAYLOAD_KEYS:
+        if _is_shared_singleton_list(value, strict_list_index=strict_list_index, payload_key=payload_key):
             return value
         logger.error(
             "Multimodal payload list misaligned for key %s: expected %d entries%s, "
@@ -1393,7 +1408,7 @@ def _slice_pooler_value(
         elif expected_list_len is not None:
             if len(value) == expected_list_len and 0 <= req_index < len(value):
                 values = [value[req_index]]
-            elif not strict_list_index and len(value) == 1 and payload_key in SHARED_SINGLETON_PAYLOAD_KEYS:
+            elif _is_shared_singleton_list(value, strict_list_index=strict_list_index, payload_key=payload_key):
                 # Explicitly declared shared passthrough fields wrap request-invariant
                 # tensors in a singleton list so token-axis slicing does not trigger
                 # at total_tokens == 1. Request-owned singletons never broadcast.
@@ -1413,7 +1428,7 @@ def _slice_pooler_value(
             return []
         elif 0 <= req_index < len(value):
             values = [value[req_index]]
-        elif not strict_list_index and len(value) == 1 and payload_key in SHARED_SINGLETON_PAYLOAD_KEYS:
+        elif _is_shared_singleton_list(value, strict_list_index=strict_list_index, payload_key=payload_key):
             # Explicitly declared shared passthrough fields wrap request-invariant
             # tensors in a singleton list so token-axis slicing does not trigger
             # at total_tokens == 1. Request-owned singletons never broadcast.

@@ -291,6 +291,7 @@ def test_generation_payloads_keep_per_request_audio_and_shared_sample_rate(sr):
 @pytest.mark.parametrize(
     ("key", "bad_list"),
     [
+        ("model_outputs", []),
         ("model_outputs", [torch.zeros(4)]),
         ("model_outputs", [torch.tensor(1.0)]),
         ("model_outputs", [torch.tensor([[1.0, 2.0], [3.0, 4.0]])]),

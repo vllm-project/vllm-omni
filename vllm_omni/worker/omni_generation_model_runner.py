@@ -108,11 +108,12 @@ def _materialize_generation_value(
             return _MISALIGNED_GENERATION_VALUE
         return out
     if isinstance(value, list):
-        if not value:
-            return []
-        # Tensor lists (e.g. variable-length waveforms) carry one item per
-        # request even inside a dict. Scalar lists remain payload metadata.
-        per_request = top_level or all(item is None or isinstance(item, torch.Tensor) for item in value)
+        # Top-level lists and nested tensor lists (e.g. variable-length
+        # waveforms) carry one item per request. Nested scalar/empty lists
+        # remain payload metadata.
+        per_request = top_level or (
+            bool(value) and all(item is None or isinstance(item, torch.Tensor) for item in value)
+        )
         if per_request and num_reqs > 0:
             if len(value) == num_reqs:
                 # The selected item no longer has a batch axis.
@@ -134,6 +135,8 @@ def _materialize_generation_value(
                     len(value),
                 )
             return _MISALIGNED_GENERATION_VALUE
+        if not value:
+            return []
         copied_items = [
             _materialize_generation_value(
                 item,

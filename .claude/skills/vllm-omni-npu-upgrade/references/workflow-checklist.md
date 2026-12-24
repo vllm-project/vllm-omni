@@ -18,7 +18,7 @@ git log --oneline --since="YYYY-MM-DD" -- vllm_omni/worker/
 
 # vllm-ascend NPUModelRunner changes
 cd /root/vllm-workspace/vllm-ascend
-git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
+git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/v2/model_runner.py
 ```
 
 ### 3. Backup Current Files
@@ -29,11 +29,11 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 
 ---
 
-## OmniNPUModelRunner (npu_model_runner.py)
+## NPUOmniV2RunnerMixin (npu_omni_model_runner.py)
 
 ### Read and Understand
-- [ ] Read current `npu_model_runner.py`
-- [ ] Read latest `vllm_ascend/worker/model_runner_v1.py`
+- [ ] Read current `npu_omni_model_runner.py`
+- [ ] Read latest `vllm_ascend/worker/v2/model_runner.py`
 - [ ] Read latest `vllm_omni/worker/omni_model_runner.py`
 
 ### Method: load_model
@@ -71,11 +71,11 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 
 ---
 
-## NPUARModelRunner (npu_ar_model_runner.py)
+## NPUOmniARModelRunner (npu_omni_model_runner.py)
 
 ### Read and Understand
-- [ ] Read current `npu_ar_model_runner.py`
-- [ ] Read latest `vllm_ascend/worker/model_runner_v1.py` execute_model
+- [ ] Read current `npu_omni_model_runner.py`
+- [ ] Read latest `vllm_ascend/worker/v2/model_runner.py` execute_model
 - [ ] Read latest `vllm_omni/worker/omni_ar_model_runner.py`
 
 ### Method: __init__
@@ -110,7 +110,7 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 
 ---
 
-## NPUGenerationModelRunner (npu_generation_model_runner.py)
+## NPUGenerationModelRunnerV2 (npu_generation_model_runner.py)
 
 ### Read and Understand
 - [ ] Read current `npu_generation_model_runner.py`
@@ -127,7 +127,7 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 - [ ] Re-insert: `seq_token_counts` injection
 - [ ] Re-insert: `_run_generation_model` call
 - [ ] Re-insert: `extract_multimodal_outputs`
-- [ ] Use: ExecuteModelState from npu_ar_model_runner
+- [ ] Keep `NPUOmniV2RunnerMixin` composition from `npu_omni_model_runner`
 
 ### Method: sample_tokens
 - [ ] Keep: Entire omni multimodal output processing
@@ -144,7 +144,7 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 - [ ] Re-insert: `extract_multimodal_outputs` at end
 
 ### Imports
-- [ ] Import ExecuteModelState from npu_ar_model_runner
+- [ ] Import `NPUOmniV2RunnerMixin` from `npu_omni_model_runner`
 - [ ] Update vllm-ascend imports
 
 ---
@@ -152,14 +152,12 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 ## Post-Upgrade Validation
 
 ### Syntax Validation
-- [ ] `python -m py_compile vllm_omni/platforms/npu/worker/npu_model_runner.py`
-- [ ] `python -m py_compile vllm_omni/platforms/npu/worker/npu_ar_model_runner.py`
+- [ ] `python -m py_compile vllm_omni/platforms/npu/worker/npu_omni_model_runner.py`
 - [ ] `python -m py_compile vllm_omni/platforms/npu/worker/npu_generation_model_runner.py`
 
 ### Import Validation
-- [ ] `python -c "from vllm_omni.platforms.npu.worker.npu_model_runner import OmniNPUModelRunner"`
-- [ ] `python -c "from vllm_omni.platforms.npu.worker.npu_ar_model_runner import NPUARModelRunner"`
-- [ ] `python -c "from vllm_omni.platforms.npu.worker.npu_generation_model_runner import NPUGenerationModelRunner"`
+- [ ] `python -c "from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniV2RunnerMixin, NPUOmniARModelRunner"`
+- [ ] `python -c "from vllm_omni.platforms.npu.worker.npu_generation_model_runner import NPUGenerationModelRunnerV2"`
 
 ### Comment Markers
 - [ ] Grep for "Omni-new" in all three files
@@ -180,9 +178,8 @@ git log --oneline <from-tag>..<to-tag> -- vllm_ascend/worker/model_runner_v1.py
 ```
 [NPU] Upgrade model runners to align with vllm-ascend vX.Y.Z
 
-- Update OmniNPUModelRunner with latest NPUModelRunner base
-- Update NPUARModelRunner execute_model and sample_tokens
-- Update NPUGenerationModelRunner for async_chunk changes
+- Update NPUOmniV2RunnerMixin and NPUOmniARModelRunner with latest NPUModelRunner base
+- Update NPUGenerationModelRunnerV2 for async_chunk changes
 - Sync GPU-side omni changes from vX.Y.Z release
 - Preserve all omni-specific logic (marked with Omni-new comments)
 
@@ -194,8 +191,7 @@ Changes synced from GPU:
 ```
 
 ### Files to Stage
-- [ ] `vllm_omni/platforms/npu/worker/npu_model_runner.py`
-- [ ] `vllm_omni/platforms/npu/worker/npu_ar_model_runner.py`
+- [ ] `vllm_omni/platforms/npu/worker/npu_omni_model_runner.py`
 - [ ] `vllm_omni/platforms/npu/worker/npu_generation_model_runner.py`
 - [ ] Any other modified files
 

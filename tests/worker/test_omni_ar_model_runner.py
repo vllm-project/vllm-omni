@@ -1584,6 +1584,102 @@ def test_sparse_audio_mismatch_preserves_aligned_siblings_and_skips_invalid_decl
     assert not [record for record in caplog.records if record.name == "vllm_omni.worker.omni_ar_model_runner"]
 
 
+@pytest.mark.parametrize(
+    "bad_outputs",
+    [
+        pytest.param([torch.full((4,), 2.0)], id="short"),
+        pytest.param([], id="empty"),
+        pytest.param([torch.full((4,), 1.0), torch.full((4,), 2.0), torch.full((4,), 3.0)], id="too-long"),
+    ],
+)
+@pytest.mark.cpu
+def test_sparse_audio_mismatch_omits_hidden_fallback_on_full_payload_path(bad_outputs, caplog) -> None:
+    """Omitting misaligned sparse audio must also drop hidden so it is never remapped to audio."""
+    from vllm_omni.outputs.mm_outputs import MultimodalPayload
+
+    hidden = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    sr = torch.tensor(22050, dtype=torch.int32)
+    mm_misaligned = {
+        "model_outputs": bad_outputs,
+        "sr": sr,
+        "meta": {"req_id": ["r1", "r2"], "sparse_audio": ["1"]},
+    }
+    with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_ar_model_runner"):
+        payloads = OmniARModelRunner._build_pooler_output_from_cpu(
+            hidden,
+            mm_misaligned,
+            np.array([0, 1, 2, 3]),
+            np.array([1, 1, 1]),
+            3,
+            req_ids=["r0", "r1", "r2"],
+            engine_output_type="audio",
+        )
+
+    assert payloads[0] == {}
+    for idx in (1, 2):
+        payload = payloads[idx]
+        assert "model_outputs" not in payload
+        assert "hidden" not in payload
+        torch.testing.assert_close(payload["sr"], sr)
+        parsed = MultimodalPayload.from_raw(payload, "audio")
+        assert parsed is not None
+        assert "audio" not in parsed.tensors
+        torch.testing.assert_close(parsed.tensors["sr"], sr)
+    assert len([record for record in caplog.records if "model_outputs" in record.getMessage()]) == 1
+
+
+@pytest.mark.cpu
+def test_speculative_payload_with_trailing_non_speculative_request_logs_no_alignment_error(caplog) -> None:
+    """Internal speculative staging lists stay batch-sized when trailing requests are non-speculative."""
+    from vllm_omni.model_executor.models.qwen3_omni.speculative_payload import (
+        STAGING_KEY,
+        apply_speculative_payload,
+        finalize_speculative_payload,
+        prepare_speculative_payload,
+    )
+
+    rows = torch.arange(4, dtype=torch.float32).unsqueeze(1)
+    staged = prepare_speculative_payload(
+        multimodal_outputs={"hidden_states": {"layers": {0: rows, 24: rows + 100}}},
+        req_ids=["spec", "ordinary"],
+        speculative_request_ids={"spec"},
+        invalid_req_indices=(),
+        sampled_token_ids=torch.tensor([[11, 12, -1], [21, -1, -1]]),
+        input_token_ids=torch.tensor([10, 11, 12, 20]),
+        input_positions=torch.tensor([3, 4, 5, 6]),
+        query_start_loc=[0, 3, 4],
+        prompt_lens=[3, 3],
+        vocab_size=100,
+        consumed_input_span=True,
+        embed_input_ids=lambda ids: ids.float().unsqueeze(1),
+    )
+    finalized = finalize_speculative_payload(staged)
+    assert finalized is not None
+    assert len(finalized[STAGING_KEY]) == 2
+    assert finalized[STAGING_KEY][1] is None
+
+    with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_ar_model_runner"):
+        inter, _ = OmniARModelRunner._build_async_chunk_outputs_from_mm(
+            finalized,
+            query_start_loc_np=np.array([0, 3, 4]),
+            num_scheduled_tokens=np.array([3, 1]),
+            num_reqs=2,
+            total_tokens=4,
+            req_ids=["spec", "ordinary"],
+            engine_output_type="latent",
+            finalize_pooler_payload=apply_speculative_payload,
+        )
+
+    assert inter is not None and inter[0] is not None and inter[1] is not None
+    assert inter[0]["ids.output"] == [10, 11]
+    assert inter[0]["hidden_states.layer_0"].flatten().tolist() == [0.0, 1.0]
+    assert "hidden_states.layer_24" not in inter[0]
+    assert inter[1]["hidden_states.layer_0"].flatten().tolist() == [3.0]
+    assert inter[1]["hidden_states.layer_24"].flatten().tolist() == [103.0]
+    assert STAGING_KEY not in inter[0] and STAGING_KEY not in inter[1]
+    assert not [record for record in caplog.records if record.name == "vllm_omni.worker.omni_ar_model_runner"]
+
+
 @pytest.mark.parametrize("async_chunk", [False, True])
 @pytest.mark.cpu
 def test_async_output_drops_rejected_draft_rows(monkeypatch, mocker, async_chunk):
