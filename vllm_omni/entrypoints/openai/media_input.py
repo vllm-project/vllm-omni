@@ -62,7 +62,8 @@ def decode_base64_media(data: str, *, max_bytes: int | None, source: str) -> byt
     """Decode base64 media while bounding the decoded payload size.
 
     Args:
-        data: Base64 payload without a data-URL prefix.
+        data: Base64 payload without a data-URL prefix. ASCII whitespace,
+            such as MIME line breaks, is ignored.
         max_bytes: Maximum number of decoded bytes permitted, or ``None`` to
             disable the byte limit.
         source: User-facing input name for error messages.
@@ -72,17 +73,12 @@ def decode_base64_media(data: str, *, max_bytes: int | None, source: str) -> byt
 
     Raises:
         InvalidInputReferenceError: If the payload is malformed or empty.
-        MediaInputTooLargeError: If the encoded or decoded payload exceeds the limit.
+        MediaInputTooLargeError: If the decoded payload would exceed the limit.
     """
     if max_bytes is not None and max_bytes < 0:
         raise ValueError("max_bytes must be non-negative")
-    if max_bytes is not None:
-        max_encoded_length = 4 * ((max_bytes + 2) // 3)
-        if len(data) > max_encoded_length:
-            raise MediaInputTooLargeError(
-                f"Invalid {source}: media data exceeds the {max_bytes // _MIB} MiB size limit."
-            )
-
+    if not data.isascii():
+        raise InvalidInputReferenceError(f"Invalid {source}: media data is not valid base64.")
     data = data.translate(_REMOVE_BASE64_WHITESPACE)
     if not data:
         raise InvalidInputReferenceError(f"Invalid {source}: media data is empty.")
@@ -95,13 +91,9 @@ def decode_base64_media(data: str, *, max_bytes: int | None, source: str) -> byt
             )
 
     try:
-        decoded = base64.b64decode(data, validate=True)
+        return base64.b64decode(data, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise InvalidInputReferenceError(f"Invalid {source}: media data is not valid base64.") from exc
-
-    if max_bytes is not None and len(decoded) > max_bytes:
-        raise MediaInputTooLargeError(f"Invalid {source}: media data exceeds the {max_bytes // _MIB} MiB size limit.")
-    return decoded
 
 
 @asynccontextmanager
