@@ -5,6 +5,7 @@ import pytest
 import torch
 from vllm.platforms import current_platform
 
+from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import GridSpec
 from vllm_omni.diffusion.models.bagel import autoencoder
 from vllm_omni.diffusion.models.bagel.tile_blend import try_blend
@@ -12,7 +13,7 @@ from vllm_omni.diffusion.models.bagel.tile_blend import try_blend
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-@pytest.mark.cuda
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 @torch.inference_mode()
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -30,7 +31,7 @@ def test_blend_preserves_rounding_for_strided_tiles_in_shared_storage(monkeypatc
     assert torch.equal(packed.view(int_dtype), expected.view(int_dtype))
 
 
-@pytest.mark.cuda
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 @torch.inference_mode()
 def test_overlapping_tiles_use_the_original_loop():
@@ -40,7 +41,7 @@ def test_overlapping_tiles_use_the_original_loop():
     assert torch.equal(packed, before)
 
 
-@pytest.mark.cuda
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 def test_grad_enabled_blend_uses_the_original_loop():
     source = torch.randn(1, 3, 11, 13, device="cuda", requires_grad=True)
@@ -60,7 +61,7 @@ def test_cpu_blend_clips_extent_and_keeps_noop():
     assert torch.equal(current, torch.tensor([[[[1.0] * 3, [0.5] * 3]]]))
 
 
-@pytest.mark.cuda
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
 @torch.inference_mode()
 def test_tile_merge_preserves_corners_and_clipped_edges(monkeypatch):

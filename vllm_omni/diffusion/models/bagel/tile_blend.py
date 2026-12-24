@@ -60,6 +60,7 @@ def try_blend(source: torch.Tensor, current: torch.Tensor, extent: int, axis: in
         or current.dtype not in (torch.float32, torch.float16, torch.bfloat16)
         or torch.is_grad_enabled()
         or source.ndim != 4
+        or any(stride < 0 for stride in source.stride())
         or current.ndim != 4
         or axis not in (2, 3)
         # For these extents, both divisions round like the Python coefficients.
