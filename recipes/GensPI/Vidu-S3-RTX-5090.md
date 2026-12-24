@@ -304,6 +304,55 @@ An Editing result carries one 24 fps video stream with exactly the requested
 frame count. An Avatar result adds a 48 kHz AAC track whose duration matches
 the video.
 
+## Measured performance (single RTX 5090)
+
+Measured on one NVIDIA GeForce RTX 5090 (32,607 MiB), driver `595.80`,
+CUDA `13.0`, PyTorch `2.14.0+cu130`, Triton `3.8.0`, vLLM `0.35.0`, and
+vLLM-Omni `5e59ee8`, using `text_encoder_device="cpu"`, `enforce_eager=True`,
+`backbone_resolution="512"`, `seed=42`, and default `keep_models_resident`
+(one stage at a time on 32 GiB) and `conditioning_cache_size=4`.
+
+> On `vllm 0.35.0`, running `text_encoder_device="cpu"` requires the
+> `T5GemmaEncoder` CPU RoPE fix (`RotaryEmbedding.forward_static`, tracked in
+> `#12741`).
+
+Unit and CUDA/Triton kernel test suite on the same GPU:
+
+```bash
+pytest -q tests/diffusion/models/vidu_s3/
+# 417 passed, 72 skipped (Ascend NPU / MUSA / SM90 CUTLASS), 0 failed in 49.09s
+```
+
+### End-to-end latency and peak VRAM
+
+Each row runs two consecutive identical requests in one `Omni` process using
+synthetic inputs (a 512x512 portrait + 48 kHz WAV for Avatar; a 640x368 24 fps
+2.0 s H.264 clip + 512x512 reference image for Editing). The cold run includes
+first-use Triton JIT compilation and uncached CPU T5Gemma encoding
+(`8.15–11.96 s`); the warm run reuses compiled kernels and cached conditioning
+(single-run warm totals vary by a few seconds due to stage-reload host I/O).
+All cold vs. warm outputs were verified bit-identical (`MSE = 0.0`,
+`PSNR = inf`) after decoding every MP4 frame.
+
+| Variant | Output (`ffprobe`) | Cold E2E | Warm E2E | Peak VRAM | Cold vs. warm |
+| --- | --- | ---: | ---: | ---: | --- |
+| Editing Mini (48 frames) | `1344x768`, 24 fps, 2.00 s | 62.56 s | 21.36 s | 15.19 GiB | Bit-identical |
+| Avatar Mini (25 frames) | `1024x1024`, 24 fps, 1.04 s + 48 kHz AAC | 63.80 s | 35.31 s | 19.21 GiB | Bit-identical |
+| Avatar Mini (49 frames) | `1024x1024`, 24 fps, 2.04 s + 48 kHz AAC | 61.80 s | 34.27 s | 21.72 GiB | Bit-identical |
+
+### Warm stage breakdown
+
+On a single 32 GiB card, stage weight reload and release dominate steady-state
+wall time while backbone denoising is under 10%:
+
+| Stage | Editing Mini (48 frames, 13 windows) | Avatar Mini (49 frames, 4 windows) |
+| --- | --- | --- |
+| Stage weight load + release (`backbone` / `refiner` / 2× `vae` / 3× `release`) | 12.68 s (59.4%) | 26.01 s (75.9%) |
+| `refine_and_decode` compute + chunked MP4 | 6.28 s (29.4%, 0.41 s/win steady, peak 8.08 GiB) | 5.79 s (16.9%, 1.07–1.11 s/win steady, peak 13.19 GiB) |
+| `run_backbone` denoising | 1.91 s (9.0%, 0.12–0.16 s/win, peak 15.19 GiB) | 2.09 s (6.1%, 0.44–0.57 s/win, peak 21.72 GiB) |
+| Remaining orchestration / cache lookup | 0.48 s (2.2%) | 0.37 s (1.1%) |
+| **Total (`pipeline.run`)** | **21.35 s** | **34.26 s** |
+
 ## Supported features
 
 Use the shared guides for launch syntax and feature semantics; the table lists
