@@ -32,6 +32,12 @@ def validate_mm_embeddings(outputs: Sequence[torch.Tensor], rows: Sequence[int])
 
 
 @dataclass
+class _BatchReservation:
+    tokens: int
+    remaining: int
+
+
+@dataclass
 class _PrefetchedFeature:
     mm_hash: str
     modality: str
@@ -40,6 +46,7 @@ class _PrefetchedFeature:
     owners: set[str]
     future: Future[torch.Event | None] = field(default_factory=Future)
     tensor: torch.Tensor | None = None
+    reservation: _BatchReservation | None = None
 
     def matches(self, feature: MultiModalFeatureSpec) -> bool:
         return self.modality == feature.modality and self.num_tokens == feature.mm_position.get_num_embeds()
@@ -85,7 +92,13 @@ class ExternalMMFeaturePrefetcher:
         if self._entries.get(entry.mm_hash) is entry:
             del self._entries[entry.mm_hash]
             self._queue.pop(entry.mm_hash, None)
-            self._retained_tokens -= entry.num_tokens
+            reservation = entry.reservation
+            if reservation is None:
+                self._retained_tokens -= entry.num_tokens
+            else:
+                reservation.remaining -= 1
+                if reservation.remaining == 0:
+                    self._retained_tokens -= reservation.tokens
             entry.tensor = None
             if entry.future.cancel():
                 entry.data = None
@@ -200,16 +213,20 @@ class ExternalMMFeaturePrefetcher:
                     self._remove(entry)
 
     def _run_batch(self, batch: list[_PrefetchedFeature], kwargs: BatchedTensorInputs) -> None:
-        active = [entry for entry in batch if entry.future.set_running_or_notify_cancel()]
-        if not active:
-            return
+        with self._lock:
+            active = [entry for entry in batch if entry.future.set_running_or_notify_cancel()]
+            if not active:
+                return
+            rows = [entry.num_tokens for entry in active]
+            reservation = _BatchReservation(sum(rows), len(active))
+            for entry in active:
+                entry.reservation = reservation
         try:
             if len(active) != len(batch):
                 inputs = [(entry.modality, entry.data) for entry in active]
                 _, _, kwargs = next(group_and_batch_mm_kwargs(inputs, device="cpu", pin_memory=False))
-            rows = [entry.num_tokens for entry in active]
             with self._stream:
-                outputs = self._encode_fn(active[0].modality, kwargs, sum(rows))
+                outputs = self._encode_fn(active[0].modality, kwargs, reservation.tokens)
                 validate_mm_embeddings(outputs, rows)
                 ready = self._stream.record_event()
         except Exception as exc:  # noqa: BLE001

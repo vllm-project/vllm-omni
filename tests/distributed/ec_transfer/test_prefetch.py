@@ -419,3 +419,41 @@ def test_prefetch_releases_completed_result_while_next_rpc_is_running(monkeypatc
     finally:
         release.set()
         prefetcher.close()
+
+
+@pytest.mark.parametrize("cancel_in_flight", [False, True])
+def test_prefetch_charges_shared_storage_until_last_view_is_released(monkeypatch, cancel_in_flight):
+    monkeypatch.setattr(torch, "Stream", lambda **_: MagicMock())
+    started, release = Event(), Event()
+
+    def encode(modality, kwargs, tokens):
+        started.set()
+        assert release.wait(timeout=5)
+        output = torch.ones(tokens, 2)
+        return output.split([1, 7]) if len(kwargs["pixel_values"]) == 2 else (output,)
+
+    prefetcher = ExternalMMFeaturePrefetcher(encode, "cpu", max_tokens_per_batch=8, max_retained_tokens=16)
+    try:
+        for i in range(2):
+            started.clear()
+            release.clear()
+            small = _mm_feature(f"small{i}", length=1)
+            prefetcher.prefetch_request(_request(f"r{i}", small, _mm_feature(f"large{i}", length=7)))
+            assert started.wait(timeout=5)
+            prefetcher.prefetch_request(_request("keeper", small))
+            if cancel_in_flight:
+                prefetcher.finish_requests({f"r{i}"})
+            release.set()
+            prefetcher._executor.submit(lambda: None).result(timeout=5)
+            if not cancel_in_flight:
+                prefetcher.finish_requests({f"r{i}"})
+
+        assert set(prefetcher._entries) == {"small0", "small1"}
+        prefetcher.prefetch_request(_request("next", _mm_feature("next", length=8)))
+        prefetcher._executor.submit(lambda: None).result(timeout=5)
+        assert set(prefetcher._entries) == {"small1", "next"}
+        prefetcher.finish_requests({"keeper", "next"})
+        assert prefetcher._retained_tokens == 0
+    finally:
+        release.set()
+        prefetcher.close()

@@ -130,6 +130,8 @@ and completed unclaimed features share a token budget equal to the scheduler's
 `encoder_cache_size`, with a separate limit of 512 entries. When a feature
 cannot fit after evicting completed entries, the worker encodes it synchronously.
 Finishing or aborting the last request releases its unclaimed features.
+Because the items in one RPC can share a packed tensor, the prefetcher
+keeps the full RPC charge until it releases or transfers the last item.
 A claimed feature stays visible until its result enters the cache. Eviction
 and reset make the key eligible for prefetch again.
 
