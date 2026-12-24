@@ -4,12 +4,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
 from torch.nn import functional as F
+
+from .pro_transfer import rank_local
 
 
 def _pack(codes: Tensor, scales: Tensor, peers: int) -> Tensor:
@@ -71,6 +74,17 @@ def exchange_heads(codes: Tensor, scales: Tensor, rows: int, group: dist.Process
     )
 
 
+@contextmanager
+def _overlap(work: dist.Work | None, cpu_group: dist.ProcessGroup, operation: str) -> Iterator[None]:
+    """Drain the previous collective and agree on local success before launching the next one."""
+    with rank_local(cpu_group, operation):
+        try:
+            yield
+        finally:
+            if work is not None:
+                work.wait()
+
+
 def split_experts(
     run: Callable[[Tensor, Tensor, Tensor], Tensor],
     group: dist.ProcessGroup,
@@ -78,6 +92,7 @@ def split_experts(
     weights: Tensor,
     indices: Tensor,
     *,
+    cpu_group: dist.ProcessGroup,
     audio: tuple[Tensor, tuple[int, ...], Callable[[Tensor], Tensor]] | None = None,
 ) -> tuple[Tensor, Tensor | None]:
     """Run the router once upstream, then overlap each reduction with independent work.
@@ -87,7 +102,6 @@ def split_experts(
     """
     rows, width = gathered.size(0) // 4, gathered.size(1)
     half = rows // 2
-    result = gathered.new_empty((rows, width))
 
     def compute(offset: int) -> Tensor:
         x, w, i = (t.view(4, rows, -1)[:, offset : offset + half].flatten(0, 1) for t in (gathered, weights, indices))
@@ -95,29 +109,25 @@ def split_experts(
 
     work = None
     if audio is not None:
-        local, counts, project = audio
-        stride = max(counts)
-        padded = F.pad(local, (0, 0, 0, stride - local.size(0)))
-        packed = local.new_empty((len(counts) * stride, local.size(1)))
+        with rank_local(cpu_group, "MoE audio gather preparation"):
+            local, counts, project = audio
+            stride = max(counts)
+            padded = F.pad(local, (0, 0, 0, stride - local.size(0)))
+            packed = local.new_empty((len(counts) * stride, local.size(1)))
         work = dist.all_gather_into_tensor(packed, padded, group=group, async_op=True)
-    try:
+    with _overlap(work, cpu_group, "first MoE batch"):
+        result = gathered.new_empty((rows, width))
         first = compute(0)
-    finally:
-        if work is not None:
-            work.wait()
 
     work = dist.reduce_scatter_tensor(result[:half], first, group=group, async_op=True)
-    try:
+    with _overlap(work, cpu_group, "second MoE batch"):
         second = compute(half)
-    finally:
-        work.wait()
 
-    partial = None
     work = dist.reduce_scatter_tensor(result[half:], second, group=group, async_op=True)
-    try:
-        if audio is not None:
-            inputs = torch.cat([packed[i * stride : i * stride + n] for i, n in enumerate(counts)])
-            partial = project(inputs)
-    finally:
+    if audio is None:
         work.wait()
+        return result, None
+    with _overlap(work, cpu_group, "MoE audio projection"):
+        inputs = torch.cat([packed[i * stride : i * stride + n] for i, n in enumerate(counts)])
+        partial = project(inputs)
     return result, partial

@@ -16,6 +16,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
@@ -896,7 +897,9 @@ class MoE(nn.Module):
             return x
         weights, indices = self.router(x)
         if self.can_split(x, counts):
-            return split_experts(self.run_experts, self.tp_group, x, weights, indices)[0]
+            return split_experts(
+                self.run_experts, self.tp_group, x, weights, indices, cpu_group=get_world_group().cpu_group
+            )[0]
         partial = self.run_experts(x, weights, indices)
         if counts is not None:
             return reduce_scatter_sequence(partial, counts, self.tp_group)
@@ -1451,6 +1454,7 @@ class MoEBlock(ViduS3BackboneBlock):
                 gathered,
                 weights,
                 indices,
+                cpu_group=get_world_group().cpu_group,
                 audio=(audio_in, audio_counts, self.a_mlp.project),
             )
             assert partial is not None

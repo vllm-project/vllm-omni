@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -38,7 +39,7 @@ def _packets(rank, group):
     assert torch.equal(s, scales.chunk(4)[rank].t())
 
 
-def _moe(rank, group):
+def _moe(rank, group, cpu_group):
     counts = (7, 6, 6, 6)
     audio = torch.arange(sum(counts) * 8).float().view(-1, 8)
     x = torch.arange(24 * 16).float().view(-1, 16)
@@ -50,9 +51,49 @@ def _moe(rank, group):
 
     reference = compute(x, weights, indices)
     dist.all_reduce(reference, group=group)
+
+    def run(overlap, failure=None):
+        calls = 0
+
+        def experts(tokens, w, indices):
+            nonlocal calls
+            calls += 1
+            if rank == 2 and calls == failure:
+                raise torch.OutOfMemoryError("expert batch failed")
+            return compute(tokens, w, indices)
+
+        def project(full):
+            if rank == 2 and failure == "project":
+                raise torch.OutOfMemoryError("audio projection failed")
+            return full + rank
+
+        side = (audio.split(counts)[rank], counts, project) if overlap else None
+        return split_experts(experts, group, x, weights, indices, cpu_group=cpu_group, audio=side)
+
+    def fail_padding(*args, **kwargs):
+        raise torch.OutOfMemoryError("audio padding failed")
+
+    error = torch.OutOfMemoryError if rank == 2 else RuntimeError
+    with pytest.MonkeyPatch.context() as patch:
+        if rank == 2:
+            patch.setattr(nn.functional, "pad", fail_padding)
+        with pytest.raises(
+            error, match="audio padding failed" if rank == 2 else "gather preparation failed on another"
+        ):
+            run(True)
+    dist.barrier(group=group)
+
     for overlap in (False, True):
-        side = (audio.split(counts)[rank], counts, lambda full: full + rank) if overlap else None
-        local, partial = split_experts(compute, group, x, weights, indices, audio=side)
+        stages: list[tuple[int | str, str]] = [(1, "first MoE batch"), (2, "second MoE batch")]
+        if overlap:
+            stages.append(("project", "MoE audio projection"))
+        for failure, stage in stages:
+            message = "audio projection failed" if failure == "project" else "expert batch failed"
+            with pytest.raises(error, match=message if rank == 2 else f"{stage} failed on another TP rank"):
+                run(overlap, failure)
+            dist.barrier(group=group)
+
+        local, partial = run(overlap)
         assert torch.equal(local, reference.chunk(4)[rank])
         if overlap:
             assert torch.equal(partial, audio + rank)
@@ -61,7 +102,7 @@ def _moe(rank, group):
 
 
 @torch.no_grad()
-def _avatar(rank, group):
+def _avatar(rank, group, cpu_group):
     from vllm_omni.diffusion.models.vidu_s3 import moe_backbone as moe
     from vllm_omni.diffusion.models.vidu_s3.utils import split_sequence
 
@@ -76,6 +117,7 @@ def _avatar(rank, group):
 
     torch.manual_seed(42)
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(moe, "get_world_group", lambda: SimpleNamespace(cpu_group=cpu_group))
         patch.setattr(moe, "Attention", lambda *args, **kwargs: None)
         patch.setattr(moe, "apply_rotary", lambda x, *args, **kwargs: x)
         block = moe.MoEBlock(
@@ -155,8 +197,12 @@ def _worker(rank, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, world_size=4, rank=rank, timeout=timedelta(seconds=60))
     try:
         _packets(rank, dist.group.WORLD)
-        _moe(rank, dist.group.WORLD)
-        _avatar(rank, dist.group.WORLD)
+        cpu_group = dist.new_group(backend="gloo", timeout=timedelta(seconds=30))
+        try:
+            _moe(rank, dist.group.WORLD, cpu_group)
+            _avatar(rank, dist.group.WORLD, cpu_group)
+        finally:
+            dist.destroy_process_group(cpu_group)
         _upload_errors(rank, dist.group.WORLD)
         with pytest.raises(RuntimeError, match="bad owner" if rank == 2 else "another TP rank"):
             with rank_local(dist.group.WORLD, "refiner audio"):
