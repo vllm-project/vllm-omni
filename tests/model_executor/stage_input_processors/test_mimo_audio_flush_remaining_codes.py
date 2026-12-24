@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 
 from types import SimpleNamespace
@@ -51,7 +51,6 @@ def test_flush_remaining_codes_when_length_is_exact_multiple_of_chunk_size():
         code_prompt_token_ids={"r": [[1], [2], [3], [4], [5], [6]]},
     )
     out = _flush_remaining_codes(tm, "r", chunk_size=3, left_context_size=3)
-    # The chunk boundary path already sent groups 4-6; resending them duplicates audio.
     assert out.codes.audio.tolist() == []
     assert out.meta.finished.item() is True
 

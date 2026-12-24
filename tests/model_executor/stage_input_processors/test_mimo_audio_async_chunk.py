@@ -97,7 +97,7 @@ def test_terminal_flush_uses_same_defaults_as_streaming_path() -> None:
     request = _Request(external_req_id="default-config")
     frame = torch.ones(1, 1, 8, 4, dtype=torch.long)
 
-    for _ in range(3):  # fewer groups than the default chunk size
+    for _ in range(3):
         payload = llm2code2wav_async_chunk(transfer_manager, {"codes": {"audio": frame}}, request)
         assert payload is None
 

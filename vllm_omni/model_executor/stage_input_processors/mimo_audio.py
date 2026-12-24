@@ -92,10 +92,6 @@ def _flush_remaining_codes(
     length = len(accumulated)
     chunk_length = length % chunk_size
     if chunk_length == 0:
-        # ``llm2code2wav_async_chunk`` already emitted the last group as a full
-        # chunk when the length reached this multiple, so there is nothing left
-        # to flush. Resending it here would duplicate the final
-        # ``chunk_size`` groups of audio on the client.
         return _make_finished_sentinel()
 
     context_length = chunk_length
@@ -171,8 +167,6 @@ def llm2code2wav_async_chunk(
     Accumulates codes in connector per request_id,
     returns payload only when chunk_size is full or request is finished; returns None when waiting.
     """
-    # Null guard: chunk_transfer_adapter calls this every emit step
-    # including no-output steps where multimodal_output is None.
     if multimodal_output is None or not isinstance(multimodal_output, dict):
         if is_finished:
             chunk_size, left_context_size = _codec_stream_config(transfer_manager)
