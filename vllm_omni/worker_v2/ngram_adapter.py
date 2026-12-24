@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.sched.output import NewRequestData
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 
 
 def is_thinker_ngram(config: VllmConfig) -> bool:
@@ -47,6 +49,32 @@ def use_scheduler_ngram(config: VllmConfig) -> bool:
             "MiniCPM-o stage 0 speculative_config.method=ngram on Ascend MRv2 requires "
             "async_scheduling: false and does not support PP, CP, or KV transfer."
         )
+    return True
+
+
+def add_ngram_single_token_graphs(manager: CudaGraphManager) -> bool:
+    """Extend the static K=7 capture plan before MRv2 records the graphs."""
+    from vllm.config import CUDAGraphMode
+
+    if manager.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+        return False
+    # Dispatch keys are (uniform query length, active LoRAs, microbatches).
+    # The native plan has a singleton ordinary decode and full-width verification.
+    plain = manager._decode_descs.get((1, 0, 1))
+    verify = manager._decode_descs.get((8, 0, 1), ())
+    sizes = (2, 4, 8)
+    if plain is None or len(plain) != 2 or len(verify) <= 8 or any(verify[n].num_reqs != n for n in sizes):
+        return False
+
+    # Index zero is unused. Pad each live batch to the smallest covering graph.
+    # B8 x 1 and B1 x 8 share a token count but have distinct descriptors.
+    captures = manager._capture_descs[CUDAGraphMode.FULL]
+    for n in sizes:
+        desc = replace(plain[1], num_reqs=n, num_tokens=n)
+        captures.append(desc)
+        plain.extend([desc] * (n + 1 - len(plain)))
+    captures.sort(key=lambda d: d.num_tokens, reverse=True)
+    manager.decode_max_reqs[1] = sizes[-1]
     return True
 
 
