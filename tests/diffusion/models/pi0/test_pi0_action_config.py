@@ -52,6 +52,28 @@ def test_pi0_rejects_mismatched_handshake_fields(overrides, policy, error):
         Pi0Config.from_model_config({**overrides, "policy_server_config": policy})
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("action_horizon", True),
+        ("action_dim", True),
+        ("max_cameras", True),
+        ("image_resolution", [True, 1]),
+        ("image_resolution", [1, False]),
+    ],
+)
+def test_pi0_rejects_boolean_handshake_values(field, value):
+    raw = {"chunk_size": 1, "max_action_dim": 1, "max_cameras": 1, "image_resolution": [1, 1]}
+    with pytest.raises(ValueError, match=rf"policy_server_config\.{field}.*boolean"):
+        Pi0Config.from_model_config({**raw, "policy_server_config": {field: value}})
+
+
+@pytest.mark.parametrize("declared", [1, None])
+def test_pi0_single_camera_handshake(declared):
+    raw = {"max_cameras": 1, "policy_server_config": {"max_cameras": declared}}
+    assert Pi0Config.from_model_config(raw).max_cameras == 1
+
+
 def test_pi0_omegaconf_handshake():
     raw = OmegaConf.create(
         {

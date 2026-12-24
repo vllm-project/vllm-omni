@@ -138,9 +138,14 @@ class Pi0Config:
                 ("max_cameras", "max_cameras", config.max_cameras),
             ):
                 declared = policy.get(field_name)
+                if declared is None:
+                    continue
                 if field_name == "image_resolution" and isinstance(declared, Sequence):
                     declared = list(declared)
-                if declared is not None and declared != expected:
+                values = declared if isinstance(declared, list) else (declared,)
+                if any(isinstance(value, bool) for value in values):
+                    raise ValueError(f"policy_server_config.{field_name} does not accept booleans, got {declared!r}.")
+                if declared != expected:
                     raise ValueError(
                         f"policy_server_config.{field_name}={declared!r} does not match π0 {model_field}={expected!r}."
                     )
