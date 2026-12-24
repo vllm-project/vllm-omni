@@ -1654,25 +1654,20 @@ def test_vidu_s3_npu_uses_shared_attention_and_accepts_attention_config(tmp_path
     from vllm_omni.diffusion.models.vidu_s3.dense_backbone import DenseAttention
     from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoEAttention
+    from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
 
-    class _FakeNpuPlatform(_FakePlatform):
+    class _FakeNpuPlatform(OmniPlatform):
+        _omni_enum = OmniPlatformEnum.NPU
         device_type = "npu"
 
-        def __init__(self) -> None:
-            super().__init__(npu=True)
-
-        def get_platform_name(self) -> str:
-            return "npu"
-
-        def is_out_of_tree(self) -> bool:
-            return False
-
-        def get_attn_backend_impl_path(self, backend_name: str) -> str | None:
-            return None
-
-        def resolve_diffusion_attn_backend(
-            self, selected_backend, head_size, allow_trtllm_default=True, *, method="dense", implementation="auto"
+        @classmethod
+        def get_diffusion_attn_backend_cls(
+            cls,
+            selected_backend: str | None,
+            head_size: int,
+            allow_trtllm_default: bool = False,
         ) -> str:
+            del head_size, allow_trtllm_default
             name = (selected_backend or "TORCH_SDPA").upper()
             return DiffusionAttentionBackendEnum[name].get_path()
 
