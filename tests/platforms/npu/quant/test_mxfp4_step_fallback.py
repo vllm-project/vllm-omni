@@ -34,7 +34,7 @@ def _exercise_mxfp4_fallback(with_bias, dtype, input_shape, mode, monkeypatch, *
     layers = [prefix] if policy in ("layer", "layer_and_step") else []
     fallback = {"w4a8_fallback_steps": steps, "w4a8_fallback_layers": layers, "mxfp4_scale_alg": scale_alg}
     torch.manual_seed(42)
-    layer = torch.nn.Linear(1024, 128, bias=with_bias, device="npu", dtype=dtype)
+    layer = torch.nn.Linear(1024, 128, bias=with_bias, device="npu", dtype=dtype).requires_grad_(False)
     if mode == "single":
         method = NPUMxfp4OnlineLinearMethod(DiffusionMXFP4Config(**fallback), prefix=prefix)
     elif mode == "single_offline":
@@ -129,7 +129,7 @@ def test_single_scale_step_fallback_matches_independent_dense_reference(dtype):
     x = torch.tensor([1.0, -1.0, 0.5, -0.5]).repeat(4).unsqueeze(1).expand(16, 1024) / 64
     expected = torch.nn.functional.linear(x * smooth, torch.cat((values, 2 * values), dim=1), bias)
 
-    layer = torch.nn.Linear(1024, 128, bias=True, device="npu", dtype=dtype)
+    layer = torch.nn.Linear(1024, 128, bias=True, device="npu", dtype=dtype).requires_grad_(False)
     layer.weight.copy_(weight)
     layer.bias.copy_(bias)
     layer.orig_dtype = dtype

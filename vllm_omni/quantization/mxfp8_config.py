@@ -188,6 +188,18 @@ class DiffusionMXFP8Config(QuantizationConfig):
 
                 return AscendOnlineMoEMethod("mxfp8", layer.moe_config)
             return None
+        create_grouped = getattr(layer, "create_grouped_quant_method", None)
+        if create_grouped is not None:
+            if self._skips_layer(prefix):
+                return None
+            if not current_omni_platform.is_npu():
+                raise NotImplementedError("Grouped MXFP8 requires Ascend NPU")
+            from vllm_omni.platforms.npu.quant.mx_weight import GroupedMXWeightSpec
+
+            return create_grouped(
+                prefix,
+                GroupedMXWeightSpec("mxfp8", offline=self.is_checkpoint_mxfp8_serialized, act_quant="fp8"),
+            )
         create_expert_quant_method = getattr(layer, "create_expert_quant_method", None)
         if create_expert_quant_method is not None and not self._skips_layer(prefix):
             return create_expert_quant_method("mxfp8", prefix, offline=self.is_checkpoint_mxfp8_serialized)
