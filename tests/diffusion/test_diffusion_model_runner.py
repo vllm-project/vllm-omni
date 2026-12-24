@@ -1481,7 +1481,10 @@ def test_execute_model_batch_rejects_output_count_mismatch(monkeypatch):
 @pytest.mark.cpu
 def test_execute_model_batch_routes_one_output_per_request(monkeypatch):
     monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
-    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
+    platform = _fake_platform_for_peak_memory()
+    platform.max_memory_reserved = lambda: 256 * 1024**2
+    platform.max_memory_allocated = lambda: 128 * 1024**2
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", platform)
     outs = [DiffusionOutput(output="a"), DiffusionOutput(output="b")]
     runner = _make_batch_runner(_BatchPipeline(outputs=outs))
     sched = _make_scheduler_output(num_reqs=2)
@@ -1493,6 +1496,9 @@ def test_execute_model_batch_routes_one_output_per_request(monkeypatch):
     assert result.runner_outputs[0].result.output == "a"
     assert result.runner_outputs[1].request_id == "req-1"
     assert result.runner_outputs[1].result.output == "b"
+    for runner_output in result.runner_outputs:
+        assert runner_output.result.peak_memory_mb == 256.0
+        assert runner_output.result.peak_memory_allocated_mb == 128.0
 
 
 @pytest.mark.core_model
