@@ -76,6 +76,7 @@ from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.config_factory import StageConfigFactory
+from vllm_omni.engine.duplex.process_engine import ProcessDuplexStageMetadata
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
 from vllm_omni.entrypoints.openai import api_server
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
@@ -339,6 +340,14 @@ async def test_omni_run_server_worker_forwards_shutdown_timeout(
     )
 
     assert vllm_config.shutdown_timeout == expected_timeout
+
+
+@pytest.mark.asyncio
+async def test_process_duplex_shutdown_timeout_without_runtime_config(monkeypatch):
+    stage = ProcessDuplexStageMetadata(stage_id=0, stage_type="llm", engine_args={})
+    engine = _FakeEngineClient(stage_configs=[stage], session_only=True)
+    app = await _serve_assembled_app(monkeypatch, engine, TrackingNamespace(_minimal_args(), frozenset()))
+    assert app.state.engine_client.vllm_config.shutdown_timeout == 0
 
 
 @pytest.mark.asyncio

@@ -422,6 +422,13 @@ class DuplexOmni(AsyncOmni):
     def active_session_count(self) -> int:
         return sum(1 for handle in self._handles.values() if not handle.closed)
 
+    def _has_active_work(self) -> bool:
+        return super()._has_active_work() or bool(self._handles)
+
+    def _remove_handle(self, session_id: str) -> None:
+        self._handles.pop(session_id, None)
+        self._notify_drain_if_idle()
+
     def collect_action_records(
         self,
         session_id: str,
@@ -658,18 +665,19 @@ class DuplexOmni(AsyncOmni):
                 session_id, session_config, output_buffer=handle._outbox, timeout=timeout
             )
         except BaseException:
-            handle._mark_closed("open_failed")
-            if self._handles.get(session_id) is handle:
-                self._handles.pop(session_id, None)
-            # Dropping the handle only forgets the id here. The engine may still
-            # be admitting this session -- a control timeout unregisters the RPC
-            # waiter but cannot cancel the manager's open -- so a late admission
-            # would hold an admission slot and a Stage0 reservation until idle
-            # expiry. Send the compensating close; the manager applies it
-            # immediately if the session already landed, and records it for the
-            # open to honour on arrival if not.
-            with suppress(Exception):
-                await self.engine.close_session_async(session_id, reason="open_abandoned", timeout=timeout)
+            async with self.in_flight():
+                handle._mark_closed("open_failed")
+                if self._handles.get(session_id) is handle:
+                    self._remove_handle(session_id)
+                # Dropping the handle only forgets the id here. The engine may still
+                # be admitting this session -- a control timeout unregisters the RPC
+                # waiter but cannot cancel the manager's open -- so a late admission
+                # would hold an admission slot and a Stage0 reservation until idle
+                # expiry. Send the compensating close; the manager applies it
+                # immediately if the session already landed, and records it for the
+                # open to honour on arrival if not.
+                with suppress(Exception):
+                    await self.engine.close_session_async(session_id, reason="open_abandoned", timeout=timeout)
             raise
         handle._adopt(result)
         return handle
@@ -854,23 +862,24 @@ class DuplexOmni(AsyncOmni):
         handle = self._handles.get(session_id)
         if handle is None or handle.closed:
             return
-        try:
-            await self.engine.close_session_async(session_id, reason=reason, timeout=timeout)
-        except Exception:
-            # The engine refused or lost the close: the handle is unusable
-            # either way, and it must not shadow the id in ``sessions``.
-            handle._mark_closed(reason)
-            self._handles.pop(session_id, None)
-            raise
-        # The manager emits session.closed after the stage cleanup, but the
-        # event travels on the output queue: wait for it so ``events()`` ends
-        # with the typed SessionClosed rather than an abrupt stop.
-        try:
-            await asyncio.wait_for(handle.wait_closed(), timeout=timeout)
-        except asyncio.TimeoutError:
-            logger.warning("[DuplexOmni] session.closed for %s did not arrive in time", session_id)
-            handle._mark_closed(reason)
-            self._handles.pop(session_id, None)
+        async with self.in_flight():
+            try:
+                await self.engine.close_session_async(session_id, reason=reason, timeout=timeout)
+            except Exception:
+                # The engine refused or lost the close: the handle is unusable
+                # either way, and it must not shadow the id in ``sessions``.
+                handle._mark_closed(reason)
+                self._remove_handle(session_id)
+                raise
+            # The manager emits session.closed after the stage cleanup, but the
+            # event travels on the output queue: wait for it so ``events()`` ends
+            # with the typed SessionClosed rather than an abrupt stop.
+            try:
+                await asyncio.wait_for(handle.wait_closed(), timeout=timeout)
+            except asyncio.TimeoutError:
+                logger.warning("[DuplexOmni] session.closed for %s did not arrive in time", session_id)
+                handle._mark_closed(reason)
+                self._remove_handle(session_id)
 
     async def close_all_sessions(self, *, reason: str = "shutdown") -> None:
         for session_id in list(self._handles):
@@ -898,13 +907,14 @@ class DuplexOmni(AsyncOmni):
             return True
         handle._deliver(msg.event)
         if handle.closed:
-            self._handles.pop(msg.session_id, None)
+            self._remove_handle(msg.session_id)
         return True
 
     def _on_engine_dead(self, error: str) -> None:
         for handle in list(self._handles.values()):
             handle._mark_closed(f"engine_dead: {error}")
         self._handles.clear()
+        self._notify_drain_if_idle()
 
     def _on_frontend_shutdown(self) -> None:
         if not self.session_only:
@@ -912,6 +922,7 @@ class DuplexOmni(AsyncOmni):
         for handle in list(self._handles.values()):
             handle._mark_closed("shutdown")
         self._handles.clear()
+        self._notify_drain_if_idle()
         for compensation in list(self._resume_compensations):
             compensation.cancel()
 

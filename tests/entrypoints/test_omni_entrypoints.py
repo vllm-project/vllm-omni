@@ -2177,6 +2177,75 @@ async def test_executor_shutdown_with_full_downstream_stage_queue(monkeypatch: p
 
 
 @pytest.mark.asyncio
+async def test_shutdown_drains_first_in_flight_before_generate(monkeypatch):
+    engine = FakeAsyncOmniEngine()
+    _patch_engine(monkeypatch, engine)
+    app = AsyncOmni("dummy-model")
+    draining = asyncio.Event()
+    monkeypatch.setattr(app, "_on_drain_start", draining.set)
+    try:
+        async with app.in_flight():
+            assert app._output_loop is asyncio.get_running_loop()
+            shutdown = asyncio.create_task(asyncio.to_thread(app.shutdown, timeout=5))
+            await asyncio.wait_for(draining.wait(), timeout=2)
+            assert not engine.shutdown_called
+        await asyncio.wait_for(shutdown, timeout=2)
+        assert engine.shutdown_called
+    finally:
+        app.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["finished", "timeout", "shutdown_error"])
+async def test_shutdown_drains_streaming_input(monkeypatch, outcome):
+    engine = FakeAsyncOmniEngine(stage_metadata=THREE_STAGE_META[:1])
+    _patch_engine(monkeypatch, engine)
+    monkeypatch.setattr(AsyncOmni, "model_config", SimpleNamespace(is_encoder_decoder=False))
+    app = AsyncOmni("dummy-model")
+    started = asyncio.Event()
+    draining = asyncio.Event()
+    monkeypatch.setattr(app, "_on_drain_start", draining.set)
+    updates = []
+
+    async def update(*, request_id, prompt, resumable, **kwargs):
+        updates.append((prompt, resumable))
+        if not resumable:
+            if outcome == "shutdown_error":
+                raise OmniServerShuttingDownError()
+            engine.output_q.put(make_output_msg(request_id, 0, payload="done", output_finished=True))
+
+    monkeypatch.setattr(engine, "add_streaming_update_async", update, raising=False)
+
+    async def inputs():
+        started.set()
+        await draining.wait()
+        yield StreamingInput(prompt="first")
+        if outcome == "timeout":
+            await asyncio.Event().wait()
+        yield StreamingInput(prompt="second")
+
+    async def consume():
+        return [out async for out in app.generate(inputs(), request_id="stream")]
+
+    request = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        timeout = 0.1 if outcome == "timeout" else 5
+        await asyncio.wait_for(asyncio.to_thread(app.shutdown, timeout=timeout), timeout=2)
+        if outcome == "finished":
+            assert (await request)[-1].finished
+            assert updates == [("second", True), ({"prompt_token_ids": [0]}, False)]
+        else:
+            with pytest.raises(OmniServerShuttingDownError):
+                await request
+        assert [msg["prompt"] for msg in engine.submitted] == ["first"]
+    finally:
+        request.cancel()
+        await asyncio.gather(request, return_exceptions=True)
+        app.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage_metadata", [DIFFUSION_ONLY_META, THREE_STAGE_META])
 async def test_shutdown_waits_for_final_output_and_in_flight_work(monkeypatch, stage_metadata):
     submitted = asyncio.Event()

@@ -392,6 +392,32 @@ async def test_handle_wrappers_build_typed_commands_in_caller_order(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close_failed", [False, True])
+async def test_shutdown_drains_duplex_sessions(monkeypatch, close_failed) -> None:
+    omni, engine = _make_omni(monkeypatch)
+    handle = await omni.open_session()
+    draining = asyncio.Event()
+    monkeypatch.setattr(omni, "_on_drain_start", draining.set)
+    shutdown = asyncio.create_task(asyncio.to_thread(omni.shutdown, timeout=5))
+    try:
+        await asyncio.wait_for(draining.wait(), timeout=2)
+        assert omni._drain_idle_event is not None
+        assert not handle.closed
+        if close_failed:
+            engine.close_error = DuplexSessionError("boom", code="engine_error")
+            with pytest.raises(DuplexSessionError, match="boom"):
+                await handle.close()
+        else:
+            await handle.close()
+            assert handle.close_reason == "client_close"
+        await asyncio.wait_for(shutdown, timeout=2)
+        assert engine.shutdown_called
+    finally:
+        await shutdown
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_closes_every_handle(monkeypatch) -> None:
     omni, engine = _make_omni(monkeypatch)
     first = await omni.open_session()

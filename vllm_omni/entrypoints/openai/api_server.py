@@ -614,7 +614,7 @@ async def omni_run_server_worker(
                 listen_address,
             )
             stage_timeouts = (
-                stage_cfg.runtime_config.shutdown_timeout
+                getattr(getattr(stage_cfg, "runtime_config", None), "shutdown_timeout", None)
                 for stage_cfg in (getattr(engine_client, "stage_configs", None) or ())
             )
             resolved_shutdown_timeout = (

@@ -18,6 +18,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
@@ -42,9 +43,9 @@ from vllm_omni.engine.messages import (
     raise_for_collective_rpc_failure,
 )
 from vllm_omni.engine.stage_init_utils import validate_diffusion_stage_sleep
-from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S, AsyncOmniBase
+from vllm_omni.entrypoints.async_omni_base import _SHUTDOWN_REASON, ABORT_TIMEOUT_S, AsyncOmniBase
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
-from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
+from vllm_omni.entrypoints.omni_base import OmniEngineDeadError, OmniServerShuttingDownError
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.errors import OmniClientError, client_error_metadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniSamplingParams, disable_watermarking
@@ -638,6 +639,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     def _generation_admission_ready(self) -> bool:
         self._check_frontend_admission()
+        return self._streaming_submit_ready()
+
+    def _streaming_submit_ready(self) -> bool:
+        # A registered stream can still owe its first ADD, updates or EOS during drain.
+        if self._frontend_shutting_down:
+            raise OmniServerShuttingDownError(_SHUTDOWN_REASON)
         return (
             not self._paused
             and not getattr(self, "_sleeping_tags", None)
@@ -724,7 +731,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                 async with self._pause_cond:
                     # Same full-wake condition as generate()'s gate: streaming
                     # ADDs must not race a partially-asleep engine either (#8678).
-                    await self._pause_cond.wait_for(self._generation_admission_ready)
+                    await self._pause_cond.wait_for(self._streaming_submit_ready)
                     self._admitting = getattr(self, "_admitting", 0) + 1
             try:
                 await submit_factory()
@@ -765,7 +772,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         exactly that way); a CancelledError instead would mark the caller
         task cancelled and kill a ``gather`` over the rollout batch.
         """
-        if self.is_shutting_down:
+        if self._frontend_shutting_down:
             return
         self._record_request_failure_once(request_id, reason="client_abort")
         await self._enqueue_synthetic_abort(request_id)
@@ -811,11 +818,17 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             if input_error_reported:
                 return
             input_error_reported = True
-            status_code, error_type = client_error_metadata(error)
+            shutdown = isinstance(error, OmniServerShuttingDownError)
+            status_code, error_type = (
+                (HTTPStatus.SERVICE_UNAVAILABLE, "ServiceUnavailableError")
+                if shutdown
+                else client_error_metadata(error)
+            )
             await req_state.queue.put(
                 ErrorMessage(
                     request_id=request_id,
                     error=str(error),
+                    fatal=shutdown,
                     status_code=status_code,
                     error_type=error_type,
                 )

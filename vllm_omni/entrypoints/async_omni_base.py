@@ -78,7 +78,7 @@ class AsyncEventResolver:
         }
         return fut
 
-    async def resolve(self, ack: OmniACK | dict[str, Any]):
+    async def resolve(self, ack: object):
         tid = getattr(ack, "task_id", None)
 
         if tid is None and isinstance(ack, dict):
@@ -417,6 +417,9 @@ class AsyncOmniBase(OmniBase):
     @contextlib.asynccontextmanager
     async def in_flight(self) -> AsyncIterator[None]:
         """Count post-generation API work (encoding, saving) that a shutdown drain waits for."""
+        if self._output_loop is None:
+            with self._output_loop_lock, contextlib.suppress(RuntimeError):
+                self._output_loop = asyncio.get_running_loop()
         self._in_flight += 1
         try:
             yield
