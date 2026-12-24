@@ -43,7 +43,10 @@ class SherryThinker(Qwen4ExpForCausalLM, SupportsMultiModal):
     def __init__(self, *, vllm_config, prefix=""):
         with backbone_config(vllm_config) as backbone:
             super().__init__(vllm_config=backbone, prefix=prefix)
-        self.acoustic = SherryAcousticTower(vllm_config.model_config.hf_config.acoustic_config)
+        config = vllm_config.model_config.hf_config
+        self.acoustic = SherryAcousticTower(
+            config.acoustic_config, adapter_rank=getattr(config, "acoustic_adapter_rank", 8)
+        )
 
     def forward(
         self,

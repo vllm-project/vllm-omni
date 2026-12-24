@@ -49,7 +49,7 @@ class SherryProjector(nn.Module):
 class SherryAcousticTower(nn.Module):
     """FastConformer only: the output goes directly into Qwen4 prefill."""
 
-    def __init__(self, encoder_config):
+    def __init__(self, encoder_config, *, adapter_rank: int = 8):
         super().__init__()
         config = encoder_config if isinstance(encoder_config, dict) else encoder_config.to_dict()
         required = {
@@ -61,12 +61,13 @@ class SherryAcousticTower(nn.Module):
             "subsampling_conv_kernel_size": 3,
             "hidden_act": "silu",
         }
-        if any(config.get(k) != v for k, v in required.items()):
+        if adapter_rank not in (0, 8) or any(config.get(k) != v for k, v in required.items()):
             raise ValueError("Incompatible SherryOmni 1.0 encoder configuration")
         self.encoder = SherryEncoder(**config).bfloat16()
-        for layer in self.encoder.layers:
-            for name in PROJECTIONS:
-                setattr(layer.self_attn, name, SherryProjection(getattr(layer.self_attn, name)))
+        if adapter_rank:
+            for layer in self.encoder.layers:
+                for name in PROJECTIONS:
+                    setattr(layer.self_attn, name, SherryProjection(getattr(layer.self_attn, name)))
         self.projector = SherryProjector()
 
     def forward(

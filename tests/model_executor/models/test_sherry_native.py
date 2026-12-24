@@ -65,6 +65,31 @@ def test_delta_preserves_bf16_residual():
     torch.testing.assert_close(layer(x), expected)
 
 
+@pytest.mark.parametrize("rank", [0, 8])
+def test_acoustic_projection_layout(rank):
+    from vllm_omni.model_executor.models.sherry_omni.acoustic import SherryAcousticTower
+
+    config = dict(
+        subsampling_factor=8,
+        hidden_size=1280,
+        num_hidden_layers=48,
+        num_attention_heads=8,
+        subsampling_conv_stride=2,
+        subsampling_conv_kernel_size=3,
+        hidden_act="silu",
+        subsampling_conv_channels=256,
+        num_mel_bins=128,
+        intermediate_size=5120,
+        rms_norm_eps=1e-6,
+        conv_kernel_size=9,
+    )
+    with torch.device("meta"):
+        tower = SherryAcousticTower(config, adapter_rank=rank)
+    keys = set(tower.encoder.layers[0].self_attn.state_dict())
+    assert ("o_proj.bias" in keys) == (rank == 0)
+    assert ("q_proj.a.weight" in keys) == (rank == 8)
+
+
 def test_native_prefill_preserves_ple_ids():
     from vllm.models.qwen4_exp import Qwen4ExpForCausalLM
 
