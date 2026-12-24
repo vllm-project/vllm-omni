@@ -42,7 +42,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionToolsParam,
 )
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import VLLMClientError, VLLMError, VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaDecodedBudget
 from vllm.sampling_params import RequestOutputKind, SamplingParams
@@ -2130,10 +2130,18 @@ class OpenAIFullDuplexConnection:
                 decoded_budget=MediaDecodedBudget(),
                 download_budget=MediaRequestDownloadBudget(),
             )
+        except ValueError as exc:
+            raise RuntimeError("Failed to load the media connector") from exc
+        try:
             for image_url in image_urls:
                 await connector.fetch_image_async(image_url)
-        except (ValueError, NotImplementedError) as exc:
+        except (ValueError, NotImplementedError, VLLMClientError) as exc:
             raise ValueError(f"Invalid input_image: {sanitize_message(str(exc))}") from exc
+        except (ImportError, OSError, RuntimeError, VLLMError):
+            raise
+        except Exception as exc:
+            logger.warning("Failed to decode input_image", exc_info=True)
+            raise ValueError("Invalid input_image: the image could not be decoded") from exc
 
     # ------------------------------------------------------------------ #
     #  conversation.item.delete                                           #

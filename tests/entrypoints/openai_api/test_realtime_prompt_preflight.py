@@ -8,6 +8,8 @@ import base64
 import contextlib
 import io
 import json
+import struct
+import sys
 import wave
 from types import SimpleNamespace
 from typing import Any
@@ -16,14 +18,15 @@ import numpy as np
 import pytest
 from fastapi import WebSocketDisconnect
 from openai.types import realtime as types
-from PIL import Image
+from PIL import Image, features
 from pydantic import ValidationError
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-from vllm.exceptions import VLLMValidationError
+from vllm.exceptions import VLLMError, VLLMServerError, VLLMUnprocessableEntityError, VLLMValidationError
 from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from tests.helpers.serving_chat import build_serving_chat
+from vllm_omni.entrypoints.openai.realtime import connection as connection_module
 from vllm_omni.entrypoints.openai.realtime.connection import (
     RESPONSE_CANCEL_NOT_ACTIVE,
     SAMPLE_RATE_HZ,
@@ -189,6 +192,37 @@ def _image_bytes(image_format: str) -> bytes:
     return buffer.getvalue()
 
 
+def _malformed_tiff() -> bytes:
+    strip_offsets_tag = 273
+    long_type, rational_type = 4, 5
+    valid_entry = struct.pack("<HHI", strip_offsets_tag, long_type, 1)
+    malformed_entry = struct.pack("<HHI", strip_offsets_tag, rational_type, 1)
+    return _image_bytes("TIFF").replace(valid_entry, malformed_entry)
+
+
+def _malformed_iptc() -> bytes:
+    fields = [
+        (3, 60, b"\x01\x00"),
+        (3, 20, b"\x00\x08"),
+        (3, 30, b"\x00\x08"),
+        (3, 120, b"\x01"),
+        (8, 10, bytes(64)),
+    ]
+    data = b"".join(struct.pack(">BBBH", 0x1C, *tag, len(value)) + value for *tag, value in fields)
+    return data + b"\x1c"
+
+
+def _malformed_avif() -> bytes:
+    frame = Image.new("RGB", (64, 64))
+    buffer = io.BytesIO()
+    frame.save(buffer, "AVIF", save_all=True, append_images=[Image.new("RGB", (64, 64), "red")])
+    data = bytearray(buffer.getvalue())
+    media_header = data.index(b"mdhd") + 4
+    timescale = media_header + (20 if data[media_header] == 1 else 12)
+    data[timescale : timescale + 4] = bytes(4)
+    return bytes(data)
+
+
 def _data_url(data: bytes, media_type: str = "image/png") -> str:
     return f"data:{media_type};base64," + base64.b64encode(data).decode("ascii")
 
@@ -335,6 +369,13 @@ def test_input_image_requires_an_image_url(image_url: str | None) -> None:
         pytest.param("DATA:image/png;base64,!!!", id="uppercase-scheme"),
         pytest.param("data:image/png,abc", id="not-base64"),
         pytest.param("data:image/png;base64", id="missing-comma"),
+        pytest.param(_data_url(_malformed_tiff(), "image/tiff"), id="malformed-tiff"),
+        pytest.param(_data_url(_malformed_iptc(), "image/iptc"), id="malformed-iptc"),
+        pytest.param(
+            _data_url(_malformed_avif() if features.check("avif") else b"", "image/avif"),
+            id="malformed-avif",
+            marks=pytest.mark.skipif(not features.check("avif"), reason="Pillow has no AVIF support"),
+        ),
     ],
 )
 async def test_invalid_inline_image_is_rejected_without_entering_history(image_url: str) -> None:
@@ -457,6 +498,79 @@ async def test_inline_image_check_does_not_use_local_media_path() -> None:
     error = _websocket_events(websocket)[-1]["error"]
     assert error["type"] == "invalid_request_error"
     assert "/data/missing" not in error["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [IndexError, TypeError, ZeroDivisionError])
+async def test_unexpected_image_decoder_error_is_logged_but_not_sent(monkeypatch, error_type) -> None:
+    decoder_error = error_type("decoder internals")
+    warnings = []
+
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        raise decoder_error
+
+    def warning(*_args: object, exc_info: bool = False, **_kwargs: object) -> None:
+        warnings.append(sys.exc_info()[1] if exc_info else None)
+
+    websocket = _FakeWebSocket()
+    connection, _renderer = _make_connection(websocket=websocket)
+    monkeypatch.setattr(MediaConnector, "fetch_image_async", fail)
+    monkeypatch.setattr(connection_module.logger, "warning", warning)
+
+    await connection._handle_item_create(_image_create_event(_data_url(_image_bytes("PNG"))))
+
+    assert connection.session.items == []
+    [event] = _websocket_events(websocket)
+    assert event["error"]["type"] == "invalid_request_error"
+    assert event["error"]["message"] == "Invalid input_image: the image could not be decoded"
+    assert warnings == [decoder_error]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [VLLMUnprocessableEntityError, VLLMValidationError])
+async def test_media_connector_client_error_is_reported_as_an_invalid_image(monkeypatch, error_type) -> None:
+    async def fail(*_args: object, **_kwargs: object) -> None:
+        raise error_type("unsupported image")
+
+    monkeypatch.setattr(MediaConnector, "fetch_image_async", fail)
+    websocket = _FakeWebSocket()
+    connection, _renderer = _make_connection(websocket=websocket)
+
+    await connection._handle_item_create(_image_create_event(_data_url(_image_bytes("PNG"))))
+
+    assert connection.session.items == []
+    [event] = _websocket_events(websocket)
+    assert event["error"]["type"] == "invalid_request_error"
+    assert event["error"]["message"] == "Invalid input_image: unsupported image"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "error_type"),
+    [
+        ("__init__", ValueError),
+        ("__init__", TypeError),
+        ("fetch_image_async", ImportError),
+        ("fetch_image_async", OSError),
+        ("fetch_image_async", RuntimeError),
+        ("fetch_image_async", VLLMError),
+        ("fetch_image_async", VLLMServerError),
+    ],
+)
+async def test_media_connector_failure_is_reported_as_a_server_error(monkeypatch, method, error_type) -> None:
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise error_type("connector failure in /data/private")
+
+    monkeypatch.setattr(MediaConnector, method, fail)
+    websocket = _FakeWebSocket()
+    connection, _renderer = _make_connection(websocket=websocket)
+
+    await connection._dispatch_event(_image_create_event(_data_url(_image_bytes("PNG"))))
+
+    assert connection.session.items == []
+    [event] = _websocket_events(websocket)
+    assert event["error"]["type"] == "server_error"
+    assert event["error"]["message"] == "Internal server error"
 
 
 def test_assistant_output_audio_is_rejected() -> None:
