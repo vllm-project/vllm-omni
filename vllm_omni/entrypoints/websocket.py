@@ -7,8 +7,22 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Protocol
 
 from fastapi import WebSocket, WebSocketDisconnect
+
+
+class StreamingSessionHandler(Protocol):
+    async def handle_session(self, websocket: WebSocket) -> None: ...
+
+
+async def serve_streaming_session(websocket: WebSocket, handler: StreamingSessionHandler | None, service: str) -> None:
+    if handler is None:
+        await websocket.accept()
+        await websocket.send_json({"type": "error", "message": f"{service} is not available"})
+        await websocket.close()
+        return
+    await handler.handle_session(websocket)
 
 
 class WebSocketTransport:

@@ -23,6 +23,7 @@ from vllm_omni.protocol.realtime.audio import (
     decode_g711_ulaw,
     encode_g711_alaw,
     encode_g711_ulaw,
+    pcm16_to_float,
 )
 from vllm_omni.utils.audio_resample import StreamingAudioResampler
 
@@ -78,10 +79,6 @@ class ResampleStream:
         if self._resampler is None:
             return samples
         return self._resampler.process(samples)
-
-
-def pcm16_to_float(raw: bytes) -> np.ndarray:
-    return np.frombuffer(raw, dtype="<i2").astype(np.float32) * np.float32(1.0 / 32768.0)
 
 
 def float_to_pcm16(samples: np.ndarray) -> bytes:
