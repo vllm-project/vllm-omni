@@ -414,6 +414,67 @@ async def test_old_stream_cleanup_preserves_reused_request_outputs() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reused", [False, True])
+@pytest.mark.parametrize("drop_fails", [False, True])
+async def test_terminal_failure_releases_stream_before_error_delivery(mocker, reused: bool, drop_fails: bool) -> None:
+    engine = _make_engine()
+    request = _make_request("failed-trial")
+    mocker.patch.object(engine, "_check_and_start_background_loop")
+    original: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    successor: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    error = RuntimeError("trial failed")
+    drop_error = RuntimeError("drop failed") if drop_fails else None
+
+    def admit(req):
+        engine._out_streams[req.request_id] = original
+        engine._unclaimed_async_outputs[original] = {"old"}
+        original.put_nowait(DiffusionOutput(finished=True, error="trial failed"))
+        return req.request_id
+
+    def reject(req, output):
+        if reused:
+            engine._out_streams[req.request_id] = successor
+        raise error
+
+    mocker.patch.object(engine, "_add_prepared_request", side_effect=admit)
+    mocker.patch.object(engine, "postprocess_output", side_effect=reject)
+    engine.executor.drop_output.side_effect = drop_error
+    with pytest.raises(RuntimeError, match="trial failed") as caught:
+        await anext(engine.step_streaming(request))
+    assert caught.value is error and hasattr(error, "diffusion_metrics")
+    assert original not in engine._unclaimed_async_outputs
+    assert error.__cause__ is drop_error
+    engine.executor.drop_output.assert_called_once_with("old")
+    assert engine._out_streams.get(request.request_id) is (successor if reused else None)
+    assert engine.abort_queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_nonterminal_failure_releases_stream_before_error_delivery(mocker) -> None:
+    engine = _make_engine()
+    request = _make_request("mid-failure")
+    mocker.patch.object(engine, "_check_and_start_background_loop")
+    queue: asyncio.Queue[DiffusionOutput] = asyncio.Queue()
+    error = RuntimeError("mid failed")
+
+    def admit(req):
+        engine._out_streams[req.request_id] = queue
+        engine._unclaimed_async_outputs[queue] = {"old"}
+        queue.put_nowait(DiffusionOutput(finished=False, error="mid failed"))
+        return req.request_id
+
+    mocker.patch.object(engine, "_add_prepared_request", side_effect=admit)
+    mocker.patch.object(engine, "postprocess_output", side_effect=error)
+    with pytest.raises(RuntimeError, match="mid failed") as caught:
+        await anext(engine.step_streaming(request))
+    assert caught.value is error and hasattr(error, "diffusion_metrics")
+    assert request.request_id not in engine._out_streams
+    assert queue not in engine._unclaimed_async_outputs
+    engine.executor.drop_output.assert_called_once_with("old")
+    assert engine.abort_queue.get_nowait() == request.request_id
+
+
+@pytest.mark.asyncio
 async def test_real_stream_records_output_wait_and_excludes_it_from_execution() -> None:
     engine = _make_engine()
     engine.main_loop = None
