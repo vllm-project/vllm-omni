@@ -99,7 +99,7 @@ from vllm_omni.protocol.duplex import (
 
 if TYPE_CHECKING:
     # Runtime import pulls in the VAD backend; the projection only needs the type.
-    from vllm_omni.engine.duplex.turn_detection import TurnDetectionResult
+    from vllm_omni.engine.realtime.turn_detection import TurnDetectionResult
 
 
 def _str_or_none(value: object) -> str | None:

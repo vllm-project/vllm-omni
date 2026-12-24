@@ -210,7 +210,7 @@ async def test_public_warmup_flag_only_bypasses_single_frontend_gate(count):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count", [1, 4])
 async def test_warmup_timeout_admits_single_and_multiple_frontend_clients(monkeypatch, count):
-    monkeypatch.setattr(warmup, "DUPLEX_WARMUP_CLIENT_WAIT_S", 0.01)
+    monkeypatch.setattr("vllm_omni.entrypoints.serve.utils.realtime.DUPLEX_WARMUP_CLIENT_WAIT_S", 0.01)
     app = _app(None, count)
     websocket = SimpleNamespace(app=app, query_params={})
 

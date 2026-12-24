@@ -45,7 +45,7 @@ from vllm_omni.protocol.realtime.errors import error_details
 if TYPE_CHECKING:
     from vllm.inputs import EngineInput
 
-from vllm_omni.engine.duplex.turn_detection import (
+from vllm_omni.engine.realtime.turn_detection import (
     SileroVADBackendProvider,
     SmartTurnBackendProvider,
     TurnDetector,

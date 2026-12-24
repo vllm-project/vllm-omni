@@ -4,7 +4,7 @@
 
 Moved out of ``api_server.py`` under P0.2 of #5227. The
 ``omni_run_server_worker`` scheduling stays in ``api_server.py`` until P0.3;
-the hold-clients preamble is ``wait_for_duplex_warmup`` here.
+the WebSocket admission check lives in ``serve.utils.realtime``.
 
 Video-required models default to one short audio-plus-frame turn so the four
 pipeline stages compile real shapes before a client session is admitted. That is
@@ -34,14 +34,10 @@ if TYPE_CHECKING:
     from vllm_omni.engine.duplex.process_engine import ProcessDuplexEngineClient
     from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 
+from vllm_omni.entrypoints.serve.utils.realtime import DUPLEX_WARMUP_CLIENT_WAIT_S, wait_for_duplex_warmup
+
 logger = init_logger(__name__)
 
-# First-request compiles (Triton mRoPE, vision pos-embed, Talker torch.compile,
-# Code2Wav) landed ~30–40 s after the socket was already "ready" on a cold
-# process, then the short reply still has to be spoken. Hold clients past that.
-# The probe sends one commit and then only receives, so the throwaway session's
-# idle timeout must cover this same wait or the server drops the socket first.
-DUPLEX_WARMUP_CLIENT_WAIT_S = 180
 DUPLEX_WARMUP_AUDIO_WAIT_S = 150
 
 #: Outcomes of the warmup's audio/text wait. They stay distinct: a timeout is not a
@@ -283,31 +279,6 @@ def warmup_silence_unit(plugin: object | None) -> dict[str, object]:
         "format": "pcm_f32le",
         "sample_rate_hz": _DEFAULT_SILENCE_SAMPLE_RATE_HZ,
     }
-
-
-async def wait_for_duplex_warmup(websocket) -> None:
-    """Wait at most ``DUPLEX_WARMUP_CLIENT_WAIT_S`` (180 s) for startup warmup.
-
-    Single-frontend probes mark their connection with ``vllm_omni_warmup=1``.
-    Multiple frontends use local engine probes, so no connection bypasses the gate.
-    """
-    warmup_done = getattr(websocket.app.state, "duplex_warmup_done", None)
-    if warmup_done is None or warmup_done.is_set():
-        return
-    # Multiple frontends use local probes that never enter through a websocket,
-    # so only single-frontend probes may bypass the wait.
-    if (
-        int(getattr(websocket.app.state, "api_server_count", 1) or 1) == 1
-        and websocket.query_params.get("vllm_omni_warmup") == "1"
-    ):
-        return
-    try:
-        await asyncio.wait_for(warmup_done.wait(), timeout=DUPLEX_WARMUP_CLIENT_WAIT_S)
-    except (TimeoutError, asyncio.TimeoutError):
-        logger.warning(
-            "Duplex warmup still running after %d s; admitting the client anyway.",
-            DUPLEX_WARMUP_CLIENT_WAIT_S,
-        )
 
 
 async def _warmup_local_duplex(engine_client: DuplexOmni, plugin: object | None, kind: str, warmup_frames: int) -> None:

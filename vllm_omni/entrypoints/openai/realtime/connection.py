@@ -15,7 +15,7 @@ from opentelemetry import context
 from pydantic import Field, StrictBool, TypeAdapter, ValidationError, ValidatorFunctionWrapHandler, WrapValidator
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.turn_detection import (
+from vllm_omni.engine.realtime.turn_detection import (
     SemanticVADUnavailableError,
     ServerVADUnavailableError,
     TurnDetectionConfig,
