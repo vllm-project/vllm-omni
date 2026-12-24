@@ -507,7 +507,7 @@ hit raises before manager prefetch; write layouts still reject negative
 counts supplied independently. Runner initialization creates manager,
 adapter and view together; a partial unit fails before the forward.
 Shutdown stops the manager and clears the adapter, view and step snapshot
-together, releasing the view's reference to the input batch.
+together.
 
 Each step id is consumed exactly once. `req_ids` must be a subset of the save
 snapshot. At most `staging_depth` unused step ids may exist at once: every

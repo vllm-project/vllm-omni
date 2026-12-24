@@ -300,7 +300,12 @@ def test_generation_payloads_keep_per_request_audio_and_shared_sample_rate(sr):
 )
 @pytest.mark.parametrize("from_cpu", [False, True])
 def test_generation_payloads_reject_misaligned_per_request_lists(caplog, key, bad_list, from_cpu):
-    mm = {key: bad_list, "codes": {"audio": [torch.ones(3)]}, "sr": 24000, "meta": {"dims": [16, 32], "empty": []}}
+    mm = {
+        key: bad_list,
+        "codes": {"audio": [torch.ones(3)]},
+        "sr": 24000,
+        "meta": {"dims": [16, 32], "empty": [], "optional_tags": [None]},
+    }
     with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_generation_model_runner"):
         if from_cpu:
             payloads = OmniGenerationModelRunner._build_pooler_output_from_cpu(mm, num_reqs=2)
@@ -318,8 +323,10 @@ def test_generation_payloads_reject_misaligned_per_request_lists(caplog, key, ba
         assert int(payload["sr"]) == 24000
         assert payload["meta.dims"] == [16, 32]
         assert payload["meta.empty"] == []
+        assert payload["meta.optional_tags"] == [None]
     assert any(key in record.getMessage() for record in caplog.records)
     assert any("codes.audio" in record.getMessage() for record in caplog.records)
+    assert not any("meta.optional_tags" in record.getMessage() for record in caplog.records)
 
 
 def test_sample_tokens_cpu_sync_drops_misaligned_scalar_list_instead_of_broadcasting(caplog):

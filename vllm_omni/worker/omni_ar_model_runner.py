@@ -1156,8 +1156,40 @@ def _merge_payload_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[st
     return merged
 
 
+_AUDIO_PAYLOAD_KEYS = frozenset({"model_outputs", "audio"})
+
+
+def _is_audio_payload_key(key: str) -> bool:
+    return key in _AUDIO_PAYLOAD_KEYS or key.startswith("audio.")
+
+
+def _has_tensor_value(value: Any) -> bool:
+    if isinstance(value, torch.Tensor):
+        return True
+    if isinstance(value, dict):
+        return any(_has_tensor_value(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_tensor_value(item) for item in value)
+    return False
+
+
+def _clone_pooler_value(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.clone()
+    if isinstance(value, dict):
+        return {k: _clone_pooler_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_pooler_value(item) for item in value]
+    return value
+
+
 def _filter_aligned_pooler_lists(
-    payload: dict[str, Any], expected: int, *, sparse: bool, prefix: str = ""
+    payload: dict[str, Any],
+    expected: int,
+    *,
+    sparse: bool,
+    owned_snapshot: bool = False,
+    prefix: str = "",
 ) -> dict[str, Any]:
     """Strip routing metadata and validate batch lists before indexing any row."""
     filtered = {}
@@ -1166,13 +1198,25 @@ def _filter_aligned_pooler_lists(
         if field in _SPARSE_AUDIO_PROTOCOL_KEYS:
             continue
         if isinstance(value, dict) and value:
-            value = _filter_aligned_pooler_lists(value, expected, sparse=sparse, prefix=f"{field}.")
+            value = _filter_aligned_pooler_lists(
+                value,
+                expected,
+                sparse=sparse,
+                owned_snapshot=owned_snapshot,
+                prefix=f"{field}.",
+            )
             if not value:
                 continue
         elif isinstance(value, list) and len(value) != expected:
             if not sparse and len(value) == 1 and field in SHARED_SINGLETON_PAYLOAD_KEYS:
-                # Repeat references only. The slicer still owns each request's tensor.
-                value = value * expected
+                item = value[0]
+                if owned_snapshot:
+                    # owned_snapshot skips per-request cloning in _slice_pooler_value,
+                    # so materialize independent copies for the extra batch slots here.
+                    value = [item, *(_clone_pooler_value(item) for _ in range(expected - 1))]
+                else:
+                    # Repeat references only; _slice_pooler_value clones per request.
+                    value = value * expected
             else:
                 logger.error(
                     "Multimodal payload list misaligned for key %s: expected %d entries%s, "
@@ -1206,7 +1250,15 @@ def _iter_pooler_payloads(
     if not expected or not num_reqs:
         yield from (None for _ in range(num_reqs))
         return
-    fields = _filter_aligned_pooler_lists(mm_outputs, expected, sparse=sparse_index is not None)
+    suppress_hidden_audio_fallback = engine_output_type == "audio" and (
+        sparse_index is not None or any(_is_audio_payload_key(key) for key in mm_outputs)
+    )
+    fields = _filter_aligned_pooler_lists(
+        mm_outputs,
+        expected,
+        sparse=sparse_index is not None,
+        owned_snapshot=owned_snapshot,
+    )
     for i in range(num_reqs):
         # Sparse indices enumerate the full declaration, including IDs outside
         # this batch. Token spans are always indexed by the scheduled row.
@@ -1222,6 +1274,7 @@ def _iter_pooler_payloads(
         payload: dict[str, Any] = {}
         if hidden_cpu is not None:
             payload["hidden"] = hidden_cpu[start:end].clone()
+        has_audio_payload = False
         for key, value in fields.items():
             sliced = _slice_pooler_value(
                 value,
@@ -1232,12 +1285,14 @@ def _iter_pooler_payloads(
                 padded_total_tokens=padded_total_tokens,
                 owned_snapshot=owned_snapshot,
             )
-            if sparse_index is not None and key in ("model_outputs", "audio") and sliced is None:
-                continue
+            if suppress_hidden_audio_fallback and _is_audio_payload_key(key):
+                if not _has_tensor_value(sliced):
+                    continue
+                has_audio_payload = True
             payload[key] = sliced
-        if sparse_index is not None and "model_outputs" not in payload and "audio" not in payload:
-            # The wire conversion drops None and remaps a remaining hidden
-            # tensor to audio. Keep independent metadata such as sample rate.
+        if suppress_hidden_audio_fallback and not has_audio_payload:
+            # The wire conversion drops None/non-tensors and remaps a remaining
+            # hidden tensor to audio. Keep independent metadata such as sample rate.
             payload.pop("hidden", None)
         yield flatten_payload(payload)
 

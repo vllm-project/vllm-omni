@@ -1425,6 +1425,35 @@ def test_pooler_singleton_request_list_does_not_broadcast_unregistered_key(async
     assert len(matching) == 1
 
 
+@pytest.mark.cpu
+def test_pooler_shared_singleton_keys_own_distinct_tensors_under_owned_snapshot() -> None:
+    """Expanding SHARED_SINGLETON_PAYLOAD_KEYS under owned_snapshot must not alias tensors across requests."""
+    tts_bos = torch.full((1, 1, 2), 3.0)
+    tts_eos = torch.full((1, 1, 2), 4.0)
+    tts_pad = torch.full((1, 1, 2), 5.0)
+    mm = {"embed": {"tts_bos": [tts_bos], "tts_eos": [tts_eos], "tts_pad": [tts_pad]}}
+
+    payloads = OmniARModelRunner._build_pooler_output_from_cpu(
+        None,
+        mm,
+        np.array([0, 1, 2]),
+        np.array([1, 1]),
+        2,
+        req_ids=["r0", "r1"],
+        engine_output_type="latent",
+        owned_snapshot=True,
+    )
+
+    assert len(payloads) == 2
+    for key, original in (("embed.tts_bos", tts_bos), ("embed.tts_eos", tts_eos), ("embed.tts_pad", tts_pad)):
+        expected = original.clone()
+        torch.testing.assert_close(payloads[0][key], expected)
+        torch.testing.assert_close(payloads[1][key], expected)
+        assert payloads[0][key].data_ptr() != payloads[1][key].data_ptr()
+        payloads[0][key].fill_(99.0)
+        torch.testing.assert_close(payloads[1][key], expected)
+
+
 @pytest.mark.parametrize("async_chunk", [False, True])
 @pytest.mark.parametrize(
     "bad_outputs",
@@ -1688,6 +1717,85 @@ def test_sparse_audio_mismatch_omits_hidden_fallback_on_full_payload_path(bad_ou
         assert "audio" not in parsed.tensors
         torch.testing.assert_close(parsed.tensors["sr"], sr)
     assert len([record for record in caplog.records if "model_outputs" in record.getMessage()]) == 1
+
+
+@pytest.mark.cpu
+def test_dense_audio_missing_or_misaligned_waveform_omits_hidden_fallback(caplog) -> None:
+    """Dense audio stages must also drop hidden when declared audio fields are misaligned or None."""
+    from vllm_omni.outputs.mm_outputs import MultimodalPayload
+
+    hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    wav0 = torch.full((4,), 1.5)
+    sr = torch.tensor(24000, dtype=torch.int32)
+    q_loc = np.array([0, 1, 2])
+    counts = np.array([1, 1])
+
+    # Case 1: misaligned dense model_outputs list drops field and suppresses hidden fallback.
+    with caplog.at_level("ERROR", logger="vllm_omni.worker.omni_ar_model_runner"):
+        misaligned = OmniARModelRunner._build_pooler_output_from_cpu(
+            hidden,
+            {"model_outputs": [wav0], "sr": sr},
+            q_loc,
+            counts,
+            2,
+            req_ids=["r0", "r1"],
+            engine_output_type="audio",
+        )
+    for payload in misaligned:
+        assert "model_outputs" not in payload
+        assert "hidden" not in payload
+        torch.testing.assert_close(payload["sr"], sr)
+        parsed = MultimodalPayload.from_raw(payload, "audio")
+        assert parsed is not None and "audio" not in parsed.tensors
+    assert len([record for record in caplog.records if "model_outputs" in record.getMessage()]) == 1
+
+    # Case 2: aligned dense list with explicit None drops hidden only for the silent request.
+    explicit_none = OmniARModelRunner._build_pooler_output_from_cpu(
+        hidden,
+        {"model_outputs": [wav0, None], "sr": [sr, sr]},
+        q_loc,
+        counts,
+        2,
+        req_ids=["r0", "r1"],
+        engine_output_type="audio",
+    )
+    torch.testing.assert_close(explicit_none[0]["model_outputs"], wav0)
+    assert "hidden" in explicit_none[0]
+    assert "model_outputs" not in explicit_none[1]
+    assert "hidden" not in explicit_none[1]
+    torch.testing.assert_close(explicit_none[1]["sr"], sr)
+    parsed_silent = MultimodalPayload.from_raw(explicit_none[1], "audio")
+    assert parsed_silent is not None and "audio" not in parsed_silent.tensors
+
+    # Case 3: nested audio dict whose per-request waveform is None also suppresses hidden fallback.
+    nested_none = OmniARModelRunner._build_pooler_output_from_cpu(
+        hidden,
+        {"audio": {"waveform": [wav0, None]}, "sr": [sr, sr]},
+        q_loc,
+        counts,
+        2,
+        req_ids=["r0", "r1"],
+        engine_output_type="audio",
+    )
+    torch.testing.assert_close(nested_none[0]["audio"]["waveform"], wav0)
+    assert "audio" not in nested_none[1]
+    assert "hidden" not in nested_none[1]
+    torch.testing.assert_close(nested_none[1]["sr"], sr)
+
+    # Case 4: flat audio.* key whose per-request entry is None also suppresses hidden fallback.
+    flat_none = OmniARModelRunner._build_pooler_output_from_cpu(
+        hidden,
+        {"audio.waveform": [wav0, None], "sr": [sr, sr]},
+        q_loc,
+        counts,
+        2,
+        req_ids=["r0", "r1"],
+        engine_output_type="audio",
+    )
+    torch.testing.assert_close(flat_none[0]["audio.waveform"], wav0)
+    assert "audio.waveform" not in flat_none[1]
+    assert "hidden" not in flat_none[1]
+    torch.testing.assert_close(flat_none[1]["sr"], sr)
 
 
 @pytest.mark.cpu

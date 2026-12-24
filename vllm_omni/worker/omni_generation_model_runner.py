@@ -109,10 +109,11 @@ def _materialize_generation_value(
         return out
     if isinstance(value, list):
         # Top-level lists and nested tensor lists (e.g. variable-length
-        # waveforms) carry one item per request. Nested scalar/empty lists
-        # remain payload metadata.
+        # waveforms) carry one item per request. Nested scalar, empty, or
+        # all-None lists remain payload metadata.
         per_request = top_level or (
-            bool(value) and all(item is None or isinstance(item, torch.Tensor) for item in value)
+            any(isinstance(item, torch.Tensor) for item in value)
+            and all(item is None or isinstance(item, torch.Tensor) for item in value)
         )
         if per_request and num_reqs > 0:
             if len(value) == num_reqs:
@@ -260,8 +261,8 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
     """Non-autoregressive generation runner (e.g. Code2Wav).
 
     Overrides ``execute_model`` to skip the tensor-only assertion and
-    ``sample_tokens`` to construct ``pooler_output`` from multimodal
-    model outputs without performing token sampling.
+    ``sample_tokens`` to publish multimodal outputs through
+    ``multimodal_outputs`` without performing token sampling.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
