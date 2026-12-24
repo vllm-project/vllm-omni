@@ -72,10 +72,12 @@ class InlineStageDiffusionClient(StageClientBase):
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inline-diffusion")
 
         self._output_queue: asyncio.Queue[OmniRequestOutput] = asyncio.Queue()
-        self._tasks: dict[str, asyncio.Task] = {}
+        self._tasks: dict[str, set[asyncio.Task]] = {}
+        self._started_tasks: set[asyncio.Task] = set()
         self._engine_dead = False
         self._shutting_down = False
         self._shutdown_complete = False
+        self._executor_stopped = False
         self._shutdown_lock = threading.Lock()
 
         self._engine.executor.register_failure_callback(self._mark_engine_dead)
@@ -124,27 +126,42 @@ class InlineStageDiffusionClient(StageClientBase):
             self.replica_id,
             request_id,
         )
-        task = asyncio.create_task(
-            self._dispatch_request(
-                request_id,
-                prompt,
-                sampling_params,
-                kv_sender_info,
-                kv_transfer_params=kv_transfer_params,
-                payload_sender_info=payload_sender_info,
-            )
+        dispatch = self._dispatch_request(
+            request_id,
+            prompt,
+            sampling_params,
+            kv_sender_info,
+            kv_transfer_params=kv_transfer_params,
+            payload_sender_info=payload_sender_info,
         )
-        self._tasks[request_id] = task
+        try:
+            task = asyncio.create_task(dispatch)
+        except BaseException:
+            dispatch.close()
+            raise
+        self._tasks.setdefault(request_id, set()).add(task)
+        task.add_done_callback(partial(self._retire_dispatch, request_id, task))
+
+    def _retire_dispatch(self, request_id: str, task: asyncio.Task, _done: asyncio.Task | None = None) -> None:
+        self._started_tasks.discard(task)
+        group = self._tasks.get(request_id)
+        if group is not None:
+            group.discard(task)
+            if not group:
+                del self._tasks[request_id]
 
     async def _dispatch_request(
         self,
         request_id: str,
         prompt: Any,
         sampling_params: OmniDiffusionSamplingParams,
-        kv_sender_info: dict[str, Any] | None = None,
+        kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
     ) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        self._started_tasks.add(task)
         try:
             request = OmniDiffusionRequest(
                 prompt=prompt,
@@ -201,7 +218,7 @@ class InlineStageDiffusionClient(StageClientBase):
             error_output.metrics.update(diffusion_exception_metrics(e))
             self._output_queue.put_nowait(error_output)
         finally:
-            self._tasks.pop(request_id, None)
+            self._retire_dispatch(request_id, task)
 
     def get_diffusion_output_nowait(self) -> OmniRequestOutput | None:
         try:
@@ -245,6 +262,13 @@ class InlineStageDiffusionClient(StageClientBase):
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
         for rid in request_ids:
+            group = self._tasks.get(rid)
+            if group:
+                for task in group:
+                    if task not in self._started_tasks:
+                        task.cancel()
+                if not any(task in self._started_tasks for task in group):
+                    continue
             # Keep the consumer alive until the engine emits its terminal
             # abort output. That path carries the refreshed scheduler gauge.
             self._engine.abort(rid)
@@ -377,19 +401,21 @@ class InlineStageDiffusionClient(StageClientBase):
             self._shutting_down = True
 
             # Cancel all pending tasks
-            for task in self._tasks.values():
-                task.cancel()
+            for group in self._tasks.values():
+                for task in group:
+                    task.cancel()
 
             try:
                 # Stop the engine first so any control RPC running in the thread
                 # pool can observe shutdown instead of keeping stage teardown
                 # blocked while the executor waits for that RPC.
                 self._engine.close()
-            except Exception:
-                pass
+            finally:
+                if not self._executor_stopped:
+                    try:
+                        self._executor.shutdown(wait=True, cancel_futures=True)
+                    except Exception:
+                        logger.exception("Inline diffusion thread pool shutdown encountered an error")
+                    self._executor_stopped = True
 
-            try:
-                self._executor.shutdown(wait=True, cancel_futures=True)
-            except Exception:
-                pass
-            self._shutdown_complete = True
+            self._shutdown_complete = self._engine.shutdown_complete

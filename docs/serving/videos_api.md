@@ -578,13 +578,56 @@ curl -s http://localhost:8091/v1/videos \
   longer than the source clip. Use the source clip's canvas; a different `size`
   is rejected, since latents cannot change size.
 - The source must be a completed job of this server. `/v1/videos/sync` can
-  continue such a job, but its own output is not addressable. With
-  `num_outputs_per_prompt > 1`, the first output is the one a later request
-  continues. A chain may span up to 300 seconds of global timeline.
+  continue such a job, but its own output is neither addressable nor cached.
+  With `num_outputs_per_prompt > 1`, the first output is the one a later
+  request continues. A chain may span up to 300 seconds of global timeline.
 - Latents live in each DiT worker process, in an LRU of 16 clips; serve with
   `--additional-config '{"latent_cache_clips": N}'` to change it (`0` disables
   it). They are lost on restart and not shared across data-parallel replicas.
   A missing or evicted source returns 400; regenerate it or start a new chain.
+- To keep sources across evictions and restarts, set an absolute
+  `latent_cache_dir` in `--additional-config`. Rank 0 writes each cached clip to
+  `<dir>/<job id>.pt`, and every DiT rank reloads a clip it no longer holds
+  from there. While a `POST /v1/videos` job runs, the API server keeps
+  `<dir>/<job id>.pending`, and a completed job is marked with
+  `<dir>/<job id>.done` instead. Rank 0 keeps a `.pt` only while one of the two
+  exists, so a job that fails, is cancelled or is deleted leaves no `.pt`, even
+  when rank 0 finishes writing it later. `DELETE` removes the `.pt` and its
+  marker; if a file cannot be removed it returns 500, and repeating the
+  `DELETE` finishes the removal. If storage expiration cannot remove them,
+  the job stays `failed` until a `DELETE` does. For an id the server no
+  longer holds, such as one from before a restart, it removes them only when
+  `<id>.done` exists and returns 404 otherwise. An id is accepted as
+  `continue_from` only while both files exist, before and after a restart.
+  The API server and every DiT rank must see the same directory. When storage
+  expiration (`VLLM_OMNI_SERVER_STORAGE__FILE_TTL`) deletes a video, both files
+  go with it. The server refuses to start with `latent_cache_dir` under
+  rank-local data parallelism (`data_parallel_size > 1` with
+  `hsdp_data_parallel` or an allgather layerwise offload), where each DP rank
+  runs its own request.
+- The API server bounds `latent_cache_dir` with three `--additional-config`
+  keys, in seconds:
+    - `latent_cache_ttl` (default `86400`): a completed clip is removed this
+      long after its last use, which is its completion or the last request that
+      named it as `continue_from` (accepting such a request touches
+      `<id>.done`). An expired id is refused as `continue_from` with 400 (`...
+      is unknown, expired or has not completed.`) from its deadline on; the
+      video itself stays until `DELETE` or storage expiration. `0` or `null`
+      keeps completed clips until they are deleted.
+    - `latent_cache_sweep_interval` (default `300`): how often the API server
+      removes expired clips and orphans. It also sweeps once at startup.
+    - `latent_cache_orphan_age` (default `3600`): a `.pending`, a `.pt` without
+      `.done`, a `.done` without `.pt` or a temporary `.<id>.pt.<pid>.tmp` older
+      than this is removed, such as the files of a job whose server was killed.
+      Set it above the longest job, since another API server may share the
+      directory. The files of a `POST /v1/videos` job this server holds as
+      queued or in progress, and the clip such a job continues from, are never
+      removed.
+
+  A sweep removes a clip's files in the order `DELETE` uses, so a file it
+  cannot remove is retried by the next sweep. The server refuses to start when
+  a key is not a positive number of seconds (`latent_cache_ttl` also takes `0`
+  or `null`).
 
 ### MiniMax H3 Early-Only Video Conditioning (`keep_steps`)
 
@@ -608,8 +651,8 @@ curl -s http://localhost:8091/v1/videos/sync \
   -F "fps=24" \
   -F "num_inference_steps=20" \
   -F 'extra_params={"task":"ref2va","duration":5.17,"keep_steps":5}' \
-  -F "input_references=@structure.mp4;type=video/mp4" \
   -F "input_references=@appearance.png;type=image/png" \
+  -F "input_references=@structure.mp4;type=video/mp4" \
   -o keep_steps.mp4
 ```
 
@@ -624,18 +667,20 @@ curl -s http://localhost:8091/v1/videos/sync \
   full-presentation encoder pass (an interface choice for serving;
   CodeVideoModel's reference implementation permits 0). Checkpoints with a
   pinned distilled sigma schedule (including FastH3) are rejected as well.
-- Interleaving images and videos in the upload list does not change the
-  internal type-grouped order: the server splits `input_references` by media
-  kind and the encoder packs all image references before the video reference.
-  References of the same kind keep their upload order, which is what
-  `Picture 1`/`Video 1` in the prompt refer to.
-- Measured on Atlas 800I A2 (910B3, TP4), a 20-step Ref2VA request with one
-  image and one proxy video finished in 981.9 s instead of 1176.4 s (-16.5%)
+- References are packed in their upload order: the encoder keeps the order of
+  the `input_references` list across images and videos, and within one kind
+  that order is what `Picture 1`/`Video 1` in the prompt refer to. The switch
+  locates the image rows by kind, so the layout after the switch is the same
+  image-only layout for either order.
+- Measured on Atlas 800I A2 (910B3, TP4) with the image packed ahead of the
+  video, a 20-step Ref2VA request with one image and one proxy video finished
+  in 981.9 s instead of 1176.4 s (-16.5%)
   with an identical per-card memory profile; per-step time drops ≈24% after
   the switch.
-- `keep_steps=5` is the validated value for 20-step Ref2VA. Smaller values
-  still follow the macro timeline but can lose fine contact details: at
-  `keep_steps=3` the same benchmark kept the walk → stop → sit → groom
+- `keep_steps=5` is the value validated for 20-step Ref2VA with the image
+  packed ahead of the video; a video-first order has not been re-validated.
+  Smaller values still follow the macro timeline but can lose fine contact
+  details: at `keep_steps=3` the same benchmark kept the walk → stop → sit → groom
   structure yet misplaced the tongue during the paw-lick close-up. The two
   measured points (keep_steps=3 and keep_steps=5) differ by only 4.3% in
   engine time, so there is little reason to go below 5.

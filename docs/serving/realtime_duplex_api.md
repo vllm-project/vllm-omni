@@ -2102,6 +2102,17 @@ additionally carries `"server_event_seq": <int>` (omitted below for brevity).
 }
 ```
 
+For PCM16 output, set `session.audio.output.format.rate` to an integer
+from 8,000 to 192,000 Hz. For example, use
+`{"type": "audio/pcm", "rate": 16000}` as the format for 16 kHz audio.
+If both fields are present, `format.rate` takes precedence over
+`audio.output.sample_rate_hz`. Both `session.updated` and `session.resumed`
+report the effective rate.
+
+G.711 (`g711_ulaw` or `g711_alaw`) uses 8,000 Hz. Omit the output rate or
+set it to `8000`. An invalid rate, including one inherited when switching
+to PCM16, returns `bad_event` and leaves the previous session settings intact.
+
 `S→C session.created`
 
 ```json

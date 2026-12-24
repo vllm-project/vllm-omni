@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Chatterbox as one registered architecture with two stages.
+"""Chatterbox Original as one registered architecture with two stages.
 
 The pipeline names this class for every stage; ``model_stage`` picks the
 stage class it wraps. What vLLM inspects on the registered class itself
@@ -28,19 +28,17 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_omni.model_executor.models.chatterbox.chatterbox_original_t3 import ChatterboxOriginalT3
 from vllm_omni.model_executor.models.chatterbox.chatterbox_s3gen import ChatterboxS3Gen
-from vllm_omni.model_executor.models.chatterbox.chatterbox_t3 import ChatterboxT3ForConditionalGeneration
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 
 # Deploy ``model_stage`` to the class that runs it.
 STAGES: dict[str, type[nn.Module]] = {
     "chatterbox_original_t3": ChatterboxOriginalT3,
-    "chatterbox_t3": ChatterboxT3ForConditionalGeneration,
     "chatterbox_s3gen": ChatterboxS3Gen,
 }
 
 
 class ChatterboxForConditionalGeneration(nn.Module):
-    """Stage 0 (``chatterbox_t3`` or ``chatterbox_original_t3``) or stage 1 (``chatterbox_s3gen``)."""
+    """Stage 0 (``chatterbox_original_t3``) or stage 1 (``chatterbox_s3gen``)."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
