@@ -161,7 +161,7 @@ def test_mixed_decoder_stacking_and_fp8_execution(
             "BlockWiseTorchFP8ScaledMMLinearKernel",
         ]
         with pytest.MonkeyPatch.context() as mp:
+            mp.setitem(vllm_envs.__dict__, "VLLM_DISABLED_KERNELS", disabled_block_kernels)
             mp.setenv("VLLM_DISABLED_KERNELS", ",".join(disabled_block_kernels))
-            mp.setattr(vllm_envs, "VLLM_DISABLED_KERNELS", disabled_block_kernels, raising=False)
             with pytest.raises(ValueError, match="no supported block-FP8 kernel is available"):
                 build_decoder(config, device, fp8_checkpoint=path)
