@@ -38,8 +38,6 @@ class CUDAEncoderGraphRunner:
         ):
             return False
 
-        current = tuple(self.encoder.parameters())
-        return len(current) == len(self.param_ptrs) and all(
-            old is new and new.data_ptr() == ptr
-            for old, new, ptr in zip(self.params, current, self.param_ptrs, strict=True)
-        )
+        if not self.param_ptrs or len(self.params) != len(self.param_ptrs):
+            return False
+        return all(p.data_ptr() == ptr for p, ptr in zip(self.params, self.param_ptrs, strict=True))

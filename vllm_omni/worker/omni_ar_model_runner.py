@@ -1349,7 +1349,9 @@ def _slice_pooler_value(
         req_index = None
     if isinstance(value, torch.Tensor):
         if req_index is not None and value.ndim and value.shape[0] in (total_tokens, padded_total_tokens):
-            sliced = value[start:end].contiguous()
+            sliced = value[start:end]
+            if not sliced.is_contiguous():
+                sliced = sliced.contiguous()
             return owned_tensors.claim(sliced) if owned_tensors is not None else sliced
         if owned_snapshot and req_index is None:
             return owned_tensors.claim(value) if owned_tensors is not None else value
