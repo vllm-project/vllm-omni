@@ -294,7 +294,11 @@ class Client:
     def __init__(self, loop: ClosedLoop, session_id: str, first_input: int) -> None:
         self.loop = loop
         self.session_id = session_id
-        self.buffer = DuplexOutputBuffer(max_bytes=64 * 1024 * 1024, max_events=4096)
+        limits = loop.orchestrator.session_manager.runtime_config
+        self.buffer = DuplexOutputBuffer(
+            max_bytes=limits.max_pending_output_bytes_per_session,
+            max_events=limits.max_pending_output_events_per_session,
+        )
         self.events: list[dict] = []
         self.first_input = first_input
         self.samples = first_input

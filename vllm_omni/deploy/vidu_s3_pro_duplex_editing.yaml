@@ -3,6 +3,7 @@ session_mode: duplex
 duplex_session:
   max_sessions: 1
   max_pending_output_bytes_per_session: 16777216
+  max_pending_output_events_per_session: 1536
   warmup_frames: -1
 
 async_chunk: false

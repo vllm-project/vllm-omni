@@ -816,6 +816,10 @@ this way opens as soon as one new camera frame arrives.
   `input_backpressure`, wait for output before resending the rejected input.
   Avatar drains accepted speech on close even if a unit acknowledgement
   timed out. A stalled stage remains subject to the no-progress timeout.
+- The Mini and Pro Editing presets allow 1,536 pending output events per session.
+  Cancelling can release one acknowledgement per outstanding append at once.
+  Keep unacknowledged appends well below this limit to leave room for other
+  events and avoid closing the session with `output_backpressure`.
 - With 64 controls awaiting stage acknowledgement, the session rejects
   prompt changes, reference updates and KV resets with `input_backpressure`.
   Retry after the stage resumes processing. The rejected change is not applied.

@@ -21,6 +21,8 @@ import numpy as np
 import pytest
 
 from tests.engine.vidu_s3_closed_loop import UNIT_SAMPLES, UNUSABLE, Client, ClosedLoop, StageClient, broken_png, png
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.stage_config import load_deploy_config
 from vllm_omni.engine.duplex import commands, diffusion_stream
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -609,6 +611,31 @@ async def test_a_failed_avatar_prompt_can_be_sent_again(tmp_path, monkeypatch, c
         "prompt.failed",
         "prompt.applied",
     ]
+    await loop.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["mini", "pro"])
+async def test_editing_cancel_acknowledges_backlog_and_restarts(tmp_path, monkeypatch, variant) -> None:
+    loop = ClosedLoop(tmp_path, monkeypatch, "editing")
+    path = get_deploy_config_path(f"vidu_s3_{variant}_duplex_editing.yaml")
+    loop.orchestrator.session_manager.runtime_config = load_deploy_config(path).duplex_session
+    client = await loop.open()
+    await client.camera(1)
+    await loop.run()
+    await client.collect()
+    for _ in range(520 * 2):
+        await client.camera(2)
+    await loop.settle()
+    await client.cancel()
+    await loop.settle()
+    await client.collect()
+    assert client.alive and not client.error_codes
+    assert_one_acknowledgement_per_input(client)
+    await client.camera(1)
+    await loop.run()
+    await client.collect()
+    assert [delta["video"]["frame_start"] for delta in client.deltas] == [0, 0]
     await loop.shutdown()
 
 
