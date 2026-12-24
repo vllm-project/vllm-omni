@@ -26,7 +26,7 @@
     description: semantic
       ? 'Pause to send your turn; speak again to interrupt. Complete turns wait about 1.2 s before the semantic check; incomplete turns may wait up to 4 s. Between utterances the camera still submits, so the model can speak first (same vision-follow as PTT, video-only so it does not fight VAD). Requires Silero and the pre-downloaded Smart Turn artifact.'
       : vad
-      ? 'Speak, then pause about 500 ms to send. Keep talking to interrupt the reply. Between utterances the camera still submits, so the model can speak first (same vision-follow as PTT, video-only so it does not fight Silero). Requires Silero server VAD on the backend.'
+      ? 'Starting a session streams microphone audio and camera frames. Pause for about 500 ms to send a turn. Speak again to interrupt. The model can also respond to the camera between turns. For push-to-talk, relaunch the UI with --manual.'
       : 'Hold to talk, release to send. Camera stays on whether you speak or not. Holding the button stops local playback.',
     waiting: vad ? 'Waiting for you' : 'Ready',
     camera: true,
@@ -88,6 +88,7 @@
     url(config, location) {
       const url = profiles.url(config, location);
       url.searchParams.set('duplex', '1');
+      if (vad) url.searchParams.set('autostart', '0');
       url.searchParams.set('model', config.model || 'aurateam/AURA');
       return url.toString();
     },
@@ -99,6 +100,7 @@
         extra_body: { auto_response: !vad },
       };
       if (vad) {
+        if (config.model) session.model = config.model;
         session.audio = {
           input: {
             format: { type: 'audio/pcm', rate: 16000 },
@@ -217,8 +219,8 @@
         };
       }
       const action = profiles.event(event);
-      if (action.kind === 'error' && action.code === 'server_vad_initialization_failed') {
-        action.message = 'Server VAD could not load Silero. Set duplex_session.server_vad_model_path and restart vllm serve.';
+      if (action.kind === 'error' && action.code === 'server_vad_unavailable') {
+        action.message = 'Server VAD could not load Silero. Set duplex_session.server_vad_model_path and restart vllm serve, or relaunch this UI with --manual for push-to-talk.';
       } else if (action.kind === 'error' && action.code === 'semantic_vad_unavailable') {
         return {
           ...action,

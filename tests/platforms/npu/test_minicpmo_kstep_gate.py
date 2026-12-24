@@ -15,7 +15,7 @@ from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from tests.helpers.mark import hardware_marks
 from vllm_omni.platforms.npu.models import minicpmo_runner, minicpmo_talker_fused_batch, minicpmo_talker_fused_decode
 from vllm_omni.platforms.npu.models.minicpmo_runner import MiniCPMONPUARModelRunner
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
