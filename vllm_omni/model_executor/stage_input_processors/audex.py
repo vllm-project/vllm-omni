@@ -227,6 +227,8 @@ def thinker2code2wav_async_chunk(
         # Empty 2-D codes stay on the payload channel; serving no-audio guard
         # fails the request.
         state["terminal_sent"] = True
+        if getattr(request, "aborted", False):
+            return None
         logger.error(
             "Audex thinker produced no codec tokens for request %s; sending empty terminal payload",
             request_id,
@@ -256,9 +258,6 @@ def thinker2code2wav_async_chunk(
         codes=CodesStruct(audio=torch.tensor(emit, dtype=torch.long).reshape(-1, 1)),
         meta=MetaStruct(
             finished=finished_flag,
-            # The chunk adapter strips ``meta.finished`` before it reaches the
-            # stage-1 model; ``stream_finished`` survives and is what
-            # AudexCode2Wav uses to trigger the lookahead flush.
             stream_finished=finished_flag,
             req_id=[request_id],
         ),

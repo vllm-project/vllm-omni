@@ -35,7 +35,7 @@ disables audio output), `first_frame_decoder.py` (talker first-audio path),
 - Talker first-frame and fused MTP fast paths require Talker prefix caching
   off, independently of Thinker caching. Eligibility lives in
   `vllm_omni/model_executor/models/common/talker_first_audio.py` and
-  `vllm_omni/worker_v2/model_states/mtp_model_state.py`.
+  `vllm_omni/worker/model_states/mtp_model_state.py`.
 - `moe_backend: triton` on thinker and talker.
 - CUDA forces `custom_ops: ["+rotary_embedding"]` on the thinker; fused MRoPE
   changed audio output.
