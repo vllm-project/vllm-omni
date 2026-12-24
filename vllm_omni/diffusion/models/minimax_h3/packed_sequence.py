@@ -545,7 +545,12 @@ def minimax_h3_packed_sequence_ref2va_blocks(
     # the denoise branch and consumed by every attention layer without a
     # device-to-host synchronization.
     video_spans: list[dict[str, object]] = []
+    image_spans = []
     for item in block_slices:
+        if item["kind"] == "image":
+            visual_sl = item["visual_sl"]
+            assert isinstance(visual_sl, slice)
+            image_spans.append((visual_sl.start, int(item["latent_h"]) // _PATCH_H, int(item["latent_w"]) // _PATCH_W))
         if item["kind"] in ("video", "video_audio", "latent_guide"):
             visual_sl = item["visual_sl"]
             assert isinstance(visual_sl, slice)
@@ -737,6 +742,7 @@ def minimax_h3_packed_sequence_ref2va_blocks(
         "latent_grid": torch.tensor([latent_t, ph, pw], dtype=torch.int64),
         "video_row_start": torch.tensor(video_sl.start, dtype=torch.int64),
         "video_spans": tuple(video_spans),
+        "image_spans": tuple(image_spans),
         "vsa_prefix_segments": prefix_segments,
     }
 

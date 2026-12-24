@@ -325,6 +325,7 @@ class VideoTokenLayout:
     used_len: int | None = None
     video_spans: tuple[VideoTokenSpan, ...] = ()
     pre_rearranged: bool = False
+    image_spans: tuple[tuple[int, int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

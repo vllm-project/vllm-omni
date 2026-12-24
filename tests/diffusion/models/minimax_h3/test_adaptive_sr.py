@@ -206,3 +206,60 @@ def test_pika_paired_preview():
             sigma = schedule[i + 1]
             assert torch.equal(out, (1 - sigma) * torch.ones_like(noise) + sigma * noise)
     assert all(torch.all(x == 1) for x in steps[-1])
+
+
+@pytest.mark.parametrize("ratio", [0.0, 0.9])
+def test_pika_reference_images(monkeypatch, ratio):
+    import sys
+
+    mindiesd = SimpleNamespace(sparse_attention=None)
+    monkeypatch.setitem(sys.modules, "mindiesd", mindiesd)
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
+    from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionImpl
+    from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
+        _compact_reference_video_layout,
+        _reference_kv_video_layout,
+    )
+    from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
+
+    packed = minimax_h3_packed_sequence_ref2va_blocks(
+        text_len=466,
+        latent_t=37,
+        latent_h=24,
+        latent_w=42,
+        audio_t=207,
+        ref_blocks=[dict(kind="image", latent_h=18, latent_w=30), dict(kind="image", latent_h=16, latent_w=38)],
+    )
+    branch = MiniMaxH3DenoiseBranch(
+        packed=packed, text_embeddings=torch.zeros(466, 4), token_tags=packed["token_tags"], device=torch.device("cpu")
+    )
+    layout = branch.static_kwargs["video_token_layout"]
+    assert layout.image_spans == ((466, 9, 15), (601, 8, 19))
+    pos = branch.img_pos[~branch.update_mask]
+    compact = _compact_reference_video_layout(layout, pos, layout.used_len - pos.numel())
+    kv = _reference_kv_video_layout(layout, pos, compact)
+    assert kv.image_spans == ((0, 9, 15), (135, 8, 19))
+    calls = []
+
+    def sparse(q, k, v, *, video_spans, **kwargs):
+        calls.append(kwargs)
+        return q
+
+    monkeypatch.setattr(mindiesd, "sparse_attention", sparse)
+    impl = RainFusionAttentionImpl(
+        num_heads=1,
+        head_size=128,
+        softmax_scale=128**-0.5,
+        prefix="blocks.0.attn",
+        qkv_layout="BSND",
+        backend_kwargs={"sparsity": 0.8, "image_sparsity": ratio},
+    )
+    for geom in [layout, kv]:
+        x = torch.zeros(1, geom.used_len, 1, 1)
+        impl.forward_npu(x, x, x, AttentionMetadata(extra={"max_seqlen_q": geom.used_len}, video_layout=geom))
+        if ratio:
+            assert calls[-1]["image_sparsity"] == ratio
+            assert calls[-1]["image_spans"] == [{"start": s, "latent_shape": [h, w]} for s, h, w in geom.image_spans]
+        else:
+            assert "image_spans" not in calls[-1]

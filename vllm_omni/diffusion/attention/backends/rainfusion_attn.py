@@ -111,6 +111,11 @@ class RainFusionConfig:
     bsa_backend: str | None = None
     parallel: MindIEParallelConfig | None = None
     skip_layers: frozenset[int] = frozenset()
+    image_sparsity: float = 0.0
+
+    def __post_init__(self):
+        if not 0 <= self.image_sparsity <= 1:
+            raise ValueError("image_sparsity must be in [0, 1]")
 
     @classmethod
     def from_backend_kwargs(cls, backend_kwargs: dict | None) -> RainFusionConfig:
@@ -125,6 +130,7 @@ class RainFusionConfig:
             backend = resolve_mindie_sparse_backend(sparse_type, precision, backend)
         return cls(
             sparsity=float(bk.get("sparsity", 0.0)),
+            image_sparsity=float(bk.get("image_sparsity", 0.0)),
             start_step=int(bk.get("start_step", 0)),
             end_step=int(bk.get("end_step", 0)),
             precision=precision,
@@ -307,6 +313,7 @@ class RainFusionAttentionImpl(AttentionImpl):
                     kv_layout = replace(
                         layout,
                         used_len=used_kv,
+                        image_spans=tuple((start + reference_rows, h, w) for start, h, w in layout.image_spans),
                         video_spans=tuple(
                             replace(span, start=span.start + reference_rows) for span in layout.video_spans
                         ),
@@ -321,7 +328,7 @@ class RainFusionAttentionImpl(AttentionImpl):
                 )
                 plan = self._resolve_plan(sparse_metadata)
                 if plan is not None:
-                    if self._can_use_hybrid(query, attn_metadata):
+                    if not self.rainfusion.image_sparsity and self._can_use_hybrid(query, attn_metadata):
                         q_spans = tuple((span.start, tuple(span.latent_grid)) for span in layout.video_spans)
                         return self._forward_hybrid_npu(
                             query, key, value, attn_metadata, plan, reference_rows, q_spans=q_spans
@@ -711,6 +718,12 @@ class RainFusionAttentionImpl(AttentionImpl):
         if common_kwargs["sparse_type"] == "rf_v3" and self.rainfusion.bsa_backend is not None:
             common_kwargs["bsa_backend"] = self.rainfusion.bsa_backend
         if plan.video_spans is not None:
+            layout = attn_metadata.video_layout if attn_metadata is not None else None
+            if self.rainfusion.image_sparsity and layout and layout.image_spans:
+                common_kwargs.update(
+                    image_spans=[{"start": start, "latent_shape": [h, w]} for start, h, w in layout.image_spans],
+                    image_sparsity=self.rainfusion.image_sparsity,
+                )
             out = sparse_attention(
                 q,
                 k,

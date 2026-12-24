@@ -178,6 +178,7 @@ class MiniMaxH3DenoiseBranch:
             self.static_kwargs["video_token_layout"] = VideoTokenLayout(
                 used_len=int(cu[1]),
                 video_spans=spans,
+                image_spans=packed.get("image_spans", ()),
             )
             # FastH3-specific prefix geometry belongs to MiniMax-H3's packed
             # attention contract, not the shared VideoTokenLayout interface.

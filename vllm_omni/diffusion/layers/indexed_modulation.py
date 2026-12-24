@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 from torch.library import Library
 from vllm.logger import init_logger
@@ -13,6 +16,17 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
+_training_math = ContextVar("training_math", default=False)
+
+
+@contextmanager
+def training_math():
+    token = _training_math.set(True)
+    try:
+        yield
+    finally:
+        _training_math.reset(token)
+
 
 # Ascend CANN limits the launch coreDim to uint16.
 _MAX_1D_GRID_SIZE = 65535
@@ -471,7 +485,7 @@ def _indexed_gate_impl(
     if rows == 0:
         return torch.empty_like(x)
 
-    if current_omni_platform.is_npu():
+    if current_omni_platform.is_npu() and not _training_math.get():
         try:
             from mindiesd.layers.index_modulation import indexed_gate as mindiesd_indexed_gate
         except ImportError:
@@ -535,7 +549,7 @@ def _rms_norm_indexed_scale_shift_impl(
         normalized = normalized * torch.rsqrt(variance + eps)
         normalized = (weight.float() * normalized).to(input_dtype)
         return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
-    if current_omni_platform.is_npu():
+    if current_omni_platform.is_npu() and not _training_math.get():
         if x.shape[0] == 0:
             return torch.empty_like(x)
         try:
@@ -592,7 +606,7 @@ def _indexed_gate_rms_norm_scale_shift_impl(
         )
         return residual_out, modulated_out
     rows, hidden_size = residual.shape
-    if _supports_eagle_indexed_gate_norm_modulate(residual.device, hidden_size):
+    if not _training_math.get() and _supports_eagle_indexed_gate_norm_modulate(residual.device, hidden_size):
         if rows == 0:
             return torch.empty_like(residual), torch.empty_like(residual)
         try:

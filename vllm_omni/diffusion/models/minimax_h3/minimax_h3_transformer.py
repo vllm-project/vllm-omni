@@ -192,6 +192,11 @@ def _reference_kv_video_layout(
     )
     return VideoTokenLayout(
         used_len=compact.used_len + reference_rows,
+        image_spans=tuple(
+            (bisect_left(positions, start), h, w)
+            for start, h, w in original.image_spans
+            if bisect_left(positions, start + h * w) - bisect_left(positions, start) == h * w
+        ),
         video_spans=tuple(sorted(spans, key=lambda span: span.start)),
     )
 

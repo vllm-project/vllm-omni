@@ -177,7 +177,9 @@ class PikaPreview:
         audio = torch.randn(
             (2 * kwargs["audio_t"], 32), generator=torch.Generator().manual_seed(seed), dtype=torch.float32
         )
-        with apply_student(pipe._transformer_for_task("ref2va"), self.weights):
+        from vllm_omni.diffusion.layers.indexed_modulation import training_math
+
+        with training_math(), apply_student(pipe._transformer_for_task("ref2va"), self.weights):
             return pipe.diffuse(
                 **kwargs,
                 request_context={
