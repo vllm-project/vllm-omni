@@ -380,7 +380,7 @@ steps:
       agent_pool: mi300_1
       depends_on: amd-build
       mirror_hardwares: [amdproduction]
-      grade: NonBlocking
+      grade: Blocking
       timeout_in_minutes: 45
       source_file_dependencies: [ci_rocm, rocm_diffusion_nightly_runner, diffusion_distributed_attention]
       env:
@@ -565,7 +565,7 @@ steps:
       timeout_in_minutes: 40
       commands:
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 313
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 314
           tests/diffusion/ar_diffusion
           tests/diffusion/layers
           tests/diffusion/test_diffusion_model_runner.py
@@ -973,7 +973,7 @@ steps:
     # Keep the initial ROCm burn-in scoped to tests/model_executor/.
     - |
       if [[ "$${BUILDKITE_PARALLEL_JOB:-0}" == "0" ]]; then
-        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1556 \
+        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1558 \
           tests/model_executor/ \
           -m 'core_model and rocm and MI325 and not nvidia_only and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)' \
           --run-level "core_model"
