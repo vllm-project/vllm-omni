@@ -117,20 +117,20 @@ def inspect_diffusion_graph_state(pipeline: nn.Module, *, rank: int) -> Diffusio
         value = vars(parent)[attr]
         if value is None:
             idle.append(path)
-        elif isinstance(value, GraphedForward):
+        elif issubclass(type(value), GraphedForward):
             slots.setdefault(id(value), (path, value))
         else:
             unresolved.append(path)
 
     for prefix, module in modules.values():
         for attr, value in vars(module).items():
-            if isinstance(value, GraphedForward):
+            if issubclass(type(value), GraphedForward):
                 slots.setdefault(id(value), (f"{prefix}.{attr}" if prefix else attr, value))
 
     owners: list[GraphOwnerState] = []
     for path, runner in slots.values():
         module = runner.module
-        target = cast(_StepForward, module)._fn if isinstance(module, _StepForward) else module
+        target = cast(_StepForward, module)._fn if issubclass(type(module), _StepForward) else module
         if type(target) is not FunctionType:
             bound = target.__self__ if type(target) in (MethodType, BuiltinMethodType) else target
             if id(bound) not in modules:
@@ -148,7 +148,7 @@ def inspect_diffusion_graph_state(pipeline: nn.Module, *, rank: int) -> Diffusio
             )
         )
     release = getattr_static(pipeline, "release_captured_graphs", None)
-    if isinstance(release, (staticmethod, classmethod)):
+    if issubclass(type(release), (staticmethod, classmethod)):
         release = release.__func__
     return DiffusionGraphState(
         rank=rank,
