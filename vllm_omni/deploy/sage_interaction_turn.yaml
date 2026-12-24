@@ -34,3 +34,7 @@ platforms:
         devices: "0,0"
         max_num_seqs: 8
         additional_config: {}
+  npu:
+    stages:
+      - stage_id: 0
+        enable_prefix_caching: false

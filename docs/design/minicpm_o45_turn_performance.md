@@ -3,8 +3,8 @@
 The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
 CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
-completed Thinker payload to the Talker. The CUDA Turn profile enables
-Thinker Ngram and native KV prefix caching. XPU and MUSA remain unqualified.
+completed Thinker payload to the Talker. The CUDA and Ascend Turn profiles
+enable Thinker Ngram and native KV prefix caching. XPU and MUSA remain unqualified.
 The Thinker can restore cached outputs when an
 overlay disables speculation and enables caching. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
@@ -31,6 +31,26 @@ scaled dot-product attention. Set `flow_cuda_relative_sdpa: false` in the
 CUDA connector options to use the checkpoint's original attention path.
 
 ## Ascend profiles
+
+The single-device Ascend Turn profile (`minicpmo_4_5_turn.yaml`) enables
+stage 0 prefix caching with the inherited seven-token Ngram draft. Cache
+reuse selects fixed YaRN automatically. Only complete shared KV blocks
+can reduce prefill work. For templates that prefill assistant speech after
+`<|tts_bos|>`, see [Thinker prefix cache with drafts](#thinker-prefix-cache-with-drafts).
+If prompts rarely share a full block, caching can increase latency.
+To opt out and restore automatic per-request RoPE selection, place this
+overlay next to the Turn profile and pass it to `--deploy-config`.
+
+```yaml
+base_config: minicpmo_4_5_turn.yaml
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        enable_prefix_caching: false
+```
+
+The Duplex profile keeps its mutable KV window.
 
 The Ascend two-device Turn profile (`minicpmo_4_5_2device_turn.yaml`) uses
 reference-affine Code2Wav routing and FP16 CFM. Split Turn Talker replicas

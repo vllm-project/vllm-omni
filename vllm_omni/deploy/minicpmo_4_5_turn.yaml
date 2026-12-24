@@ -36,6 +36,10 @@ platforms:
       - stage_id: 2
         env:
           CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: "50"
+  npu:
+    stages:
+      - stage_id: 0
+        enable_prefix_caching: true
   rocm:
     stages:
       - stage_id: 0
