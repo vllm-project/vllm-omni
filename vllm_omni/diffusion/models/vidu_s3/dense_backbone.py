@@ -52,7 +52,9 @@ class ViduS3DenseBackbone(nn.Module):
     DEFAULT_GEMM_BACKEND = "int8"
     avatar_graph: GraphedForward | None = None
     avatar_cond_graph: GraphedForward | None = None
+    editing_graph: GraphedForward | None = None
     _active_prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
+    _active_editing_prepared_kv: tuple[PreparedEditingKV, ...] | None = None
 
     def enable_avatar_graph(self) -> None:
         """Enable reusable static KV buffers and CUDA-graph capture for Avatar decode."""
@@ -73,6 +75,20 @@ class ViduS3DenseBackbone(nn.Module):
             max_entries=max(8, window_chunks + 2),
             group=self.cp_group,
             name="vidu-s3-avatar-cond",
+        )
+
+    def enable_editing_graph(self) -> None:
+        """Enable reusable static KV buffers and CUDA-graph capture for Editing decode."""
+        graph_cls = current_omni_platform.get_graphed_forward_cls()
+        window_chunks = getattr(self, "window_chunks", 6)
+        num_steps = max(1, len(getattr(self, "timesteps", (0.0, 0.75, 1.0))) - 1)
+        step_entries = (window_chunks + 1) * num_steps
+        self.editing_graph = graph_cls(
+            self._editing_step_graphed,
+            device=self.device,
+            max_entries=max(16, step_entries),
+            group=self.cp_group,
+            name="vidu-s3-editing",
         )
 
     def __init__(
@@ -531,7 +547,25 @@ class ViduS3DenseBackbone(nn.Module):
             device="cpu",
             dtype=torch.float32,
         ).to(self.device)
-        video, current = self.editing_denoise(video, source, pos, cache, cache_sink=chunk < self.sink_chunks)
+        in_sink = chunk < self.sink_chunks
+        if self.editing_graph is not None:
+            curr_tokens = height * width
+            max_hist_frames = self.sink_chunks + self.window_chunks
+            ref_tokens = int(self.static_conditions[0].reference.key.shape[0])
+            cap_tokens = max(int(self.static_conditions[0].caption.key.shape[0]), 256)
+            max_total = (max_hist_frames + 2) * curr_tokens + ref_tokens + cap_tokens
+            prepared_kv, kv_sig = self._prepare_reusable_editing_kv(cache, pos, curr_tokens, min_capacity=max_total)
+            video, current = self._editing_denoise_prepared(
+                video,
+                source,
+                pos,
+                prepared_kv,
+                kv_sig,
+                cache_sink=in_sink,
+                use_graph=not in_sink,
+            )
+        else:
+            video, current = self.editing_denoise(video, source, pos, cache, cache_sink=in_sink)
         if paged is None:
             cache = (*cache, current)
             if len(cache) > self.sink_chunks + self.window_chunks:
@@ -787,6 +821,170 @@ class ViduS3DenseBackbone(nn.Module):
             video = video + velocity * (s - t)
         return video, current
 
+    def _prepare_reusable_editing_kv(
+        self,
+        cache: Sequence[Sequence[KV]],
+        pos: EditingPositions,
+        curr_tokens: int,
+        *,
+        min_capacity: int,
+    ) -> tuple[tuple[PreparedEditingKV, ...], tuple[int, int, int, int, int]]:
+        """Assemble per-block static KV buffers once per chunk with in-place history RoPE."""
+        first_cond = self.static_conditions[0]
+        ref_len = int(first_cond.reference.key.shape[0])
+        cap_len = int(first_cond.caption.key.shape[0])
+        hist_len = sum(int(part[0].key.shape[0]) for part in cache)
+        target_start = hist_len + ref_len + cap_len
+        total = target_start + 2 * curr_tokens
+        ref_t = first_cond.caption.key
+        sig = (total, int(ref_t.shape[1]), int(ref_t.shape[2]), target_start, curr_tokens)
+        cap_needed = max(total, min_capacity)
+        cached_bufs = getattr(self, "_editing_static_kv_bufs", None)
+        cached_cap = getattr(self, "_editing_static_kv_cap", 0)
+        cached_shape = getattr(self, "_editing_static_kv_head_shape", None)
+        head_shape = (ref_t.shape[1], ref_t.shape[2], ref_t.dtype)
+        if cached_bufs is None or cached_cap < cap_needed or cached_shape != head_shape:
+            if self.editing_graph is not None and cached_bufs is not None:
+                self.editing_graph.clear()
+                if type(self.editing_graph) is current_omni_platform.get_graphed_forward_cls():
+                    self.enable_editing_graph()
+            cached_bufs = tuple(
+                (
+                    ref_t.new_empty((cap_needed, ref_t.shape[1], ref_t.shape[2])),
+                    ref_t.new_empty((cap_needed, ref_t.shape[1], ref_t.shape[2])),
+                )
+                for _ in self.vidu_blocks
+            )
+            self._editing_static_kv_bufs = cached_bufs
+            self._editing_static_kv_cap = cap_needed
+            self._editing_static_kv_head_shape = head_shape
+        prepared = tuple(
+            block.self_attention.prepare_editing_static_kv(
+                self.static_conditions[i],
+                [part[i] for part in cache],
+                pos,
+                curr_tokens,
+                buffers=(buf[0].narrow(0, 0, total), buf[1].narrow(0, 0, total)),
+            )
+            for i, (block, buf) in enumerate(zip(self.vidu_blocks, cached_bufs, strict=True))
+        )
+        return prepared, sig
+
+    def _editing_step_graphed(
+        self,
+        *,
+        video: Tensor,
+        source: Tensor | None,
+        step: int,
+        video_rope: RotaryPhases,
+        source_segment: RotaryPhases | None,
+        cache_sink: bool,
+        write: bool,
+    ) -> tuple[Tensor, list[KV]]:
+        prepared_kv = self._active_editing_prepared_kv
+        assert prepared_kv is not None
+        return self._editing_step_prepared(
+            video,
+            source,
+            step,
+            prepared_kv,
+            video_rope,
+            source_segment,
+            cache_sink=cache_sink,
+            write=write,
+        )
+
+    def _editing_step_prepared(
+        self,
+        video: Tensor,
+        source: Tensor | None,
+        step: int,
+        prepared_kv: Sequence[PreparedEditingKV],
+        video_rope: RotaryPhases,
+        source_segment: RotaryPhases | None,
+        *,
+        cache_sink: bool,
+        write: bool,
+    ) -> tuple[Tensor, list[KV]]:
+        """Run one Editing denoising step against pre-allocated per-block static KV slots."""
+        video = self.patch_embed(split_sequence(video, self.cp_group))
+        if source is not None:
+            source = self.patch_embed(split_sequence(source, self.cp_group))
+        saved: list[KV] = []
+        for block, static_kv in zip(self.vidu_blocks, prepared_kv, strict=True):
+            video, source, video_kv, _ = block(
+                block.forward_editing,
+                video,
+                source,
+                step,
+                None,
+                None,
+                None,
+                cache_sink=cache_sink,
+                prepared_kv=static_kv,
+                video_rope=video_rope,
+                source_segment=source_segment,
+                write=write,
+            )
+            if write:
+                saved.append(video_kv)
+        video = gather_sequence(video, sequence_counts(video_rope.cos.shape[0], self.cp_group), self.cp_group)
+        return self.final_layer(video, step).float(), saved
+
+    def _editing_denoise_prepared(
+        self,
+        video: Tensor,
+        source: Tensor,
+        pos: EditingPositions,
+        prepared_kv: tuple[PreparedEditingKV, ...],
+        kv_sig: tuple[int, int, int, int, int],
+        *,
+        cache_sink: bool,
+        use_graph: bool,
+    ) -> tuple[Tensor, list[KV]]:
+        """Denoise one Editing chunk using static KV slots and optional CUDA-graph replay.
+
+        The first step populates each block's static source KV slot in place; later steps
+        skip the source branch and read those exact source slots directly with zero copies.
+        """
+        first_step = len(self.timesteps) - 1
+        current: list[KV] = []
+        self._active_editing_prepared_kv = prepared_kv if use_graph else None
+        try:
+            for step in range(first_step, 0, -1):
+                s, t = self.timesteps[step - 1], self.timesteps[step]
+                compute_source = step == first_step
+                write = step == 1
+                step_source = source if compute_source else None
+                step_source_seg = pos.source_segment if compute_source else None
+                if use_graph and self.editing_graph is not None:
+                    velocity, current = self.editing_graph(
+                        video=video.to(self.dtype),
+                        source=step_source,
+                        step=step,
+                        video_rope=pos.video,
+                        source_segment=step_source_seg,
+                        cache_sink=cache_sink,
+                        write=write,
+                        variant=kv_sig,
+                        keep_alive=(prepared_kv,),
+                    )
+                else:
+                    velocity, current = self._editing_step_prepared(
+                        video.to(self.dtype),
+                        step_source,
+                        step,
+                        prepared_kv,
+                        pos.video,
+                        step_source_seg,
+                        cache_sink=cache_sink,
+                        write=write,
+                    )
+                video = video + velocity * (s - t)
+        finally:
+            self._active_editing_prepared_kv = None
+        return video, current
+
     def reset(self) -> None:
         self.cache: tuple[ChunkKV, ...] = ()
         self.editing_cache: tuple[list[KV], ...] = ()
@@ -796,6 +994,7 @@ class ViduS3DenseBackbone(nn.Module):
         self.caption_kv: tuple[KV, ...] = ()
         self._avatar_cond_cap_ref = None
         self._active_prepared_kv = None
+        self._active_editing_prepared_kv = None
 
     def prepare_caption(
         self,
@@ -862,6 +1061,14 @@ class PreparedAvatarKV(NamedTuple):
     key: Tensor
     value: Tensor
     current_start: int
+    current_len: int
+
+
+class PreparedEditingKV(NamedTuple):
+    key: Tensor
+    value: Tensor
+    target_start: int
+    source_start: int
     current_len: int
 
 
@@ -1149,24 +1356,115 @@ class DenseAttention(nn.Module):
             ),
         )
 
+    def prepare_editing_static_kv(
+        self,
+        conditions: EditingConditions,
+        history: Sequence[KV],
+        pos: EditingPositions,
+        current_len: int,
+        *,
+        buffers: tuple[Tensor, Tensor],
+    ) -> PreparedEditingKV:
+        """Assemble static KV into pre-allocated buffers for Editing decode.
+
+        Layout matches dynamic ``forward_editing`` exactly:
+        ``[sink_history, rotated_window_history, reference, caption, target_slot, source_slot]``.
+        """
+        key_buf, val_buf = buffers
+        cursor = 0
+        for kv in history[: pos.sink_chunks]:
+            n = kv.key.shape[0]
+            key_buf.narrow(0, cursor, n).copy_(kv.key)
+            val_buf.narrow(0, cursor, n).copy_(kv.value)
+            cursor += n
+        window_start = cursor
+        for kv in history[pos.sink_chunks :]:
+            n = kv.key.shape[0]
+            key_buf.narrow(0, cursor, n).copy_(kv.key)
+            val_buf.narrow(0, cursor, n).copy_(kv.value)
+            cursor += n
+        window_len = cursor - window_start
+        if window_len:
+            win_k = key_buf.narrow(0, window_start, window_len)
+            apply_rotary(win_k, pos.window_video, out=win_k)
+        for sk, sv in (
+            (conditions.reference.key, conditions.reference.value),
+            (conditions.caption.key, conditions.caption.value),
+        ):
+            n = sk.shape[0]
+            key_buf.narrow(0, cursor, n).copy_(sk)
+            val_buf.narrow(0, cursor, n).copy_(sv)
+            cursor += n
+        target_start = cursor
+        source_start = target_start + current_len
+        return PreparedEditingKV(key_buf, val_buf, target_start, source_start, current_len)
+
     def forward_editing(
         self,
         target,
         source,
         conditions: EditingConditions | None,
-        history: list[KV],
-        pos: EditingPositions,
+        history: list[KV] | None,
+        pos: EditingPositions | None,
         *,
         cache_sink: bool,
         source_kv: KV | None = None,
+        prepared_kv: PreparedEditingKV | None = None,
+        video_rope: RotaryPhases | None = None,
+        source_segment: RotaryPhases | None = None,
+        write: bool = True,
     ):
         """Attend the noisy chunk to its context and, unless *source_kv* is given, the source to itself.
 
         The source stream never sees the denoising step, so the caller passes the
         keys and values of the chunk's first step to the later ones; *source* is
-        then unused and no source output is returned.
+        then unused and no source output is returned. When *prepared_kv* is given,
+        both target and source write directly into pre-allocated static slots and
+        subsequent steps reuse the populated source slot in place.
         """
         shape = (self.heads, 3, self.head_dim)
+        if prepared_kv is not None:
+            v_rope = video_rope if video_rope is not None else (pos.video if pos is not None else None)
+            assert v_rope is not None
+            counts = sequence_counts(v_rope.cos.shape[0], self.cp_group)
+            xqkv = sequence_to_heads(self.x_qkv(target).unflatten(-1, shape), counts, self.cp_group)
+            xq, xk, xv = xqkv.unbind(-2)
+            xk_raw = self.k_layernorm(xk)
+            xq = apply_rotary(xq, v_rope, norm_weight=self.q_layernorm.weight, apply_norm=True)
+            target_k_slot = prepared_kv.key.narrow(0, prepared_kv.target_start, prepared_kv.current_len)
+            target_v_slot = prepared_kv.value.narrow(0, prepared_kv.target_start, prepared_kv.current_len)
+            apply_rotary(xk_raw, v_rope, out=target_k_slot)
+            if write:
+                xv_cont = xv.contiguous()
+                target_v_slot.copy_(xv_cont)
+                current_video: KV | None = KV(target_k_slot.clone(), xv_cont) if cache_sink else KV(xk_raw, xv_cont)
+            else:
+                target_v_slot.copy_(xv)
+                current_video = None
+
+            source_out = None
+            if source is not None:
+                s_seg = source_segment
+                if s_seg is None and pos is not None:
+                    s_seg = pos.source_segment
+                assert s_seg is not None
+                source_k_slot = prepared_kv.key.narrow(0, prepared_kv.source_start, prepared_kv.current_len)
+                source_v_slot = prepared_kv.value.narrow(0, prepared_kv.source_start, prepared_kv.current_len)
+                nqkv = sequence_to_heads(self.x_qkv(source).unflatten(-1, shape), counts, self.cp_group)
+                nq, nk, nv = nqkv.unbind(-2)
+                nq = apply_rotary(nq, v_rope, norm_weight=self.q_layernorm.weight, apply_norm=True)
+                nq = apply_rotary(nq, s_seg, low_precision=True)
+                apply_rotary(nk, v_rope, norm_weight=self.k_layernorm.weight, apply_norm=True, out=source_k_slot)
+                apply_rotary(source_k_slot, s_seg, low_precision=True, out=source_k_slot)
+                source_v_slot.copy_(nv)
+                out_src = self._attention(nq[None], source_k_slot[None], source_v_slot[None])[0]
+                source_out = self.x_proj(heads_to_sequence(out_src, counts, self.cp_group).flatten(1))
+
+            out = self._attention(xq[None], prepared_kv.key[None], prepared_kv.value[None])[0]
+            target_out = self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1))
+            return target_out, source_out, current_video, None
+
+        assert pos is not None and conditions is not None and history is not None
         counts = sequence_counts(pos.video.cos.shape[0], self.cp_group)
         xqkv = sequence_to_heads(self.x_qkv(target).unflatten(-1, shape), counts, self.cp_group)
         xq, xk, xv = xqkv.unbind(-2)
@@ -1362,9 +1660,13 @@ class DenseBlock(ViduS3BackboneBlock):
         *,
         cache_sink: bool,
         source_kv: KV | None = None,
+        prepared_kv: PreparedEditingKV | None = None,
+        video_rope: RotaryPhases | None = None,
+        source_segment: RotaryPhases | None = None,
+        write: bool = True,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
-        if source_kv is not None:
+        if source_kv is not None or (prepared_kv is not None and source is None):
             vx, _, video_kv, _ = self.self_attention.forward_editing(
                 self.norm(target) * xs,
                 None,
@@ -1373,6 +1675,10 @@ class DenseBlock(ViduS3BackboneBlock):
                 pos,
                 cache_sink=cache_sink,
                 source_kv=source_kv,
+                prepared_kv=prepared_kv,
+                video_rope=video_rope,
+                source_segment=source_segment,
+                write=write,
             )
             target = target + self.norm(vx) * xg
             target = target + self.norm(self.x_mlp(self.norm(target) * xms)) * xmg
@@ -1385,6 +1691,10 @@ class DenseBlock(ViduS3BackboneBlock):
             history,
             pos,
             cache_sink=cache_sink,
+            prepared_kv=prepared_kv,
+            video_rope=video_rope,
+            source_segment=source_segment,
+            write=write,
         )
         target = target + self.norm(vx) * xg
         source = source + self.norm(nx) * ng

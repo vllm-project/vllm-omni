@@ -294,6 +294,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             stage_residency="resident" explicitly. "cpu_offload" always
             keeps experts packed. This flag does not control the separate
             INT8 expansion of the video projections x_qkv and x_proj.
+        editing_cuda_graph (bool):
+            Enable reusable static KV buffers and GraphedForward capture for
+            editing-mini backbone denoising steps; incompatible with
+            stage_residency="cpu_offload" (default: False).
         refiner_cuda_graph (bool):
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
@@ -320,10 +324,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     weights_sources: ClassVar[list] = []
 
     def _validate_cuda_graph_residency(self) -> None:
-        if self.stage_residency != "cpu_offload":
+        if getattr(self, "stage_residency", "auto") != "cpu_offload":
             return
-        for option in ("avatar_cuda_graph", "refiner_cuda_graph"):
-            if getattr(self, option):
+        for option in ("avatar_cuda_graph", "editing_cuda_graph", "refiner_cuda_graph"):
+            if getattr(self, option, False):
                 raise ValueError(f"model_config.{option} cannot be combined with stage_residency='cpu_offload'")
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
@@ -404,6 +408,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise ValueError("model_config.avatar_cuda_graph must be a boolean")
         if self.avatar_cuda_graph and (self.variant != "mini" or self.task != "avatar"):
             raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
+        self.editing_cuda_graph = cfg.get("editing_cuda_graph", False)
+        if type(self.editing_cuda_graph) is not bool:
+            raise ValueError("model_config.editing_cuda_graph must be a boolean")
+        if self.editing_cuda_graph and (self.variant != "mini" or self.task != "editing"):
+            raise ValueError("model_config.editing_cuda_graph is only supported for editing-mini")
         self.expert_int8_weights = cfg.get("expert_int8_weights", True)
         if type(self.expert_int8_weights) is not bool:
             raise ValueError("model_config.expert_int8_weights must be a boolean")
@@ -625,8 +634,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if not is_accelerator_device(self.device):
             return False
         try:
-            extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0) + (
-                REFINER_GRAPH_POOL_BYTES if self.refiner_cuda_graph else 0
+            extra_working_bytes = (
+                (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0)
+                + (EDITING_GRAPH_POOL_BYTES if self.editing_cuda_graph else 0)
+                + (REFINER_GRAPH_POOL_BYTES if self.refiner_cuda_graph else 0)
             )
             if extra_working_bytes:
                 fits = models_fit_resident(
@@ -688,6 +699,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         sp_group = get_sp_group()
         cp_group = sp_group.device_group if sp_group.world_size > 1 else None
+        self._validate_cuda_graph_residency()
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
@@ -703,6 +715,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             enable_sm90_int8(backbone, self.device)
         if self.avatar_cuda_graph:
             backbone.enable_avatar_graph()
+        if getattr(self, "editing_cuda_graph", False):
+            backbone.enable_editing_graph()
         return backbone
 
     def load_refiner(self) -> nn.Module:
@@ -795,6 +809,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             graph_kv_bytes = (
                 4 * layers * heads * head_size * (static_kv_tokens + cond_kv_tokens) + AVATAR_GRAPH_POOL_BYTES
             )
+        elif getattr(self, "editing_cuda_graph", False):
+            caption_tokens = max(int(config.get("caption_length", 256)), 256)
+            static_kv_tokens = (limit + 4) * self.ar_grid_tokens + caption_tokens
+            graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens + EDITING_GRAPH_POOL_BYTES
         elif avatar and self.variant == "mini" and self.device.type == "musa":
             static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
             graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens
@@ -1345,6 +1363,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
 
 RESIDENT_WORKING_BYTES = 16 << 30
 AVATAR_GRAPH_POOL_BYTES = 12 << 30
+EDITING_GRAPH_POOL_BYTES = 8 << 30
 REFINER_GRAPH_POOL_BYTES = 4 << 30
 DAC_WORKING_BYTES = 1 << 30
 
