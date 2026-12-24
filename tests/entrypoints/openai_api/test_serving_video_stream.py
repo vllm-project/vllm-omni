@@ -729,6 +729,19 @@ def test_video_stream_envs_strip_and_warn_once_per_invalid_value(monkeypatch):
         video_stream_envs._warned_invalid_envs.clear()
 
 
+def test_extract_text_delta_isolates_cumulative_stage():
+    cumulative_text = {1: ""}
+    chunks = [(1, "Hi"), (0, "Hi"), (0, "Hi"), (1, "Hi there")]
+    deltas = []
+    for stage_id, text in chunks:
+        result = _text_result(text)
+        result.stage_id = stage_id
+        deltas.append(QwenOmniStreamingVideoHandler._extract_text_delta(result, cumulative_text))
+
+    assert deltas == ["Hi", "Hi", "Hi", " there"]
+    assert cumulative_text == {1: "Hi there"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("kind", "chunks", "expected"),
