@@ -32,17 +32,10 @@ class OmniOpenAIServingAudioGenerate(OpenAIServing, AudioMixin):
     def __init__(self, *args, **kwargs):
         self.model_name = kwargs.pop("model_name", None)
         super().__init__(*args, **kwargs)
-        self.diffusion_mode = False
 
     @classmethod
     def for_diffusion(cls, *args, **kwargs) -> "OmniOpenAIServingAudioGenerate":
-        """Create an instance configured to run in diffusion mode."""
-        instance = cls(*args, **kwargs)
-        instance.diffusion_mode = True
-        return instance
-
-    def _is_stable_audio_model(self) -> bool:
-        return self.engine_client.model_type == "StableAudioPipeline"
+        return cls(*args, **kwargs)
 
     async def create_audio_generate(
         self,
