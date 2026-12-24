@@ -804,6 +804,15 @@ def test_decide_output_does_not_retrigger_delegate_on_following_listen_units() -
     )
     assert dec_speak is None
 
+    for unit, carries_speech in ((speak_unit, True), ([151706, 151718], False)):
+        cum = [*cum_listen_2, *unit]
+        carried = plugin.output_carries_speech(
+            segment_token_ids=(unit[-1],),
+            segment_output_metadata={"special_token_ids": specials, "segment_output_token_count": len(unit)},
+            output=_make_output(cum, cum, unit[-1]),
+        )
+        assert carried is carries_speech
+
 
 def test_session_update_syncs_speak_cap_without_clobbering_delegate_cap() -> None:
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _tokenizer_key
