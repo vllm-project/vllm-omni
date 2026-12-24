@@ -263,3 +263,15 @@ def test_pika_reference_images(monkeypatch, ratio):
             assert calls[-1]["image_spans"] == [{"start": s, "latent_shape": [h, w]} for s, h, w in geom.image_spans]
         else:
             assert "image_spans" not in calls[-1]
+
+
+def test_reference_sparsity_config():
+    from vllm_omni.diffusion.data import AttentionSpec
+
+    def backend_kwargs(ratio):
+        return AttentionSpec(backend="RAINFUSION_ATTN", block_sparse={"image_sparsity": ratio}).backend_kwargs()
+
+    assert "image_sparsity" not in backend_kwargs(0)
+    assert backend_kwargs(0.9)["image_sparsity"] == 0.9
+    with pytest.raises(ValueError, match="image_sparsity"):
+        backend_kwargs(1.1)
