@@ -59,6 +59,7 @@ def memory_worker(weight_sharing, monkeypatch, mocker):
         set_current_vllm_config=lambda cfg: nullcontext(),
         init_distributed_environment=mocker.Mock(),
         initialize_model_parallel=mocker.Mock(),
+        warmup_device_communicators=mocker.Mock(),
         _setup_diffusion_worker_proc_title_and_log_prefix=mocker.Mock(),
         init_workspace_manager=mocker.Mock(),
         MemorySnapshot=mocker.Mock(return_value=snapshot),

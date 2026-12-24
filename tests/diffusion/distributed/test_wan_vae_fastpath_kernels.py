@@ -664,6 +664,25 @@ def test_causal_conv_forward_spatial_padding_is_exact(dtype: torch.dtype, layout
 
 
 @torch.no_grad()
+@pytest.mark.parametrize(("dtype", "size"), [(torch.bfloat16, 4), (torch.float16, 2)])
+def test_cached_conv_padding_is_exact_after_warmup(dtype: torch.dtype, size: int) -> None:
+    """On SM90, cuDNN 9.24 can agree on all eight Gaussian probes but differ on a later window."""
+    conv = WanCausalConv3d(32, 32, 3, padding=1).to(device=DEVICE, dtype=dtype)
+    generator = torch.Generator(device=DEVICE).manual_seed(9)
+    conv.weight.normal_(0, conv.weight[0].numel() ** -0.5, generator=generator)
+    conv.bias.zero_()
+    frames = torch.empty(1, 32, 3, size, size, device=DEVICE, dtype=dtype).normal_(generator=generator)
+    history, current = frames[:, :, :2].contiguous(), frames[:, :, 2:].contiguous()
+    fp._run_cached_causal_conv(conv, torch.zeros_like(current), [torch.zeros_like(history)], 0)
+
+    expected = WanCausalConv3d.forward(conv, current, history)
+    cache = [history.clone()]
+    actual = fp._run_cached_causal_conv(conv, current, cache, 0)
+    assert _bits_equal(actual, expected)
+    assert _bits_equal(cache[0], frames[:, :, -CACHE_T:])
+
+
+@torch.no_grad()
 @pytest.mark.parametrize("dtype", LOW_PRECISION)
 @pytest.mark.parametrize("path", ["spatial_padding", "conv_out_layout"])
 @pytest.mark.parametrize("degenerate", ["input", "weight"])
