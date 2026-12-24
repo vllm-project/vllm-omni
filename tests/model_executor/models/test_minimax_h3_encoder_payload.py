@@ -133,9 +133,10 @@ def _patch_encoder_constructors(monkeypatch, *, rank: int):
     group = SimpleNamespace(rank_in_group=rank, world_size=2, device_group=object())
 
     class FakeVideoVAE(torch.nn.Module):
-        def __init__(self, path, *, device, load_device, encode_only, trust_remote_code):
+        def __init__(self, path, *, device, load_device, pin_memory, encode_only, trust_remote_code):
             super().__init__()
             self.load_device = load_device
+            self.pin_memory = pin_memory
             self.path = path
             self.parallel_args = None
             self.trust_remote_code = trust_remote_code
@@ -144,9 +145,10 @@ def _patch_encoder_constructors(monkeypatch, *, rank: int):
             self.parallel_args = (size, process_group)
 
     class FakeAudioVAE(torch.nn.Module):
-        def __init__(self, path, *, device, load_device, encode_only, trust_remote_code):
+        def __init__(self, path, *, device, load_device, pin_memory, encode_only, trust_remote_code):
             super().__init__()
             self.load_device = load_device
+            self.pin_memory = pin_memory
             self.path = path
             self.trust_remote_code = trust_remote_code
 
@@ -812,15 +814,33 @@ def test_temporal_group_max_pool_causal_boundaries() -> None:
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
-def test_encoder_loads_vaes_on_cpu_for_staged_requests(monkeypatch, tmp_path, enforce_eager):
+@pytest.mark.parametrize("pin", [False, True])
+def test_encoder_loads_vaes_on_cpu_for_staged_requests(monkeypatch, tmp_path, enforce_eager, pin):
     encoder, _ = _patch_encoder_constructors(monkeypatch, rank=0)
     monkeypatch.setattr(encoder, "get_local_device", lambda: torch.device("cuda"))
     config = _encoder_config(_component_root(tmp_path))
     config.model_config.enforce_eager = enforce_eager
+    config.additional_config["_h3_pin_cpu_memory"] = pin
     config.additional_config["_h3_staged_components"] = ["vae", "text_encoder"]
     model = encoder.MiniMaxH3Encoder(vllm_config=config)
     assert model.video_vae.load_device == model.audio_vae.load_device == torch.device("cpu")
     assert model._offload_text is enforce_eager
+    assert model.video_vae.pin_memory is model.audio_vae.pin_memory is pin
+    if enforce_eager:
+        stager = Mock()
+        monkeypatch.setattr(encoder, "PinnedModuleStager", stager)
+        with model._text_on_device():
+            assert stager.call_args.kwargs["pin_memory"] is pin
+
+
+def test_cancelled_prefill_releases_text_without_sampling():
+    model = _bare_encoder()
+    model._text_stager = Mock()
+    for _ in range(2):
+        model.make_omni_output(torch.zeros(1, 5120), request_sample_eligible=[False])
+    model._text_stager.offload.assert_not_called()
+    model.on_requests_finished({"cancelled"})
+    model._text_stager.offload.assert_called_once_with()
 
 
 @pytest.mark.parametrize("completed", [[True], [False, True]])

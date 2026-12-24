@@ -129,6 +129,7 @@ def distribute_component_offload(stages: tuple[StageConfigType, ...]) -> None:
     encoder.runtime_config.additional_config = {
         **(encoder.runtime_config.additional_config or {}),
         "_h3_staged_components": ["vae", "text_encoder"],
+        "_h3_pin_cpu_memory": policy.pin_cpu_memory,
     }
     decode = decoder.diffusion_config
     explicit = getattr(decode, "_omni_explicit_fields", ())

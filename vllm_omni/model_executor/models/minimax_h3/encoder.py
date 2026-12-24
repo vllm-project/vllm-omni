@@ -114,6 +114,7 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
         components = vllm_config.additional_config.get("_h3_staged_components", ())
         self._offload_text = "text_encoder" in components and vllm_config.model_config.enforce_eager
         self._offload_vae = "vae" in components
+        self._pin_memory = vllm_config.additional_config.get("_h3_pin_cpu_memory", True)
         device = get_local_device()
         load_device = torch.device("cpu") if self._offload_vae else device
         self.video_vae: MiniMaxH3VideoVAE | None = None
@@ -123,6 +124,7 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
                 str(root / "video_vae"),
                 device=device,
                 load_device=load_device,
+                pin_memory=self._pin_memory,
                 encode_only=True,
                 trust_remote_code=vllm_config.model_config.trust_remote_code,
             )
@@ -138,6 +140,7 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
                 str(root / "audio_vae"),
                 device=device,
                 load_device=load_device,
+                pin_memory=self._pin_memory,
                 encode_only=True,
                 trust_remote_code=vllm_config.model_config.trust_remote_code,
             )
@@ -145,7 +148,9 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
     @contextmanager
     def _text_on_device(self) -> Iterator[None]:
         if self._offload_text and self._text_stager is None:
-            self._text_stager = PinnedModuleStager((self.language_model, self.visual), get_local_device())
+            self._text_stager = PinnedModuleStager(
+                (self.language_model, self.visual), get_local_device(), pin_memory=self._pin_memory
+            )
         if self._text_stager is not None:
             self._text_stager.load()
         try:
@@ -153,6 +158,11 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
         except BaseException:
             self.release_idle_weights()
             raise
+
+    def on_requests_finished(self, finished_req_ids: set[str]) -> None:
+        """Release weights even when a cancelled prefill never reaches sampling."""
+        if finished_req_ids:
+            self.release_idle_weights()
 
     def release_idle_weights(self) -> None:
         if self._text_stager is not None:

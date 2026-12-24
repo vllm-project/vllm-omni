@@ -24,6 +24,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
         ({"enable_cpu_offload": True}, True, False),
         ({}, True, False),
         ({"additional_config": {"_h3_staged_components": ["vae"]}}, False, True),
+        ({"additional_config": {"_h3_staged_components": ["vae"]}, "pin_cpu_memory": False}, False, True),
         ({"enable_layerwise_offload": True}, False, False),
     ],
 )
@@ -51,6 +52,7 @@ def test_standalone_decoder_stages_mxfp8_for_layerwise_offload(
     pipeline = decoder.MiniMaxH3DecoderPipeline(od_config=config)
 
     video_args = create_video_vae.call_args.kwargs
+    assert video_args["pin_memory"] is create_audio_vae.call_args.kwargs["pin_memory"] is config.pin_cpu_memory
     assert video_args["device"] is device
     assert (video_args.get("load_device") or video_args["device"]) == (torch.device("cpu") if stage_on_cpu else device)
     assert video_args["quantization_config"] is config.quantization_config

@@ -2162,6 +2162,16 @@ stages:
         [
             ({}, ["vae", "text_encoder"], ["vae"]),
             ({"stage_1_enable_distributed_layerwise_offload": False}, [], []),
+            ({"stage_1_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
+            ({"stage_2_enable_layerwise_offload": True}, ["vae", "text_encoder"], []),
+            (
+                {
+                    "stage_1_enable_distributed_layerwise_offload": False,
+                    "stage_1_diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]},
+                },
+                [],
+                [],
+            ),
             ({"stage_2_enable_distributed_layerwise_offload": False}, ["vae", "text_encoder"], []),
             (
                 {
@@ -2187,6 +2197,12 @@ stages:
         assert (encoder.runtime_config.additional_config or {}).get("_h3_staged_components", []) == encoder_components
         assert decoder.diffusion_config.additional_config.get("_h3_staged_components", []) == decoder_components
         assert "_h3_staged_components" not in dit.diffusion_config.additional_config
+        if encoder_components:
+            assert encoder.runtime_config.additional_config["_h3_pin_cpu_memory"] is overrides.get(
+                "stage_1_pin_cpu_memory", True
+            )
+        if "stage_2_enable_layerwise_offload" in overrides:
+            assert decoder.diffusion_config.enable_layerwise_offload
         if "stage_1_diffusion_offload_config" in overrides:
             assert dit.diffusion_config.diffusion_offload_config == overrides["stage_1_diffusion_offload_config"]
         assert not decoder.diffusion_config.enable_distributed_layerwise_offload
