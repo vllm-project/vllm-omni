@@ -14,6 +14,35 @@ When you open a PR against vLLM-Omni, several CI checks run automatically:
 | **buildkite/vllm-omni-amd** | Buildkite | Runs GPU-based tests on AMD ROCm hardware (MI325). |
 | **buildkite/vllm-omni-intel** | Buildkite | Runs GPU-based tests on Intel XPU hardware (Intel Arc BMG). |
 
+## Gate contracts
+
+Two rules for pre-commit gates and CI checks. They are advisory: the review is
+where a disagreement about them is settled.
+
+1. **A gate's output and level are part of its contract.** What a pre-commit
+   gate points at, which cases a CI step actually ran, and whether that step's
+   dependencies installed inside the supported version window are all part of
+   the acceptance criteria. So is the level the gate claims: a gate that
+   describes itself as nightly does not sit in a per-PR lane. A gate that
+   rewrites files has two halves - the state machine that decides and the
+   writer that acts - and both belong to the same contract: fixing only the
+   writer leaves the promise unprovable.
+2. **A new CI check is documented and narrower than its coverage.** It appears
+   in the [Overview of CI Checks](#overview-of-ci-checks), and its trigger
+   scope is narrower than the set of cases it runs - otherwise it is a net
+   cost.
+
+Each rule was written from a review finding, not from theory:
+
+| Rule | Origin |
+| --- | --- |
+| 1 | [#53638](https://github.com/vllm-project/vllm/pull/53638) (upstream vllm) - a gate that describes itself as nightly sat in a per-PR lane |
+| 1 | #6980 - the gate's writer was fixed while its detector still could not see the old state |
+| 2 | #9615 - the new check was missing from the CI overview and its matrix was broader than the coverage it added |
+
+The line references and the CPU-runnable reproduction of each finding are in
+[RFC #11459](https://github.com/vllm-project/vllm-omni/issues/11459).
+
 ## Step 1: Identify the Failing Check
 
 Click the **Details** link next to the failing check on your PR to open the build log. The most common failures fall into these categories:

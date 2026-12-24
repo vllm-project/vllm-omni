@@ -39,7 +39,7 @@ validation_paths:
   - tests/platforms/**
 upstream_refs:
   - vllm.platforms
-last_reviewed: 2026-12-14
+last_reviewed: 2026-12-24
 ---
 
 # Execution platforms
@@ -73,9 +73,9 @@ from the common or upstream implementation.
 
 ### PLATFORM-INV-004: Validation evidence is explicit
 
-**Rule:** A platform PR MUST state whether its change can be validated without
-an accelerator and MUST ship the matching evidence: a CPU-runnable contract
-test when it can be, device evidence when it cannot.
+**Rule:** A platform PR SHOULD state whether its change can be validated
+without an accelerator and SHOULD ship the matching evidence: a CPU-runnable
+contract test when it can be, device evidence when it cannot.
 
 ## Platform PR validation policy
 
@@ -93,18 +93,20 @@ A platform PR states in its description which class it is, in one line:
 
 | Class | Default predicate | Evidence the PR has to ship |
 | --- | --- | --- |
-| **A - CPU-pinnable** | the change calls no Ascend kernel, captures no graph, and touches no device memory or collective | a **CPU-runnable** test that pins the *behavioural contract*, not a numeric snapshot |
-| **B - device-bound** | it calls an Ascend kernel, captures a graph, or touches device memory or collectives | device evidence: card, SKU, command, result - and until that exists the PR does not claim to be verified |
+| **A - CPU-pinnable** | the change calls no device kernel (Ascend / SYCL-XPU / CUDA / ROCm / MUSA), captures no graph, and touches no device memory or collective | a **CPU-runnable** test that pins the *behavioural contract*, not a numeric snapshot |
+| **B - device-bound** | it calls a device kernel (Ascend / SYCL-XPU / CUDA / ROCm / MUSA), captures a graph, or touches device memory or collectives | device evidence: card, SKU, command, result, or a CI job that ran on the target device (rule 3) - and until that exists the PR does not claim to be verified |
 
-The predicate is a default, not a gate. A file that only mentions `npu_*`
-identifiers (`platform.py`, `profiler.py`) is class A in substance, and a PR may
-declare the narrower class with a one-line reason. A reviewer who believes the
-declaration is wrong says so in the review: the declaration is the author's
-claim, and the review is where it is settled.
+The predicate is a default, not a gate. A file that only mentions
+vendor-prefixed identifiers - `npu_*` in `platform.py` and `profiler.py`, for
+example - is class A in substance, and a PR may declare the narrower class with
+a one-line reason. A reviewer who believes the declaration is wrong says so in
+the review: the declaration is the author's claim, and the review is where it
+is settled.
 
-The tree this applies to is 69 Python files (`vllm_omni/platforms/npu/**` on
-`main` = 95e605385). A coarse screen over the same tree on 2026-12-01
-(`main` = ef247e1e0) put 48 of 66 files in class A and 18 in class B; that
+The policy applies to every tree under `vllm_omni/platforms/**`. One dated
+example, on the Ascend tree: `vllm_omni/platforms/npu/**` was 69 Python files on
+`main` = 95e605385, and a coarse screen of the same tree on 2026-12-01
+(`main` = ef247e1e0) put 48 of 66 files in class A and 18 in class B. That
 split is a screen and not a conclusion - a file that imports `torch_npu` lazily
 inside a function is still CPU-pinnable - so re-run it before using it as a
 work list.
@@ -117,7 +119,9 @@ work list.
    snapshot of today's numbers. A test that only reproduces current output
    values does not satisfy this rule.
 3. **Class B evidence is device evidence.** Card, SKU, command, result. Without
-   it the PR does not claim to be verified, and a green CI is not a substitute.
+   it the PR does not claim to be verified. CI counts as device evidence only
+   when the job ran on the target device; link the job and name the card. A
+   green run on CPU-only CI is not a substitute.
 4. **The deciding predicate is written down.** A dtype gate, a shape, a length
    bound, a dispatch table: either a CPU test pins it, or the PR description
    states the predicate and where it lives. A contract that holds only for one
@@ -132,17 +136,11 @@ work list.
    covers every form, or the PR says which forms it does not cover. The same
    holds for the implementations of one contract: fixing the implementation
    that was found does not fix the others.
-7. **A gate's output and level are part of its contract.** What a pre-commit
-   gate points at, which cases a CI step actually ran, and whether that step's
-   dependencies installed inside the supported version window are all part of
-   the acceptance criteria. So is the level the gate claims: a gate that
-   describes itself as nightly does not sit in a per-PR lane. A gate that
-   rewrites files has two halves - the state machine that decides and the
-   writer that acts - and both belong to the same contract: fixing only the
-   writer leaves the promise unprovable.
-8. **A new CI check is documented and narrower than its coverage.** It appears
-   in `docs/contributing/ci/failures.md`, and its trigger scope is narrower
-   than the set of cases it runs - otherwise it is a net cost.
+
+The rules are advisory, like the class declaration: the review is where a
+disagreement about them is settled. Rules about pre-commit gates and CI checks
+live with the CI docs, in
+[Gate contracts](../../contributing/ci/failures.md#gate-contracts).
 
 ### Shipping a CPU-runnable class A case
 
@@ -173,14 +171,13 @@ Every rule above was written from a review finding, not from theory:
 | 4 | #10551 - an unconditional `.contiguous()` on the BF16 path, while the test pinned values instead of the layout contract |
 | 4 + 5 | #10320 - two representations of "this row has no runtime info" behaved differently |
 | 5 | #9521 - the quantized packed path enforced a weaker contract than the float path |
-| 6 | #50115 (upstream vllm) - the Mooncake frame check was fixed while the two MoriIO listeners kept the old rule |
-| 7 | #53638 (upstream vllm) - a gate that describes itself as nightly sat in a per-PR lane |
-| 7 | #6980 - the gate's writer was fixed while its detector still could not see the old state |
-| 8 | #9615 - the new check was missing from the CI overview and its matrix was broader than the coverage it added |
+| 6 | [#50115](https://github.com/vllm-project/vllm/pull/50115) (upstream vllm) - the Mooncake frame check was fixed while the two MoriIO listeners kept the old rule |
 
 The line references, the CPU-runnable reproduction of each finding, and the
 data points collected since the RFC was filed are in
-[RFC #11459](https://github.com/vllm-project/vllm-omni/issues/11459).
+[RFC #11459](https://github.com/vllm-project/vllm-omni/issues/11459). Rule 6's
+finding is the exception: it is evidenced in
+[its upstream review thread](https://github.com/vllm-project/vllm/pull/50115#pullrequestreview-6235571965).
 
 ## Safe-change guide
 
