@@ -119,8 +119,15 @@ def parse_lora_request(lora_body: Any) -> tuple[LoRARequest | None, float | None
     if lora_int_id is None:
         lora_int_id = stable_lora_int_id(str(lora_path))
 
-    scale = float(lora_scale) if lora_scale is not None else None
-    return LoRARequest(str(lora_name), int(lora_int_id), str(lora_path)), scale
+    try:
+        scale = float(lora_scale) if lora_scale is not None else None
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid lora scale: expected a number.") from exc
+    try:
+        adapter_id = int(lora_int_id)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Invalid lora int_id: expected an integer.") from exc
+    return LoRARequest(str(lora_name), adapter_id, str(lora_path)), scale
 
 
 def parse_lora_requests(
