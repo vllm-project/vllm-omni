@@ -1907,8 +1907,14 @@ async def test_cancel_during_closing_events_preserves_item() -> None:
     await asyncio.sleep(0)
     assert not response_task.done()
 
+    cancel_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(cancel_task, timeout=2.0)
+    await asyncio.sleep(0)
+    assert not response_task.done()
+
     release_closing.set()
-    await asyncio.wait_for(cancel_task, timeout=2.0)
+    await asyncio.wait_for(response_task, timeout=2.0)
 
     assert abort_calls == []
     events = _websocket_events(websocket)
@@ -1917,6 +1923,7 @@ async def test_cancel_during_closing_events_preserves_item() -> None:
     assert "response.output_item.done" in event_types
     assert "conversation.item.added" in event_types
     assert "conversation.item.done" in event_types
+    assert sum(1 for event in events if event["type"] == "response.done") == 1
     done_event = events[-1]
     assert done_event["type"] == "response.done"
     assert len(done_event["response"]["output"]) == 1

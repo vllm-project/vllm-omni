@@ -2034,7 +2034,7 @@ class OpenAIFullDuplexConnection:
             # cancelling the task now would jump to _finish_cancelled_response
             # and remove the item that the client has already received.
             if self._response_task and not self._response_task.done():
-                await self._response_task
+                await asyncio.shield(self._response_task)
             return
         # engine.abort() tears down orchestrator/stage-pool bookkeeping for
         # the request, but never pushes a completion sentinel through the
@@ -2048,12 +2048,14 @@ class OpenAIFullDuplexConnection:
         except Exception:
             logger.exception("Failed to abort request %s", active.request_id)
         if self._response_task and not self._response_task.done():
-            if not (getattr(active, "closing", False) and self._connected):
+            if getattr(active, "closing", False) and self._connected:
+                await asyncio.shield(self._response_task)
+            else:
                 self._response_task.cancel()
-            try:
-                await self._response_task
-            except asyncio.CancelledError:
-                pass
+                try:
+                    await self._response_task
+                except asyncio.CancelledError:
+                    pass
 
     async def _cancel_active_transcription(self) -> None:
         """Abort the in-flight ASR request and stop the transcription worker.
