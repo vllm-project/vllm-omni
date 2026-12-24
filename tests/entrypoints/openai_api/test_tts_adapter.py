@@ -514,17 +514,21 @@ def test_all_adapters_are_ar_or_diffusion():
         assert cls.backend in ("ar", "diffusion")
 
 
-@pytest.mark.parametrize("adapter_cls", [MossTTSAdapter, MossTTSNanoAdapter])
-def test_moss_tts_applies_request_max_new_tokens(adapter_cls):
+@pytest.mark.parametrize("adapter_cls", [MossTTSAdapter, MossTTSNanoAdapter, StepAudio2Adapter])
+def test_adapter_applies_request_max_new_tokens(adapter_cls):
     adapter = adapter_cls(SimpleNamespace(server=object()))
-    stage_defaults = [SimpleNamespace(max_tokens=4096)]
+    stage_defaults = [SimpleNamespace(max_tokens=4096), SimpleNamespace(max_tokens=256)]
+    assert adapter.apply_sampling_overrides(stage_defaults, SimpleNamespace(max_new_tokens=None)) is stage_defaults
 
     overridden = adapter.apply_sampling_overrides(
         stage_defaults,
         SimpleNamespace(max_new_tokens=512),
+        prompt={},
+        request_id="speech-1",
     )
 
     assert overridden[0].max_tokens == 512
+    assert overridden[1].max_tokens == 256
     assert stage_defaults[0].max_tokens == 4096
 
 
@@ -1925,6 +1929,13 @@ def test_higgs_audio_v2_validate_rejects_out_of_scope_fields(overrides: dict[str
     err = adapter.validate(_higgs_v2_request(**overrides))
     assert err is not None
     assert err_substr.lower() in err.lower()
+
+
+@pytest.mark.asyncio
+async def test_higgs_audio_v2_rejects_reference_lists_before_loading_the_processor():
+    request = _higgs_v2_request(ref_audio=["file:///a.wav", "file:///b.wav"], ref_text="transcript")
+    with pytest.raises(ValueError, match="single ref_audio"):
+        await _higgs_v2_adapter().build(request, [], has_inline_ref_audio=True)
 
 
 def test_higgs_audio_v2_validate_accepts_plain_text_and_paired_clone() -> None:
