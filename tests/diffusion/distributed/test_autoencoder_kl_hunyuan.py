@@ -68,12 +68,6 @@ class _DummyDistributedAutoencoderKLHunyuan(DistributedAutoencoderKLHunyuan):
     def encoder(self, x: torch.Tensor) -> torch.Tensor:
         return x + 20
 
-    def blend_v(self, _a: torch.Tensor, b: torch.Tensor, _blend_extent: int) -> torch.Tensor:
-        return b
-
-    def blend_h(self, _a: torch.Tensor, b: torch.Tensor, _blend_extent: int) -> torch.Tensor:
-        return b
-
 
 class _DummyDistributedAutoencoderKLHunyuanVideo15(DistributedAutoencoderKLHunyuanVideo15):
     def __init__(self):
@@ -111,6 +105,29 @@ def test_hunyuan_vae_use_tiling_aliases_spatial_tiling():
     vae.use_tiling = True
 
     assert vae.use_spatial_tiling
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize(
+    ("method", "dim", "extent"), [("blend_h", -1, 96), ("blend_v", -2, 6), ("blend_t", -3, 3), ("blend_h", -1, 0)]
+)
+def test_hunyuan_vae_blend_matches_scalar_loop(dtype, method, dim, extent):
+    # Non-contiguous views of padded tiles, including a clipped vertical edge.
+    vae = _DummyDistributedAutoencoderKLHunyuan()
+    generator = torch.Generator().manual_seed(42)
+    a, b = torch.randn(2, 1, 3, 4, 8, 103, generator=generator, dtype=dtype)[..., :98]
+    if dim == -2:
+        b = b[..., :5, :]
+    expected = b.clone()
+    length = min(a.size(dim), b.size(dim), extent)
+    for i in range(length):
+        previous = a.select(dim, i - length)
+        current = expected.select(dim, i)
+        current.copy_(previous * (1 - i / length) + current * (i / length))
+
+    result = getattr(vae, method)(a, b, extent)
+    assert result is b
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
 
 def test_hunyuan_vae_decode_tiles_round_trip():

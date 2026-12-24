@@ -388,29 +388,42 @@ class AutoencoderKLConv3D(ModelMixin, ConfigMixin):
         if isinstance(module, (Encoder, Decoder)):
             module.gradient_checkpointing = value
 
-    def blend_h(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
-        blend_extent = min(a.shape[-1], b.shape[-1], blend_extent)
-        for x in range(blend_extent):
-            b[:, :, :, :, x] = a[:, :, :, :, -blend_extent + x] * (1 - x / blend_extent) + b[:, :, :, :, x] * (
-                x / blend_extent
-            )
+    @staticmethod
+    def _blend(a: Tensor, b: Tensor, extent: int, dim: int) -> Tensor:
+        extent = min(a.size(dim), b.size(dim), extent)
+        if extent <= 0:
+            return b
+
+        # FP16 scalar multiplication on Ascend rounds the coefficient before
+        # multiplication. Only vectorize the tested FP32 and BF16 paths.
+        if a.dtype != b.dtype or b.dtype not in (torch.float32, torch.bfloat16):
+            for i in range(extent):
+                previous = a.select(dim, i - extent)
+                current = b.select(dim, i)
+                current.copy_(previous * (1 - i / extent) + current * (i / extent))
+            return b
+
+        # Round each product as in the scalar loop. Computing the two ramps
+        # independently avoids cancellation near the end of the overlap.
+        shape = [1] * b.ndim
+        shape[dim] = extent
+        pos = torch.arange(extent, device=b.device, dtype=torch.float32).view(shape)
+        previous = a.narrow(dim, a.size(dim) - extent, extent)
+        current = b.narrow(dim, 0, extent)
+        left = (previous * ((extent - pos) / extent)).to(a.dtype)
+        right = (current * (pos / extent)).to(b.dtype)
+        # Subsequent tiles read this updated border, including the corners.
+        current.copy_(left + right)
         return b
+
+    def blend_h(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
+        return self._blend(a, b, blend_extent, -1)
 
     def blend_v(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
-        blend_extent = min(a.shape[-2], b.shape[-2], blend_extent)
-        for y in range(blend_extent):
-            b[:, :, :, y, :] = a[:, :, :, -blend_extent + y, :] * (1 - y / blend_extent) + b[:, :, :, y, :] * (
-                y / blend_extent
-            )
-        return b
+        return self._blend(a, b, blend_extent, -2)
 
     def blend_t(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int):
-        blend_extent = min(a.shape[-3], b.shape[-3], blend_extent)
-        for x in range(blend_extent):
-            b[:, :, x, :, :] = a[:, :, -blend_extent + x, :, :] * (1 - x / blend_extent) + b[:, :, x, :, :] * (
-                x / blend_extent
-            )
-        return b
+        return self._blend(a, b, blend_extent, -3)
 
     def spatial_tiled_encode(self, x: torch.Tensor):
         """spatial tailing for frames"""
