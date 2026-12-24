@@ -81,8 +81,6 @@ complete host representation. Releasing that owner does not invalidate
 remaining tensor views or promise that the host allocator returns cached
 pages to the operating system.
 
-For MiniMax-H3, this opt-in also constructs an unoffloaded dense DiT directly
-on its target device. Existing final-layout/meta construction remains
-unchanged. Filtered/shared/host-weight-plan and online-quantized loads do not
-prepare encoder storage. This avoids a redundant post-load host allocation
-when adoption succeeds; it does not establish a total process-memory bound.
+Filtered, shared, host-weight-plan and online-quantized loads do not prepare
+encoder storage. Adoption avoids a redundant post-load host allocation when
+it succeeds; it does not establish a total process-memory bound.

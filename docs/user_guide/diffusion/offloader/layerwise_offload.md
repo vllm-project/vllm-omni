@@ -123,9 +123,8 @@ For ordinary layerwise text-encoder offload, set the compact policy:
 ```
 
 The default is `false`. Eligible encoder blocks load into the host buffers
-that the offload hooks later adopt. MiniMax-H3 also builds an unoffloaded
-dense DiT on the target device instead of first constructing it on CPU.
-Model computations, initial values and checkpoint tensors are unchanged.
+that the offload hooks later adopt. Model computations, initial values and
+checkpoint tensors are unchanged.
 Unsupported storage uses the original loading/copy path. This option does
 not combine with resident layers or AllGather transfers; existing Host
 Weight Runtime configuration restrictions remain in effect.
@@ -134,5 +133,5 @@ Enable this when host-memory duplication during loading is the constraint.
 It does not reduce model weight bytes, guarantee that a model fits a given
 RAM limit, or replace measuring process and allocator peaks on the target
 hardware. CPU tests cover storage and allocation behavior; accelerator
-pinning, actual device construction and full-model cold-start measurements
-must be qualified for deployment.
+pinning and full-model cold-start measurements must be qualified for
+deployment.
