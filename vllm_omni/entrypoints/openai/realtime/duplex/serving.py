@@ -181,7 +181,7 @@ class OmniDuplexSessionHandler:
     # Entry point                                                         #
     # ------------------------------------------------------------------ #
 
-    async def handle_realtime_session(self, websocket: WebSocket, *, relay_refusal: SendJson | None = None) -> None:
+    async def handle_websocket(self, websocket: WebSocket, *, relay_refusal: SendJson | None = None) -> None:
         await websocket.accept()
         # Complete the transport handshake before holding session admission;
         # cold warmup can exceed the client's WebSocket opening timeout.
@@ -236,6 +236,8 @@ class OmniDuplexSessionHandler:
         finally:
             if relay_refusal is not None and attachment is not None:
                 await self._on_disconnect(attachment)
+
+    handle_realtime_session = handle_websocket
 
     async def _receive_first_message(
         self, websocket: WebSocketTransport, envelope: RealtimeEnvelope, send_json: SendJson

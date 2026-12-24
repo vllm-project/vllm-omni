@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -34,6 +35,14 @@ from vllm_omni.utils.audio_resample import StreamingAudioResampler
 
 if TYPE_CHECKING:
     from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+
+@dataclass
+class Ming3RealtimeHandler:
+    chat: "OmniOpenAIServingChat"
+
+    async def handle_websocket(self, websocket: WebSocket) -> None:
+        await Ming3RealtimeConnection(websocket, self.chat).handle_connection()
 
 
 class Ming3RealtimeConnection(RealtimeConnection):

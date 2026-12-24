@@ -4,8 +4,8 @@
 
 from vllm_omni.entrypoints.openai.realtime.adapters.hy_simulmt import (
     HySimulMTRealtimeConnection,
-    handle_hy_simulmt_realtime,
+    HySimulMTRealtimeHandler,
     is_hy_simulmt_model,
 )
 
-__all__ = ["HySimulMTRealtimeConnection", "handle_hy_simulmt_realtime", "is_hy_simulmt_model"]
+__all__ = ["HySimulMTRealtimeConnection", "HySimulMTRealtimeHandler", "is_hy_simulmt_model"]

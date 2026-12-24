@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from time import monotonic
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
@@ -305,12 +305,12 @@ def is_hy_simulmt_model(model_config: "ModelConfig | None") -> bool:
     return "HYV3SpeechForCausalLM" in (getattr(hf_config, "architectures", None) or ())
 
 
-async def handle_hy_simulmt_realtime(websocket: WebSocket, serving: "SpeechToTextBaseServing | None") -> bool:
-    """Select only the Hy-SimulMT architecture; leave other routes unchanged."""
-    if serving is None or not is_hy_simulmt_model(serving.model_config):
-        return False
-    from vllm_omni.entrypoints.openai.hy_simulmt_backend import HySimulMTBackend
+@dataclass
+class HySimulMTRealtimeHandler:
+    serving: "SpeechToTextBaseServing"
 
-    connection = HySimulMTRealtimeConnection(websocket, HySimulMTBackend(serving), serving._is_model_supported)
-    await connection.handle_connection()
-    return True
+    async def handle_websocket(self, websocket: WebSocket) -> None:
+        from vllm_omni.entrypoints.openai.hy_simulmt_backend import HySimulMTBackend
+
+        backend = HySimulMTBackend(self.serving)
+        await HySimulMTRealtimeConnection(websocket, backend, self.serving._is_model_supported).handle_connection()
