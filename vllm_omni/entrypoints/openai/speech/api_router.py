@@ -25,6 +25,7 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
     OpenAICreateSpeechRequest,
 )
 from vllm_omni.entrypoints.serve.utils.errors import _create_engine_error_json_response
+from vllm_omni.entrypoints.websocket import serve_streaming_session
 
 logger = init_logger(__name__)
 router = APIRouter()
@@ -338,14 +339,4 @@ async def streaming_speech(websocket: WebSocket):
     serving_speech_stream.py for protocol.
     """
     handler = getattr(websocket.app.state, "openai_streaming_speech", None)
-    if handler is None:
-        await websocket.accept()
-        await websocket.send_json(
-            {
-                "type": "error",
-                "message": "Streaming speech is not available",
-            }
-        )
-        await websocket.close()
-        return
-    await handler.handle_session(websocket)
+    await serve_streaming_session(websocket, handler, "Streaming speech")

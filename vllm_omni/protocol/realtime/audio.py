@@ -73,8 +73,12 @@ class _LinearResampler:
         return np.interp(positions, np.arange(-1, samples.size) * self.target_rate, values)
 
 
+def pcm16_to_float(raw: bytes) -> np.ndarray:
+    return np.frombuffer(raw, dtype="<i2").astype(np.float32) * np.float32(1.0 / 32768.0)
+
+
 def _process_pcm16(raw: bytes, resampler: StreamingAudioResampler | _LinearResampler, *, final: bool) -> bytes:
-    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) * np.float32(1.0 / 32768.0)
+    samples = pcm16_to_float(raw)
     output = resampler.process(samples, final=final)
     return np.clip(np.rint(output * 32768.0), -32768, 32767).astype("<i2").tobytes()
 
@@ -288,7 +292,7 @@ def convert_input_audio_to_pcm_f32(
             target_rate_hz=target_sample_rate_hz,
         )
         sample_rate_hz = target_sample_rate_hz
-    pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    pcm = pcm16_to_float(raw)
     return np.ascontiguousarray(pcm, dtype="<f4").tobytes(), "pcm_f32le", sample_rate_hz
 
 

@@ -23,7 +23,7 @@ from typing import Any
 import torch
 import uvloop
 import vllm.envs as envs
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -104,7 +104,9 @@ from vllm_omni.entrypoints.openai.images.api_router import edit_images as edit_i
 from vllm_omni.entrypoints.openai.images.api_router import generate_images as generate_images
 from vllm_omni.entrypoints.openai.images.api_router import router as images_router
 from vllm_omni.entrypoints.openai.images.api_router import segment_image as segment_image
-from vllm_omni.entrypoints.openai.live.serving import init_live_app_state, serve_live_session
+from vllm_omni.entrypoints.openai.live.serving import init_live_app_state
+from vllm_omni.entrypoints.openai.live.serving import live_sessions_websocket as live_sessions_websocket
+from vllm_omni.entrypoints.openai.live.serving import router as live_router
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest as OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.protocol.images import ImageGenerationRequest as ImageGenerationRequest
@@ -161,6 +163,9 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
 )
 from vllm_omni.entrypoints.openai.video.generation.helpers import _parse_video_form as _parse_video_form
 from vllm_omni.entrypoints.openai.video.proxy_ingress import live_proxy_spec
+from vllm_omni.entrypoints.openai.video.streaming import router as video_streaming_router
+from vllm_omni.entrypoints.openai.video.streaming import streaming_video_chat as streaming_video_chat
+from vllm_omni.entrypoints.openai.video.streaming import streaming_video_output as streaming_video_output
 from vllm_omni.entrypoints.openpi.api_router import realtime_robot_openpi as realtime_robot_openpi
 from vllm_omni.entrypoints.openpi.api_router import router as openpi_router
 from vllm_omni.entrypoints.positronic import router as positronic_router
@@ -1516,51 +1521,9 @@ def _resolve_api_server_count(args: Namespace, client_config: OmniClientConfig |
 
 router.include_router(chat_router)
 router.include_router(speech_router)
-
-
-@router.websocket("/v1/video/chat/stream")
-async def streaming_video_chat(websocket: WebSocket):
-    """WebSocket endpoint for streaming video input chat."""
-    handler = getattr(websocket.app.state, "openai_streaming_video", None)
-    if handler is None:
-        await websocket.accept()
-        await websocket.send_json(
-            {
-                "type": "error",
-                "message": "Streaming video chat is not available",
-            }
-        )
-        await websocket.close()
-        return
-    await handler.handle_session(websocket)
-
-
-@router.websocket("/v1/realtime/video")
-async def streaming_video_output(websocket: WebSocket):
-    """WebSocket endpoint for streaming generated video output chunks."""
-    handler = getattr(websocket.app.state, "openai_streaming_video_output", None)
-    if handler is None:
-        await websocket.accept()
-        await websocket.send_json(
-            {
-                "type": "error",
-                "message": "Streaming video generation is not available",
-            }
-        )
-        await websocket.close()
-        return
-    await handler.handle_session(websocket)
-
-
+router.include_router(video_streaming_router)
 router.include_router(realtime_router)
-
-
-@router.websocket("/v1/live/sessions")
-async def live_sessions_websocket(websocket: WebSocket):
-    """WebSocket endpoint for the OpenAI Live API (native full-duplex models)."""
-    await serve_live_session(websocket)
-
-
+router.include_router(live_router)
 router.include_router(openpi_router)
 
 
