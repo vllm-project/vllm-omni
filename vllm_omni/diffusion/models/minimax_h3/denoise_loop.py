@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from vllm_omni.diffusion.attention.backends.abstract import VideoTokenLayout, VideoTokenSpan
+from vllm_omni.diffusion.attention.backends.abstract import ImageTokenSpan, VideoTokenLayout, VideoTokenSpan
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.forward_context import (
     set_forward_context_denoise_sigma,
@@ -178,6 +178,10 @@ class MiniMaxH3DenoiseBranch:
             self.static_kwargs["video_token_layout"] = VideoTokenLayout(
                 used_len=int(cu[1]),
                 video_spans=spans,
+                image_spans=tuple(
+                    ImageTokenSpan(start=int(span["start"]), latent_grid=tuple(span["latent_grid"]))
+                    for span in packed.get("image_spans", ())
+                ),
             )
             # FastH3-specific prefix geometry belongs to MiniMax-H3's packed
             # attention contract, not the shared VideoTokenLayout interface.
@@ -491,6 +495,7 @@ def minimax_h3_denoise_loop(
     imgvid_cond_noise_aug_for_inference: float = MINIMAX_H3_IMGVID_COND_TIMESTEP,
     audio_cond_noise_aug_for_inference: float = MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
     update_progress: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
+    begin_step: Callable[[int, int], None] | None = None,
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     sampler: str = "euler",
     base: MiniMaxH3DenoiseBranch | None = None,
@@ -628,7 +633,10 @@ def minimax_h3_denoise_loop(
 
         def step_context(states):
             check_request_cancellation()
-            return step_profiler(states[0].step_index) if step_profiler is not None else nullcontext()
+            step = states[0].step_index
+            if begin_step is not None:
+                begin_step(step, num_steps - step)
+            return step_profiler(step) if step_profiler is not None else nullcontext()
 
         with torch.inference_mode():
             sampler_object(sampler).sample(

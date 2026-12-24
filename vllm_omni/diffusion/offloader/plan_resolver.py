@@ -106,6 +106,7 @@ class ResolvedOffloadPlan:
     # and keeps preparing its other components instead, so this stays scoped to
     # the strategy that honors it.
     skip_reason: str | None = None
+    immutable_modules: tuple[nn.Module, ...] = ()
 
     @property
     def components(self) -> tuple[ResolvedComponent, ...]:
@@ -579,7 +580,15 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
         or any(config.uses_allgather(kind) for kind in (DIT_COMPONENT, TEXT_ENCODER_COMPONENT))
     ):
         raise ValueError("Packed BF16 weights require pinned rank-local DLO")
+    immutable_modules: tuple[nn.Module, ...] = ()
+    if config.strategy is OffloadStrategy.MODEL_LEVEL and declaration is not None and config.pin_cpu_memory:
+        immutable_modules = tuple(
+            component.module
+            for component in (*dits, *encoders)
+            if component.selected and component.path in declaration.immutable_component_paths
+        )
     resolved = ResolvedOffloadPlan(
+        immutable_modules=immutable_modules,
         dits=tuple(dits),
         encoders=tuple(encoders),
         vaes=tuple(vaes),

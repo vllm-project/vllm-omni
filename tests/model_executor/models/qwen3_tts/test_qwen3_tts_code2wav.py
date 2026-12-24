@@ -15,7 +15,7 @@ from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code2wav import (
     Qwen3TTSCode2Wav,
 )
 from vllm_omni.model_executor.stage_input_processors.qwen3_tts import talker2code2wav_async_chunk
-from vllm_omni.utils.mm_outputs import split_mapping_outputs
+from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -472,7 +472,7 @@ def test_forward_emits_one_empty_output_per_request_for_empty_batch():
     assert len(out.multimodal_outputs["model_outputs"]) == 4
     assert len(out.multimodal_outputs["sr"]) == 4
     assert all(audio.numel() == 0 for audio in out.multimodal_outputs["model_outputs"])
-    payloads = split_mapping_outputs(out.multimodal_outputs, 4, torch.Tensor.detach)
+    payloads = OmniGenerationModelRunner._build_pooler_output(out, num_reqs=4)
     assert [payload["model_outputs"].numel() for payload in payloads] == [0, 0, 0, 0]
 
 

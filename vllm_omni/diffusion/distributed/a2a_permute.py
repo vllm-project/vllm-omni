@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
 
@@ -217,6 +218,10 @@ def _get_symm_buffer(
             with setup_context():
                 # Do not release an older buffer while kernels still consume it.
                 torch.accelerator.synchronize(device)
+                # The workspace is created with cuMemCreate, outside the caching
+                # allocator, so return PyTorch's unused cached blocks to the
+                # driver first; synchronize alone does not do that.
+                torch.accelerator.empty_cache()
                 # Peer pointers must identify this allocation, not a pool base.
                 allocation = symm_mem._SymmetricMemory.empty_strided_p2p((required_bytes,), (1,), torch.uint8, device)
             with setup_context():
@@ -333,7 +338,7 @@ class _CEPlan:
                 self.graph_plan._run_eager(self.static_inputs, copy_out=False)
             capture_stream.synchronize()
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=capture_stream):
+            with pause_gc_during_capture(), torch.cuda.graph(self.graph, stream=capture_stream):
                 self.graph_plan._run_eager(self.static_inputs, copy_out=False)
             self.current.wait_stream(capture_stream)
         if self.coalesce_inputs:

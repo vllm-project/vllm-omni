@@ -93,7 +93,7 @@ def _signal_exit_code(signum: int) -> int:
 
 def _bind_first_audio_sink(model_executor: Any, output_queue: Any, scheduler: Any) -> bool:
     """Bind in-process first audio to the generic engine output sink."""
-    from vllm_omni.worker_v2.first_audio_sender import engine_output_queue_sink, supports_in_process_first_audio
+    from vllm_omni.worker.first_audio_sender import engine_output_queue_sink, supports_in_process_first_audio
 
     if not supports_in_process_first_audio(model_executor.vllm_config, type(model_executor)):
         return False
@@ -184,6 +184,10 @@ class StageEngineCoreProc(EngineCoreProc):
             worker = getattr(getattr(self.model_executor, "driver_worker", None), "worker", None)
             model = getattr(getattr(worker, "model_runner", None), "model", None)
             self._early_input_prefetch = getattr(model, "early_input_prefetch", None)
+            input_ready = getattr(model, "input_ready", None)
+            if callable(input_ready) and hasattr(self.scheduler, "input_ready"):
+                self.scheduler.input_ready = input_ready
+                self.scheduler.flush_encoder_inputs = getattr(model, "flush_encoder_inputs", None)
         _bind_first_audio_sink(self.model_executor, self.output_queue, self.scheduler)
         if _bind_native_data_plane_ready_sink(self.model_executor, self.scheduler, self.input_queue):
             logger.info("Bound native MRv2 connector readiness directly to the scheduler inbox.")
@@ -256,21 +260,11 @@ class StageEngineCoreProc(EngineCoreProc):
         Invoked over the UTILITY channel by the orchestrator once every stage
         has finished with the request. Idempotent and safe for unknown ids.
         """
-        adapter = getattr(getattr(self, "scheduler", None), "chunk_transfer_adapter", None)
-        if adapter is None:
-            # The MRv2 native data plane sends from the runner, not the scheduler.
-            if request_ids and getattr(self.scheduler, "_native_data_plane", False):
-                try:
-                    self.model_executor.collective_rpc(_release_runner_shm_resources, args=(list(request_ids),))
-                except Exception as e:
-                    # A failed release leaks the requests' SHM segments.
-                    logger.warning("omni_release_request_resources(%s) failed: %s", request_ids, e)
-            return
-        for request_id in request_ids or ():
+        if request_ids and getattr(self.scheduler, "_native_data_plane", False):
             try:
-                adapter.release_shm_resources(request_id)
+                self.model_executor.collective_rpc(_release_runner_shm_resources, args=(list(request_ids),))
             except Exception as e:
-                logger.debug("omni_release_request_resources(%s) failed: %s", request_id, e)
+                logger.warning("omni_release_request_resources(%s) failed: %s", request_ids, e)
 
     def preprocess_add_request(self, request: OmniEngineCoreRequest) -> tuple[Any, int]:
         """Preserve omni payloads when vLLM builds its scheduler request."""
@@ -393,13 +387,16 @@ class StageEngineCoreProc(EngineCoreProc):
             vllm_config = kwargs.get("vllm_config")
             model_config = getattr(vllm_config, "model_config", None)
             connector = getattr(model_config, "stage_connector_config", None) or {}
+            connector_extra = connector.get("extra", {})
             if (
                 int(omni_replica_id) == 0
                 and getattr(model_config, "model_stage", None) == "code2wav"
-                and connector.get("extra", {}).get("minicpmo_code2wav_sync_primary", False)
+                and connector_extra.get(
+                    "code2wav_primary_sync_scheduling", connector_extra.get("minicpmo_code2wav_sync_primary", False)
+                )
             ):
                 vllm_config.scheduler_config.async_scheduling = False
-                logger.info("MiniCPM-o primary Code2Wav uses synchronous EngineCore scheduling")
+                logger.info("Primary Code2Wav uses synchronous EngineCore scheduling")
 
             # Patch the decoder type so process_input_sockets (started
             # during __init__) decodes OmniEngineCoreRequest (which

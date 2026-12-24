@@ -94,11 +94,16 @@ def test_child_legacy_route_null_disables_inherited_adaptive_secondary(mocker):
     assert not pool.route_by_reference
 
 
-def test_talker_even_split_preserves_request_affinity(mocker):
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"replica_routing_policy": "alternate"}, {"minicpmo_talker_replica_route": "half"}],
+    ids=["default", "explicit", "legacy"],
+)
+def test_talker_even_split_preserves_request_affinity(mocker, options):
     pool = StagePool(
         1,
         [_Replica(), _Replica()],
-        stage_vllm_config=mocker.Mock(additional_config={"minicpmo_talker_replica_route": "half"}),
+        stage_vllm_config=mocker.Mock(additional_config=options),
     )
     assert pool.select_replica_id("first", session_id="session") == 0
     assert pool.select_replica_id("second") == 1
