@@ -35,6 +35,9 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.logger import init_logger
 
+from vllm_omni.protocol.realtime import events
+from vllm_omni.protocol.realtime.errors import error_details
+
 if TYPE_CHECKING:
     from vllm.inputs import EngineInput
 
@@ -364,9 +367,8 @@ class TurnConversation:
             return
 
         await self._send_event(
-            types.ConversationItemDeletedEvent(
+            events.ItemDeleted(
                 event_id=_gen_id("evt"),
-                type="conversation.item.deleted",
                 item_id=item_id,
             )
         )
@@ -383,13 +385,7 @@ class TurnConversation:
             )
             return
 
-        await self._send_json(
-            {
-                "event_id": _gen_id("evt"),
-                "type": "conversation.item.retrieved",
-                "item": item.model_dump(exclude_none=True),
-            }
-        )
+        await self._send_event(events.ItemRetrieved(event_id=_gen_id("evt"), item=item.model_dump(exclude_none=True)))
 
     async def _handle_item_truncate(self, event: types.ConversationItemTruncateEvent):
         item_id = event.item_id
@@ -495,9 +491,8 @@ class TurnConversation:
         s.replace_item(truncated_item)
 
         await self._send_event(
-            types.ConversationItemTruncatedEvent(
+            events.ItemTruncated(
                 event_id=_gen_id("evt"),
-                type="conversation.item.truncated",
                 item_id=item_id,
                 content_index=content_index,
                 audio_end_ms=audio_end_ms,
@@ -685,21 +680,19 @@ class TurnConversation:
             self._connected = False
             return
 
-        for event_type in ("conversation.item.added", "conversation.item.done"):
-            await self._send_json(
-                {
-                    "event_id": _gen_id("evt"),
-                    "type": event_type,
-                    "previous_item_id": previous_item_id,
-                    "item": item_data,
-                }
-            )
+        for event in (events.ItemAdded, events.ItemDone):
+            await self._send_event(event(event_id=_gen_id("evt"), previous_item_id=previous_item_id, item=item_data))
 
     async def _send_event(self, event) -> None:
         if self._session_trace is not None and isinstance(event, types.ResponseDoneEvent):
             self._session_trace.finish_turn(event.response.id, event.response.status)
         try:
-            data = self._dump_model(event) if hasattr(event, "model_dump") else event
+            if isinstance(event, events.RealtimeEvent):
+                data = event.to_realtime()
+            elif hasattr(event, "model_dump"):
+                data = self._dump_model(event)
+            else:
+                data = event
         except Exception:
             logger.exception("[realtime] failed to serialize %s", getattr(event, "type", None))
             self._connected = False
@@ -715,9 +708,6 @@ class TurnConversation:
                 category=UserWarning,
             )
             return model.model_dump(mode="json", exclude_none=True)
-
-    async def _send_json(self, payload: dict) -> None:
-        await self._send_payload(payload, payload.get("type"))
 
     async def _send_payload(self, payload: Any, event_type: str | None) -> None:
         if not self._connected:
@@ -738,44 +728,18 @@ class TurnConversation:
         error_type: str = "invalid_request_error",
         param: str | None = None,
     ) -> None:
-        error_data: dict[str, Any] = {
-            "type": error_type,
-            "code": code,
-            "message": message,
-            "param": param,
-            "event_id": event_id,
-        }
-        await self._send_event(
-            types.RealtimeErrorEvent(
-                event_id=_gen_id("evt"),
-                type="error",
-                error=error_data,  # type: ignore[arg-type]
-            )
-        )
+        error = error_details(message, code=code, event_id=event_id, error_type=error_type, param=param)
+        await self._send_payload({"type": "error", "event_id": _gen_id("evt"), "error": error}, "error")
 
     async def _send_session_created(self) -> None:
-        session_obj = self._build_session_object()
-        await self._send_event(
-            types.SessionCreatedEvent(
-                event_id=_gen_id("evt"),
-                type="session.created",
-                session=session_obj,  # type: ignore[arg-type]
-            )
-        )
+        await self._send_event(events.SessionCreated(event_id=_gen_id("evt"), session=self._build_session_object()))
 
     async def _send_session_updated(self) -> None:
-        session_obj = self._build_session_object()
-        await self._send_event(
-            types.SessionUpdatedEvent(
-                event_id=_gen_id("evt"),
-                type="session.updated",
-                session=session_obj,  # type: ignore[arg-type]
-            )
-        )
+        await self._send_event(events.SessionUpdated(event_id=_gen_id("evt"), session=self._build_session_object()))
 
     def _build_session_object(self) -> dict[str, Any]:
         s = self.session
-        obj = s.config.model_dump(exclude_none=True)
+        obj = s.config.model_dump(mode="json", exclude_none=True)
         obj["object"] = "realtime.session"
         obj["id"] = s.session_id
         obj["expires_at"] = int(s.expires_at)

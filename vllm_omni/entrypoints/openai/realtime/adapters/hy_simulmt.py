@@ -20,6 +20,7 @@ from starlette.websockets import WebSocketDisconnect
 from vllm_omni.entrypoints.hy_simulmt import Admission, InferenceBackend, SessionPhase, StreamingConfig
 from vllm_omni.entrypoints.hy_simulmt_controller import ControllerEvent, StreamingSessionController
 from vllm_omni.metrics.hy_simulmt import observe_delivery, observe_result, observe_session
+from vllm_omni.protocol.realtime.events import new_event_id
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -117,7 +118,7 @@ class HySimulMTRealtimeConnection:
     async def _send(self, event: dict[str, object]) -> None:
         try:
             with fail_after(self.SEND_TIMEOUT_SECONDS):
-                await self.websocket.send_json({"event_id": f"event_{uuid4().hex}", **event})
+                await self.websocket.send_json({"event_id": new_event_id(), **event})
         except TimeoutError as exc:
             self._terminal.set()
             raise WebSocketDisconnect(code=1011) from exc
