@@ -31,6 +31,28 @@ from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
+
+def test_realtime_adapters_prioritize_translation_then_ming3_then_turn():
+    from starlette.datastructures import State
+
+    from vllm_omni.entrypoints.openai.realtime.adapters.hy_simulmt import HySimulMTRealtimeHandler
+    from vllm_omni.entrypoints.openai.realtime.adapters.ming3 import Ming3RealtimeHandler
+    from vllm_omni.entrypoints.openai.realtime.registry import resolve_turn_handler
+
+    state = State()
+    assert resolve_turn_handler(state) is None
+    state.openai_realtime_handler = object()
+    assert resolve_turn_handler(state) is state.openai_realtime_handler
+    state.openai_serving_chat = SimpleNamespace(_ming3_speech_service=object())
+    handler = resolve_turn_handler(state)
+    assert isinstance(handler, Ming3RealtimeHandler) and handler.chat is state.openai_serving_chat
+    state.openai_serving_transcription = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=["HYV3SpeechForCausalLM"]))
+    )
+    handler = resolve_turn_handler(state)
+    assert isinstance(handler, HySimulMTRealtimeHandler) and handler.serving is state.openai_serving_transcription
+
+
 # ``app.state`` of a duplex-only server. Presence is not enough: a route whose
 # handler is missing answers "not available", so "not wired" is written as None.
 _DUPLEX_APP_STATE_KEYS = {

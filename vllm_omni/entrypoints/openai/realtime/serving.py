@@ -2,34 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Select a Realtime session implementation before accepting a socket."""
 
-from typing import Protocol
-
 from fastapi import WebSocket
 
+from vllm_omni.entrypoints.openai.realtime.registry import RealtimeHandler, resolve_turn_handler
 from vllm_omni.entrypoints.openai.realtime.turn.serving import _reject_unavailable_realtime_websocket
-
-
-class RealtimeHandler(Protocol):
-    """The selected handler owns the handshake and the connection lifetime."""
-
-    async def handle_websocket(self, websocket: WebSocket) -> None: ...
-
-
-def _turn_handler(websocket: WebSocket) -> RealtimeHandler | None:
-    from vllm_omni.entrypoints.openai.realtime.adapters.hy_simulmt import HySimulMTRealtimeHandler
-
-    state = websocket.app.state
-    translation = HySimulMTRealtimeHandler.for_serving(getattr(state, "openai_serving_transcription", None))
-    if translation is not None:
-        return translation
-
-    chat = getattr(state, "openai_serving_chat", None)
-    if chat is not None and getattr(chat, "_ming3_speech_service", None) is not None:
-        from vllm_omni.entrypoints.openai.realtime.adapters.ming3 import Ming3RealtimeHandler
-
-        return Ming3RealtimeHandler(chat)
-
-    return getattr(state, "openai_realtime_handler", None)
 
 
 async def serve_realtime(websocket: WebSocket) -> None:
@@ -45,7 +21,7 @@ async def serve_realtime(websocket: WebSocket) -> None:
         if await _reject_multi_api_duplex(websocket):
             return
     else:
-        handler = _turn_handler(websocket)
+        handler = resolve_turn_handler(websocket.app.state)
         if handler is None:
             await _reject_unavailable_realtime_websocket(websocket)
             return
